@@ -357,6 +357,11 @@ fn extract_apexes(materializer: &mut Materializer, out: &Path) -> Result<Vec<Lin
             if !(compressed || file_name.ends_with(".apex")) || !entry.file_type()?.is_file() {
                 continue;
             }
+            let compressed = compressed
+                || Archive::open(&FileSource::open(&path)?)
+                    .map_err(|e| invalid(format!("{}: {e}", path.display())))?
+                    .find(b"original_apex")
+                    .is_some();
             let bytes = open_apex(&path, compressed)
                 .map_err(|e| invalid(format!("{}: {e}", path.display())))?;
             let manifest = apex::with_payload(&bytes, |manifest, _, _| Ok(manifest.clone()))
@@ -457,6 +462,30 @@ pub fn print(lines: &[Line], out: &mut dyn Write) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_a_compressed_package_named_apex() {
+        use crate::zip::{DEFLATE, STORED, tests::build};
+
+        let root = crate::tree::tests::temp_dir("compressed-apex");
+        let dir = root.join("system/apex");
+        fs::create_dir_all(&dir).unwrap();
+        let package = build(&[
+            ("apex_manifest.pb", STORED, b"\x0a\x04test\x10\x01"),
+            ("apex_payload.img", STORED, &crate::ext4::tests::build()),
+        ]);
+        let wrapper = build(&[("original_apex", DEFLATE, &package)]);
+        fs::write(dir.join("test.apex"), wrapper).unwrap();
+
+        let mut materializer = Materializer::default();
+        let units = extract_apexes(&mut materializer, &root).unwrap();
+        assert_eq!(units[0].unit, "apex:test");
+        assert_eq!(
+            fs::metadata(root.join("apex/test/data")).unwrap().len(),
+            3 * 1024 + 100
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn identity_is_recorded_beside_the_tree() {
