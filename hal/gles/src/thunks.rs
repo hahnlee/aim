@@ -5425,10 +5425,6 @@ pub unsafe extern "C" fn glCreateMemoryObjectsEXT(n: GLsizei, memoryObjects: *mu
     unsafe { host::glCreateMemoryObjectsEXT(n, memoryObjects) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glCreateProgram() -> GLuint {
-    unsafe { host::glCreateProgram() }
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn glCreateShader(r#type: GLenum) -> GLuint {
     unsafe { host::glCreateShader(r#type) }
 }
@@ -6341,14 +6337,6 @@ pub unsafe extern "C" fn glGetPointervKHR(pname: GLenum, params: *mut *mut c_voi
     unsafe { host::glGetPointervKHR(pname, params) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glGetProgramBinary(program: GLuint, bufSize: GLsizei, length: *mut GLsizei, binaryFormat: *mut GLenum, binary: *mut c_void) {
-    unsafe { host::glGetProgramBinary(program, bufSize, length, binaryFormat, binary) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glGetProgramBinaryOES(program: GLuint, bufSize: GLsizei, length: *mut GLsizei, binaryFormat: *mut GLenum, binary: *mut c_void) {
-    unsafe { host::glGetProgramBinaryOES(program, bufSize, length, binaryFormat, binary) }
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn glGetProgramInfoLog(program: GLuint, bufSize: GLsizei, length: *mut GLsizei, infoLog: *mut GLchar) {
     unsafe { host::glGetProgramInfoLog(program, bufSize, length, infoLog) }
 }
@@ -6391,14 +6379,6 @@ pub unsafe extern "C" fn glGetProgramResourceName(program: GLuint, programInterf
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glGetProgramResourceiv(program: GLuint, programInterface: GLenum, index: GLuint, propCount: GLsizei, props: *const GLenum, count: GLsizei, length: *mut GLsizei, params: *mut GLint) {
     unsafe { host::glGetProgramResourceiv(program, programInterface, index, propCount, props, count, length, params) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glGetProgramiv(program: GLuint, pname: GLenum, params: *mut GLint) {
-    unsafe { host::glGetProgramiv(program, pname, params) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glGetProgramivRobustANGLE(program: GLuint, pname: GLenum, paramCount: GLsizei, length: *mut GLsizei, params: *mut GLint) {
-    unsafe { host::glGetProgramivRobustANGLE(program, pname, paramCount, length, params) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glGetQueryObjecti64vEXT(id: GLuint, pname: GLenum, params: *mut GLint64) {
@@ -6647,10 +6627,6 @@ pub unsafe extern "C" fn glGetUniformfv(program: GLuint, location: GLint, params
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glGetUniformfvRobustANGLE(program: GLuint, location: GLint, bufSize: GLsizei, length: *mut GLsizei, params: *mut GLfloat) {
     unsafe { host::glGetUniformfvRobustANGLE(program, location, bufSize, length, params) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glGetUniformiv(program: GLuint, location: GLint, params: *mut GLint) {
-    unsafe { host::glGetUniformiv(program, location, params) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glGetUniformivRobustANGLE(program: GLuint, location: GLint, bufSize: GLsizei, length: *mut GLsizei, params: *mut GLint) {
@@ -7199,14 +7175,6 @@ pub unsafe extern "C" fn glPrimitiveBoundingBoxEXT(minX: GLfloat, minY: GLfloat,
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glPrimitiveBoundingBoxOES(minX: GLfloat, minY: GLfloat, minZ: GLfloat, minW: GLfloat, maxX: GLfloat, maxY: GLfloat, maxZ: GLfloat, maxW: GLfloat) {
     unsafe { host::glPrimitiveBoundingBoxOES(minX, minY, minZ, minW, maxX, maxY, maxZ, maxW) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glProgramBinary(program: GLuint, binaryFormat: GLenum, binary: *const c_void, length: GLsizei) {
-    unsafe { host::glProgramBinary(program, binaryFormat, binary, length) }
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glProgramBinaryOES(program: GLuint, binaryFormat: GLenum, binary: *const c_void, length: GLint) {
-    unsafe { host::glProgramBinaryOES(program, binaryFormat, binary, length) }
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glProgramParameteri(program: GLuint, pname: GLenum, value: GLint) {
@@ -8101,10 +8069,6 @@ pub unsafe extern "C" fn glUnmapBufferOES(target: GLenum) -> GLboolean {
     unsafe { host::glUnmapBufferOES(target) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glUseProgram(program: GLuint) {
-    unsafe { host::glUseProgram(program) }
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn glUseProgramStages(pipeline: GLuint, stages: GLbitfield, program: GLuint) {
     unsafe { host::glUseProgramStages(pipeline, stages, program) }
 }
@@ -8455,7 +8419,7 @@ pub static PROCS: [Proc; 941] = [
     Proc { name: "glCopyTexture3DANGLE", addr: glCopyTexture3DANGLE as *const c_void, id: 217 },
     Proc { name: "glCopyTextureCHROMIUM", addr: glCopyTextureCHROMIUM as *const c_void, id: 218 },
     Proc { name: "glCreateMemoryObjectsEXT", addr: glCreateMemoryObjectsEXT as *const c_void, id: 219 },
-    Proc { name: "glCreateProgram", addr: glCreateProgram as *const c_void, id: 220 },
+    Proc { name: "glCreateProgram", addr: crate::external::glCreateProgram as *const c_void, id: -1 },
     Proc { name: "glCreateShader", addr: glCreateShader as *const c_void, id: 221 },
     Proc { name: "glCreateShaderProgramv", addr: glCreateShaderProgramv as *const c_void, id: 222 },
     Proc { name: "glCreateShaderProgramvEXT", addr: glCreateShaderProgramvEXT as *const c_void, id: 223 },
@@ -8688,8 +8652,8 @@ pub static PROCS: [Proc; 941] = [
     Proc { name: "glGetPointerv", addr: glGetPointerv as *const c_void, id: 448 },
     Proc { name: "glGetPointervANGLE", addr: glGetPointervANGLE as *const c_void, id: 449 },
     Proc { name: "glGetPointervKHR", addr: glGetPointervKHR as *const c_void, id: 450 },
-    Proc { name: "glGetProgramBinary", addr: glGetProgramBinary as *const c_void, id: 451 },
-    Proc { name: "glGetProgramBinaryOES", addr: glGetProgramBinaryOES as *const c_void, id: 452 },
+    Proc { name: "glGetProgramBinary", addr: crate::external::glGetProgramBinary as *const c_void, id: -1 },
+    Proc { name: "glGetProgramBinaryOES", addr: crate::external::glGetProgramBinaryOES as *const c_void, id: -1 },
     Proc { name: "glGetProgramInfoLog", addr: glGetProgramInfoLog as *const c_void, id: 453 },
     Proc { name: "glGetProgramInterfaceiv", addr: glGetProgramInterfaceiv as *const c_void, id: 454 },
     Proc { name: "glGetProgramPipelineInfoLog", addr: glGetProgramPipelineInfoLog as *const c_void, id: 455 },
@@ -8701,8 +8665,8 @@ pub static PROCS: [Proc; 941] = [
     Proc { name: "glGetProgramResourceLocationIndexEXT", addr: glGetProgramResourceLocationIndexEXT as *const c_void, id: 461 },
     Proc { name: "glGetProgramResourceName", addr: glGetProgramResourceName as *const c_void, id: 462 },
     Proc { name: "glGetProgramResourceiv", addr: glGetProgramResourceiv as *const c_void, id: 463 },
-    Proc { name: "glGetProgramiv", addr: glGetProgramiv as *const c_void, id: 464 },
-    Proc { name: "glGetProgramivRobustANGLE", addr: glGetProgramivRobustANGLE as *const c_void, id: 465 },
+    Proc { name: "glGetProgramiv", addr: crate::external::glGetProgramiv as *const c_void, id: -1 },
+    Proc { name: "glGetProgramivRobustANGLE", addr: crate::external::glGetProgramivRobustANGLE as *const c_void, id: -1 },
     Proc { name: "glGetQueryObjecti64vEXT", addr: glGetQueryObjecti64vEXT as *const c_void, id: 466 },
     Proc { name: "glGetQueryObjecti64vRobustANGLE", addr: glGetQueryObjecti64vRobustANGLE as *const c_void, id: 467 },
     Proc { name: "glGetQueryObjectivEXT", addr: glGetQueryObjectivEXT as *const c_void, id: 468 },
@@ -8769,7 +8733,7 @@ pub static PROCS: [Proc; 941] = [
     Proc { name: "glGetUniformLocation", addr: glGetUniformLocation as *const c_void, id: 529 },
     Proc { name: "glGetUniformfv", addr: glGetUniformfv as *const c_void, id: 530 },
     Proc { name: "glGetUniformfvRobustANGLE", addr: glGetUniformfvRobustANGLE as *const c_void, id: 531 },
-    Proc { name: "glGetUniformiv", addr: glGetUniformiv as *const c_void, id: 532 },
+    Proc { name: "glGetUniformiv", addr: crate::external::glGetUniformiv as *const c_void, id: -1 },
     Proc { name: "glGetUniformivRobustANGLE", addr: glGetUniformivRobustANGLE as *const c_void, id: 533 },
     Proc { name: "glGetUniformuiv", addr: glGetUniformuiv as *const c_void, id: 534 },
     Proc { name: "glGetUniformuivRobustANGLE", addr: glGetUniformuivRobustANGLE as *const c_void, id: 535 },
@@ -8908,8 +8872,8 @@ pub static PROCS: [Proc; 941] = [
     Proc { name: "glPrimitiveBoundingBox", addr: glPrimitiveBoundingBox as *const c_void, id: 668 },
     Proc { name: "glPrimitiveBoundingBoxEXT", addr: glPrimitiveBoundingBoxEXT as *const c_void, id: 669 },
     Proc { name: "glPrimitiveBoundingBoxOES", addr: glPrimitiveBoundingBoxOES as *const c_void, id: 670 },
-    Proc { name: "glProgramBinary", addr: glProgramBinary as *const c_void, id: 671 },
-    Proc { name: "glProgramBinaryOES", addr: glProgramBinaryOES as *const c_void, id: 672 },
+    Proc { name: "glProgramBinary", addr: crate::external::glProgramBinary as *const c_void, id: -1 },
+    Proc { name: "glProgramBinaryOES", addr: crate::external::glProgramBinaryOES as *const c_void, id: -1 },
     Proc { name: "glProgramParameteri", addr: glProgramParameteri as *const c_void, id: 673 },
     Proc { name: "glProgramParameteriEXT", addr: glProgramParameteriEXT as *const c_void, id: 674 },
     Proc { name: "glProgramUniform1f", addr: glProgramUniform1f as *const c_void, id: 675 },
@@ -9140,7 +9104,7 @@ pub static PROCS: [Proc; 941] = [
     Proc { name: "glUniformMatrix4x3fv", addr: glUniformMatrix4x3fv as *const c_void, id: 900 },
     Proc { name: "glUnmapBuffer", addr: glUnmapBuffer as *const c_void, id: 901 },
     Proc { name: "glUnmapBufferOES", addr: glUnmapBufferOES as *const c_void, id: 902 },
-    Proc { name: "glUseProgram", addr: glUseProgram as *const c_void, id: 903 },
+    Proc { name: "glUseProgram", addr: crate::external::glUseProgram as *const c_void, id: -1 },
     Proc { name: "glUseProgramStages", addr: glUseProgramStages as *const c_void, id: 904 },
     Proc { name: "glUseProgramStagesEXT", addr: glUseProgramStagesEXT as *const c_void, id: 905 },
     Proc { name: "glValidateProgram", addr: glValidateProgram as *const c_void, id: 906 },

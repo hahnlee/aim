@@ -102,13 +102,17 @@ GUEST = {
     "glDebugMessageCallback": "gl", "glDebugMessageCallbackKHR": "gl",
     # GL_OES_EGL_image_external over 2D textures (ANGLE's Metal backend
     # lacks it).
+    "glCreateProgram": "external", "glGetProgramiv": "external",
+    "glGetProgramivRobustANGLE": "external", "glGetUniformiv": "external",
+    "glGetProgramBinary": "external", "glGetProgramBinaryOES": "external",
+    "glProgramBinary": "external", "glProgramBinaryOES": "external",
     "glGetString": "external", "glGetStringi": "external",
     "glGetIntegerv": "external", "glBindTexture": "external",
     "glEGLImageTargetTexture2DOES": "external", "glTexParameteri": "external",
     "glTexParameterf": "external", "glTexParameteriv": "external",
     "glTexParameterfv": "external", "glGetTexParameteriv": "external",
     "glGetTexParameterfv": "external", "glShaderSource": "external",
-    "glLinkProgram": "external", "glUniform1i": "external",
+    "glLinkProgram": "external", "glUseProgram": "external", "glUniform1i": "external",
     "glUniform1iv": "external", "glBindSampler": "external",
 }
 

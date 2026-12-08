@@ -310,6 +310,7 @@ static void sample_external(EGLImageKHR image, PFNGLEGLIMAGETARGETTEXTURE2DOESPR
     glAttachShader(p, shader(GL_VERTEX_SHADER, kQuadVertex));
     glAttachShader(p, shader(GL_FRAGMENT_SHADER, kExternalFragment));
     glBindAttribLocation(p, 0, "pos");
+    glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
     glLinkProgram(p);
     GLint ok = 0;
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
@@ -334,6 +335,43 @@ static void sample_external(EGLImageKHR image, PFNGLEGLIMAGETARGETTEXTURE2DOESPR
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     check_frame(pixels, W * 4, 0x0000ffff, "external texture, initial state");
 
+    GLint length = 0;
+    glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &length);
+    CHECK(length > 0, "external program binary length %d", length);
+    void* binary = malloc(length);
+    CHECK(binary, "allocate program binary");
+    GLenum format = 0;
+    GLsizei written = 0;
+    glGetProgramBinary(p, length, &written, &format, binary);
+    CHECK(written > 0, "retrieve external program binary");
+    GLuint previous = p;
+    glDeleteProgram(p);
+    p = glCreateProgram();
+    glProgramBinary(p, format, binary, written);
+    free(binary);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK(ok, "reload external program binary");
+    GLint current = 0;
+    glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+    CHECK((GLuint)current == previous, "binary load changed the current program");
+    GLint tex_location = glGetUniformLocation(p, "tex");
+    GLint unit = -1;
+    glGetUniformiv(p, tex_location, &unit);
+    CHECK(unit == 0, "external sampler default %d", unit);
+    glUseProgram(p);
+    rect = glGetUniformLocation(p, "rect");
+    glUniform4f(rect, 0.0f, 0.0f, 1.0f, 1.0f);
+    glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0x0000ffff, "external texture, program binary");
+    glUniform1i(tex_location, 1);
+    glUseProgram(p);
+    glGetUniformiv(p, tex_location, &unit);
+    CHECK(unit == 1, "external sampler after binding the program again %d", unit);
+    glUniform1i(tex_location, 0);
+
     // A sampler object on the unit replaces the texture's own filtering, as
     // Skia relies on: rows 14..18 of the frame (blue below the triangle's
     // bottom edge at row 16, green above) magnified to the whole height
@@ -357,7 +395,7 @@ static void sample_external(EGLImageKHR image, PFNGLEGLIMAGETARGETTEXTURE2DOESPR
     CHECK(glGetError() == GL_NO_ERROR, "GL error");
     glDeleteTextures(1, &tex);
     glDeleteProgram(p);
-    printf("ok AHardwareBuffer sampled as an external texture (initial state, sampler)\n");
+    printf("ok AHardwareBuffer sampled as an external texture (initial state, program binary, sampler)\n");
 }
 
 // Chromium's SurfaceControl path submits AHardwareBuffers with acquire

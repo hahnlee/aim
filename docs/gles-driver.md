@@ -204,9 +204,12 @@ ANGLE's Vulkan backend does:
   its texture's own state: launcher icons drew as black squares (#252).
 - `glShaderSource` turns `samplerExternalOES` into `sampler2D` and drops
   the extension's `#extension` lines (keeping line numbers). It records
-  the samplers' names per shader. After `glLinkProgram`, their locations
-  point at the hidden units: `K` at link time, and `glUniform1i`/`1iv`
-  add `K`.
+  the samplers' names per shader. AIM stores those names with ANGLE's
+  opaque program binary and looks up their locations after link or load.
+  The first use sets their default to hidden unit `K`. Writes through
+  `glUniform1i`/`1iv` add `K`, and `glGetUniformiv` returns the guest unit.
+  A binary without AIM's versioned header is a cache miss, so the caller
+  can compile from source again.
 - The extension names are added to `GL_EXTENSIONS` and to
   `glGetStringi`.
 
