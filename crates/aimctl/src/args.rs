@@ -4,8 +4,10 @@ use std::path::PathBuf;
 
 pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
 
-  start [--windows]     start the guest in the background (one per data directory)
-  run [--windows]       the same in the foreground, until it stops or is stopped
+  start [--windows] [--video-stream]
+                        start the guest in the background (one per data directory)
+  run [--windows] [--video-stream]
+                        the same in the foreground, until it stops or is stopped
   stop                  stop the guest
   status                boot state, uptime, CPU, memory and data image usage
   shell [COMMAND...]    a shell in the running guest, or COMMAND run by one
@@ -17,6 +19,7 @@ pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
   logs [--follow] [LOGCAT OPTION...]
                         the guest's log
 
+  --video-stream        expose this display as a local H.264 stream
   --data DIR            the data directory (default: ~/Library/Application Support/aim/data)
   --image DIR           image root for start/run
   --host-runtime DIR    host programs for start/run
@@ -24,11 +27,17 @@ pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
   --binder-trace FILE    native Binder diagnostic trace for start/run
   --adb-port PORT        named TCP adb port for start/run (nonzero u16)";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DisplayOptions {
+    pub windows: bool,
+    pub video_stream: bool,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Help,
-    Start { windows: bool },
-    Run { windows: bool },
+    Start(DisplayOptions),
+    Run(DisplayOptions),
     Stop,
     Status,
     Shell(Vec<String>),
@@ -97,7 +106,8 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
             Some(s) => break s,
         }
     };
-    let (mut windows, mut follow, mut verbatim) = (false, false, false);
+    let mut display = DisplayOptions::default();
+    let (mut follow, mut verbatim) = (false, false);
     let mut rest: Vec<String> = Vec::new();
     while let Some(a) = it.next() {
         if verbatim || (name == "shell" && !rest.is_empty()) {
@@ -131,7 +141,8 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
                 }
                 inputs.binder_trace = Some(value(&mut it, "--binder-trace")?);
             }
-            "--windows" if matches!(name, "start" | "run") => windows = true,
+            "--windows" if matches!(name, "start" | "run") => display.windows = true,
+            "--video-stream" if matches!(name, "start" | "run") => display.video_stream = true,
             "--follow" if name == "logs" => follow = true,
             s if s.starts_with('-') && name != "logs" => {
                 return Err(usage_error(format!("{name}: unknown option {s}")));
@@ -148,8 +159,8 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         _ => Err(usage_error(format!("{name} takes no arguments"))),
     };
     let command = match name {
-        "start" => none(&rest).map(|_| Command::Start { windows })?,
-        "run" => none(&rest).map(|_| Command::Run { windows })?,
+        "start" => none(&rest).map(|_| Command::Start(display))?,
+        "run" => none(&rest).map(|_| Command::Run(display))?,
         "stop" => none(&rest).map(|_| Command::Stop)?,
         "status" => none(&rest).map(|_| Command::Status)?,
         "apps" => none(&rest).map(|_| Command::Apps)?,
@@ -161,7 +172,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         "logs" => Command::Logs { follow, args: rest },
         _ => return Err(usage_error(format!("unknown command {name}"))),
     };
-    if !matches!(command, Command::Start { .. } | Command::Run { .. })
+    if !matches!(command, Command::Start(_) | Command::Run(_))
         && inputs != crate::inputs::Selection::default()
     {
         return Err(usage_error(
@@ -189,6 +200,17 @@ mod tests {
     }
 
     #[test]
+    fn video_stream_is_explicit_for_start_and_run() {
+        let options = DisplayOptions {
+            video_stream: true,
+            ..Default::default()
+        };
+        assert_eq!(command("start --video-stream"), Command::Start(options));
+        assert_eq!(command("run --video-stream"), Command::Run(options));
+        assert!(p("status --video-stream").is_err());
+    }
+
+    #[test]
     fn data_before_or_after_the_command() {
         for args in ["--data /d start --windows", "start --windows --data /d"] {
             assert_eq!(
@@ -196,7 +218,10 @@ mod tests {
                 Args {
                     data: Some("/d".into()),
                     inputs: crate::inputs::Selection::default(),
-                    command: Command::Start { windows: true }
+                    command: Command::Start(DisplayOptions {
+                        windows: true,
+                        ..Default::default()
+                    })
                 }
             );
         }
@@ -207,8 +232,14 @@ mod tests {
 
     #[test]
     fn commands() {
-        assert_eq!(command("start"), Command::Start { windows: false });
-        assert_eq!(command("run --windows"), Command::Run { windows: true });
+        assert_eq!(command("start"), Command::Start(DisplayOptions::default()));
+        assert_eq!(
+            command("run --windows"),
+            Command::Run(DisplayOptions {
+                windows: true,
+                ..Default::default()
+            })
+        );
         assert_eq!(command("stop"), Command::Stop);
         assert_eq!(command("apps"), Command::Apps);
         assert_eq!(

@@ -60,8 +60,8 @@ fn run(a: args::Args) -> Result<ExitCode, String> {
     let files = Files::of(&data)?;
     match a.command {
         Cmd::Help => unreachable!(),
-        Cmd::Start { windows } => resident::start(&files, windows, &a.inputs.resolve()?),
-        Cmd::Run { windows } => resident::run(&files, windows, a.inputs.resolve()?),
+        Cmd::Start(display) => resident::start(&files, display, &a.inputs.resolve()?),
+        Cmd::Run(display) => resident::run(&files, display, a.inputs.resolve()?),
         Cmd::Stop => resident::stop(&files),
         Cmd::Status => status(&files),
         Cmd::Shell(command) => shell(&files, &command),
