@@ -360,6 +360,11 @@ fn pseudo_terminal_exec_hangup() {
 }
 
 #[test]
+fn abstract_unix_socket_inventory() {
+    check("t_proc_unix", &[]);
+}
+
+#[test]
 fn sockets() {
     check("t_net", &["/data/local/tmp"]);
 }

@@ -1172,7 +1172,7 @@ fn thread_comm(p: i32, tid: i32) -> Option<String> {
     (len > 0).then(|| String::from_utf8_lossy(&n[..len]).into_owned())
 }
 
-const NET_FILES: [&str; 5] = ["dev", "tcp", "tcp6", "udp", "udp6"];
+const NET_FILES: [&str; 6] = ["dev", "tcp", "tcp6", "udp", "udp6", "unix"];
 
 /// Nodes under `/proc/<p>/` (`rest` is the path after it); `thread` is the
 /// tid for `/proc/<p>/task/<tid>/` (and `/proc/<tid>/`).

@@ -47,8 +47,8 @@ mod socket_scm;
 mod traffic;
 pub(super) use link_udp::deliver as deliver_link_udp;
 pub(super) use proc_table::{
-    SocketMetadata, metadata as proc_metadata, socket_identity as proc_socket_identity,
-    table as proc_table,
+    SocketMetadata, UnixMetadata, metadata as proc_metadata,
+    socket_identity as proc_socket_identity, table as proc_table, unix_metadata,
 };
 pub(crate) use socket_inode::install as install_socket_receipt;
 pub(crate) use socket_inode::is_socket as is_socket_inode;
