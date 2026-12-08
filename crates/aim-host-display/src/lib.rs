@@ -39,6 +39,17 @@ use aim_hostcall::display::{
 use aim_hostcall::{HostModule, args_mut, errno, module};
 use wire::Request;
 
+/// The software display clock, in Hz. Physical modes use the host display link.
+pub const DEFAULT_HEADLESS_REFRESH_RATE: u16 = 60;
+
+pub fn parse_headless_refresh_rate(value: &str) -> Result<u16, &'static str> {
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|hz| (1..=1000).contains(hz) && value.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("--refresh-rate needs an integer from 1 to 1000 Hz")
+}
+
 pub static MODULE: HostModule = HostModule {
     id: module::DISPLAY,
     name: "display",

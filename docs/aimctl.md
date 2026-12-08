@@ -9,7 +9,7 @@ pid namespace. Apps are installed, opened and removed by Android's own
 `pm` and `am`, run in the guest.
 
 ```sh
-aimctl start [--windows]      # the guest in the background
+aimctl start                  # the guest in the background
 aimctl status                 # boot state, uptime, CPU, memory, data image
 aimctl shell [COMMAND...]     # a shell in the guest, or one command
 aimctl apps                   # the launcher apps: package and label
@@ -18,8 +18,14 @@ aimctl uninstall PACKAGE      # pm uninstall
 aimctl open PACKAGE           # the app, in its own window in window mode
 aimctl logs [--follow] [LOGCAT OPTION...]
 aimctl stop
-aimctl run [--windows]        # what start runs: the guest in the foreground
+aimctl run                    # what start runs: the guest in the foreground
 ```
+
+Both `start` and `run` open a device window by default. Use `--windows`
+for one window per app, or `--headless` for a 1080×1920 virtual display.
+For example, `aimctl start --headless --refresh-rate 120` requests a
+120 Hz guest vsync clock. The headless rate accepts integers from 1 to
+1000 Hz and defaults to 60 Hz. Both visible modes follow the Mac display.
 
 Every command takes `--data DIR`, the data directory; the default is
 `~/Library/Application Support/aim/data`. Tests and checks use a
@@ -44,8 +50,7 @@ session fallback is not covered by this command-runner correction.
 
 ## The resident guest
 
-`aimctl run` is the guest's keeper: it starts aim-display (a device window
-of 1080×1920, or window mode with `--windows`) and, beside it, guest-init
+`aimctl run` is the guest's keeper: it starts aim-display in the selected mode and, beside it, guest-init
 on the data directory (which waits for the display server's socket before
 anything that connects to it), then in window mode `aim-apps shims
 --watch` (a shim per launcher app, following installs), and stops them when guest-init ends or
