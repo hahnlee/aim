@@ -15,6 +15,7 @@ pub mod egl;
 pub mod external;
 pub mod gl;
 mod hostcall;
+mod program_binary;
 pub mod sync;
 #[rustfmt::skip]
 pub mod thunks;
