@@ -91,6 +91,49 @@ the composer's `linux-run`:
   refresh period the display link's nominal one. Android pixels are backing
   pixels, never points.
 
+## Native H.264 stream on macOS
+
+Pass `--video-stream` to `aimctl start` or `aimctl run` to enable a local
+stream for that guest. A standalone `aim-display` accepts the same flag.
+For a compositor socket named `display`, connect to `display.h264` in the
+same directory. The server appends `.h264`
+to the complete socket path. The endpoint has mode 0600 and checks the
+connecting process's effective user ID. Two connections can overlap during
+a settings change, each with its own encoder.
+
+Send the four bytes `AIMV`, followed by four unsigned 32-bit big-endian
+integers in this order.
+
+| Field | Value |
+|---|---|
+| Version | 1 |
+| Maximum dimension | Longest output edge in pixels. Zero uses the display size. The encoder scales to fit, rounds dimensions down to even pixels (minimum two), and never upscales. |
+| Maximum FPS | Zero accepts every compositor present the encoder can take. A positive value caps submission rate. |
+| Bitrate | H.264 target bits per second. Zero chooses a target from the output area and nominal refresh rate. |
+
+The server replies with the scrcpy v4 video preamble. It sends a zero byte, a
+64-byte NUL-padded device name, the four bytes `h264`, then the big-endian
+32-bit values `0x80000000`, width and height. Each following packet starts
+with a big-endian 64-bit flags/PTS field and a big-endian 32-bit payload size.
+Bit 62 identifies an Annex B SPS/PPS configuration packet. Bit 61 identifies
+a keyframe. Frame timestamps use the Mac's monotonic clock in microseconds.
+A new connection starts with the latest real frame when available. Write the
+single byte `0x11` to request fresh SPS/PPS and an IDR, including on a still
+screen. Close the socket to unsubscribe.
+
+The device window and headless Metal renderer use the same path for a client
+buffer or a complete stack of layers. A subscription adds a render pass to
+the compositor's Metal command buffer at the negotiated resolution. Its
+IOSurface-backed Core Video pool and its encoder-to-socket pipeline each
+have a three-frame limit. VideoToolbox accepts a surface after the GPU has
+finished writing it. A busy encoder or socket can skip new inputs. Each
+subscriber owns its own encoding and writing queues. The server requires
+the macOS 12 or later hardware H.264 encoder in low-latency mode.
+
+Run `cargo test -p aim-host-display --test video -- --nocapture` on a Mac
+with Metal and hardware H.264. The test also uses FFmpeg to decode and check
+the pixels of both composition paths across a settings change and reconnect.
+
 ## Vsync
 
 `CVDisplayLink` on the main display (a display's refresh, not a timer;

@@ -34,7 +34,7 @@ use aim_hostcall::display::{Import, Layer, layer, owner};
 use aim_sync_file::Writer;
 
 use crate::objc::{GlobalBlock, Id, Pool, class, nsstring, release, retain, text};
-use crate::vsync;
+use crate::{video, vsync};
 
 #[link(name = "Metal", kind = "framework")]
 unsafe extern "C" {
@@ -256,9 +256,11 @@ impl Target {
             show,
         }
     }
+}
 
-    fn shows(&self, l: &Layer) -> bool {
-        match self.show {
+impl Show {
+    fn includes(self, l: &Layer) -> bool {
+        match self {
             Show::All => true,
             Show::Task(t) => l.owner == owner::TASK && l.task == t,
             Show::System => l.owner == owner::SYSTEM,
@@ -491,6 +493,10 @@ impl Renderer {
         })
     }
 
+    pub fn device(&self) -> Id {
+        self.device
+    }
+
     /// Map a buffer and wrap it as a texture.
     pub fn import(&self, fd: OwnedFd, i: &Import) -> Result<Texture, String> {
         let (format, bpp) =
@@ -552,9 +558,10 @@ impl Renderer {
         t: Option<&Texture>,
         targets: &[Target],
         fence: Option<&Fence>,
+        video: video::Frames,
     ) -> Option<Frame> {
-        self.render(targets, fence, |commands, drawable, target| {
-            self.encode(commands, drawable, t, target.crop)
+        self.render(targets, fence, video, |commands, texture, crop, _| {
+            self.encode(commands, texture, t, crop)
         })
     }
 
@@ -565,9 +572,10 @@ impl Renderer {
         f: &LayerFrame,
         targets: &[Target],
         fence: Option<&Fence>,
+        video: video::Frames,
     ) -> Option<Frame> {
-        self.render(targets, fence, |commands, drawable, target| {
-            self.encode_layers(commands, drawable, f, target)
+        self.render(targets, fence, video, |commands, texture, crop, show| {
+            self.encode_layers(commands, texture, f, crop, show)
         })
     }
 
@@ -575,7 +583,8 @@ impl Renderer {
         &self,
         targets: &[Target],
         fence: Option<&Fence>,
-        encode: impl Fn(Id, Id, &Target),
+        video: video::Frames,
+        encode: impl Fn(Id, Id, Option<Rect>, Show),
     ) -> Option<Frame> {
         let start = Instant::now();
         let _pool = Pool::new();
@@ -586,8 +595,16 @@ impl Renderer {
             if drawable.is_null() {
                 continue;
             }
-            encode(commands, drawable, target);
+            encode(
+                commands,
+                send!(drawable, c"texture" => Id),
+                target.crop,
+                target.show,
+            );
             drawables.push(drawable);
+        }
+        for frame in video.iter().flatten() {
+            encode(commands, frame.texture, frame.crop, Show::All);
         }
         if let Some(f) = fence {
             if HIDDEN.load(Ordering::Relaxed) {
@@ -606,6 +623,21 @@ impl Renderer {
         }
         send!(commands, c"commit" => ());
         send!(commands, c"waitUntilCompleted" => ());
+        if video.iter().any(Option::is_some) {
+            // The same command buffer samples the guest inputs for the window
+            // and the encoder before the present fence allows their reuse.
+            let rendered = send!(commands, c"status" => usize) == 4; // MTLCommandBufferStatusCompleted
+            if !rendered {
+                let error = send!(commands, c"error" => Id);
+                eprintln!(
+                    "aim-display: video render: {}",
+                    text(send!(error, c"localizedDescription" => Id))
+                );
+            }
+            for frame in video.iter().flatten() {
+                frame.finish(rendered);
+            }
+        }
         if drawables.is_empty() {
             return None;
         }
@@ -617,12 +649,11 @@ impl Renderer {
     }
 
     /// One render pass: `t`'s `crop` (all of it when None), or black, over
-    /// `drawable`.
-    fn encode(&self, commands: Id, drawable: Id, t: Option<&Texture>, crop: Option<[i32; 4]>) {
+    /// the target texture.
+    fn encode(&self, commands: Id, target: Id, t: Option<&Texture>, crop: Option<[i32; 4]>) {
         let pass = send!(class(c"MTLRenderPassDescriptor"), c"renderPassDescriptor" => Id);
         let attachments = send!(pass, c"colorAttachments" => Id);
         let color = send!(attachments, c"objectAtIndexedSubscript:" => Id, usize = 0);
-        let target = send!(drawable, c"texture" => Id);
         send!(color, c"setTexture:" => (), Id = target);
         let load = if t.is_some() {
             MTL_LOAD_ACTION_DONT_CARE
@@ -652,29 +683,31 @@ impl Renderer {
     /// black (a task window) or nothing (a panel). The client target shows
     /// once, where the target's first client-composed layer is, within the
     /// visible regions of its client-composed layers (docs/layers.md).
-    fn encode_layers(&self, commands: Id, drawable: Id, f: &LayerFrame, target: &Target) {
-        let texture = send!(drawable, c"texture" => Id);
+    fn encode_layers(
+        &self,
+        commands: Id,
+        texture: Id,
+        f: &LayerFrame,
+        crop: Option<Rect>,
+        show: Show,
+    ) {
         let size = (
             send!(texture, c"width" => usize) as i32,
             send!(texture, c"height" => usize) as i32,
         );
-        let area = target.crop.unwrap_or([0, 0, size.0, size.1]);
+        let area = crop.unwrap_or([0, 0, size.0, size.1]);
         let pass = send!(class(c"MTLRenderPassDescriptor"), c"renderPassDescriptor" => Id);
         let attachments = send!(pass, c"colorAttachments" => Id);
         let color = send!(attachments, c"objectAtIndexedSubscript:" => Id, usize = 0);
         send!(color, c"setTexture:" => (), Id = texture);
         send!(color, c"setLoadAction:" => (), usize = MTL_LOAD_ACTION_CLEAR);
-        let alpha = if target.show == Show::System {
-            0.0
-        } else {
-            1.0
-        };
+        let alpha = if show == Show::System { 0.0 } else { 1.0 };
         send!(color, c"setClearColor:" => (), MtlClearColor = MtlClearColor([0.0, 0.0, 0.0, alpha]));
         send!(color, c"setStoreAction:" => (), usize = MTL_STORE_ACTION_STORE);
         let encoder = send!(commands, c"renderCommandEncoderWithDescriptor:" => Id, Id = pass);
         let mut client_shown = false;
         for (l, t) in f.layers.iter().zip(&f.textures) {
-            if !target.shows(l) {
+            if !show.includes(l) {
                 continue;
             }
             match l.kind {
@@ -710,7 +743,7 @@ impl Renderer {
                     let regions: Vec<Rect> = f
                         .layers
                         .iter()
-                        .filter(|o| o.kind == layer::CLIENT && target.shows(o))
+                        .filter(|o| o.kind == layer::CLIENT && show.includes(o))
                         .flat_map(|o| f.visible(o).iter().copied())
                         .collect();
                     let (w, h) = (ct.import.width as f32, ct.import.height as f32);

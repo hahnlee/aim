@@ -635,6 +635,7 @@ pub extern "C" fn resign_key(_: Id, _: Sel, _note: Id) {
 /// The devices disappear with the window (hotplug for the guest); a
 /// window host's app closes its tasks.
 pub extern "C" fn will_terminate(_: Id, _: Sel, _note: Id) {
+    crate::video::unlink();
     if let Some(input) = INPUT.get() {
         input.close();
     }

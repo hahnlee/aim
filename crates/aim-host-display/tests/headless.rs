@@ -68,6 +68,10 @@ fn headless_display_has_no_windows_or_native_ui() {
         .unwrap()
         .read_exact(&mut banner)
         .unwrap();
+    assert!(
+        !scratch.join("s.h264").exists(),
+        "unexpected video listener"
+    );
     let link: UnixStream = unixsock::connect(&socket).unwrap().into();
     link.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     request(&link, wire::OP_HELLO, wire::VERSION, 0);

@@ -90,7 +90,7 @@ fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
 /// log, and back once guest-init has laid out the guest.
 pub fn start(
     files: &Files,
-    windows: bool,
+    display: crate::args::DisplayOptions,
     selected: &crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     check_free(files)?;
@@ -104,8 +104,11 @@ pub fn start(
         .arg(&files.data)
         .arg("run")
         .args(selected.arguments());
-    if windows {
+    if display.windows {
         command.arg("--windows");
+    }
+    if display.video_stream {
+        command.arg("--video-stream");
     }
     // SAFETY: setsid is async-signal-safe.
     unsafe {
@@ -162,9 +165,12 @@ fn tail(path: &Path, bytes: u64) -> String {
 /// aim-display's arguments: its socket and capture file in the state
 /// directory, and a phone-sized device window or window mode with the
 /// shims.
-fn display_args(files: &Files, windows: bool) -> Vec<OsString> {
+fn display_args(files: &Files, display: crate::args::DisplayOptions) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--socket".into(), files.display().into()];
-    if windows {
+    if display.video_stream {
+        args.push("--video-stream".into());
+    }
+    if display.windows {
         args.extend(["--mode", "windows"].map(OsString::from));
         // The shims show the guest's notifications.
         args.push("--apps".into());
@@ -286,12 +292,12 @@ fn end(children: &mut [Child], patience: Duration) -> Vec<u32> {
 
 fn start_display(
     files: &Files,
-    windows: bool,
+    display: crate::args::DisplayOptions,
     selected: &crate::inputs::Inputs,
 ) -> Result<Child, String> {
     let _ = fs::remove_file(files.display());
     Command::new(selected.program("aim-display"))
-        .args(display_args(files, windows))
+        .args(display_args(files, display))
         .spawn()
         .map_err(|e| format!("aim-display: {e}"))
 }
@@ -317,7 +323,7 @@ fn display_state(
 /// SIGTERM, SIGINT or SIGHUP stops it.
 pub fn run(
     files: &Files,
-    windows: bool,
+    display: crate::args::DisplayOptions,
     selected: crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
@@ -342,7 +348,7 @@ pub fn run(
     let mut state = State {
         pid: std::process::id(),
         guest: None,
-        windows,
+        windows: display.windows,
         started: now(),
         inputs: selected,
     };
@@ -354,7 +360,7 @@ pub fn run(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("clear cleanup receipt: {error}")),
     }
-    let result = supervise(files, &mut state);
+    let result = supervise(files, &mut state, display);
     let success = matches!(&result, Ok(code) if *code == ExitCode::SUCCESS);
     let detail = match &result {
         Ok(_) => String::new(),
@@ -471,8 +477,12 @@ fn sweep_memfds(inputs: &crate::inputs::Inputs, deadline: Instant) -> Result<(),
     }
 }
 
-fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
-    let mut children = Children(vec![start_display(files, state.windows, &state.inputs)?]);
+fn supervise(
+    files: &Files,
+    state: &mut State,
+    display: crate::args::DisplayOptions,
+) -> Result<ExitCode, String> {
+    let mut children = Children(vec![start_display(files, display, &state.inputs)?]);
     // guest-init prepares the boot while the display server starts, and
     // waits for it before anything that connects to it.
     let mut guest = Command::new(state.inputs.program("guest-init"))
@@ -897,7 +907,7 @@ mod tests {
     fn the_display_server_lives_in_the_state_directory() {
         let files = Files::of(Path::new("/d")).unwrap();
         assert_eq!(
-            strings(&display_args(&files, false)),
+            strings(&display_args(&files, Default::default())),
             [
                 "--socket",
                 "/d.aimctl/display",
@@ -907,8 +917,24 @@ mod tests {
                 "/d.aimctl/capture.bmp"
             ]
         );
+        assert!(
+            strings(&display_args(
+                &files,
+                crate::args::DisplayOptions {
+                    video_stream: true,
+                    ..Default::default()
+                }
+            ))
+            .contains(&"--video-stream")
+        );
         assert_eq!(
-            strings(&display_args(&files, true)),
+            strings(&display_args(
+                &files,
+                crate::args::DisplayOptions {
+                    windows: true,
+                    ..Default::default()
+                }
+            )),
             [
                 "--socket",
                 "/d.aimctl/display",
