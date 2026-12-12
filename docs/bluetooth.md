@@ -183,6 +183,11 @@ and keep the executable at the same path. macOS still owns the decision.
 An ad hoc signature can change with every build, and running copies in
 different temporary directories can create separate permission requests.
 
+On 2026-12-12, the first signed boot completed while the prompt was
+pending. After approval, a rebuilt runner at the same path with a new
+code hash and the same designated requirement received the saved grant
+in 4 ms without a new prompt. Settings cold-started on both boots.
+
 ## The stack's needs from the syscall layer
 
 The Bluetooth stack is `libbluetooth_jni.so`, loaded by the Bluetooth app,
