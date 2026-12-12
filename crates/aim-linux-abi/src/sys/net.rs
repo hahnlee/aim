@@ -3128,12 +3128,11 @@ fn recv(
     // queue is empty, where Darwin's receive waits; a non-blocking one
     // fails with EAGAIN as Darwin's does (`__skb_wait_for_more_packets`,
     // `__unix_dgram_recvmsg`).
-    let waits = flags & L_MSG_DONTWAIT == 0
-        // SAFETY: F_GETFL on the socket.
-        && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0;
     if shut
-        && waits
         && socket.as_ref().is_some_and(|s| s.ty == SockType::Dgram)
+        && flags & L_MSG_DONTWAIT == 0
+        // SAFETY: F_GETFL on the pinned socket.
+        && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0
         && socket_info(input.fd()).is_some_and(|info| {
             u32::from_ne_bytes(info[SBI_CC..SBI_CC + 4].try_into().unwrap()) == 0
         })
@@ -3240,10 +3239,11 @@ fn receive(
         }
         SockType::Dgram => {
             let mut hdr = [0u8; FRAME];
-            let mut v = vec![libc::iovec {
+            let mut v = Vec::with_capacity(1 + iov.len());
+            v.push(libc::iovec {
                 iov_base: hdr.as_mut_ptr().cast(),
                 iov_len: FRAME,
-            }];
+            });
             v.extend_from_slice(iov);
             let (n, f, cl, name) = recvmsg_host(fd, &mut v, &mut hctrl, want_name, hflags)?;
             hctrl.truncate(cl);

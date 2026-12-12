@@ -9648,12 +9648,21 @@ SO_PASSCRED, a 128-byte writev across five vectors took 1.74 µs versus
 2.59 µs on 355ae542e (median batch average). Including recvmsg and payload
 and credential checks, the times were 3.49 versus 4.72 µs.
 
-Six interleaved warm boots per build showed no overall gain. Median time
-from guest-init to sys.boot_completed was 2.724 s versus 2.707 s, with
-8.326 versus 8.282 estimated CPU seconds in the guest-init process tree.
-Settings cold-started on all twelve boots. Both builds reported liblog
-drops, and two runs with the faster sender logged fewer SettingsState
-errors (#3108).
+The sender change alone showed no overall boot gain. The receive path
+now checks O_NONBLOCK only for a receive-shut datagram socket and reserves
+space for the frame and payload vectors together. In a guest AF_UNIX
+socket-pair test with a concurrent reader, 12 bursts of 30,000 nonblocking
+128-byte writes had 17,442 failures on 718bc9aea and none with the receive
+change. All accepted records arrived in order with intact credentials.
+With the reader paused, both builds accepted 1,331 records before blocking
+further progress.
+
+In six interleaved warm boots per build, median guest-init to
+sys.boot_completed was 2.712 s versus 2.757 s on 718bc9aea. Estimated
+guest-init tree CPU time was 8.349 versus 8.484 seconds. Settings launched
+on all twelve boots. The boot times overlap, and liblog still reported
+drops after boot_progress_enable_screen on three of six runs with the
+receive change (#3108).
 
 ## Debugging
 

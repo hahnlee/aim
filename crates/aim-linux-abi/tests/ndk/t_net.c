@@ -207,6 +207,15 @@ static void dgram_credentials(void) {
   CHECK(send(w, "x", 1, 0) == 1);
   m.msg_controllen = sizeof ctl;
   CHECK(recvmsg(r, &m, 0) == 1 && m.msg_controllen == 0);
+  // A bound, unconnected receiver drains queued data before shutdown EOF.
+  CHECK(send(w, "y", 1, 0) == 1);
+  CHECK(shutdown(r, SHUT_RD) == 0);
+  CHECK(recv(r, buf, sizeof buf, 0) == 1 && buf[0] == 'y');
+  CHECK(recv(r, buf, sizeof buf, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  CHECK(fcntl(r, F_SETFL, O_NONBLOCK) == 0);
+  CHECK(recv(r, buf, sizeof buf, 0) == -1 && errno == EAGAIN);
+  CHECK(fcntl(r, F_SETFL, 0) == 0);
+  CHECK(recv(r, buf, sizeof buf, 0) == 0);
   close(w);
   close(r);
   unlink(a.sun_path);
