@@ -8,9 +8,9 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-12
 
 All eight repeat boots verified odsign, loaded BPF and launched Settings.
-Passing the existing [translation cache](boot-status/timeline.md#service-launch)
-to services reduced median guest-init time to boot completion from
-2.740 to 2.614 s. Other phases varied, so the gain is uncertain.
+With [indexed mount lookup and incremental paths](boot-status/timeline.md#path-lookup),
+median aimctl start to boot completion fell from 2.751 to 2.636 s.
+CPU in the first five seconds increased by 4%.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`

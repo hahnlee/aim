@@ -142,6 +142,34 @@ Guest-init trace start to completion fell from 2.740 to 2.614 s, faster
 in all four pairs (median paired difference −44 ms). Attachment and
 post-zygote timing also varied. The cache alone cannot explain the gap.
 
+## Path lookup
+
+On 2026-12-12, four pairs compared aca599939 with a build that groups
+visible mounts by first component and keeps the path prefix during a walk.
+Each build ran first twice on the same disposable data with native logd.
+All four pairs improved elapsed time. Median aimctl start to boot completion
+fell from 2.751 to 2.636 s. The event log showed Zygote preload at 292
+versus 288 ms, system_run to ams_ready at 727 versus 661.5 ms, including
+PackageManager at 251 versus 221 ms. Most of the latter change came
+from scanning system packages (175 versus 147.5 ms).
+
+After Settings launched, three batches of 3,000 lookups per boot measured
+guest process CPU. The median of per-boot medians fell from 18.1 to 9.8 ms
+for stat of /system/etc/permissions/platform.xml, 31.6 to 21.9 ms for
+fstatat from /system/etc through permissions/../permissions, and 20.4 to
+11.8 ms for a missing file in the same directory.
+
+Host samples every 25 ms estimated guest-init tree CPU at 7.898 versus
+7.818 s to boot completion. At five seconds from guest-init start the
+medians were 29.354 versus 30.518 s, higher in each pair. The first
+1.5 s after completion consumed 14.166 versus 14.268 s of CPU.
+
+Two additional pairs sampled for nine seconds and deferred Settings
+until sampling ended. CPU in the five seconds after boot completion
+fell from 42.894 to 41.126 s and from 36.228 to 34.886 s. Both pairs
+still used more CPU in the first five seconds from guest-init start.
+The earlier boot shifts the sampling window relative to app startup.
+
 ## Log reception
 
 In one instrumented boot, 16,003 of the first 16,384 guest syscalls on
