@@ -9617,10 +9617,18 @@ images (netbpfload execs uprobestatsbpfload, then the platform bpfloader);
 netbpfload re-reads its ELF objects through stdio with 189,000 `lseek`
 and 95,000 4 KiB `read` calls. While a process has one thread and no other
 descriptor refers to a read-only file's description, the layer holds its
-offset. Repeated `lseek` updates it in place. A single buffer uses
-`pread` and multiple buffers use `preadv`. Other syscalls and host calls
-first give the offset back (#3033). On the M6, 100,000 pairs of seeks
-followed by a 4 KiB read per pair took 40.5 ms (was 44.0 ms). The
+offset. Repeated `SEEK_SET` and `SEEK_CUR` calls
+that yield a valid held position update it under the offset lock without
+pinning the host descriptor again. A single buffer uses `pread` and multiple
+buffers use `preadv`. Other syscalls and host calls first give the offset
+back (#3033). On the M6, 100,000 pairs of seeks followed by a 4 KiB read
+per pair took 38.0 ms (was 40.6 ms). In eight interleaved repeat-boot pairs
+on one disposable image (original SystemServer, headless, 2026-12-12),
+median bpfloader wait went from 147.1 to 142.5 ms, with five pairs faster.
+Boot completion medians were 2.699 and 2.676 s. Both measures varied
+widely, so a boot speedup remains uncertain. All 16 boots loaded BPF,
+verified odsign and launched Settings (15 cold, one warm).
+The
 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own
 inode, instead of a hard link to its object: a clone of the object's

@@ -90,6 +90,28 @@ pub fn forget(fd: i32) {
     }
 }
 
+fn target(current: i64, offset: i64, whence: i32) -> Option<i64> {
+    match whence {
+        libc::SEEK_SET => Some(offset),
+        libc::SEEK_CUR => current.checked_add(offset),
+        _ => None,
+    }
+    .filter(|position| *position >= 0)
+}
+
+/// A held position belongs to the sole guest thread. Replacing or closing
+/// its fd first removes the entry under the same lock. Updating the number
+/// needs no host descriptor, so only the fallback needs to pin one.
+pub fn seek_held(fd: i32, offset: i64, whence: i32) -> Option<i64> {
+    if !held() {
+        return None;
+    }
+    let mut offsets = OFFSETS.lock().unwrap();
+    let (_, current) = offsets.iter_mut().find(|(known, _)| *known == fd)?;
+    *current = target(*current, offset, whence)?;
+    Some(*current)
+}
+
 /// `lseek` of `fd`, a plain read-only regular file, when the layer holds or
 /// can take its offset; None leaves the seek to the host.
 pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
@@ -113,13 +135,8 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
             }
         },
     };
-    let target = match whence {
-        libc::SEEK_SET if offset >= 0 => offset,
-        libc::SEEK_CUR => match current.checked_add(offset) {
-            Some(target) if target >= 0 => target,
-            _ => return Some(host_seek(&mut offsets, fd, current, offset, whence)),
-        },
-        _ => return Some(host_seek(&mut offsets, fd, current, offset, whence)),
+    let Some(target) = target(current, offset, whence) else {
+        return Some(host_seek(&mut offsets, fd, current, offset, whence));
     };
     if let Some(i) = position {
         offsets[i].1 = target;
