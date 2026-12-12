@@ -99,15 +99,18 @@ offset. Repeated `SEEK_SET` and `SEEK_CUR` calls
 that yield a valid held position update it under the offset lock without
 pinning the host descriptor again. A single buffer uses `pread` and multiple
 buffers use `preadv`. Other syscalls and host calls first give the offset
-back (#3033). On the M6, 100,000 pairs of seeks followed by a 4 KiB read
-per pair took 38.0 ms (was 40.6 ms). In eight interleaved repeat-boot pairs
-on one disposable image (original SystemServer, headless, 2026-12-12),
-median bpfloader wait went from 147.1 to 142.5 ms, with five pairs faster.
-Boot completion medians were 2.699 and 2.676 s. Both measures varied
-widely, so a boot speedup remains uncertain. All 16 boots loaded BPF,
-verified odsign and launched Settings (15 cold, one warm).
-The
-144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
+back (#3033). On the M6, skipping a second pin for seeks reduced
+100,000 seek pairs with a 4 KiB read each from 40.6 to 38.0 ms.
+
+Extending this to reads reduced the same benchmark from 39.8 to 37.4 ms
+but did not improve boot. In ten interleaved pairs on one disposable
+image with Android logd (2026-12-12), median bpfloader wait went from
+137.1 to 140.3 ms, guest-init to zygote from 0.986 to 1.000 s and aimctl
+to boot completion from 2.637 to 2.685 s. The experiment was faster in four pairs
+on elapsed time. All 20 boots verified odsign, loaded BPF and launched
+Settings. Reads still pin the descriptor.
+
+The 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own
 inode, instead of a hard link to its object: a clone of the object's
 template, which names it in a host attribute the guest cannot set, made
