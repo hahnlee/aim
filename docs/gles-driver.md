@@ -3,9 +3,10 @@
 The derived image's GPU driver is `/vendor/lib64/egl/libGLES_aim.so`, a
 guest ELF library that the original `/system/lib64/libEGL.so` loads like any
 device's driver. Every EGL and OpenGL ES entry point in it is a thunk that
-makes one host call; the host calls the same entry point of ANGLE (OpenGL ES
-over Metal). Guest pointers are host pointers, so arguments pass through
-untouched, the way Wine's `opengl32` reaches the host's GL.
+makes one host call. Standard boots forward supported calls through
+the [renderer proxy](../tools/gpu-study/README.md) to ANGLE in a separate
+process so forked children can compile shaders. The direct backend described
+below runs ANGLE in process and can pass guest pointers unchanged.
 
 | Piece | Where |
 | --- | --- |

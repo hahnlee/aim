@@ -38,6 +38,7 @@ pub fn declare(mut built: Vec<Node>) -> Result<Vec<Node>, String> {
         art::node(),
         boot_image::node(),
         angle::node(),
+        angle::daemon(),
         moltenvk::node(),
         system_server::node(),
         device_services::node(),
@@ -67,6 +68,11 @@ pub fn run(node: &Node, ctx: &Ctx, log: &mut Log) -> Result<Vec<PathBuf>, String
         }
         Action::BootImage => boot_image::run(ctx, log)?,
         Action::Angle => angle::run(log)?,
+        Action::GpuDaemon => log.run(
+            std::process::Command::new("sh")
+                .arg(repo("tools/gpu-study/build.sh"))
+                .arg("--boot"),
+        )?,
         Action::MoltenVk => moltenvk::run(log)?,
         Action::SystemServer => system_server::run(log)?,
         Action::ProductProperties => product_properties::run(log)?,
@@ -124,6 +130,7 @@ pub fn clean(node: &Node) -> Result<(), String> {
         Action::BootImage => vec![aim_paths::boot_image()],
         // The build tree of a checkout other checkouts may share.
         Action::Angle => Vec::new(),
+        Action::GpuDaemon => vec![aim_paths::gpu_daemon()],
         Action::MoltenVk => vec![aim_paths::moltenvk()],
         Action::SystemServer => vec![system_server::out()],
         Action::ProductProperties => node.outputs.clone(),

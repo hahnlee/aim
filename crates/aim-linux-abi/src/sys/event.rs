@@ -469,7 +469,7 @@ fn watch_clock() {
     if *watching {
         return;
     }
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     if super::fork::native::enabled()
         && let Some(dir) = super::cred::by_pid_dir()
     {
@@ -531,10 +531,10 @@ fn clock_notifications() -> Result<i32, u32> {
 // libnotify can refuse registration in a fork child. The namespace
 // watcher has its own fresh runtime. One write wakes every subscriber,
 // including processes that forked before a timer was armed.
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 const CLOCK_CHANGE: &str = "clock-change";
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn relay_clock(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     let fd = clock_notifications()
@@ -559,7 +559,7 @@ pub(super) fn relay_clock(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 fn follow_clock(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let file =
@@ -984,7 +984,7 @@ mod clock_set_tests {
         super::read(fd as i32, &mut n as *mut u64 as u64, 8).unwrap()
     }
 
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     #[test]
     fn relay_write_cancels_realtime_timer() {
         if fdtab::isolated_kernel_test(

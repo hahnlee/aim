@@ -973,7 +973,7 @@ fn fork_latency_with_a_large_address_space() {
     );
 }
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 #[test]
 fn native_fork_study() {
     let Some(root) = root() else { return };
@@ -994,7 +994,7 @@ fn native_fork_study() {
     assert!(
         fallback.status.success()
             && String::from_utf8_lossy(&fallback.stdout).contains("ok fork_memory")
-            && !String::from_utf8_lossy(&fallback.stderr).contains("[native-fork-study] ready")
+            && !String::from_utf8_lossy(&fallback.stderr).contains("[native-fork] ready")
     );
 
     for case in [
@@ -1019,7 +1019,7 @@ fn native_fork_study() {
         assert!(
             out.status.success()
                 && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {case}\n"))
-                && log.contains("[native-fork-study] ready pid="),
+                && log.contains("[native-fork] ready pid="),
             "{case}: {log}"
         );
     }
@@ -1036,7 +1036,7 @@ fn native_fork_study() {
     );
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success() && log.matches("[native-fork-study] ready pid=").count() == 20,
+        out.status.success() && log.matches("[native-fork] ready pid=").count() == 20,
         "{log}"
     );
     eprintln!("{}", String::from_utf8_lossy(&out.stdout));

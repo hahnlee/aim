@@ -302,7 +302,7 @@ pub fn start() {
     if crate::sys::cred::by_pid_dir().is_none() {
         return;
     }
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     if crate::sys::fork::native::enabled() {
         crate::sys::signal::watch_agent();
         return;

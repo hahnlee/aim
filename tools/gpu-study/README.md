@@ -1,15 +1,18 @@
-# Persistent Metal renderer experiment
+# Persistent Metal renderer
+
+Standard boots use the renderer with eligible [native forks](../../docs/fork.md#android-zygote-study). Guest-init owns the daemon and its private socket.
+The standalone comparison below uses spawn on both paths.
 
 This macOS arm64 experiment runs the Android graphics test through two
 backends. The control runs ANGLE in process. The other
 uses the same guest executable, original Android EGL loader, vendor thunks,
 host-call ABI and spawned guest fork, with a test library selected by
 `linux-run --gpu`. It sends commands over a private Unix socket to one
-long-lived ANGLE process. No boot defaults, APKs or image files change.
+long-lived ANGLE process. The comparison leaves APKs and image files unchanged.
 
 ## Performance decision at b6ecf6c04
 
-Keep the daemon experimental. Four graphics test runs gave median times
+At that revision the daemon remained experimental. Four graphics test runs gave median times
 of 62.42 ms directly and 24.70 ms remotely to the first pixel, and 0.772
 and 0.422 ms for 1080p readback. Fenced frames took 44.69 and 51.67 µs,
 and window frames took 203.95 and 229.10 µs respectively.

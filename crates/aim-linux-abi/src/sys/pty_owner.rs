@@ -430,7 +430,7 @@ struct Owner {
     _child: Option<std::process::Child>,
 }
 static OWNER: std::sync::OnceLock<Result<Owner, Errno>> = std::sync::OnceLock::new();
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn connected() -> bool {
     OWNER.get().is_some()
 }

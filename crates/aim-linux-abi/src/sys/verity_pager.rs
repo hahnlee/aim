@@ -620,9 +620,9 @@ static LIFECYCLE: Mutex<()> = Mutex::new(());
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 // A contested std RwLock can park on a dispatch semaphore that
 // traps in the fork child. parking_lot uses pthreads on Darwin.
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 use parking_lot as epoch_lock;
-#[cfg(not(feature = "native-fork-study"))]
+#[cfg(not(feature = "native-fork"))]
 use std::sync as epoch_lock;
 static VM_EPOCH: epoch_lock::RwLock<()> = epoch_lock::RwLock::new(());
 static MEMBERSHIPS: Mutex<std::collections::BTreeSet<[u8; 36]>> =
@@ -681,21 +681,21 @@ pub fn reconcile_memberships() -> io::Result<()> {
 }
 
 fn epoch_read() -> epoch_lock::RwLockReadGuard<'static, ()> {
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     {
         VM_EPOCH.read()
     }
-    #[cfg(not(feature = "native-fork-study"))]
+    #[cfg(not(feature = "native-fork"))]
     {
         VM_EPOCH.read().unwrap()
     }
 }
 fn epoch_write() -> epoch_lock::RwLockWriteGuard<'static, ()> {
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     {
         VM_EPOCH.write()
     }
-    #[cfg(not(feature = "native-fork-study"))]
+    #[cfg(not(feature = "native-fork"))]
     {
         VM_EPOCH.write().unwrap()
     }

@@ -38,7 +38,9 @@ linux-run [--cache <dir>] --root <image> --path-map <runtime>/path-map \
   the domain from the executable's file context; guest-init does not yet,
   and the layer reports `u:r:init:s0`.
 - `--gpu`, `--vulkan` and `--display` are host devices every service may
-  use, given to guest-init with the same options: the host's ANGLE behind
+  use. Guest-init converts `--gpu-daemon DIR` to a private `--gpu` client
+  directory after the daemon reports readiness. An explicit `--gpu DIR`
+  instead passes through directly. The devices are ANGLE behind
   the GLES driver (`docs/gles-driver.md`), MoltenVK behind the Vulkan
   driver (`docs/vulkan-driver.md`) and the display server behind the
   composer (`docs/composer.md`).

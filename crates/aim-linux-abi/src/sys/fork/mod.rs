@@ -1,11 +1,10 @@
 //! fork and vfork: `clone` without CLONE_VM, and CLONE_VFORK.
 //!
-//! A guest process is a Darwin process, and a guest fork makes a new one
-//! by spawning a fresh `linux-run` that takes over a copy-on-write snapshot
-//! of the guest memory and the layer's state ([`spawn`], [`state`];
-//! `docs/fork.md`). The default avoids Darwin `fork()`: its child cannot reach
-//! XPC services, which Metal's shader compiler is. The child resumes the
-//! forking thread's registers with 0 in x0, as its main thread
+//! With the renderer daemon, eligible single-threaded callers use Darwin
+//! fork. Otherwise a fresh linux-run takes over a copy-on-write snapshot
+//! of guest memory and runtime state ([`spawn`], [`state`], docs/fork.md).
+//! Direct Metal needs spawn for access to XPC shader compilation.
+//! The child resumes the forking thread's registers with 0 in x0, as its main thread
 //! ([`child_started`] applies the clone flags there).
 //!
 //! `vfork` (CLONE_VM | CLONE_VFORK) is a fork whose parent waits until the
@@ -17,7 +16,7 @@
 //! a file table, so the child's is a copy, and what either side opens or
 //! closes afterwards stays its own (#595).
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(crate) mod native;
 pub(crate) mod spawn;
 pub(crate) mod state;
@@ -242,7 +241,7 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
         // SAFETY: trivial.
         thread_of: own_files_thread.then(|| unsafe { libc::getpid() }),
     };
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     if native::eligible(r.flags, &setup) {
         return native::fork(ctx, &setup).map_or_else(|e| e, i64::from);
     }

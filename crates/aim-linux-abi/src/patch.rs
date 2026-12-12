@@ -271,7 +271,7 @@ pub(crate) fn exec_reset() {
     }
 }
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(crate) fn realias_after_fork() -> Result<(), i32> {
     // Darwin copies the two views independently. New stubs written in
     // the child must be visible at their inherited executable addresses.

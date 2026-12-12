@@ -454,7 +454,7 @@ fn open_entry_checked(
     Ok((f, stat.st_size as usize))
 }
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn reopen_fork_entry() -> Result<(), i32> {
     let dir = BY_PID.get().ok_or(crate::errno::ENOENT)?;
     // SAFETY: the parent published this process's own entry.

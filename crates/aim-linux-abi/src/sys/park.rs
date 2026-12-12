@@ -145,29 +145,29 @@ fn new_timer_kq() -> Option<i32> {
     // Out of the guest's way and out of /proc/self/fd. If the guest closes
     // it anyway, arming fails with EBADF and a new one is made.
     let kq = super::fdtab::hide(kq);
-    #[cfg_attr(not(feature = "native-fork-study"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "native-fork"), allow(unused_variables))]
     let worker = std::thread::Builder::new()
         .name("linux-abi-timers".into())
         .spawn(move || timer_loop(kq))
         .ok()?;
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     {
         *WORKER.lock().unwrap() = Some(worker);
     }
     Some(kq)
 }
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn worker_count() -> i32 {
     WORKER.lock().unwrap().is_some() as i32
 }
 
 // Only the caller remains and no POSIX timer or timerfd needs this queue.
 // Both processes create a fresh queue on the next timed wait.
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn retire_idle_worker() -> Result<(), i32> {
     let mut slot = TIMER_KQ.lock().unwrap();
     let kq = *slot;
@@ -311,7 +311,7 @@ fn timer_loop(kq: i32) {
             return;
         }
         for ev in &evs[..n as usize] {
-            #[cfg(feature = "native-fork-study")]
+            #[cfg(feature = "native-fork")]
             if ev.ident == 0 {
                 return;
             }

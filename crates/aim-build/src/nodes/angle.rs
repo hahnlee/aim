@@ -41,6 +41,44 @@ pub fn node() -> Node {
     }
 }
 
+pub fn daemon() -> Node {
+    let out = aim_paths::gpu_daemon();
+    let mut inputs = vec![repo("Cargo.toml"), repo("Cargo.lock")];
+    for dir in [
+        "tools/gpu-study",
+        "crates/aim-host-gpu",
+        "crates/aim-hostcall",
+        "crates/aim-sync-file",
+        "crates/aim-paths",
+    ] {
+        inputs.extend(
+            super::files(dir)
+                .into_iter()
+                .filter(|p| !p.components().any(|c| c.as_os_str() == "__pycache__")),
+        );
+    }
+    Node {
+        name: "gpu-daemon".into(),
+        deps: vec![crate::graph::Dep::on("angle")],
+        inputs,
+        outputs: vec![
+            out.join("daemon"),
+            out.join("libEGL.dylib"),
+            out.join("angle/libEGL.dylib"),
+            out.join("angle/libGLESv2.dylib"),
+            out.join("angle/lib_angle_libperfetto.dylib"),
+            out.join("angle/libc++_chrome.dylib"),
+            out.join("angle/libchrome_zlib.dylib"),
+            out.join("angle/libthird_party_abseil-cpp_absl.dylib"),
+            out.join("angle/libthird_party_protobuf_protobuf_full_and_lite_library.dylib"),
+        ],
+        tools: vec![Tool::Python, Tool::Ninja, Tool::Rustc],
+        recipe: 1,
+        action: Action::GpuDaemon,
+        boot: true,
+    }
+}
+
 fn git(log: &mut Log, dir: &Path, args: &[&str]) -> Result<String, String> {
     log.output(Command::new("git").arg("-C").arg(dir).args(args))
 }

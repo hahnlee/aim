@@ -618,7 +618,11 @@ fn first_boot_owned(
                 .arg(config.output.join("inputs"));
             command
         }
-        None => boot::guest_init(ctx, dir, &display_dir.0.join("display")),
+        None => {
+            let mut command = boot::guest_init_base(ctx, dir, &display_dir.0.join("display"));
+            command.arg("--gpu").arg(aim_paths::angle());
+            command
+        }
     };
     if native_package {
         command

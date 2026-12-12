@@ -82,7 +82,7 @@ const _: () = assert!(TABLE as u64 <= STRINGS && STRINGS % PAGE == 0);
 /// This process's table, mapped from its record.
 static OWN: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn restore_native_record(reader: &mut super::fork_state::Reader) -> Result<(), i32> {
     let old = OWN.load(Acquire);
     MAPPED[1].store(0, Relaxed);

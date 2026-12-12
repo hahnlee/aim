@@ -495,7 +495,7 @@ pub fn register_current(ctx: *mut GuestContext, stacks: HostStacks) {
     }
 }
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn rebind_fork_child(ctx: &mut GuestContext) {
     let stacks = current().unwrap().stacks.lock().unwrap().take().unwrap();
     with_table_mut(|t| t.clear());

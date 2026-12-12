@@ -5,7 +5,7 @@ fork without exec all the time; zygote does it for every app. This page
 describes how the syscall layer (`crates/aim-linux-abi/src/sys/fork/`)
 makes such a fork on Darwin.
 
-## Why the default uses spawn
+## Why direct Metal needs spawn
 
 A child of Darwin `fork()` that does not exec cannot reach XPC services:
 launchd refuses its lookups ("Connection init failed at lookup with error 3
@@ -23,15 +23,15 @@ such a domain.
 
 Earlier Darwin fork builds also held the layer's locks across fork,
 used `__objc_fork_ok`, re-aliased the stub islands and waited for exiting
-threads. The default spawn path starts with fresh host runtime state.
+threads. The spawn path starts with fresh host runtime state.
 
-### Scope of the daemon experiment
+### Moving Metal out of the child
 
 The [GPU study](../tools/gpu-study/README.md#independent-sessions-after-native-fork)
 moves GLES compilation and EGL autorelease pools to a separate process.
 In a disposable Settings boot with the proxy, `vmmap` showed no
 `Metal.framework` in zygote64, system_server, SurfaceFlinger or Settings.
-The latter three mapped the proxy. The guest still used spawned children.
+The latter three mapped the proxy. That early run used spawned children.
 Vulkan forwards guest pointers to MoltenVK in process and was not exercised.
 
 A separate single-threaded diagnostic forked without exec against the live
@@ -50,8 +50,8 @@ GPU connection covers none of those invariants.
 
 ### Standalone native fork study
 
-The [experimental runner](../crates/aim-linux-abi/src/sys/fork/native.rs)
-requires both the Cargo feature and the CLI option `--native-fork-study`.
+The [standalone test](../crates/aim-linux-abi/src/sys/fork/native.rs)
+requires the default `native-fork` feature and the CLI option `--native-fork-study`.
 Use only disposable standalone test roots. The option rejects boot path
 maps, external process tables, Binder and graphics configuration. The
 study covers ordinary SIGCHLD forks with one guest thread and no active
@@ -69,7 +69,7 @@ routers. The integration test checks the native acknowledgements as well
 as the guest results and exercises the timerfd fallback.
 
 ```sh
-cargo test --release --locked -p aim-linux-abi --features native-fork-study \
+cargo test --release --locked -p aim-linux-abi \
   --test process -- native_fork_study --test-threads=1 --nocapture
 ```
 
@@ -82,30 +82,24 @@ launches acknowledged readiness. This measures neither ART nor app launch.
 
 ### Android zygote study
 
-The default remains spawn. With the `native-fork-study` Cargo feature,
-`--native-fork-boot-study` opts a guest into Darwin fork with a path map,
-Binder and a GPU directory. Use only the [GPU proxy and disposable
-image setup](../tools/gpu-study/README.md#settings-through-the-daemon).
-The runner checks the arguments, not the contents of the GPU directory.
-Build `linux-run` with the feature, keep it alongside the usual helpers,
-and pass the option to guest launches with `--gpu`. Leave internal
-invocations such as `--pidns-watch` unchanged, using the same build.
-The option propagates to spawned children. For the control omit it.
-For example, in a private runtime directory use this `linux-run` wrapper
-with the signed study executable installed as its sibling `linux-run-study`.
-Use an absolute wrapper path because guest services have a guest PATH.
+Standard boots (`cargo aim boot`, `aimctl start`) use native fork when
+eligible. Guest-init starts one GPU daemon, waits for readiness and passes
+a private client directory to services. The runner requires a path map,
+Binder, a Unix socket and the proxy library layout. The daemon owns Metal
+and exits when guest-init closes its control pipe after service teardown.
 
-```sh
-#!/bin/sh
-runner=${0%/*}/linux-run-study
-for arg in "$@"; do
-    case "$arg" in
-        --gpu) exec "$runner" --native-fork-boot-study "$@" ;;
-        --) break ;;
-    esac
-done
-exec "$runner" "$@"
-```
+For a spawn control with the same renderer, pass `--spawn-only` to
+`linux-run`. The option follows spawned children. To use direct ANGLE
+and spawn together, pass `--gpu DIR` to guest-init instead of
+`--gpu-daemon DIR`. The userdata template uses direct ANGLE.
+Building aim-linux-abi with `--no-default-features` removes native fork.
+
+Three consecutive disposable headless boots with the default renderer
+reached `sys.boot_completed` in 3.05–3.38 s. In each, system_server and
+Settings, Clock, Contacts and Calendar acknowledged the same zygote
+parent. All twelve app launches submitted frames. Each boot also logged
+the known [libc fault](https://github.com/hahnlee/aim/issues/2647).
+These checks cover the matching image driver and the tested apps only.
 
 Eligibility depends on live state. Multiple guest threads, active host
 modules, a cached PTY owner, open Binder or timer descriptors, POSIX
@@ -118,13 +112,13 @@ reconnects Binder, discards inherited Mach names for shared property
 files, reattaches to the lock owner and restores cgroup membership.
 The signal router handles process-agent requests because dispatch
 sources do not survive fork. The namespace watcher relays clock changes
-to absolute realtime timers. The study uses a pthread-backed VM epoch
+to absolute realtime timers. The runtime uses a pthread-backed VM epoch
 lock because a contended dispatch semaphore trapped in system_server.
 
 Three serial pairs used the same release binary, GPU daemon and clones
 of one data seed, in fork/spawn, spawn/fork, fork/spawn order. Each boot
 ran five cold Settings launches with `am start -S -W` two seconds apart,
-then two opposite 350 ms swipes. Match each `[native-fork-study] ready`
+then two opposite 350 ms swipes. Match each `[native-fork] ready`
 parent and child in the zygote log to the boot property writer and app
 PIDs, then check the daemon's presents per PID. All three system_server
 and 15 Settings PIDs were direct native children of their boot's zygote,
@@ -147,7 +141,7 @@ processes. At 12 s the medians were 64.2 and 76.7 core-s respectively.
 Background work varied even without launches. These runs cannot
 establish a CPU saving or a reliable boot improvement.
 
-Keep the experiment opt-in. A different native child faulted once in
+Before draining pooled proc snapshots, a native child faulted once in
 [libselinux](https://github.com/hahnlee/aim/issues/3126). Both modes
 also showed [MediaProvider faults](https://github.com/hahnlee/aim/issues/2647)
 and [framework faults](https://github.com/hahnlee/aim/issues/3125)
@@ -157,7 +151,7 @@ reports to shutdown. An idle native control also logged a
 before shutdown. Settings coverage does not establish compatibility
 with other apps, Vulkan or arbitrary host frameworks.
 
-## How a fork is made
+## How spawned fork works
 
 The design is the one Cygwin uses on Windows. The parent spawns a fresh
 `linux-run`, and the new process becomes a copy of the parent.

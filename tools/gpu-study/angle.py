@@ -1,5 +1,6 @@
 """Build an isolated Metal backend using the pinned ANGLE build's Ninja commands."""
 import json
+import sys
 from pathlib import Path
 import shlex
 import shutil
@@ -8,7 +9,7 @@ import subprocess
 here = Path(__file__).resolve().parent
 root = here.parents[1]
 build = root / "_build/angle-source/out/AimRelease"
-out = root / "target/aim/gpu-study/angle"
+out = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else root / "target/aim/gpu-study/angle"
 out.mkdir(exist_ok=True, parents=True)
 metal = build.parents[1] / "src/libANGLE/renderer/metal"
 sources = [metal / "mtl_command_buffer.mm", metal / "ShaderMtl.mm", metal.parents[1] / "Shader.cpp"]

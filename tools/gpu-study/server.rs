@@ -1,4 +1,4 @@
-// One worker per calling thread of a trusted test process. Only typed session-local
+// One worker per calling thread of a client process. Only typed session-local
 // indices and copied data cross the socket. ANGLE pointers stay here.
 mod descriptor;
 use std::{
@@ -722,36 +722,64 @@ fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let path = std::env::args_os().nth(1).unwrap();
-    aim_host_gpu::set_library_dir(&aim_paths::out().join("gpu-study/angle"));
+    let angle = std::env::current_exe()?.with_file_name("angle");
+    let angle = if angle.is_dir() {
+        angle
+    } else {
+        aim_paths::out().join("gpu-study/angle")
+    };
+    aim_host_gpu::set_library_dir(&angle);
     renderer::initialize().map_err(|e| io::Error::other(format!("ANGLE load failed {e}")))?;
     let socket = UnixListener::bind(&path)?;
     println!("ready");
-    // The controller closes stdin after all clients have exited.
-    // Wake accept and join every session so a failed worker fails the test.
-    let stop = std::thread::spawn(move || {
-        let mut byte = [0];
-        io::stdin().read(&mut byte)?;
-        let mut wake = UnixStream::connect(path)?;
-        wake.write_all(&[0])?;
-        wake.read_exact(&mut byte)
+    // Only the controller owns shutdown. A disconnected client must not
+    // stall accept or end other processes' rendering sessions.
+    let mut fds = [0, socket.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
     });
-    let mut workers = vec![];
-    for stream in socket.incoming() {
-        let mut stream = stream?;
-        let timeout = Some(std::time::Duration::from_secs(15));
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
-        let mut first = [0];
-        stream.read_exact(&mut first)?;
-        if first[0] == 0 {
-            stream.write_all(&[0])?;
+    let mut workers = Vec::new();
+    loop {
+        // SAFETY: both descriptors remain open throughout the loop.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if fds[0].revents != 0 {
             break;
         }
-        workers.push(std::thread::spawn(move || process(stream, first)));
+        let (mut stream, _) = socket.accept()?;
+        workers.push(thread::spawn(move || {
+            let timeout = Some(std::time::Duration::from_secs(15));
+            stream.set_read_timeout(timeout)?;
+            stream.set_write_timeout(timeout)?;
+            let mut first = [0];
+            stream.read_exact(&mut first)?;
+            process(stream, first)
+        }));
+        let mut i = 0;
+        while i < workers.len() {
+            if workers[i].is_finished() {
+                finish(workers.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
     }
-    stop.join().unwrap()?;
-    for handle in workers {
-        handle.join().unwrap()?;
+    for worker in workers {
+        finish(worker);
     }
     Ok(())
+}
+
+fn finish(worker: thread::JoinHandle<io::Result<()>>) {
+    match worker.join() {
+        Ok(Ok(())) => (),
+        Ok(Err(e)) => eprintln!("GPU session failed: {e}"),
+        Err(_) => eprintln!("GPU session panicked"),
+    }
 }

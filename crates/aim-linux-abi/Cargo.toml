@@ -18,7 +18,9 @@ name = "linux-translate"
 path = "src/bin/linux-translate.rs"
 
 [features]
-native-fork-study = ["dep:parking_lot"]
+default = ["native-fork"]
+native-fork = ["dep:parking_lot"]
+native-fork-study = ["native-fork"]
 
 [dependencies]
 parking_lot = { version = "0.12.5", optional = true }

@@ -950,7 +950,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     #[test]
     fn paused_worker_keeps_the_parent_registered() {
         let root = std::env::temp_dir().join(format!("aim-control-pause-{}", std::process::id()));
@@ -1019,7 +1019,7 @@ pub struct Runtime {
     pub client: Arc<aim_storage::verity_control::Client>,
     shutdown: aim_storage::private_fd::PrivateFd,
     thread: Option<std::thread::JoinHandle<io::Result<Option<Channel>>>>,
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     pause: Option<(
         aim_storage::private_fd::PrivateFd,
         Arc<aim_storage::fsverity::Store>,
@@ -1040,7 +1040,7 @@ impl Runtime {
             client: Arc::new(client),
             shutdown,
             thread: Some(thread),
-            #[cfg(feature = "native-fork-study")]
+            #[cfg(feature = "native-fork")]
             pause: None,
         })
     }
@@ -1056,7 +1056,7 @@ impl Runtime {
             client: Arc::new(client),
             shutdown,
             thread: None,
-            #[cfg(feature = "native-fork-study")]
+            #[cfg(feature = "native-fork")]
             pause: None,
         };
         runtime.resume(channel, store)?;
@@ -1067,9 +1067,9 @@ impl Runtime {
         mut channel: Channel,
         store: Arc<aim_storage::fsverity::Store>,
     ) -> io::Result<()> {
-        #[cfg(not(feature = "native-fork-study"))]
+        #[cfg(not(feature = "native-fork"))]
         let pause = || Ok(false);
-        #[cfg(feature = "native-fork-study")]
+        #[cfg(feature = "native-fork")]
         let pause = {
             use aim_storage::private_fd::PrivateFd;
             let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
@@ -1107,7 +1107,7 @@ impl Runtime {
     }
     // Preserve the parent's authenticated channel across the single-thread
     // window. Never shut down a socket shared with the other process.
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     pub(crate) fn pause(&mut self) -> io::Result<Channel> {
         let (wake, _) = self.pause.as_ref().ok_or_else(|| error(libc::EINVAL))?;
         if unsafe { libc::shutdown(wake.as_raw_fd(), libc::SHUT_WR) } != 0 {
@@ -1120,7 +1120,7 @@ impl Runtime {
             .map_err(|_| error(libc::EIO))??
             .ok_or_else(|| error(libc::EPIPE))
     }
-    #[cfg(feature = "native-fork-study")]
+    #[cfg(feature = "native-fork")]
     pub(crate) fn restart(&mut self, channel: Channel) -> io::Result<()> {
         let (_, store) = self.pause.take().unwrap();
         self.resume(channel, store)

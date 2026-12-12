@@ -180,7 +180,7 @@ pub fn watch(init: ProcessIdentity) -> io::Result<()> {
 pub fn watch_init(dir: &Path, init: ProcessIdentity) -> io::Result<()> {
     detach()?;
     watch_existing_table(dir, init, || {
-        #[cfg(feature = "native-fork-study")]
+        #[cfg(feature = "native-fork")]
         super::event::relay_clock(dir)?;
         report_ready()
     })

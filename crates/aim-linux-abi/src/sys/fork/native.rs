@@ -1,4 +1,4 @@
-//! Experimental guest fork. Only the calling host thread may
+//! Native guest fork. Only the calling host thread may
 //! exist at fork. Active host modules require spawn.
 use super::{
     child_started,
@@ -19,7 +19,7 @@ use std::{
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
-pub fn enable_native_fork_study() {
+pub fn enable_native_fork() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
@@ -150,7 +150,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
     }
     // Neither process may refill a pooled proc file the other inherited.
     procfs::fork_prepare();
-    // SAFETY: only this thread remains in the isolated study process.
+    // SAFETY: only the calling host thread remains after the checks above.
     let pid = unsafe { libc::fork() };
     let error = errno::last();
     if pid == 0 {
@@ -161,10 +161,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         posix_locks::reset_fork();
         let result = restore(ctx, setup, &mut child, &queues, &blob, old);
         if let Err(e) = result {
-            crate::diag!(
-                "[native-fork-study] restore {} errno={e}",
-                std::process::id()
-            );
+            crate::diag!("[native-fork] restore {} errno={e}", std::process::id());
             let _ = child.write_all(&e.to_le_bytes());
             unsafe { libc::_exit(127) }
         }
@@ -202,7 +199,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         }
     };
     if let Err(e) = publish() {
-        crate::diag!("[native-fork-study] publish pid={pid} errno={e}");
+        crate::diag!("[native-fork] publish pid={pid} errno={e}");
         // SAFETY: this child has not been handed to the guest yet.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
@@ -213,7 +210,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         return Err(e);
     }
     crate::diag!(
-        "[native-fork-study] ready pid={pid} parent={}",
+        "[native-fork] ready pid={pid} parent={}",
         std::process::id()
     );
     Ok(pid)

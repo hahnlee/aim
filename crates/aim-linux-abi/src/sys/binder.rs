@@ -79,7 +79,7 @@ pub fn init(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "native-fork-study")]
+#[cfg(feature = "native-fork")]
 pub(super) fn reconnect_child() -> Result<(), i32> {
     if let Some(name) = NAME.get() {
         aim_binder_host::client::after_native_fork();

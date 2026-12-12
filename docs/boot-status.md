@@ -19,11 +19,11 @@ and [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
-Zygote uses spawn by default. The [native fork study](fork.md#android-zygote-study)
-booted system_server and launched Settings through the [GPU daemon](../tools/gpu-study/README.md#settings-through-the-daemon)
-on three disposable boots. Draining the proc file pool before fork now
-isolates new snapshots, including reads of the SELinux context
-([#3126](https://github.com/hahnlee/aim/issues/3126)).
+Standard boots use [native fork](fork.md#android-zygote-study) for eligible
+zygote children and [a GPU daemon](../tools/gpu-study/README.md) for GLES.
+System_server, Settings, Clock, Contacts and Calendar ran this way on
+disposable data. Direct ANGLE still uses spawn. The proxy supports a
+[subset of GLES](https://github.com/hahnlee/aim/issues/3117).
 
 ## How to reproduce
 
