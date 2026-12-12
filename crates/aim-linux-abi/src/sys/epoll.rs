@@ -639,6 +639,14 @@ fn bits(k: &libc::kevent, i: &Interest) -> u32 {
     if k.flags & libc::EV_ERROR != 0 {
         return EPOLLERR;
     }
+    // A fence writer closes after signaling. Its socket EOF belongs to
+    // the transport, not the sync_file (#3119).
+    if k.filter == libc::EVFILT_READ
+        && (eof || k.data == 0)
+        && matches!(fdtab::get(k.ident as i32), Some(Kind::SyncFile))
+    {
+        return i.events & EPOLLIN;
+    }
     // A pipe end whose other end is gone, which Darwin marks with EOF for
     // either filter: `pipe_poll` reports a read end hung up, readable only
     // with data queued, and a write end EPOLLERR, never EPOLLHUP, and

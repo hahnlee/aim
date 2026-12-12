@@ -66,7 +66,7 @@ fn from_host(h: i16, asked: i16) -> i16 {
 pub(super) fn reportable(kind: Option<&super::fdtab::Kind>) -> Option<i16> {
     use super::fdtab::Kind;
     match kind {
-        Some(Kind::Signal(_) | Kind::Timer(_)) => Some(POLLIN),
+        Some(Kind::Signal(_) | Kind::Timer(_) | Kind::SyncFile) => Some(POLLIN),
         Some(Kind::Event(_)) => Some(POLLIN | POLLOUT),
         Some(Kind::Epoll(_) | Kind::Inotify(_) | Kind::PidFd(_)) => Some(POLLIN | POLLRDNORM),
         _ => None,
@@ -218,6 +218,17 @@ fn kept(pin: Option<&super::fdtab::Pinned>, fd: i32) -> Option<super::net::Kept>
 /// host descriptor's Darwin poll `h`: a socket's as `tcp_poll`,
 /// `unix_poll`, `datagram_poll` and `sock_poll` report it.
 fn guest_revents(fd: i32, pin: Option<&super::fdtab::Pinned>, h: &libc::pollfd, asked: i16) -> i16 {
+    // sync_file_poll reports only POLLIN. The transport's writer closes
+    // after sending the status record, which can add Darwin POLLHUP (#3119).
+    if let Some(pin) = pin.filter(|p| matches!(p.kind(), Some(super::fdtab::Kind::SyncFile))) {
+        if h.revents & POLLNVAL != 0 {
+            return POLLNVAL;
+        }
+        let ready = h.revents & POLLIN != 0
+            || (h.revents & (POLLHUP | POLLERR) != 0
+                && aim_sync_file::state(pin.descriptor()) != aim_sync_file::State::Active);
+        return if ready { asked & POLLIN } else { 0 };
+    }
     let kept = kept(pin, h.fd);
     let reported = |kept: &super::net::Kept| kept.events as i16 & (asked | POLLHUP | POLLERR);
     // `TCP_CLOSE`: none of the host's readiness.
@@ -1012,6 +1023,34 @@ mod reportable_tests {
         for &fd in fds {
             assert_eq!(fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
         }
+    }
+
+    #[test]
+    fn a_sync_file_reports_only_completion_even_when_the_writer_closes() {
+        let _view = crate::vfs::test_view();
+        super::super::sync_file::init();
+        let (file, writer) = aim_sync_file::pair().unwrap();
+        let fd = i64::from(aim_sync_file::give_to_guest(file).unwrap());
+        let dup = fs::dup([fd as u64, 0, 0, 0, 0, 0]);
+        assert!(dup >= 0);
+        let ep = watching(dup, ALL as u32);
+        assert_eq!(polled(fd, ALL), (0, 0));
+        assert_eq!(waited(ep, 0).0, 0);
+        writer.signal(1);
+        assert_eq!(polled(dup, ALL), (1, POLLIN));
+        assert_eq!(polled(fd, ALL & !POLLIN), (0, 0));
+        assert_eq!(selected(dup), (1, true, false));
+        assert_eq!(waited(ep, 1000), (1, POLLIN as u64));
+        {
+            let pin = super::super::fdtab::pin_guest(dup as i32).unwrap();
+            let h = libc::pollfd {
+                fd: pin.descriptor().as_raw_fd(),
+                events: POLLIN,
+                revents: POLLIN | POLLHUP,
+            };
+            assert_eq!(guest_revents(dup as i32, Some(&pin), &h, ALL), POLLIN);
+        }
+        close(&[ep, dup, fd]);
     }
 
     /// timerfd_poll: a timerfd is never writable, and readable only once
