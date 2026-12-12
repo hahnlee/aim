@@ -21,6 +21,7 @@
 //!   directory does (zygote's tmpfs over `/data/user` hides the path map's
 //!   `/data/user/0`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -1115,6 +1116,7 @@ struct MountTable(RwLock<Table>);
 struct Table {
     mounts: Vec<Mount>,
     visible: OnceLock<Vec<bool>>,
+    by_top: OnceLock<HashMap<String, Vec<usize>>>,
     generation: u64,
 }
 impl MountTable {
@@ -1122,6 +1124,7 @@ impl MountTable {
         Self(RwLock::new(Table {
             mounts,
             visible: OnceLock::new(),
+            by_top: OnceLock::new(),
             generation: 0,
         }))
     }
@@ -1143,6 +1146,7 @@ impl Table {
     /// next asked, so a write that changed nothing costs nothing more.
     fn changed(&mut self) {
         self.visible = OnceLock::new();
+        self.by_top = OnceLock::new();
         self.generation += 1;
     }
 }
@@ -2067,10 +2071,31 @@ fn hidden(mounts: &[Mount], m: &Mount) -> bool {
 /// the deepest one not hidden. `mounts` is ordered longest mount point
 /// first, the latest first among equal ones.
 fn holder<'a, 'p>(mounts: &'a MountsRead<'_>, guest: &'p str) -> Option<(&'a Mount, &'p str)> {
-    mounts
-        .iter()
-        .enumerate()
-        .find_map(|(index, m)| Some((m, below(&m.guest, guest)?)).filter(|_| mounts.visible(index)))
+    // Most mounts are unrelated to a given walk. Group by the first
+    // component, preserving the table's precedence within each group.
+    fn top(path: &str) -> &str {
+        path.strip_prefix('/')
+            .unwrap_or(path)
+            .split('/')
+            .next()
+            .unwrap()
+    }
+    let groups = mounts.0.by_top.get_or_init(|| {
+        let mut groups = HashMap::<String, Vec<usize>>::new();
+        for (index, mount) in mounts.iter().enumerate() {
+            if mounts.visible(index) {
+                groups
+                    .entry(top(&mount.guest).to_owned())
+                    .or_default()
+                    .push(index);
+            }
+        }
+        groups
+    });
+    groups.get(top(guest))?.iter().find_map(|&index| {
+        let mount = &mounts[index];
+        Some((mount, below(&mount.guest, guest)?))
+    })
 }
 
 /// Host path and area of a normalized absolute guest path, without
@@ -2906,19 +2931,7 @@ pub(crate) fn visible(guest: String) -> Result<String, Errno> {
     if !crate::sys::fscrypt::locking()? {
         return Ok(guest);
     }
-    Ok(join_guest(&Walk::of(&guest, true)?.guest))
-}
-
-fn join_guest(components: &[Vec<u8>]) -> String {
-    let mut guest = String::new();
-    for c in components {
-        guest.push('/');
-        guest.push_str(&String::from_utf8_lossy(c));
-    }
-    if guest.is_empty() {
-        guest.push('/');
-    }
-    guest
+    Ok(Walk::of(&guest, true)?.guest)
 }
 
 pub struct Resolved {
@@ -3060,78 +3073,96 @@ fn dir_lock(
 /// locked directory's no-key name stands for an entry (fscrypt), as the
 /// host does.
 struct Walk {
-    guest: Vec<Vec<u8>>,
-    host: Option<Vec<Vec<u8>>>,
+    guest: String,
+    host: Option<String>,
     /// The host path of the last encrypted directory passed whose key is
     /// present ([`dir_lock`]).
     unlocked: Option<PathBuf>,
 }
 
 impl Walk {
+    fn root() -> Self {
+        Self {
+            guest: "/".into(),
+            host: None,
+            unlocked: None,
+        }
+    }
+
     /// The walk that passed `dir`, a path of host names, naming its
     /// components as the guest does ([`visible`]).
     fn of(dir: &str, locking: bool) -> Result<Self, Errno> {
-        let mut walk = Walk {
-            guest: Vec::new(),
-            host: None,
-            unlocked: None,
-        };
+        let mut walk = Self::root();
         for name in dir.split('/').filter(|name| !name.is_empty()) {
-            let name = name.as_bytes().to_vec();
-            let shown = if locking {
-                let (lock, _) = dir_lock(&walk.host_path(), &mut walk.unlocked, None)?;
-                crate::sys::fscrypt::guest_name(&lock, &name)
+            let name = name.as_bytes();
+            if locking {
+                let (lock, _) = walk.lock(None)?;
+                let shown = crate::sys::fscrypt::guest_name(&lock, name);
+                walk.append(&shown, name);
             } else {
-                name.clone()
-            };
-            if shown != name && walk.host.is_none() {
-                walk.host = Some(walk.guest.clone());
+                walk.append(name, name);
             }
-            if let Some(names) = &mut walk.host {
-                names.push(name);
-            }
-            walk.guest.push(shown);
         }
         Ok(walk)
     }
-    /// Adds `name`, looked up in the directory walked so far (whose host
-    /// lstat `directory` is, where the walk took one); `new` when it is to
-    /// be created.
+
+    fn lock(&mut self, stat: Option<&libc::stat>) -> Result<(Lock, CString), Errno> {
+        dir_lock(
+            self.host.as_deref().unwrap_or(&self.guest),
+            &mut self.unlocked,
+            stat,
+        )
+    }
+
+    /// Keep both prefixes incrementally. They diverge only for no-key names.
+    fn append(&mut self, shown: &[u8], actual: &[u8]) {
+        fn add(path: &mut String, name: &[u8]) {
+            if path.len() > 1 {
+                path.push('/');
+            }
+            path.push_str(&String::from_utf8_lossy(name));
+        }
+        if shown != actual && self.host.is_none() {
+            self.host = Some(self.guest.clone());
+        }
+        if let Some(host) = &mut self.host {
+            add(host, actual);
+        }
+        add(&mut self.guest, shown);
+    }
+
     fn push(
         &mut self,
-        name: Vec<u8>,
+        name: &[u8],
         locking: bool,
         new: bool,
         directory: Option<&libc::stat>,
     ) -> Result<(), Errno> {
         let host = if locking {
-            let (lock, dir) = dir_lock(&self.host_path(), &mut self.unlocked, directory)?;
-            crate::sys::fscrypt::host_name(&lock, &dir, &name, new)?
+            let (lock, dir) = self.lock(directory)?;
+            crate::sys::fscrypt::host_name(&lock, &dir, name, new)?
         } else {
             None
         };
-        if host.is_some() && self.host.is_none() {
-            self.host = Some(self.guest.clone());
-        }
-        if let Some(names) = &mut self.host {
-            names.push(host.unwrap_or_else(|| name.clone()));
-        }
-        self.guest.push(name);
+        self.append(name, host.as_deref().unwrap_or(name));
         Ok(())
     }
+
     fn pop(&mut self) {
-        self.guest.pop();
-        if let Some(names) = &mut self.host {
-            names.pop();
+        fn parent(path: &mut String) {
+            path.truncate(path.rfind('/').unwrap().max(1));
+        }
+        parent(&mut self.guest);
+        if let Some(host) = &mut self.host {
+            parent(host);
         }
     }
     fn clear(&mut self) {
-        self.guest.clear();
+        self.guest.truncate(1);
         self.host = None;
     }
-    /// The guest path that names the walk's host path.
-    fn host_path(&self) -> String {
-        join_guest(self.host.as_ref().unwrap_or(&self.guest))
+    fn host_path(&self) -> &str {
+        self.host.as_deref().unwrap_or(&self.guest)
     }
 }
 
@@ -3154,67 +3185,47 @@ fn resolve_inner(
     let locking = crate::sys::fscrypt::locking()?;
     // A checked walk relative to a directory fd starts where that
     // directory's path, by host names, leaves it: it is walked once.
-    let mut start = None;
-    let base = if path[0] == b'/' {
-        String::from("/")
-    } else if dirfd == LINUX_AT_FDCWD {
-        cwd()
-    } else {
-        match guest_path_of_fd(dirfd)? {
-            (base, true) if relative_base => {
-                let walk = Walk::of(&base, locking)?;
-                let base = join_guest(&walk.guest);
-                start = Some(walk);
-                base
-            }
-            (base, true) => visible(base)?,
-            (base, false) => base,
-        }
-    };
-    let mut pending: Vec<Vec<u8>> = Vec::new();
-    let mut joined = base.as_bytes().to_vec();
-    joined.push(b'/');
-    joined.extend_from_slice(path);
-    for c in joined.split(|&b| b == b'/').rev() {
-        if !c.is_empty() {
-            pending.push(c.to_vec());
-        }
+    let mut done = Walk::root();
+    fn parts(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+        path.split(|&b| b == b'/')
+            .rev()
+            .filter(|part| !part.is_empty())
     }
-    let mut done = Walk {
-        guest: Vec::new(),
-        host: None,
-        unlocked: None,
-    };
-    if relative_base && path[0] != b'/' {
-        match start {
-            Some(walk) => done = walk,
-            None => {
-                for part in base.split('/').filter(|part| !part.is_empty()) {
-                    done.push(part.as_bytes().to_vec(), locking, false, None)?;
+    let mut pending: Vec<_> = parts(path).map(Cow::Borrowed).collect();
+    let base;
+    if path[0] != b'/' {
+        let (dir, host_names) = if dirfd == LINUX_AT_FDCWD {
+            (cwd(), false)
+        } else {
+            guest_path_of_fd(dirfd)?
+        };
+        if relative_base {
+            if host_names {
+                done = Walk::of(&dir, locking)?;
+            } else {
+                for part in dir.split('/').filter(|part| !part.is_empty()) {
+                    done.push(part.as_bytes(), locking, false, None)?;
                 }
             }
+        } else {
+            base = if host_names { visible(dir)? } else { dir };
+            pending.extend(parts(base.as_bytes()).map(Cow::Borrowed));
         }
-        pending = path
-            .split(|&byte| byte == b'/')
-            .filter(|part| !part.is_empty())
-            .rev()
-            .map(<[u8]>::to_vec)
-            .collect();
     }
     let mut links = 0;
     let mut fuse_walk = None;
     // The host lstat of the walk's last component, where one was taken;
     // for a checked walk's start, its directory's (on the image, kept).
     let mut known = if relative_base {
-        let (host, area) = lookup(&done.host_path());
+        let (host, area) = lookup(done.host_path());
         link_target(host, area).1
     } else {
         None
     };
     while let Some(c) = pending.pop() {
         // The checks stat the directory by its host names.
-        check(&done.host_path(), known.as_ref())?;
-        match c.as_slice() {
+        check(done.host_path(), known.as_ref())?;
+        match c.as_ref() {
             b"." => continue,
             b".." => {
                 fuse_walk = None;
@@ -3226,15 +3237,14 @@ fn resolve_inner(
         }
         let directory = known.take();
         let is_last = pending.is_empty();
-        done.push(c, locking, new && is_last, directory.as_ref())?;
+        done.push(&c, locking, new && is_last, directory.as_ref())?;
         if is_last && !follow_last {
             break;
         }
-        if done.guest[0] == b"proc" {
+        if done.guest == "/proc" || done.guest.starts_with("/proc/") {
             continue;
         }
-        let current = join_guest(&done.guest);
-        if let Some(route) = fuse_route(&current) {
+        if let Some(route) = fuse_route(&done.guest) {
             let next = match crate::sys::fuse_client::Walk::advance(&route, fuse_walk.as_ref()) {
                 Ok(next) => next,
                 Err(errno::ENOENT) if is_last => {
@@ -3260,16 +3270,11 @@ fn resolve_inner(
             if target.first() == Some(&b'/') {
                 done.clear();
             }
-            for part in target.split(|byte| *byte == b'/').rev() {
-                if !part.is_empty() {
-                    pending.push(part.to_vec());
-                }
-            }
+            pending.extend(parts(&target).map(|part| Cow::Owned(part.to_vec())));
             continue;
         }
         fuse_walk = None;
-        let named = done.host.as_ref().map(|names| join_guest(names));
-        let (host, area) = lookup(named.as_deref().unwrap_or(&current));
+        let (host, area) = lookup(done.host_path());
         // A symlink off the data filesystem or below an encrypted directory
         // whose key is present is not locked ([`dir_lock`]).
         let link = (locking
@@ -3299,15 +3304,10 @@ fn resolve_inner(
         if t.first() == Some(&b'/') {
             done.clear();
         }
-        for part in t.split(|&b| b == b'/').rev() {
-            if !part.is_empty() {
-                pending.push(part.to_vec());
-            }
-        }
+        pending.extend(parts(t).map(|part| Cow::Owned(part.to_vec())));
     }
-    let guest = join_guest(&done.guest);
-    let named = done.host.as_ref().map(|names| join_guest(names));
-    let (host, area) = lookup(named.as_deref().unwrap_or(&guest));
+    let (host, area) = lookup(done.host_path());
+    let guest = done.guest;
     Ok(Resolved {
         unlocked: done
             .unlocked
@@ -3432,6 +3432,7 @@ mod tests {
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
         let before = super::vfs().mounts.read().unwrap().generation();
+        assert_eq!(super::lookup("/visibility/file").1, super::Area::Image);
         for host in [&first, &second] {
             super::add_mount(
                 "/visibility",
@@ -3441,6 +3442,11 @@ mod tests {
                 "tmpfs",
             )
             .unwrap();
+            assert_eq!(super::lookup("/visibility/file").0, host.join("file"));
+            assert_eq!(
+                super::lookup("/visibility-other/file").1,
+                super::Area::Image
+            );
         }
         let mounts = super::vfs().mounts.read().unwrap();
         assert!(mounts.generation() >= before + 2);
@@ -3514,6 +3520,26 @@ mod tests {
                 .is_none()
         );
         assert!(resolve(false).image_stat().is_none());
+    }
+
+    #[test]
+    fn absolute_symlink_resets_the_prefix_and_keeps_the_pending_suffix() {
+        let (_view, root) = super::test_view();
+        let base = root.join("data/walk-reset");
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::os::unix::fs::symlink("/../../data//walk-reset/sub", base.join("absolute")).unwrap();
+        std::os::unix::fs::symlink("../absolute", base.join("sub/relative")).unwrap();
+        let result = super::resolve(
+            super::LINUX_AT_FDCWD,
+            b"/data/walk-reset/sub/relative/../file",
+            true,
+        )
+        .unwrap();
+        assert_eq!(result.guest, "/data/walk-reset/file");
+        assert_eq!(
+            result.host.to_bytes(),
+            base.join("file").as_os_str().as_encoded_bytes()
+        );
     }
 
     /// A walk hands each directory's check the lstat it took of that
