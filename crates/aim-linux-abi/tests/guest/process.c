@@ -2353,8 +2353,10 @@ static void bench(void) {
   for (int i = 0; i < N; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) _exit(0);
-    waitpid(pid, NULL, 0);
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child");
     t[i] = now_us() - s;
   }
   qsort(t, N, sizeof(double), cmp);
@@ -2362,12 +2364,13 @@ static void bench(void) {
   for (int i = 0; i < N / 5; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) {
       execve(self_path, (char*[]){"exit", NULL}, NULL);
       _exit(127);
     }
     int st;
-    waitpid(pid, &st, 0);
+    CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "exec status %#x", st);
     t[i] = now_us() - s;
   }
@@ -2378,6 +2381,7 @@ static void bench(void) {
   int p[2];
   CHECK(pipe(p) == 0, "pipe");
   pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
   if (pid == 0) {
     double d[CAP_LAST_CAP + 1];
     for (int c = 0; c <= CAP_LAST_CAP; c++) {
@@ -2438,8 +2442,9 @@ static void bench_mappings(int n, int mib) {
   for (int i = 0; i < R; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) _exit(b[big - PAGE] == 1 ? 0 : 1);
-    int st;
+    int st = 0;
     CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "child %#x", st);
     t[i] = now_us() - s;
   }
@@ -2450,9 +2455,11 @@ static void bench_mappings(int n, int mib) {
   for (int i = 0; i < R; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) _exit(0);
     t[i] = now_us() - s;
-    waitpid(pid, NULL, 0);
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child");
   }
   qsort(t, R, sizeof(double), cmp);
   printf("bench %d mappings + %d MiB: fork in the parent p50 %.0f us p90 %.0f us\n", n, mib,
