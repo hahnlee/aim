@@ -1,8 +1,8 @@
 //! `/data`, `/metadata` and `/cache`: the data directory's image
-//! (docs/storage.md), attached on another thread from the boot's start and
-//! mounted for the guest when init's first `mount_all` runs, in the `fs`
-//! stage, as a device mounts its partitions there. What runs before only
-//! needs the image and the runtime directory.
+//! (docs/storage.md), attached on another thread from the boot's start.
+//! Run mode waits for it before starting the verity owner and running
+//! init's queue. In a dry run, init's first `mount_all` prepares the
+//! directory in place.
 
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use aim_android_image::identity::read_tree_identity;
 use aim_android_image::system_server::APP_HOST_SERVICES;
+use aim_services::boot_trace;
 use aim_storage::data::{self, DataImage};
 use aim_storage::fscrypt::CeProtector;
 
@@ -22,8 +23,8 @@ pub struct DataMount {
     epoch: Instant,
     /// Run mode: the attach, until it is waited for, and when it ended.
     pending: Option<JoinHandle<Result<(DataImage, Instant), String>>>,
-    /// When the attach ended, and when the mount did and how long it
-    /// waited for the attach, since the boot's start.
+    /// When the attach and mount ended since the boot's start, and how
+    /// long mounting took, including any wait for the attach.
     attached: Option<Duration>,
     mounted: Option<(Duration, Duration)>,
     /// Declared before the image: finishes before it is detached.
@@ -32,11 +33,11 @@ pub struct DataMount {
 }
 
 impl DataMount {
-    /// Starts attaching the image of `dir` (run mode), or lays the data
-    /// directory out in place (`None`, a dry run). A data directory without
-    /// an image starts from a template in `userdata` (`data::template`),
-    /// for the booted system image and the SKU `named` or, without one, the
-    /// Mac's.
+    /// Starts attaching the image of `dir` in run mode. With `None` (dry
+    /// run) the data directory will be laid out in place by `mount`. A data
+    /// directory without an image starts from a template in `userdata`
+    /// (`data::template`), for the booted system image and the SKU `named`
+    /// or, without one, the Mac's.
     pub fn start(
         layout: Layout,
         dir: Option<PathBuf>,
@@ -50,6 +51,7 @@ impl DataMount {
                 std::thread::Builder::new()
                     .name("data-attach".into())
                     .spawn(move || {
+                        let started = Instant::now();
                         let template = userdata
                             .filter(|_| !data::image_of(&dir).exists())
                             .and_then(|userdata| {
@@ -57,8 +59,16 @@ impl DataMount {
                                 let sku = named.or_else(|| crate::sku::host().map(str::to_string));
                                 data::template(&userdata, identity.as_deref(), sku.as_deref())
                             });
-                        DataImage::attach(&dir, template.as_deref())
-                            .map(|image| (image, Instant::now()))
+                        let image = DataImage::attach(&dir, template.as_deref())?;
+                        let finished = Instant::now();
+                        boot_trace::between(
+                            "data-attach",
+                            "data image attach",
+                            "",
+                            started,
+                            finished,
+                        );
+                        Ok((image, finished))
                     })
                     .map_err(|e| format!("data image: {e}"))
             })
@@ -85,6 +95,9 @@ impl DataMount {
             let (image, attached) = pending
                 .join()
                 .map_err(|_| "data image: the attach panicked".to_string())??;
+            if attached > start {
+                boot_trace::span("init", "wait", "stage:data image attach", start);
+            }
             self.attached = Some(attached - self.epoch);
             if image.dir() != self.layout.data {
                 return Err(format!(

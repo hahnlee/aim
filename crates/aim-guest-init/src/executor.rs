@@ -734,7 +734,7 @@ impl GuestExecutor {
         } else {
             "default"
         };
-        // The first mounts the data image; init records how long it took.
+        // Run mode already mounted the image for verity. Record only time spent here.
         let waited = match &self.data {
             Some(data) => data.borrow_mut().mount().inspect_err(|error| {
                 self.fatal

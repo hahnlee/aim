@@ -714,9 +714,9 @@ impl Boot {
                 options.image.display()
             ));
         }
-        // The data image attaches while the boot starts, before anything
-        // else waits (a first run of a new linux-run takes a code signature
-        // check); init's mount_all waits for it (`mount`).
+        // The data image attaches while the boot starts (a first run of a
+        // new linux-run can wait for a code signature check). The verity
+        // owner needs the mounted image before init can launch guests.
         let data = match options.mode {
             RunMode::Run => aim_storage::data::mount_point(&options.data)?,
             RunMode::DryRun => options.data.clone(),

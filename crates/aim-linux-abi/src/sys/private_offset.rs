@@ -7,7 +7,7 @@
 //! to a read-only regular file's open description (Darwin's
 //! `PROC_FP_SHARED`), nothing but this thread can see or move its offset, so
 //! the layer holds the offset itself: `lseek` sets it, `read` and `readv`
-//! read at it with `preadv` and advance it.
+//! read at it with `pread` or `preadv` and advance it.
 //!
 //! Every other syscall, and every host call, first writes the held offsets
 //! back to their descriptions and stops holding them ([`release`]): only
@@ -34,11 +34,8 @@ fn shared(fd: i32) -> Option<&'static AtomicU8> {
     usize::try_from(fd).ok().and_then(|at| SHARED.get(at))
 }
 
-fn set(offsets: &mut Vec<(i32, i64)>, fd: i32, offset: Option<i64>) {
+fn remove(offsets: &mut Vec<(i32, i64)>, fd: i32) {
     offsets.retain(|(known, _)| *known != fd);
-    if let Some(offset) = offset {
-        offsets.push((fd, offset));
-    }
     HELD.store(!offsets.is_empty(), Ordering::Relaxed);
 }
 
@@ -89,7 +86,7 @@ pub fn forget(fd: i32) {
     let mut offsets = OFFSETS.lock().unwrap();
     if let Some(&(_, offset)) = offsets.iter().find(|(known, _)| *known == fd) {
         restore(fd, offset);
-        set(&mut offsets, fd, None);
+        remove(&mut offsets, fd);
     }
 }
 
@@ -103,8 +100,9 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
         return None;
     }
     let mut offsets = OFFSETS.lock().unwrap();
-    let current = match offsets.iter().find(|(known, _)| *known == fd) {
-        Some(&(_, current)) => current,
+    let position = offsets.iter().position(|(known, _)| *known == fd);
+    let current = match position {
+        Some(i) => offsets[i].1,
         None => match unshared_offset(fd) {
             Some(current) => current,
             None => {
@@ -123,7 +121,12 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
         },
         _ => return Some(host_seek(&mut offsets, fd, current, offset, whence)),
     };
-    set(&mut offsets, fd, Some(target));
+    if let Some(i) = position {
+        offsets[i].1 = target;
+    } else {
+        offsets.push((fd, target));
+        HELD.store(true, Ordering::Relaxed);
+    }
     Some(target)
 }
 
@@ -141,7 +144,7 @@ fn host_seek(
         if libc::lseek(fd, current, libc::SEEK_SET) != current {
             return -(crate::errno::last() as i64);
         }
-        set(offsets, fd, None);
+        remove(offsets, fd);
         crate::errno::check(libc::lseek(fd, offset, whence))
     }
 }
@@ -155,7 +158,12 @@ pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     let mut offsets = OFFSETS.lock().unwrap();
     let (_, offset) = offsets.iter_mut().find(|(known, _)| *known == fd)?;
     // SAFETY: guest buffers, as the host read would take them.
-    let n = unsafe { libc::preadv(fd, iov.as_ptr(), iov.len() as i32, *offset) };
+    let n = unsafe {
+        match iov {
+            [one] => libc::pread(fd, one.iov_base, one.iov_len, *offset),
+            _ => libc::preadv(fd, iov.as_ptr(), iov.len() as i32, *offset),
+        }
+    };
     if n < 0 {
         return Some(-(crate::errno::last() as i64));
     }

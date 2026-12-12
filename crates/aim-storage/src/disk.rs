@@ -69,6 +69,42 @@ fn command_error(command: &Command, output: &Output) -> String {
     )
 }
 
+/// Wait for an exit notification, leaving status collection to Child.
+/// An unreaped child's pid cannot be reused. If it already exited, the
+/// registration can fail with ESRCH and try_wait will collect it.
+fn wait_for_exit(pid: u32, deadline: Instant) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: a new queue, owned here until the single wait returns.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    let change = libc::kevent {
+        ident: pid as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut event = change;
+    let left = deadline.saturating_duration_since(Instant::now());
+    let timeout = libc::timespec {
+        tv_sec: left.as_secs() as _,
+        tv_nsec: left.subsec_nanos() as _,
+    };
+    // SAFETY: one change and one result, both local to this call.
+    let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n == 1 && event.flags & libc::EV_ERROR != 0 {
+        return Err(std::io::Error::from_raw_os_error(event.data as i32));
+    }
+    Ok(())
+}
+
 fn run_output_until(command: &mut Command, deadline: Instant) -> Result<Output, String> {
     let limit = deadline.saturating_duration_since(Instant::now());
     if limit.is_zero() {
@@ -99,10 +135,25 @@ fn run_output_until(command: &mut Command, deadline: Instant) -> Result<Output, 
     };
     let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
     let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    // Fall back to bounded polling if the host cannot watch this child.
+    if let Err(error) = wait_for_exit(child.id(), deadline)
+        && error.raw_os_error() != Some(libc::ESRCH)
+        && error.kind() != std::io::ErrorKind::Interrupted
+    {
+        eprintln!(
+            "aim-storage: watching {}: {error}; polling",
+            describe(command)
+        );
+    }
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(10)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -299,6 +350,33 @@ fn detach_with_clock(
                 sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(now())));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn collect_fast_exit_and_preserve_diagnostics() {
+        let output = run_output_until(
+            Command::new("/bin/sh").args(["-c", "echo out; echo err >&2; exit 7"]),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+    }
+
+    #[test]
+    fn hung_command_keeps_its_deadline() {
+        let error = run_within(
+            Command::new("/bin/sleep").arg("5"),
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(error.contains("no answer"), "{error}");
     }
 }
 
