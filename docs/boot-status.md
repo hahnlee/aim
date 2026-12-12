@@ -604,6 +604,13 @@ tools/boot-trace.py --to NAME=VALUE DATA
 tools/boot-trace.py --timeline DATA   # every event, by start
 ```
 
+For the original SystemServer boot, use `--to init.svc.zygote=running`
+to follow init's early path. The `data-attach` lane covers template
+selection and attachment. When init reaches the join before attachment
+finishes, its `wait` points to `stage:data image attach` and ends before
+directory preparation. The timeline shows the overlap. The path counts
+the worker's time only once.
+
 The critical path is walked back from the property's set: on a lane to
 the event that ended last before it, and from a wait along its edge to the
 lane that ended it, when that came after the wait began; the wait's
@@ -674,14 +681,32 @@ guest-init --image <derived> --data <data> --run \
 - `<data>` is a case-sensitive disk image, `<data>.asif`, that guest-init
   attaches at `<data>` for the boot and detaches when it stops
   (docs/storage.md); `cargo aim storage` shows what it occupies. The
-  attach (`diskutil image attach`, about 220 ms, all of it diskutil's
-  own) starts at guest-init's first step, beside the linux-run capability
+  attach starts at guest-init's first step, beside the linux-run capability
   query, whose first run of a new binary waits 120-330 ms for its code
   signature check. The POSIX lock, PTY and binder owners, the display
   wait and the native services' construction run beside it too (the POSIX
   owner at 0.15-0.20 s after `aimctl start` warm, was 0.33-0.39 s); only
-  the verity store and the app host's package boot wait for it, and init's
-  first command follows at about 0.35 s warm (#3009, 2026-11-11).
+  the verity store and the app host's package boot wait for it.
+  The disk command runner waits for a kqueue exit notification with the
+  command's deadline. It falls back to bounded polling if the watch fails.
+  On an M6 with the original SystemServer and a headless 60 Hz display
+  (#3009, 2026-12-12), eight interleaved pairs of repeat boots on one
+  disposable data image gave these medians across the disk, file offset
+  and argument copy changes. Attachment went from 277.2 to 274.6 ms,
+  init's wait for it from 122.4 to 118.3 ms and the bpfloader wait from
+  149.0 to 139.9 ms. The wait for `odsign.key.done` stayed at 64.2 ms.
+  Boot completion went from 2.678 to 2.679 s.
+  The ranges overlap. All 16 boots reported odsign verification success,
+  loaded BPF programs and cold-started Settings.
+  The guest argument copy now reads pointer words directly into local
+  storage and copies strings in growing chunks starting at up to 128 bytes,
+  stopping at each page boundary. In isolation, 1,000 `execve` calls
+  with 128 short arguments and a missing executable took 8.4 ms (was
+  74.4 ms). This measures argument handling and failed lookup only.
+  In a separate fresh boot the wait for `odsign.key.done` was 232 ms.
+  Generating the keystore key took 96 ms within that interval. With no
+  prior cache metadata, odsign ran odrefresh twice. On the following
+  boot the wait was 72 ms and odrefresh reported valid artifacts.
 - The device has no boot animation (`debug.sf.nobootanimation`);
   `--exclude bootanim` still works but is no longer needed.
 - The device is `aim` (`androidboot.hardware=aim`):
@@ -9562,11 +9587,12 @@ images (netbpfload execs uprobestatsbpfload, then the platform bpfloader);
 netbpfload re-reads its ELF objects through stdio with 189,000 `lseek`
 and 95,000 4 KiB `read` calls. While a process has one thread and no other
 descriptor refers to a read-only file's description, the layer holds its
-offset: `lseek` makes no host call and `read` is a `preadv` (0.04 us
-against 0.25 us per `lseek`); any other syscall or host call first gives the
-offset back (#3033). Its syscalls take 0.09-0.11 s instead of 0.12-0.24 s
-and it runs 0.12-0.14 s instead of 0.15-0.28 s; its 144 `chmod`/`chown` of
-pins take 0.017 s (#3007). A pin is an empty file of its own, as bpffs gives each pin its own
+offset. Repeated `lseek` updates it in place. A single buffer uses
+`pread` and multiple buffers use `preadv`. Other syscalls and host calls
+first give the offset back (#3033). On the M6, 100,000 pairs of seeks
+followed by a 4 KiB read per pair took 40.5 ms (was 44.0 ms). The
+144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
+A pin is an empty file of its own, as bpffs gives each pin its own
 inode, instead of a hard link to its object: a clone of the object's
 template, which names it in a host attribute the guest cannot set, made
 whole in one call for about a third of a link's cost on the Mac. The bpffs

@@ -179,10 +179,9 @@ fn guest_strv(p: u64, budget: &mut usize) -> Result<Vec<CString>, errno::Errno> 
     }
     let mut i = 0;
     loop {
-        // SAFETY: caller contract.
         let at = p.checked_add(i * 8).ok_or(EFAULT)?;
-        let bytes = super::user_memory::read_exact(at, 8)?;
-        let s = u64::from_le_bytes(bytes.try_into().unwrap());
+        // SAFETY: all bit patterns are valid guest pointer words.
+        let s = u64::from_le(unsafe { super::user_memory::read_value(at)? });
         if s == 0 {
             return Ok(v);
         }

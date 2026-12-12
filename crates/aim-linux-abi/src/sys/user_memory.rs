@@ -50,9 +50,11 @@ impl<T> CopyError for Result<T, Errno> {
 /// # Safety
 /// Every bit pattern of `T` must be valid (no references, bools or enums).
 pub unsafe fn read_value<T: Copy>(address: u64) -> Result<T, Errno> {
-    let bytes = read_exact(address, std::mem::size_of::<T>())?;
-    // SAFETY: caller guarantees that arbitrary user bytes are a valid T.
-    Ok(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    transfer(address, value.as_mut_ptr() as u64, std::mem::size_of::<T>())?;
+    // SAFETY: transfer initialized every byte and the caller guarantees
+    // that arbitrary user bytes are a valid T.
+    Ok(unsafe { value.assume_init() })
 }
 
 /// Copy an initialized ABI value to user memory.
@@ -396,15 +398,19 @@ pub fn read_cstr(address: u64, max: usize) -> Result<Vec<u8>, Errno> {
         let at = address
             .checked_add(result.len() as u64)
             .ok_or(errno::EFAULT)?;
-        let count = ((PAGE - at % PAGE) as usize).min(max - result.len());
-        let chunk = read_exact(at, count)?;
-        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
-            result.try_reserve(end).map_err(|_| errno::ENOMEM)?;
-            result.extend_from_slice(&chunk[..end]);
+        // Start small for short paths and exec arguments.
+        // Grow the copy for long strings, always stopping at page boundaries.
+        let start = result.len();
+        let count = ((PAGE - at % PAGE) as usize)
+            .min(max - start)
+            .min(start.max(128));
+        result.try_reserve(count).map_err(|_| errno::ENOMEM)?;
+        result.resize(start + count, 0u8);
+        transfer(at, result[start..].as_mut_ptr() as u64, count)?;
+        if let Some(end) = result[start..].iter().position(|byte| *byte == 0) {
+            result.truncate(start + end);
             return Ok(result);
         }
-        result.try_reserve(chunk.len()).map_err(|_| errno::ENOMEM)?;
-        result.extend_from_slice(&chunk);
     }
     Err(ENAMETOOLONG)
 }
@@ -516,6 +522,11 @@ mod tests {
         let mapping = Mapping::new();
         let address = mapping.address();
         write_exact(address, b"guest\0").unwrap();
+        // SAFETY: every byte sequence is a valid u32, even at an unaligned address.
+        assert_eq!(
+            unsafe { read_value::<u32>(address + 1) },
+            Ok(u32::from_ne_bytes(*b"uest"))
+        );
         assert_eq!(read_exact(address, 6).unwrap(), b"guest\0");
         assert_eq!(read_cstr(address, 6).unwrap(), b"guest");
         assert_eq!(read_cstr(address, 5), Err(ENAMETOOLONG));
@@ -538,6 +549,14 @@ mod tests {
         }
         let mapping = Mapping::new();
         let address = mapping.address();
+        for length in [127, 128, 129, 256, 1023, PATH_MAX - 1] {
+            let at = address + PAGE - length as u64 - 1;
+            let bytes = vec![b'x'; length];
+            write_exact(at, &bytes).unwrap();
+            write_exact(at + length as u64, &[0]).unwrap();
+            assert_eq!(read_cstr(at, length), Err(ENAMETOOLONG));
+            assert_eq!(read_cstr(at, length + 1).unwrap(), bytes);
+        }
         let end = address + PAGE - 4;
         write_exact(end, b"end\0").unwrap();
         assert_eq!(
@@ -546,6 +565,8 @@ mod tests {
         );
         assert_eq!(read_cstr(end, PATH_MAX).unwrap(), b"end");
         assert_eq!(read_exact(end, 5), Err(errno::EFAULT));
+        // SAFETY: every byte sequence is a valid u64.
+        assert_eq!(unsafe { read_value::<u64>(end) }, Err(errno::EFAULT));
         write_exact(end + 3, b"!").unwrap();
         assert_eq!(read_cstr(end, PATH_MAX), Err(errno::EFAULT));
     }
