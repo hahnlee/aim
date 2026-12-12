@@ -992,8 +992,17 @@ static void window_frames(EGLDisplay dpy, EGLContext ctx, EGLSurface pbuffer, GL
                 glClearColor((255 - i) / 255.0f, 1, 0, 1);
                 glClear(GL_COLOR_BUFFER_BIT);
                 CHECK(eglSwapBuffers(dpy, surface), "reuse swap %d", i);
-                CHECK(AImageReader_acquireNextImage(reader, &frame_image) == AMEDIA_OK,
-                      "reuse acquire %d", i);
+                if (i & 1) {
+                    CHECK(AImageReader_acquireNextImage(reader, &frame_image) == AMEDIA_OK,
+                          "reuse acquire %d", i);
+                } else {
+                    // A broken sync_file can poll readable before the GPU is done.
+                    CHECK(AImageReader_acquireNextImageAsync(reader, &frame_image, &acquire) ==
+                                  AMEDIA_OK && acquire >= 0, "reuse async acquire %d", i);
+                    CHECK(fence_signals(acquire, 5000) && fence_info(acquire, &ts) == 1 && ts > 0,
+                          "reuse fence %d", i);
+                    CHECK(close(acquire) == 0, "close reuse fence");
+                }
             }
             CHECK(AImage_getHardwareBuffer(frame_image, &queued) == AMEDIA_OK, "queued buffer");
             CHECK(AHardwareBuffer_getId(queued, &ids[i]) == 0, "buffer id");
@@ -1003,9 +1012,12 @@ static void window_frames(EGLDisplay dpy, EGLContext ctx, EGLSurface pbuffer, GL
                                        (void**)&cpu) == 0, "lock completed image");
             uint32_t expected = 0xffff00ffu - ((uint32_t)i << 24);
             for (int y = 0; y < H; y++)
-                for (int x = 0; x < W; x++)
-                    CHECK(at(cpu, queued_desc.stride * 4, x, y) == expected,
-                          "queued image %d pixel %d,%d", i, x, y);
+                for (int x = 0; x < W; x++) {
+                    uint32_t actual = at(cpu, queued_desc.stride * 4, x, y);
+                    CHECK(actual == expected,
+                          "queued image %d id %llx pixel %d,%d got %08x expected %08x",
+                          i, (unsigned long long)ids[i], x, y, actual, expected);
+                }
             CHECK(AHardwareBuffer_unlock(queued, NULL) == 0, "unlock completed image");
             AImage_delete(frame_image);
         }

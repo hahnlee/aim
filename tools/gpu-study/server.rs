@@ -332,6 +332,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
     let mut shared = None::<shared::Mapping>;
     let mut vertices = Vec::new();
     loop {
+        let mut in_flight = None;
         // SAFETY: sizes are bounded before allocating output storage. Every
         // pointer passed to ANGLE belongs to this request or the active session.
         unsafe {
@@ -600,6 +601,10 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                         (status == 0).then(|| OwnedFd::from_raw_fd(p.fence))
                     };
                     descriptor::send(&out, file.as_ref().map(AsRawFd::as_raw_fd))?;
+                    // Darwin can discard a datagram queued while SCM_RIGHTS
+                    // is the only reference to the receiving socket (#3122).
+                    // The client receives this fd before sending its next op.
+                    in_flight = file;
                 }
                 FLUSH => glFlush(),
                 FENCE_SYNC => {
@@ -654,6 +659,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
         if r.0.read(&mut op)? == 0 {
             break;
         }
+        drop(in_flight);
     }
     Ok(())
 }
