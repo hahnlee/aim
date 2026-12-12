@@ -188,6 +188,19 @@ static void dgram_credentials(void) {
   CHECK(cr->pid == getpid() && cr->uid == getuid() && cr->gid == getgid());
   CHECK(memcmp(buf, msg, sizeof msg) == 0);
   CHECK(recv(r, buf, sizeof buf, 0) == 4 && memcmp(buf, "tiny", 4) == 0);
+  // A short readv discards only the tail of the first datagram.
+  struct iovec fragments[] = {{"a", 1}, {NULL, 0}, {"bc", 2}, {"d", 1}, {"ef", 2}};
+  CHECK(writev(w, fragments, 5) == 6);
+  fragments[0].iov_base = "z";
+  CHECK(writev(w, fragments, 5) == 6);
+  struct iovec short_read[] = {{buf, 1}, {buf + 1, 2}};
+  CHECK(readv(r, short_read, 2) == 3 && memcmp(buf, "abc", 3) == 0);
+  m.msg_controllen = sizeof ctl;
+  CHECK(recvmsg(r, &m, 0) == 6 && memcmp(buf, "zbcdef", 6) == 0);
+  c = CMSG_FIRSTHDR(&m);
+  CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS);
+  cr = (struct ucred*)CMSG_DATA(c);
+  CHECK(cr->pid == getpid() && cr->uid == geteuid() && cr->gid == getegid());
   // Without SO_PASSCRED no credentials are attached.
   on = 0;
   setsockopt(r, SOL_SOCKET, SO_PASSCRED, &on, sizeof on);

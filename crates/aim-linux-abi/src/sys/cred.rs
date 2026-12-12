@@ -702,7 +702,16 @@ pub(super) fn identity_of(pid: i32) -> Option<Identity> {
 /// The effective ids of host process `pid` from the process table. A pid
 /// with no entry is reported as root.
 pub fn peer(pid: i32) -> PeerCred {
-    let id = identity_of(pid);
+    // Datagram credentials need only the current effective IDs, not a
+    // copy of all groups, capabilities and the SELinux context.
+    if pid == unsafe { libc::getpid() } {
+        return read(|id| PeerCred {
+            pid,
+            uid: id.uid[1],
+            gid: id.gid[1],
+        });
+    }
+    let id = read_entry(pid).and_then(|t| Identity::parse(&t).ok());
     let (uid, gid) = id.map_or((0, 0), |id| (id.uid[1], id.gid[1]));
     PeerCred { pid, uid, gid }
 }

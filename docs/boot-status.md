@@ -9641,6 +9641,20 @@ flags and the caller's access to the pin, a frozen map changes through no
 fd, and a map is mapped only when its header lays its elements out inside
 its file (#418, #561).
 
+Socket I/O reuses the socket and FUSE checks made when pinning the fd.
+For local datagram credentials it reads the effective IDs without copying
+the sender's full identity. On a guest AF_UNIX datagram socket pair with
+SO_PASSCRED, a 128-byte writev across five vectors took 1.74 µs versus
+2.59 µs on 355ae542e (median batch average). Including recvmsg and payload
+and credential checks, the times were 3.49 versus 4.72 µs.
+
+Six interleaved warm boots per build showed no overall gain. Median time
+from guest-init to sys.boot_completed was 2.724 s versus 2.707 s, with
+8.326 versus 8.282 estimated CPU seconds in the guest-init process tree.
+Settings cold-started on all twelve boots. Both builds reported liblog
+drops, and two runs with the faster sender logged fewer SettingsState
+errors (#3108).
+
 ## Debugging
 
 The original logd runs, and every service logs to it. Read it with the

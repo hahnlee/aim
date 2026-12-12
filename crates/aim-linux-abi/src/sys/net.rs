@@ -383,7 +383,8 @@ impl<'a> SocketInput<'a> {
         if !input.pin.socket_allowed() {
             return Err(-ENOTSOCK);
         }
-        is_socket(input.fd())?;
+        // pin_guest checked S_IFSOCK and excluded typed owners before
+        // handing us a stable duplicate. The public fd may already be gone.
         super::close_effects::observe_socket().map_err(|error| -(error as i64))?;
         Ok(input)
     }
