@@ -1,0 +1,157 @@
+# Boot timing and socket measurements
+
+[Boot status](../boot-status.md)
+
+## Boot timeline (2026-09-30)
+
+One disposable data directory, first and second boot, host load about 9
+on the M2 Pro (docs/system-services.md, "Shrinking SystemServer", has
+the SystemServer detail): `boot_progress_start` 4.5 and 7.1 s,
+`system_run` 6.8 and 9.2 s, `pms_ready` 12.0 and 10.2 s, `ams_ready`
+15.5 and 11.0 s, `enable_screen` 16.2 and 11.5 s, `sys.boot_completed`
+16.6 and 11.8 s. SystemServer's services take about 0.7 s of a second
+boot; the shell (the launcher's first draw, then SystemUI's keyguard
+and wallpaper) holds boot completion for 0.67 s after home starts.
+
+guest-init's report breaks the time before zygote down: each command
+carries the time it ran, and its `timeline:` lines give the preparation
+steps (runtime layout, property areas, scripts, binder host), the data
+image's attach and mount, every wait of init's queue with its length,
+and every property a service sets, since guest-init started (also
+`ro.boottime.*`'s epoch). The data image attaches on a thread while the
+boot prepares its runtime directory, property areas, APEX list and init's
+scripts; the verity store and the native services wait for it before
+init's first action (docs/storage.md). Six alternating disposable
+app-host boots (host load 17-45, 2026-11-11): the attach ends at
+0.31-0.52 s and the boot is prepared at 0.35-0.57 s, against 0.55-0.73 s
+when the preparation waited for the attach first; second boots reached
+`sys.boot_completed` 0.16-0.61 s sooner. aimctl starts guest-init beside
+aim-display instead of after its socket appears (about 0.1 s); guest-init
+waits for the socket before the binder host and native services, and
+logd and keystore2 start about 0.05 s sooner (2026-11-11). `start zygote` runs about 2.1 s
+after guest-init starts on a second boot and 2.4 s on a first (host load
+5), and `boot_progress_start` about 0.75 s later. Until user 0's CE
+unlock and the removal of the previous boot's `/data/per_boot`, a key
+some policy names is absent, so path walks ask the fscrypt owner whether
+a directory is locked; they now skip the read-only image root's tree on
+its own volume (a read-only bind of data still asks) and ask only down
+to the first encrypted directory whose key is present (ADR 0016). The
+package boot's app-data passes before the unlock, whose installd calls
+walk `/data/user_de/0/...`, take 20-30% less (deferred 217 packages
+0.19 s against 0.24-0.28 s warm); in three alternating rounds second
+boots reached `sys.boot_completed` 0.16-0.48 s sooner (host load 5-10,
+2026-11-11). Linkerconfig runs for both `perform_apex_config --bootstrap` and
+post-fs-data's full APEX activation, as pinned init does. The native bootstrap
+and default mount owners select different APEX inventories; skipping the
+second helper left the default configuration at its one-byte placeholder in
+the failed `7f837348` boot (#1245, related to #1228). The owner regression now requires both
+helper invocations and propagates a failed second helper. A fresh boot has
+not yet verified the correction. A first boot
+clones the image from the template of the `userdata/template` node
+(docs/first-boot.md). Native init now uses `aim.<derived sha256>` as the
+build incremental and recomposes its build fingerprint (#575); identical
+content retains its fingerprint, and a changed overlay changes PMS's upgrade
+input. An existing-data upgrade (data from the previous image, booted with a
+changed overlay) completes in 15 s, delivers `PRE_BOOT_COMPLETED` and attaches
+the system process once, with the native permission boot's update rules (#2282;
+2026-10-28).
+The template's attach ends at 0.41-0.53 s and the mount waits
+0-0.07 s (host load 12-14; creating the image held the mount up by
+0.6 s before, #563). The template build boot puts its display socket in
+a short temporary directory so a long worktree path fits Darwin's Unix
+socket limit; the directory is removed when the boot stops. From the
+template's PackageManager and permission state (docs/first-boot.md),
+PackageManager takes 0.57 s from
+`pms_start` to `pms_ready` (3.90 s on an original first boot: the scan,
+the stubs' decompression) and 0.47 s to `ams_ready` (2.64 s: boot
+dexopt), and `sys.boot_completed` comes at 4.9 s (10.6 s without the
+template; host load 9-18, 2026-10-01). Those times had the parser cache
+in the template; it depends on the device's locale and is no longer
+shipped (#722), so the scan parses every package: 0.63-1.03 s against
+0.42-0.48 s on a repeat boot, `pms_start` to `pms_ready` 0.85-1.35 s
+(host load 8-14, 2026-10-02). Between the mount and zygote-start, init runs its exec
+programs one after another (about 25-120 ms each, mostly starting
+`linux-run`). A short-lived program such as `vdc` or `service` spends
+about 4 ms before `linux-run`'s `main` (spawn and dyld; `linux-run`
+links only libSystem and libiconv again, 1.2 ms less per start, #3008),
+about 4.5 ms from `main` to its first guest instruction, and 6-15 ms in
+syscalls, the largest share in the linker's 40-120 opens of its
+libraries and properties and its `readlink` of `/proc/self/fd/N` after
+each (8-11 us from 34 us since a path walk no longer lists `/proc` and
+the fds, 2026-11-11). A process's POSIX lock holder (`aim-lock-holder`) starts
+at its first lock, for a process init launches as for a fork child;
+init's launches had each waited about 8 ms for one, so zygote-start
+came 0.25-0.35 s later on a warm boot (2026-11-11). The app host image
+has the derived image's translation cache beside its root (its entries,
+copied once and kept across regenerations, indexed for the image's own
+files by `linux-translate --image`):
+without it every ELF of every process took the load-time rewrite, a
+private rewritten copy of its code, and loading a program took 2.7 ms
+instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
+(2026-11-11). The longest are bpfloader and
+`aconfigd-mainline init` (0.12-0.36 s) (#529). bpfloader takes about
+0.25 s on a warm resident boot (median of 9, was 0.29 s): three process
+images (netbpfload execs uprobestatsbpfload, then the platform bpfloader);
+netbpfload re-reads its ELF objects through stdio with 189,000 `lseek`
+and 95,000 4 KiB `read` calls. While a process has one thread and no other
+descriptor refers to a read-only file's description, the layer holds its
+offset. Repeated `SEEK_SET` and `SEEK_CUR` calls
+that yield a valid held position update it under the offset lock without
+pinning the host descriptor again. A single buffer uses `pread` and multiple
+buffers use `preadv`. Other syscalls and host calls first give the offset
+back (#3033). On the M6, 100,000 pairs of seeks followed by a 4 KiB read
+per pair took 38.0 ms (was 40.6 ms). In eight interleaved repeat-boot pairs
+on one disposable image (original SystemServer, headless, 2026-12-12),
+median bpfloader wait went from 147.1 to 142.5 ms, with five pairs faster.
+Boot completion medians were 2.699 and 2.676 s. Both measures varied
+widely, so a boot speedup remains uncertain. All 16 boots loaded BPF,
+verified odsign and launched Settings (15 cold, one warm).
+The
+144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
+A pin is an empty file of its own, as bpffs gives each pin its own
+inode, instead of a hard link to its object: a clone of the object's
+template, which names it in a host attribute the guest cannot set, made
+whole in one call for about a third of a link's cost on the Mac. The bpffs
+area makes no other files and opens a pin as no file; no link or rename
+moves a pin out of it or gives an object fd a name, and no
+`/proc/self/fd` link reopens an object (ENXIO). BPF_OBJ_GET checks its
+flags and the caller's access to the pin, a frozen map changes through no
+fd, and a map is mapped only when its header lays its elements out inside
+its file (#418, #561).
+
+## Log reception
+
+In one instrumented boot, 16,003 of the first 16,384 guest syscalls on
+logd.writer were recvmsg. Socket I/O reuses the type checks made when
+pinning the fd, including the checks for FUSE device and file markers.
+Local datagram sends read just the effective IDs. Receives reserve the frame
+and payload vectors together and check O_NONBLOCK only for receive-shut
+datagram sockets. The Linux credentials record fits in a 32-byte stack
+buffer and is copied directly to guest memory.
+
+On a guest AF_UNIX datagram socket pair with SO_PASSCRED, draining batches
+of 512 queued 128-byte records took 1.52 µs of receiver CPU per record
+versus 1.66 µs on 32c7cb999 (median batch average including payload and
+credential checks). With a concurrent reader, both builds delivered all
+360,000 records in order. Elapsed time per record fell from 6.15 to
+5.95 µs. With the reader paused, both accepted 1,331 records before the
+first nonblocking send failure.
+
+In four interleaved warm boots per build, median guest-init to
+sys.boot_completed was 2.712 s versus 2.764 s on 32c7cb999. Estimated
+guest-init tree CPU time was 8.265 versus 8.378 seconds. The measured
+logd.writer CPU time to screen enable was similar (315 versus 313 ms).
+All Settings cold starts succeeded after log collection, but took longer
+in all four pairs (median 198 versus 161 ms). The small sample and
+overlapping boot times limit attribution. Both builds still reported
+liblog drops after screen enable (#3108).
+
+An isolated logdw experiment uses the image's liblog and a private socket.
+Run `cargo test --release -p aim-linux-abi --test ndk native_log_ingress -- --ignored --nocapture`.
+For 512 queued 128-byte packets, median receiver CPU per record was 0.78 µs
+with a Darwin socket read into Rust storage and 2.46 µs with guest recvmsg
+and SCM_CREDENTIALS (20 batches each). A concurrent native reader received
+all 180,000 sequenced writes in six bursts and retained the latest 512
+records. This measures ingress only. The test trusts its isolated sender,
+and the frame alone cannot authenticate a writer. The original logd still
+owns the boot sockets, access control, storage and readers.

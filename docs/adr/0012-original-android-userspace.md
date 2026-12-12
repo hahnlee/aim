@@ -387,7 +387,7 @@ is `crates/aim-linux-abi/tests/art.rs`.
 
 ## P3 SystemServer (2026-09-28)
 
-Details in [boot-status.md](../boot-status.md), "Java world".
+Details in [Java world](../boot-status/early-boot.md#java-world-p3-2026-09-28).
 
 - **The original zygote and system_server run.** zygote preloads 18,367
   classes in 0.31 s and forks system_server; system_server runs its
@@ -483,7 +483,7 @@ Details in [composer.md](../composer.md).
 
 ## P3–P5 acceptance (2026-09-28)
 
-Details in [boot-status.md](../boot-status.md), "P3–P5 acceptance". On the
+Details in [P3–P5 acceptance](../boot-status/acceptance.md#p3p5-acceptance-2026-09-28-third-part). On the
 spawned fork, a first boot reaches `sys.boot_completed` in 50 s; Settings
 resumes after `am start -W` and draws in the macOS window (#233 fixed by
 the spawned fork); acore, the launcher and GMS no longer crash-loop (#234);
