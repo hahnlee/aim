@@ -50,6 +50,10 @@ static void seek_and_read(void) {
   CHECK(lseek(fd, 0, SEEK_CUR) == 0);
   CHECK(lseek(fd, 100, SEEK_SET) == 100);
   CHECK(lseek(fd, 0, SEEK_CUR) == 100);
+  // A failed copy must not consume bytes from the held position.
+  errno = 0;
+  CHECK(read(fd, (void*)1, 1) == -1 && errno == EFAULT);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 100);
   CHECK(read(fd, buf, 10) == 10 && at(100, buf, 10));
   CHECK(lseek(fd, 0, SEEK_CUR) == 110);
   CHECK(lseek(fd, -10, SEEK_CUR) == 100);
