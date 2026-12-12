@@ -88,9 +88,9 @@ static GLuint program(void) {
 }
 
 // A triangle covering the centre of the target, clear color elsewhere.
-static void frame(GLuint prog, float r, float g, float b) {
+static void draw_frame(GLuint prog, float r, float g, float b, int w, int h) {
     static const float kTriangle[] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
-    glViewport(0, 0, W, H);
+    glViewport(0, 0, w, h);
     glClearColor(r, g, b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glUseProgram(prog);
@@ -99,12 +99,48 @@ static void frame(GLuint prog, float r, float g, float b) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+static void frame(GLuint prog, float r, float g, float b) {
+    draw_frame(prog, r, g, b, W, H);
+}
+
+// Separate rendering completion from copying an entire RGBA frame to the client.
+static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint program, int inited) {
+    enum { WIDTH = 1920, HEIGHT = 1080, N = 12 };
+    const EGLint attrs[] = {EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT, EGL_NONE};
+    EGLSurface surface = eglCreatePbufferSurface(dpy, config, attrs);
+    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "large pbuffer");
+    uint8_t* pixels = malloc(WIDTH * HEIGHT * 4);
+    CHECK(pixels, "readback storage");
+    double draw = 0, copy = 0;
+    for (int i = 0; i <= N; i++) {
+        double start = now_ns();
+        draw_frame(program, i & 1, 0, !(i & 1), WIDTH, HEIGHT);
+        glFinish();
+        double done = now_ns();
+        glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (i) {
+            draw += done - start;
+            copy += now_ns() - done;
+        }
+        CHECK(glGetError() == GL_NO_ERROR && pixels[0] == ((i & 1) ? 255 : 0) &&
+              pixels[2] == ((i & 1) ? 0 : 255) &&
+              pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "large frame %d", i);
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/data/local/tmp/frame-%d.rgba", inited);
+    FILE* file = fopen(path, "wb");
+    CHECK(file && fwrite(pixels, 4, WIDTH * HEIGHT, file) == WIDTH * HEIGHT && fclose(file) == 0,
+          "save comparison frame");
+    free(pixels);
+    printf("hd %d %.1f %.1f\n", inited, draw / N / 1e3, copy / N / 1e3);
+}
+
 // In a fork child: a context on `dpy` (asked for again and initialized
 // here unless `inited`, as an app's RenderThread does, which makes the host
 // start ANGLE's display on a thread of its own), a program whose fragment
 // shader no cache has seen (a uniform named by the time and pid), and a
 // triangle read back. Exits with the result.
-static void child_draws(EGLDisplay dpy, int inited) {
+static void child_draws(EGLDisplay dpy, int inited, double start) {
     EGLint major = 0, minor = 0;
     if (!inited) {
         CHECK(eglGetDisplay(EGL_DEFAULT_DISPLAY) == dpy, "child eglGetDisplay");
@@ -146,13 +182,33 @@ static void child_draws(EGLDisplay dpy, int inited) {
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     uint32_t centre = pixels[(H / 2 * W + W / 2) * 4 + 1];
     CHECK(centre == 0xff, "child centre green %02x", centre);
+    if (start != 0) {
+        double first = now_ns();
+        CHECK(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 0, "background");
+        for (int i = 0; i < 100; i++) {
+            frame(p, i & 1, 0, !(i & 1));
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            CHECK(pixels[0] == ((i & 1) ? 255 : 0) && pixels[2] == ((i & 1) ? 0 : 255) &&
+                  pixels[(H / 2 * W + W / 2) * 4 + 1] == 255, "frame %d", i);
+        }
+        double sync = now_ns();
+        for (int i = 0; i < 500; i++) frame(p, 0, 0, 1);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        double batch = now_ns();
+        CHECK(glGetError() == GL_NO_ERROR && pixels[2] == 255 &&
+              pixels[(H / 2 * W + W / 2) * 4 + 1] == 255, "batch");
+        printf("gpu %d %.1f %.1f %.2f\n", inited, (first - start) / 1e3,
+               (sync - first) / 1e5, (batch - sync) / 5e5);
+        large_frame(dpy, config, ctx, p, inited);
+    }
     exit(0);
 }
 
-static int fork_and_draw(EGLDisplay dpy, int inited) {
+static int fork_and_draw(EGLDisplay dpy, int inited, int measure) {
+    double start = measure ? now_ns() : 0;
     pid_t pid = fork();
     CHECK(pid >= 0, "fork");
-    if (pid == 0) child_draws(dpy, inited);
+    if (pid == 0) child_draws(dpy, inited, start);
     int st = 0;
     CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
@@ -160,14 +216,14 @@ static int fork_and_draw(EGLDisplay dpy, int inited) {
 
 // Zygote preloads the driver (eglGetDisplay) and forks every app without
 // exec; the app then compiles its shaders.
-static int zygote(void) {
+static int zygote(int measure) {
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     CHECK(dpy != EGL_NO_DISPLAY, "eglGetDisplay");
-    CHECK(fork_and_draw(dpy, 0), "the child of a preloading parent draws");
+    CHECK(fork_and_draw(dpy, 0, measure), "the child of a preloading parent draws");
     printf("ok fork child compiles and draws\n");
     EGLint major = 0, minor = 0;
     CHECK(eglInitialize(dpy, &major, &minor), "eglInitialize %x", eglGetError());
-    CHECK(fork_and_draw(dpy, 1), "the child of an initialized parent draws");
+    CHECK(fork_and_draw(dpy, 1, measure), "the child of an initialized parent draws");
     printf("ok fork child of an initialized display draws\n");
     return 0;
 }
@@ -585,7 +641,8 @@ static void surface_control_buffers(EGLDisplay dpy, EGLConfig config, EGLContext
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc > 1 && strcmp(argv[1], "fork") == 0) return zygote();
+    if (argc > 1 && strcmp(argv[1], "fork") == 0) return zygote(0);
+    if (argc > 1 && strcmp(argv[1], "bench") == 0) return zygote(1);
     if (argc > 1 && strcmp(argv[1], "pending") == 0) return pending_native_fence();
     // 1. A buffer through AHardwareBuffer (libui's Gralloc5: IAllocator
     // over binder, then mapper.aim.so in this process).

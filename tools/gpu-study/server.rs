@@ -1,0 +1,376 @@
+// One render thread per trusted test process. Only typed session-local
+// indices and copied data cross the socket. ANGLE pointers stay here.
+mod wire;
+use std::{
+    ffi::{CStr, CString, c_char},
+    io::{self, BufReader, Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
+};
+use wire::*;
+mod shared;
+struct Name([u8; 28]);
+impl Drop for Name {
+    fn drop(&mut self) {
+        // SAFETY: this session created the name exclusively.
+        unsafe {
+            shared::shm_unlink(self.0.as_ptr().cast());
+        }
+    }
+}
+type H = usize;
+unsafe extern "C" {
+
+    fn eglGetPlatformDisplay(platform: u32, native: H, attrs: *const isize) -> H;
+    fn eglInitialize(d: H, major: *mut u32, minor: *mut u32) -> u32;
+    fn eglChooseConfig(d: H, a: *const u32, c: *mut H, n: u32, count: *mut u32) -> u32;
+    fn eglGetConfigAttrib(d: H, c: H, k: u32, v: *mut u32) -> u32;
+    fn eglCreateContext(d: H, c: H, share: H, a: *const u32) -> H;
+    fn eglCreatePbufferSurface(d: H, c: H, a: *const u32) -> H;
+    fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32;
+    fn eglDestroySurface(d: H, s: H) -> u32;
+    fn eglDestroyContext(d: H, c: H) -> u32;
+    fn eglReleaseThread() -> u32;
+    fn eglGetCurrentDisplay() -> H;
+    fn eglGetCurrentContext() -> H;
+    fn eglGetCurrentSurface(k: u32) -> H;
+    fn eglQueryString(d: H, k: u32) -> *const c_char;
+    fn glGetString(k: u32) -> *const c_char;
+    fn eglGetError() -> u32;
+    fn glGetError() -> u32;
+    fn glCreateProgram() -> u32;
+    fn glCreateShader(k: u32) -> u32;
+    fn glShaderSource(s: u32, n: u32, src: *const *const u8, len: *const i32);
+    fn glBindAttribLocation(p: u32, i: u32, name: *const c_char);
+    fn glGetShaderiv(s: u32, k: u32, v: *mut u32);
+    fn glGetProgramiv(s: u32, k: u32, v: *mut u32);
+    fn glCompileShader(s: u32);
+    fn glAttachShader(p: u32, s: u32);
+    fn glLinkProgram(p: u32);
+    fn glViewport(x: u32, y: u32, w: u32, h: u32);
+    fn glUseProgram(p: u32);
+    fn glFinish();
+    fn glClear(mask: u32);
+    fn glClearColor(r: f32, g: f32, b: f32, a: f32);
+    fn glEnableVertexAttribArray(i: u32);
+    fn glVertexAttribPointer(i: u32, n: i32, k: u32, norm: u8, stride: i32, p: *const u8);
+    fn glDrawArrays(mode: u32, first: i32, n: u32);
+    fn glReadPixels(x: u32, y: u32, w: u32, h: u32, f: u32, t: u32, p: *mut u8);
+    fn objc_autoreleasePoolPush() -> H;
+    fn objc_autoreleasePoolPop(p: H);
+}
+#[derive(Default)]
+struct Objects(Vec<H>);
+impl Objects {
+    fn id(&mut self, h: H) -> u32 {
+        if h == 0 {
+            return 0;
+        }
+        if let Some(i) = self.0.iter().position(|x| *x == h) {
+            return i as u32 + 1;
+        }
+        self.0.push(h);
+        self.0.len() as u32
+    }
+    fn get(&self, i: u32) -> H {
+        if i == 0 { 0 } else { self.0[i as usize - 1] }
+    }
+}
+struct Session {
+    d: H,
+    contexts: Objects,
+    surfaces: Objects,
+    configs: Objects,
+    pool: H,
+    frames: usize,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe {
+            if self.d != 0 {
+                eglMakeCurrent(self.d, 0, 0, 0);
+                for &s in &self.surfaces.0 {
+                    assert_ne!(eglDestroySurface(self.d, s), 0)
+                }
+                for &c in &self.contexts.0 {
+                    assert_ne!(eglDestroyContext(self.d, c), 0)
+                }
+            }
+            eglReleaseThread();
+            objc_autoreleasePoolPop(self.pool);
+            eprintln!(
+                "closed contexts={} frames={}",
+                self.contexts.0.len(),
+                self.frames
+            );
+        }
+    }
+}
+struct Input(BufReader<UnixStream>);
+impl Input {
+    fn word(&mut self) -> io::Result<u32> {
+        let mut b = [0; 4];
+        self.0.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn attrs(&mut self) -> io::Result<Vec<u32>> {
+        let mut a = vec![];
+        loop {
+            let k = self.word()?;
+            a.push(k);
+            if k == 0x3038 {
+                return Ok(a);
+            }
+            assert!(a.len() <= 128);
+            a.push(self.word()?)
+        }
+    }
+    fn bytes(&mut self, n: usize) -> io::Result<Vec<u8>> {
+        assert!(n <= 1 << 20);
+        let mut b = vec![0; n];
+        self.0.read_exact(&mut b)?;
+        Ok(b)
+    }
+}
+fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
+    let mut r = Input(BufReader::new(out.try_clone()?));
+    let mut s = Session {
+        d: 0,
+        contexts: Objects::default(),
+        surfaces: Objects::default(),
+        configs: Objects::default(),
+        pool: unsafe { objc_autoreleasePoolPush() },
+        frames: 0,
+    };
+    macro_rules! w {
+        () => {
+            r.word()?
+        };
+    }
+    macro_rules! reply {
+        ($($a:expr),*) => {{
+            let mut b=[0;12];
+            let mut rest=&mut b[..];
+            $(rest.write_all(&($a as u32).to_le_bytes())?;)*
+            let n=12-rest.len();
+            out.write_all(&b[..n])?;
+        }}
+    }
+    macro_rules! d {
+        () => {{
+            let id = w!();
+            assert!(id <= 1);
+            if id == 0 { 0 } else { s.d }
+        }};
+    }
+
+    let mut pixels = Vec::new();
+    let mut shared = None::<shared::Mapping>;
+    let mut vertices = Vec::new();
+    loop {
+        // SAFETY: sizes are bounded before allocating output storage. Every
+        // pointer passed to ANGLE belongs to this request or the active session.
+        unsafe {
+            match op[0] {
+                DISPLAY => {
+                    s.d = eglGetPlatformDisplay(0x3202, 0, [0x3203, 0x3489, 0x3038].as_ptr());
+                    reply!(s.d != 0)
+                }
+                INITIALIZE => {
+                    let (mut a, mut b) = (0, 0);
+                    let ok = eglInitialize(d!(), &mut a, &mut b);
+                    reply!(ok, a, b)
+                }
+                CHOOSE_CONFIG => {
+                    let d = d!();
+                    let size = w!();
+                    assert!(size <= 4096);
+                    let a = r.attrs()?;
+                    let mut c = vec![0; size as usize];
+                    let mut n = 0;
+                    let ok = eglChooseConfig(
+                        d,
+                        a.as_ptr(),
+                        if size == 0 {
+                            std::ptr::null_mut()
+                        } else {
+                            c.as_mut_ptr()
+                        },
+                        size,
+                        &mut n,
+                    );
+                    let mut v = vec![ok, n];
+                    if ok != 0 {
+                        v.extend(c.into_iter().take(n as usize).map(|c| s.configs.id(c)))
+                    }
+                    out.write_all(&v.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
+                }
+                CREATE_CONTEXT => {
+                    let c = eglCreateContext(
+                        d!(),
+                        s.configs.get(w!()),
+                        s.contexts.get(w!()),
+                        r.attrs()?.as_ptr(),
+                    );
+                    reply!(s.contexts.id(c))
+                }
+                CREATE_PBUFFER => {
+                    let q = eglCreatePbufferSurface(d!(), s.configs.get(w!()), r.attrs()?.as_ptr());
+                    reply!(s.surfaces.id(q))
+                }
+                MAKE_CURRENT => reply!(eglMakeCurrent(
+                    d!(),
+                    s.surfaces.get(w!()),
+                    s.surfaces.get(w!()),
+                    s.contexts.get(w!())
+                )),
+                QUERY_STRING | GL_STRING => {
+                    let p = if op[0] == QUERY_STRING {
+                        eglQueryString(d!(), w!())
+                    } else {
+                        glGetString(w!())
+                    };
+                    if p.is_null() {
+                        reply!(0)
+                    } else {
+                        let b = CStr::from_ptr(p).to_bytes_with_nul();
+                        reply!(b.len());
+                        out.write_all(b)?
+                    }
+                }
+                EGL_ERROR => reply!(eglGetError()),
+                GL_ERROR => reply!(glGetError()),
+                CREATE_PROGRAM => reply!(glCreateProgram()),
+                CREATE_SHADER => reply!(glCreateShader(w!())),
+                SHADER_SOURCE => {
+                    let shader = w!();
+                    let n = w!();
+                    let b = r.bytes(n as usize)?;
+                    glShaderSource(shader, 1, &b.as_ptr(), &(n as i32));
+                }
+                BIND_ATTRIB => {
+                    let p = w!();
+                    let i = w!();
+                    let n = w!();
+                    let name = CString::new(r.bytes(n as usize)?).unwrap();
+                    glBindAttribLocation(p, i, name.as_ptr())
+                }
+                SHADER_IV | PROGRAM_IV => {
+                    let mut x = [0; 3];
+                    if op[0] == SHADER_IV {
+                        glGetShaderiv(w!(), w!(), x.as_mut_ptr())
+                    } else {
+                        glGetProgramiv(w!(), w!(), x.as_mut_ptr())
+                    }
+                    reply!(x[0])
+                }
+                COMPILE => glCompileShader(w!()),
+                ATTACH => glAttachShader(w!(), w!()),
+                LINK => glLinkProgram(w!()),
+                VIEWPORT => glViewport(w!(), w!(), w!(), w!()),
+                USE_PROGRAM => glUseProgram(w!()),
+                CLEAR => glClear(w!()),
+                ENABLE_ARRAY => {
+                    let i = w!();
+                    assert_eq!(i, 0);
+                    glEnableVertexAttribArray(i)
+                }
+                CLEAR_COLOR => glClearColor(
+                    f32::from_bits(w!()),
+                    f32::from_bits(w!()),
+                    f32::from_bits(w!()),
+                    f32::from_bits(w!()),
+                ),
+                DRAW => {
+                    let mode = w!();
+                    let n = w!();
+                    assert!(n <= 65536);
+                    vertices.resize(n as usize * 8, 0);
+                    r.0.read_exact(&mut vertices)?;
+                    glVertexAttribPointer(0, 2, 0x1406, 0, 0, vertices.as_ptr());
+                    glDrawArrays(mode, 0, n)
+                }
+                READ_PIXELS => {
+                    let (x, y, w, h) = (w!(), w!(), w!(), w!());
+                    assert!(w <= 4096 && h <= 4096);
+                    if let Some(m) = &shared {
+                        glReadPixels(x, y, w, h, 0x1908, 0x1401, m.ptr());
+                        reply!(READ_PIXELS)
+                    } else {
+                        pixels.resize((w * h * 4) as usize, 0);
+                        glReadPixels(x, y, w, h, 0x1908, 0x1401, pixels.as_mut_ptr());
+                        out.write_all(&pixels)?;
+                    }
+                    s.frames += 1;
+                }
+                CONFIG_ATTRIB => {
+                    let mut v = 0;
+                    let ok = eglGetConfigAttrib(d!(), s.configs.get(w!()), w!(), &mut v);
+                    reply!(ok, v)
+                }
+                CURRENT_DISPLAY => reply!(eglGetCurrentDisplay() != 0),
+                CURRENT_CONTEXT => reply!(s.contexts.id(eglGetCurrentContext())),
+                CURRENT_SURFACE => reply!(s.surfaces.id(eglGetCurrentSurface(w!()))),
+                FINISH => {
+                    glFinish();
+                    reply!(FINISH)
+                }
+                SHARED => {
+                    let mut random = [0u8; 12];
+                    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+                    let mut name = [0u8; 28];
+                    let mut remaining = &mut name[..];
+                    remaining.write_all(b"/ag")?;
+                    for b in random {
+                        write!(remaining, "{b:02x}")?;
+                    }
+                    shared = Some(shared::Mapping::open(&name, true)?);
+                    let name = Name(name);
+                    out.write_all(&name.0)?;
+                    let mut ack = [0];
+                    r.0.read_exact(&mut ack)?;
+                    if ack != [SHARED] {
+                        return Err(io::Error::other("mapping acknowledgement"));
+                    }
+                }
+                _ => return Err(io::Error::other("unknown GPU command")),
+            }
+        }
+        if r.0.read(&mut op)? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+fn main() -> io::Result<()> {
+    let path = std::env::args_os().nth(1).unwrap();
+    let socket = UnixListener::bind(&path)?;
+    println!("ready");
+    // The controller closes stdin after all clients have exited.
+    // Wake accept and join every session so a failed worker fails the test.
+    let stop = std::thread::spawn(move || {
+        let mut byte = [0];
+        io::stdin().read(&mut byte)?;
+        let mut wake = UnixStream::connect(path)?;
+        wake.write_all(&[0])?;
+        wake.read_exact(&mut byte)
+    });
+    let mut workers = vec![];
+    for stream in socket.incoming() {
+        let mut stream = stream?;
+        let timeout = Some(std::time::Duration::from_secs(15));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        let mut first = [0];
+        stream.read_exact(&mut first)?;
+        if first[0] == 0 {
+            stream.write_all(&[0])?;
+            break;
+        }
+        workers.push(std::thread::spawn(move || serve(stream, first)));
+    }
+    stop.join().unwrap()?;
+    for handle in workers {
+        handle.join().unwrap()?;
+    }
+    Ok(())
+}

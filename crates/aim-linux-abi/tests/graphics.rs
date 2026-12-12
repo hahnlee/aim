@@ -111,6 +111,7 @@ fn start_properties(image: &Path, layout: &Layout) -> Receiver<(String, String)>
 }
 
 struct Guest<'a> {
+    gpu: PathBuf,
     layout: &'a Layout,
     cache: PathBuf,
     binder: String,
@@ -128,7 +129,7 @@ impl Guest<'_> {
             .arg("--seclabel")
             .arg(seclabel)
             .arg("--gpu")
-            .arg(aim_paths::angle())
+            .arg(&self.gpu)
             .args(argv)
             .stdin(Stdio::null());
         c
@@ -226,6 +227,22 @@ fn log_of(path: &Path) -> String {
 
 #[test]
 fn allocates_and_renders_through_the_original_libui_and_libegl() {
+    graphics(false);
+}
+
+#[test]
+#[ignore = "run tools/gpu-study/build.sh first"]
+fn compare_gpu_daemon() {
+    assert!(
+        ndk_clang().is_some()
+            && aim_paths::angle().join("libGLESv2.dylib").exists()
+            && aim_paths::derived_image().exists(),
+        "GPU study requires the pinned NDK, ANGLE and derived image"
+    );
+    graphics(true);
+}
+
+fn graphics(study: bool) {
     let Some(clang) = ndk_clang() else {
         aim_paths::skip("the pinned NDK is not installed");
         return;
@@ -246,6 +263,7 @@ fn allocates_and_renders_through_the_original_libui_and_libegl() {
     let binder = format!("dev.aim.test.graphics.{}", std::process::id());
     let _server = Server::start(&binder).expect("binder host");
     let guest = Guest {
+        gpu: aim_paths::angle(),
         layout: &layout,
         cache: dir.join("cache"),
         binder,
@@ -327,6 +345,11 @@ fn allocates_and_renders_through_the_original_libui_and_libegl() {
         .status()
         .unwrap();
     assert!(built.success());
+    if study {
+        compare(&guest, &dir);
+        let _ = aim_linux_abi::cache::remove_tree(&dir);
+        return;
+    }
     let out = guest.run(&["/data/local/tmp/gles_triangle"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     eprintln!("{stdout}");
@@ -362,4 +385,121 @@ fn allocates_and_renders_through_the_original_libui_and_libegl() {
         String::from_utf8_lossy(&out.stderr),
     );
     let _ = aim_linux_abi::cache::remove_tree(&dir);
+}
+
+fn compare(guest: &Guest<'_>, dir: &Path) {
+    use std::io::BufRead;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    let bin = aim_paths::out().join("gpu-study");
+    let gpu = dir.join("gpu");
+    std::fs::DirBuilder::new().mode(0o700).create(&gpu).unwrap();
+    std::fs::copy(bin.join("libEGL.dylib"), gpu.join("libEGL.dylib")).unwrap();
+    symlink("libEGL.dylib", gpu.join("libGLESv2.dylib")).unwrap();
+    let cold = Instant::now();
+    let mut daemon = Kill(
+        Command::new(bin.join("daemon"))
+            .arg(gpu.join("gpu.sock"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    std::io::BufReader::new(daemon.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "ready");
+    eprintln!("daemon ready {:?}", cold.elapsed());
+    let remote = Guest {
+        layout: guest.layout,
+        cache: guest.cache.clone(),
+        binder: guest.binder.clone(),
+        gpu,
+    };
+    for (name, g) in [("direct", guest), ("remote", &remote)] {
+        let start = Instant::now();
+        let out = g.run(&["/data/local/tmp/gles_triangle", "fork"]);
+        eprintln!("initial {name} {:?}", start.elapsed());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        eprintln!("{name} {stdout} {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success()
+                && stdout.contains("ok fork child of an initialized display draws")
+        );
+    }
+
+    let control = Command::new(bin.join("native"))
+        .arg(remote.gpu.join("gpu.sock"))
+        .output()
+        .unwrap();
+    assert!(
+        control.status.success(),
+        "{}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    eprint!("{}", String::from_utf8_lossy(&control.stdout));
+    for pair in 0..8 {
+        let mut reference = None;
+        for remote_first in [false, true] {
+            let (name, g) = if remote_first ^ (pair % 2 == 1) {
+                ("remote", &remote)
+            } else {
+                ("direct", guest)
+            };
+            let cpu = cpu_us(daemon.0.id());
+            let start = Instant::now();
+            let out = g.run(&["/data/local/tmp/gles_triangle", "bench"]);
+            let elapsed = start.elapsed().as_micros();
+            let cpu = cpu_us(daemon.0.id()) - cpu;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success()
+                    && stdout.contains("ok fork child of an initialized display draws"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Remove each result before the next run. A failed writer
+            // cannot inherit pixels from the preceding variant.
+            let frames = [0, 1].map(|i| {
+                let path = g.layout.data.join(format!("data/local/tmp/frame-{i}.rgba"));
+                let pixels = std::fs::read(&path).unwrap();
+                std::fs::remove_file(path).unwrap();
+                assert_eq!(pixels.len(), 1920 * 1080 * 4);
+                pixels
+            });
+            if let Some(previous) = reference.take() {
+                assert!(frames == previous, "different 1080p pixels in pair {pair}");
+            } else {
+                reference = Some(frames);
+            }
+            eprintln!("sample {pair} {name} {elapsed} {cpu}");
+            for line in stdout
+                .lines()
+                .filter(|s| s.starts_with("gpu ") || s.starts_with("hd "))
+            {
+                eprintln!("frame {pair} {name} {line}");
+            }
+        }
+    }
+    drop(daemon.0.stdin.take());
+    assert!(daemon.0.wait().unwrap().success());
+}
+
+fn cpu_us(pid: u32) -> u64 {
+    // SAFETY: Darwin fills the selected fixed-size usage structures.
+    unsafe {
+        let mut all: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_CHILDREN, &mut all), 0);
+        let mut info: libc::rusage_info_v0 = std::mem::zeroed();
+        assert_eq!(
+            libc::proc_pid_rusage(pid as i32, libc::RUSAGE_INFO_V0, (&raw mut info).cast()),
+            0
+        );
+        let mut tb = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
+        assert_eq!(libc::mach_timebase_info(&mut tb), 0);
+        let t = |v: libc::timeval| v.tv_sec as u64 * 1000000 + v.tv_usec as u64;
+        t(all.ru_utime)
+            + t(all.ru_stime)
+            + (info.ri_user_time + info.ri_system_time) * tb.numer as u64 / tb.denom as u64 / 1000
+    }
 }

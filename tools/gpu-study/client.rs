@@ -1,0 +1,354 @@
+// Experimental single-render-thread pbuffer transport. The probe loads
+// this library under both ANGLE sonames from a private directory.
+#![allow(non_snake_case)]
+use std::os::unix::ffi::OsStrExt;
+mod wire;
+use std::{
+    ffi::{CStr, CString, c_char, c_void},
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
+use wire::*;
+mod shared;
+type H = usize;
+#[repr(C)]
+struct DlInfo {
+    file: *const c_char,
+    base: *const c_void,
+    symbol: *const c_char,
+    address: *const c_void,
+}
+unsafe extern "C" {
+    fn dladdr(p: *const c_void, info: *mut DlInfo) -> i32;
+}
+struct Link {
+    socket: UnixStream,
+    queued: Vec<u8>,
+    strings: Vec<CString>,
+    vertex: usize,
+    pixels: Option<shared::Mapping>,
+}
+fn link() -> std::sync::MutexGuard<'static, Link> {
+    static LINK: OnceLock<Mutex<Link>> = OnceLock::new();
+    LINK.get_or_init(|| {
+        let mut i: DlInfo = unsafe { std::mem::zeroed() };
+        assert_ne!(unsafe { dladdr(link as *const c_void, &mut i) }, 0);
+        let path = Path::new(std::ffi::OsStr::from_bytes(
+            unsafe { CStr::from_ptr(i.file) }.to_bytes(),
+        ));
+        let socket = UnixStream::connect(path.with_file_name("gpu.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        Mutex::new(Link {
+            socket,
+            queued: vec![],
+            strings: vec![],
+            vertex: 0,
+            pixels: None,
+        })
+    })
+    .lock()
+    .unwrap()
+}
+impl Link {
+    fn submit(&mut self, op: u8, words: &[u32], data: &[u8]) {
+        let q = &mut self.queued;
+        q.push(op);
+        for w in words {
+            q.extend(w.to_le_bytes());
+        }
+        q.extend_from_slice(data);
+        if q.len() >= 8192 {
+            self.flush();
+        }
+    }
+    fn flush(&mut self) {
+        self.socket.write_all(&self.queued).unwrap();
+        self.queued.clear();
+    }
+    fn receive(&mut self, out: &mut [u8]) {
+        self.flush();
+        self.socket.read_exact(out).unwrap();
+    }
+    fn word(&mut self) -> u32 {
+        let mut b = [0; 4];
+        self.receive(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn string(&mut self) -> *const c_char {
+        let len = self.word() as usize;
+        if len == 0 {
+            return std::ptr::null();
+        }
+        assert!(len <= 65536);
+        let mut b = vec![0; len];
+        self.receive(&mut b);
+        let s = CString::from_vec_with_nul(b).unwrap();
+        if let Some(old) = self.strings.iter().find(|old| **old == s) {
+            return old.as_ptr();
+        }
+        self.strings.push(s);
+        self.strings.last().unwrap().as_ptr()
+    }
+}
+fn ask(op: u8, w: &[u32]) -> u32 {
+    let mut l = link();
+    l.submit(op, w, &[]);
+    l.word()
+}
+unsafe fn attrs(mut p: *const i32) -> Vec<u32> {
+    let mut v = vec![];
+    if !p.is_null() {
+        unsafe {
+            while *p != 0x3038 {
+                assert!(v.len() < 128);
+                v.extend([*p as u32, *p.add(1) as u32]);
+                p = p.add(2);
+            }
+        }
+    }
+    v.push(0x3038);
+    v
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn eglGetPlatformDisplay(platform: u32, native: H, a: *const isize) -> H {
+    if platform != 0x3202
+        || native != 0
+        || a.is_null()
+        || unsafe { *a != 0x3203 || *a.add(1) != 0x3489 || *a.add(2) != 0x3038 }
+    {
+        return 0;
+    }
+    ask(DISPLAY, &[]) as H
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn eglInitialize(d: H, major: *mut u32, minor: *mut u32) -> u32 {
+    let mut l = link();
+    l.submit(INITIALIZE, &[d as u32], &[]);
+    let r = l.word();
+    let a = l.word();
+    let b = l.word();
+    if r != 0 {
+        unsafe {
+            if !major.is_null() {
+                *major = a
+            }
+            if !minor.is_null() {
+                *minor = b
+            }
+        }
+    }
+    r
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn eglChooseConfig(
+    d: H,
+    a: *const i32,
+    out: *mut H,
+    size: i32,
+    n: *mut u32,
+) -> u32 {
+    let mut l = link();
+    let a = unsafe { attrs(a) };
+    l.submit(
+        CHOOSE_CONFIG,
+        &[d as u32, if out.is_null() { 0 } else { size as u32 }],
+        &[],
+    );
+    l.submit_words(&a);
+    let ok = l.word();
+    let count = l.word();
+    if ok != 0 {
+        unsafe {
+            *n = count;
+            if !out.is_null() {
+                assert!(count <= size as u32);
+                for i in 0..count {
+                    *out.add(i as usize) = l.word() as H;
+                }
+            }
+        }
+    }
+    ok
+}
+impl Link {
+    fn submit_words(&mut self, w: &[u32]) {
+        for x in w {
+            self.queued.extend(x.to_le_bytes())
+        }
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn eglCreateContext(d: H, c: H, share: H, a: *const i32) -> H {
+    let mut l = link();
+    l.submit(CREATE_CONTEXT, &[d as u32, c as u32, share as u32], &[]);
+    l.submit_words(&unsafe { attrs(a) });
+    l.word() as H
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn eglCreatePbufferSurface(d: H, c: H, a: *const i32) -> H {
+    let mut l = link();
+    l.submit(CREATE_PBUFFER, &[d as u32, c as u32], &[]);
+    l.submit_words(&unsafe { attrs(a) });
+    l.word() as H
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32 {
+    ask(MAKE_CURRENT, &[d as u32, a as u32, b as u32, c as u32])
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglQueryString(d: H, k: u32) -> *const c_char {
+    let mut l = link();
+    l.submit(QUERY_STRING, &[d as u32, k], &[]);
+    l.string()
+}
+#[unsafe(no_mangle)]
+extern "C" fn glGetString(k: u32) -> *const c_char {
+    let mut l = link();
+    l.submit(GL_STRING, &[k], &[]);
+    l.string()
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglGetError() -> u32 {
+    ask(EGL_ERROR, &[])
+}
+#[unsafe(no_mangle)]
+extern "C" fn glGetError() -> u32 {
+    ask(GL_ERROR, &[])
+}
+#[unsafe(no_mangle)]
+extern "C" fn glCreateProgram() -> u32 {
+    ask(CREATE_PROGRAM, &[])
+}
+#[unsafe(no_mangle)]
+extern "C" fn glCreateShader(k: u32) -> u32 {
+    ask(CREATE_SHADER, &[k])
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn glShaderSource(
+    shader: u32,
+    n: i32,
+    p: *const *const c_char,
+    lens: *const i32,
+) {
+    let mut src = vec![];
+    for i in 0..n as usize {
+        unsafe {
+            let ptr = *p.add(i);
+            let len = if lens.is_null() { -1 } else { *lens.add(i) };
+            src.extend_from_slice(if len < 0 {
+                CStr::from_ptr(ptr).to_bytes()
+            } else {
+                std::slice::from_raw_parts(ptr.cast(), len as usize)
+            });
+        }
+    }
+    link().submit(SHADER_SOURCE, &[shader, src.len() as u32], &src)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn glBindAttribLocation(p: u32, i: u32, name: *const c_char) {
+    let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
+    link().submit(BIND_ATTRIB, &[p, i, bytes.len() as u32], bytes)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn glGetShaderiv(s: u32, k: u32, v: *mut u32) {
+    unsafe { *v = ask(SHADER_IV, &[s, k]) }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn glGetProgramiv(s: u32, k: u32, v: *mut u32) {
+    unsafe { *v = ask(PROGRAM_IV, &[s, k]) }
+}
+macro_rules! queued {
+    ($id:ident, $name:ident, $($a:ident),*) => {
+        #[unsafe(no_mangle)]
+        extern "C" fn $name($($a:u32),*) {
+            link().submit($id, &[$($a),*], &[])
+        }
+    }
+}
+queued!(COMPILE, glCompileShader, s);
+queued!(ATTACH, glAttachShader, p, s);
+queued!(LINK, glLinkProgram, p);
+queued!(VIEWPORT, glViewport, x, y, w, h);
+queued!(USE_PROGRAM, glUseProgram, p);
+queued!(CLEAR, glClear, b);
+queued!(ENABLE_ARRAY, glEnableVertexAttribArray, i);
+#[unsafe(no_mangle)]
+extern "C" fn glClearColor(r: f32, g: f32, b: f32, a: f32) {
+    link().submit(CLEAR_COLOR, &[r, g, b, a].map(f32::to_bits), &[])
+}
+#[unsafe(no_mangle)]
+extern "C" fn glVertexAttribPointer(
+    i: u32,
+    n: i32,
+    k: u32,
+    norm: u8,
+    stride: i32,
+    p: *const c_void,
+) {
+    assert_eq!((i, n, k, norm, stride), (0, 2, 0x1406, 0, 0));
+    link().vertex = p as usize;
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn glDrawArrays(mode: u32, first: i32, n: i32) {
+    let mut l = link();
+    assert!(l.vertex != 0 && first == 0 && (0..=65536).contains(&n));
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (l.vertex as *const u8).add(first as usize * 8),
+            n as usize * 8,
+        )
+    };
+    l.submit(DRAW, &[mode, n as u32], bytes);
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn glReadPixels(x: u32, y: u32, w: u32, h: u32, f: u32, t: u32, p: *mut u8) {
+    assert_eq!((f, t), (0x1908, 0x1401));
+    assert!(w <= 4096 && h <= 4096 && !p.is_null());
+    let mut l = link();
+    if l.pixels.is_none() {
+        l.submit(SHARED, &[], &[]);
+        let mut name = [0; 28];
+        l.receive(&mut name);
+        l.pixels = Some(shared::Mapping::open(&name, false).unwrap());
+        l.socket.write_all(&[SHARED]).unwrap();
+    }
+    l.submit(READ_PIXELS, &[x, y, w, h], &[]);
+    assert_eq!(l.word(), READ_PIXELS as u32);
+    // SAFETY: readback completed before the response. The lock prevents
+    // another request until this guest buffer has been populated.
+    unsafe {
+        std::ptr::copy_nonoverlapping(l.pixels.as_ref().unwrap().ptr(), p, (w * h * 4) as usize)
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn eglGetConfigAttrib(d: H, c: H, k: u32, v: *mut u32) -> u32 {
+    let mut l = link();
+    l.submit(CONFIG_ATTRIB, &[d as u32, c as u32, k], &[]);
+    let ok = l.word();
+    let val = l.word();
+    if ok != 0 {
+        unsafe { *v = val }
+    }
+    ok
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglGetCurrentDisplay() -> H {
+    ask(CURRENT_DISPLAY, &[]) as H
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglGetCurrentContext() -> H {
+    ask(CURRENT_CONTEXT, &[]) as H
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglGetCurrentSurface(k: u32) -> H {
+    ask(CURRENT_SURFACE, &[k]) as H
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn glFinish() {
+    assert_eq!(ask(FINISH, &[]), FINISH as u32);
+}

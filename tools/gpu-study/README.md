@@ -1,0 +1,89 @@
+# Persistent Metal renderer experiment
+
+This macOS arm64 experiment runs the Android graphics test through two
+backends. The control is AIM's normal in-process ANGLE driver. The other
+uses the same guest executable, original Android EGL loader, vendor thunks,
+host-call ABI and spawned guest fork, with a test library selected by
+`linux-run --gpu`. It sends commands over a private Unix socket to one
+long-lived ANGLE process. No boot defaults, APKs or image files change.
+
+## Reproduce
+
+Use the pinned NDK, built ANGLE and mounted derived image from
+[the build guide](../../docs/build.md). From the checkout root, run
+one guest test at a time. The comparison normally takes about ten seconds
+after compilation. The test uses a short socket path inside Cargo's
+temporary directory, subject to Darwin's Unix socket path limit.
+
+```sh
+set -e
+bash tools/gpu-study/build.sh
+export CARGO_TARGET_DIR="$PWD/target/aim-host-build"
+cargo test --release --locked -j 1 -p aim-linux-abi --test graphics -- --test-threads=1
+for n in 1 2 3; do
+  cargo test --release --locked -j 1 -p aim-linux-abi --test graphics -- \
+    compare_gpu_daemon --ignored --test-threads=1 --nocapture \
+    >"target/aim/gpu-study/run-$n.log" 2>&1
+done
+python3 tools/gpu-study/report.py target/aim/gpu-study/run-{1,2,3}.log
+```
+
+Only use this transport with the trusted fixture. Each connection owns
+a render thread and separate context, surface and config tables. Shader
+source, names and vertex bytes are copied. Void calls queue up to an
+8 KiB flush threshold. Queries drain earlier commands. The daemon writes
+RGBA8 readbacks into a per-session POSIX shared mapping. The client opens
+it read-only, acknowledges the open so the server can unlink the name,
+then copies completed pixels into the caller's buffer. The mapping reserves
+64 MiB of virtual space. Only the pages read back need to be touched.
+The test waits for every renderer thread to finish and checks daemon exit.
+
+This is a single-render-thread GLES 3 pbuffer subset for client-side
+two-float position arrays, RGBA8 readback and the fixture's EGL attributes.
+It assumes valid arguments and aborts on unsupported layouts or transport
+failures. ANGLE's strings do not specify the proxy's capabilities. A
+general application driver must handle multiple threads, window buffers,
+fences, device loss and Vulkan separately. See [#3117](https://github.com/hahnlee/aim/issues/3117).
+
+## Observations on macOS 27.0.1, 2026-12-12
+
+Three daemon starts, eight pairs per start with alternating order. Each
+program forks twice, once after obtaining a display and once after
+initializing it. Each child compiles a new shader variant. All 48 final
+1920 × 1080 RGBA image pairs matched byte for byte. The ordinary direct
+graphics test also passed, including window swaps and native fences.
+
+| Median | Direct | Daemon | Daemon faster |
+| --- | ---: | ---: | ---: |
+| Fork request through first 64 × 64 readback | 60.194 ms | 24.617 ms | 48/48 |
+| Draw and read back, mean of 100 | 304.1 µs | 316.8 µs | 14/48 |
+| Per draw, 500 draws and one readback | 4.39 µs | 8.19 µs | 0/48 |
+| 1080p draw through glFinish | 365.3 µs | 393.35 µs | 13/48 |
+| 1080p readback after glFinish | 5.914 ms | 6.017 ms | 9/48 |
+| Whole two-child workload | 478.454 ms | 394.697 ms | 23/24 |
+| Estimated CPU for that workload | 295.181 ms | 288.993 ms | 17/24 |
+
+The first-pixel clock ends on offscreen readback. The 1080p phases average
+12 iterations after one warm-up. Whole-program time includes launching the
+fixture, both children, saving comparison frames and the harness's 20 ms
+exit polling. CPU combines reaped child usage and the live renderer's
+user and system time. External compiler services and GPU time are excluded.
+
+The daemon was already running for these pairs. Its socket became ready in
+273, 8 and 10 ms. The first untimed-for-comparison fork smoke workloads
+took 284, 274 and 260 ms directly and 524, 279 and 286 ms remotely,
+respectively, excluding daemon launch. Initial runs always used direct
+first. They show startup cost and variation, not a balanced cold benchmark.
+
+A separate native control connected a new socket before each launch and
+compared a single-threaded Darwin fork child with a fresh executable using
+the same daemon. It timed launch through unique shader compilation, one
+draw, validating all 64 × 64 pixels, exit and wait. After discarding one
+warm-up pair per run the medians were 9.626 ms for fork and 10.817 ms for
+spawn (26 of 30 favored fork). The fork child uses only local buffers and
+descriptor I/O before exiting. This leaves the wider post-fork runtime
+and XPC limitations in [the fork design](../../docs/fork.md) unresolved.
+
+The startup gain is visible with AIM's existing spawn path. Sustained
+drawing suffers from encoding and replay overhead. These measurements
+do not establish a full Android boot or application frame-rate gain.

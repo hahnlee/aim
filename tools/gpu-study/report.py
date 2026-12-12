@@ -1,0 +1,55 @@
+"""Summarize one or more successful compare_gpu_daemon test logs."""
+import json
+import statistics
+import sys
+from pathlib import Path
+
+
+def samples(path):
+    lines = path.read_text().splitlines()
+    if not any(s.startswith("test result: ok. 1 passed") for s in lines):
+        raise ValueError(f"missing test success in {path}")
+    for line in lines:
+        if line.startswith(("native ", "sample ", "frame ")):
+            yield line.split()
+
+
+def report(paths):
+    rows = [row for p in paths for row in samples(p)]
+    result = {}
+    for label, kind, column, scale in (
+        ("native_ms", "native", 3, 1000),
+        ("workload_ms", "sample", 3, 1000),
+        ("cpu_ms", "sample", 4, 1000),
+        ("first_pixel_ms", "gpu", 5, 1000),
+        ("sync_us", "gpu", 6, 1),
+        ("batch_us", "gpu", 7, 1),
+        ("draw_hd_us", "hd", 5, 1),
+        ("read_hd_ms", "hd", 6, 1000),
+    ):
+        names = ("spawn", "fork") if kind == "native" else ("direct", "remote")
+        values = {name: [] for name in names}
+        for row in rows:
+            if (row[3] if row[0] == "frame" else row[0]) != kind:
+                continue
+            if kind == "native" and row[1] == "0":
+                continue
+            values[row[2]].append(float(row[column]) / scale)
+        count = {"native": 10, "sample": 8}.get(kind, 16) * len(paths)
+        if any(len(v) != count for v in values.values()):
+            raise ValueError(f"incomplete measurements for {label}")
+        a, b = map(statistics.median, values.values())
+        result[label] = {
+            names[0]: round(a, 3),
+            names[1]: round(b, 3),
+            "change_pct": round(100 * (b / a - 1), 2),
+            "faster": sum(x > y for x, y in zip(*values.values())),
+            "pairs": count,
+        }
+    return result
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("usage: report.py LOG [LOG ...]")
+    print(json.dumps(report(list(map(Path, sys.argv[1:]))), indent=2))
