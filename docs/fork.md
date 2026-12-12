@@ -95,7 +95,7 @@ and spawn together, pass `--gpu DIR` to guest-init instead of
 Building aim-linux-abi with `--no-default-features` removes native fork.
 
 Four disposable headless boots with the expanded default renderer
-reached `sys.boot_completed` in 3.73–4.11 s. In each, system_server and
+reached `sys.boot_completed` in 3.74–4.71 s. In each, system_server and
 Settings, Clock, Contacts and Calendar acknowledged the same zygote
 parent. All sixteen app launches submitted frames. Earlier boots logged
 the known [libc fault](https://github.com/hahnlee/aim/issues/2647).

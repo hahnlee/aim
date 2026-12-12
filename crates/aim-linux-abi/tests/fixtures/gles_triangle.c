@@ -825,6 +825,39 @@ static void buffered_frame(void) {
     glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, order);
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     check_frame(pixels, W * 4, 0x0000ffff, "indexed client arrays");
+    if (strstr((const char*)glGetString(GL_EXTENSIONS), "GL_ANGLE_multi_draw")) {
+        typedef void (*Multi)(GLenum, const GLsizei*, GLenum, const void* const*, GLsizei);
+        Multi multi = (Multi)eglGetProcAddress("glMultiDrawElementsANGLE");
+        CHECK(multi, "multi-draw entry point");
+        const GLsizei counts[] = {3, 0, 3};
+        const uint16_t indices[] = {1, 2, 3, 1, 1, 1};
+        const void* client_indices[] = {indices, NULL, indices + 3};
+        const void* offsets[] = {NULL, NULL, (const void*)6};
+        for (int bound = 0; bound < 2; ++bound) {
+            if (bound) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+            }
+            glClear(GL_COLOR_BUFFER_BIT);
+            multi(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, bound ? offsets : client_indices, 3);
+            GLenum error = glGetError();
+            CHECK(error == GL_NO_ERROR, "multi-draw bound=%d error=%x", bound, error);
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            check_frame(pixels, W * 4, 0x0000ffff, "multi-draw");
+        }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        typedef void (*Arrays)(GLenum, const GLint*, const GLsizei*, GLsizei);
+        Arrays arrays = (Arrays)eglGetProcAddress("glMultiDrawArraysANGLE");
+        CHECK(arrays, "multi-draw arrays entry point");
+        const GLint firsts[] = {1, 0};
+        const GLsizei sizes[] = {3, 1};
+        glClear(GL_COLOR_BUFFER_BIT);
+        arrays(GL_TRIANGLES, firsts, sizes, 2);
+        CHECK(glGetError() == GL_NO_ERROR, "multi-draw arrays");
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        check_frame(pixels, W * 4, 0x0000ffff, "multi-draw arrays");
+        printf("ok multi-draw client indices and buffer offsets\n");
+    }
     glDisableVertexAttribArray(1);
     CHECK(glGetError() == GL_NO_ERROR, "client arrays");
     uint8_t padded[24];
@@ -853,6 +886,30 @@ static void buffered_frame(void) {
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, transfer);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)4);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    const size_t bytes = (64u << 20) + 16;
+    uint8_t* upload = malloc(bytes);
+    CHECK(upload, "large buffer allocation");
+    memset(upload, 0x57, bytes);
+    upload[0] = 0x11;
+    upload[bytes - 1] = 0x91;
+    glBindBuffer(GL_ARRAY_BUFFER, transfer);
+    glBufferData(GL_ARRAY_BUFFER, bytes, upload, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, bytes - 2, 1, upload);
+    upload[bytes - 2] = upload[0];
+    void* readback = glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, GL_MAP_READ_BIT);
+    CHECK(readback && !memcmp(upload, readback, bytes), "large buffer round trip");
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER), "unmap large buffer");
+    glPixelStorei(GL_PACK_ROW_LENGTH, 4096);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 4096);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, upload);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    CHECK(glGetError() == GL_NO_ERROR && !memcmp(upload + (64u << 20), pixels, 4)
+          && upload[(64u << 20) - 1] == 0x57 && upload[(64u << 20) + 4] == 0x57,
+          "large pixel pack span");
+    free(upload);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    printf("ok buffer upload and readback beyond 64 MiB\n");
     glDeleteBuffers(1, &transfer);
     GLenum transfer_error = glGetError();
     CHECK(transfer_error == GL_NO_ERROR, "pixel transfers %x", transfer_error);

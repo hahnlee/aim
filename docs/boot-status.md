@@ -21,10 +21,11 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 Standard boots use [native fork](fork.md#android-zygote-study) for eligible
 zygote children and [a GPU daemon](../tools/gpu-study/README.md) for GLES.
-Four disposable boots reached completion in 3.73–4.11 s. Settings, Clock,
+Four disposable boots reached completion in 3.74–4.71 s. Settings, Clock,
 Contacts and Calendar submitted frames in each. Direct ANGLE still uses spawn.
-The [renderer coverage](../tools/gpu-study/README.md#renderer-coverage)
-check accounts for 922 proxy exports, 7 Android paths and 6 non-Metal entries.
+The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles
+client-side multi-draw indices and transfers over 64 MiB. Its build checks
+922 proxy exports, 7 Android paths and 6 non-Metal entries.
 
 ## How to reproduce
 

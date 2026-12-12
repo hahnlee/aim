@@ -16,6 +16,38 @@ impl Request {
         let words = self.buffers.last_mut().unwrap();
         unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), n) }
     }
+    fn indices(
+        &mut self,
+        r: &mut Input,
+        counts: usize,
+        ty: u32,
+        draws: usize,
+        bound: bool,
+    ) -> io::Result<usize> {
+        // The table and its backing data stay live through the ANGLE call.
+        let offsets = self.allocate(draws * 8);
+        if bound {
+            r.0.read_exact(offsets)?;
+            return Ok(offsets.as_ptr() as usize);
+        }
+        let table = offsets.as_mut_ptr().cast::<usize>();
+        // The registry decodes exactly one GLsizei per draw before this field.
+        let counts = unsafe { std::slice::from_raw_parts(counts as *const i32, draws) };
+        let bytes = |n: &i32| (*n).max(0) as usize * index_width(ty);
+        let len = counts.iter().map(bytes).sum::<usize>();
+        if len > LIMIT {
+            return Err(io::Error::other(
+                "multi-draw index data exceeds transfer size",
+            ));
+        }
+        let mut data = self.allocate(len);
+        r.0.read_exact(data)?;
+        for (i, n) in counts.iter().enumerate() {
+            unsafe { table.add(i).write(data.as_ptr() as usize) };
+            data = &mut data[bytes(n)..];
+        }
+        Ok(table as usize)
+    }
     fn string(&mut self, r: &mut Input, size: i64) -> io::Result<usize> {
         let n = r.word()? as usize;
         if size >= 0 && size as usize != n {
@@ -39,10 +71,7 @@ impl Request {
         }
         let n = size.max(0) as usize;
         match kind {
-            Payload::offsets | Payload::input => {
-                if kind == Payload::offsets && integer(0x8895) == 0 {
-                    return Err(io::Error::other("multi-draw requires a bound index buffer"));
-                }
+            Payload::input => {
                 let data = self.allocate(n);
                 r.0.read_exact(data)?;
                 Ok(data.as_ptr() as usize)
@@ -142,6 +171,16 @@ macro_rules! result {
     };
 }
 macro_rules! payload {
+    ($msg:ident, $s:ident, $r:ident, $out:ident, $p:ident, multi, $args:expr) => {{
+        let (counts, ty, draws) = $args;
+        if $p == 0 || counts == 0 {
+            0
+        } else {
+            let bound = integer(0x8895) != 0;
+            $out.write_all(&(bound as u32).to_le_bytes())?;
+            $msg.indices($r, counts as usize, ty as u32, draws.max(0) as usize, bound)?
+        }
+    }};
     ($msg:ident, $s:ident, $r:ident, $out:ident, $p:ident, transfer, $len:expr) => {{
         if $p == 0 {
             0
@@ -196,13 +235,7 @@ fn index_span(count: i64, ty: i64) -> i64 {
     if integer(0x8895) != 0 {
         return i64::MIN;
     }
-    count.max(0)
-        * match ty {
-            0x1401 => 1,
-            0x1403 => 2,
-            0x1405 => 4,
-            _ => 0,
-        }
+    count.max(0) * index_width(ty as u32) as i64
 }
 
 fn compressed(size: i64) -> i64 {

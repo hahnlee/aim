@@ -72,7 +72,9 @@ def pointer(c, p, size):
     if name.startswith("gl") and arg == "attrib_list":
         return "attrs", "4"
     if p.pointers == 2 and arg == "indices":
-        return "offsets", "8*" + ("drawcount" if "drawcount" in args else "primcount")
+        counts = "counts" if "counts" in args else "count"
+        draws = "drawcount" if "drawcount" in args else "primcount"
+        return "multi", f"({counts},type,{draws})"
     if p.pointers > 1:
         if p.base == "GLchar" and p.const:
             return "strings", "uniformCount" if "uniformCount" in args else "count"
@@ -181,10 +183,19 @@ def entry(c, node, index):
         else:
             return None
         types.append(f"a{i}:{ty}")
-    buffers.sort(key=lambda b: ":transfer(" in b)
+    buffers.sort(key=lambda b: ":transfer(" in b or ":multi(" in b)
     prepare = ""
     positions = {p.name: f"a{i}" for i,p in enumerate(c.params)}
-    if c.name.startswith("glDraw") and "indices" in positions:
+    if c.name.startswith("glMultiDraw") and "indirect" not in positions:
+        draws = positions.get("drawcount") or positions["primcount"]
+        counts = positions.get("counts") or positions["count"]
+        if "indices" in positions:
+            base = positions.get("baseVertices", positions.get("basevertex", "0"))
+            prepare = f" multi_indexed({positions['indices']}, {counts}, {positions['type']}, {draws}, {base})"
+        else:
+            first = positions.get("firsts") or positions["first"]
+            prepare = f" multi_sequential({first}, {counts}, {draws})"
+    elif c.name.startswith("glDraw") and "indices" in positions:
         base = positions.get("basevertex", "0")
         prepare = f" indexed({positions['indices']}, {positions['count']}, {positions['type']}, {base})"
     elif c.name.startswith("glDrawArrays") and "first" in positions:

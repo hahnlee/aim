@@ -8,6 +8,7 @@ struct Message {
     bytes: Vec<u8>,
     outputs: Vec<(usize, usize)>,
     transfer: Option<usize>,
+    multi: Option<(usize, usize, u32, usize)>,
 }
 
 impl Message {
@@ -30,7 +31,7 @@ impl Message {
         let n = size.max(0) as usize;
         assert!(n <= LIMIT);
         match kind {
-            Payload::offsets | Payload::input => self
+            Payload::input => self
                 .bytes
                 .extend_from_slice(unsafe { std::slice::from_raw_parts(ptr as *const u8, n) }),
             Payload::output => self.outputs.push((ptr, n)),
@@ -63,6 +64,29 @@ impl Message {
                 words.extend([*a as u32, (*a >> 32) as u32]);
             }
             l.submit(REGISTRY, &words, &self.bytes);
+            if let Some((indices, counts, ty, draws)) = self.multi {
+                // Only the renderer knows whether the current VAO has an
+                // element buffer. Never treat an offset as a guest pointer.
+                if l.word() != 0 {
+                    let offsets =
+                        unsafe { std::slice::from_raw_parts(indices as *const u8, draws * 8) };
+                    l.socket.write_all(offsets).unwrap();
+                } else {
+                    let mut writer = std::io::BufWriter::new(&mut l.socket);
+                    for i in 0..draws {
+                        let count = unsafe { *(counts as *const i32).add(i) };
+                        let n = count.max(0) as usize * index_width(ty);
+                        assert!(n <= LIMIT);
+                        if n != 0 {
+                            let ptr = unsafe { *(indices as *const *const u8).add(i) };
+                            writer
+                                .write_all(unsafe { std::slice::from_raw_parts(ptr, n) })
+                                .unwrap();
+                        }
+                    }
+                    writer.flush().unwrap();
+                }
+            }
             if let Some(ptr) = self.transfer {
                 let mut response = [0; 8];
                 l.receive(&mut response);
@@ -86,9 +110,7 @@ impl Message {
             let mut reply = [0; 8];
             l.receive(&mut reply);
             for (dst, n) in self.outputs {
-                let mut data = vec![0; n];
-                l.receive(&mut data);
-                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst as *mut u8, n) };
+                l.copy_to(dst as *mut u8, n);
             }
             u64::from_le_bytes(reply)
         })
@@ -96,6 +118,14 @@ impl Message {
 }
 
 macro_rules! payload {
+    ($msg:ident, $p:ident, multi, $args:expr) => {{
+        let (counts, ty, draws) = $args;
+        let present = $p != 0 && counts != 0;
+        if present {
+            $msg.multi = Some(($p, counts as usize, ty as u32, draws.max(0) as usize));
+        }
+        present as usize
+    }};
     ($msg:ident, $p:ident, transfer, $len:expr) => {{
         if $p != 0 {
             $msg.transfer = Some($p);
@@ -114,7 +144,7 @@ macro_rules! registry {
         pub(super) extern "C" fn $name($($a:$ty),*) -> $ret {
             $(arrays::$prepare($($arg),*);)?
             let mut msg = Message::default();
-            $(let $p = payload!(msg, $p, $kind, $len);)*
+            let ($($p,)*) = ($(payload!(msg, $p, $kind, $len),)*);
             <$ret>::from_bits64(msg.invoke($id, &[$($a.bits()),*], size_of::<$ret>() != 0))
         }
     )*}

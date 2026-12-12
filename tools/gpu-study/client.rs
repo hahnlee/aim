@@ -105,9 +105,15 @@ impl Link {
         for w in words {
             q.extend(w.to_le_bytes());
         }
-        q.extend_from_slice(data);
-        if q.len() >= 8192 {
+        // Keep the per-thread queue small even after a large upload.
+        if data.len() >= 8192 {
             self.flush();
+            self.socket.write_all(data).unwrap();
+        } else {
+            q.extend_from_slice(data);
+            if q.len() >= 8192 {
+                self.flush();
+            }
         }
     }
     fn flush(&mut self) {

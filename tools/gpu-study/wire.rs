@@ -84,7 +84,18 @@ pub const BIND_BUFFER: u8 = 80;
 pub const PIXEL_STORE: u8 = 81;
 pub const BIND_API: u8 = 82;
 pub const QUERY_API: u8 = 83;
-pub const LIMIT: usize = 64 << 20;
+// GLsizei is signed, including the byte capacity of robust readbacks.
+// The fixed shared pixel mapping is only a fast path for smaller frames.
+pub const LIMIT: usize = i32::MAX as usize;
+
+pub fn index_width(ty: u32) -> usize {
+    match ty {
+        0x1401 => 1,
+        0x1403 => 2,
+        0x1405 => 4,
+        _ => 0,
+    }
+}
 macro_rules! commands {
     ($($name:ident($($a:ident: $t:ty),*) $(requires $binding:literal)?;)*) => {
         #[allow(non_camel_case_types)]
@@ -132,7 +143,10 @@ pub fn upload_size(w: u32, h: u32, format: u32, ty: u32, row: usize, align: usiz
     assert!(
         matches!(align, 1 | 2 | 4 | 8) && row <= LIMIT && w <= LIMIT as u32 && h <= LIMIT as u32
     );
-    let n = (row * bpp).next_multiple_of(align) * (h as usize - 1) + w as usize * bpp;
+    let n = (row * bpp)
+        .next_multiple_of(align)
+        .saturating_mul(h as usize - 1)
+        .saturating_add(w as usize * bpp);
     assert!(n <= LIMIT);
     n
 }
@@ -192,7 +206,6 @@ pub fn components(key: i64) -> i64 {
 #[derive(Clone, Copy, PartialEq)]
 #[allow(non_camel_case_types)]
 pub enum Payload {
-    offsets,
     input,
     output,
     string,

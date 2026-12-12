@@ -167,9 +167,15 @@ checks the exercised layouts and results.
 Scalar commands preserve register widths. Flat pointer payloads use bounded
 copies. The daemon checks the actual buffer binding before requesting pixel
 or index data or accepting an offset. Context state tracks vertex sources,
-mapped ranges and pixel layout. Multi-draw element arrays require a bound
-index buffer. A single transfer is limited to 64 MiB. Use trusted input.
-Malformed layouts or broken connections can still abort the client.
+mapped ranges and pixel layout. The daemon enables ANGLE's emulated
+multi-draw extensions on Metal. A single multi-draw retains every vertex
+range and uses either copied client indices or element buffer offsets.
+
+Large uploads bypass the thread's batch queue. Transfers use a signed
+32-bit byte limit (2 GiB minus one byte). The threaded test compares a
+64 MiB + 16 byte buffer and checks a pixel read past the 64 MiB boundary.
+Use trusted input. Malformed layouts or broken connections can still abort
+the client.
 See [#3117](https://github.com/hahnlee/aim/issues/3117).
 
 Each session gets its own ANGLE display key. A private build of ANGLE makes

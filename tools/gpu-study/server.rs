@@ -472,10 +472,28 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                 DISPLAY => {
                     let mut s = session.lock().unwrap();
                     let key = s.key() as isize;
+                    // ANGLE implements multi-draw on Metal in its GL frontend.
+                    // The display retains this EGL attribute across initialization.
+                    static FEATURES: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+                    let features = FEATURES.get_or_init(|| {
+                        [
+                            c"alwaysEnableEmulatedMultidrawExtensions".as_ptr() as usize,
+                            0,
+                        ]
+                    });
                     s.d = eglGetPlatformDisplay(
                         0x3202,
                         0,
-                        [0x3203, 0x3489, 0x34dc, key, 0x3038].as_ptr(),
+                        [
+                            0x3203,
+                            0x3489,
+                            0x34dc,
+                            key,
+                            0x3466,
+                            features.as_ptr() as isize,
+                            0x3038,
+                        ]
+                        .as_ptr(),
                     );
                     reply!(s.d != 0)
                 }
@@ -763,8 +781,11 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                         let mut s = session.lock().unwrap();
                         let ctx = s.bindings[&thread::current().id()][2];
                         let v = s.arrays.entry((ctx, i)).or_default();
-                        v.resize(offset + length, 0);
-                        v[offset..].copy_from_slice(&data);
+                        // Later ranges in the same multi-draw may start lower.
+                        if v.len() < offset + length {
+                            v.resize(offset + length, 0);
+                        }
+                        v[offset..offset + length].copy_from_slice(&data);
                         if bound != 0 {
                             glBindBuffer(0x8892, 0);
                         }
@@ -1004,7 +1025,9 @@ fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
         }
         let presents = session.lock().unwrap().presents;
         if presents != 0 {
-            eprintln!("GPU session pid={pid} presents={presents}");
+            // Other processes share this log. Emit the whole record in one write.
+            let line = format!("GPU session pid={pid} presents={presents}\n");
+            io::stderr().write_all(line.as_bytes())?;
         }
         Ok(())
     })

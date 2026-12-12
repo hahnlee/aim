@@ -452,6 +452,9 @@ fn compare(guest: &Guest<'_>, dir: &Path, allocator_log: &Path) {
         assert!(
             out.status.success()
                 && stdout.contains("ok mapped vertices, indexed draw and padded texture rows")
+                && stdout.contains("ok buffer upload and readback beyond 64 MiB")
+                && (name == "direct"
+                    || stdout.contains("ok multi-draw client indices and buffer offsets"))
                 && stdout.contains("ok concurrent EGL")
                 && stdout.contains("ok ordered window fence")
         );

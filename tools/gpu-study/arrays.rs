@@ -270,12 +270,10 @@ pub(super) fn indexed(ptr: usize, count: i32, ty: u32, base: i32) {
     if !client {
         return;
     }
-    let width = match ty {
-        0x1401 => 1,
-        0x1403 => 2,
-        0x1405 => 4,
-        _ => return,
-    };
+    let width = index_width(ty);
+    if width == 0 {
+        return;
+    }
     let size = count as usize * width;
     if size > LIMIT {
         return;
@@ -302,5 +300,38 @@ pub(super) fn indexed(ptr: usize, count: i32, ty: u32, base: i32) {
     }
     if min >= 0 && min <= max {
         with_link(|l| prepare(l, min as usize, (max - min + 1) as usize));
+    }
+}
+
+pub(super) fn multi_indexed(indices: usize, counts: usize, ty: u32, draws: i32, bases: usize) {
+    if indices == 0 || counts == 0 {
+        return;
+    }
+    for i in 0..draws.max(0) as usize {
+        unsafe {
+            let count = *(counts as *const i32).add(i);
+            if count > 0 {
+                let base = if bases == 0 {
+                    0
+                } else {
+                    *(bases as *const i32).add(i)
+                };
+                indexed(*(indices as *const usize).add(i), count, ty, base);
+            }
+        }
+    }
+}
+
+pub(super) fn multi_sequential(first: usize, counts: usize, draws: i32) {
+    if first == 0 || counts == 0 {
+        return;
+    }
+    for i in 0..draws.max(0) as usize {
+        unsafe {
+            sequential(
+                *(first as *const i32).add(i),
+                *(counts as *const i32).add(i),
+            )
+        }
     }
 }
