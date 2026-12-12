@@ -31,7 +31,6 @@ unsafe extern "C" {
     fn eglDestroyContext(d: H, c: H) -> u32;
     fn eglReleaseThread() -> u32;
     fn eglGetCurrentDisplay() -> H;
-    fn eglGetCurrentContext() -> H;
     fn eglGetCurrentSurface(k: u32) -> H;
     fn eglQueryString(d: H, k: u32) -> *const c_char;
     fn glGetString(k: u32) -> *const c_char;
@@ -308,7 +307,6 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                     reply!(ok, v)
                 }
                 CURRENT_DISPLAY => reply!(eglGetCurrentDisplay() != 0),
-                CURRENT_CONTEXT => reply!(s.contexts.id(eglGetCurrentContext())),
                 CURRENT_SURFACE => reply!(s.surfaces.id(eglGetCurrentSurface(w!()))),
                 FINISH => {
                     glFinish();

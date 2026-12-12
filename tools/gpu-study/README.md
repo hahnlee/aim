@@ -45,7 +45,7 @@ failures. ANGLE's strings do not specify the proxy's capabilities. A
 general application driver must handle multiple threads, window buffers,
 fences, device loss and Vulkan separately. See [#3117](https://github.com/hahnlee/aim/issues/3117).
 
-## Observations on macOS 27.0.1, 2026-12-12
+## Original measurements on macOS 27.0.1, 2026-12-12 (d9294ea94)
 
 Three daemon starts, eight pairs per start with alternating order. Each
 program forks twice, once after obtaining a display and once after
@@ -84,6 +84,29 @@ spawn (26 of 30 favored fork). The fork child uses only local buffers and
 descriptor I/O before exiting. This leaves the wider post-fork runtime
 and XPC limitations in [the fork design](../../docs/fork.md) unresolved.
 
-The startup gain is visible with AIM's existing spawn path. Sustained
-drawing suffers from encoding and replay overhead. These measurements
-do not establish a full Android boot or application frame-rate gain.
+## Removing a synchronous query per draw
+
+The guest's external sampler support checks the current context after
+`glUseProgram`. Each query used to flush the command queue and wait for
+the server. Counting commands showed exactly 500 such round trips per
+500-draw batch in each of 16 samples. The client now records the thread's
+binding on successful `eglMakeCurrent`, including unbind. A failed change
+leaves the old binding intact. This eliminated all 500 queries in each
+of 16 instrumented samples. No shared command queue was needed.
+
+Repeating the three runs without instrumentation gave these medians.
+All 48 final image pairs again matched byte for byte.
+
+| Measurement | Direct | Daemon | Daemon faster |
+| --- | ---: | ---: | ---: |
+| First pixel | 61.474 ms | 24.871 ms | 48/48 |
+| Draw and read back | 317.4 µs | 317.5 µs | 26/48 |
+| Per draw in the 500-draw batch | 4.240 µs | 3.655 µs | 33/48 |
+| 1080p draw through glFinish | 361.95 µs | 383.95 µs | 16/48 |
+| 1080p readback | 5.966 ms | 6.018 ms | 14/48 |
+| Whole workload | 482.649 ms | 384.743 ms | 24/24 |
+| Estimated CPU | 297.892 ms | 284.046 ms | 21/24 |
+
+The two runs of the experiment had separate direct controls. These are
+offscreen timings with a running daemon. They do not establish a full
+Android boot or application frame-rate gain.

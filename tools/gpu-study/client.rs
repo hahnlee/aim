@@ -197,7 +197,11 @@ unsafe extern "C" fn eglCreatePbufferSurface(d: H, c: H, a: *const i32) -> H {
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32 {
-    ask(MAKE_CURRENT, &[d as u32, a as u32, b as u32, c as u32])
+    let ok = ask(MAKE_CURRENT, &[d as u32, a as u32, b as u32, c as u32]);
+    if ok != 0 {
+        CURRENT.set(c);
+    }
+    ok
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglQueryString(d: H, k: u32) -> *const c_char {
@@ -339,9 +343,14 @@ unsafe extern "C" fn eglGetConfigAttrib(d: H, c: H, k: u32, v: *mut u32) -> u32 
 extern "C" fn eglGetCurrentDisplay() -> H {
     ask(CURRENT_DISPLAY, &[]) as H
 }
+// The probe changes the thread binding only through eglMakeCurrent.
+// glUseProgram queries it for external samplers, even in a draw batch.
+thread_local! {
+    static CURRENT: std::cell::Cell<H> = const { std::cell::Cell::new(0) };
+}
 #[unsafe(no_mangle)]
 extern "C" fn eglGetCurrentContext() -> H {
-    ask(CURRENT_CONTEXT, &[]) as H
+    CURRENT.get()
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglGetCurrentSurface(k: u32) -> H {

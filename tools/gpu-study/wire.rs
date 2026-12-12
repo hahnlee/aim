@@ -30,7 +30,6 @@ pub const DRAW: u8 = 25;
 pub const READ_PIXELS: u8 = 26;
 pub const CONFIG_ATTRIB: u8 = 27;
 pub const CURRENT_DISPLAY: u8 = 28;
-pub const CURRENT_CONTEXT: u8 = 29;
 pub const CURRENT_SURFACE: u8 = 30;
 pub const FINISH: u8 = 31;
 pub const SHARED: u8 = 32;
