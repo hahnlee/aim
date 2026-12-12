@@ -7,23 +7,17 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-12
 
-Four interleaved pairs of headless boots compared `32c7cb999` and
-`87c25719f` on one disposable data image.
-Both builds verified odsign, loaded BPF programs and cold-started Settings
-on every run. Times are medians from guest-init start to boot completion,
-except for the app launch measured after log collection.
+All seven headless boots with Android logd verified odsign, loaded BPF
+programs and launched Settings. From invoking aimctl to `sys.boot_completed=1`,
+the first launch on disposable data from the userdata template took 4.122 s.
+Six repeat boots took 2.705 s (median, range 2.664–2.885 s).
 
-| Measurement | Before recvmsg change | With recvmsg change |
-| --- | ---: | ---: |
-| Repeat boot | 2.764 s | 2.712 s |
-| Estimated guest process tree CPU | 8.378 s | 8.265 s |
-| Settings cold start | 161 ms | 198 ms |
-
-Boot times overlapped. Settings took longer in all four pairs
-([#3109](https://github.com/hahnlee/aim/issues/3109)). Both builds reported
-log drops after screen enable ([#3108](https://github.com/hahnlee/aim/issues/3108)).
-The [native log receiver experiment](boot-status/timeline.md#log-reception)
-uses a private socket. The guest still runs Android's logd.
+Repeat boots took 2.687 s from guest-init start and used an estimated
+8.384 CPU seconds in its process tree (medians). After log collection,
+Settings cold-started in 140 ms (median of six). The first launch was warm.
+See [log reception](boot-status/timeline.md#log-reception) for the separate
+native daemon tests, [log drops](https://github.com/hahnlee/aim/issues/3108)
+and [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
 ## How to reproduce
 

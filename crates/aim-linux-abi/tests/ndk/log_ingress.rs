@@ -1,4 +1,4 @@
-//! Isolated logdw ingress experiment. No production log socket or readers.
+//! Isolated logdw and logdr tests using private sockets.
 //! LXCR identifies a transport frame, not an authenticated host principal.
 use super::*;
 use std::os::unix::net::UnixDatagram;
@@ -185,4 +185,67 @@ fn native_log_ingress() {
     for _ in 0..3 {
         burst(&g, &prog);
     }
+}
+
+#[test]
+fn native_log_daemon_round_trip() {
+    use aim_android_init::ImageRoot;
+    use aim_android_init::props::load::{
+        PropertyInitOptions, create_serialized_property_info, property_init,
+    };
+    use std::io::{BufRead, BufReader};
+    let Some(image) = image() else {
+        aim_paths::skip("the extracted image is missing");
+        return;
+    };
+    let g = Guest::new(&image, "log-daemon");
+    let root = ImageRoot::new(&image);
+    let vendor_api_level = aim_android_init::rc::vendor_android_version(&root).unwrap_or(36);
+    let info = create_serialized_property_info(&root, vendor_api_level, &mut Vec::new()).unwrap();
+    let mut props =
+        aim_guest_init::props::mapped_properties(&g.runtime.join("dev/__properties__"), info)
+            .unwrap();
+    property_init(
+        &mut props,
+        &root,
+        &PropertyInitOptions {
+            vendor_api_level,
+            ..Default::default()
+        },
+    );
+    let dir = g.runtime.join("dev/socket");
+    std::fs::remove_dir(&dir).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aim-logd"))
+        .arg(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(daemon.stdout.take().unwrap());
+    let mut ready = String::new();
+    output.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let ready = props.init_set("logd.ready", "true");
+    assert_eq!(ready.error, None);
+    for message in ["first-record", "second-record"] {
+        let (ok, out) = g.run(&["/system/bin/log", "-t", "IngressTest", message]);
+        assert!(ok, "{out}");
+    }
+    let (ok, out) = g.run(&[
+        "/system/bin/logcat",
+        "-d",
+        "-b",
+        "main",
+        "-v",
+        "raw",
+        "-s",
+        "IngressTest",
+    ]);
+    drop(daemon.stdin.take());
+    let status = daemon.wait().unwrap();
+    let mut stats = String::new();
+    output.read_to_string(&mut stats).unwrap();
+    assert!(status.success() && stats.contains("rejected=0 "), "{stats}");
+    assert!(ok && out.contains("first-record\nsecond-record\n"), "{out}");
+    assert!(!dir.join("logdr").exists() && !dir.join("logdw").exists());
 }

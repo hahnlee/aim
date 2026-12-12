@@ -155,3 +155,23 @@ all 180,000 sequenced writes in six bursts and retained the latest 512
 records. This measures ingress only. The test trusts its isolated sender,
 and the frame alone cannot authenticate a writer. The original logd still
 owns the boot sockets, access control, storage and readers.
+
+### Standalone native log daemon
+
+Run `cargo test --release -p aim-linux-abi --test ndk native_log_daemon_round_trip -- --nocapture`
+with the extracted image. The harness starts `aim-logd` with a new private
+socket directory, publishes `logd.ready` after both sockets bind and checks
+the image's log and logcat binaries. Closing the launcher's stdin pipe
+stops the daemon and removes the sockets.
+
+The daemon stores 256 KiB of logger entries per buffer (main through crash).
+It serves dumpAndClose and stream requests with buffer, PID and tail filters.
+In three isolated runs, live logcat read two messages, then a separate
+liblog producer sent 30,000 numbered messages. Each PID-filtered dump
+returned the last 1,807 in order (28,193 through 29,999). Older entries
+were evicted as the buffer filled.
+
+Only use this with trusted processes in one private test guest. UID filtering
+relies on in-band credentials. The [boot integration requirements](https://github.com/hahnlee/aim/issues/3110)
+include authenticated guest identity, Android access policy, control and
+audit interfaces, and init lifecycle. All boot timings above use Android logd.
