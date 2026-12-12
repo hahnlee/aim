@@ -45,9 +45,17 @@ fn setup_cgroup_hierarchy(
 ) -> Result<(), String> {
     // MountV2CgroupController applies the descriptor to the mounted root before
     // CreateV2SubHierarchy. ProcessGroup reads this root's owner for new groups.
-    fs.mkdir(root, Some(mode), Some(uid), Some(gid))?;
-    for sub in ["apps", "system"] {
-        fs.mkdir(&format!("{root}/{sub}"), Some(mode), Some(uid), Some(gid))?;
+    for path in [
+        root.to_owned(),
+        format!("{root}/apps"),
+        format!("{root}/system"),
+    ] {
+        fs.mkdir(&path, Some(mode), Some(uid), Some(gid))?;
+        // Android delegates process migration to system_server. cgroup v2 also
+        // checks its write access to the source and destination's common ancestor.
+        let procs = format!("{path}/cgroup.procs");
+        fs.chown(uid, Some(gid), &procs)?;
+        fs.chmod(mode, &procs)?;
     }
     Ok(())
 }
@@ -1530,8 +1538,11 @@ mod cgroup_tests {
                 .collect::<Vec<_>>(),
             [
                 "/sys/fs/cgroup",
+                "/sys/fs/cgroup/cgroup.procs",
                 "/sys/fs/cgroup/apps",
-                "/sys/fs/cgroup/system"
+                "/sys/fs/cgroup/apps/cgroup.procs",
+                "/sys/fs/cgroup/system",
+                "/sys/fs/cgroup/system/cgroup.procs"
             ]
         );
         for suffix in ["", "apps", "system"] {
@@ -1540,13 +1551,13 @@ mod cgroup_tests {
         }
         setup_cgroup_hierarchy(&mut fs, "/sys/fs/cgroup", 0o750, 2100, 2200).unwrap();
         for suffix in ["", "apps", "system"] {
-            let inode = crate::guest_inode::read(&root.join(suffix))
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                (inode.uid, inode.gid, inode.mode),
-                (Some(2100), Some(2200), Some(0o750))
-            );
+            for entry in [root.join(suffix), root.join(suffix).join("cgroup.procs")] {
+                let inode = crate::guest_inode::read(&entry).unwrap().unwrap();
+                assert_eq!(
+                    (inode.uid, inode.gid, inode.mode),
+                    (Some(2100), Some(2200), Some(0o750))
+                );
+            }
         }
         std::fs::remove_dir_all(directory).unwrap();
     }

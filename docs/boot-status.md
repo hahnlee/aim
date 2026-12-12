@@ -3838,6 +3838,9 @@ and actual SystemServer credentials. SetupCgroups now applies the configured
 mode/UID/GID to the same mounted root before children, as original
 MountV2CgroupController does. A real inode regression verifies root identity,
 root-before-child ordering, the configured 1000:1000/0775 and an alternate tuple.
+SetupCgroups also applies the descriptor to `cgroup.procs` at the root and
+in `apps` and `system`, so the common ancestor has the configured migration
+permissions.
 No stat, DAC or capability guard is relaxed. C109 actually confirms root 1000:1000/0775, keeps the original WebView isolated
 process alive, completes relro1/1 and DOM verification, and renders inspected
 HTML/SVG. The unchanged immutable runtime pair then completes two real guest
