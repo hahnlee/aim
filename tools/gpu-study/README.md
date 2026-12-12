@@ -13,7 +13,8 @@ Use the pinned NDK, built ANGLE and mounted derived image from
 [the build guide](../../docs/build.md). From the checkout root, run
 one guest test at a time. The build script needs the NDK wrapper and
 link directory from the HAL build. It uses Ninja's compilation database to
-rebuild the Metal command queue and relink a private copy of ANGLE under
+rebuild the Metal command queue and shader translation code, then relink
+a private copy of ANGLE under
 `target/aim/gpu-study/angle`. Both comparison paths use this copy. The
 ordinary graphics test keeps the original ANGLE build. The comparison maps
 its rebuilt `libGLES_aim.so` read-only into each disposable guest, leaving the
@@ -244,6 +245,23 @@ and 0.483 ms. Whole workload time fell from 389.921 to 282.635 ms and
 estimated CPU from 166.690 to 136.685 ms. The 1080p draw-only loop
 waiting on glFinish each frame took 172.895 µs directly and 196.955 µs
 remotely. These measurements precede the explicit destruction checks.
+
+## Reusing Metal shader translations
+
+The private ANGLE build keeps successful vertex and fragment translations
+with empty compiler logs in process memory. ANGLE's shader binary omits
+the Metal reflection used at link time. The cache retains that reflection
+alongside the compiled state and copies both on a hit. The key uses ANGLE's
+shader hash with the final Metal options, and lookup also checks the source.
+A miss follows the normal ANGLE compile path. The threaded fixture
+recompiles one shader with a uniform, invalid code and a constant color,
+then checks the restored uniform and pixels.
+
+Both study paths use this build. Only the daemon can reuse a translation
+across guest processes. Its trusted clients share the cache until daemon
+exit. Nothing is written to disk. The eviction budget is 8 MiB, charging
+source and translated text plus 64 KiB per entry for metadata. This caps
+the count at 128. The actual heap footprint depends on shader metadata.
 
 ## GLES fences
 

@@ -795,6 +795,45 @@ static void buffered_frame(void) {
     printf("ok mapped vertices, indexed draw and padded texture rows\n");
 }
 
+// A translation may be reused across shader objects. Compile status and
+// the linked uniforms must still follow the latest source on each object.
+static void recompile_shader(void) {
+    const char* tint = "#version 300 es\nprecision mediump float; uniform vec4 tint;"
+                       "out vec4 color; void main() { color = tint; }";
+    const char* invalid = "#version 300 es\nvoid main() { missing(); }";
+    GLuint vs = shader(GL_VERTEX_SHADER, kVertex);
+    GLuint fs = shader(GL_FRAGMENT_SHADER, kFragment);
+    const char* sources[] = {tint, invalid, kFragment, tint};
+    for (int i = 0; i < 4; ++i) {
+        glShaderSource(fs, 1, &sources[i], NULL);
+        glCompileShader(fs);
+        GLint ok = 0;
+        glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+        CHECK(ok == (sources[i] != invalid), "recompile status %d", i);
+        if (!ok) continue;
+        GLuint p = glCreateProgram();
+        glAttachShader(p, vs);
+        glAttachShader(p, fs);
+        glBindAttribLocation(p, 0, "pos");
+        glLinkProgram(p);
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        CHECK(ok, "recompile link %d", i);
+        glUseProgram(p);
+        GLint location = glGetUniformLocation(p, "tint");
+        CHECK((location >= 0) == (sources[i] == tint), "recompile uniform %d", i);
+        if (location >= 0) glUniform4f(location, 1, 0, 0, 1);
+        frame(p, 0, 0, 1);
+        uint8_t pixel[4];
+        glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        CHECK(at(pixel, 4, 0, 0) == (location >= 0 ? 0xff0000ff : 0x00ff00ff),
+              "recompile pixel %d", i);
+        glDeleteProgram(p);
+    }
+    glDeleteShader(fs);
+    glDeleteShader(vs);
+    CHECK(glGetError() == GL_NO_ERROR, "shader recompile error");
+}
+
 static void window_frames(EGLDisplay, EGLContext, EGLSurface, GLuint, int);
 
 // One display, two concurrent render threads sharing a program. Each has
@@ -1110,6 +1149,8 @@ int main(int argc, char** argv) {
     printf("ok pbuffer clear + triangle\n");
 
     if (argc > 1 && strcmp(argv[1], "threads") == 0) {
+        recompile_shader();
+        glUseProgram(prog);
         buffered_frame();
         thread_handoff(dpy, config, ctx, pbuffer, prog);
         CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
