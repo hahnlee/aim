@@ -25,6 +25,8 @@ use std::process::Command;
 
 const LOCK: &str = "upstream/angle.lock";
 const ARGS: &str = "upstream/angle-args.gn";
+const READBACK: &str = "patches/angle/readback.patch";
+const WRAPPER: &str = "upstream/angle-cc.sh";
 const DEPOT_TOOLS: &str = "https://chromium.googlesource.com/chromium/tools/depot_tools.git";
 
 pub fn node() -> Node {
@@ -32,10 +34,10 @@ pub fn node() -> Node {
     Node {
         name: "angle".into(),
         deps: Vec::new(),
-        inputs: vec![repo(LOCK), repo(ARGS)],
+        inputs: vec![repo(LOCK), repo(ARGS), repo(READBACK), repo(WRAPPER)],
         outputs: vec![out.join("libEGL.dylib"), out.join("libGLESv2.dylib")],
         tools: vec![Tool::Python, Tool::Ninja],
-        recipe: 2,
+        recipe: 3,
         action: Action::Angle,
         boot: true,
     }
@@ -145,6 +147,18 @@ pub fn run(log: &mut Log) -> Result<(), String> {
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(&sdk, &link).map_err(|e| e.to_string())?;
     }
+    // Keep the shared checkout pristine. The GN compiler wrapper substitutes
+    // this one source file, which clang tracks in its depfile.
+    let framebuffer = "FrameBufferMtl.mm";
+    let patched = log.output(
+        Command::new("patch")
+            .args(["-s", "-t", "-N", "-F0", "-r", "/dev/null", "-o", "-", "-i"])
+            .arg(repo(READBACK))
+            .arg(src.join("src/libANGLE/renderer/metal").join(framebuffer)),
+    )?;
+    write_if_changed(&out.join(framebuffer), patched.as_bytes(), 0o644)?;
+    let wrapper = fs::read(repo(WRAPPER)).map_err(|e| e.to_string())?;
+    write_if_changed(&out.join("aim-cc.sh"), &wrapper, 0o644)?;
     let mut args = fs::read(repo(ARGS)).map_err(|e| e.to_string())?;
     args.extend(format!("mac_sdk_path = \"//out/AimRelease/sdk/{sdk_name}\"\n").as_bytes());
     let path = path_with(&aim_paths::fetched().join("depot_tools"));

@@ -1,0 +1,14 @@
+--- FrameBufferMtl.mm
++++ FrameBufferMtl.mm
+@@ -1647,1 +1647,10 @@
+-    if (features.copyTextureToBufferForReadOptimization.enabled)
++    // AIM: avoid one getBytes per row on Apple silicon. The staging helper
++    // copies the whole level, so leave small and partial reads alone.
++    const bool stageFullFrame =
++        area.width >= 256 && area.height >= 256 && texture->textureType() == MTLTextureType2D &&
++        (texture->pixelFormat() == MTLPixelFormatRGBA8Unorm ||
++         texture->pixelFormat() == MTLPixelFormatBGRA8Unorm) &&
++        static_cast<uint32_t>(area.width) == texture->width(renderTarget->getLevelIndex()) &&
++        static_cast<uint32_t>(area.height) == texture->height(renderTarget->getLevelIndex()) &&
++        static_cast<size_t>(area.width) * area.height <= 4096 * 4096;
++    if (features.copyTextureToBufferForReadOptimization.enabled || stageFullFrame)

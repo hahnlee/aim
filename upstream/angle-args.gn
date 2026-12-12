@@ -8,3 +8,4 @@ angle_enable_null = false
 angle_enable_d3d11 = false
 angle_build_all = false
 target_cpu = "arm64"
+cc_wrapper = "bash aim-cc.sh"

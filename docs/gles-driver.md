@@ -34,27 +34,18 @@ namespace. One library serves EGL, GLES 1 and GLES 2/3.
 - The ANGLE pin is `37c976ffba9d2940add977cad9945b23de14c150`
   (`upstream/angle.lock`), a checkout of
   `chromium.googlesource.com/angle/angle` (with `gclient sync`) in
-  `_build/angle-source`, built with `gn gen out/AimRelease` and these
-  `args.gn` (`upstream/angle-args.gn`), then `ninja -C out/AimRelease
-  libEGL libGLESv2`. The `angle` node of `cargo aim` does all of this
-  ([build.md](build.md), "ANGLE"):
+  `_build/angle-source`. Use `cargo aim build angle` to build the Metal
+  backend with the pinned SDK and readback patch ([build.md](build.md), "ANGLE").
 
-  ```
-  is_debug = false
-  is_component_build = true
-  angle_enable_metal = true
-  angle_enable_gl = false
-  angle_enable_vulkan = false
-  angle_enable_wgpu = false
-  angle_enable_null = false
-  angle_enable_d3d11 = false
-  angle_build_all = false
-  target_cpu = "arm64"
-  ```
+## Pixel readback
 
-  plus `mac_sdk_path`, the macOS SDK the pin's Chromium build is made with
-  (`MAC_SDK_VERSION` of the lock): its lld cannot link against later
-  SDKs (#1603).
+For a full 2D RGBA8 or BGRA8 level at least 256 pixels on each side and
+at most 16,777,216 pixels, AIM enables ANGLE's Metal staging buffer.
+The GPU copies the level once instead of the CPU calling `getBytes` per
+row. ANGLE still handles clipping, row order, format conversion and pack
+state. The limit caps temporary storage at 64 MiB. A partial read would
+also copy the entire level, so it keeps ANGLE's default path. Reads into
+an application's pixel pack buffer already take a separate path.
 
 ## Thunks
 

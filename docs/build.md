@@ -108,7 +108,7 @@ non-cargo stages are declared in code:
 | `xsdc` | | `upstream/android16-xsdc.lock`, `upstream/java-toolchain.lock` | `target/aim/xsdc` |
 | `art` | `xsdc`, `image` | `patches/art-android/*`, `tools/art-android/*`, `upstream/java-toolchain.lock`; found: n2's deps log | `target/aim/art/stripped` |
 | `boot-image` | `art`, `image`, `host/linux-run` (order only) | | `target/aim/boot-image/framework` |
-| `angle` | | `upstream/angle.lock`, `upstream/angle-args.gn` | `_build/angle-source/out/AimRelease` |
+| `angle` | | `upstream/angle.lock`, `upstream/angle-args.gn`, `upstream/angle-cc.sh`, `patches/angle/readback.patch` | `_build/angle-source/out/AimRelease` |
 | `moltenvk` | | `upstream/moltenvk.lock` | `target/aim/moltenvk` (`libMoltenVK.dylib`, `LICENSE`, `vk.xml`) |
 | `device-services` | `image` | `upstream/java-toolchain.lock`, `java/device-services/*`, `java/framework-overlay/*`, `java/settings-overlay/*`, `java/notification-permission/*` | `target/aim/device-services`: `aim-services.jar`, the platform's `systemserverclasspath.pb` with it appended, `framework-overlay.apk`, `settings-overlay.apk`, `notification-permission.apk` ("Java") |
 | `system-server` | `image`, `device-services` | `image/native-services`, `image/system-server-redirects` | `target/aim/system-server/services.jar`, SystemServer without the start of the natively implemented services and with the redirected call sites (docs/system-services.md) |
@@ -350,6 +350,13 @@ checkout is fetched (git at the pin, `scripts/bootstrap.py`, depot_tools'
 `gclient sync`); an existing one is never changed, since other checkouts may
 share it. Its build stays in the checkout's own `out/` for the same reason:
 a second ANGLE build per worktree would cost gigabytes.
+
+The node applies `patches/angle/readback.patch` to a copy of
+`FrameBufferMtl.mm` in the output directory. GN's compiler wrapper
+(`upstream/angle-cc.sh`) substitutes this copy for that translation unit.
+See [Pixel readback](gles-driver.md#pixel-readback) for the scope.
+The Metal shader build requires `xcrun metal` (install with
+`xcodebuild -downloadComponent MetalToolchain` if missing).
 
 ## Tests
 
