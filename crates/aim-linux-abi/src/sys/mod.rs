@@ -55,6 +55,8 @@ mod fd_visibility;
 pub(crate) mod fdtab;
 mod fileattr;
 mod fork;
+#[cfg(feature = "native-fork-study")]
+pub use fork::native::enable_native_fork_study;
 mod fown;
 mod fs;
 pub(crate) mod fscrypt;

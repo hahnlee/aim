@@ -495,6 +495,19 @@ pub fn register_current(ctx: *mut GuestContext, stacks: HostStacks) {
     }
 }
 
+#[cfg(feature = "native-fork-study")]
+pub(super) fn rebind_fork_child(ctx: &mut GuestContext) {
+    let stacks = current().unwrap().stacks.lock().unwrap().take().unwrap();
+    with_table_mut(|t| t.clear());
+    // SAFETY: register_current stored one strong reference for this
+    // context. No other host thread survived the fork.
+    unsafe {
+        drop(Arc::from_raw(ctx.thread));
+    }
+    ctx.thread = std::ptr::null();
+    register_current(ctx, stacks);
+}
+
 // ---- clone ----------------------------------------------------------------------
 
 struct Boot {

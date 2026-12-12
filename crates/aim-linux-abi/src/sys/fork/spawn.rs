@@ -1616,7 +1616,11 @@ pub fn reserve_fds(list: &str) -> Result<(), crate::errno::Errno> {
 
 /// Give fd `fd` its close-on-exec flag and, for a kqueue made again here,
 /// its status flags (O_NONBLOCK and O_ASYNC, host bits).
-fn restore_descriptor_flags(fd: i32, cloexec: bool, status: i32) -> Result<(), errno::Errno> {
+pub(super) fn restore_descriptor_flags(
+    fd: i32,
+    cloexec: bool,
+    status: i32,
+) -> Result<(), errno::Errno> {
     let flags = if cloexec { libc::FD_CLOEXEC } else { 0 };
     // SAFETY: plain fcntl.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } < 0 {

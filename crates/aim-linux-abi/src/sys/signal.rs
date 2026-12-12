@@ -658,6 +658,10 @@ fn unkillable_drops(pid: i32, sig: i32) -> bool {
 fn route_external() {
     loop {
         EXTERNAL_ROUTER.park(0, None);
+        #[cfg(feature = "native-fork-study")]
+        if STOP_ROUTER.load(SeqCst) {
+            return;
+        }
         drain_external();
         let fatal = GROUP_FATAL.load(SeqCst);
         if fatal != 0 {
@@ -1399,6 +1403,42 @@ fn forward(hsig: i32, extra: i32) {
     );
 }
 
+#[cfg(feature = "native-fork-study")]
+static STOP_ROUTER: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "native-fork-study")]
+static ROUTER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn start_router() {
+    let handle = std::thread::Builder::new()
+        .name("linux-abi-signals".into())
+        .spawn(route_external)
+        .expect("the external signal router thread");
+    #[cfg(feature = "native-fork-study")]
+    {
+        *ROUTER.lock().unwrap() = Some(handle);
+    }
+    #[cfg(not(feature = "native-fork-study"))]
+    drop(handle);
+}
+
+#[cfg(feature = "native-fork-study")]
+pub(super) fn stop_router() {
+    STOP_ROUTER.store(true, SeqCst);
+    EXTERNAL_ROUTER.unpark();
+    ROUTER.lock().unwrap().take().unwrap().join().unwrap();
+}
+
+#[cfg(feature = "native-fork-study")]
+pub(super) fn restart_router(child: bool) {
+    if child {
+        *process() = Pending::new();
+        EXTERNAL.store(0, SeqCst);
+    }
+    STOP_ROUTER.store(false, SeqCst);
+    start_router();
+    EXTERNAL_ROUTER.unpark();
+}
+
 /// Install the host handlers: faults, the carrier, and a forwarder for
 /// every signal whose Linux default is not "ignore" (a forwarded signal the
 /// guest blocks must stay pending instead of taking the host default), and
@@ -1410,10 +1450,7 @@ fn forward(hsig: i32, extra: i32) {
 pub fn install_host_handlers() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::thread::Builder::new()
-            .name("linux-abi-signals".into())
-            .spawn(route_external)
-            .expect("the external signal router thread");
+        start_router();
         forward(CARRIER, 0);
         for sig in 1..32 {
             let h = to_host(sig);

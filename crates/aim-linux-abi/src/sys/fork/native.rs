@@ -1,0 +1,200 @@
+//! Experimental standalone guest fork. Only the calling host thread may
+//! exist at fork. Never use this path for a boot or a live host module.
+use super::{
+    child_started,
+    spawn::{self, ChildSetup},
+    state,
+};
+use crate::{
+    context::{self, GuestContext},
+    errno::{self, EAGAIN, EIO},
+    sys::{cred, fdtab, posix_locks, procfs, pty_owner, signal, thread, wait},
+};
+use std::{
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_native_fork_study() {
+    ENABLED.store(true, Ordering::Relaxed);
+}
+
+fn host_threads() -> Option<i32> {
+    // SAFETY: Darwin fills a local task-info record.
+    unsafe {
+        let mut info: libc::proc_taskinfo = std::mem::zeroed();
+        let size = size_of_val(&info) as i32;
+        let n = libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        );
+        (n == size).then_some(info.pti_threadnum)
+    }
+}
+
+pub(super) fn eligible(flags: u64, setup: &ChildSetup) -> bool {
+    ENABLED.load(Ordering::Relaxed)
+        && flags & !(super::CLONE_CHILD_SETTID | super::CLONE_CHILD_CLEARTID) == 17
+        && setup.traced.is_none()
+        && setup.thread_of.is_none()
+        && !crate::hostcall::used()
+        && thread::with_table(|t| t.len() == 1)
+        && host_threads() == Some(2)
+}
+
+fn io(e: std::io::Error) -> i32 {
+    errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))
+}
+
+pub(super) fn fork(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i64> {
+    launch(ctx, setup).map_err(|e| -(e as i64))
+}
+
+fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
+    let mounts = crate::vfs::fork_mounts_text(false)?;
+    let mut w = state::Writer::default();
+    procfs::fork_save(&mut w);
+    signal::fork_save(&mut w);
+    thread::fork_save(&mut w);
+    let blob = w.into_bytes();
+    let mut queues = Vec::new();
+    for fd in fdtab::kqueue_fds() {
+        // SAFETY: only read descriptor flags.
+        let (flags, status) = unsafe {
+            (
+                libc::fcntl(fd, libc::F_GETFD),
+                libc::fcntl(fd, libc::F_GETFL),
+            )
+        };
+        if flags < 0 || status < 0 {
+            return Err(errno::last());
+        }
+        queues.push((
+            fd,
+            flags & libc::FD_CLOEXEC != 0,
+            status & (libc::O_NONBLOCK | libc::O_ASYNC),
+        ));
+    }
+    let (mut parent, mut child) = UnixStream::pair().map_err(io)?;
+    for stream in [&parent, &child] {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(io)?;
+    }
+    signal::stop_router();
+    // pthread_join can return just before Darwin retires the Mach thread.
+    let deadline = std::time::Instant::now() + Duration::from_millis(5);
+    while host_threads() != Some(1) {
+        if std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+            continue;
+        }
+        signal::restart_router(false);
+        return Err(EAGAIN);
+    }
+    // SAFETY: the signal router has joined and no other host thread
+    // remains. Defer delivery until inherited pending signals are reset.
+    let mut old = 0;
+    let all = !0;
+    let err = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old) };
+    if err != 0 {
+        signal::restart_router(false);
+        return Err(errno::from_darwin(err));
+    }
+    // SAFETY: only this thread remains in the isolated study process.
+    let pid = unsafe { libc::fork() };
+    let error = errno::last();
+    if pid == 0 {
+        drop(parent);
+        let result = restore(ctx, setup, &mut child, &queues, &blob, old);
+        if let Err(e) = result {
+            let _ = child.write_all(&e.to_le_bytes());
+            unsafe { libc::_exit(127) }
+        }
+        return Ok(0);
+    }
+    drop(child);
+    // SAFETY: old is the valid mask saved immediately before fork.
+    assert_eq!(
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) },
+        0
+    );
+    signal::restart_router(false);
+    if pid < 0 {
+        return Err(error);
+    }
+    let mut publish = || -> Result<(), i32> {
+        crate::vfs::publish_fork_mounts(pid, &mounts)?;
+        cred::note_child(pid);
+        pty_owner::inherit_child(pid)?;
+        parent.write_all(&[1]).map_err(io)?;
+        let mut ack = [0; 4];
+        parent.read_exact(&mut ack).map_err(io)?;
+        match i32::from_le_bytes(ack) {
+            0 => Ok(()),
+            e => Err(e),
+        }
+    };
+    if let Err(e) = publish() {
+        // SAFETY: this child has not been handed to the guest yet.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0 && errno::last() == errno::EINTR {
+            }
+        }
+        cred::forget(pid);
+        return Err(e);
+    }
+    eprintln!("[native-fork-study] ready pid={pid}");
+    Ok(pid)
+}
+
+fn restore(
+    ctx: &mut GuestContext,
+    setup: &ChildSetup,
+    child: &mut UnixStream,
+    queues: &[(i32, bool, i32)],
+    blob: &[u8],
+    old: libc::sigset_t,
+) -> Result<(), i32> {
+    // Hold every missing kqueue number before opening any new files.
+    for &(fd, _, _) in queues {
+        // SAFETY: the guest owned this slot before Darwin discarded its kqueue.
+        if unsafe { libc::dup2(child.as_raw_fd(), fd) } < 0 {
+            return Err(errno::last());
+        }
+    }
+    crate::patch::realias_after_fork()?;
+    child.read_exact(&mut [0]).map_err(io)?;
+    context::set_thread_group(unsafe { libc::getpid() });
+    let mut reader = state::Reader::new(blob);
+    crate::sys::procrec::restore_native_record(&mut reader)?;
+    cred::reopen_fork_entry()?;
+    thread::rebind_fork_child(ctx);
+    signal::fork_restore(&mut reader);
+    thread::fork_restore(&mut reader);
+    if !reader.ok() {
+        return Err(EIO);
+    }
+    wait::after_fork_child()?;
+    fdtab::after_fork_child()?;
+    for &(fd, flags, status) in queues {
+        spawn::restore_descriptor_flags(fd, flags, status)?;
+    }
+    posix_locks::reset_fork();
+    posix_locks::attach_fork()?;
+    child_started(ctx, setup.stack, setup.set_tid, setup.clear_tid);
+    signal::restart_router(true);
+    let err = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
+    if err != 0 {
+        return Err(errno::from_darwin(err));
+    }
+    child.write_all(&0i32.to_le_bytes()).map_err(io)
+}

@@ -5,7 +5,7 @@ fork without exec all the time; zygote does it for every app. This page
 describes how the syscall layer (`crates/aim-linux-abi/src/sys/fork/`)
 makes such a fork on Darwin.
 
-## Why not Darwin `fork()`
+## Why the default uses spawn
 
 A child of Darwin `fork()` that does not exec cannot reach XPC services:
 launchd refuses its lookups ("Connection init failed at lookup with error 3
@@ -21,9 +21,9 @@ hooks, and calling `_vproc_post_fork_ping` again in the child does not
 help. We found no public or private API that attaches a fork child to
 such a domain.
 
-Darwin `fork()` also needed a set of fix-ups: the layer's locks held
-across the fork, `__objc_fork_ok`, re-aliasing the stub islands, and
-waiting out exiting threads. Those are gone with it.
+Earlier Darwin fork builds also held the layer's locks across fork,
+used `__objc_fork_ok`, re-aliased the stub islands and waited for exiting
+threads. The default spawn path starts with fresh host runtime state.
 
 ### Scope of the daemon experiment
 
@@ -47,6 +47,37 @@ Native fork would leave the guest runtime with copied locks and just the
 calling thread. The spawned path rebuilds process-local clients, workers,
 kqueues and translation aliases before resuming the guest. A successful
 GPU connection covers none of those invariants.
+
+### Standalone native fork study
+
+The [experimental runner](../crates/aim-linux-abi/src/sys/fork/native.rs)
+requires both the Cargo feature and the CLI option `--native-fork-study`.
+Use only disposable standalone test roots. The option rejects boot path
+maps, external process tables, Binder and graphics configuration. The
+study covers ordinary SIGCHLD forks with one guest thread and no active
+host modules. Other cases, including a running timerfd worker, use spawn.
+It stops and joins the external signal router and verifies that only the
+calling host thread remains before invoking Darwin fork. Failure to reach
+that state within 5 ms returns EAGAIN.
+
+The parent publishes the child's mount and identity records and waits for
+acknowledgement. The child re-establishes executable aliases, its own
+process record, main thread and signal state, rebuilds the guest kqueues
+and attaches to the POSIX lock owner. Both processes restart their signal
+routers. The integration test checks the native acknowledgements as well
+as the guest results and exercises the timerfd fallback.
+
+```sh
+cargo test --release --locked -p aim-linux-abi --features native-fork-study \
+  --test process -- native_fork_study --test-threads=1 --nocapture
+```
+
+With the same release runner and NDK guest, 4,000 mappings and 300 MiB
+touched, median parent return time was 5.47 ms with spawn and 1.48 ms
+with native fork. Through exit and wait the corresponding times were
+6.67 ms and 2.31 ms. Each number is the median of four run medians, ten
+samples per run, alternating the order of each pair. All 80 native
+launches acknowledged readiness. This measures neither ART nor app launch.
 
 ## How a fork is made
 

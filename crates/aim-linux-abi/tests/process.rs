@@ -967,3 +967,69 @@ fn fork_latency_with_a_large_address_space() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[cfg(feature = "native-fork-study")]
+#[test]
+fn native_fork_study() {
+    let Some(root) = root() else { return };
+    let refused = linux_run(
+        root,
+        &["--native-fork-study", "--binder", "invalid", PROGRAM],
+        |_| {},
+    );
+    assert_eq!(refused.status.code(), Some(2));
+    // A live timerfd worker rules out a single-threaded Darwin fork.
+    let fallback = linux_run(
+        root,
+        &["--native-fork-study", PROGRAM, "fork_memory"],
+        |_| {},
+    );
+    assert!(
+        fallback.status.success()
+            && String::from_utf8_lossy(&fallback.stdout).contains("ok fork_memory")
+            && !String::from_utf8_lossy(&fallback.stderr).contains("[native-fork-study] ready")
+    );
+
+    for case in [
+        "fork_wait",
+        "pipe_echo",
+        "fork_new_code",
+        "epoll_fork",
+        "kqueue_fd_cloexec_fork",
+        "fork_memory_runs",
+        "fork_untouched_runs",
+        "identity",
+        "oom_score_adj",
+        "mount_ns",
+        "pidfd_poll",
+        "pidfd_dup",
+        "waitid_variants",
+        "default_sigchld_sigtimedwait",
+    ] {
+        let out = linux_run(root, &["--native-fork-study", PROGRAM, case], |_| {});
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {case}\n"))
+                && log.contains("[native-fork-study] ready pid="),
+            "{case}: {log}"
+        );
+    }
+    let out = linux_run(
+        root,
+        &[
+            "--native-fork-study",
+            PROGRAM,
+            "bench_mappings",
+            "4000",
+            "300",
+        ],
+        |_| {},
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && log.matches("[native-fork-study] ready pid=").count() == 20,
+        "{log}"
+    );
+    eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+}

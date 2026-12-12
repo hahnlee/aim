@@ -186,6 +186,8 @@ fn main() {
         return;
     }
     let mut args = std::env::args_os().skip(1);
+    #[cfg(feature = "native-fork-study")]
+    let mut native_study = false;
     let mut root = PathBuf::from("/");
     // Unset: the default, looked up (and migrated) only when used.
     let mut cache = None;
@@ -224,6 +226,8 @@ fn main() {
         match a.to_str().unwrap_or("") {
             // The audio host module's CoreAudio process (docs/audio.md).
             "--audio-io" => aim_host_audio::io::main(),
+            #[cfg(feature = "native-fork-study")]
+            "--native-fork-study" => native_study = true,
             "--root" => root = PathBuf::from(value()),
             "--cache" => cache = Some(Some(PathBuf::from(value()))),
             "--no-cache" => cache = Some(None),
@@ -309,11 +313,29 @@ fn main() {
             "--exec" => execfn = Some(value().into_vec()),
             "--help" | "-h" => {
                 println!("{USAGE}");
+                #[cfg(feature = "native-fork-study")]
+                println!("  --native-fork-study    experimental fork for stand-alone guest tests");
                 std::process::exit(0);
             }
             _ => break Some(a),
         }
     };
+    #[cfg(feature = "native-fork-study")]
+    if native_study {
+        if root.canonicalize().map_or(true, |p| p == Path::new("/"))
+            || path_map.is_some()
+            || binder.is_some()
+            || by_pid.is_some()
+            || gpu.is_some()
+            || vulkan.is_some()
+            || display.is_some()
+            || posix_control.is_some()
+        {
+            eprintln!("linux-run: native fork study requires an isolated standalone root");
+            std::process::exit(2);
+        }
+        aim_linux_abi::sys::enable_native_fork_study();
+    }
     let cache = cache.unwrap_or_else(aim_linux_abi::cache::Cache::default_dir);
     runtime_args.extend([cstring("--root"), cstring(root.as_os_str().as_bytes())]);
     if let Some(path) = &posix_control {
