@@ -457,7 +457,9 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
         .output()
         .unwrap();
     assert!(
-        control.status.success(),
+        control.status.success()
+            && String::from_utf8_lossy(&control.stdout)
+                .contains("ok independent GPU sessions after multithreaded fork"),
         "{}",
         String::from_utf8_lossy(&control.stderr)
     );

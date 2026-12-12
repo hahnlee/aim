@@ -32,3 +32,7 @@ gpu-study = []
 required-features = ["gpu-study"]
 name = "gpu_daemon"
 path = "../../tools/gpu-study/server.rs"
+
+[[example]]
+name = "gpu_native"
+path = "../../tools/gpu-study/native.rs"

@@ -22,6 +22,22 @@ Sampled process-tree CPU including the daemon averaged 12.35 and 13.19
 core seconds during seconds 15–25. One idle boot per path measured 12.31
 and 8.99 core seconds. Background variation precludes a CPU conclusion.
 
+## Independent sessions after native fork
+
+The native control holds a red pbuffer current on a second thread while
+the main thread launches children in alternating order. A Darwin fork child
+closes the parent's two renderer descriptors. A spawned child drops them
+on exec. Each opens its own SESSION and passes a worker socket, checks
+that it has no current display, compiles a unique shader and verifies all
+64 × 64 green pixels. The parent checks its red pixel between children
+and after the last exit. Only the renderer loads Metal.
+
+Across three runs, excluding the first pair of each, median launch through
+wait was 9.240 ms for fork and 10.239 ms for spawn. Fork won all 30 pairs.
+The parent renderer thread parks during launch. The fork child uses stack
+storage and descriptor operations. Neither runs ART or the guest syscall
+layer in this control. See [the fork constraints](../../docs/fork.md).
+
 ## Reproduce
 
 Use the pinned NDK, built ANGLE and mounted derived image from

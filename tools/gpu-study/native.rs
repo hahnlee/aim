@@ -1,6 +1,5 @@
-// Process-start control. A native child never calls a framework. Its
-// only interaction with the renderer is a preconnected socket. Prepare
-// the shader sources before fork, and use read/write/_exit in the child.
+// Launch from a multithreaded parent with a live GPU context. Each
+// child opens an independent daemon session without loading Metal.
 mod wire;
 use std::{
     ffi::c_void,
@@ -254,23 +253,129 @@ fn fences(mut socket: UnixStream) {
     }
 }
 
+// Build the address before fork. The child must not touch the parent's
+// allocator, thread-local EGL state or control socket, even on failure.
+fn address(path: &std::ffi::OsStr) -> libc::sockaddr_un {
+    use std::os::unix::ffi::OsStrExt;
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as _;
+    addr.sun_len = size_of_val(&addr) as _;
+    assert!(path.len() < addr.sun_path.len());
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path.as_bytes()) {
+        *dst = src as _;
+    }
+    addr
+}
+
+// Use the same SESSION handshake and SCM_RIGHTS worker stream as the
+// guest proxy. Only socket operations and stack storage until _exit.
+fn session(addr: &libc::sockaddr_un) -> (i32, i32) {
+    // SAFETY: the address and ancillary data are fully initialized local
+    // storage. The caller owns both returned fds. Failure exits the probe.
+    unsafe {
+        let ctl = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+        if ctl < 0 || libc::connect(ctl, std::ptr::from_ref(addr).cast(), addr.sun_len as _) != 0 {
+            _exit(10);
+        }
+        let mut ack = [0];
+        send(ctl, SESSION, &[]);
+        if !transfer(ctl, &mut ack, false) || ack != [SESSION] {
+            _exit(11);
+        }
+        let mut pair = [-1; 2];
+        if libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) != 0 {
+            _exit(12);
+        }
+        let mut tag = 1u8;
+        let mut iov = libc::iovec {
+            iov_base: (&raw mut tag).cast(),
+            iov_len: 1,
+        };
+        const SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<i32>() as _) } as usize;
+        let mut control = [0u64; SPACE.div_ceil(8)];
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        let len = size_of::<i32>() as u32;
+        msg.msg_controllen = libc::CMSG_SPACE(len);
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(len);
+        libc::CMSG_DATA(c).cast::<i32>().write_unaligned(pair[1]);
+        if libc::sendmsg(ctl, &msg, 0) != 1 {
+            _exit(13);
+        }
+        libc::close(pair[1]);
+        (ctl, pair[0])
+    }
+}
+
+fn child_draw(addr: &libc::sockaddr_un, input: i32) -> ! {
+    // Bound a stalled handshake or renderer without a timer thread.
+    unsafe { libc::alarm(10) };
+    let (_, fd) = session(addr);
+    send(fd, CURRENT_DISPLAY, &[]);
+    let ok = word(fd) == 0 && client_with_input(fd, input);
+    unsafe { _exit(if ok { 0 } else { 1 }) }
+}
+
 fn main() {
     let path = std::env::args_os().nth(1).unwrap();
     if path == "child" {
-        std::process::exit(if client_with_input(1, 0) { 0 } else { 1 })
+        child_draw(&address(&std::env::args_os().nth(2).unwrap()), 0)
     }
     if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("fences")) {
         return fences(UnixStream::connect(path).unwrap());
     }
+    let addr = address(&path);
+    const PAIRS: usize = 11;
+    let (ready, started) = std::sync::mpsc::sync_channel(0);
+    let (done, finish) = std::sync::mpsc::sync_channel(0);
+    let renderer = std::thread::spawn(move || {
+        let (ctl, fd) = session(&addr);
+        // SAFETY: session returned two new descriptors owned by this thread.
+        use std::os::fd::FromRawFd;
+        let (_control, stream) =
+            unsafe { (OwnedFd::from_raw_fd(ctl), UnixStream::from_raw_fd(fd)) };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        for socket in [ctl, fd] {
+            // SAFETY: keep the parent's session out of the exec control.
+            assert_eq!(
+                unsafe { libc::fcntl(socket, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        let mut src = [b' '; 512];
+        let vs = b"#version 300 es\nlayout(location=0) in vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
+        let fs =
+            b"#version 300 es\nprecision highp float;out vec4 c;void main(){c=vec4(1.,0.,0.,1.);}";
+        src[..vs.len()].copy_from_slice(vs);
+        src[256..256 + fs.len()].copy_from_slice(fs);
+        assert!(setup(fd, &mut src, 64, 64));
+        send(fd, CLEAR_COLOR, &[1f32.to_bits(), 0, 0, 1f32.to_bits()]);
+        send(fd, CLEAR, &[0x4000]);
+        for _ in 0..2 * PAIRS {
+            send(fd, READ_PIXELS, &[0, 0, 1, 1]);
+            assert_eq!(word(fd), 0xff0000ff);
+            ready.send((ctl, fd)).unwrap();
+            finish.recv().unwrap();
+        }
+        send(fd, READ_PIXELS, &[0, 0, 1, 1]);
+        assert_eq!(word(fd), 0xff0000ff);
+    });
     let exe = std::env::current_exe().unwrap();
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    for pair in 0..11 {
+    for pair in 0..PAIRS {
         for j in 0..2 {
             let native = (pair + j) % 2 == 0;
-            let id = seed + pair * 2 + j;
+            let id = seed + (pair * 2 + j) as u128;
             let vs = "#version 300 es\nlayout(location=0) in vec2 pos; void main(){gl_Position=vec4(pos,0.,1.);}";
             let fs = format!(
                 "#version 300 es\nprecision highp float; uniform float u{id};out vec4 color;void main(){{color=vec4(0.,1.,0.,1.)+u{id}*{}.0;}}",
@@ -282,21 +387,23 @@ fn main() {
                 buf[..src.len()].copy_from_slice(src.as_bytes());
                 parent.write_all(&buf).unwrap();
             }
-            let socket = UnixStream::connect(&path).unwrap();
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .unwrap();
+            let (control, worker) = started.recv().unwrap();
+            let input = child.as_raw_fd();
+            let unused = parent.as_raw_fd();
             let t = Instant::now();
             if native {
-                // SAFETY: single-threaded parent, no driver loaded. The child uses
-                // only bounded local buffers and async-signal-safe descriptor calls.
-                let fd = socket.as_raw_fd();
-                let input = child.as_raw_fd();
+                // SAFETY: the second thread owns the parent's live session.
+                // No locks, destructors, allocation or framework calls in the child.
                 let pid = unsafe { fork() };
-                assert!(pid >= 0);
                 if pid == 0 {
-                    unsafe { _exit(if client_with_input(fd, input) { 0 } else { 1 }) }
+                    unsafe {
+                        libc::close(control);
+                        libc::close(worker);
+                        libc::close(unused);
+                    }
+                    child_draw(&addr, input);
                 }
+                assert!(pid > 0);
                 let mut status = 0;
                 assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
                 assert_eq!(status, 0);
@@ -304,8 +411,8 @@ fn main() {
                 assert!(
                     Command::new(&exe)
                         .arg("child")
+                        .arg(&path)
                         .stdin(Stdio::from(OwnedFd::from(child)))
-                        .stdout(Stdio::from(OwnedFd::from(socket)))
                         .status()
                         .unwrap()
                         .success()
@@ -316,6 +423,9 @@ fn main() {
                 if native { "fork" } else { "spawn" },
                 t.elapsed().as_micros()
             );
+            done.send(()).unwrap();
         }
     }
+    renderer.join().unwrap();
+    println!("ok independent GPU sessions after multithreaded fork");
 }
