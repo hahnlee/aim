@@ -369,3 +369,58 @@ extern "C" fn eglGetCurrentSurface(k: u32) -> H {
 extern "C" fn glFinish() {
     assert_eq!(ask(FINISH, &[]), FINISH as u32);
 }
+
+#[unsafe(no_mangle)]
+extern "C" fn glFlush() {
+    let mut l = link();
+    l.submit(FLUSH, &[], &[]);
+    l.flush();
+}
+
+// At the ANGLE pin a GLsync encodes a share-group SyncID (Context::fenceSync).
+#[unsafe(no_mangle)]
+extern "C" fn glFenceSync(condition: u32, flags: u32) -> H {
+    ask(FENCE_SYNC, &[condition, flags]) as H
+}
+#[unsafe(no_mangle)]
+extern "C" fn glIsSync(sync: H) -> u8 {
+    ask(IS_SYNC, &[sync as u32]) as u8
+}
+#[unsafe(no_mangle)]
+extern "C" fn glDeleteSync(sync: H) {
+    link().submit(DELETE_SYNC, &[sync as u32], &[]);
+}
+fn wait_args(sync: H, flags: u32, timeout: u64) -> [u32; 4] {
+    [sync as u32, flags, timeout as u32, (timeout >> 32) as u32]
+}
+#[unsafe(no_mangle)]
+extern "C" fn glClientWaitSync(sync: H, flags: u32, timeout: u64) -> u32 {
+    ask(CLIENT_WAIT_SYNC, &wait_args(sync, flags, timeout))
+}
+#[unsafe(no_mangle)]
+extern "C" fn glWaitSync(sync: H, flags: u32, timeout: u64) {
+    link().submit(WAIT_SYNC, &wait_args(sync, flags, timeout), &[]);
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn glGetSynciv(
+    sync: H,
+    key: u32,
+    count: i32,
+    length: *mut i32,
+    values: *mut i32,
+) {
+    let mut l = link();
+    l.submit(GET_SYNC, &[sync as u32, key, count as u32], &[]);
+    let n = l.word() as i32;
+    let value = l.word() as i32;
+    // SAFETY: GLES provides space for count outputs and an optional length.
+    // ANGLE leaves length at -1 on validation errors.
+    unsafe {
+        if n == 1 && count > 0 {
+            *values = value;
+        }
+        if n >= 0 && !length.is_null() {
+            *length = n;
+        }
+    }
+}

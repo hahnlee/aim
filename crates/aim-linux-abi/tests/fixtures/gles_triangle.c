@@ -103,6 +103,13 @@ static void frame(GLuint prog, float r, float g, float b) {
     draw_frame(prog, r, g, b, W, H);
 }
 
+static void wait_frame(GLsync fence) {
+    GLenum result = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 5000000000ull);
+    CHECK(result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED,
+          "client wait %x", result);
+    glDeleteSync(fence);
+}
+
 // Separate rendering completion from copying an entire RGBA frame to the client.
 static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint program, int inited) {
     enum { WIDTH = 1920, HEIGHT = 1080, N = 12 };
@@ -152,6 +159,50 @@ static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint
     glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     CHECK(glGetError() == GL_NO_ERROR && pixels[2] == 255 &&
           pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "draw-only pixels");
+    // No new GPU work between calls. Isolate the synchronous round trip.
+    glFinish();
+    t = now_ns();
+    for (int i = 0; i < 200; i++) glFinish();
+    printf("idle_finish %d %.3f\n", inited, (now_ns() - t) / 2e5);
+    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(fence && glIsSync(fence), "create fence");
+    glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
+    glFlush();
+    GLenum poll = glClientWaitSync(fence, 0, 0);
+    CHECK(poll == GL_TIMEOUT_EXPIRED || poll == GL_CONDITION_SATISFIED ||
+          poll == GL_ALREADY_SIGNALED, "poll %x", poll);
+    GLint value = -1;
+    GLsizei length = -1;
+    glGetSynciv(fence, GL_SYNC_CONDITION, 0, &length, &value);
+    CHECK(length == 0 && value == -1, "zero-length fence query");
+    glGetSynciv(fence, GL_SYNC_CONDITION, -1, &length, &value);
+    CHECK(glGetError() == GL_INVALID_VALUE && length == 0 && value == -1, "invalid fence query");
+    glGetSynciv(fence, GL_OBJECT_TYPE, 1, NULL, &value);
+    CHECK(value == GL_SYNC_FENCE, "fence type");
+    glGetSynciv(fence, GL_SYNC_CONDITION, 1, &length, &value);
+    CHECK(length == 1 && value == GL_SYNC_GPU_COMMANDS_COMPLETE, "fence condition");
+    wait_frame(fence);
+    CHECK(!glIsSync(fence) && glGetError() == GL_NO_ERROR, "delete fence");
+
+    // Bound outstanding work without waiting for the newest frame each time.
+    enum { depth = 3 };
+    GLsync pending[depth] = {0};
+    t = now_ns();
+    for (int i = 0; i < 100; i++) {
+        if (i >= depth) wait_frame(pending[i % depth]);
+        draw_frame(program, i & 1, 0, !(i & 1), WIDTH, HEIGHT);
+        pending[i % depth] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        CHECK(pending[i % depth], "frame fence %d", i);
+        glFlush();
+    }
+    for (int i = 100 - depth; i < 100; i++) wait_frame(pending[i % depth]);
+    printf("fenced %d %.2f\n", inited, (now_ns() - t) / 1e5);
+    glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR && pixels[0] == 255 && pixels[2] == 0 &&
+          pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "fenced pixels");
+    file = fopen(path, "ab");
+    CHECK(file && fwrite(pixels, 4, WIDTH * HEIGHT, file) == WIDTH * HEIGHT && fclose(file) == 0,
+          "save fenced frame");
     free(pixels);
     CHECK(eglDestroySurface(dpy, surface), "destroy current large surface");
     CHECK(eglGetCurrentSurface(EGL_DRAW) == surface, "destroy lost current surface");

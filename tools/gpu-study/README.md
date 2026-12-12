@@ -159,3 +159,21 @@ and 0.483 ms. Whole workload time fell from 389.921 to 282.635 ms and
 estimated CPU from 166.690 to 136.685 ms. The 1080p draw-only loop
 waiting on glFinish each frame took 172.895 µs directly and 196.955 µs
 remotely. These measurements precede the explicit destruction checks.
+
+## GLES fences
+
+The proxy forwards GLES 3 sync objects using the pinned ANGLE
+`Context::fenceSync` representation (a share-group integer ID).
+`glFlush` sends the current batch without a reply. `glWaitSync` queues a
+server wait, while `glClientWaitSync` returns ANGLE's result. The fixture
+checks polling, 64-bit timeouts, deletion, scalar queries and error
+handling. These are GL fences inside a session, separate from Android
+native fence file descriptors.
+
+With the #3118 build, three starts and eight alternating pairs per start
+matched 48 synchronous and 48 fenced full images byte for byte. Waiting
+on every frame with `glFinish` took 166.35 µs directly and 181.01 µs via
+the daemon. Allowing three frames in flight took 47.16 and 52.19 µs per
+frame, including the final drain. This measures throughput. An application's
+`glFinish` still waits for completion. Without new work a finish took
+0.016 and 2.837 µs respectively.

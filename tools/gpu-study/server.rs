@@ -48,6 +48,13 @@ unsafe extern "C" {
     fn glViewport(x: u32, y: u32, w: u32, h: u32);
     fn glUseProgram(p: u32);
     fn glFinish();
+    fn glFlush();
+    fn glFenceSync(condition: u32, flags: u32) -> H;
+    fn glClientWaitSync(sync: H, flags: u32, timeout: u64) -> u32;
+    fn glWaitSync(sync: H, flags: u32, timeout: u64);
+    fn glDeleteSync(sync: H);
+    fn glIsSync(sync: H) -> u8;
+    fn glGetSynciv(sync: H, key: u32, count: i32, length: *mut i32, value: *mut i32);
     fn glClear(mask: u32);
     fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     fn glEnableVertexAttribArray(i: u32);
@@ -423,6 +430,31 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                 }
                 CURRENT_DISPLAY => reply!(eglGetCurrentDisplay() != 0),
                 CURRENT_SURFACE => reply!(s.surfaces.id(eglGetCurrentSurface(w!()))),
+                FLUSH => glFlush(),
+                FENCE_SYNC => {
+                    let sync = glFenceSync(w!(), w!());
+                    reply!(
+                        u32::try_from(sync)
+                            .map_err(|_| io::Error::other("ANGLE SyncID overflow"))?
+                    )
+                }
+                IS_SYNC => reply!(glIsSync(w!() as H)),
+                DELETE_SYNC => glDeleteSync(w!() as H),
+                CLIENT_WAIT_SYNC | WAIT_SYNC => {
+                    let (sync, flags) = (w!() as H, w!());
+                    let timeout = u64::from(w!()) | (u64::from(w!()) << 32);
+                    if op[0] == WAIT_SYNC {
+                        glWaitSync(sync, flags, timeout);
+                    } else {
+                        reply!(glClientWaitSync(sync, flags, timeout))
+                    }
+                }
+                GET_SYNC => {
+                    // All GLES sync properties are scalar.
+                    let (mut n, mut value) = (-1, 0);
+                    glGetSynciv(w!() as H, w!(), (w!() as i32).min(1), &mut n, &mut value);
+                    reply!(n, value)
+                }
                 FINISH => {
                     glFinish();
                     reply!(FINISH)

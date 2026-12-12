@@ -26,6 +26,8 @@ def report(paths):
         ("batch_us", "gpu", 7, 1),
         ("draw_hd_us", "hd", 5, 1),
         ("draw_only_hd_us", "hd_only", 5, 1),
+        ("fenced_hd_us", "fenced", 5, 1),
+        ("idle_finish_us", "idle_finish", 5, 1),
         ("read_hd_ms", "hd", 6, 1000),
     ):
         names = ("spawn", "fork") if kind == "native" else ("direct", "remote")

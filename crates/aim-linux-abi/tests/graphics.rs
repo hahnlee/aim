@@ -464,7 +464,8 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
                 let path = g.layout.data.join(format!("data/local/tmp/frame-{i}.rgba"));
                 let pixels = std::fs::read(&path).unwrap();
                 std::fs::remove_file(path).unwrap();
-                assert_eq!(pixels.len(), 1920 * 1080 * 4);
+                // One synchronous image and one after draining the fence queue.
+                assert_eq!(pixels.len(), 2 * 1920 * 1080 * 4);
                 pixels
             });
             if let Some(previous) = reference.take() {
@@ -474,7 +475,11 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
             }
             eprintln!("sample {pair} {name} {elapsed} {cpu}");
             for line in stdout.lines().filter(|s| {
-                s.starts_with("gpu ") || s.starts_with("hd ") || s.starts_with("hd_only ")
+                s.starts_with("gpu ")
+                    || s.starts_with("hd ")
+                    || s.starts_with("hd_only ")
+                    || s.starts_with("idle_finish ")
+                    || s.starts_with("fenced ")
             }) {
                 eprintln!("frame {pair} {name} {line}");
             }
