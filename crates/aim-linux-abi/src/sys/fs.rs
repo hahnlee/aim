@@ -1579,6 +1579,9 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
 }
 
 pub fn lseek(a: [u64; 6]) -> i64 {
+    if let Some(result) = super::private_offset::seek_held(a[0] as i32, a[1] as i64, a[2] as i32) {
+        return result;
+    }
     let pin = match fdtab::pin_guest_io(a[0] as i32) {
         Ok(pin) => pin,
         Err(error) => return -(error as i64),

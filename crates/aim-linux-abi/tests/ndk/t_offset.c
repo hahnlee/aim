@@ -89,6 +89,26 @@ static void seek_and_read(void) {
   close(fd);
 }
 
+// Independent opens keep distinct positions through repeated seeks and fd reuse.
+static void independent_seeks(void) {
+  int a = open_data();
+  int b = open(path, O_RDONLY | O_CLOEXEC);
+  CHECK(a >= 0 && b >= 0);
+  CHECK(lseek(a, 32, SEEK_SET) == 32);
+  CHECK(lseek(b, 80, SEEK_SET) == 80);
+  CHECK(lseek(a, -8, SEEK_CUR) == 24);
+  CHECK(lseek(b, 7, SEEK_CUR) == 87);
+  char buf[4];
+  CHECK(read(a, buf, sizeof buf) == 4 && at(24, buf, 4));
+  CHECK(read(b, buf, sizeof buf) == 4 && at(87, buf, 4));
+  CHECK(dup2(b, a) == a);
+  CHECK(lseek(a, 0, SEEK_CUR) == 91);
+  CHECK(lseek(b, -1, SEEK_CUR) == 90);
+  CHECK(lseek(a, 0, SEEK_CUR) == 90);
+  close(b);
+  close(a);
+}
+
 // One offset for every fd of a description.
 static void dup_shares_the_offset(void) {
   int fd = open_data();
@@ -256,6 +276,7 @@ int main(int argc, char** argv) {
   self = argv[0];
   snprintf(path, sizeof path, "%s/offset-%d", argc > 1 ? argv[1] : "/data/local/tmp", getpid());
   RUN(seek_and_read);
+  RUN(independent_seeks);
   RUN(dup_shares_the_offset);
   RUN(fork_shares_the_offset);
   RUN(exec_keeps_the_offset);
