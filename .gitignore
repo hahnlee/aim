@@ -16,3 +16,6 @@ __pycache__/
 
 # rustc output when compiling from stdin
 rust_out
+
+# Local Apple Development certificate selection
+/.cargo/linux-run-signing-identity

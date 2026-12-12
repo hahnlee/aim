@@ -172,11 +172,16 @@ not mapped.
 
 ## Permission
 
-CoreBluetooth asks for the Bluetooth permission (TCC) on first use,
-attributed to the app responsible for the process (the terminal, for
-`linux-run` started from one). Until the user answers, CoreBluetooth
-reports no state and the controller sees no devices; the HCI dialogue still
-works. When access is denied, the host module logs it once.
+The HAL runs in `linux-run`, which takes responsibility for its own
+macOS privacy requests. The backend creates its central manager on a
+serial dispatch queue. The HCI dialogue can continue while the Bluetooth
+permission prompt is pending, but discovery needs permission. Android
+can start a BLE scan during boot. A denial is logged once.
+
+For repeated development builds, use [local signing](build.md#local-signing-for-macos-permissions)
+and keep the executable at the same path. macOS still owns the decision.
+An ad hoc signature can change with every build, and running copies in
+different temporary directories can create separate permission requests.
 
 ## The stack's needs from the syscall layer
 

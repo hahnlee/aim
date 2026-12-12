@@ -12,6 +12,7 @@ Passing the existing [translation cache](boot-status/timeline.md#service-launch)
 to services reduced median guest-init time to boot completion from
 2.740 to 2.614 s. Other phases varied, so the gain is uncertain.
 
+The [Bluetooth prompt](bluetooth.md#permission) did not block a signed boot.
 Android logd remains the default. See the
 [private daemon checks](boot-status/timeline.md#private-boot-experiment)
 and [log reception](boot-status/timeline.md#log-reception)

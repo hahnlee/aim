@@ -55,6 +55,22 @@ itself.
   toolchain; see "ANGLE"), the system `ninja`, and the macOS SDK of
   `upstream/angle.lock` in Xcode or the Command Line Tools.
 
+## Local signing for macOS permissions
+
+A developer with an Apple Development identity can keep the code identity
+of `target/release/linux-run` stable across rebuilds. Select the 40-digit
+hexadecimal fingerprint from `security find-identity -v -p codesigning`.
+Write just that fingerprint to the ignored file
+`.cargo/linux-run-signing-identity`. Run `cargo aim build host/linux-run`.
+The build signs the staging copy as `dev.aim.linux-run` and verifies it
+before replacing the published binary. A signing failure leaves the
+previous executable in place. Removing the file and rebuilding restores
+the linker signature. Only select a signing identity in a trusted checkout.
+
+Keep the same executable path when comparing builds. macOS can prompt
+again for a copy at a different path, even with a stable signature.
+See [Bluetooth permission](bluetooth.md#permission).
+
 ## Layout
 
 | Path | What |

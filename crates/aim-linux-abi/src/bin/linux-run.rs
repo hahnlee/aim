@@ -36,7 +36,7 @@ const USAGE: &str = "usage: linux-run [OPTIONS] PROGRAM [ARGS...]
   --runtime DIR          the kernel state directory of a run without a path
                          map, shared by its processes (made when absent)
   --mount-namespace-from-init  explicitly enter the running init current namespace
-  --cache DIR            translation cache directory
+  --cache DIR            translation cache directory (default ~/Library/Caches/aim/translated)
   --no-cache             rewrite every file at load time
   --binder NAME          binder host serving the binder device nodes
   --gpu DIR              host GPU libraries (ANGLE) for the GLES driver
