@@ -1,7 +1,7 @@
 # Persistent Metal renderer experiment
 
 This macOS arm64 experiment runs the Android graphics test through two
-backends. The control is AIM's normal in-process ANGLE driver. The other
+backends. The control runs ANGLE in process. The other
 uses the same guest executable, original Android EGL loader, vendor thunks,
 host-call ABI and spawned guest fork, with a test library selected by
 `linux-run --gpu`. It sends commands over a private Unix socket to one
@@ -12,8 +12,11 @@ long-lived ANGLE process. No boot defaults, APKs or image files change.
 Use the pinned NDK, built ANGLE and mounted derived image from
 [the build guide](../../docs/build.md). From the checkout root, run
 one guest test at a time. The build script needs the NDK wrapper and
-link directory from the HAL build. The comparison maps its rebuilt
-`libGLES_aim.so` read-only into each disposable guest, leaving the
+link directory from the HAL build. It uses Ninja's compilation database to
+rebuild the Metal command queue and relink a private copy of ANGLE under
+`target/aim/gpu-study/angle`. Both comparison paths use this copy. The
+ordinary graphics test keeps the original ANGLE build. The comparison maps
+its rebuilt `libGLES_aim.so` read-only into each disposable guest, leaving the
 derived image untouched. The test uses a short socket path inside Cargo's
 temporary directory, subject to Darwin's Unix socket path limit.
 
@@ -39,8 +42,8 @@ Explicit context and surface destruction goes to ANGLE immediately.
 The proxy reserves a destroyed object's ID until it is no longer current.
 The fixture draws after requesting destruction, then unbinds. Shader
 source, names and vertex bytes are copied. Void calls queue up to an
-8 KiB flush threshold. Queries drain earlier commands. With a single bound context
-the daemon packs RGBA8 into a reusable GLES pixel pack buffer,
+8 KiB flush threshold. Queries drain earlier commands. Each worker
+packs RGBA8 into a reusable GLES pixel pack buffer,
 maps it for reading, copies the pixels into the thread's POSIX shared
 mapping and unmaps the buffer before acknowledging completion. The client opens
 it read-only, acknowledges the open so the server can unlink the name,
@@ -48,17 +51,24 @@ then copies completed pixels into the caller's buffer. Each mapping reserves
 64 MiB of virtual space. Only the pages read back need to be touched.
 The test waits for every renderer thread to finish and checks daemon exit.
 
-The threaded probe renders 32 frames on each of two shared contexts,
-checks that a competing bind fails without disturbing state, and verifies
-error isolation and cross-thread fence transfer. It destroys the worker's
+The threaded probe parks one context with an unsubmitted draw while
+the other reads its own pixels. It checks the parked draw after resuming,
+then renders 128 frames per context with alternating clear colors and no
+per-frame barriers. It checks that a competing bind fails without disturbing
+state and verifies error isolation and cross-thread fence transfer. It destroys the worker's
 objects while current, migrates the main context to the worker, then checks
 an Android ImageReader window with a pending fence and buffer reuse.
 
-The probe drains both command streams before CPU readback and waits for
-both reads before drawing again. With multiple contexts bound the daemon
-reads directly into each mapping to avoid interleaving pack and map calls.
-Independent, unsynchronized readback can hang in the pinned ANGLE Metal
-backend even in-process (see [#3120](https://github.com/hahnlee/aim/issues/3120)).
+ANGLE assigns serials when creating Metal command buffers. Separate
+contexts can submit them in reverse order. Waiting on the queue head can
+block the thread that needs to submit it, and retiring all earlier serials
+can expose stale pixels. The [study patch](metal-queue.patch) waits for
+the resource's own buffer outside the queue lock, removes only the buffer
+whose completion handler ran and publishes the contiguous completed prefix.
+It checks outstanding entries across gaps for commit, scheduling and fence
+queries. The test uses distinct render targets and a shared program. It
+does not exercise concurrent writes to the same resource.
+See [#3120](https://github.com/hahnlee/aim/issues/3120).
 
 This is a GLES 3 pbuffer and window subset for client-side
 two-float position arrays, RGBA8 readback and the fixture's EGL attributes.

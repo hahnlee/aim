@@ -743,17 +743,31 @@ struct thread_case {
 
 static void threaded_frames(struct thread_case* t, int second) {
     uint8_t pixels[W * H * 4];
-    for (int i = 0; i < 32; i++) {
-        frame(t->prog, !second, 0, second);
-        glFlush();
-        // Drain both streams before CPU readback. ANGLE Metal can wait
-        // on another context's uncommitted command buffer.
-        CHECK(glGetError() == GL_NO_ERROR, "thread draw %d", second);
-        pthread_barrier_wait(&t->barrier);
+    // Park one context with an unsubmitted draw. The other context's
+    // readback must not depend on that draw being submitted.
+    if (second) {
+        frame(t->prog, 0, 0, 1);
+        CHECK(glGetError() == GL_NO_ERROR, "parked draw");
+    }
+    pthread_barrier_wait(&t->barrier);
+    if (!second) {
+        frame(t->prog, 1, 0, 0);
         glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        check_frame(pixels, W * 4, second ? 0x0000ffff : 0xff0000ff, "thread");
+        check_frame(pixels, W * 4, 0xff0000ff, "independent read");
+    }
+    pthread_barrier_wait(&t->barrier);
+    if (second) {
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        check_frame(pixels, W * 4, 0x0000ffff, "parked read");
+    }
+    for (int i = 0; i < 128; i++) {
+        // Changing the clear color catches stale reads within one context.
+        int green = !(i & 1);
+        frame(t->prog, !second, green, second);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        uint32_t color = (second ? 0x0000ffff : 0xff0000ff) | (green ? 0x00ff0000 : 0);
+        check_frame(pixels, W * 4, color, "thread");
         CHECK(glGetError() == GL_NO_ERROR, "thread GL %d", second);
-        pthread_barrier_wait(&t->barrier);
     }
 }
 

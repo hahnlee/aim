@@ -479,13 +479,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                     let (x, y, w, h) = (w!(), w!(), w!(), w!());
                     assert!(w <= 4096 && h <= 4096);
                     if let Some(m) = &shared {
-                        // A second pack between glReadPixels and the map can
-                        // leave ANGLE waiting on an uncommitted Metal buffer.
-                        if session.lock().unwrap().bindings.len() > 1 {
-                            glReadPixels(x, y, w, h, 0x1908, 0x1401, m.ptr());
-                        } else {
-                            worker.pack.read(x, y, w, h, m.ptr())?;
-                        }
+                        worker.pack.read(x, y, w, h, m.ptr())?;
                         reply!(READ_PIXELS)
                     } else {
                         pixels.resize((w * h * 4) as usize, 0);
@@ -671,7 +665,7 @@ fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
 
 fn main() -> io::Result<()> {
     let path = std::env::args_os().nth(1).unwrap();
-    aim_host_gpu::set_library_dir(&aim_paths::angle());
+    aim_host_gpu::set_library_dir(&aim_paths::out().join("gpu-study/angle"));
     renderer::initialize().map_err(|e| io::Error::other(format!("ANGLE load failed {e}")))?;
     let socket = UnixListener::bind(&path)?;
     println!("ready");

@@ -271,7 +271,11 @@ fn graphics(study: bool) {
     let binder = format!("dev.aim.test.graphics.{}", std::process::id());
     let _server = Server::start(&binder).expect("binder host");
     let guest = Guest {
-        gpu: aim_paths::angle(),
+        gpu: if study {
+            aim_paths::out().join("gpu-study/angle")
+        } else {
+            aim_paths::angle()
+        },
         layout: &layout,
         cache: dir.join("cache"),
         binder,

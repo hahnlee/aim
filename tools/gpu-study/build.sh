@@ -1,7 +1,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 out=target/aim/gpu-study
-angle="$PWD/_build/angle-source/out/AimRelease"
+angle="$PWD/$out/angle"
+python3 tools/gpu-study/angle.py
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$PWD/target/aim-host-build"
 cargo build --release --locked -j 2 -p gles --target aarch64-linux-android
