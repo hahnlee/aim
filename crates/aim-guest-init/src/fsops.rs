@@ -20,6 +20,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aim_storage::cgroup_v1::{self, Controller};
 
@@ -114,11 +115,65 @@ fn inherit(host: &Path) -> std::io::Result<()> {
     }
 }
 
+/// One mapping per boot. Every recording still invalidates the syscall
+/// layer's cached owners, modes and fs-attrs table immediately.
+struct MetadataGeneration(*mut AtomicU64);
+
+// SAFETY: the mapping is process-wide, accessed only through atomic
+// operations and unmapped only when the owner is dropped.
+unsafe impl Send for MetadataGeneration {}
+unsafe impl Sync for MetadataGeneration {}
+
+impl MetadataGeneration {
+    fn open(runtime: &Path) -> std::io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(runtime.join("inode-mode-epoch"))?;
+        if file.metadata()?.len() < 8 {
+            file.set_len(8)?;
+        }
+        // SAFETY: a shared mapping of the file's first aligned word,
+        // unmapped in Drop. The runtime keeps this file for the boot.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                8,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(address.cast()))
+    }
+
+    fn advance(&self) {
+        // SAFETY: the mapping lives as long as self and all writers use atomics.
+        unsafe { &*self.0 }.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Drop for MetadataGeneration {
+    fn drop(&mut self) {
+        // SAFETY: this owner holds the only handle to this mapping.
+        unsafe { libc::munmap(self.0.cast(), 8) };
+    }
+}
+
 pub struct FsOps {
     pub map: PathMap,
     /// Perform changes; a dry run only describes them.
     pub apply: bool,
     attrs_file: PathBuf,
+    generation: Option<MetadataGeneration>,
+    attrs_writer: Option<fs::File>,
     kernfs_values: Vec<(String, String)>,
     attrs: Vec<AttrRecord>,
     /// Mount points of kernel filesystems that are not mounted here
@@ -166,6 +221,8 @@ impl FsOps {
             map,
             apply,
             attrs_file,
+            generation: None,
+            attrs_writer: None,
             kernfs_values: Vec::new(),
             attrs: Vec::new(),
             unmounted: Vec::new(),
@@ -498,62 +555,41 @@ impl FsOps {
                     crate::guest_inode::GuestInode { uid, gid, mode },
                 )
                 .is_ok();
-            if !on_inode
-                && let Ok(mut file) = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.attrs_file)
-            {
-                let _ = file.write_all(record.line().as_bytes());
+            if !on_inode && let Err(error) = self.append_attrs(&record) {
+                self.attrs_writer = None;
+                eprintln!("guest-init: fs-attrs: {error}");
             }
-            self.advance_metadata_generation();
+            if let Err(error) = self.advance_metadata_generation() {
+                eprintln!("guest-init: metadata generation: {error}");
+            }
         }
         self.attrs.push(record);
     }
 
-    /// Moves the syscall layer's metadata generation, the native u64 in
-    /// `<runtime>/inode-mode-epoch`, after a recording, as the layer's own
-    /// recordings do: its processes look at owners, modes and the table
-    /// again only when it moves.
-    fn advance_metadata_generation(&self) {
-        let Some(runtime) = self.attrs_file.parent() else {
-            return;
+    // The table is append-only and shared with guest processes.
+    fn append_attrs(&mut self, record: &AttrRecord) -> std::io::Result<()> {
+        let writer = match &mut self.attrs_writer {
+            Some(file) => file,
+            None => self.attrs_writer.insert(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.attrs_file)?,
+            ),
         };
-        let advanced = (|| -> std::io::Result<()> {
-            use std::os::fd::AsRawFd;
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(runtime.join("inode-mode-epoch"))?;
-            if file.metadata()?.len() < 8 {
-                file.set_len(8)?;
-            }
-            // SAFETY: a shared mapping of the file's first aligned word,
-            // unmapped below.
-            let address = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    8,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if address == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: the word mapped above.
-            unsafe { &*(address as *const std::sync::atomic::AtomicU64) }
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            unsafe { libc::munmap(address, 8) };
-            Ok(())
-        })();
-        if let Err(error) = advanced {
-            eprintln!("guest-init: metadata generation: {error}");
-        }
+        writer.write_all(record.line().as_bytes())
+    }
+
+    fn advance_metadata_generation(&mut self) -> std::io::Result<()> {
+        let Some(runtime) = self.attrs_file.parent() else {
+            return Ok(());
+        };
+        let generation = match &self.generation {
+            Some(generation) => generation,
+            None => self.generation.insert(MetadataGeneration::open(runtime)?),
+        };
+        generation.advance();
+        Ok(())
     }
 
     fn record_kernfs(&mut self, resolved: &Resolved, content: &str) -> FsResult {
@@ -1022,6 +1058,31 @@ mod tests {
         let layout = Layout::new(image, root.join("data"), Some(root.join("run")));
         layout.prepare().unwrap();
         (root, layout)
+    }
+
+    #[test]
+    fn metadata_updates_are_visible_between_writers_and_retry_failed_opens() {
+        let (_root, layout) = temp_layout("metadata");
+        let table = layout.fs_attrs_file();
+        let epoch = layout.runtime.join("inode-mode-epoch");
+        let mut first = FsOps::new(layout.path_map(), table.clone(), true);
+        let mut second = FsOps::new(layout.path_map(), table.clone(), true);
+        fs::create_dir(&table).unwrap();
+        fs::create_dir(&epoch).unwrap();
+        first.chmod(0o755, "/system/bin").unwrap();
+        assert!(first.attrs_writer.is_none());
+        assert!(first.generation.is_none());
+        fs::remove_dir(&table).unwrap();
+        fs::remove_dir(&epoch).unwrap();
+        fs::write(&epoch, 7u64.to_ne_bytes()).unwrap();
+        let mut expected = String::new();
+        for i in 0..3 {
+            let writer = if i == 1 { &mut second } else { &mut first };
+            writer.chmod(0o700 + i as u32, "/system/bin").unwrap();
+            expected.push_str(&writer.attrs().last().unwrap().line());
+            assert_eq!(fs::read_to_string(&table).unwrap(), expected);
+            assert_eq!(fs::read(&epoch).unwrap(), (8 + i as u64).to_ne_bytes());
+        }
     }
 
     #[test]
