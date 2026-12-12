@@ -1,6 +1,6 @@
 //! Process identity and lifetime syscalls.
 
-use std::sync::RwLock;
+use parking_lot::RwLock;
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -19,14 +19,11 @@ static EXE: RwLock<Option<Exe>> = RwLock::new(None);
 
 /// Record the program being run, for `/proc/self/exe`.
 pub fn set_exe(guest: String, host: String) {
-    *EXE.write().unwrap_or_else(|e| e.into_inner()) = Some(Exe { guest, host });
+    *EXE.write() = Some(Exe { guest, host });
 }
 
 fn exe<R>(f: impl FnOnce(&Exe) -> R) -> Option<R> {
-    EXE.read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(f)
+    EXE.read().as_ref().map(f)
 }
 
 /// Fork: the program, for `/proc/self/exe`.

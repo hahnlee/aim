@@ -35,9 +35,10 @@
 //! - **The thread.** Its registers, thread pointer and shadow call stack (a
 //!   host mapping, copied) go in the blob.
 
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::state::{self, Reader, Writer};
@@ -585,7 +586,7 @@ static OWN_FDS: RwLock<()> = RwLock::new(());
 
 /// Keep forks out while the layer has a locked fd of its own open.
 pub fn own_fds() -> RwLockReadGuard<'static, ()> {
-    OWN_FDS.read().unwrap_or_else(|e| e.into_inner())
+    OWN_FDS.read()
 }
 
 // ---- the parent ---------------------------------------------------------------------
@@ -737,7 +738,7 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
     };
     let (fork_lease, epoch) = mapping_lease()?;
     let mut pager = super::super::verity_pager::ForkSnapshot::capture().map_err(io)?;
-    let own = OWN_FDS.write().unwrap_or_else(|e| e.into_inner());
+    let own = OWN_FDS.write();
     let fd_guard = fdtab::lifecycle();
     let writer_receipts = fdtab::fork_writer_receipts().map_err(|error| -(error as i64))?;
     let (fds, guest_receipts) = fdtab::fork_guest_snapshot().map_err(|error| -(error as i64))?;

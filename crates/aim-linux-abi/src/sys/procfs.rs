@@ -12,9 +12,10 @@
 //!   the process's record (`procrec`: threads, names, tracers, command
 //!   line) and its agent (`ptrace`: memory maps and fds).
 
+use parking_lot::RwLock;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use super::dir::{self, DirStream, Entry};
 use super::fdtab::{self, Kind};
@@ -55,12 +56,12 @@ static STACK: RwLock<Option<StackInfo>> = RwLock::new(None);
 /// Note the program's stack and make the process's record of it
 /// (`procrec`).
 pub fn note_stack(s: StackInfo) {
-    *STACK.write().unwrap_or_else(|e| e.into_inner()) = Some(s);
+    *STACK.write() = Some(s);
     super::procrec::init(&s);
 }
 
 fn stack() -> Option<StackInfo> {
-    *STACK.read().unwrap_or_else(|e| e.into_inner())
+    *STACK.read()
 }
 
 /// Fork: the main thread's stack areas (the child's memory has them at

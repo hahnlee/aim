@@ -112,8 +112,10 @@ reconnects Binder, discards inherited Mach names for shared property
 files, reattaches to the lock owner and restores cgroup membership.
 The signal router handles process-agent requests because dispatch
 sources do not survive fork. The namespace watcher relays clock changes
-to absolute realtime timers. The runtime uses a pthread-backed VM epoch
-lock because a contended dispatch semaphore trapped in system_server.
+to absolute realtime timers. Runtime reader/writer locks use pthreads.
+A [system_server sample](https://github.com/hahnlee/aim/issues/3127)
+showed the thread table trapping in dispatch semaphore wait and signal
+after fork while cgroup policy lookup raced thread creation.
 
 Three serial pairs used the same release binary, GPU daemon and clones
 of one data seed, in fork/spawn, spawn/fork, fork/spawn order. Each boot

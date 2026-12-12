@@ -1,5 +1,7 @@
 //! Native guest fork. Only the calling host thread may
 //! exist at fork. Active host modules require spawn.
+//! Contended std RwLocks on Darwin can trap in a dispatch semaphore
+//! after fork. Runtime reader/writer locks use parking_lot's pthreads.
 use super::{
     child_started,
     spawn::{self, ChildSetup},

@@ -618,13 +618,7 @@ static WRITERS: Mutex<()> = Mutex::new(());
 static MAPPINGS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-// A contested std RwLock can park on a dispatch semaphore that
-// traps in the fork child. parking_lot uses pthreads on Darwin.
-#[cfg(feature = "native-fork")]
-use parking_lot as epoch_lock;
-#[cfg(not(feature = "native-fork"))]
-use std::sync as epoch_lock;
-static VM_EPOCH: epoch_lock::RwLock<()> = epoch_lock::RwLock::new(());
+static VM_EPOCH: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static MEMBERSHIPS: Mutex<std::collections::BTreeSet<[u8; 36]>> =
     Mutex::new(std::collections::BTreeSet::new());
 pub fn publish_membership(
@@ -680,33 +674,13 @@ pub fn reconcile_memberships() -> io::Result<()> {
     Ok(())
 }
 
-fn epoch_read() -> epoch_lock::RwLockReadGuard<'static, ()> {
-    #[cfg(feature = "native-fork")]
-    {
-        VM_EPOCH.read()
-    }
-    #[cfg(not(feature = "native-fork"))]
-    {
-        VM_EPOCH.read().unwrap()
-    }
-}
-fn epoch_write() -> epoch_lock::RwLockWriteGuard<'static, ()> {
-    #[cfg(feature = "native-fork")]
-    {
-        VM_EPOCH.write()
-    }
-    #[cfg(not(feature = "native-fork"))]
-    {
-        VM_EPOCH.write().unwrap()
-    }
-}
-pub struct VmMutation(epoch_lock::RwLockReadGuard<'static, ()>);
+pub struct VmMutation(parking_lot::RwLockReadGuard<'static, ()>);
 pub fn mutation() -> VmMutation {
-    VmMutation(epoch_read())
+    VmMutation(VM_EPOCH.read())
 }
-pub struct VmExclusive(epoch_lock::RwLockWriteGuard<'static, ()>);
+pub struct VmExclusive(parking_lot::RwLockWriteGuard<'static, ()>);
 pub fn exclusive_mutation() -> VmExclusive {
-    VmExclusive(epoch_write())
+    VmExclusive(VM_EPOCH.write())
 }
 
 pub fn retain(registration: Registration) {
@@ -1252,7 +1226,7 @@ pub struct PreparedMapsGuard {
     records: Vec<PreparedMapping>,
     proof: Arc<Metadata>,
     committed: bool,
-    _epoch: epoch_lock::RwLockWriteGuard<'static, ()>,
+    _epoch: parking_lot::RwLockWriteGuard<'static, ()>,
 }
 impl PreparedMapsGuard {
     pub fn commit(mut self) -> io::Result<()> {
@@ -1411,7 +1385,7 @@ impl Drop for PreparedMapsGuard {
     }
 }
 pub fn prepare_enable(identity: Identity, proof: Arc<Metadata>) -> io::Result<PreparedMapsGuard> {
-    let epoch = epoch_write();
+    let epoch = VM_EPOCH.write();
     let _lifecycle = LIFECYCLE.lock().unwrap();
     let mut mappings = MAPPINGS.lock().unwrap();
     let mut guard = PreparedMapsGuard {
@@ -1818,7 +1792,7 @@ impl FaultIntent {
     }
 }
 pub fn resolve_jit(request: JitFault) -> FaultResult {
-    let _epoch = epoch_write();
+    let _epoch = VM_EPOCH.write();
     let mappings = MAPPINGS.lock().unwrap();
     let Some(map) = mappings
         .iter()

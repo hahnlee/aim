@@ -13,9 +13,10 @@
 //! memfd that arrives by `SCM_RIGHTS`, across exec or from the binder driver
 //! is recognized by [`adopt`].
 
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use super::{epoll, evdev, event, inotify, knob, memfd, net, random, sync_file};
 
@@ -857,7 +858,7 @@ impl Drop for Pinned {
             super::fuse_client::remove_private_alias(fd, file);
         }
         let (previous, last_socket) = {
-            let mut table = TABLE.write().unwrap();
+            let mut table = TABLE.write();
             let previous = table.remove(&fd);
             let last = match &self.kind {
                 Some(Kind::Sock(socket)) => !table
@@ -1026,7 +1027,7 @@ pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
             }
             let access = flags & libc::O_ACCMODE;
             // Serialize cache publication with Linux owner installation.
-            let table = TABLE.read().unwrap();
+            let table = TABLE.read();
             if table.contains_key(&fd) {
                 drop(table);
                 drop(borrow);
@@ -1169,7 +1170,7 @@ pub fn insert(fd: i32, kind: Kind) {
         _ => None,
     };
     let install = || {
-        let mut table = TABLE.write().unwrap();
+        let mut table = TABLE.write();
         clear_regular_access(fd);
         table.insert(fd, kind)
     };
@@ -1188,7 +1189,7 @@ pub fn get(fd: i32) -> Option<Kind> {
     {
         return None;
     }
-    TABLE.read().unwrap().get(&fd).cloned()
+    TABLE.read().get(&fd).cloned()
 }
 
 /// The guest closed `fd` (or is about to replace it with dup2).
@@ -1205,7 +1206,7 @@ pub fn on_close(fd: i32) {
         Some(_) => {}
     }
     set_slow(fd, true);
-    let previous = TABLE.write().unwrap().remove(&fd);
+    let previous = TABLE.write().remove(&fd);
     retire(previous);
 }
 
@@ -1328,7 +1329,7 @@ fn refresh_capability_snapshot(
         // Serialize publication with managed FD-table replacement, then pin the
         // current slot again: classification of its earlier occupant grants no
         // capability to a reused numeric descriptor.
-        let mut table = TABLE.write().unwrap();
+        let mut table = TABLE.write();
         let Some(current) = pin(fd)? else {
             continue;
         };
@@ -1492,7 +1493,7 @@ pub(super) fn restore_kqueue(fd: i32, source: i32) -> Result<(), crate::errno::E
 
 pub(crate) fn regular_exec_text() -> Result<String, crate::errno::Errno> {
     let mut records = Vec::new();
-    for (fd, kind) in TABLE.read().unwrap().iter() {
+    for (fd, kind) in TABLE.read().iter() {
         if !visible(*fd) {
             continue;
         }
@@ -1862,7 +1863,6 @@ fn hold_table_top() {
 pub fn fds_where(f: impl Fn(&Kind) -> bool) -> Vec<(i32, Kind)> {
     TABLE
         .read()
-        .unwrap()
         .iter()
         .filter(|(_, k)| f(k))
         .map(|(fd, k)| (*fd, k.clone()))
@@ -1979,7 +1979,7 @@ pub fn keep_hidden(fd: i32) {
 /// this would remove.
 pub fn unhide(fd: i32) {
     HIDDEN.lock().unwrap().retain(|&h| h != fd);
-    if !TABLE.read().unwrap().contains_key(&fd) {
+    if !TABLE.read().contains_key(&fd) {
         set_slow(fd, false);
     }
 }
@@ -1995,7 +1995,7 @@ pub fn is_hidden(fd: i32) -> bool {
 /// an input device is opened again, and a binder file is the parent's
 /// process of the driver.
 pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
-    let table = TABLE.read().unwrap();
+    let table = TABLE.read();
     let mut objects: Vec<*const ()> = Vec::new();
     let mut entries: Vec<(i32, &Kind, usize, bool)> = Vec::new();
     for (fd, k) in table.iter().filter(|(fd, _)| visible(**fd)) {

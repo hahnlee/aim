@@ -398,6 +398,49 @@ static void fork_proc_pool(void) {
   printf("ok fork_proc_pool\n");
 }
 
+// Exercise guest thread registration against /proc task readers in a
+// Darwin child. A contended dispatch semaphore can trap there.
+static void* task_reader(void* start) {
+  pthread_barrier_wait(start);
+  for (int i = 0; i < 48; ++i) {
+    DIR* tasks = opendir("/proc/self/task");
+    if (!tasks) return start;
+    int seen = 0;
+    while (readdir(tasks)) ++seen;
+    if (closedir(tasks) || !seen) return start;
+  }
+  return NULL;
+}
+
+static void* short_peer(void* arg) { return arg; }
+
+static void fork_contention(void) {
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  if (!pid) {
+    pthread_barrier_t start;
+    CHECK(!pthread_barrier_init(&start, NULL, 5), "barrier");
+    pthread_t readers[4];
+    for (int i = 0; i < 4; ++i)
+      CHECK(!pthread_create(&readers[i], NULL, task_reader, &start), "reader");
+    pthread_barrier_wait(&start);
+    for (int i = 0; i < 32; ++i) {
+      pthread_t peer;
+      CHECK(!pthread_create(&peer, NULL, short_peer, NULL), "thread creation");
+      CHECK(!pthread_join(peer, NULL), "thread exit");
+    }
+    for (int i = 0; i < 4; ++i) {
+      void* result;
+      CHECK(!pthread_join(readers[i], &result) && !result, "reader join");
+    }
+    pthread_barrier_destroy(&start);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && status == 0, "child status %#x", status);
+  puts("ok fork_contention");
+}
+
 static void fork_wait(void) {
   // Leave an idle timer worker, then exercise timed waits on both sides.
   CHECK(usleep(1000) == 0, "sleep before fork");
@@ -2629,6 +2672,7 @@ int main(int argc, char** argv) {
       {"default_sigchld_sigtimedwait", default_sigchld_sigtimedwait},
       {"clone_new_mount_namespace", clone_new_mount_namespace},
       {"fork_proc_pool", fork_proc_pool},
+      {"fork_contention", fork_contention},
       {"oom_score_adj", oom_score_adj}, {"fork_wait", fork_wait},     {"fork_new_code", fork_new_code},
       {"pipe_echo", pipe_echo},     {"mount_ns", mount_ns},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},

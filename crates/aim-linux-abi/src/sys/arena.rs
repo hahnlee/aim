@@ -17,7 +17,7 @@
 //! its hint. Placing takes [`placing`], so a range unmapped to be mapped
 //! again at the same address (`jit`) is not taken meanwhile.
 
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::errno::{self, ENOMEM};
 
@@ -45,12 +45,12 @@ static PLACING: RwLock<()> = RwLock::new(());
 
 /// Held while a mapping is placed by a hint.
 pub fn placing() -> RwLockReadGuard<'static, ()> {
-    PLACING.read().unwrap_or_else(|e| e.into_inner())
+    PLACING.read()
 }
 
 /// Held while a range is unmapped and mapped again at its address.
 pub fn placing_exclusive() -> RwLockWriteGuard<'static, ()> {
-    PLACING.write().unwrap_or_else(|e| e.into_inner())
+    PLACING.write()
 }
 
 /// Map anonymous private memory of `len` bytes in the guest range.

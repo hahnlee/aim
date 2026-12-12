@@ -1000,6 +1000,7 @@ fn native_fork_study() {
     for case in [
         "fork_wait",
         "fork_proc_pool",
+        "fork_contention",
         "pipe_echo",
         "fork_new_code",
         "epoll_fork",

@@ -10,9 +10,10 @@
 //! The main thread's tid is its pid; other tids come from the namespace's
 //! cyclic allocator (`pidns::tids`), below its advertised pid_max.
 
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use super::park::Parker;
 use super::sigframe::Cpu;
@@ -174,11 +175,11 @@ pub fn begin_group_exit() -> bool {
 }
 
 pub fn with_table<R>(f: impl FnOnce(&HashMap<i32, Arc<Thread>>) -> R) -> R {
-    f(&THREADS.read().unwrap_or_else(|e| e.into_inner()))
+    f(&THREADS.read())
 }
 
 fn with_table_mut<R>(f: impl FnOnce(&mut HashMap<i32, Arc<Thread>>) -> R) -> R {
-    f(&mut THREADS.write().unwrap_or_else(|e| e.into_inner()))
+    f(&mut THREADS.write())
 }
 
 /// Stop only registered guest pthreads while their table prevents exit or new
