@@ -48,22 +48,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::xlate::{self, Outcome, Output, Report};
 
-/// Moves a directory from its pre-rename (darwin-art) location to the new
-/// one with a single exclusive `rename`: only when `new` does not exist yet,
-/// never copying, replacing or deleting anything. Returns whether it moved.
-pub fn migrate_legacy_dir(old: &Path, new: &Path) -> io::Result<bool> {
-    let from = CString::new(old.as_os_str().as_bytes())?;
-    let to = CString::new(new.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENOENT | libc::EEXIST) => Ok(false),
-        _ => Err(error),
-    }
-}
+pub use aim_storage::translation_cache::migrate_legacy_dir;
 
 /// Identity of an original file as the index records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -306,19 +291,7 @@ impl Cache {
     /// taken from the user database (not the environment). Moves the
     /// pre-rename `~/Library/Caches/DarwinART` there first if only it exists.
     pub fn default_dir() -> Option<PathBuf> {
-        // SAFETY: getpwuid returns a pointer into static storage or null.
-        unsafe {
-            let pw = libc::getpwuid(libc::getuid());
-            if pw.is_null() || (*pw).pw_dir.is_null() {
-                return None;
-            }
-            let home = std::ffi::CStr::from_ptr((*pw).pw_dir);
-            let caches =
-                Path::new(std::ffi::OsStr::from_bytes(home.to_bytes())).join("Library/Caches");
-            // Best effort: on failure the old tree stays where it was.
-            let _ = migrate_legacy_dir(&caches.join("DarwinART"), &caches.join("aim"));
-            Some(caches.join("aim/translated"))
-        }
+        aim_storage::translation_cache::default_dir()
     }
 
     pub fn entry_dir(&self, key: &str) -> PathBuf {

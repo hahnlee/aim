@@ -106,9 +106,11 @@ Extending this to reads reduced the same benchmark from 39.8 to 37.4 ms
 but did not improve boot. In ten interleaved pairs on one disposable
 image with Android logd (2026-12-12), median bpfloader wait went from
 137.1 to 140.3 ms, guest-init to zygote from 0.986 to 1.000 s and aimctl
-to boot completion from 2.637 to 2.685 s. The experiment was faster in four pairs
-on elapsed time. All 20 boots verified odsign, loaded BPF and launched
-Settings. Reads still pin the descriptor.
+to boot completion (estimated) from 2.637 to 2.685 s. The median paired
+difference was +17.6 ms, or +1.5 ms excluding one pair with a 1.04 s
+delay spread across several phases. BPF was faster in five pairs.
+All 20 boots verified odsign, loaded BPF and launched Settings.
+Reads still pin the descriptor.
 
 The 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own
@@ -121,6 +123,24 @@ moves a pin out of it or gives an object fd a name, and no
 flags and the caller's access to the pin, a frozen map changes through no
 fd, and a map is mapped only when its header lays its elements out inside
 its file (#418, #561).
+
+## Service launch
+
+In six balanced blocks of three boots (2026-12-12), moving launcher and
+cgroup planning before the data mount wait did not reduce the median
+gap from attachment to SetupCgroups (15.0 to 17.3 ms). Passing the host
+translation cache directory to linux-run reduced the sum of 16 short
+service waits before zygote in five blocks (262.3 to 248.6 ms). These
+are init's service waits excluding bpfloader and mainline_aconfigd_init.
+In 100 alternating pairs of toybox true launches, the explicit cache
+path was faster 73 times (median paired difference −1.88 ms).
+
+Four further pairs compared the final build with its predecessor. All
+eight reached boot completion and launched Settings. The 16 waits fell
+from 265.0 to 254.3 ms at the median but only two pairs improved.
+Guest-init trace start to completion fell from 2.740 to 2.614 s, faster
+in all four pairs (median paired difference −44 ms). Attachment and
+post-zygote timing also varied. The cache alone cannot explain the gap.
 
 ## Log reception
 

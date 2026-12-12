@@ -16,7 +16,7 @@ Each service is one host process, started in a new process group with
 `posix_spawn`:
 
 ```
-linux-run --root <image> --path-map <runtime>/path-map \
+linux-run [--cache <dir>] --root <image> --path-map <runtime>/path-map \
           --identity <runtime>/identity/<service>.<n> --inherit-env \
           --binder <name> [--seclabel <label>] [--gpu <dir>] \
           [--vulkan <dir>] [--display <socket>] [--trace] <program> <args...>
@@ -24,6 +24,10 @@ linux-run --root <image> --path-map <runtime>/path-map \
 
 - `<program>` and `<args>` are the guest argv after init's `${prop}`
   expansion. `argv[0]` is the program path, as init passes it.
+- When the runner supports `--cache`, init looks up the host user's existing
+  translation cache once and passes its directory to services. A missing
+  directory, failed lookup or non-UTF-8 path leaves discovery and legacy
+  migration to the runner.
 - `--binder` names the binder host: guest-init embeds
   `aim-binder-host`'s server (`Server::start`) under the bootstrap name
   `dev.aim.guest-init.<pid>.binder`, one per boot, since the driver is

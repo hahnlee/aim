@@ -7,15 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-12
 
-All 16 repeat boots verified odsign, loaded BPF programs, reached
-`sys.boot_completed=1` and launched Settings. Median aimctl-to-completion
-time was 2.724 s with Android logd and 2.678 s in the authenticated
-[private native experiment](boot-status/timeline.md#private-boot-experiment).
-Median guest CPU time to completion fell 4.0%. Boot times overlapped.
+All eight repeat boots verified odsign, loaded BPF and launched Settings.
+Passing the existing [translation cache](boot-status/timeline.md#service-launch)
+to services reduced median guest-init time to boot completion from
+2.740 to 2.614 s. Other phases varied, so the gain is uncertain.
 
-Android logd remains the default. In private boots, two unprivileged UIDs
-saw only their own records and could not clear the main buffer. Authenticated
-logging survived two daemon restarts. See [log reception](boot-status/timeline.md#log-reception)
+Android logd remains the default. See the
+[private daemon checks](boot-status/timeline.md#private-boot-experiment)
+and [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 

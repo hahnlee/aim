@@ -82,6 +82,7 @@ pub fn descriptor_env_name(prefix: &str, name: &str) -> String {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinuxRunOptions {
+    pub cache: bool,
     pub path_map: bool,
     pub identity: bool,
     pub inherit_env: bool,
@@ -98,6 +99,7 @@ pub struct LinuxRunOptions {
 impl LinuxRunOptions {
     /// Everything `docs/guest-init-contract.md` specifies.
     pub const CONTRACT: Self = Self {
+        cache: true,
         path_map: true,
         identity: true,
         inherit_env: true,
@@ -140,6 +142,9 @@ impl LinuxRunOptions {
             return Err(format!("{} without valid usage evidence", output.status));
         }
         Ok(Self {
+            cache: usage
+                .split_whitespace()
+                .any(|word| word.trim_matches(['[', ']']) == "--cache"),
             path_map: usage.contains("--path-map"),
             identity: usage.contains("--identity"),
             inherit_env: usage.contains("--inherit-env"),
@@ -415,6 +420,7 @@ fn shell_join(args: &[String]) -> String {
 
 /// Launches real processes with `posix_spawn`.
 pub struct HostLauncher {
+    cache: Option<String>,
     pub linux_run: LinuxRun,
     layout: Layout,
     children: BTreeSet<u32>,
@@ -430,6 +436,13 @@ pub struct HostLauncher {
 impl HostLauncher {
     pub fn new(linux_run: LinuxRun, layout: Layout) -> Self {
         Self {
+            // Preserve the runner's fallback for missing or non-UTF-8 paths.
+            cache: linux_run
+                .options
+                .cache
+                .then(aim_storage::translation_cache::existing_dir)
+                .flatten()
+                .and_then(|dir| dir.into_os_string().into_string().ok()),
             linux_run,
             layout,
             children: BTreeSet::new(),
@@ -662,6 +675,9 @@ impl Launcher for HostLauncher {
         let mut inherited = vec![0, 1, 2];
         inherited.extend(passed.iter().map(|(_, target)| *target));
         let mut argv = self.linux_run.command_line_with_fds(spec, &inherited);
+        if let Some(cache) = &self.cache {
+            argv.splice(1..1, ["--cache".into(), cache.clone()]);
+        }
         let position = argv.iter().position(|arg| arg == "--guest-fds").unwrap();
         argv.splice(
             position..position,
@@ -1427,8 +1443,23 @@ mod capability_failure_tests {
         ))
         .unwrap();
         assert!(options.gpu);
+        assert!(!options.cache);
         assert!(!options.identity);
         assert!(!options.path_map);
+    }
+    #[test]
+    fn cache_option_requires_its_own_argument_name() {
+        for (flag, expected) in [
+            ("--cache", true),
+            ("--cache-index", false),
+            ("--no-cache", false),
+        ] {
+            let options = LinuxRunOptions::from_usage_output(output(&format!(
+                "printf 'usage: linux-run --root DIR [{flag} DIR]\\n'"
+            )))
+            .unwrap();
+            assert_eq!(options.cache, expected);
+        }
     }
     #[test]
     fn empty_or_unrelated_error_output_does_not_establish_usage() {
