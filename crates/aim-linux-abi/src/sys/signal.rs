@@ -662,6 +662,10 @@ fn route_external() {
         if STOP_ROUTER.load(SeqCst) {
             return;
         }
+        #[cfg(feature = "native-fork-study")]
+        if AGENT_REQUEST.swap(false, SeqCst) {
+            super::ptrace::answer_request();
+        }
         drain_external();
         let fatal = GROUP_FATAL.load(SeqCst);
         if fatal != 0 {
@@ -1214,6 +1218,12 @@ impl Drop for HostErrno {
 extern "C" fn host_handler(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     // A signal can arrive between a host syscall and its errno read.
     let _errno = HostErrno::save();
+    #[cfg(feature = "native-fork-study")]
+    if sig == libc::SIGINFO {
+        AGENT_REQUEST.store(true, SeqCst);
+        EXTERNAL_ROUTER.unpark();
+        return;
+    }
     // SAFETY: SA_SIGINFO handler arguments from the kernel.
     unsafe {
         if sig == libc::SIGTRAP && crate::patch::handle_brk(uc as *mut libc::ucontext_t) {
@@ -1404,6 +1414,15 @@ fn forward(hsig: i32, extra: i32) {
 }
 
 #[cfg(feature = "native-fork-study")]
+// Dispatch sources do not survive fork. Route SIGINFO to the same
+// listener from the signal router, outside the signal handler.
+pub(crate) fn watch_agent() {
+    forward(libc::SIGINFO, 0);
+}
+
+#[cfg(feature = "native-fork-study")]
+static AGENT_REQUEST: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "native-fork-study")]
 static STOP_ROUTER: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "native-fork-study")]
 static ROUTER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
@@ -1433,6 +1452,7 @@ pub(super) fn restart_router(child: bool) {
     if child {
         *process() = Pending::new();
         EXTERNAL.store(0, SeqCst);
+        AGENT_REQUEST.store(false, SeqCst);
     }
     STOP_ROUTER.store(false, SeqCst);
     start_router();

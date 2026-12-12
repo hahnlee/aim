@@ -23,15 +23,32 @@ const VM_PROT_READ: i32 = 1;
 const VM_INHERIT_SHARE: u32 = 0;
 
 /// (device, inode) -> (size, memory entry), fetched on first use.
-static FILES: OnceLock<HashMap<(u64, u64), (u64, Port)>> = OnceLock::new();
+type Entries = HashMap<(u64, u64), (u64, Port)>;
+#[cfg(feature = "native-fork-study")]
+static FILES: std::sync::Mutex<OnceLock<Entries>> = std::sync::Mutex::new(OnceLock::new());
 
-fn files() -> &'static HashMap<(u64, u64), (u64, Port)> {
-    FILES.get_or_init(|| {
-        super::binder::shared_files()
-            .into_iter()
-            .map(|f| ((f.dev, f.ino), (f.size, f.entry)))
-            .collect()
-    })
+#[cfg(feature = "native-fork-study")]
+pub(super) fn reset_child() {
+    // The mappings survive Darwin fork but memory entry port names do not.
+    FILES.lock().unwrap().take();
+}
+
+fn lookup(key: (u64, u64)) -> Option<(u64, Port)> {
+    #[cfg(not(feature = "native-fork-study"))]
+    static FILES: OnceLock<Entries> = OnceLock::new();
+    #[cfg(feature = "native-fork-study")]
+    let files = FILES.lock().unwrap();
+    #[cfg(not(feature = "native-fork-study"))]
+    let files = &FILES;
+    files
+        .get_or_init(|| {
+            super::binder::shared_files()
+                .into_iter()
+                .map(|f| ((f.dev, f.ino), (f.size, f.entry)))
+                .collect()
+        })
+        .get(&key)
+        .copied()
 }
 
 /// `mmap(addr, len, prot, MAP_SHARED, fd, off)` of a shared file: at `addr`
@@ -61,7 +78,7 @@ pub fn map(
         }
         st
     };
-    let &(size, entry) = files().get(&(st.st_dev as u32 as u64, st.st_ino))?;
+    let (size, entry) = lookup((st.st_dev as u32 as u64, st.st_ino))?;
     if off.checked_add(len)? > size {
         return None;
     }

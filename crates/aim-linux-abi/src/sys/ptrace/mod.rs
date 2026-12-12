@@ -29,6 +29,8 @@ use crate::errno::{EINTR, EINVAL, EIO, EPERM, ESRCH};
 use crate::sys::fork_state::{Reader, Writer};
 use crate::sys::{cred, pidns, thread};
 
+#[cfg(feature = "native-fork-study")]
+pub(crate) use agent::answer_request;
 pub use agent::{fork_restore, fork_save, socket_path, start};
 pub(in crate::sys) use tracee::thread_ended;
 pub use tracee::{

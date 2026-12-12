@@ -655,6 +655,50 @@ fn shadow_stack() -> Vec<u8> {
     }
 }
 
+pub(super) fn mapping_lease() -> Result<
+    (
+        Option<aim_storage::verity_control::ForkLease>,
+        super::super::verity_pager::VmExclusive,
+    ),
+    i64,
+> {
+    let io = |error: std::io::Error| {
+        -(crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
+    };
+    // From here until the memory and its records are copied, no mapping
+    // changes, as Linux holds mmap_lock for writing while it copies the
+    // mappings. The lease is taken first: it waits for enables in
+    // progress, which hold the epoch; a verified mapping made meanwhile
+    // needs another one.
+    loop {
+        let tracked = super::super::verity_pager::tracked_identities().map_err(io)?;
+        let identity_count = tracked.len();
+        // Without verified mappings there is nothing to hand over.
+        let fork_lease = (!tracked.is_empty())
+            .then(crate::verity_client)
+            .flatten()
+            .map(|client| client.fork_lease(tracked.iter().copied()))
+            .transpose()
+            .map_err(|error| {
+                crate::diag!(
+                    "[linux-abi] fork mapping admission ({identity_count} identities): {error}"
+                );
+                io(error)
+            })?;
+        let epoch = super::super::verity_pager::exclusive_mutation();
+        if super::super::verity_pager::tracked_identities()
+            .map_err(io)?
+            .is_subset(&tracked)
+        {
+            return Ok((fork_lease, epoch));
+        }
+        drop(epoch);
+        if let Some(lease) = fork_lease {
+            lease.abort().map_err(io)?;
+        }
+    }
+}
+
 fn save_vfork(w: &mut Writer, pipe: Option<(i32, i32)>) {
     w.opt(pipe, |w, (rd, wr)| {
         w.retain_private(rd);
@@ -691,38 +735,7 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
     let io = |error: std::io::Error| {
         -(crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
     };
-    // From here until the memory and its records are copied, no mapping
-    // changes, as Linux holds mmap_lock for writing while it copies the
-    // mappings. The lease is taken first: it waits for enables in
-    // progress, which hold the epoch; a verified mapping made meanwhile
-    // needs another one.
-    let (fork_lease, epoch) = loop {
-        let tracked = super::super::verity_pager::tracked_identities().map_err(io)?;
-        let identity_count = tracked.len();
-        // Without verified mappings there is nothing to hand over.
-        let fork_lease = (!tracked.is_empty())
-            .then(crate::verity_client)
-            .flatten()
-            .map(|client| client.fork_lease(tracked.iter().copied()))
-            .transpose()
-            .map_err(|error| {
-                crate::diag!(
-                    "[linux-abi] fork mapping admission ({identity_count} identities): {error}"
-                );
-                io(error)
-            })?;
-        let epoch = super::super::verity_pager::exclusive_mutation();
-        if super::super::verity_pager::tracked_identities()
-            .map_err(io)?
-            .is_subset(&tracked)
-        {
-            break (fork_lease, epoch);
-        }
-        drop(epoch);
-        if let Some(lease) = fork_lease {
-            lease.abort().map_err(io)?;
-        }
-    };
+    let (fork_lease, epoch) = mapping_lease()?;
     let mut pager = super::super::verity_pager::ForkSnapshot::capture().map_err(io)?;
     let own = OWN_FDS.write().unwrap_or_else(|e| e.into_inner());
     let fd_guard = fdtab::lifecycle();

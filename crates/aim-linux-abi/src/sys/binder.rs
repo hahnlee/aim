@@ -79,6 +79,18 @@ pub fn init(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "native-fork-study")]
+pub(super) fn reconnect_child() -> Result<(), i32> {
+    if let Some(name) = NAME.get() {
+        aim_binder_host::client::after_native_fork();
+        init(name).map_err(|e| {
+            crate::diag!("fork Binder reconnect: {e}");
+            crate::errno::EIO
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn socket_carriers_configured() -> bool {
     CLIENT.lock().unwrap().is_some()
 }

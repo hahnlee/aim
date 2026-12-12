@@ -188,6 +188,8 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     #[cfg(feature = "native-fork-study")]
     let mut native_study = false;
+    #[cfg(feature = "native-fork-study")]
+    let mut native_boot = false;
     let mut root = PathBuf::from("/");
     // Unset: the default, looked up (and migrated) only when used.
     let mut cache = None;
@@ -228,6 +230,8 @@ fn main() {
             "--audio-io" => aim_host_audio::io::main(),
             #[cfg(feature = "native-fork-study")]
             "--native-fork-study" => native_study = true,
+            #[cfg(feature = "native-fork-study")]
+            "--native-fork-boot-study" => native_boot = true,
             "--root" => root = PathBuf::from(value()),
             "--cache" => cache = Some(Some(PathBuf::from(value()))),
             "--no-cache" => cache = Some(None),
@@ -314,12 +318,28 @@ fn main() {
             "--help" | "-h" => {
                 println!("{USAGE}");
                 #[cfg(feature = "native-fork-study")]
-                println!("  --native-fork-study    experimental fork for stand-alone guest tests");
+                {
+                    println!(
+                        "  --native-fork-study    experimental fork for stand-alone guest tests"
+                    );
+                    println!(
+                        "  --native-fork-boot-study    experimental fork for disposable boots with the GPU proxy"
+                    );
+                }
                 std::process::exit(0);
             }
             _ => break Some(a),
         }
     };
+    #[cfg(feature = "native-fork-study")]
+    if native_boot {
+        if native_study || path_map.is_none() || binder.is_none() || gpu.is_none() {
+            eprintln!("linux-run: boot study requires path map, Binder and GPU");
+            std::process::exit(2);
+        }
+        runtime_args.push(cstring("--native-fork-boot-study"));
+        aim_linux_abi::sys::enable_native_fork_study();
+    }
     #[cfg(feature = "native-fork-study")]
     if native_study {
         if root.canonicalize().map_or(true, |p| p == Path::new("/"))

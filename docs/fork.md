@@ -43,7 +43,7 @@ multithreaded child safety. The [host-call registry](../crates/aim-linux-abi/src
 also serves separate HAL processes for audio, Bluetooth, camera, sensors,
 health and location. Their framework use alone says nothing about zygote.
 
-Native fork would leave the guest runtime with copied locks and just the
+Native fork leaves the guest runtime with copied locks and just the
 calling thread. The spawned path rebuilds process-local clients, workers,
 kqueues and translation aliases before resuming the guest. A successful
 GPU connection covers none of those invariants.
@@ -79,6 +79,83 @@ with native fork. Through exit and wait the corresponding times were
 6.67 ms and 2.31 ms. Each number is the median of four run medians, ten
 samples per run, alternating the order of each pair. All 80 native
 launches acknowledged readiness. This measures neither ART nor app launch.
+
+### Android zygote study
+
+The default remains spawn. With the `native-fork-study` Cargo feature,
+`--native-fork-boot-study` opts a guest into Darwin fork with a path map,
+Binder and a GPU directory. Use only the [GPU proxy and disposable
+image setup](../tools/gpu-study/README.md#settings-through-the-daemon).
+The runner checks the arguments, not the contents of the GPU directory.
+Build `linux-run` with the feature, keep it alongside the usual helpers,
+and pass the option to guest launches with `--gpu`. Leave internal
+invocations such as `--pidns-watch` unchanged, using the same build.
+The option propagates to spawned children. For the control omit it.
+For example, in a private runtime directory use this `linux-run` wrapper
+with the signed study executable installed as its sibling `linux-run-study`.
+Use an absolute wrapper path because guest services have a guest PATH.
+
+```sh
+#!/bin/sh
+runner=${0%/*}/linux-run-study
+for arg in "$@"; do
+    case "$arg" in
+        --gpu) exec "$runner" --native-fork-boot-study "$@" ;;
+        --) break ;;
+    esac
+done
+exec "$runner" "$@"
+```
+
+Eligibility depends on live state. Multiple guest threads, active host
+modules, a cached PTY owner, open Binder or timer descriptors, POSIX
+timers, tracing and unexpected host workers keep the spawn path.
+The native path joins the timer, signal and verity workers and checks
+that only the caller remains. Verity pauses between transactions. The
+parent retains its authenticated channel and hands the mapping lease to
+the child's new registration before releasing the child. The child
+reconnects Binder, discards inherited Mach names for shared property
+files, reattaches to the lock owner and restores cgroup membership.
+The signal router handles process-agent requests because dispatch
+sources do not survive fork. The namespace watcher relays clock changes
+to absolute realtime timers. The study uses a pthread-backed VM epoch
+lock because a contended dispatch semaphore trapped in system_server.
+
+Three serial pairs used the same release binary, GPU daemon and clones
+of one data seed, in fork/spawn, spawn/fork, fork/spawn order. Each boot
+ran five cold Settings launches with `am start -S -W` two seconds apart,
+then two opposite 350 ms swipes. Match each `[native-fork-study] ready`
+parent and child in the zygote log to the boot property writer and app
+PIDs, then check the daemon's presents per PID. All three system_server
+and 15 Settings PIDs were direct native children of their boot's zygote,
+among 205 such children. All six runs stopped and detached DATA.
+
+| Measure | Spawn | Darwin fork |
+| --- | ---: | ---: |
+| Median init trace to sys.boot_completed | 3.188 s | 3.120 s |
+| Median Settings TotalTime (15 launches) | 131 ms | 104 ms |
+| Median host time for the launch command | 449 ms | 414 ms |
+| Median observed CPU through 29.4 s | 107.4 core-s | 99.6 core-s |
+| Median per-run gfxinfo p95 / GPU p95 | 5 / 2 ms | 6 / 2 ms |
+| Janky / rendered frames across final app sessions | 3 / 359 | 3 / 359 |
+
+The final sessions used Skia OpenGL. Their frame counts matched the
+daemon's submissions, without measuring physical scanout. Boot times
+ranged from 3.172 to 8.375 s for spawn and 3.116 to 3.197 s for fork.
+CPU sums sampled process trees including the daemon and can miss short
+processes. At 12 s the medians were 64.2 and 76.7 core-s respectively.
+Background work varied even without launches. These runs cannot
+establish a CPU saving or a reliable boot improvement.
+
+Keep the experiment opt-in. A different native child faulted once in
+[libselinux](https://github.com/hahnlee/aim/issues/3126). Both modes
+also showed [MediaProvider faults](https://github.com/hahnlee/aim/issues/2647)
+and [framework faults](https://github.com/hahnlee/aim/issues/3125)
+across the wider sample. An idle spawn control localized five framework
+reports to shutdown. An idle native control also logged a
+[Google Play services fault](https://github.com/hahnlee/aim/issues/659)
+before shutdown. Settings coverage does not establish compatibility
+with other apps, Vulkan or arbitrary host frameworks.
 
 ## How a fork is made
 

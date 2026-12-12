@@ -202,6 +202,10 @@ impl EventFd {
             file = lock_file()?;
             self.shared.store(file, Ordering::Relaxed);
         }
+        Self::watch_writes(file)
+    }
+
+    fn watch_writes(file: i32) -> Result<ReadWatch, crate::errno::Errno> {
         // SAFETY: plain kqueue creation.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
@@ -465,6 +469,41 @@ fn watch_clock() {
     if *watching {
         return;
     }
+    #[cfg(feature = "native-fork-study")]
+    if super::fork::native::enabled()
+        && let Some(dir) = super::cred::by_pid_dir()
+    {
+        let path = dir.join(CLOCK_CHANGE);
+        if path.exists() {
+            match follow_clock(&path) {
+                Ok(()) => *watching = true,
+                Err(e) => crate::diag!("timerfd: clock relay: {e}"),
+            }
+            return;
+        }
+    }
+    let fd = match clock_notifications() {
+        Ok(fd) => fd,
+        Err(status) => {
+            crate::diag!("timerfd: clock_set notification: status {status}");
+            return;
+        }
+    };
+    // The pipe notifyd writes each posted token to, out of the guest's way.
+    let fd = fdtab::hide(fd);
+    *watching = std::thread::Builder::new()
+        .name("linux-abi-clock-set".into())
+        .spawn(move || {
+            let mut posted = [0u8; 4];
+            // SAFETY: reading into a buffer of its size.
+            while unsafe { libc::read(fd, posted.as_mut_ptr().cast(), posted.len()) } == 4 {
+                clock_was_set();
+            }
+        })
+        .is_ok();
+}
+
+fn clock_notifications() -> Result<i32, u32> {
     unsafe extern "C" {
         fn notify_register_file_descriptor(
             name: *const libc::c_char,
@@ -484,21 +523,71 @@ fn watch_clock() {
         )
     };
     if status != 0 {
-        crate::diag!("timerfd: clock_set notification: status {status}");
-        return;
+        return Err(status);
     }
-    // The pipe notifyd writes each posted token to, out of the guest's way.
-    let fd = fdtab::hide(fd);
-    *watching = std::thread::Builder::new()
+    Ok(fd)
+}
+
+// libnotify can refuse registration in a fork child. The namespace
+// watcher has its own fresh runtime. One write wakes every subscriber,
+// including processes that forked before a timer was armed.
+#[cfg(feature = "native-fork-study")]
+const CLOCK_CHANGE: &str = "clock-change";
+
+#[cfg(feature = "native-fork-study")]
+pub(super) fn relay_clock(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let fd = clock_notifications()
+        .map_err(|status| std::io::Error::other(format!("clock_set registration: {status}")))?;
+    let file = std::fs::File::create_new(dir.join(CLOCK_CHANGE))?;
+    std::thread::Builder::new()
+        .name("clock-relay".into())
+        .spawn(move || {
+            let mut token = [0u8; 4];
+            // SAFETY: notifyd writes one four-byte token per notification.
+            while errno::retry_host(|| unsafe {
+                libc::read(fd, token.as_mut_ptr().cast(), token.len()) as i32
+            }) == Ok(4)
+            {
+                if let Err(e) = file.write_all_at(&token, 0) {
+                    eprintln!("clock relay: {e}");
+                    return;
+                }
+            }
+            eprintln!("clock relay disconnected");
+        })?;
+    Ok(())
+}
+
+#[cfg(feature = "native-fork-study")]
+fn follow_clock(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file =
+        aim_storage::private_fd::PrivateFd::allocate(|| std::fs::File::open(path).map(Into::into))?;
+    let queue = EventFd::watch_writes(file.as_raw_fd())
+        .map_err(|e| std::io::Error::other(format!("clock watch errno {e}")))?;
+    std::thread::Builder::new()
         .name("linux-abi-clock-set".into())
         .spawn(move || {
-            let mut posted = [0u8; 4];
-            // SAFETY: reading into a buffer of its size.
-            while unsafe { libc::read(fd, posted.as_mut_ptr().cast(), posted.len()) } == 4 {
+            let (_file, queue) = (file, queue);
+            // SAFETY: the queue watches the open file for this thread's lifetime.
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            while errno::retry_host(|| unsafe {
+                libc::kevent(
+                    queue.0,
+                    std::ptr::null(),
+                    0,
+                    &mut event,
+                    1,
+                    std::ptr::null(),
+                )
+            }) == Ok(1)
+            {
                 clock_was_set();
             }
-        })
-        .is_ok();
+            crate::diag!("timerfd: clock relay disconnected");
+        })?;
+    Ok(())
 }
 
 fn register(t: &Arc<TimerFd>) {
@@ -514,21 +603,23 @@ pub(super) fn save_event(e: &EventFd, w: &mut super::fork_state::Writer) {
     w.retain_private(peer);
     w.i32(peer);
     w.bool(e.semaphore);
+    match share_event(e) {
+        Ok(shared) => {
+            w.retain_private(shared);
+            w.i32(shared);
+        }
+        Err(error) => w.error(error),
+    }
+}
+
+pub(super) fn share_event(e: &EventFd) -> Result<i32, crate::errno::Errno> {
     let _g = e.lock.lock().unwrap();
     let mut shared = e.shared.load(Ordering::Relaxed);
     if shared < 0 {
-        match lock_file() {
-            Ok(fd) => {
-                e.shared.store(fd, Ordering::Relaxed);
-                shared = fd;
-            }
-            Err(error) => w.error(error),
-        }
+        shared = lock_file()?;
+        e.shared.store(shared, Ordering::Relaxed);
     }
-    if shared >= 0 {
-        w.retain_private(shared);
-    }
-    w.i32(shared);
+    Ok(shared)
 }
 
 pub(super) fn load_event(r: &mut super::fork_state::Reader) -> Arc<EventFd> {
@@ -891,6 +982,44 @@ mod clock_set_tests {
     fn read_once(fd: i64) -> i64 {
         let mut n = 0u64;
         super::read(fd as i32, &mut n as *mut u64 as u64, 8).unwrap()
+    }
+
+    #[cfg(feature = "native-fork-study")]
+    #[test]
+    fn relay_write_cancels_realtime_timer() {
+        if fdtab::isolated_kernel_test(
+            "sys::event::clock_set_tests::relay_write_cancels_realtime_timer",
+        ) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let path = std::env::temp_dir().join(format!("aim-clock-test-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        follow_clock(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        *WATCHING.lock().unwrap() = true;
+        let timer = timerfd_create([0, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0]);
+        assert!(timer >= 0);
+        assert_eq!(
+            set(
+                timer,
+                TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
+                Base::Realtime.now() + 3_600_000_000_000
+            ),
+            0
+        );
+        assert_eq!(read_once(timer), -(EAGAIN as i64));
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(&[1; 4], 0).unwrap();
+        let mut poll = libc::pollfd {
+            fd: timer as i32,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the guest timer is an open pollable socket.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1);
+        assert_eq!(read_once(timer), -(ECANCELED as i64));
+        assert_eq!(read_once(timer), -(EAGAIN as i64));
     }
 
     /// `timerfd_clock_was_set`: only an absolute CLOCK_REALTIME timer set

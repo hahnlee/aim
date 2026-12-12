@@ -978,6 +978,8 @@ fn native_fork_study() {
         |_| {},
     );
     assert_eq!(refused.status.code(), Some(2));
+    let incomplete = linux_run(root, &["--native-fork-boot-study", PROGRAM], |_| {});
+    assert_eq!(incomplete.status.code(), Some(2));
     // A live timerfd worker rules out a single-threaded Darwin fork.
     let fallback = linux_run(
         root,

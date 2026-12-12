@@ -1,5 +1,5 @@
-//! Experimental standalone guest fork. Only the calling host thread may
-//! exist at fork. Never use this path for a boot or a live host module.
+//! Experimental guest fork. Only the calling host thread may
+//! exist at fork. Active host modules require spawn.
 use super::{
     child_started,
     spawn::{self, ChildSetup},
@@ -23,6 +23,10 @@ pub fn enable_native_fork_study() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 fn host_threads() -> Option<i32> {
     // SAFETY: Darwin fills a local task-info record.
     unsafe {
@@ -40,7 +44,7 @@ fn host_threads() -> Option<i32> {
 }
 
 pub(super) fn eligible(flags: u64, setup: &ChildSetup) -> bool {
-    ENABLED.load(Ordering::Relaxed)
+    enabled()
         && flags & !(super::CLONE_CHILD_SETTID | super::CLONE_CHILD_CLEARTID) == 17
         && setup.traced.is_none()
         && setup.thread_of.is_none()
@@ -49,7 +53,10 @@ pub(super) fn eligible(flags: u64, setup: &ChildSetup) -> bool {
         && !ptimer::any()
         && fdtab::fds_where(|k| matches!(k, fdtab::Kind::Timer(_) | fdtab::Kind::Binder(_)))
             .is_empty()
-        && host_threads() == Some(2 + park::worker_count())
+        && !pty_owner::connected()
+        && aim_host_gpu::fork_state()[0] == 0
+        && host_threads()
+            == Some(2 + park::worker_count() + crate::started_verity_client().is_some() as i32)
 }
 
 fn io(e: std::io::Error) -> i32 {
@@ -66,6 +73,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
     procfs::fork_save(&mut w);
     signal::fork_save(&mut w);
     thread::fork_save(&mut w);
+    crate::sys::cgroup::fork_save(&mut w);
     let blob = w.into_bytes();
     let mut queues = Vec::new();
     for fd in fdtab::kqueue_fds() {
@@ -91,7 +99,35 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(io)?;
     }
+    for (_, kind) in fdtab::fds_where(|k| matches!(k, fdtab::Kind::Event(_))) {
+        if let fdtab::Kind::Event(event) = kind {
+            crate::sys::event::share_event(&event)?;
+        }
+    }
     park::retire_idle_worker()?;
+    let (lease, epoch) = spawn::mapping_lease().map_err(|e| (-e) as i32)?;
+    // Only this guest thread can add mappings. The lease now excludes
+    // enables, so release the VM lock before joining the control worker.
+    drop(epoch);
+    let channel = crate::VERITY_RUNTIME
+        .lock()
+        .unwrap()
+        .as_mut()
+        .map(|runtime| runtime.pause())
+        .transpose()
+        .map_err(io)?;
+    let resume = move || {
+        if let Some(channel) = channel {
+            crate::VERITY_RUNTIME
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .restart(channel)
+                .expect("restart verity worker");
+        }
+        signal::restart_router(false);
+    };
     signal::stop_router();
     // pthread_join can return just before Darwin retires the Mach thread.
     let deadline = std::time::Instant::now() + Duration::from_millis(5);
@@ -100,7 +136,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
             std::thread::yield_now();
             continue;
         }
-        signal::restart_router(false);
+        resume();
         return Err(EAGAIN);
     }
     // SAFETY: the signal router has joined and no other host thread
@@ -109,7 +145,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
     let all = !0;
     let err = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old) };
     if err != 0 {
-        signal::restart_router(false);
+        resume();
         return Err(errno::from_darwin(err));
     }
     // SAFETY: only this thread remains in the isolated study process.
@@ -117,8 +153,16 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
     let error = errno::last();
     if pid == 0 {
         drop(parent);
+        drop(resume);
+        drop(lease);
+        crate::VERITY_RUNTIME.lock().unwrap().take();
+        posix_locks::reset_fork();
         let result = restore(ctx, setup, &mut child, &queues, &blob, old);
         if let Err(e) = result {
+            crate::diag!(
+                "[native-fork-study] restore {} errno={e}",
+                std::process::id()
+            );
             let _ = child.write_all(&e.to_le_bytes());
             unsafe { libc::_exit(127) }
         }
@@ -130,11 +174,11 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) },
         0
     );
-    signal::restart_router(false);
+    resume();
     if pid < 0 {
         return Err(error);
     }
-    let mut publish = || -> Result<(), i32> {
+    let publish = || -> Result<(), i32> {
         crate::vfs::publish_fork_mounts(pid, &mounts)?;
         cred::note_child(pid);
         pty_owner::inherit_child(pid)?;
@@ -142,11 +186,21 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         let mut ack = [0; 4];
         parent.read_exact(&mut ack).map_err(io)?;
         match i32::from_le_bytes(ack) {
-            0 => Ok(()),
+            0 => {
+                let mut member = [0; 8];
+                parent.read_exact(&mut member).map_err(io)?;
+                if let Some(lease) = lease {
+                    lease
+                        .child_published(u64::from_le_bytes(member))
+                        .map_err(io)?;
+                }
+                parent.write_all(&[1]).map_err(io)
+            }
             e => Err(e),
         }
     };
     if let Err(e) = publish() {
+        crate::diag!("[native-fork-study] publish pid={pid} errno={e}");
         // SAFETY: this child has not been handed to the guest yet.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
@@ -156,7 +210,10 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         cred::forget(pid);
         return Err(e);
     }
-    eprintln!("[native-fork-study] ready pid={pid}");
+    crate::diag!(
+        "[native-fork-study] ready pid={pid} parent={}",
+        std::process::id()
+    );
     Ok(pid)
 }
 
@@ -184,6 +241,7 @@ fn restore(
     thread::rebind_fork_child(ctx);
     signal::fork_restore(&mut reader);
     thread::fork_restore(&mut reader);
+    crate::sys::cgroup::fork_restore(&mut reader);
     if !reader.ok() {
         return Err(EIO);
     }
@@ -192,13 +250,21 @@ fn restore(
     for &(fd, flags, status) in queues {
         spawn::restore_descriptor_flags(fd, flags, status)?;
     }
-    posix_locks::reset_fork();
     posix_locks::attach_fork()?;
+    crate::sys::sharedfile::reset_child();
+    crate::sys::binder::reconnect_child()?;
+    if crate::VERITY_PENDING.lock().unwrap().is_none() {
+        crate::start_verity_runtime().map_err(|_| EIO)?;
+    }
+    crate::sys::verity_pager::restore_memberships().map_err(io)?;
+    let member = crate::started_verity_client().map_or(0, |c| c.member);
     child_started(ctx, setup.stack, setup.set_tid, setup.clear_tid);
     signal::restart_router(true);
     let err = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
     if err != 0 {
         return Err(errno::from_darwin(err));
     }
-    child.write_all(&0i32.to_le_bytes()).map_err(io)
+    child.write_all(&0i32.to_le_bytes()).map_err(io)?;
+    child.write_all(&member.to_le_bytes()).map_err(io)?;
+    child.read_exact(&mut [0]).map_err(io)
 }

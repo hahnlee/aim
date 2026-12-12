@@ -430,6 +430,10 @@ struct Owner {
     _child: Option<std::process::Child>,
 }
 static OWNER: std::sync::OnceLock<Result<Owner, Errno>> = std::sync::OnceLock::new();
+#[cfg(feature = "native-fork-study")]
+pub(super) fn connected() -> bool {
+    OWNER.get().is_some()
+}
 fn configured_client() -> Result<Option<Arc<Client>>, Errno> {
     OWNER
         .get_or_init(start_owner)

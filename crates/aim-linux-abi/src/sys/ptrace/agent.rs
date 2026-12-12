@@ -302,6 +302,11 @@ pub fn start() {
     if crate::sys::cred::by_pid_dir().is_none() {
         return;
     }
+    #[cfg(feature = "native-fork-study")]
+    if crate::sys::fork::native::enabled() {
+        crate::sys::signal::watch_agent();
+        return;
+    }
     // SAFETY: a signal source on a global queue, kept for the process's
     // life; its handler is a plain function.
     unsafe {
@@ -321,6 +326,10 @@ pub fn start() {
 
 /// A peer rang: listen, once.
 extern "C" fn rung(_: *mut libc::c_void) {
+    answer_request();
+}
+
+pub(crate) fn answer_request() {
     let mut listening = lock(&LISTENING);
     if *listening {
         return;

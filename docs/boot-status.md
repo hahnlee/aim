@@ -19,9 +19,10 @@ and [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
-The isolated [GPU daemon study](../tools/gpu-study/README.md#settings-through-the-daemon)
-rendered Settings through Skia OpenGL with Metal in the daemon. Zygote
-still uses spawn. The [native fork study](fork.md#standalone-native-fork-study) covers standalone NDK tests, including idle timer worker retirement.
+Zygote uses spawn by default. The [native fork study](fork.md#android-zygote-study)
+booted system_server and launched Settings through the [GPU daemon](../tools/gpu-study/README.md#settings-through-the-daemon)
+on three disposable boots. A [child fault](https://github.com/hahnlee/aim/issues/3126)
+keeps the experiment opt-in.
 
 ## How to reproduce
 
