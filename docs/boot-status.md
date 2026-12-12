@@ -13,7 +13,8 @@ to services reduced median guest-init time to boot completion from
 2.740 to 2.614 s. Other phases varied, so the gain is uncertain.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
-Android logd remains the default. See the
+Android logd remains the default. Native aim-logd handles the original
+logd-reinit service’s buffer reload. See the
 [private daemon checks](boot-status/timeline.md#private-boot-experiment)
 and [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and

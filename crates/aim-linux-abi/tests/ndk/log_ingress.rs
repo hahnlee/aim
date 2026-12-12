@@ -242,6 +242,7 @@ fn native_log_daemon_round_trip() {
         "IngressTest",
     ]);
     let (queried, size) = g.run(&["/system/bin/logcat", "-b", "main", "-g"]);
+    let (reloaded, reload_output) = g.run(&["/system/bin/logd", "--reinit"]);
     let (cleared, denied) = g.run(&["/system/bin/logcat", "-b", "main", "-c"]);
     let (read, retained) = g.run(&[
         "/system/bin/logcat",
@@ -266,6 +267,7 @@ fn native_log_daemon_round_trip() {
         "{size}"
     );
     // Standalone mode has no guest identity table, even for a claimed UID 0.
+    assert!(!reloaded, "{reload_output}");
     assert!(!cleared, "{denied}");
     assert!(
         read && retained.contains("first-record\nsecond-record\n"),

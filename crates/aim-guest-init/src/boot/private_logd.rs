@@ -177,9 +177,7 @@ impl Boot {
         use std::os::unix::process::CommandExt;
         if self.private_logd.is_some()
             || self.options.ce_keychain.is_none()
-            || !["logd", "logd-reinit"]
-                .iter()
-                .all(|name| self.options.exclude.contains(*name))
+            || !self.options.exclude.contains("logd")
         {
             return Err("private logd requires a separate guest without Android logd".into());
         }
@@ -192,19 +190,9 @@ impl Boot {
         let mut command = Command::new(program);
         command
             .arg("--inherited")
-            .arg(self.layout.identity_dir().join("by-pid"));
-        let default = self
-            .property("ro.logd.size")
-            .unwrap_or_else(|| "256K".into());
-        for name in [
-            "main", "radio", "events", "system", "crash", "stats", "security", "kernel",
-        ] {
-            command.arg(
-                self.property(&format!("ro.logd.size.{name}"))
-                    .as_ref()
-                    .unwrap_or(&default),
-            );
-        }
+            .arg(self.layout.identity_dir().join("by-pid"))
+            .arg(self.layout.properties_dir())
+            .arg(spec.identity.uid.to_string());
         let mut sockets = Vec::new();
         for name in ["logdw", "logdr", "logd"] {
             let mut socket = spec

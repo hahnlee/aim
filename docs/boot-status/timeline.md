@@ -201,7 +201,7 @@ run the [headless check](../boot-status.md#how-to-reproduce) with
 `--private-logd` on the start command. To repeat the comparison, stop
 the guest, reuse the same data and omit the option for Android logd.
 
-Init excludes logd and logd-reinit for this run. It passes the logdw, logdr
+Init excludes only logd for this run. It passes the logdw, logdr
 and logd sockets from logd.rc to aim-logd and publishes logd.ready after
 the daemon acknowledges startup. Normal shutdown records accepted,
 rejected and evicted counts in the resident log.
@@ -221,16 +221,23 @@ main buffer had filled and evictions had begun. The check cannot distinguish
 a dropped write from an evicted entry ([#3108](https://github.com/hahnlee/aim/issues/3108)).
 Both runs recovered buffer queries and cold-started Settings.
 
-The daemon reads the image's ro.logd.size properties at startup (1 MiB
-default, 64 KiB for stats on this image). It counts uncompressed record
-bytes. Android logcat -g reported 256 KiB for main with 1 MiB readable.
-The two paths retain different amounts of history.
+At startup and on reinit, aim-logd reads Android's property areas.
+Following Android's LogSize.cpp, this production image uses 256 KiB
+per buffer despite ro.logd.size=1M. Low-RAM production builds use 64 KiB.
+Only debuggable desktop and automotive builds use size overrides.
+The native daemon counts uncompressed bytes, so equal limits retain
+different amounts of history.
+
+The original logd-reinit service exited 0 during a private boot. Verified
+guest root or the logd service UID can request a reload. After logcat -G
+raised main to 512 KiB, /system/bin/logd --reinit restored 256 KiB and
+a recent marker remained readable. Settings then cold-started.
 
 The control socket serves logcat -g (size, used and readable bytes), -G
 (resize) and -c (clear). Only a guest root peer verified through the process
 table may resize or clear buffers. Standalone tests lack that table and
 deny mutations. Resizing discards the oldest entries first and lasts until
-the daemon exits.
+reinit or daemon exit.
 
 In a separate boot check, the image's logcat -t returned only messages
 strictly after the requested timestamp, matching Android logd at the
@@ -250,7 +257,7 @@ tag. UIDs 12001 and 12002 each read only their own records and neither
 could clear main. Only verified guest root could read across UIDs.
 Mixed requests including logcat -b all return supported buffers only. The
 experiment lacks full Android access policy, audit and kernel inputs,
-statistics and pruning commands, and property reload
+statistics, prune policy and debug event-tag reload
 ([#3110](https://github.com/hahnlee/aim/issues/3110)).
 
 On 2026-12-12, eight pairs of repeat boots with writer authentication

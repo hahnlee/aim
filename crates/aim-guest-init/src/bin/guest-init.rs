@@ -176,7 +176,7 @@ fn main() {
         if mode != RunMode::Run || ce_keychain.is_none() || options.only.is_some() {
             usage();
         }
-        exclude.extend(["logd".into(), "logd-reinit".into()]);
+        exclude.insert("logd".into());
     }
     options.exclude = exclude;
     options.linux_run = linux_run;
