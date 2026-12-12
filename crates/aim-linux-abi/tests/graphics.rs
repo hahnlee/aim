@@ -543,6 +543,17 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
             eprintln!("window {pair} {name} {swap} {fence}");
         }
     }
+    let fences = Command::new(bin.join("native"))
+        .arg(remote.gpu.join("gpu.sock"))
+        .arg("fences")
+        .output()
+        .unwrap();
+    assert!(
+        fences.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fences.stderr)
+    );
+    eprint!("{}", String::from_utf8_lossy(&fences.stdout));
     drop(daemon.0.stdin.take());
     assert!(daemon.0.wait().unwrap().success());
 }

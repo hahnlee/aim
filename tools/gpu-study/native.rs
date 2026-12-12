@@ -42,23 +42,7 @@ fn word(fd: i32) -> u32 {
     }
     u32::from_le_bytes(b)
 }
-// Same wire subset for a standalone draw. No allocator or host runtime
-// state is required in the post-fork path.
-fn send(fd: i32, op: u8, args: &[u32]) {
-    let mut b = [0; 81];
-    b[0] = op;
-    for (dst, a) in b[1..].chunks_exact_mut(4).zip(args) {
-        dst.copy_from_slice(&a.to_le_bytes());
-    }
-    if !transfer(fd, &mut b[..1 + 4 * args.len()], true) {
-        unsafe { _exit(8) }
-    }
-}
-fn client_with_input(fd: i32, input: i32) -> bool {
-    let mut src = [0; 512];
-    if !transfer(input, &mut src, false) {
-        return false;
-    }
+fn setup(fd: i32, src: &mut [u8; 512], width: u32, height: u32) -> bool {
     send(fd, DISPLAY, &[]);
     let d = word(fd);
     send(fd, INITIALIZE, &[d]);
@@ -79,7 +63,11 @@ fn client_with_input(fd: i32, input: i32) -> bool {
     let c = word(fd);
     send(fd, CREATE_CONTEXT, &[d, c, 0, 0x3098, 3, 0x3038]);
     let ctx = word(fd);
-    send(fd, CREATE_PBUFFER, &[d, c, 0x3057, 64, 0x3056, 64, 0x3038]);
+    send(
+        fd,
+        CREATE_PBUFFER,
+        &[d, c, 0x3057, width, 0x3056, height, 0x3038],
+    );
     let surface = word(fd);
     send(fd, MAKE_CURRENT, &[d, surface, surface, ctx]);
     if word(fd) != 1 {
@@ -103,8 +91,30 @@ fn client_with_input(fd: i32, input: i32) -> bool {
         return false;
     }
     send(fd, USE_PROGRAM, &[p]);
-    send(fd, VIEWPORT, &[0, 0, 64, 64]);
+    send(fd, VIEWPORT, &[0, 0, width, height]);
     send(fd, ENABLE_ARRAY, &[0]);
+    true
+}
+// Same wire subset for a standalone draw. No allocator or host runtime
+// state is required in the post-fork path.
+fn send(fd: i32, op: u8, args: &[u32]) {
+    let mut b = [0; 81];
+    b[0] = op;
+    for (dst, a) in b[1..].chunks_exact_mut(4).zip(args) {
+        dst.copy_from_slice(&a.to_le_bytes());
+    }
+    if !transfer(fd, &mut b[..1 + 4 * args.len()], true) {
+        unsafe { _exit(8) }
+    }
+}
+fn client_with_input(fd: i32, input: i32) -> bool {
+    let mut src = [0; 512];
+    if !transfer(input, &mut src, false) {
+        return false;
+    }
+    if !setup(fd, &mut src, 64, 64) {
+        return false;
+    }
     send(fd, DRAW, &[4, 3]);
     let mut vertices = [-1f32, -1., 3., -1., -1., 3.];
     // SAFETY: a fixed array of six native float words.
@@ -119,10 +129,138 @@ fn client_with_input(fd: i32, input: i32) -> bool {
     let mut pixels = [0; 64 * 64 * 4];
     transfer(fd, &mut pixels, false) && pixels.chunks_exact(4).all(|v| v == [0, 255, 0, 255])
 }
+
+// Native protocol only. The caller owns the stream and can postpone reading
+// a creation result. A GLES caller must receive a real handle or null immediately.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Submission {
+    Sync,
+    Batched,
+    Deferred,
+}
+
+fn fence_trial(socket: &mut UnixStream, mode: Submission, red: bool) -> (f64, Vec<u8>) {
+    const N: usize = 300;
+    const DEPTH: usize = 3;
+    let fd = socket.as_raw_fd();
+    let mut batch = Vec::with_capacity(128);
+    let mut ids = [0; N];
+    let mut received = 0;
+    let start = Instant::now();
+    for i in 0..N + DEPTH {
+        if i >= DEPTH {
+            let oldest = i - DEPTH;
+            if received == oldest {
+                ids[received] = word(fd);
+                assert_ne!(ids[received], 0);
+                received += 1;
+            }
+            const TIMEOUT: u64 = 5_000_000_000;
+            send(
+                fd,
+                CLIENT_WAIT_SYNC,
+                &[ids[oldest], 1, TIMEOUT as u32, (TIMEOUT >> 32) as u32],
+            );
+            // Earlier creation results precede this wait result on the stream.
+            while received < i.min(N) {
+                ids[received] = word(fd);
+                assert_ne!(ids[received], 0);
+                received += 1;
+            }
+            assert!(matches!(word(fd), 0x911a | 0x911c));
+            send(fd, DELETE_SYNC, &[ids[oldest]]);
+        }
+        if i >= N {
+            continue;
+        }
+        batch.clear();
+        let mut queue = |op, args: &[u32]| {
+            batch.push(op);
+            for arg in args {
+                batch.extend_from_slice(&arg.to_le_bytes());
+            }
+        };
+        let one = 1f32.to_bits();
+        let (r, b) = if red ^ (i % 2 == 0) {
+            (one, 0)
+        } else {
+            (0, one)
+        };
+        queue(CLEAR_COLOR, &[r, 0, b, one]);
+        queue(CLEAR, &[0x4000]);
+        let p = 0.5f32.to_bits();
+        let m = (-0.5f32).to_bits();
+        queue(DRAW, &[4, 3, m, m, p, m, 0, p]);
+        queue(FENCE_SYNC, &[0x9117, 0]);
+        if mode != Submission::Sync {
+            queue(FLUSH, &[]);
+        }
+        socket.write_all(&batch).unwrap();
+        if mode != Submission::Deferred {
+            ids[i] = word(fd);
+            assert_ne!(ids[i], 0);
+            received += 1;
+        }
+        if mode == Submission::Sync {
+            send(fd, FLUSH, &[]);
+        }
+    }
+    let us = start.elapsed().as_secs_f64() * 1e6 / N as f64;
+    assert_eq!(received, N);
+    send(fd, GL_ERROR, &[]);
+    assert_eq!(word(fd), 0);
+    send(fd, READ_PIXELS, &[0, 0, 1920, 1080]);
+    let mut pixels = vec![0; 1920 * 1080 * 4];
+    assert!(transfer(fd, &mut pixels, false));
+    let corner = if red {
+        [255, 0, 0, 255]
+    } else {
+        [0, 0, 255, 255]
+    };
+    assert_eq!(pixels[..4], corner);
+    let center = (540 * 1920 + 960) * 4;
+    assert_eq!(pixels[center..center + 4], [0, 255, 0, 255]);
+    (us, pixels)
+}
+
+fn fences(mut socket: UnixStream) {
+    let vs =
+        b"#version 300 es\nlayout(location=0) in vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
+    let fs = b"#version 300 es\nprecision highp float;out vec4 c;void main(){c=vec4(0.,1.,0.,1.);}";
+    let mut src = [b' '; 512];
+    src[..vs.len()].copy_from_slice(vs);
+    src[256..256 + fs.len()].copy_from_slice(fs);
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    assert!(setup(socket.as_raw_fd(), &mut src, 1920, 1080));
+    use Submission::*;
+    let mut modes = [Sync, Batched, Deferred];
+    for round in 0..13 {
+        let mut reference = None;
+        for mode in modes {
+            let (us, pixels) = fence_trial(&mut socket, mode, round % 2 == 0);
+            if let Some(first) = &reference {
+                assert!(*first == pixels, "fence pixels differ in round {round}");
+            } else {
+                reference = Some(pixels);
+            }
+            println!("fence {round} {mode:?} {us:.3}");
+        }
+        modes.rotate_left(1);
+        if round % 3 == 0 {
+            modes.reverse();
+        }
+    }
+}
+
 fn main() {
     let path = std::env::args_os().nth(1).unwrap();
     if path == "child" {
         std::process::exit(if client_with_input(1, 0) { 0 } else { 1 })
+    }
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("fences")) {
+        return fences(UnixStream::connect(path).unwrap());
     }
     let exe = std::env::current_exe().unwrap();
     let seed = std::time::SystemTime::now()

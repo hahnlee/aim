@@ -270,3 +270,20 @@ includes clock reads. Compare totals directly since phase medians need
 not add up. On the proxy, fence creation submits queued draws and the
 wait can include an earlier flush. These are caller-visible costs, not
 isolated GPU or socket times.
+
+## Deferring a fence reply
+
+The native socket control compares three ways to send 300 frames at
+1080p with at most three outstanding. Sync reads the ANGLE fence ID
+before sending the flush. Batched sends both commands together and
+reads the ID immediately. Deferred sends the same batch and reads
+outstanding IDs alongside the next wait reply, in stream order. Each
+wait uses a real ID. The final waits are timed and the full final images
+must match. After warm-up, each of the six orders runs twice per start.
+
+This measures a native caller that owns its command stream. Android
+GLES still returns the actual glFenceSync result immediately. ANGLE can
+return null on allocation or setup failure even with valid arguments.
+Another context in the share group can query a returned handle before
+the producer flushes. The guest test checks that visibility and the
+errors for invalid conditions and flags.

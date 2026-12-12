@@ -165,6 +165,9 @@ static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint
     t = now_ns();
     for (int i = 0; i < 200; i++) glFinish();
     printf("idle_finish %d %.3f\n", inited, (now_ns() - t) / 2e5);
+    CHECK(!glFenceSync(0, 0) && glGetError() == GL_INVALID_ENUM, "invalid fence condition");
+    CHECK(!glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 1) && glGetError() == GL_INVALID_VALUE,
+          "invalid fence flags");
     GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     CHECK(fence && glIsSync(fence), "create fence");
     glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
@@ -802,6 +805,7 @@ struct thread_case {
     EGLSurface a, b;
     GLuint prog;
     pthread_barrier_t barrier;
+    GLsync sync;
     int fence;
 };
 
@@ -853,6 +857,11 @@ static void* render_thread(void* data) {
     pthread_barrier_wait(&t->barrier);
     CHECK(glGetError() == GL_INVALID_ENUM, "missing worker error");
     threaded_frames(t, 1);
+    t->sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(t->sync, "shared fence creation");
+    pthread_barrier_wait(&t->barrier);
+    pthread_barrier_wait(&t->barrier);
+    glFlush();
     static const float empty[6] = {0};
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, empty);
     t->fence = export_fence(t->dpy);
@@ -890,6 +899,12 @@ static void thread_handoff(EGLDisplay dpy, EGLConfig config, EGLContext ctx, EGL
     pthread_barrier_wait(&t.barrier);
     threaded_frames(&t, 0);
     pthread_barrier_wait(&t.barrier);
+    // The handle is shared before the producer flushes its GPU work.
+    CHECK(glIsSync(t.sync), "invisible shared fence");
+    pthread_barrier_wait(&t.barrier);
+    pthread_barrier_wait(&t.barrier);
+    wait_frame(t.sync);
+    CHECK(!glIsSync(t.sync) && glGetError() == GL_NO_ERROR, "shared fence deletion");
     import_fence(dpy, t.fence);
     CHECK(eglDestroySurface(dpy, t.b) && eglDestroyContext(dpy, t.second), "worker cleanup");
     CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "main unbind");

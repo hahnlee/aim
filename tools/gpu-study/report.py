@@ -10,7 +10,7 @@ def samples(path):
     if not any(s.startswith("test result: ok. 1 passed") for s in lines):
         raise ValueError(f"missing test success in {path}")
     for line in lines:
-        if line.startswith(("native ", "sample ", "frame ", "window ")):
+        if line.startswith(("native ", "sample ", "frame ", "window ", "fence ")):
             yield line.split()
 
 
@@ -58,6 +58,16 @@ def report(paths):
             "change_pct": round(100 * (b / a - 1), 2),
             "faster": sum(x > y for x, y in zip(*values.values())),
             "pairs": count,
+        }
+    # Round zero warms the context. All modes render the same frame sequence.
+    trials = [row for row in rows if row[0] == "fence" and row[1] != "0"]
+    if trials:
+        modes = ("Sync", "Batched", "Deferred")
+        groups = {mode: [float(row[3]) for row in trials if row[2] == mode] for mode in modes}
+        if any(len(v) != 12 * len(paths) for v in groups.values()):
+            raise ValueError("incomplete native fence trials")
+        result["native_fence_submission_us"] = {
+            mode: round(statistics.median(v), 3) for mode, v in groups.items()
         }
     return result
 
