@@ -25,6 +25,29 @@ Darwin `fork()` also needed a set of fix-ups: the layer's locks held
 across the fork, `__objc_fork_ok`, re-aliasing the stub islands, and
 waiting out exiting threads. Those are gone with it.
 
+### Scope of the daemon experiment
+
+The [GPU study](../tools/gpu-study/README.md#independent-sessions-after-native-fork)
+moves GLES compilation and EGL autorelease pools to a separate process.
+In a disposable Settings boot with the proxy, `vmmap` showed no
+`Metal.framework` in zygote64, system_server, SurfaceFlinger or Settings.
+The latter three mapped the proxy. The guest still used spawned children.
+Vulkan forwards guest pointers to MoltenVK in process and was not exercised.
+
+A separate single-threaded diagnostic forked without exec against the live
+boot. The child's `bootstrap_look_up` succeeded for the Binder, POSIX lock
+and PTY endpoints, and `notify_register_file_descriptor` succeeded for
+clock changes (three trials each). This only tests lookup or registration.
+It does not exercise authenticated attach, notification delivery or
+multithreaded child safety. The [host-call registry](../crates/aim-linux-abi/src/hostcall.rs)
+also serves separate HAL processes for audio, Bluetooth, camera, sensors,
+health and location. Their framework use alone says nothing about zygote.
+
+Native fork would leave the guest runtime with copied locks and just the
+calling thread. The spawned path rebuilds process-local clients, workers,
+kqueues and translation aliases before resuming the guest. A successful
+GPU connection covers none of those invariants.
+
 ## How a fork is made
 
 The design is the one Cygwin uses on Windows. The parent spawns a fresh

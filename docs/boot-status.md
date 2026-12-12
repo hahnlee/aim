@@ -20,7 +20,8 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
 The isolated [GPU daemon study](../tools/gpu-study/README.md#settings-through-the-daemon)
-also booted and rendered Settings through Skia OpenGL. Boot defaults are unchanged.
+rendered Settings through Skia OpenGL with Metal in the daemon. Zygote
+still uses [spawn](fork.md#scope-of-the-daemon-experiment).
 
 ## How to reproduce
 

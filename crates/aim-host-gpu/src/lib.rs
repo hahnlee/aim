@@ -53,6 +53,23 @@ pub static MODULE: HostModule = HostModule {
 type Platform = unsafe extern "C" fn(u32, *mut c_void) -> i64;
 static PLATFORM: OnceLock<Platform> = OnceLock::new();
 
+// A platform proxy owns the EGL autorelease pool in its renderer. Even
+// resolving the pool functions here would load Metal into the guest.
+struct EglPool(*mut c_void);
+
+impl Drop for EglPool {
+    fn drop(&mut self) {
+        metal::pool_pop(self.0);
+    }
+}
+
+fn egl_pool() -> Option<EglPool> {
+    PLATFORM
+        .get()
+        .is_none()
+        .then(|| EglPool(metal::pool_push()))
+}
+
 /// Native renderer entry points used by the separate-process study.
 #[cfg(feature = "gpu-study")]
 pub mod renderer {
@@ -183,9 +200,7 @@ unsafe fn forward(i: usize, args: u64, len: u64) -> i64 {
                 }
                 return handle as i64;
             }
-            // EGL creates Metal objects; guest threads have no
-            // autorelease pool of their own.
-            let pool = metal::pool_push();
+            let _pool = egl_pool();
             // A display is always the first argument.
             let handle = regs[0] as usize;
             if nx > 0 {
@@ -203,7 +218,6 @@ unsafe fn forward(i: usize, args: u64, len: u64) -> i64 {
             } else if e.name == c"eglDestroyContext" && r as u32 == 1 {
                 present::context_destroyed(regs[1] as usize);
             }
-            metal::pool_pop(pool);
             r as i64
         } else {
             darwin_gpu_forward(f, regs.as_ptr(), stack, ns as u64) as i64
