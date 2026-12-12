@@ -31,6 +31,7 @@ type Context = Arc<Mutex<proxy::State>>;
 struct Link {
     socket: UnixStream,
     queued: Vec<u8>,
+    egl_error_consumed: bool,
     context: Option<Context>,
     pixels: Option<shared::Mapping>,
 }
@@ -68,6 +69,7 @@ fn connect() -> Link {
     Link {
         socket,
         queued: vec![],
+        egl_error_consumed: false,
         context: None,
         pixels: None,
     }
@@ -89,6 +91,7 @@ impl Drop for Link {
 
 impl Link {
     fn submit(&mut self, op: u8, words: &[u32], data: &[u8]) {
+        self.egl_error_consumed = false;
         let q = &mut self.queued;
         q.push(op);
         for w in words {
@@ -291,7 +294,18 @@ extern "C" fn glGetString(k: u32) -> *const c_char {
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglGetError() -> u32 {
-    ask(EGL_ERROR, &[])
+    // eglGetError clears the worker thread's single error slot. Any
+    // intervening command invalidates this knowledge, even after a flush.
+    const EGL_SUCCESS: u32 = 0x3000;
+    with_link(|l| {
+        if l.egl_error_consumed {
+            return EGL_SUCCESS;
+        }
+        l.submit(EGL_ERROR, &[], &[]);
+        let error = l.word();
+        l.egl_error_consumed = true;
+        error
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn glGetError() -> u32 {

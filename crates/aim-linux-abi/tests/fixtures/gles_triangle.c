@@ -845,6 +845,8 @@ static void* render_thread(void* data) {
     CHECK(eglBindAPI(EGL_OPENGL_ES_API), "bind GLES API %x", eglGetError());
     CHECK(eglQueryAPI() == EGL_OPENGL_ES_API, "wrong client API");
     CHECK(!eglBindAPI(0xffffffffu) && eglGetError() == EGL_BAD_PARAMETER, "invalid API");
+    CHECK(eglGetError() == EGL_SUCCESS, "client API error was not cleared");
+    CHECK(!eglBindAPI(0xffffffffu) && eglGetError() == EGL_BAD_PARAMETER, "lost second API error");
     CHECK(eglQueryAPI() == EGL_OPENGL_ES_API, "failed bind changed client API");
     CHECK(eglMakeCurrent(t->dpy, t->b, t->b, t->second), "worker bind %x", eglGetError());
     CHECK(!eglMakeCurrent(t->dpy, t->a, t->a, t->first), "stole current context");
