@@ -153,8 +153,8 @@ with a Darwin socket read into Rust storage and 2.46 µs with guest recvmsg
 and SCM_CREDENTIALS (20 batches each). A concurrent native reader received
 all 180,000 sequenced writes in six bursts and retained the latest 512
 records. This measures ingress only. The test trusts its isolated sender,
-and the frame alone cannot authenticate a writer. The original logd still
-owns the boot sockets, access control, storage and readers.
+and the frame alone cannot authenticate a writer. Android logd owns the
+sockets, storage and access checks on default boots.
 
 ### Standalone native log daemon
 
@@ -164,14 +164,53 @@ socket directory, publishes `logd.ready` after both sockets bind and checks
 the image's log and logcat binaries. Closing the launcher's stdin pipe
 stops the daemon and removes the sockets.
 
-The daemon stores 256 KiB of logger entries per buffer (main through crash).
+The daemon stores 256 KiB of logger entries per buffer (main through stats).
 It serves dumpAndClose and stream requests with buffer, PID and tail filters.
 In three isolated runs, live logcat read two messages, then a separate
 liblog producer sent 30,000 numbered messages. Each PID-filtered dump
 returned the last 1,807 in order (28,193 through 29,999). Older entries
 were evicted as the buffer filled.
 
-Only use this with trusted processes in one private test guest. UID filtering
-relies on in-band credentials. The [boot integration requirements](https://github.com/hahnlee/aim/issues/3110)
-include authenticated guest identity, Android access policy, control and
-audit interfaces, and init lifecycle. All boot timings above use Android logd.
+### Private boot experiment
+
+Use trusted workloads and disposable data only. After `cargo aim build`,
+run the [headless check](../boot-status.md#how-to-reproduce) with
+`--private-logd` on the start command. To repeat the comparison, stop
+the guest, reuse the same data and omit the option for Android logd.
+
+Init excludes logd and logd-reinit for this run. It creates logdw and logdr
+from logd.rc, passes them to aim-logd and publishes logd.ready after the
+daemon acknowledges startup. An unexpected exit fails the boot. Normal
+shutdown records accepted, rejected and evicted counts in the resident log.
+
+The daemon reads the image's ro.logd.size properties at startup (1 MiB
+default, 64 KiB for stats on this image). It counts uncompressed record
+bytes. Android logcat -g reported 256 KiB for main with 1 MiB readable.
+The two paths retain different amounts of history.
+
+The reader checks the Darwin peer PID and looks up its guest effective UID.
+Only guest root can read across UIDs. Mixed requests including logcat -b all
+return supported buffers only. Writer credentials remain in-band. The
+experiment omits the control socket, Android access policy, audit and kernel
+inputs, dynamic reconfiguration and automatic restarts
+([#3110](https://github.com/hahnlee/aim/issues/3110)).
+
+On 2026-12-12, eight interleaved pairs reused one disposable data image
+at 60 Hz. All 16 boots reached completion, returned a test message through
+logcat and launched Settings. Medians were as follows.
+
+| Measurement | Android logd | aim-logd |
+| --- | ---: | ---: |
+| aimctl start to sys.boot_completed | 2.736 s | 2.749 s |
+| guest-init start to sys.boot_completed | 2.718 s | 2.729 s |
+| Estimated guest-init tree CPU to completion | 8.436 s | 7.812 s |
+| Daemon CPU by five seconds after guest-init start (last four pairs) | 569 ms | 97 ms |
+
+The host sampled process CPU with proc_pid_rusage roughly every 18 ms.
+The launcher times overlapped (2.645–2.837 s and 2.646–3.064 s).
+Settings reported eight cold launches with Android logd and seven warm
+launches and one cold with aim-logd, so launch times are not comparable.
+The last four pairs included a reader fix for mixed buffer requests.
+Both default and all-buffer dumps returned the marker in a separate check.
+Terminating aim-logd during a test ended that guest with a fatal error,
+detached its data disk and allowed another boot on the same data.

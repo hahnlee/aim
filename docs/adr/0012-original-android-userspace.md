@@ -559,6 +559,13 @@ servicemanager, logd, installd, zygote/app_process (`fork` spawns a fresh
 `linux-run` that takes over the parent, `docs/fork.md`), SurfaceFlinger,
 inputflinger, audioserver, cameraserver, MediaProvider and DnsResolver.
 
+- **Logging experiment:** [#3110](https://github.com/hahnlee/aim/issues/3110)
+  isolates the cost of Android logd on a disposable headless boot. The
+  explicit `--private-logd` test uses init's service exclusion mechanism
+  for logd and logd-reinit and passes the two data sockets from logd.rc to
+  a Darwin process. It leaves the image, rc files and default boot intact.
+  A shipping replacement requires the overlay exception and Android access
+  controls. See [test scope](../boot-status/timeline.md#private-boot-experiment).
 - **Scoped storage:** the original MediaProvider FUSE daemon serves
   `/storage/emulated`. `/dev/fuse` is implemented in the syscall layer, since
   FUSE is a documented kernel protocol like binder. Bulk I/O may later get a

@@ -7,17 +7,15 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-12
 
-All seven headless boots with Android logd verified odsign, loaded BPF
-programs and launched Settings. From invoking aimctl to `sys.boot_completed=1`,
-the first launch on disposable data from the userdata template took 4.122 s.
-Six repeat boots took 2.705 s (median, range 2.664–2.885 s).
+All 16 headless repeat boots verified odsign, loaded BPF programs, reached
+`sys.boot_completed=1` and launched Settings. Median aimctl-to-completion
+time was 2.736 s with Android logd and 2.749 s in the
+[private native experiment](boot-status/timeline.md#private-boot-experiment).
+Estimated guest CPU fell 7.4%. Boot times overlapped.
 
-Repeat boots took 2.687 s from guest-init start and used an estimated
-8.384 CPU seconds in its process tree (medians). After log collection,
-Settings cold-started in 140 ms (median of six). The first launch was warm.
-See [log reception](boot-status/timeline.md#log-reception) for the separate
-native daemon tests, [log drops](https://github.com/hahnlee/aim/issues/3108)
-and [launch variation](https://github.com/hahnlee/aim/issues/3109).
+Android logd remains the default. See [log reception](boot-status/timeline.md#log-reception)
+for [log drops](https://github.com/hahnlee/aim/issues/3108) and
+[launch variation](https://github.com/hahnlee/aim/issues/3109).
 
 ## How to reproduce
 

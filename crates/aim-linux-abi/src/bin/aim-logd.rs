@@ -3,9 +3,10 @@
 //! LXCR is transport metadata. It cannot authorize access to a shared guest.
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ const FRAME: usize = 16;
 const HEADER: usize = 11;
 const MAX_PACKET: usize = FRAME + HEADER + 4068;
 const CAPACITY: usize = 256 * 1024;
-const BUFFERS: usize = 6; // MAIN through CRASH. No SECURITY or KERNEL.
+const BUFFERS: usize = 6; // MAIN through STATS. No SECURITY or KERNEL.
 
 fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().unwrap())
@@ -26,6 +27,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Buffer {
+    limit: Option<usize>,
     used: usize,
     entries: VecDeque<Entry>,
 }
@@ -64,7 +66,7 @@ impl Store {
         record[28..].copy_from_slice(payload);
         let buffer = &mut self.buffers[id];
         buffer.used += record.len();
-        while buffer.used > CAPACITY {
+        while buffer.used > buffer.limit.unwrap_or(CAPACITY) {
             buffer.used -= buffer.entries.pop_front().unwrap().bytes.len();
             self.evicted += 1;
         }
@@ -75,7 +77,7 @@ impl Store {
         });
     }
 
-    fn snapshot(&self, query: &Query, uid: u32, after: u64) -> Vec<Arc<Vec<u8>>> {
+    fn snapshot(&self, query: &Query, uid: Option<u32>, after: u64) -> Vec<Arc<Vec<u8>>> {
         let mut entries = Vec::new();
         for (buffer, selected) in self.buffers.iter().zip(query.ids) {
             if selected {
@@ -86,7 +88,7 @@ impl Store {
                         .rev()
                         .take_while(|e| e.serial > after)
                         .filter(|e| {
-                            word(&e.bytes[24..]) == uid
+                            uid.is_none_or(|u| word(&e.bytes[24..]) == u)
                                 && query.pid.is_none_or(|pid| pid == word(&e.bytes[4..]))
                         }),
                 );
@@ -135,7 +137,12 @@ impl Query {
                 "lids" => {
                     for id in value.split(',') {
                         let i: usize = id.parse().map_err(|_| invalid())?;
-                        *query.ids.get_mut(i).ok_or_else(invalid)? = true;
+                        // logcat includes KERNEL in its default set. Only return
+                        // the supported buffers in a mixed request.
+                        match i {
+                            6 | 7 => continue,
+                            _ => *query.ids.get_mut(i).ok_or_else(invalid)? = true,
+                        }
                     }
                 }
                 "pid" => query.pid = Some(value.parse().map_err(|_| invalid())?),
@@ -152,6 +159,7 @@ impl Query {
 
 #[derive(Default)]
 struct Logs {
+    identities: Option<PathBuf>,
     store: Mutex<Store>,
     changed: Condvar,
 }
@@ -186,6 +194,24 @@ fn serve(mut stream: UnixStream, logs: &Logs) -> io::Result<()> {
     if word(&frame[4..]) != pid as u32 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    let claimed = word(&frame[8..]);
+    let filter = if let Some(table) = &logs.identities {
+        let mut file = std::fs::File::open(table.join(pid.to_string()))?;
+        file.lock_shared()?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        if !text.lines().any(|l| l.starts_with("uid\t")) {
+            return Err(invalid());
+        }
+        let id = aim_linux_abi::sys::cred::Identity::parse(&text).map_err(io::Error::other)?;
+        if id.uid[1] != claimed {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // Only the authenticated guest root may dump other users in this experiment.
+        (claimed != 0).then_some(claimed)
+    } else {
+        Some(claimed)
+    };
     let mut request = [0; 512];
     let data = request.get_mut(..len).ok_or_else(invalid)?;
     stream.read_exact(data)?;
@@ -201,7 +227,7 @@ fn serve(mut stream: UnixStream, logs: &Logs) -> io::Result<()> {
                 .unwrap();
             store = guard;
         }
-        let records = store.snapshot(&query, word(&frame[8..]), cursor);
+        let records = store.snapshot(&query, filter, cursor);
         cursor = store.serial;
         drop(store);
         if query.follow && records.is_empty() {
@@ -234,8 +260,12 @@ fn serve(mut stream: UnixStream, logs: &Logs) -> io::Result<()> {
     }
 }
 
-fn run() -> io::Result<()> {
-    let socket = UnixDatagram::bind("logdw")?;
+fn run(
+    socket: UnixDatagram,
+    listener: UnixListener,
+    identities: Option<PathBuf>,
+    store: Store,
+) -> io::Result<()> {
     let size: i32 = 212_992;
     // SAFETY: a live socket and an integer socket option.
     if unsafe {
@@ -251,8 +281,11 @@ fn run() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     socket.set_nonblocking(true)?;
-    let listener = UnixListener::bind("logdr")?;
-    let logs = Arc::new(Logs::default());
+    let logs = Arc::new(Logs {
+        identities,
+        store: Mutex::new(store),
+        changed: Condvar::new(),
+    });
     let mut events = [0, socket.as_raw_fd(), listener.as_raw_fd()].map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -321,13 +354,69 @@ fn run() -> io::Result<()> {
     Ok(())
 }
 
+fn buffer_size(value: &str) -> io::Result<usize> {
+    let (number, scale) = match value.as_bytes().last() {
+        Some(b'K' | b'k') => (&value[..value.len() - 1], 1024),
+        Some(b'M' | b'm') => (&value[..value.len() - 1], 1024 * 1024),
+        _ => (value, 1),
+    };
+    number
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|n| (65536..=268435456).contains(n))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid log buffer size"))
+}
+
 fn main() -> io::Result<()> {
     let path = std::env::args_os()
         .nth(1)
         .ok_or_else(|| io::Error::other("usage: aim-logd NEW_SOCKET_DIR"))?;
+    if path == "--inherited" {
+        let mut args = std::env::args_os().skip(2);
+        let table = PathBuf::from(args.next().ok_or_else(invalid)?);
+        let mut store = Store::default();
+        for buffer in &mut store.buffers {
+            let size = args.next().ok_or_else(invalid)?;
+            buffer.limit = Some(buffer_size(size.to_str().ok_or_else(invalid)?)?);
+        }
+        let mut fd = || -> io::Result<i32> {
+            let n = args
+                .next()
+                .and_then(|s| s.to_str()?.parse::<i32>().ok())
+                .filter(|n| *n > 2)
+                .ok_or_else(invalid)?;
+            // SAFETY: F_GETFD checks that the inherited descriptor is open.
+            if unsafe { libc::fcntl(n, libc::F_GETFD) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(n)
+        };
+        let writer = fd()?;
+        let reader = fd()?;
+        if writer == reader || args.next().is_some() {
+            return Err(invalid());
+        }
+        // SAFETY: init passes two distinct, open and exclusively owned sockets.
+        return unsafe {
+            run(
+                UnixDatagram::from_raw_fd(writer),
+                UnixListener::from_raw_fd(reader),
+                Some(table),
+                store,
+            )
+        };
+    }
     std::fs::DirBuilder::new().mode(0o700).create(&path)?;
     std::env::set_current_dir(&path)?;
-    let result = run();
+    let result = (|| {
+        run(
+            UnixDatagram::bind("logdw")?,
+            UnixListener::bind("logdr")?,
+            None,
+            Store::default(),
+        )
+    })();
     for name in ["logdr", "logdw"] {
         if let Err(e) = std::fs::remove_file(name)
             && e.kind() != io::ErrorKind::NotFound
@@ -353,6 +442,15 @@ mod tests {
     }
 
     #[test]
+    fn image_buffer_limits() {
+        assert_eq!(buffer_size("1M").unwrap(), 1048576);
+        assert_eq!(buffer_size("64K").unwrap(), 65536);
+        for size in ["0", "1K", "300M", "bad", "18446744073709551615M"] {
+            assert!(buffer_size(size).is_err());
+        }
+    }
+
+    #[test]
     fn filter_before_tail_and_merge_in_arrival_order() {
         let mut s = Store::default();
         for (id, pid, uid, b) in [
@@ -365,13 +463,13 @@ mod tests {
             s.push(&packet(id, pid, uid, b));
         }
         let q = Query::parse(b"dumpAndClose lids=0,3 pid=1 tail=2").unwrap();
-        let records = s.snapshot(&q, 2, 0);
+        let records = s.snapshot(&q, Some(2), 0);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0][28], 2);
         assert_eq!(records[1][28], 3);
         assert_eq!(word(&records[0][20..]), 3);
-        assert_eq!(s.snapshot(&q, 2, 2).len(), 1);
-        assert!(s.snapshot(&q, 2, 3).is_empty());
+        assert_eq!(s.snapshot(&q, Some(2), 2).len(), 1);
+        assert!(s.snapshot(&q, Some(2), 3).is_empty());
     }
 
     #[test]
@@ -387,9 +485,12 @@ mod tests {
         p.resize(MAX_PACKET + 1, 0);
         s.push(&p);
         assert_eq!((s.serial, s.rejected), (0, 5));
+        let all = Query::parse(b"dumpAndClose lids=0,1,2,3,4,5,6,7").unwrap();
+        assert_eq!(all.ids, [true; BUFFERS]);
         for request in [
             "stream lids=6",
-            "dumpAndClose lids=0,7",
+            "dumpAndClose lids=6,7",
+            "dumpAndClose lids=0,8",
             "dumpAndClose",
             "stream lids=0 bad=1",
         ] {
@@ -405,7 +506,7 @@ mod tests {
         p.resize(MAX_PACKET, 0);
         s.push(&p);
         let q = Query::parse(b"stream lids=0,3").unwrap();
-        let saved = s.snapshot(&q, 2, 0);
+        let saved = s.snapshot(&q, Some(2), 0);
         p[FRAME + HEADER] = 9;
         for _ in 0..64 {
             s.push(&p);
@@ -413,7 +514,7 @@ mod tests {
         assert_eq!(s.evicted, 1);
         assert_eq!(s.buffers[0].used, CAPACITY);
         assert_eq!(saved[1][28], 1);
-        let now = s.snapshot(&q, 2, 0);
+        let now = s.snapshot(&q, Some(2), 0);
         assert_eq!((now[0][28], now[1][28]), (7, 9));
     }
 }

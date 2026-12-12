@@ -9,6 +9,7 @@ pub struct Selection {
     pub host_runtime: Option<PathBuf>,
     pub userdata: Option<PathBuf>,
     pub binder_trace: Option<PathBuf>,
+    pub private_logd: bool,
     pub adb_port: Option<u16>,
 }
 
@@ -18,6 +19,7 @@ pub struct Inputs {
     pub host_runtime: PathBuf,
     pub userdata: PathBuf,
     pub binder_trace: Option<PathBuf>,
+    pub private_logd: bool,
     pub adb_port: Option<u16>,
 }
 
@@ -28,6 +30,7 @@ impl Default for Inputs {
             host_runtime: crate::program("guest-init").parent().unwrap().to_path_buf(),
             userdata: aim_paths::userdata(),
             binder_trace: None,
+            private_logd: false,
             adb_port: None,
         }
     }
@@ -95,6 +98,7 @@ impl Selection {
                     Ok(path)
                 })
                 .transpose()?,
+            private_logd: self.private_logd,
             adb_port: self.adb_port,
         })
     }
@@ -141,6 +145,9 @@ impl Inputs {
         if let Some(port) = self.adb_port {
             args.extend(["--adb-port".into(), port.to_string().into()]);
         }
+        if self.private_logd {
+            args.push("--private-logd".into());
+        }
         args
     }
 
@@ -164,10 +171,19 @@ impl Inputs {
         if let Some(port) = self.adb_port {
             text.push_str(&format!("adb_port={port}\n"));
         }
+        if self.private_logd {
+            text.push_str("private_logd=1\n");
+        }
         text
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
+        let mut flags = text.lines().filter_map(|s| s.strip_prefix("private_logd="));
+        let private_logd = match (flags.next(), flags.next()) {
+            (None, None) => false,
+            (Some("1"), None) => true,
+            _ => return Err("state: invalid private_logd".into()),
+        };
         let ports = text
             .lines()
             .filter_map(|line| line.strip_prefix("adb_port="))
@@ -182,7 +198,7 @@ impl Inputs {
             .iter()
             .all(|name| field(name).is_none())
         {
-            if field("binder_trace_hex=").is_some() || adb_port.is_some() {
+            if field("binder_trace_hex=").is_some() || adb_port.is_some() || private_logd {
                 return Err("state: trace without selected inputs".into());
             }
             return Ok(Self::default());
@@ -217,6 +233,7 @@ impl Inputs {
             } else {
                 None
             },
+            private_logd,
             adb_port,
         })
     }
@@ -258,10 +275,14 @@ mod tests {
             host_runtime: PathBuf::from(std::ffi::OsString::from_vec(b"/runtime-\xff".to_vec())),
             userdata: "/templates".into(),
             binder_trace: Some("/trace with space\noutput.tsv".into()),
+            private_logd: true,
             adb_port: Some(5637),
         };
         assert_eq!(Inputs::parse(&selected.to_text()).unwrap(), selected);
         assert_eq!(Inputs::parse("pid=1\n").unwrap(), Inputs::default());
+        assert!(selected.arguments().iter().any(|a| a == "--private-logd"));
+        assert!(Inputs::parse("private_logd=1\n").is_err());
+        assert!(Inputs::parse(&(selected.to_text() + "private_logd=1\n")).is_err());
         assert!(selected.arguments().windows(2).any(|pair| pair
             == [
                 std::ffi::OsString::from("--binder-trace"),

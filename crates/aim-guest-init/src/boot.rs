@@ -327,12 +327,16 @@ pub fn stop_requested() -> bool {
     STOP_REQUESTED.load(Ordering::Relaxed)
 }
 
+mod private_logd;
+use private_logd::PrivateLogd;
+
 /// A prepared boot.
 pub struct Boot {
     pub options: BootOptions,
     pub layout: Layout,
     pub manager: ActionManager,
     pub executor: GuestExecutor,
+    private_logd: Option<PrivateLogd>,
     props: Rc<RefCell<Properties>>,
     linux_run: LinuxRun,
     events: Option<Receiver<PropertyEvent>>,
@@ -1277,6 +1281,7 @@ impl Boot {
             layout,
             manager,
             executor,
+            private_logd: None,
             props,
             linux_run,
             events,
@@ -1510,7 +1515,17 @@ impl Boot {
                     self.write_boot_trace();
                 }
             }
-            PropertyEvent::ChildExited => {}
+            PropertyEvent::ChildExited => {
+                if let Some(logd) = &mut self.private_logd {
+                    match logd.0.try_wait() {
+                        Ok(None) => {}
+                        Ok(Some(status)) => {
+                            self.executor.fatal = Some(format!("private logd exited: {status}"))
+                        }
+                        Err(e) => self.executor.fatal = Some(format!("private logd wait: {e}")),
+                    }
+                }
+            }
         }
     }
 
@@ -1885,6 +1900,7 @@ impl Boot {
                 }
             }
         }
+        drop(self.private_logd.take());
         self.report.fatal = self.executor.fatal.clone();
         self.report.timeline.extend(self.data.borrow().timeline());
         self.report.timeline.sort_by_key(|(at, _)| *at);

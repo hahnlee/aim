@@ -3,7 +3,7 @@
 //! [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]
 //! [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]]
 //! [--binder-shadow SERVICES --binder-shadow-log FILE] [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]
-//! [--ce-keychain FILE]`
+//! [--ce-keychain FILE] [--private-logd PATH]`
 //!
 //! Development entry point for aimd's init role. With `--run`, the data
 //! directory's persistent content lives in a case-sensitive disk image
@@ -35,7 +35,7 @@ fn usage() -> ! {
          \x20                 [--linux-run PATH] [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]\n\
          \x20                 [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]] [--binder-shadow a,b --binder-shadow-log FILE]\n\
          \x20                 [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]\n\
-         \x20                 [--ce-keychain FILE]\n\
+         \x20                 [--ce-keychain FILE] [--private-logd PATH]\n\
          \x20 --package-constructor-capture DIR captures the initial construction once; automatic reboots preserve the output and omit this option."
     );
     std::process::exit(2);
@@ -93,12 +93,14 @@ fn main() {
     let mut androidboot = Vec::new();
     let mut quiet = false;
     let mut userdata = None;
+    let mut private_logd = None;
     let mut ce_keychain = None;
     let mut package_constructor_capture = None;
     while let Some(arg) = args.next() {
         let option_index = argument_count - args.len() - 1;
         let mut value = || args.next().unwrap_or_else(|| usage());
         match arg.as_str() {
+            "--private-logd" => private_logd = Some(PathBuf::from(value())),
             "--image" => image = Some(PathBuf::from(value())),
             "--data" => data = Some(PathBuf::from(value())),
             "--runtime" => runtime = Some(PathBuf::from(value())),
@@ -170,6 +172,12 @@ fn main() {
     let mut options = BootOptions::new(image, data, mode);
     options.runtime = runtime;
     options.only = only;
+    if private_logd.is_some() {
+        if mode != RunMode::Run || ce_keychain.is_none() || options.only.is_some() {
+            usage();
+        }
+        exclude.extend(["logd".into(), "logd-reinit".into()]);
+    }
     options.exclude = exclude;
     options.linux_run = linux_run;
     options.gpu = gpu;
@@ -203,6 +211,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if let Some(program) = private_logd {
+        if let Err(error) = boot.start_private_logd(&program) {
+            boot.executor.fatal = Some(format!("private logd: {error}"));
+        }
+    }
     let report = boot.run().clone();
     // A process generation can retain kernel mappings after its Rust owners
     // have shut down. Its parent detaches after exit; on reboot, the next
