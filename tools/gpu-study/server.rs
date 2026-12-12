@@ -53,10 +53,72 @@ unsafe extern "C" {
     fn glEnableVertexAttribArray(i: u32);
     fn glVertexAttribPointer(i: u32, n: i32, k: u32, norm: u8, stride: i32, p: *const u8);
     fn glDrawArrays(mode: u32, first: i32, n: u32);
+    fn glGenBuffers(n: i32, ids: *mut u32);
+    fn glBindBuffer(target: u32, id: u32);
+    fn glBufferData(target: u32, size: isize, data: *const u8, usage: u32);
+    fn glMapBufferRange(target: u32, offset: isize, length: isize, access: u32) -> *const u8;
+    fn glUnmapBuffer(target: u32) -> u8;
+    fn glDeleteBuffers(n: i32, ids: *const u32);
     fn glReadPixels(x: u32, y: u32, w: u32, h: u32, f: u32, t: u32, p: *mut u8);
     fn objc_autoreleasePoolPush() -> H;
     fn objc_autoreleasePoolPop(p: H);
 }
+// ANGLE Metal copies client-memory reads one row at a time. A pack
+// buffer lets the backend transfer a rectangle without CPU row packing.
+// Its name belongs to the current context, not the connection.
+#[derive(Default)]
+struct PackBuffer {
+    name: u32,
+    capacity: isize,
+}
+impl PackBuffer {
+    fn reset(&mut self) {
+        if self.name != 0 {
+            // SAFETY: the owning context is still current.
+            unsafe { glDeleteBuffers(1, &self.name) }
+            *self = Self::default();
+        }
+    }
+
+    unsafe fn read(&mut self, x: u32, y: u32, w: u32, h: u32, dst: *mut u8) -> io::Result<()> {
+        const PIXEL_PACK_BUFFER: u32 = 0x88eb;
+        const STREAM_READ: u32 = 0x88e1;
+        const MAP_READ_BIT: u32 = 1;
+        let len = (w * h * 4) as isize;
+        // SAFETY: the probe exposes no other pack buffer bindings. With
+        // default packing RGBA8 uses exactly len bytes. A synchronous map
+        // waits for the GPU before we copy into the checked shared range.
+        unsafe {
+            if len == 0 {
+                glReadPixels(x, y, w, h, 0x1908, 0x1401, dst);
+                return Ok(());
+            }
+            if self.name == 0 {
+                glGenBuffers(1, &mut self.name);
+                if self.name == 0 {
+                    return Err(io::Error::other("create pixel pack buffer"));
+                }
+            }
+            glBindBuffer(PIXEL_PACK_BUFFER, self.name);
+            if self.capacity < len {
+                glBufferData(PIXEL_PACK_BUFFER, len, std::ptr::null(), STREAM_READ);
+                self.capacity = len;
+            }
+            glReadPixels(x, y, w, h, 0x1908, 0x1401, std::ptr::null_mut());
+            let ptr = glMapBufferRange(PIXEL_PACK_BUFFER, 0, len, MAP_READ_BIT);
+            let ok = !ptr.is_null() && {
+                std::ptr::copy_nonoverlapping(ptr, dst, len as usize);
+                glUnmapBuffer(PIXEL_PACK_BUFFER) != 0
+            };
+            glBindBuffer(PIXEL_PACK_BUFFER, 0);
+            if !ok {
+                return Err(io::Error::other("map or unmap pixel pack buffer"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Objects(Vec<H>);
 impl Objects {
@@ -80,12 +142,14 @@ struct Session {
     surfaces: Objects,
     configs: Objects,
     pool: H,
+    pack: PackBuffer,
     frames: usize,
 }
 impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
             if self.d != 0 {
+                self.pack.reset();
                 eglMakeCurrent(self.d, 0, 0, 0);
                 for &s in &self.surfaces.0 {
                     assert_ne!(eglDestroySurface(self.d, s), 0)
@@ -138,6 +202,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
         surfaces: Objects::default(),
         configs: Objects::default(),
         pool: unsafe { objc_autoreleasePoolPush() },
+        pack: PackBuffer::default(),
         frames: 0,
     };
     macro_rules! w {
@@ -216,12 +281,15 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                     let q = eglCreatePbufferSurface(d!(), s.configs.get(w!()), r.attrs()?.as_ptr());
                     reply!(s.surfaces.id(q))
                 }
-                MAKE_CURRENT => reply!(eglMakeCurrent(
-                    d!(),
-                    s.surfaces.get(w!()),
-                    s.surfaces.get(w!()),
-                    s.contexts.get(w!())
-                )),
+                MAKE_CURRENT => {
+                    s.pack.reset();
+                    reply!(eglMakeCurrent(
+                        d!(),
+                        s.surfaces.get(w!()),
+                        s.surfaces.get(w!()),
+                        s.contexts.get(w!())
+                    ))
+                }
                 QUERY_STRING | GL_STRING => {
                     let p = if op[0] == QUERY_STRING {
                         eglQueryString(d!(), w!())
@@ -292,7 +360,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                     let (x, y, w, h) = (w!(), w!(), w!(), w!());
                     assert!(w <= 4096 && h <= 4096);
                     if let Some(m) = &shared {
-                        glReadPixels(x, y, w, h, 0x1908, 0x1401, m.ptr());
+                        s.pack.read(x, y, w, h, m.ptr())?;
                         reply!(READ_PIXELS)
                     } else {
                         pixels.resize((w * h * 4) as usize, 0);

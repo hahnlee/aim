@@ -126,11 +126,32 @@ static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint
               pixels[2] == ((i & 1) ? 0 : 255) &&
               pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "large frame %d", i);
     }
+    // Outside the timed region, grow from an odd-width subrectangle to
+    // the full image again. Cross a triangle edge to catch row inversion.
+    enum { X = 701, Y = 517, RW = 67, RH = 45 };
+    uint8_t rect[RW * RH * 4];
+    glReadPixels(X, Y, RW, RH, GL_RGBA, GL_UNSIGNED_BYTE, rect);
+    for (int row = 0; row < RH; row++) {
+        CHECK(memcmp(rect + row * RW * 4, pixels + ((Y + row) * WIDTH + X) * 4, RW * 4) == 0,
+              "readback rectangle row %d", row);
+    }
+    glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR, "readback after resize");
     char path[64];
     snprintf(path, sizeof(path), "/data/local/tmp/frame-%d.rgba", inited);
     FILE* file = fopen(path, "wb");
     CHECK(file && fwrite(pixels, 4, WIDTH * HEIGHT, file) == WIDTH * HEIGHT && fclose(file) == 0,
           "save comparison frame");
+    double t = 0;
+    for (int i = 0; i <= 100; i++) {
+        draw_frame(program, i & 1, 0, !(i & 1), WIDTH, HEIGHT);
+        glFinish();
+        if (!i) t = now_ns();
+    }
+    printf("hd_only %d %.2f\n", inited, (now_ns() - t) / 1e5);
+    glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR && pixels[2] == 255 &&
+          pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "draw-only pixels");
     free(pixels);
     printf("hd %d %.1f %.1f\n", inited, draw / N / 1e3, copy / N / 1e3);
 }

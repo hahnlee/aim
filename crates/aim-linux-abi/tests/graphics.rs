@@ -473,10 +473,9 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
                 reference = Some(frames);
             }
             eprintln!("sample {pair} {name} {elapsed} {cpu}");
-            for line in stdout
-                .lines()
-                .filter(|s| s.starts_with("gpu ") || s.starts_with("hd "))
-            {
+            for line in stdout.lines().filter(|s| {
+                s.starts_with("gpu ") || s.starts_with("hd ") || s.starts_with("hd_only ")
+            }) {
                 eprintln!("frame {pair} {name} {line}");
             }
         }

@@ -31,8 +31,10 @@ python3 tools/gpu-study/report.py target/aim/gpu-study/run-{1,2,3}.log
 Only use this transport with the trusted fixture. Each connection owns
 a render thread and separate context, surface and config tables. Shader
 source, names and vertex bytes are copied. Void calls queue up to an
-8 KiB flush threshold. Queries drain earlier commands. The daemon writes
-RGBA8 readbacks into a per-session POSIX shared mapping. The client opens
+8 KiB flush threshold. Queries drain earlier commands. For guest
+readback the daemon packs RGBA8 into a reusable GLES pixel pack buffer,
+maps it for reading, copies the pixels into the session's POSIX shared
+mapping and unmaps the buffer before acknowledging completion. The client opens
 it read-only, acknowledges the open so the server can unlink the name,
 then copies completed pixels into the caller's buffer. The mapping reserves
 64 MiB of virtual space. Only the pages read back need to be touched.
@@ -110,3 +112,36 @@ All 48 final image pairs again matched byte for byte.
 The two runs of the experiment had separate direct controls. These are
 offscreen timings with a running daemon. They do not establish a full
 Android boot or application frame-rate gain.
+
+## Reusing a pixel pack buffer
+
+Profiling the original daemon placed 5.92 ms of a 1080p read inside
+ANGLE. Its Metal client-memory path runs a row loop in
+`readPixelsCopyImpl` in `FramebufferMtl.mm`. A bound pixel pack buffer selects
+`readPixelsToPBO` instead. The probe owns the pack binding and uses
+default RGBA8 packing. It grows the buffer on demand and releases it
+before changing contexts. The native socket control still uses the
+original path.
+
+The updated fixture verifies an offset 67 × 45 rectangle across a
+triangle edge and reads the full image again. It also times 100 draws
+with a finish after each and no intervening reads, after one warm-up.
+That phase follows the mixed run on the same context. Whole-workload
+times therefore include more work than in the earlier tables.
+
+| Median | Direct | Daemon | Daemon faster |
+| --- | ---: | ---: | ---: |
+| 1080p readback | 5.931 ms | 0.424 ms | 48/48 |
+| 1080p draw through finish, alternating with reads | 365.4 µs | 237.8 µs | 46/48 |
+| 1080p draw through finish, no intervening reads | 256.385 µs | 169.32 µs | 46/48 |
+| 64 × 64 draw and readback | 301.45 µs | 243.50 µs | 43/48 |
+| Per draw in the 500-draw batch | 4.245 µs | 3.060 µs | 38/48 |
+| First pixel | 60.211 ms | 24.491 ms | 48/48 |
+| Whole workload | 532.978 ms | 282.343 ms | 24/24 |
+| Estimated CPU | 328.327 ms | 134.789 ms | 24/24 |
+
+All 48 full-image pairs matched. A separate run of the updated fixture
+with the previous daemon measured 5.972 ms per 1080p read (16 cases).
+The direct control still uses client memory. These comparisons combine
+transport and backend choices. In particular, the drawing times include
+scheduling and GPU completion and do not isolate a change to GPU execution.
