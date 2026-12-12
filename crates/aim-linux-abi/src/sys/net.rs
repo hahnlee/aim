@@ -2624,13 +2624,17 @@ fn transmit(
         },
         _ => HostControl::default(),
     };
-    let hflags = host_send_flags(flags);
+    let mut hflags = host_send_flags(flags);
     let total = iov_len(iov);
     let ty = s.as_ref().map(|s| s.ty);
     let mut full: Vec<libc::iovec> = Vec::with_capacity(iov.len() + 1);
     let mut hdr = [0u8; FRAME];
     match ty {
-        Some(SockType::SeqPacket) => hdr = header(total as u32, own_cred()),
+        Some(SockType::SeqPacket) => {
+            // The frame marks the record boundary. Darwin rejects MSG_EOR on its stream carrier.
+            hflags &= !libc::MSG_EOR;
+            hdr = header(total as u32, own_cred());
+        }
         Some(SockType::Dgram) => hdr = header(DGRAM_MAGIC, own_cred()),
         _ => {}
     }

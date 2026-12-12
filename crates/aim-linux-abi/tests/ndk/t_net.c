@@ -38,7 +38,7 @@ static void seqpacket_pair_boundaries(void) {
   int type = 0;
   socklen_t len = sizeof type;
   CHECK(getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_SEQPACKET);
-  CHECK(send(sv[0], "hello", 5, 0) == 5);
+  CHECK(send(sv[0], "hello", 5, MSG_EOR) == 5);
   CHECK(write(sv[0], "", 0) == 0);
   CHECK(send(sv[0], "world!", 6, 0) == 6);
   char buf[64];
