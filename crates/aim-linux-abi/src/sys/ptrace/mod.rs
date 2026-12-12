@@ -588,6 +588,24 @@ pub(crate) fn remote_net_sockets(
     }))
 }
 
+/// Only public abstract-socket inventory from another guest namespace member.
+pub(crate) fn remote_unix_sockets(
+    pid: i32,
+) -> Result<Vec<super::net::UnixMetadata>, crate::errno::Errno> {
+    if !pidns::contains(pid) {
+        return Err(crate::errno::ESRCH);
+    }
+    let bytes = call_result(pid, &request(agent::UNIX_SOCKET_METADATA, |_| {}))
+        .map_err(|error| (-error) as crate::errno::Errno)?;
+    Ok(Reader::new(&bytes).seq(|r| super::net::UnixMetadata {
+        inode: r.u64(),
+        kind: r.u32(),
+        flags: r.u32(),
+        state: r.u32(),
+        name: r.bytes(),
+    }))
+}
+
 /// The target of another process's `/proc/<pid>/fd/<fd>`.
 pub fn remote_fd_link(pid: i32, fd: i32) -> Option<String> {
     if !cred::may_ptrace(pid, true) {

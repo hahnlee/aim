@@ -3,6 +3,7 @@
 use super::*;
 use crate::errno::{EIO, ESRCH, Errno};
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SocketMetadata {
@@ -76,6 +77,48 @@ pub(super) fn created(fd: i32) -> Result<SocketMetadata, Errno> {
     })
 }
 
+/// A live host process's descriptors, resilient to concurrent creation and exit.
+fn descriptors(pid: i32) -> Result<Vec<libc::proc_fdinfo>, Errno> {
+    let size = size_of::<libc::proc_fdinfo>();
+    let count =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        let error = errno::last();
+        if error == ESRCH {
+            return Ok(Vec::new());
+        }
+        return Err(if error == 0 { EIO } else { error });
+    }
+    let mut capacity = count as usize / size + 32;
+    loop {
+        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                (capacity * size) as i32,
+            )
+        };
+        if n <= 0 {
+            let error = errno::last();
+            if error == ESRCH {
+                return Ok(Vec::new());
+            }
+            return Err(if error == 0 { EIO } else { error });
+        }
+        if n as usize == capacity * size {
+            capacity *= 2;
+            continue;
+        }
+        unsafe {
+            fds.set_len(n as usize / size);
+        }
+        return Ok(fds);
+    }
+}
+
 /// Live open descriptions in this network namespace, including inherited
 /// aliases. A virtual UDP binding lasts until its last descriptor closes.
 pub(super) fn live_socket_options() -> Result<BTreeMap<u64, (u32, u16)>, Errno> {
@@ -83,44 +126,7 @@ pub(super) fn live_socket_options() -> Result<BTreeMap<u64, (u32, u16)>, Errno> 
     let members = super::super::pidns::members().unwrap_or_else(|| vec![me]);
     let mut sockets = BTreeMap::new();
     for pid in members {
-        let size = size_of::<libc::proc_fdinfo>();
-        let count =
-            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-        if count <= 0 {
-            let error = errno::last();
-            if error == ESRCH {
-                continue;
-            }
-            return Err(if error == 0 { EIO } else { error });
-        }
-        let mut capacity = count as usize / size + 32;
-        let descriptors = loop {
-            let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
-            let n = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    fds.as_mut_ptr().cast(),
-                    (capacity * size) as i32,
-                )
-            };
-            if n <= 0 {
-                let error = errno::last();
-                if error == ESRCH {
-                    break Vec::new();
-                }
-                return Err(if error == 0 { EIO } else { error });
-            }
-            if n as usize == capacity * size {
-                capacity *= 2;
-                continue;
-            }
-            unsafe {
-                fds.set_len(n as usize / size);
-            }
-            break fds;
-        };
+        let descriptors = descriptors(pid)?;
         for fd in descriptors {
             if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
                 continue;
@@ -314,6 +320,9 @@ fn tcp_metrics(
 }
 
 pub(crate) fn table(kind: &str) -> Result<Vec<u8>, Errno> {
+    if kind == "unix" {
+        return unix_table();
+    }
     let (family, protocol) = match kind {
         "tcp" => (libc::AF_INET, libc::IPPROTO_TCP),
         "tcp6" => (libc::AF_INET6, libc::IPPROTO_TCP),
@@ -634,4 +643,180 @@ mod tests {
             );
         }
     }
+}
+
+/// Guest-owned, named Linux abstract sockets. The native fd stays pinned
+/// while reading the retained Linux name, type, sockfs receipt and Darwin state.
+pub(crate) struct UnixMetadata {
+    pub inode: u64,
+    pub kind: u32,
+    pub flags: u32,
+    pub state: u32,
+    pub name: Vec<u8>,
+}
+fn transient(error: Errno) -> bool {
+    matches!(
+        error,
+        errno::EBADF | errno::ENOENT | ESRCH | 88 | errno::EINVAL
+    )
+}
+
+pub(crate) fn unix_metadata() -> Result<Vec<UnixMetadata>, Errno> {
+    let mut owned = BTreeMap::new();
+    for fd in fdtab::open_fds() {
+        if fdtab::is_hidden(fd) {
+            continue;
+        }
+        let Some(Kind::Sock(s)) = fdtab::get(fd) else {
+            continue;
+        };
+        if !matches!(s.family, Family::Unix) {
+            continue;
+        }
+        let name = s.local.lock().unwrap().clone();
+        let Some(addr) = name.filter(|v| super::is_abstract(v)) else {
+            continue;
+        };
+        let pin = match fdtab::pin_guest(fd) {
+            Ok(pin) => pin,
+            Err(error) if transient(error) => continue,
+            Err(error) => return Err(error),
+        };
+        let Some(Kind::Sock(actual)) = pin.kind() else {
+            continue;
+        };
+        if !Arc::ptr_eq(&s, actual) {
+            continue;
+        }
+        let Some(receipt) = *actual.inode_allocation.lock().unwrap() else {
+            continue;
+        };
+        let kernel = Info::read(unsafe { libc::getpid() }, pin.descriptor().as_raw_fd())?;
+        if kernel.family() != libc::AF_UNIX || kernel.cookie() != receipt.identity.cookie {
+            continue;
+        }
+        let native_state = u16::from_ne_bytes(kernel.0[192..194].try_into().unwrap());
+        let listening = (kernel.word(188) & libc::SO_ACCEPTCONN as u32) != 0;
+        let state = if native_state & 2 != 0 {
+            3
+        } else if native_state & 4 != 0 {
+            2
+        } else if native_state & 8 != 0 {
+            4
+        } else {
+            1
+        };
+        let kind = match actual.ty {
+            SockType::Stream => 1,
+            SockType::Dgram => 2,
+            SockType::SeqPacket => 5,
+            SockType::Raw => 3,
+        };
+        let meta = UnixMetadata {
+            inode: receipt.identity.inode,
+            kind,
+            flags: if listening { 1 << 16 } else { 0 },
+            state,
+            name: addr[2..]
+                .iter()
+                .map(|&b| if b == 0 { b'@' } else { b })
+                .collect(),
+        };
+        owned.insert(meta.inode, meta);
+    }
+    Ok(owned.into_values().collect())
+}
+
+/// Match only a socket's *bound* Darwin sockaddr, never a connected peer's.
+/// A Linux process may bind a long or binary name. Its original bytes
+/// come from the guest socket metadata, not this filename prefilter.
+fn is_abstract_candidate(info: &Info, names: &std::collections::BTreeSet<Vec<u8>>) -> bool {
+    if info.family() != libc::AF_UNIX || info.0[281] as i32 != libc::AF_UNIX {
+        return false;
+    }
+    let n = info.0[280] as usize;
+    if !(3..=std::mem::size_of::<libc::sockaddr_un>()).contains(&n) {
+        return false;
+    }
+    let path = &info.0[282..280 + n];
+    let len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    names.contains(&path[..len])
+}
+
+fn unix_table() -> Result<Vec<u8>, Errno> {
+    use std::{
+        collections::BTreeSet,
+        os::unix::{ffi::OsStrExt, fs::FileTypeExt},
+    };
+    let mut text = b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec();
+    let mut names = BTreeSet::new();
+    // Only the runtime's private abstract namespace. A socket filesystem entry
+    // is a candidate for locating its owner, never proof that it is live.
+    for entry in std::fs::read_dir(super::abstract_dir())
+        .map_err(|e| errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(EIO),
+        };
+        if entry.file_type().is_ok_and(|t| t.is_socket()) {
+            names.insert(entry.file_name().as_bytes().to_vec());
+        }
+    }
+    if names.is_empty() {
+        return Ok(text);
+    }
+    let me = unsafe { libc::getpid() };
+    let members = super::super::pidns::members().unwrap_or_else(|| vec![me]);
+    let mut rows = BTreeMap::new();
+    for pid in members {
+        let sockets = if pid == me {
+            unix_metadata()?
+        } else {
+            // Avoid waking a guest agent unless this process actually hosts a
+            // socket with a possible bound name. Hidden Darwin-only descriptors
+            // and same-named pathname sockets are excluded by guest metadata.
+            let mut candidate = false;
+            for fd in descriptors(pid)? {
+                if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+                    continue;
+                }
+                match Info::read(pid, fd.proc_fd) {
+                    Ok(info) if is_abstract_candidate(&info, &names) => {
+                        candidate = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(error) if transient(error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if !candidate {
+                continue;
+            }
+            match super::super::ptrace::remote_unix_sockets(pid) {
+                Ok(rows) => rows,
+                Err(ESRCH) => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        for s in sockets {
+            rows.insert(s.inode, s);
+        }
+    }
+    for (_, s) in rows {
+        // Kernel pointers are masked. Darwin exposes no Linux sk_refcnt.
+        // Leave the unsupported refcount column at zero. AF_UNIX protocol is 0.
+        text.extend_from_slice(
+            format!(
+                "0000000000000000: 00000000 00000000 {:08X} {:04X} {:02X} {} ",
+                s.flags, s.kind, s.state, s.inode
+            )
+            .as_bytes(),
+        );
+        text.extend_from_slice(&s.name);
+        text.push(b'\n');
+    }
+    Ok(text)
 }

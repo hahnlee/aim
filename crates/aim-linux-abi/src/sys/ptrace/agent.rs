@@ -43,6 +43,7 @@ pub(super) const PRIORITY: u32 = 22;
 pub(super) const CGROUP_POLICY: u32 = 23;
 pub(super) const SCHED: u32 = 24;
 pub(super) const CPU_TIMES: u32 = 25;
+pub(super) const UNIX_SOCKET_METADATA: u32 = 26;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -682,6 +683,24 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
         FDS => {
             let fds = crate::sys::fd_visibility::visible();
             reply(0, |w| w.seq(fds.into_iter(), |w, fd| w.i32(fd)))
+        }
+        UNIX_SOCKET_METADATA => {
+            if !crate::sys::pidns::contains(peer) {
+                return err(EPERM);
+            }
+            let sockets = match crate::sys::net::unix_metadata() {
+                Ok(sockets) => sockets,
+                Err(error) => return err(error),
+            };
+            reply(0, |w| {
+                w.seq(sockets.into_iter(), |w, s| {
+                    w.u64(s.inode);
+                    w.u32(s.kind);
+                    w.u32(s.flags);
+                    w.u32(s.state);
+                    w.bytes(&s.name);
+                })
+            })
         }
         NET_SOCKET_METADATA => {
             if !crate::sys::pidns::contains(peer) {
