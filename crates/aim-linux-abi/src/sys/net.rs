@@ -2612,6 +2612,54 @@ fn send(
     r
 }
 
+// Native datagram receivers may require a credential-bound tag. The endpoint
+// is published by init before any guest processes start. Guest socket pairs
+// and normal Android receivers retain the original wire format.
+fn authenticated_destination(socket: &Sock, destination: Option<&[u8]>) -> bool {
+    static ENDPOINT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    let Some(table) = super::cred::by_pid_dir() else {
+        return false;
+    };
+    let Some(endpoint) = ENDPOINT.get_or_init(|| {
+        let path = std::fs::read(table.join(aim_storage::datagram_auth::ENDPOINT)).ok()?;
+        let mut addr = L_AF_UNIX.to_le_bytes().to_vec();
+        addr.extend(path);
+        addr.push(0);
+        Some(addr)
+    }) else {
+        return false;
+    };
+    match destination {
+        Some(addr) => addr == endpoint,
+        None => socket.peer.lock().unwrap().as_deref() == Some(endpoint.as_slice()),
+    }
+}
+
+fn sender_key(header: &[u8; FRAME]) -> std::io::Result<aim_storage::datagram_auth::Key> {
+    use aim_storage::datagram_auth as auth;
+    use std::io::{self, Read};
+    // Refresh on fork, exec or effective-credential changes.
+    static CACHE: Mutex<Option<([u8; FRAME], auth::Key)>> = Mutex::new(None);
+    if let Some((ids, key)) = *CACHE.lock().unwrap()
+        && &ids == header
+    {
+        return Ok(key);
+    }
+    let table = super::cred::by_pid_dir().ok_or(io::ErrorKind::PermissionDenied)?;
+    let _guard = super::fork::spawn::own_fds();
+    let mut stream = aim_host_display::unixsock::connect_at(table, auth::ISSUER)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+    let mut ids = [0; 12];
+    stream.read_exact(&mut ids)?;
+    if ids != header[4..] {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut key = [0; 32];
+    stream.read_exact(&mut key)?;
+    *CACHE.lock().unwrap() = Some((*header, key));
+    Ok(key)
+}
+
 fn transmit(
     input: &SocketInput,
     iov: &[libc::iovec],
@@ -2624,14 +2672,15 @@ fn transmit(
         return r;
     }
     let s = sock(&input);
-    let (target, abstract_target) = match name {
+    let (target, destination) = match name {
         Some((p, l)) if p != 0 => match target_of(p, l, false) {
             Ok((_, n)) if family_mismatch(fd, &n) => return -EAFNOSUPPORT,
-            Ok((t, n)) => (Some(t), is_abstract(&n)),
+            Ok((t, n)) => (Some(t), Some(n)),
             Err(e) => return e,
         },
-        _ => (None, false),
+        _ => (None, None),
     };
+    let abstract_target = destination.as_deref().is_some_and(is_abstract);
     let mut control = match ctrl {
         Some((p, l)) if p != 0 && l > 0 => match control_to_host(p, l) {
             Ok(c) => c,
@@ -2659,7 +2708,26 @@ fn transmit(
             iov_len: FRAME,
         });
     }
-    full.extend_from_slice(iov);
+    let mut signed;
+    let authenticated = ty == Some(SockType::Dgram)
+        && authenticated_destination(s.as_ref().unwrap(), destination.as_deref());
+    if authenticated {
+        if total > 65535 {
+            return -(errno::from_darwin(libc::EMSGSIZE) as i64);
+        }
+        let Ok(key) = sender_key(&hdr) else {
+            return -(errno::EACCES as i64);
+        };
+        // Sign and send the same copy even if another thread changes guest memory.
+        signed = user_try!(super::user_memory::gather(iov));
+        signed.extend_from_slice(&aim_storage::datagram_auth::sign(&key, &signed));
+        full.push(libc::iovec {
+            iov_base: signed.as_mut_ptr().cast(),
+            iov_len: signed.len(),
+        });
+    } else {
+        full.extend_from_slice(iov);
+    }
     let r = match &target {
         Some(t) => with_target(t, |sa, len| {
             sendmsg_host(fd, &mut full, Some((sa, len)), &mut control.bytes, hflags)
@@ -2698,7 +2766,7 @@ fn transmit(
             }
             total as i64
         }
-        Some(SockType::Dgram) => (r as usize).saturating_sub(FRAME) as i64,
+        Some(SockType::Dgram) => (r as usize).saturating_sub(FRAME).min(total) as i64,
         _ => r,
     }
 }

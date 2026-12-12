@@ -215,14 +215,23 @@ nanosecond boundary. A live -T reader received messages before and after
 a clear and resize from 256 to 512 KiB. A new dump returned only the later
 message. Settings then cold-started successfully.
 
-The reader checks the Darwin peer PID and looks up its guest effective UID.
-Only guest root can read across UIDs. Mixed requests including logcat -b all
-return supported buffers only. Writer credentials remain in-band. The
+Init verifies the Darwin peer PID against the boot's live process table
+and derives a writer key from the PID and effective UID/GID. The syscall
+layer authenticates a copy of each payload with HMAC-SHA256. Init passes
+the boot key to aim-logd by pipe and retains it across daemon restarts.
+Standalone benchmarks still trust their sender. Authenticated packets can
+be replayed within the same boot.
+
+In a private boot, aim-logd rejected an unsigned packet and an invalid
+tag. UIDs 12001 and 12002 each read only their own records and neither
+could clear main. Only verified guest root could read across UIDs.
+Mixed requests including logcat -b all return supported buffers only. The
 experiment lacks full Android access policy, audit and kernel inputs,
 statistics and pruning commands, and property reload
 ([#3110](https://github.com/hahnlee/aim/issues/3110)).
 
-Before control support, eight interleaved pairs on 2026-12-12 reused one
+Before controls and writer authentication, eight interleaved pairs on
+2026-12-12 reused one
 disposable data image at 60 Hz. All 16 boots reached completion, returned a test message through
 logcat and launched Settings. Medians were as follows.
 

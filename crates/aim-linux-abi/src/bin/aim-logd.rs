@@ -1,6 +1,7 @@
 //! Native logdw/logdr/logd for a private single-user test guest.
 //! The launcher keeps stdin open and owns the disposable socket directory.
 //! LXCR is transport metadata. It cannot authorize access to a shared guest.
+use aim_storage::datagram_auth as auth;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -191,39 +192,13 @@ fn peer(stream: &UnixStream, logs: &Logs) -> io::Result<(u32, Option<u32>)> {
     let timeout = Some(Duration::from_secs(2));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
-    let (mut uid, mut gid, mut pid) = (0, 0, 0i32);
-    let mut size = size_of_val(&pid) as libc::socklen_t;
-    // SAFETY: the connected socket is live and each output has the requested type.
-    unsafe {
-        if libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) != 0
-            || libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_LOCAL,
-                libc::LOCAL_PEERPID,
-                (&raw mut pid).cast(),
-                &mut size,
-            ) != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if uid != libc::geteuid() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    }
-    let guest_uid = if let Some(table) = &logs.identities {
-        let mut file = std::fs::File::open(table.join(pid.to_string()))?;
-        file.lock_shared()?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        if !text.lines().any(|l| l.starts_with("uid\t")) {
-            return Err(invalid());
-        }
-        let id = aim_linux_abi::sys::cred::Identity::parse(&text).map_err(io::Error::other)?;
-        Some(id.uid[1])
-    } else {
-        None
-    };
-    Ok((pid as u32, guest_uid))
+    let pid = auth::peer_pid(stream)?;
+    let ids = logs
+        .identities
+        .as_ref()
+        .map(|table| auth::credentials(table, pid))
+        .transpose()?;
+    Ok((pid as u32, ids.map(|(uid, _)| uid)))
 }
 
 fn serve(mut stream: UnixStream, logs: &Logs) -> io::Result<()> {
@@ -358,6 +333,13 @@ fn run(
     store: Store,
 ) -> io::Result<()> {
     // During the init restart delay the same socket queues device-wide writes.
+    let boot_key = if identities.is_some() {
+        let mut key = [0; 32];
+        io::stdin().read_exact(&mut key)?;
+        Some(key)
+    } else {
+        None
+    };
     let size: i32 = if identities.is_some() {
         2 * 1024 * 1024
     } else {
@@ -393,7 +375,7 @@ fn run(
         events: libc::POLLIN,
         revents: 0,
     });
-    let mut packet = [0; MAX_PACKET + 1];
+    let mut packet = [0; MAX_PACKET + auth::TAG + 1];
     println!("ready");
     loop {
         // SAFETY: initialized poll descriptors.
@@ -410,7 +392,13 @@ fn run(
             let before = store.serial;
             for _ in 0..64 {
                 match socket.recv(&mut packet) {
-                    Ok(n) => store.push(&packet[..n]),
+                    Ok(n) => match &boot_key {
+                        Some(key) => match auth::verify(key, &packet[..n]) {
+                            Some(frame) => store.push(frame),
+                            None => store.rejected += 1,
+                        },
+                        None => store.push(&packet[..n]),
+                    },
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => return Err(e),

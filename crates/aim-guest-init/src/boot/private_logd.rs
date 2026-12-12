@@ -1,11 +1,86 @@
 //! Private boot experiment. Init owns the sockets and the daemon's lifetime.
 use super::Boot;
-use std::io::{BufRead, BufReader};
+use aim_storage::datagram_auth as auth;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+struct Issuer {
+    key: auth::Key,
+    stop: UnixStream,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Issuer {
+    fn start(table: &Path, endpoint: &str) -> io::Result<Self> {
+        let mut key = [0; 32];
+        // SAFETY: the whole array is writable.
+        unsafe {
+            libc::arc4random_buf(key.as_mut_ptr().cast(), key.len());
+        }
+        let listener = crate::unixsock::listen(&table.join(auth::ISSUER), 128)?;
+        let (stop, watch) = UnixStream::pair()?;
+        std::fs::write(table.join(auth::ENDPOINT), endpoint)?;
+        let table = table.to_owned();
+        let worker = std::thread::Builder::new()
+            .name("dgram-credentials".into())
+            .spawn(move || {
+                let mut fds = [watch.as_raw_fd(), listener.as_raw_fd()].map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                loop {
+                    // SAFETY: both descriptors remain open throughout the loop.
+                    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        eprintln!("datagram credential poll: {error}");
+                        break;
+                    }
+                    if fds[0].revents != 0 {
+                        break;
+                    }
+                    let result = listener.accept().and_then(|(mut stream, _)| {
+                        let pid = auth::peer_pid(&stream)?;
+                        let (uid, gid) = auth::credentials(&table, pid)?;
+                        let mut ids = [0u8; 12];
+                        ids[..4].copy_from_slice(&pid.to_le_bytes());
+                        ids[4..8].copy_from_slice(&uid.to_le_bytes());
+                        ids[8..].copy_from_slice(&gid.to_le_bytes());
+                        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+                        stream.write_all(&ids)?;
+                        stream.write_all(&auth::derive(&key, &ids))
+                    });
+                    if let Err(error) = result {
+                        eprintln!("datagram credential request: {error}");
+                    }
+                }
+            })?;
+        Ok(Self {
+            key,
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Issuer {
+    fn drop(&mut self) {
+        let _ = self.stop.shutdown(std::net::Shutdown::Both);
+        if self.worker.take().unwrap().join().is_err() {
+            eprintln!("datagram credential thread panicked");
+        }
+    }
+}
+
 pub(super) struct PrivateLogd {
+    issuer: Option<Issuer>,
     // The pre_exec closure retains the bound sockets between generations.
     command: Command,
     period: Duration,
@@ -29,6 +104,15 @@ impl PrivateLogd {
         // Release the parent's writer before waiting for the readiness message.
         self.command.stdout(Stdio::null());
         let mut child = Running(result.map_err(|e| e.to_string())?, ready);
+        if let Some(issuer) = &self.issuer {
+            child
+                .0
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&issuer.key)
+                .map_err(|e| e.to_string())?;
+        }
         let mut line = String::new();
         BufReader::new(&mut child.1)
             .read_line(&mut line)
@@ -90,7 +174,6 @@ impl Drop for Running {
 
 impl Boot {
     pub fn start_private_logd(&mut self, program: &Path) -> Result<(), String> {
-        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         if self.private_logd.is_some()
             || self.options.ce_keychain.is_none()
@@ -147,7 +230,13 @@ impl Boot {
             });
         }
         command.stdin(Stdio::piped());
+        let issuer = Issuer::start(
+            &self.layout.identity_dir().join("by-pid"),
+            "/dev/socket/logdw",
+        )
+        .map_err(|e| e.to_string())?;
         self.private_logd = Some(PrivateLogd {
+            issuer: Some(issuer),
             command,
             period: Duration::from_secs(record.def.restart_period),
             restart_at: Instant::now(),
@@ -186,10 +275,55 @@ impl Boot {
 mod tests {
     use super::*;
 
+    #[test]
+    fn issuer_requires_live_membership_and_tracks_effective_ids() {
+        use aim_storage::process_namespace::{
+            ProcessIdentity, register_mount_namespace, retire_mount_namespace,
+        };
+        use std::io::Read;
+        let table = aim_paths::scratch_dir("aim-issuer");
+        let issuer = Issuer::start(&table, "/dev/socket/test").unwrap();
+        let request = || {
+            let mut stream = crate::unixsock::connect_at(&table, auth::ISSUER).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).unwrap();
+            data
+        };
+        let pid = std::process::id();
+        let file = table.join(pid.to_string());
+        std::fs::write(&file, "uid\t0\ngid\t0\n").unwrap();
+        assert!(request().is_empty());
+        let process = ProcessIdentity::running_strict(pid as i32).unwrap();
+        register_mount_namespace(&table, process, "test").unwrap();
+        let root = request();
+        assert_eq!(root.len(), 44);
+        std::fs::write(&file, "uid\t0\ngid\t0\neuid\t12001\negid\t12002\n").unwrap();
+        let app = request();
+        let ids: [u8; 12] = [
+            pid.to_le_bytes(),
+            12001u32.to_le_bytes(),
+            12002u32.to_le_bytes(),
+        ]
+        .concat()
+        .try_into()
+        .unwrap();
+        assert_eq!(&app[..12], &ids);
+        assert!(&app[12..] == auth::derive(&issuer.key, &ids));
+        assert!(app[12..] != root[12..]);
+        retire_mount_namespace(&table, process).unwrap();
+        assert!(request().is_empty());
+        drop(issuer);
+        std::fs::remove_dir_all(table).unwrap();
+    }
+
     fn fixture(script: &str) -> PrivateLogd {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]).stdin(Stdio::piped());
         PrivateLogd {
+            issuer: None,
             command,
             period: Duration::from_secs(5),
             restart_at: Instant::now(),

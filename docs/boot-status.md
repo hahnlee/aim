@@ -7,15 +7,15 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-12
 
-All 16 headless repeat boots verified odsign, loaded BPF programs, reached
+Before writer authentication, all 16 repeat boots verified odsign, loaded BPF, reached
 `sys.boot_completed=1` and launched Settings. Median aimctl-to-completion
 time was 2.736 s with Android logd and 2.749 s in the
 [private native experiment](boot-status/timeline.md#private-boot-experiment).
 Estimated guest CPU fell 7.4%. Boot times overlapped.
 
-Android logd remains the default. In a separate private boot, init
-restarted aim-logd twice without rebooting Android. Logcat recovered
-and Settings launched. See [log reception](boot-status/timeline.md#log-reception)
+Android logd remains the default. In private boots, two unprivileged UIDs
+saw only their own records and could not clear the main buffer. Authenticated
+logging survived two daemon restarts. See [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
