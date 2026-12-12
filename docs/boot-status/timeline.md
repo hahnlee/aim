@@ -160,12 +160,12 @@ sockets, storage and access checks on default boots.
 
 Run `cargo test --release -p aim-linux-abi --test ndk native_log_daemon_round_trip -- --nocapture`
 with the extracted image. The harness starts `aim-logd` with a new private
-socket directory, publishes `logd.ready` after both sockets bind and checks
+socket directory, publishes `logd.ready` after all three sockets bind and checks
 the image's log and logcat binaries. Closing the launcher's stdin pipe
 stops the daemon and removes the sockets.
 
 The daemon stores 256 KiB of logger entries per buffer (main through stats).
-It serves dumpAndClose and stream requests with buffer, PID and tail filters.
+It serves dumpAndClose and stream requests with buffer, PID, time and tail filters.
 In three isolated runs, live logcat read two messages, then a separate
 liblog producer sent 30,000 numbered messages. Each PID-filtered dump
 returned the last 1,807 in order (28,193 through 29,999). Older entries
@@ -178,9 +178,9 @@ run the [headless check](../boot-status.md#how-to-reproduce) with
 `--private-logd` on the start command. To repeat the comparison, stop
 the guest, reuse the same data and omit the option for Android logd.
 
-Init excludes logd and logd-reinit for this run. It creates logdw and logdr
-from logd.rc, passes them to aim-logd and publishes logd.ready after the
-daemon acknowledges startup. An unexpected exit fails the boot. Normal
+Init excludes logd and logd-reinit for this run. It passes the logdw, logdr
+and logd sockets from logd.rc to aim-logd and publishes logd.ready after
+the daemon acknowledges startup. An unexpected exit fails the boot. Normal
 shutdown records accepted, rejected and evicted counts in the resident log.
 
 The daemon reads the image's ro.logd.size properties at startup (1 MiB
@@ -188,15 +188,27 @@ default, 64 KiB for stats on this image). It counts uncompressed record
 bytes. Android logcat -g reported 256 KiB for main with 1 MiB readable.
 The two paths retain different amounts of history.
 
+The control socket serves logcat -g (size, used and readable bytes), -G
+(resize) and -c (clear). Only a guest root peer verified through the process
+table may resize or clear buffers. Standalone tests lack that table and
+deny mutations. Resizing discards the oldest entries first and lasts until
+the daemon exits.
+
+In a separate boot check, the image's logcat -t returned only messages
+strictly after the requested timestamp, matching Android logd at the
+nanosecond boundary. A live -T reader received messages before and after
+a clear and resize from 256 to 512 KiB. A new dump returned only the later
+message. Settings then cold-started successfully.
+
 The reader checks the Darwin peer PID and looks up its guest effective UID.
 Only guest root can read across UIDs. Mixed requests including logcat -b all
 return supported buffers only. Writer credentials remain in-band. The
-experiment omits the control socket, Android access policy, audit and kernel
-inputs, dynamic reconfiguration and automatic restarts
+experiment lacks full Android access policy, audit and kernel inputs,
+statistics and pruning commands, property reload and automatic restarts
 ([#3110](https://github.com/hahnlee/aim/issues/3110)).
 
-On 2026-12-12, eight interleaved pairs reused one disposable data image
-at 60 Hz. All 16 boots reached completion, returned a test message through
+Before control support, eight interleaved pairs on 2026-12-12 reused one
+disposable data image at 60 Hz. All 16 boots reached completion, returned a test message through
 logcat and launched Settings. Medians were as follows.
 
 | Measurement | Android logd | aim-logd |

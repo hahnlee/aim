@@ -61,7 +61,9 @@ impl Boot {
         let default = self
             .property("ro.logd.size")
             .unwrap_or_else(|| "256K".into());
-        for name in ["main", "radio", "events", "system", "crash", "stats"] {
+        for name in [
+            "main", "radio", "events", "system", "crash", "stats", "security", "kernel",
+        ] {
             command.arg(
                 self.property(&format!("ro.logd.size.{name}"))
                     .as_ref()
@@ -69,14 +71,14 @@ impl Boot {
             );
         }
         let mut sockets = Vec::new();
-        for name in ["logdw", "logdr"] {
+        for name in ["logdw", "logdr", "logd"] {
             let mut socket = spec
                 .sockets
                 .iter()
                 .find(|s| s.name == name)
                 .ok_or("missing logd socket")?
                 .clone();
-            socket.listen = name == "logdr";
+            socket.listen = name != "logdw";
             let (fd, _) = crate::launch::create_socket(&socket)?;
             command.arg(fd.as_raw_fd().to_string());
             sockets.push(fd);

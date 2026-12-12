@@ -241,11 +241,37 @@ fn native_log_daemon_round_trip() {
         "-s",
         "IngressTest",
     ]);
+    let (queried, size) = g.run(&["/system/bin/logcat", "-b", "main", "-g"]);
+    let (cleared, denied) = g.run(&["/system/bin/logcat", "-b", "main", "-c"]);
+    let (read, retained) = g.run(&[
+        "/system/bin/logcat",
+        "-b",
+        "main",
+        "-d",
+        "-v",
+        "raw",
+        "-t",
+        "1.000000000",
+        "-s",
+        "IngressTest",
+    ]);
     drop(daemon.stdin.take());
     let status = daemon.wait().unwrap();
     let mut stats = String::new();
     output.read_to_string(&mut stats).unwrap();
     assert!(status.success() && stats.contains("rejected=0 "), "{stats}");
     assert!(ok && out.contains("first-record\nsecond-record\n"), "{out}");
-    assert!(!dir.join("logdr").exists() && !dir.join("logdw").exists());
+    assert!(
+        queried && size.contains("main: ring buffer is 256 KiB"),
+        "{size}"
+    );
+    // Standalone mode has no guest identity table, even for a claimed UID 0.
+    assert!(!cleared, "{denied}");
+    assert!(
+        read && retained.contains("first-record\nsecond-record\n"),
+        "{retained}"
+    );
+    assert!(
+        !dir.join("logd").exists() && !dir.join("logdr").exists() && !dir.join("logdw").exists()
+    );
 }
