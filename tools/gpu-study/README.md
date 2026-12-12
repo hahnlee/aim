@@ -7,6 +7,21 @@ host-call ABI and spawned guest fork, with a test library selected by
 `linux-run --gpu`. It sends commands over a private Unix socket to one
 long-lived ANGLE process. No boot defaults, APKs or image files change.
 
+## Performance decision at b6ecf6c04
+
+Keep the daemon experimental. Four graphics test runs gave median times
+of 62.42 ms directly and 24.70 ms remotely to the first pixel, and 0.772
+and 0.422 ms for 1080p readback. Fenced frames took 44.69 and 51.67 µs,
+and window frames took 203.95 and 229.10 µs respectively.
+
+Settings showed little end-to-end difference. Four boots from the same
+seed ran direct, remote, remote, direct without client tracing. Five cold
+launches per boot at two-second intervals starting at 15 seconds gave
+median Android TotalTime of 128.5 ms directly and 128 ms remotely.
+Sampled process-tree CPU including the daemon averaged 12.35 and 13.19
+core seconds during seconds 15–25. One idle boot per path measured 12.31
+and 8.99 core seconds. Background variation precludes a CPU conclusion.
+
 ## Reproduce
 
 Use the pinned NDK, built ANGLE and mounted derived image from
@@ -104,6 +119,13 @@ seconds even without a Settings launch. A missing `eglBindAPI` made context
 creation retry continuously. The proxy forwards API selection and queries
 to the calling thread's ANGLE worker. The fixture checks that a failed
 selection preserves the previous API (see [#3121](https://github.com/hahnlee/aim/issues/3121)).
+
+A separate client trace of five cold Settings launches found 201
+glBufferData calls, all with null data. The 176 glBufferSubData calls
+submitted 1,259,036 bytes in 0.84 ms total, including queue flushes.
+Neither command waits for a reply. Subsequent glGetError waits include
+queued renderer work, so they cannot be attributed to copying the payload.
+This workload gives little reason to add a shared upload buffer.
 
 The [command list](calls.rs) covers fixed-width state and draw calls.
 The [proxy](proxy.rs) and [renderer](render.rs) also handle shader
