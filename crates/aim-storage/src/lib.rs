@@ -20,6 +20,7 @@ pub mod boot_id;
 pub mod mount_namespace;
 pub mod process_namespace;
 
+pub mod datagram_auth;
 pub mod socket_inode;
 
 pub mod inode_lease;

@@ -162,6 +162,7 @@ mod tests {
             host_runtime: "/selected-runtime".into(),
             userdata: "/selected-templates".into(),
             binder_trace: None,
+            private_logd: false,
             adb_port: None,
         };
         let original = State {

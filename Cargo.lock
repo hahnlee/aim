@@ -425,6 +425,7 @@ dependencies = [
  "aim-android-xml",
  "aim-hostcall",
  "aim-paths",
+ "hmac",
  "libc",
  "sha2",
 ]

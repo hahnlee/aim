@@ -71,7 +71,15 @@ fn check_free(files: &Files) -> Result<(), String> {
     Ok(())
 }
 
-fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
+fn inputs(files: &Files, selected: &crate::inputs::Inputs) -> Result<(), String> {
+    if selected.private_logd {
+        if files.is_default() || selected.app_host_services()?.is_some() {
+            return Err("--private-logd requires a disposable full guest".into());
+        }
+        if !selected.program("aim-logd").is_file() {
+            return Err("missing aim-logd in the selected host runtime".into());
+        }
+    }
     for (path, what) in [
         (selected.image.clone(), "the selected image"),
         (aim_paths::angle(), "ANGLE"),
@@ -95,7 +103,7 @@ pub fn start(
     selected: &crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     check_free(files)?;
-    inputs(selected)?;
+    inputs(files, selected)?;
     fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
     let log =
         fs::File::create(files.log()).map_err(|e| format!("{}: {e}", files.log().display()))?;
@@ -225,6 +233,9 @@ fn guest_init_args(
         selected.program("linux-run").into(),
         "--quiet".into(),
     ];
+    if selected.private_logd {
+        args.extend(["--private-logd".into(), selected.program("aim-logd").into()]);
+    }
     if let Some(path) = &selected.binder_trace {
         args.extend(["--binder-trace".into(), path.clone().into()]);
     }
@@ -330,7 +341,7 @@ pub fn run(
             files.data.display()
         ));
     }
-    inputs(&selected)?;
+    inputs(files, &selected)?;
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: the handler only stores to an atomic.
         unsafe {
@@ -1010,6 +1021,7 @@ mod tests {
             host_runtime: "/runtime".into(),
             userdata: "/templates".into(),
             binder_trace: Some("/trace.tsv".into()),
+            private_logd: false,
             adb_port: Some(5637),
         };
         let args = guest_init_args(&files, &selected).unwrap();

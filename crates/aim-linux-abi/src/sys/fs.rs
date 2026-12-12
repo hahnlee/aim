@@ -993,6 +993,9 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
     if pin.regular_access().is_some() && pin.kind().is_none() {
         return None;
     }
+    if pin.socket_allowed() && matches!(pin.kind(), Some(Kind::Sock(_))) {
+        return net::read_pinned(pin, iov);
+    }
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
     if is_path_fd(fd) {
@@ -1055,6 +1058,9 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
 fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> {
     if pin.regular_access().is_some() && pin.kind().is_none() {
         return None;
+    }
+    if pin.socket_allowed() && matches!(pin.kind(), Some(Kind::Sock(_))) {
+        return net::write_pinned(pin, iov);
     }
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();

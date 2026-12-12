@@ -383,7 +383,8 @@ impl<'a> SocketInput<'a> {
         if !input.pin.socket_allowed() {
             return Err(-ENOTSOCK);
         }
-        is_socket(input.fd())?;
+        // pin_guest checked S_IFSOCK and excluded typed owners before
+        // handing us a stable duplicate. The public fd may already be gone.
         super::close_effects::observe_socket().map_err(|error| -(error as i64))?;
         Ok(input)
     }
@@ -2216,12 +2217,6 @@ fn control_to_guest(
             return Err(-(errno::last() as i64));
         }
     }
-    if let Some(c) = cred {
-        let mut d = c.pid.to_le_bytes().to_vec();
-        d.extend_from_slice(&c.uid.to_le_bytes());
-        d.extend_from_slice(&c.gid.to_le_bytes());
-        msgs.push((L_SOL_SOCKET, L_SCM_CREDENTIALS, d));
-    }
     let _admission = (!received.is_empty()).then(fdtab::lifecycle);
     let mut planned = 0;
     for (_, ty, data) in &msgs {
@@ -2239,26 +2234,46 @@ fn control_to_guest(
         }
     }
     let (mut w, mut flags) = (0usize, 0);
-    for (level, ty, data) in msgs {
+    // Credentials come last and carry no descriptors to publish. Keep
+    // the common credentials-only receive entirely on the stack here.
+    let credentials = cred.map(|c| {
+        let mut bytes = [0; 12];
+        bytes[..4].copy_from_slice(&c.pid.to_le_bytes());
+        bytes[4..8].copy_from_slice(&c.uid.to_le_bytes());
+        bytes[8..].copy_from_slice(&c.gid.to_le_bytes());
+        bytes
+    });
+    let records = msgs
+        .iter()
+        .map(|(level, ty, d)| (*level, *ty, d.as_slice()));
+    for (level, ty, data) in records.chain(
+        credentials
+            .as_ref()
+            .map(|d| (L_SOL_SOCKET, L_SCM_CREDENTIALS, d.as_slice())),
+    ) {
         let clen = 16 + data.len();
         let space = (clen + 7) & !7;
         if out == 0 || w + clen > cap {
             flags |= L_MSG_CTRUNC;
             continue;
         }
-        let mut rec = vec![0u8; space.min(cap - w)];
+        let len = space.min(cap - w);
+        let mut small = [0u8; 32];
+        let mut large;
+        let rec = if len <= small.len() {
+            &mut small[..len]
+        } else {
+            large = vec![0u8; len];
+            &mut large[..]
+        };
         rec[0..8].copy_from_slice(&(clen as u64).to_le_bytes());
         rec[8..12].copy_from_slice(&level.to_le_bytes());
         rec[12..16].copy_from_slice(&ty.to_le_bytes());
-        rec[16..clen].copy_from_slice(&data);
-        // SAFETY: inside the guest control buffer.
-        user_try!(unsafe {
-            crate::sys::user_memory::copy_bytes(
-                rec.as_ptr() as *const u8,
-                out.wrapping_add(w as u64) as *mut u8,
-                rec.len(),
-            )
-        });
+        rec[16..clen].copy_from_slice(data);
+        user_try!(super::user_memory::write_exact(
+            out.wrapping_add(w as u64),
+            rec
+        ));
         if ty == L_SCM_RIGHTS {
             for raw in data.chunks_exact(4) {
                 host.deliver(i32::from_ne_bytes(raw.try_into().unwrap()));
@@ -2597,6 +2612,54 @@ fn send(
     r
 }
 
+// Native datagram receivers may require a credential-bound tag. The endpoint
+// is published by init before any guest processes start. Guest socket pairs
+// and normal Android receivers retain the original wire format.
+fn authenticated_destination(socket: &Sock, destination: Option<&[u8]>) -> bool {
+    static ENDPOINT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    let Some(table) = super::cred::by_pid_dir() else {
+        return false;
+    };
+    let Some(endpoint) = ENDPOINT.get_or_init(|| {
+        let path = std::fs::read(table.join(aim_storage::datagram_auth::ENDPOINT)).ok()?;
+        let mut addr = L_AF_UNIX.to_le_bytes().to_vec();
+        addr.extend(path);
+        addr.push(0);
+        Some(addr)
+    }) else {
+        return false;
+    };
+    match destination {
+        Some(addr) => addr == endpoint,
+        None => socket.peer.lock().unwrap().as_deref() == Some(endpoint.as_slice()),
+    }
+}
+
+fn sender_key(header: &[u8; FRAME]) -> std::io::Result<aim_storage::datagram_auth::Key> {
+    use aim_storage::datagram_auth as auth;
+    use std::io::{self, Read};
+    // Refresh on fork, exec or effective-credential changes.
+    static CACHE: Mutex<Option<([u8; FRAME], auth::Key)>> = Mutex::new(None);
+    if let Some((ids, key)) = *CACHE.lock().unwrap()
+        && &ids == header
+    {
+        return Ok(key);
+    }
+    let table = super::cred::by_pid_dir().ok_or(io::ErrorKind::PermissionDenied)?;
+    let _guard = super::fork::spawn::own_fds();
+    let mut stream = aim_host_display::unixsock::connect_at(table, auth::ISSUER)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+    let mut ids = [0; 12];
+    stream.read_exact(&mut ids)?;
+    if ids != header[4..] {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut key = [0; 32];
+    stream.read_exact(&mut key)?;
+    *CACHE.lock().unwrap() = Some((*header, key));
+    Ok(key)
+}
+
 fn transmit(
     input: &SocketInput,
     iov: &[libc::iovec],
@@ -2609,14 +2672,15 @@ fn transmit(
         return r;
     }
     let s = sock(&input);
-    let (target, abstract_target) = match name {
+    let (target, destination) = match name {
         Some((p, l)) if p != 0 => match target_of(p, l, false) {
             Ok((_, n)) if family_mismatch(fd, &n) => return -EAFNOSUPPORT,
-            Ok((t, n)) => (Some(t), is_abstract(&n)),
+            Ok((t, n)) => (Some(t), Some(n)),
             Err(e) => return e,
         },
-        _ => (None, false),
+        _ => (None, None),
     };
+    let abstract_target = destination.as_deref().is_some_and(is_abstract);
     let mut control = match ctrl {
         Some((p, l)) if p != 0 && l > 0 => match control_to_host(p, l) {
             Ok(c) => c,
@@ -2644,7 +2708,26 @@ fn transmit(
             iov_len: FRAME,
         });
     }
-    full.extend_from_slice(iov);
+    let mut signed;
+    let authenticated = ty == Some(SockType::Dgram)
+        && authenticated_destination(s.as_ref().unwrap(), destination.as_deref());
+    if authenticated {
+        if total > 65535 {
+            return -(errno::from_darwin(libc::EMSGSIZE) as i64);
+        }
+        let Ok(key) = sender_key(&hdr) else {
+            return -(errno::EACCES as i64);
+        };
+        // Sign and send the same copy even if another thread changes guest memory.
+        signed = user_try!(super::user_memory::gather(iov));
+        signed.extend_from_slice(&aim_storage::datagram_auth::sign(&key, &signed));
+        full.push(libc::iovec {
+            iov_base: signed.as_mut_ptr().cast(),
+            iov_len: signed.len(),
+        });
+    } else {
+        full.extend_from_slice(iov);
+    }
     let r = match &target {
         Some(t) => with_target(t, |sa, len| {
             sendmsg_host(fd, &mut full, Some((sa, len)), &mut control.bytes, hflags)
@@ -2683,7 +2766,7 @@ fn transmit(
             }
             total as i64
         }
-        Some(SockType::Dgram) => (r as usize).saturating_sub(FRAME) as i64,
+        Some(SockType::Dgram) => (r as usize).saturating_sub(FRAME).min(total) as i64,
         _ => r,
     }
 }
@@ -3127,12 +3210,11 @@ fn recv(
     // queue is empty, where Darwin's receive waits; a non-blocking one
     // fails with EAGAIN as Darwin's does (`__skb_wait_for_more_packets`,
     // `__unix_dgram_recvmsg`).
-    let waits = flags & L_MSG_DONTWAIT == 0
-        // SAFETY: F_GETFL on the socket.
-        && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0;
     if shut
-        && waits
         && socket.as_ref().is_some_and(|s| s.ty == SockType::Dgram)
+        && flags & L_MSG_DONTWAIT == 0
+        // SAFETY: F_GETFL on the pinned socket.
+        && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0
         && socket_info(input.fd()).is_some_and(|info| {
             u32::from_ne_bytes(info[SBI_CC..SBI_CC + 4].try_into().unwrap()) == 0
         })
@@ -3239,10 +3321,11 @@ fn receive(
         }
         SockType::Dgram => {
             let mut hdr = [0u8; FRAME];
-            let mut v = vec![libc::iovec {
+            let mut v = Vec::with_capacity(1 + iov.len());
+            v.push(libc::iovec {
                 iov_base: hdr.as_mut_ptr().cast(),
                 iov_len: FRAME,
-            }];
+            });
             v.extend_from_slice(iov);
             let (n, f, cl, name) = recvmsg_host(fd, &mut v, &mut hctrl, want_name, hflags)?;
             hctrl.truncate(cl);
