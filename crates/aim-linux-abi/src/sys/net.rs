@@ -2217,12 +2217,6 @@ fn control_to_guest(
             return Err(-(errno::last() as i64));
         }
     }
-    if let Some(c) = cred {
-        let mut d = c.pid.to_le_bytes().to_vec();
-        d.extend_from_slice(&c.uid.to_le_bytes());
-        d.extend_from_slice(&c.gid.to_le_bytes());
-        msgs.push((L_SOL_SOCKET, L_SCM_CREDENTIALS, d));
-    }
     let _admission = (!received.is_empty()).then(fdtab::lifecycle);
     let mut planned = 0;
     for (_, ty, data) in &msgs {
@@ -2240,26 +2234,46 @@ fn control_to_guest(
         }
     }
     let (mut w, mut flags) = (0usize, 0);
-    for (level, ty, data) in msgs {
+    // Credentials come last and carry no descriptors to publish. Keep
+    // the common credentials-only receive entirely on the stack here.
+    let credentials = cred.map(|c| {
+        let mut bytes = [0; 12];
+        bytes[..4].copy_from_slice(&c.pid.to_le_bytes());
+        bytes[4..8].copy_from_slice(&c.uid.to_le_bytes());
+        bytes[8..].copy_from_slice(&c.gid.to_le_bytes());
+        bytes
+    });
+    let records = msgs
+        .iter()
+        .map(|(level, ty, d)| (*level, *ty, d.as_slice()));
+    for (level, ty, data) in records.chain(
+        credentials
+            .as_ref()
+            .map(|d| (L_SOL_SOCKET, L_SCM_CREDENTIALS, d.as_slice())),
+    ) {
         let clen = 16 + data.len();
         let space = (clen + 7) & !7;
         if out == 0 || w + clen > cap {
             flags |= L_MSG_CTRUNC;
             continue;
         }
-        let mut rec = vec![0u8; space.min(cap - w)];
+        let len = space.min(cap - w);
+        let mut small = [0u8; 32];
+        let mut large;
+        let rec = if len <= small.len() {
+            &mut small[..len]
+        } else {
+            large = vec![0u8; len];
+            &mut large[..]
+        };
         rec[0..8].copy_from_slice(&(clen as u64).to_le_bytes());
         rec[8..12].copy_from_slice(&level.to_le_bytes());
         rec[12..16].copy_from_slice(&ty.to_le_bytes());
-        rec[16..clen].copy_from_slice(&data);
-        // SAFETY: inside the guest control buffer.
-        user_try!(unsafe {
-            crate::sys::user_memory::copy_bytes(
-                rec.as_ptr() as *const u8,
-                out.wrapping_add(w as u64) as *mut u8,
-                rec.len(),
-            )
-        });
+        rec[16..clen].copy_from_slice(data);
+        user_try!(super::user_memory::write_exact(
+            out.wrapping_add(w as u64),
+            rec
+        ));
         if ty == L_SCM_RIGHTS {
             for raw in data.chunks_exact(4) {
                 host.deliver(i32::from_ne_bytes(raw.try_into().unwrap()));

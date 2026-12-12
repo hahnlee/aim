@@ -201,6 +201,17 @@ static void dgram_credentials(void) {
   CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS);
   cr = (struct ucred*)CMSG_DATA(c);
   CHECK(cr->pid == getpid() && cr->uid == geteuid() && cr->gid == getegid());
+  // A complete ucred needs no trailing alignment padding.
+  CHECK(send(w, "c", 1, 0) == 1);
+  memset(&ctl, 0xa5, sizeof ctl);
+  m.msg_controllen = CMSG_LEN(sizeof *cr);
+  CHECK(recvmsg(r, &m, 0) == 1 && !(m.msg_flags & MSG_CTRUNC));
+  CHECK(m.msg_controllen == CMSG_LEN(sizeof *cr));
+  CHECK((unsigned char)ctl.b[m.msg_controllen] == 0xa5);
+  CHECK(send(w, "t", 1, 0) == 1);
+  m.msg_controllen = 0;
+  CHECK(recvmsg(r, &m, 0) == 1 && (m.msg_flags & MSG_CTRUNC));
+  CHECK(m.msg_controllen == 0);
   // Without SO_PASSCRED no credentials are attached.
   on = 0;
   setsockopt(r, SOL_SOCKET, SO_PASSCRED, &on, sizeof on);
@@ -219,6 +230,53 @@ static void dgram_credentials(void) {
   close(w);
   close(r);
   unlink(a.sun_path);
+}
+
+static void dgram_rights_and_credentials(void) {
+  int sv[2], on = 1;
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0);
+  CHECK(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof on) == 0);
+  int fd = open("/dev/null", O_RDONLY);
+  CHECK(fd >= 0);
+  int fds[5] = {fd, fd, fd, fd, fd};
+  union {
+    struct cmsghdr h;
+    char b[CMSG_SPACE(sizeof fds) + CMSG_SPACE(sizeof(struct ucred))];
+  } ctl = {0};
+  char byte = 'x';
+  struct iovec iov = {&byte, 1};
+  struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &ctl,
+                     .msg_controllen = CMSG_SPACE(sizeof fds)};
+  struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fds);
+  memcpy(CMSG_DATA(c), fds, sizeof fds);
+  CHECK(sendmsg(sv[0], &m, 0) == 1);
+  close(fd);
+  m.msg_controllen = sizeof ctl;
+  CHECK(recvmsg(sv[1], &m, MSG_CMSG_CLOEXEC) == 1 && !(m.msg_flags & MSG_CTRUNC));
+  int rights = 0, credentials = 0;
+  for (c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+    CHECK(c->cmsg_level == SOL_SOCKET);
+    if (c->cmsg_type == SCM_RIGHTS) {
+      CHECK(c->cmsg_len == CMSG_LEN(sizeof fds));
+      memcpy(fds, CMSG_DATA(c), sizeof fds);
+      for (int i = 0; i < 5; ++i) {
+        CHECK(fcntl(fds[i], F_GETFD) == FD_CLOEXEC);
+        CHECK(close(fds[i]) == 0);
+      }
+      rights++;
+    } else {
+      CHECK(c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len == CMSG_LEN(sizeof(struct ucred)));
+      struct ucred* cr = (struct ucred*)CMSG_DATA(c);
+      CHECK(cr->pid == getpid() && cr->uid == geteuid() && cr->gid == getegid());
+      credentials++;
+    }
+  }
+  CHECK(rights == 1 && credentials == 1);
+  close(sv[0]);
+  close(sv[1]);
 }
 
 static void scm_rights(void) {
@@ -455,6 +513,7 @@ int main(int argc, char** argv) {
   RUN(long_host_path);
   RUN(abstract_names);
   RUN(dgram_credentials);
+  RUN(dgram_rights_and_credentials);
   RUN(scm_rights);
   RUN(stream_passcred_and_shutdown);
   RUN(options);

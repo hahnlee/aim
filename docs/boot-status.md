@@ -9641,28 +9641,30 @@ flags and the caller's access to the pin, a frozen map changes through no
 fd, and a map is mapped only when its header lays its elements out inside
 its file (#418, #561).
 
-Socket I/O reuses the socket and FUSE checks made when pinning the fd.
-For local datagram credentials it reads the effective IDs without copying
-the sender's full identity. On a guest AF_UNIX datagram socket pair with
-SO_PASSCRED, a 128-byte writev across five vectors took 1.74 µs versus
-2.59 µs on 355ae542e (median batch average). Including recvmsg and payload
-and credential checks, the times were 3.49 versus 4.72 µs.
+In one instrumented boot, 16,003 of the first 16,384 guest syscalls on
+logd.writer were recvmsg. Socket I/O reuses the type checks made when
+pinning the fd, including the checks for FUSE device and file markers.
+Local datagram sends read just the effective IDs. Receives reserve the frame
+and payload vectors together and check O_NONBLOCK only for receive-shut
+datagram sockets. The Linux credentials record fits in a 32-byte stack
+buffer and is copied directly to guest memory.
 
-The sender change alone showed no overall boot gain. The receive path
-now checks O_NONBLOCK only for a receive-shut datagram socket and reserves
-space for the frame and payload vectors together. In a guest AF_UNIX
-socket-pair test with a concurrent reader, 12 bursts of 30,000 nonblocking
-128-byte writes had 17,442 failures on 718bc9aea and none with the receive
-change. All accepted records arrived in order with intact credentials.
-With the reader paused, both builds accepted 1,331 records before blocking
-further progress.
+On a guest AF_UNIX datagram socket pair with SO_PASSCRED, draining batches
+of 512 queued 128-byte records took 1.52 µs of receiver CPU per record
+versus 1.66 µs on 32c7cb999 (median batch average including payload and
+credential checks). With a concurrent reader, both builds delivered all
+360,000 records in order. Elapsed time per record fell from 6.15 to
+5.95 µs. With the reader paused, both accepted 1,331 records before the
+first nonblocking send failure.
 
-In six interleaved warm boots per build, median guest-init to
-sys.boot_completed was 2.712 s versus 2.757 s on 718bc9aea. Estimated
-guest-init tree CPU time was 8.349 versus 8.484 seconds. Settings launched
-on all twelve boots. The boot times overlap, and liblog still reported
-drops after boot_progress_enable_screen on three of six runs with the
-receive change (#3108).
+In four interleaved warm boots per build, median guest-init to
+sys.boot_completed was 2.712 s versus 2.764 s on 32c7cb999. Estimated
+guest-init tree CPU time was 8.265 versus 8.378 seconds. The measured
+logd.writer CPU time to screen enable was similar (315 versus 313 ms).
+All Settings cold starts succeeded after log collection, but took longer
+in all four pairs (median 198 versus 161 ms). The small sample and
+overlapping boot times limit attribution. Both builds still reported
+liblog drops after screen enable (#3108).
 
 ## Debugging
 
