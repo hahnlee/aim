@@ -35,6 +35,7 @@
 //! - **The thread.** Its registers, thread pointer and shadow call stack (a
 //!   host mapping, copied) go in the blob.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -737,15 +738,14 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
     let mut transfers = pager.private_fds();
     {
         use std::os::fd::AsRawFd;
+        let mut targets: HashSet<_> = transfers.iter().map(|&(_, target)| target).collect();
+        targets.reserve(writer_receipts.len() + private_receipts.len() + guest_receipts.len());
         for receipt in writer_receipts
             .iter()
             .chain(private_receipts.iter())
             .chain(guest_receipts.iter())
         {
-            if !transfers
-                .iter()
-                .any(|(_, target)| *target == receipt.target())
-            {
+            if targets.insert(receipt.target()) {
                 transfers.push((receipt.source().as_raw_fd(), receipt.target()));
             }
         }
@@ -954,7 +954,9 @@ fn reservation_text(
     fds: &[(i32, bool, i32)],
     transfers: &[(i32, i32)],
 ) -> Result<CString, i64> {
-    validate_transfers(transfers)?;
+    // Only format numbers here. spawn_program_suspended validates the
+    // transfers under the fd lifecycle lock before installing file actions.
+    let guest: HashSet<_> = fds.iter().map(|&(fd, ..)| fd).collect();
     let queues = kqueues
         .iter()
         .map(i32::to_string)
@@ -968,7 +970,7 @@ fn reservation_text(
         .join(",");
     let private = transfers
         .iter()
-        .filter(|(_, target)| !fds.iter().any(|(fd, ..)| fd == target))
+        .filter(|(_, target)| !guest.contains(target))
         .map(|(_, target)| target.to_string())
         .collect::<Vec<_>>()
         .join(",");
@@ -1487,8 +1489,8 @@ fn receive() -> Result<Handover, String> {
 /// with /dev/null until they are rebuilt, so nothing the runtime opens
 /// meanwhile takes them. First thing in a `linux-run --fork-child`.
 fn validate_transfers(transfers: &[(i32, i32)]) -> Result<(), i64> {
-    let mut sources = std::collections::HashSet::new();
-    let mut targets = std::collections::HashSet::new();
+    let mut sources = HashSet::with_capacity(transfers.len());
+    let mut targets = HashSet::with_capacity(transfers.len());
     for &(source, target) in transfers {
         if source < 3
             || source >= 10240
@@ -1690,10 +1692,11 @@ fn become_child(h: Handover) -> String {
     }
     r.stage("descriptor-flags");
     for (fd, cloexec, status) in r.seq(|r| (r.i32(), r.bool(), r.i32())) {
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-            return "fork inherited descriptor missing".into();
-        }
+        // F_SETFD also checks that the inherited descriptor exists.
         if let Err(error) = restore_descriptor_flags(fd, cloexec, status) {
+            if error == errno::EBADF {
+                return "fork inherited descriptor missing".into();
+            }
             return format!("fork descriptor flags: errno {error}");
         }
     }
@@ -1798,6 +1801,19 @@ fn confirm_ready(parent: Port, member: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservation_keeps_transfer_order_and_excludes_guest_targets() {
+        let fds = [(7, false, 0), (11000, true, 0), (4, true, 0)];
+        let transfers = [(8, 11000), (9, 6), (10, 7), (11, 12000), (12, 3)];
+        let text = reservation_text(&[4], &fds, &transfers).unwrap();
+        assert_eq!(text.to_bytes(), b"4;8:11000,11:12000;6,12000,3");
+    }
+
+    #[test]
+    fn missing_inherited_descriptor_fails_flag_restore() {
+        assert_eq!(restore_descriptor_flags(-1, false, 0), Err(errno::EBADF));
+    }
 
     #[test]
     fn fork_result_waits_for_child_readiness() {

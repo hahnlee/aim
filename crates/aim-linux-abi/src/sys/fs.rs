@@ -118,7 +118,7 @@ pub(crate) fn open_kernel_authorized(
     id: &super::cred::Identity,
 ) -> Result<aim_storage::private_fd::PrivateFile, errno::Errno> {
     let resolved = resolve_as(vfs::LINUX_AT_FDCWD, guest, true, id, attrs::FS)?;
-    open_permissions(&resolved, 0, false, id)?;
+    open_permissions(&resolved, 0, false, id, resolved.image_stat().as_ref())?;
     super::fscrypt::open(&resolved)?;
     aim_storage::private_fd::PrivateFile::allocate(|| {
         std::fs::File::open(std::path::Path::new(std::ffi::OsStr::from_bytes(
@@ -395,14 +395,15 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
             return e;
         }
     }
+    let image_stat = r.image_stat();
     if attrs::recording() {
-        if let Err(error) = open_permissions(&r, flags, creating, id) {
+        if let Err(error) = open_permissions(r, flags, creating, id, image_stat.as_ref()) {
             return -(error as i64);
         }
     }
     // An original ELF with a translation-cache entry is opened as the
     // translated file, before the guest reads its headers.
-    if let Some(fd) = crate::xrt::open_translated(&r.host, &r.guest, hflags) {
+    if let Some(fd) = crate::xrt::open_translated(&r.host, &r.guest, hflags, image_stat.as_ref()) {
         return fd as i64;
     }
     if flags & O_PATH == 0 && (r.guest == "/dev/ptmx" || pts.is_some()) {
@@ -627,6 +628,7 @@ fn open_permissions(
     flags: u64,
     creating: bool,
     id: &super::cred::Identity,
+    image_stat: Option<&libc::stat>,
 ) -> Result<(), errno::Errno> {
     if creating {
         let stat = stat_resolved_parent(r)?;
@@ -636,10 +638,11 @@ fn open_permissions(
             Err(errno::EACCES)
         };
     }
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } < 0 {
-        return Err(errno::last());
-    }
+    // Guest attributes apply to a copy. Translation uses the host identity.
+    let mut stat = match image_stat {
+        Some(stat) => *stat,
+        None => attrs::host_stat(attrs_host(r))?,
+    };
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Err(errno::EEXIST);
     }
@@ -1907,11 +1910,10 @@ pub(super) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::sta
     if let Some(s) = super::ashmem::stat(&r.guest).or_else(|| super::dma_heap::stat(&r.guest)) {
         return Ok(s);
     }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: host path and local stat buffer.
-    if unsafe { libc::lstat(r.host.as_ptr(), &mut st) } < 0 {
-        return Err(-(errno::last() as i64));
-    }
+    let mut st = match r.image_stat() {
+        Some(stat) => stat,
+        None => attrs::host_stat(attrs_host(r)).map_err(|error| -(error as i64))?,
+    };
     attrs::apply(attrs_host(r), || r.guest.clone(), &mut st);
     super::evdev::stat(r, &mut st);
     Ok(st)
@@ -3653,6 +3655,37 @@ mod dac_tests {
             (10154, 20154, 0o400)
         );
         closed(open(&file, 0, 0, &app));
+    }
+
+    #[test]
+    fn image_stat_preserves_guest_open_permissions() {
+        if fdtab::isolated_kernel_test(
+            "sys::fs::dac_tests::image_stat_preserves_guest_open_permissions",
+        ) {
+            return;
+        }
+        let (_guard, root) = vfs::test_view();
+        let host = root.join("root/private");
+        fs::write(&host, b"private").unwrap();
+        let host = CString::new(host.as_os_str().as_bytes()).unwrap();
+        let mut inode = b"DARI\x01\0\0\0".to_vec();
+        for word in [10101_u32, 10101, 0o100400] {
+            inode.extend_from_slice(&word.to_le_bytes());
+        }
+        assert!(attrs::set(attrs::Host::Path(&host), c"dev.aim.android-inode", &inode).unwrap());
+        let r = vfs::resolve(vfs::LINUX_AT_FDCWD, b"/private", true).unwrap();
+        let stat = attrs::host_stat(attrs_host(&r)).unwrap();
+        let owner = identity(10101, 10101);
+        let outsider = identity(10102, 10102);
+        // The fixture is backed by writable storage. Exercise both paths
+        // with the same host stat and guest metadata.
+        for known in [None, Some(&stat)] {
+            let check = |flags, id| open_permissions(&r, flags, false, id, known);
+            assert_eq!(check(0, &owner), Ok(()));
+            assert_eq!(check(0, &outsider), Err(errno::EACCES));
+            assert_eq!(check(O_DIRECTORY, &outsider), Err(errno::ENOTDIR));
+            assert_eq!(check(O_PATH, &outsider), Ok(()));
+        }
     }
 
     #[test]

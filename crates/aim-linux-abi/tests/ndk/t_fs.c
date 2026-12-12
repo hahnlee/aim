@@ -161,6 +161,40 @@ static void at_calls(void) {
   close(dfd);
 }
 
+// Following a relative link rechecks search access on its target's parent.
+static void openat_link_permissions(void) {
+  int dfd = open(base, O_RDONLY | O_DIRECTORY);
+  CHECK(dfd >= 0);
+  CHECK(mkdirat(dfd, "gate", 0755) == 0);
+  CHECK(fchownat(dfd, "gate", 10001, 10001, 0) == 0);
+  int fd = make("gate/file", "x");
+  CHECK(fd >= 0 && fchmod(fd, 0644) == 0);
+  close(fd);
+  CHECK(symlinkat("gate/file", dfd, "via") == 0);
+  fflush(stdout);
+  FORK_OR_SKIP(c);
+  if (c == 0) {
+    if (setresgid(10001, 10001, 10001) || setresuid(10001, 10001, 10001)) _exit(1);
+    int held = openat(dfd, "via", O_RDONLY);
+    if (held < 0) _exit(2);
+    if (fchmodat(dfd, "gate", 0600, 0)) _exit(3);
+    if (openat(dfd, "via", O_RDONLY) != -1 || errno != EACCES) _exit(4);
+    if (openat(dfd, "gate/missing", O_RDONLY) != -1 || errno != EACCES) _exit(5);
+    if (openat(dfd, "via", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP) _exit(6);
+    if (openat(dfd, "via", O_CREAT | O_EXCL | O_WRONLY, 0600) != -1 || errno != EEXIST)
+      _exit(7);
+    char b;
+    if (read(held, &b, 1) != 1 || b != 'x') _exit(8);
+    if (fchmodat(dfd, "gate", 0700, 0) || openat(dfd, "via", O_RDONLY) < 0) _exit(9);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(c, &status, 0) == c && WIFEXITED(status));
+  if (WEXITSTATUS(status)) printf("child failed at step %d\n", WEXITSTATUS(status));
+  CHECK(WEXITSTATUS(status) == 0);
+  close(dfd);
+}
+
 // A fork child knows the owners its parent read, and sees a later chown
 // or chmod by either process, as every process sees one inode.
 static void owners_across_fork(void) {
@@ -539,6 +573,7 @@ int main(int argc, char** argv) {
   RUN(stat_layout);
   RUN(getdents_types);
   RUN(at_calls);
+  RUN(openat_link_permissions);
   RUN(owners_across_fork);
   RUN(rename2);
   RUN(sizes_and_sync);

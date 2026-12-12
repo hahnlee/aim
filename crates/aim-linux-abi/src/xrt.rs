@@ -160,21 +160,33 @@ fn open_published(path: &Path, guest: &str, cloexec: i32) -> Option<i32> {
 /// index, is opened as the translated file right away. That is one host
 /// open, and the original's contents (in a compressed image, a
 /// decompression) are never read. None: the caller opens `host` and calls
-/// [`on_open`].
-pub fn open_translated(host: &CStr, guest: &str, host_flags: i32) -> Option<i32> {
+/// [`on_open`]. `known` is the unmodified host stat from walking a
+/// read-only image path, never the guest's emulated attributes.
+pub(crate) fn open_translated(
+    host: &CStr,
+    guest: &str,
+    host_flags: i32,
+    known: Option<&libc::stat>,
+) -> Option<i32> {
     let other = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_TRUNC;
     if host_flags & libc::O_ACCMODE != libc::O_RDONLY || host_flags & other != 0 {
         return None;
     }
-    // SAFETY: stat into a local buffer.
-    let mut raw: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(host.as_ptr(), &mut raw) } != 0
-        || raw.st_mode & libc::S_IFMT != libc::S_IFREG
-        || raw.st_size < 64
-    {
+    let mut buf;
+    let raw = if let Some(st) = known {
+        st
+    } else {
+        // SAFETY: stat into a local buffer.
+        buf = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(host.as_ptr(), &mut buf) } != 0 {
+            return None;
+        }
+        &buf
+    };
+    if raw.st_mode & libc::S_IFMT != libc::S_IFREG || raw.st_size < 64 {
         return None;
     }
-    let st = FileStat::from_libc(&raw);
+    let st = FileStat::from_libc(raw);
     let s = match state(&st) {
         Some(s) => s,
         None => {

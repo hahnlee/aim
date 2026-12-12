@@ -9339,6 +9339,20 @@ host load 3-25:
 
 ## Guest kernel time (2026-09-30, #446)
 
+On a read-only image volume, permission checks, stat and translation
+lookup can reuse the path walk's host metadata for regular files and
+directories. Guest permissions still apply on every lookup. On the M6
+(2026-12-12), 8,000 stats of `/system/build.prop` took 12.7 ms (was
+16.4 ms), opens with close took 76.0 ms (was 84.3 ms), and stats of
+a missing path took 16.0 ms (was 15.5 ms). Binder moves transaction
+buffers into the outgoing request, fork validates transfers at spawn
+and file descriptor pins check inherited FUSE markers only on sockets.
+With these changes together, three interleaved pairs of repeat boots
+at 60 Hz headless reached boot completion in 2.704 s (median, was
+2.795 s). Estimated guest process tree CPU through boot completion
+fell from 8.75 to 8.48 core-seconds. Over the first 20 s it was
+40.88 and 40.60 core-seconds, within the run-to-run spread.
+
 Process CPU clocks now sum guest-thread samples under the thread lifecycle
 lock and retain each exited thread's total before waking joiners (#2497).
 Precise calling-thread readings are published so later rounded Mach samples

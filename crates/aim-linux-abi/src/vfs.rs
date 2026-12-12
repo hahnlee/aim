@@ -22,7 +22,7 @@
 //!   `/data/user/0`).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -2936,14 +2936,33 @@ impl Resolved {
     pub fn read_only(&self) -> bool {
         self.area == Area::Image && vfs().mapped
     }
+
+    /// Reuse a walk's non-symlink lstat only on the read-only system
+    /// volume. A read-only bind may have writable backing elsewhere.
+    pub(crate) fn image_stat(&self) -> Option<libc::stat> {
+        if !self.read_only() {
+            return None;
+        }
+        let dev = vfs().read_only_dev?;
+        let host = OsStr::from_bytes(self.host.as_bytes());
+        // An alias outside the image could be retargeted to another inode.
+        strip_host_prefix(Path::new(host), root())?;
+        let stat = image_node(host)?.1?;
+        (stat.st_dev == dev && matches!(stat.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR))
+            .then_some(stat)
+    }
 }
 
 /// [`link_target`]'s answers for the read-only image (a symlink's target,
 /// else the lstat of what is there), which never change: resolving walks
 /// every component, and the image's paths are the most walked.
 type ImageNode = (Option<PathBuf>, Option<libc::stat>);
-static IMAGE_LINKS: Mutex<Option<HashMap<PathBuf, ImageNode>>> = Mutex::new(None);
+static IMAGE_LINKS: Mutex<Option<HashMap<OsString, ImageNode>>> = Mutex::new(None);
 const IMAGE_LINKS_MAX: usize = 1 << 14;
+
+fn image_node(host: &OsStr) -> Option<ImageNode> {
+    IMAGE_LINKS.lock().unwrap().as_ref()?.get(host).cloned()
+}
 
 /// The target of `host` if it is a symlink, else (where an lstat found it)
 /// its stat: a walk's check of the directory it is then needs no stat of
@@ -2965,13 +2984,8 @@ fn link_target(host: PathBuf, area: Area) -> ImageNode {
     if area != Area::Image || !vfs().mapped {
         return node(&host);
     }
-    if let Some(known) = IMAGE_LINKS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|m| m.get(&host))
-    {
-        return known.clone();
+    if let Some(known) = image_node(host.as_os_str()) {
+        return known;
     }
     let known = node(&host);
     let mut links = IMAGE_LINKS.lock().unwrap();
@@ -2979,7 +2993,7 @@ fn link_target(host: PathBuf, area: Area) -> ImageNode {
     if map.len() >= IMAGE_LINKS_MAX {
         map.clear();
     }
-    map.insert(host, known.clone());
+    map.insert(host.into_os_string(), known.clone());
     known
 }
 
@@ -3471,6 +3485,35 @@ mod tests {
                 .map(|(directory, known)| (directory.to_string(), known))
             );
         }
+    }
+
+    #[test]
+    fn image_stat_requires_the_read_only_volume_and_a_non_link() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let (_view, _) = super::test_view();
+        let root = super::root().join("image-stat");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file"), b"contents").unwrap();
+        symlink("file", root.join("link")).unwrap();
+        let resolve =
+            |follow| super::resolve(super::LINUX_AT_FDCWD, b"/image-stat/link", follow).unwrap();
+        let file = resolve(true);
+        let stat = super::image_node(root.join("file").as_os_str())
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(stat.st_ino, root.join("file").metadata().unwrap().ino());
+        // The path map protects the guest view, but this fixture lives on
+        // a writable host volume. Its cached stat cannot serve a final open.
+        assert!(file.read_only());
+        assert!(file.image_stat().is_none());
+        assert!(
+            super::image_node(root.join("link").as_os_str())
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert!(resolve(false).image_stat().is_none());
     }
 
     /// A walk hands each directory's check the lstat it took of that
