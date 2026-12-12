@@ -12,8 +12,23 @@ aim-sync-file.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+aim-host-display = { path = "../aim-host-display" }
 aim-paths.workspace = true
 
 [[test]]
 name = "fork"
 harness = false
+
+[[example]]
+name = "gpu_client"
+path = "../../tools/gpu-study/client.rs"
+crate-type = ["cdylib"]
+
+# The daemon links the pinned ANGLE dylibs via tools/gpu-study/build.sh.
+[features]
+gpu-study = []
+
+[[example]]
+required-features = ["gpu-study"]
+name = "gpu_daemon"
+path = "../../tools/gpu-study/server.rs"

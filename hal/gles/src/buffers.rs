@@ -98,7 +98,7 @@ pub unsafe fn import(display: EGLDisplay, buffer: *const NativeBuffer) -> Option
         m.refs += 1;
         m.address
     };
-    let mut args = ImportBuffer {
+    let buffer = ImportBuffer {
         display: display as u64,
         address: address as u64,
         length: length as u64,
@@ -108,13 +108,18 @@ pub unsafe fn import(display: EGLDisplay, buffer: *const NativeBuffer) -> Option
         format: h.format,
         image: 0,
     };
-    if aim_hostcall::guest::gpu_import_buffer(&mut args).is_err() {
+    let mut args = aim_hostcall::gpu::ImportFd {
+        buffer,
+        fd,
+        reserved: 0,
+    };
+    if aim_hostcall::guest::gpu_import_fd(&mut args).is_err() {
         unmap(h.id);
         return None;
     }
     Some(Imported {
         id: h.id,
-        image: args.image as EGLImage,
+        image: args.buffer.image as EGLImage,
     })
 }
 

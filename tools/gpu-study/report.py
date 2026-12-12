@@ -10,7 +10,7 @@ def samples(path):
     if not any(s.startswith("test result: ok. 1 passed") for s in lines):
         raise ValueError(f"missing test success in {path}")
     for line in lines:
-        if line.startswith(("native ", "sample ", "frame ")):
+        if line.startswith(("native ", "sample ", "frame ", "window ")):
             yield line.split()
 
 
@@ -28,6 +28,8 @@ def report(paths):
         ("draw_only_hd_us", "hd_only", 5, 1),
         ("fenced_hd_us", "fenced", 5, 1),
         ("idle_finish_us", "idle_finish", 5, 1),
+        ("window_us", "window", 3, 1),
+        ("native_fence_us", "window", 4, 1),
         ("read_hd_ms", "hd", 6, 1000),
     ):
         names = ("spawn", "fork") if kind == "native" else ("direct", "remote")
@@ -38,7 +40,7 @@ def report(paths):
             if kind == "native" and row[1] == "0":
                 continue
             values[row[2]].append(float(row[column]) / scale)
-        count = {"native": 10, "sample": 8}.get(kind, 16) * len(paths)
+        count = {"native": 10, "sample": 8, "window": 8}.get(kind, 16) * len(paths)
         if any(len(v) != count for v in values.values()):
             raise ValueError(f"incomplete measurements for {label}")
         a, b = map(statistics.median, values.values())

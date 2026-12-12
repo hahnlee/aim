@@ -36,8 +36,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use aim_hostcall::gpu::{
-    FN_FENCE, FN_IMPORT_BUFFER, FN_INIT, FN_PRESENT, FN_TABLE_BASE, FN_WAIT, Fence, ImportBuffer,
-    Init, Present, VERSION, Wait,
+    FN_FENCE, FN_IMPORT_BUFFER, FN_IMPORT_FD, FN_INIT, FN_PRESENT, FN_TABLE_BASE, FN_WAIT, Fence,
+    ImportBuffer, ImportFd, Init, Present, VERSION, Wait,
 };
 use aim_hostcall::{HostModule, args_mut, errno, module};
 
@@ -47,6 +47,22 @@ pub static MODULE: HostModule = HostModule {
     version: VERSION,
     call,
 };
+
+// A renderer proxy may own platform operations as well as GL entry points.
+// Fences cross this boundary as owned host fds, before guest adoption.
+type Platform = unsafe extern "C" fn(u32, *mut c_void) -> i64;
+static PLATFORM: OnceLock<Platform> = OnceLock::new();
+
+/// Native renderer entry points used by the separate-process study.
+#[cfg(feature = "gpu-study")]
+pub mod renderer {
+    pub use crate::fence::{fence, wait};
+    pub use crate::metal::import_fd;
+    pub use crate::present::{context_destroyed, image_destroyed};
+    pub fn initialize() -> Result<(), i64> {
+        super::load()
+    }
+}
 
 /// The ANGLE library that exports an entry point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +281,11 @@ fn load() -> Result<(), i64> {
         if egl.is_null() || gles.is_null() {
             return Err(ENODEV);
         }
+        // SAFETY: optional C entry point of the selected host library.
+        let platform = unsafe { libc::dlsym(egl, c"aim_gpu_platform_v1".as_ptr()) };
+        if !platform.is_null() {
+            let _ = PLATFORM.set(unsafe { std::mem::transmute::<*mut c_void, Platform>(platform) });
+        }
         for (e, slot) in table::ENTRIES.iter().zip(&RESOLVED) {
             let lib = if e.lib == Lib::Egl { egl } else { gles };
             // SAFETY: a library handle and a NUL-terminated name.
@@ -303,15 +324,82 @@ fn init(a: &Init) -> i64 {
     0
 }
 
+unsafe fn platform_call(platform: Platform, func: u32, args: u64, len: u64) -> Result<i64, i64> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: same block contract as call. Only a successful present or
+    // fence transfers a descriptor from the provider.
+    unsafe {
+        match func {
+            FN_IMPORT_FD => {
+                let a = args_mut::<ImportFd>(args, len)?;
+                if a.fd < 0 {
+                    return Err(EINVAL);
+                }
+                let mut request = *a;
+                request.buffer.display = display::host(a.buffer.display as usize) as u64;
+                request.buffer.address = 0;
+                let status = platform(func, (&raw mut request).cast());
+                if status == 0 {
+                    a.buffer.image = request.buffer.image;
+                }
+                Ok(status)
+            }
+            FN_WAIT => {
+                let mut a = *args_mut::<Wait>(args, len)?;
+                if a.fd < 0 {
+                    return Err(EINVAL);
+                }
+                a.display = display::host(a.display as usize) as u64;
+                Ok(platform(func, (&raw mut a).cast()))
+            }
+            FN_FENCE => {
+                let mut a = *args_mut::<Fence>(args, len)?;
+                a.display = display::host(a.display as usize) as u64;
+                let fd = platform(func, (&raw mut a).cast());
+                if fd < 0 {
+                    return Err(fd);
+                }
+                aim_sync_file::give_to_guest(OwnedFd::from_raw_fd(fd as i32))
+                    .map(i64::from)
+                    .map_err(|e| -(e as i64))
+            }
+            FN_PRESENT => {
+                let a = args_mut::<Present>(args, len)?;
+                let fd = platform(func, std::ptr::from_mut(a).cast());
+                if fd < 0 {
+                    return Err(fd);
+                }
+                a.fence = aim_sync_file::give_to_guest(OwnedFd::from_raw_fd(fd as i32))
+                    .map_err(|e| -(e as i64))?;
+                Ok(0)
+            }
+            _ => Err(ENOSYS),
+        }
+    }
+}
+
 unsafe fn call(func: u32, args: u64, len: u64) -> i64 {
     if func >= FN_TABLE_BASE {
         // SAFETY: the guest's argument block for this entry point.
         return unsafe { forward((func - FN_TABLE_BASE) as usize, args, len) };
     }
+    if matches!(func, FN_IMPORT_FD | FN_PRESENT | FN_FENCE | FN_WAIT) {
+        if RELOAD.load(Ordering::Relaxed) && load().is_err() {
+            return ENODEV;
+        }
+        if let Some(platform) = PLATFORM.get() {
+            // SAFETY: validate each block before passing it to the provider.
+            return unsafe { platform_call(*platform, func, args, len) }.unwrap_or_else(|e| e);
+        }
+    }
     // SAFETY (all arms): the registry passes the guest's argument block.
     match func {
         FN_INIT => match unsafe { args_mut::<Init>(args, len) } {
             Ok(a) => init(a),
+            Err(e) => e,
+        },
+        FN_IMPORT_FD => match unsafe { args_mut::<ImportFd>(args, len) } {
+            Ok(a) => metal::import_buffer(&mut a.buffer),
             Err(e) => e,
         },
         FN_IMPORT_BUFFER => match unsafe { args_mut::<ImportBuffer>(args, len) } {

@@ -11,8 +11,10 @@ long-lived ANGLE process. No boot defaults, APKs or image files change.
 
 Use the pinned NDK, built ANGLE and mounted derived image from
 [the build guide](../../docs/build.md). From the checkout root, run
-one guest test at a time. The comparison normally takes about ten seconds
-after compilation. The test uses a short socket path inside Cargo's
+one guest test at a time. The build script needs the NDK wrapper and
+link directory from the HAL build. The comparison maps its rebuilt
+`libGLES_aim.so` read-only into each disposable guest, leaving the
+derived image untouched. The test uses a short socket path inside Cargo's
 temporary directory, subject to Darwin's Unix socket path limit.
 
 ```sh
@@ -43,12 +45,32 @@ then copies completed pixels into the caller's buffer. The mapping reserves
 64 MiB of virtual space. Only the pages read back need to be touched.
 The test waits for every renderer thread to finish and checks daemon exit.
 
-This is a single-render-thread GLES 3 pbuffer subset for client-side
+This is a single-render-thread GLES 3 pbuffer and window subset for client-side
 two-float position arrays, RGBA8 readback and the fixture's EGL attributes.
 It assumes valid arguments and aborts on unsupported layouts or transport
-failures. ANGLE's strings do not specify the proxy's capabilities. A
-general application driver must handle multiple threads, window buffers,
-fences, device loss and Vulkan separately. See [#3117](https://github.com/hahnlee/aim/issues/3117).
+failures. ANGLE's strings do not specify the proxy's capabilities.
+The study does not cover concurrent contexts on multiple threads,
+SurfaceFlinger composition, device loss or Vulkan. See [#3117](https://github.com/hahnlee/aim/issues/3117).
+
+## Window buffers and native fences
+
+The Android driver supplies the borrowed gralloc fd alongside the local
+mapping. The direct path uses the mapping. The renderer proxy transfers
+the fd once per cached image over SCM_RIGHTS. The server maps the same
+pages and gives Metal the unmap callback, so outstanding commands can
+keep the buffer alive past EGL image destruction. Only session-local
+image IDs cross the socket. The server uses AIM's usual framebuffer blit
+and Metal shared events. Completion sync_files travel back to the guest,
+which adopts them into its fd table. A GPU wait imports a duplicate and
+leaves the caller's descriptor with the caller.
+
+The window check uses the Android ImageReader BufferQueue. The host keeps
+a fence pending until the guest acquires a queued image asynchronously
+and observes that its acquire fence is still pending. After release the
+guest checks every pixel of 32 distinct frames and requires a repeated
+buffer ID. A separate 200-frame loop times draw, swap and acquisition.
+The native fence loop measures 500 draws with export and poll. Both
+loops run outside the two-child offscreen measurements.
 
 ## Original measurements on macOS 27.0.1, 2026-12-12 (d9294ea94)
 

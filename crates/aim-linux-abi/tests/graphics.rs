@@ -156,7 +156,7 @@ impl Guest<'_> {
         child.wait_with_output().unwrap()
     }
 
-    fn pending_fence(&self) -> Output {
+    fn pending_fence(&self, mode: &str) -> Output {
         let (file, writer) = aim_sync_file::pair().unwrap();
         let (mut ready, notify) = UnixStream::pair().unwrap();
         ready
@@ -172,10 +172,7 @@ impl Guest<'_> {
         };
         let inherited = [high(file.as_raw_fd()), high(notify.as_raw_fd())];
         let raw = inherited.each_ref().map(|fd| fd.as_raw_fd());
-        let mut command = self.command(
-            "u:r:shell:s0",
-            &["/data/local/tmp/gles_triangle", "pending"],
-        );
+        let mut command = self.command("u:r:shell:s0", &["/data/local/tmp/gles_triangle", mode]);
         // SAFETY: only async-signal-safe dup2 between fork and exec.
         unsafe {
             command.pre_exec(move || {
@@ -258,7 +255,18 @@ fn graphics(study: bool) {
     std::fs::create_dir_all(&dir).unwrap();
     let layout = Layout::new(image.clone(), dir.join("data"), Some(dir.join("run")));
     layout.prepare().unwrap();
-    std::fs::write(layout.path_map_file(), layout.path_map().to_file_text()).unwrap();
+    let mut map = layout.path_map();
+    if study {
+        use aim_guest_init::paths::{MapEntry, MapKind};
+        let driver = aim_paths::out().join("gpu-study/libGLES_aim.so");
+        assert!(driver.is_file());
+        map.add(MapEntry {
+            guest: "/vendor/lib64/egl/libGLES_aim.so".into(),
+            host: driver,
+            kind: MapKind::ReadOnly,
+        });
+    }
+    std::fs::write(layout.path_map_file(), map.to_file_text()).unwrap();
     let changed = start_properties(&image, &layout);
     let binder = format!("dev.aim.test.graphics.{}", std::process::id());
     let _server = Server::start(&binder).expect("binder host");
@@ -363,7 +371,7 @@ fn graphics(study: bool) {
         String::from_utf8_lossy(&out.stderr),
         log_of(&allocator_log)
     );
-    let out = guest.pending_fence();
+    let out = guest.pending_fence("pending");
     let stdout = String::from_utf8_lossy(&out.stdout);
     eprintln!("{stdout}");
     assert!(
@@ -483,6 +491,39 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
             }) {
                 eprintln!("frame {pair} {name} {line}");
             }
+        }
+    }
+    for pair in 0..8 {
+        let mut order = [("direct", guest), ("remote", &remote)];
+        if pair % 2 == 1 {
+            order.reverse();
+        }
+        for (name, g) in order {
+            let out = g.pending_fence("window");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success()
+                    && stdout.contains("ok native fences: sync_file")
+                    && stdout.contains("ok ordered window fence, all pixels, 32 frames with reuse")
+                    && stdout.contains("ok window surface swap, top row first"),
+                "{name} {stdout} {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let timing = |prefix: &str| {
+                stdout
+                    .lines()
+                    .find(|line| line.starts_with(prefix))
+                    .unwrap()
+                    .split_whitespace()
+                    .rev()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            let swap = timing("timing window frame");
+            let fence = timing("timing triangle frame (clear + draw + native fence");
+            eprintln!("window {pair} {name} {swap} {fence}");
         }
     }
     drop(daemon.0.stdin.take());

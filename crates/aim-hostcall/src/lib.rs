@@ -187,6 +187,8 @@ pub mod gpu {
     /// Order the current context's subsequent commands after a sync_file
     /// without blocking the CPU ([`Wait`]). Returns 0 or `-EINVAL`.
     pub const FN_WAIT: u32 = 5;
+    /// Import a buffer with its borrowed backing fd for a separate renderer.
+    pub const FN_IMPORT_FD: u32 = 6;
     /// Forwarded entry point `i` of the generated table
     /// (`tools/gen-gpu-thunks.py`) is function `FN_TABLE_BASE + i`. Its
     /// argument block is the callee's register image, 8 bytes per value:
@@ -225,6 +227,14 @@ pub mod gpu {
         pub format: i32,
         /// Out: the `EGLImage`.
         pub image: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct ImportFd {
+        pub buffer: ImportBuffer,
+        pub fd: i32,
+        pub reserved: u32,
     }
 
     /// Argument block of [`FN_PRESENT`].
@@ -1447,6 +1457,11 @@ pub mod guest {
     /// Import a mapped graphics buffer into ANGLE as an `EGLImage`.
     pub fn gpu_import_buffer(args: &mut gpu::ImportBuffer) -> Result<(), Errno> {
         call_with(module::GPU, gpu::FN_IMPORT_BUFFER, args).map(drop)
+    }
+
+    /// Import the same memory in a renderer process.
+    pub fn gpu_import_fd(args: &mut gpu::ImportFd) -> Result<(), Errno> {
+        call_with(module::GPU, gpu::FN_IMPORT_FD, args).map(drop)
     }
 
     /// Copy the current draw surface into an imported buffer.

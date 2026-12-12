@@ -1,4 +1,4 @@
-// Experimental single-render-thread pbuffer transport. The probe loads
+// Experimental single-render-thread GLES transport. The probe loads
 // this library under both ANGLE sonames from a private directory.
 #![allow(non_snake_case)]
 use std::os::unix::ffi::OsStrExt;
@@ -422,5 +422,95 @@ unsafe extern "C" fn glGetSynciv(
         if n >= 0 && !length.is_null() {
             *length = n;
         }
+    }
+}
+
+mod descriptor;
+queued!(BIND_FRAMEBUFFER, glBindFramebuffer, target, framebuffer);
+queued!(ENABLE, glEnable, cap);
+queued!(DISABLE, glDisable, cap);
+queued!(SCISSOR, glScissor, x, y, width, height);
+
+#[unsafe(no_mangle)]
+extern "C" fn eglDestroyImageKHR(d: H, image: H) -> u32 {
+    ask(DESTROY_IMAGE, &[d as u32, image as u32])
+}
+
+impl Link {
+    fn send_fd(&mut self, op: u8, args: &[u32], fd: i32) -> std::io::Result<u32> {
+        self.submit(op, args, &[]);
+        if self.word() != op as u32 {
+            return Err(std::io::Error::other("GPU fd handshake"));
+        }
+        descriptor::send(&self.socket, Some(fd))?;
+        Ok(self.word())
+    }
+}
+
+// Host-side platform extension. Only values and descriptors cross processes.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn aim_gpu_platform_v1(func: u32, args: *mut c_void) -> i64 {
+    use aim_hostcall::gpu::*;
+    use std::os::fd::IntoRawFd;
+    let mut l = link();
+    // SAFETY: the host module validates the typed argument block.
+    unsafe {
+        match func {
+            FN_IMPORT_FD => {
+                let a = &mut *args.cast::<ImportFd>();
+                let b = &mut a.buffer;
+                if b.length > u32::MAX as u64 {
+                    return -22;
+                }
+                let r = l.send_fd(
+                    IMPORT_BUFFER,
+                    &[
+                        b.display as u32,
+                        b.length as u32,
+                        b.width,
+                        b.height,
+                        b.stride_bytes,
+                        b.format as u32,
+                    ],
+                    a.fd,
+                );
+                return match r {
+                    Ok(id) if id != 0 => {
+                        b.image = id as u64;
+                        0
+                    }
+                    _ => -22,
+                };
+            }
+            FN_WAIT => {
+                let w = &*args.cast::<Wait>();
+                return if matches!(l.send_fd(NATIVE_WAIT, &[w.display as u32], w.fd), Ok(1)) {
+                    0
+                } else {
+                    -22
+                };
+            }
+            FN_FENCE => l.submit(NATIVE_FENCE, &[(*args.cast::<Fence>()).display as u32], &[]),
+            FN_PRESENT => {
+                let p = &*args.cast::<Present>();
+                l.submit(
+                    PRESENT,
+                    &[
+                        p.image as u32,
+                        p.src_width,
+                        p.src_height,
+                        p.dst_width,
+                        p.dst_height,
+                    ],
+                    &[],
+                );
+            }
+            _ => return -22,
+        }
+    }
+    l.flush();
+    match descriptor::recv(&l.socket) {
+        Ok(Some(fd)) => fd.into_raw_fd() as i64,
+        _ => -22,
     }
 }

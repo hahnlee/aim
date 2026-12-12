@@ -237,6 +237,7 @@ dependencies = [
 name = "aim-host-gpu"
 version = "0.1.0"
 dependencies = [
+ "aim-host-display",
  "aim-hostcall",
  "aim-paths",
  "aim-sync-file",

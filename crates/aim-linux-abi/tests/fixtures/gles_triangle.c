@@ -402,8 +402,13 @@ static void native_fences(EGLDisplay dpy, GLuint prog) {
     for (int i = 0; i < frames; i++) {
         frame(prog, 0.0f, 0.0f, 1.0f);
         EGLSyncKHR s = eglCreateSyncKHR(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        CHECK(s != EGL_NO_SYNC_KHR, "frame %d create fence %x", i, eglGetError());
         int f = eglDupNativeFenceFDANDROID(dpy, s);
-        CHECK(fence_signals(f, 5000), "frame fence");
+        CHECK(f >= 0, "frame %d duplicate fence %x", i, eglGetError());
+        struct pollfd event = {.fd = f, .events = POLLIN};
+        int ready = poll(&event, 1, 5000);
+        CHECK(ready == 1 && event.revents == POLLIN,
+              "frame %d fence fd=%d ready=%d events=%x errno=%d", i, f, ready, event.revents, errno);
         close(f);
         eglDestroySyncKHR(dpy, s);
     }
@@ -722,6 +727,119 @@ static void surface_control_buffers(EGLDisplay dpy, EGLConfig config, EGLContext
     printf("ok SurfaceControl-style handoff: 240 frames, 3 buffers, acquire/release fences, all pixels\n");
 }
 
+static void window_frames(EGLDisplay dpy, EGLContext ctx, EGLSurface pbuffer, GLuint prog, int gated) {
+    uint8_t* cpu = NULL;
+    EGLint n = 0;
+    double t0;
+    // A window surface: an ImageReader's ANativeWindow (a BufferQueue
+    // in this process). The frame reaches the queued buffer top row first.
+    AImageReader* reader = NULL;
+    CHECK(AImageReader_newWithUsage(W, H, AIMAGE_FORMAT_RGBA_8888,
+                                    AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                                            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                                    2, &reader) == AMEDIA_OK, "AImageReader_newWithUsage");
+    ANativeWindow* window = NULL;
+    CHECK(AImageReader_getWindow(reader, &window) == AMEDIA_OK, "AImageReader_getWindow");
+    const EGLint window_config_attribs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                                            EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE,
+                                            EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                                            EGL_NONE};
+    EGLConfig window_config;
+    CHECK(eglChooseConfig(dpy, window_config_attribs, &window_config, 1, &n) && n == 1,
+          "window config");
+    EGLSurface surface = eglCreateWindowSurface(dpy, window_config, window, NULL);
+    CHECK(surface != EGL_NO_SURFACE, "eglCreateWindowSurface %x", eglGetError());
+    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "eglMakeCurrent window %x", eglGetError());
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    // Red, with a blue band at the top (GL's y = H - 8 .. H) and a triangle.
+    frame(prog, 1.0f, 0.0f, 0.0f);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, H - 8, W, 8);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    t0 = now_ns();
+    CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
+    double swap_us = (now_ns() - t0) / 1e3;
+    AImage* frame_image = NULL;
+    CHECK(AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK, "acquire image");
+    AHardwareBuffer* queued = NULL;
+    CHECK(AImage_getHardwareBuffer(frame_image, &queued) == AMEDIA_OK, "image buffer");
+    AHardwareBuffer_Desc queued_desc;
+    AHardwareBuffer_describe(queued, &queued_desc);
+    CHECK(AHardwareBuffer_lock(queued, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL,
+                               (void**)&cpu) == 0, "lock queued buffer");
+    uint32_t top = at(cpu, queued_desc.stride * 4, W / 2, 0);
+    uint32_t bottom = at(cpu, queued_desc.stride * 4, 1, H - 1);
+    uint32_t centre = at(cpu, queued_desc.stride * 4, W / 2, H / 2);
+    AHardwareBuffer_unlock(queued, NULL);
+    CHECK(top == 0x0000ffff, "window top row %08x", top);
+    CHECK(bottom == 0xff0000ff, "window bottom row %08x", bottom);
+    CHECK(centre == 0x00ff00ff, "window centre %08x", centre);
+    AImage_delete(frame_image);
+    printf("ok window surface swap, top row first (swap %.0f us)\n", swap_us);
+    if (gated) {
+        // A pending sync_file gates the GPU, never the submitting thread.
+        // The host cannot signal it until the queued image is observable.
+        import_fence(dpy, 3);
+        glClearColor(1, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(eglSwapBuffers(dpy, surface), "gated swap %x", eglGetError());
+        int acquire = -1;
+        CHECK(AImageReader_acquireNextImageAsync(reader, &frame_image, &acquire) == AMEDIA_OK,
+              "acquire pending image");
+        uint64_t ts = 0;
+        CHECK(acquire >= 0 && !fence_signals(acquire, 10) && fence_info(acquire, &ts) == 0,
+              "image must wait for imported fence");
+        CHECK(write(4, "P", 1) == 1 && close(4) == 0, "release host fence");
+        CHECK(fence_signals(acquire, 5000) && fence_info(acquire, &ts) == 1 && ts > 0,
+              "queued image fence signals");
+        CHECK(close(acquire) == 0, "close acquire fence");
+        // Hold every image until its colour has been checked. Distinct
+        // colours catch stale pixels even if the queue rotates buffers.
+        uint64_t ids[32];
+        int reused = 0;
+        for (int i = 0; i < 32; i++) {
+            if (i) {
+                glClearColor((255 - i) / 255.0f, 1, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                CHECK(eglSwapBuffers(dpy, surface), "reuse swap %d", i);
+                CHECK(AImageReader_acquireNextImage(reader, &frame_image) == AMEDIA_OK,
+                      "reuse acquire %d", i);
+            }
+            CHECK(AImage_getHardwareBuffer(frame_image, &queued) == AMEDIA_OK, "queued buffer");
+            CHECK(AHardwareBuffer_getId(queued, &ids[i]) == 0, "buffer id");
+            for (int k = 0; k < i; k++) reused |= ids[i] == ids[k];
+            AHardwareBuffer_describe(queued, &queued_desc);
+            CHECK(AHardwareBuffer_lock(queued, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL,
+                                       (void**)&cpu) == 0, "lock completed image");
+            uint32_t expected = 0xffff00ffu - ((uint32_t)i << 24);
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                    CHECK(at(cpu, queued_desc.stride * 4, x, y) == expected,
+                          "queued image %d pixel %d,%d", i, x, y);
+            CHECK(AHardwareBuffer_unlock(queued, NULL) == 0, "unlock completed image");
+            AImage_delete(frame_image);
+        }
+        CHECK(reused, "no window buffer was reused");
+        printf("ok ordered window fence, all pixels, 32 frames with reuse\n");
+    }
+    const int swaps = 200;
+    t0 = now_ns();
+    for (int i = 0; i < swaps; i++) {
+        frame(prog, 0.0f, 0.0f, 1.0f);
+        CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
+        CHECK(AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK,
+              "acquire window frame %d", i);
+        AImage_delete(frame_image);
+    }
+    printf("timing window frame (triangle + eglSwapBuffers + acquire) %.1f us\n",
+           (now_ns() - t0) / swaps / 1e3);
+    CHECK(eglMakeCurrent(dpy, pbuffer, pbuffer, ctx), "restore pbuffer");
+    CHECK(eglDestroySurface(dpy, surface), "destroy window surface");
+    AImageReader_delete(reader);
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "fork") == 0) return zygote(0);
@@ -789,6 +907,15 @@ int main(int argc, char** argv) {
     CHECK(glGetError() == GL_NO_ERROR, "GL error");
     printf("ok pbuffer clear + triangle\n");
 
+    if (argc > 1 && strcmp(argv[1], "window") == 0) {
+        native_fences(dpy, prog);
+        window_frames(dpy, ctx, pbuffer, prog, 1);
+        CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
+        CHECK(eglDestroySurface(dpy, pbuffer) && eglDestroyContext(dpy, ctx), "release EGL");
+        AHardwareBuffer_release(ahb);
+        return 0;
+    }
+
     // 4. The same into the AHardwareBuffer, as an EGLImage-backed texture.
     EGLClientBuffer client = eglGetNativeClientBufferANDROID(ahb);
     const EGLint image_attribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
@@ -842,66 +969,7 @@ int main(int argc, char** argv) {
     printf("timing triangle frame, pipelined %.1f us\n", (now_ns() - t0) / frames / 1e3);
     native_fences(dpy, prog);
 
-    // 6. A window surface: an ImageReader's ANativeWindow (a BufferQueue
-    // in this process). The frame reaches the queued buffer top row first.
-    AImageReader* reader = NULL;
-    CHECK(AImageReader_newWithUsage(W, H, AIMAGE_FORMAT_RGBA_8888,
-                                    AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                                            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-                                    2, &reader) == AMEDIA_OK, "AImageReader_newWithUsage");
-    ANativeWindow* window = NULL;
-    CHECK(AImageReader_getWindow(reader, &window) == AMEDIA_OK, "AImageReader_getWindow");
-    const EGLint window_config_attribs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
-                                            EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE,
-                                            EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-                                            EGL_NONE};
-    EGLConfig window_config;
-    CHECK(eglChooseConfig(dpy, window_config_attribs, &window_config, 1, &n) && n == 1,
-          "window config");
-    EGLSurface surface = eglCreateWindowSurface(dpy, window_config, window, NULL);
-    CHECK(surface != EGL_NO_SURFACE, "eglCreateWindowSurface %x", eglGetError());
-    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "eglMakeCurrent window %x", eglGetError());
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    // Red, with a blue band at the top (GL's y = H - 8 .. H) and a triangle.
-    frame(prog, 1.0f, 0.0f, 0.0f);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, H - 8, W, 8);
-    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glDisable(GL_SCISSOR_TEST);
-    t0 = now_ns();
-    CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
-    double swap_us = (now_ns() - t0) / 1e3;
-    AImage* frame_image = NULL;
-    CHECK(AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK, "acquire image");
-    AHardwareBuffer* queued = NULL;
-    CHECK(AImage_getHardwareBuffer(frame_image, &queued) == AMEDIA_OK, "image buffer");
-    AHardwareBuffer_Desc queued_desc;
-    AHardwareBuffer_describe(queued, &queued_desc);
-    CHECK(AHardwareBuffer_lock(queued, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL,
-                               (void**)&cpu) == 0, "lock queued buffer");
-    uint32_t top = at(cpu, queued_desc.stride * 4, W / 2, 0);
-    uint32_t bottom = at(cpu, queued_desc.stride * 4, 1, H - 1);
-    uint32_t centre = at(cpu, queued_desc.stride * 4, W / 2, H / 2);
-    AHardwareBuffer_unlock(queued, NULL);
-    CHECK(top == 0x0000ffff, "window top row %08x", top);
-    CHECK(bottom == 0xff0000ff, "window bottom row %08x", bottom);
-    CHECK(centre == 0x00ff00ff, "window centre %08x", centre);
-    AImage_delete(frame_image);
-    printf("ok window surface swap, top row first (swap %.0f us)\n", swap_us);
-    const int swaps = 200;
-    t0 = now_ns();
-    for (int i = 0; i < swaps; i++) {
-        frame(prog, 0.0f, 0.0f, 1.0f);
-        CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
-        if (AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK)
-            AImage_delete(frame_image);
-    }
-    printf("timing window frame (triangle + eglSwapBuffers + acquire) %.1f us\n",
-           (now_ns() - t0) / swaps / 1e3);
-    eglMakeCurrent(dpy, pbuffer, pbuffer, ctx);
-    eglDestroySurface(dpy, surface);
-    AImageReader_delete(reader);
+    window_frames(dpy, ctx, pbuffer, prog, 0);
 
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &tex);

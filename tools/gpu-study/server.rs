@@ -1,6 +1,10 @@
 // One render thread per trusted test process. Only typed session-local
 // indices and copied data cross the socket. ANGLE pointers stay here.
+mod descriptor;
 mod wire;
+use aim_host_gpu::renderer;
+use aim_hostcall::gpu::{FN_PRESENT, ImportBuffer, Present};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::{
     ffi::{CStr, CString, c_char},
     io::{self, BufReader, Read, Write},
@@ -48,6 +52,11 @@ unsafe extern "C" {
     fn glViewport(x: u32, y: u32, w: u32, h: u32);
     fn glUseProgram(p: u32);
     fn glFinish();
+    fn glBindFramebuffer(target: u32, id: u32);
+    fn glScissor(x: u32, y: u32, w: u32, h: u32);
+    fn glEnable(cap: u32);
+    fn glDisable(cap: u32);
+    fn eglDestroyImageKHR(d: H, image: H) -> u32;
     fn glFlush();
     fn glFenceSync(condition: u32, flags: u32) -> H;
     fn glClientWaitSync(sync: H, flags: u32, timeout: u64) -> u32;
@@ -152,6 +161,7 @@ impl Objects {
 }
 struct Session {
     d: H,
+    images: Objects,
     contexts: Objects,
     surfaces: Objects,
     configs: Objects,
@@ -182,11 +192,16 @@ impl Drop for Session {
                 self.pack.reset();
                 eglMakeCurrent(self.d, 0, 0, 0);
                 self.collect([0; 3]);
+                for image in self.images.live() {
+                    assert_ne!(eglDestroyImageKHR(self.d, image), 0);
+                    renderer::image_destroyed(image);
+                }
                 for s in self.surfaces.live() {
                     assert_ne!(eglDestroySurface(self.d, s), 0)
                 }
                 for c in self.contexts.live() {
-                    assert_ne!(eglDestroyContext(self.d, c), 0)
+                    assert_ne!(eglDestroyContext(self.d, c), 0);
+                    renderer::context_destroyed(c);
                 }
             }
             eglReleaseThread();
@@ -229,6 +244,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
     let mut r = Input(BufReader::new(out.try_clone()?));
     let mut s = Session {
         d: 0,
+        images: Objects::default(),
         contexts: Objects::default(),
         surfaces: Objects::default(),
         configs: Objects::default(),
@@ -324,6 +340,9 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                         eglDestroyContext(d, s.contexts.get(id))
                     };
                     if ok != 0 {
+                        if op[0] == DESTROY_CONTEXT {
+                            renderer::context_destroyed(s.contexts.get(id));
+                        }
                         s.retired.push((op[0], id));
                         s.collect(current);
                     }
@@ -430,6 +449,73 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                 }
                 CURRENT_DISPLAY => reply!(eglGetCurrentDisplay() != 0),
                 CURRENT_SURFACE => reply!(s.surfaces.id(eglGetCurrentSurface(w!()))),
+                BIND_FRAMEBUFFER => glBindFramebuffer(w!(), w!()),
+                SCISSOR => glScissor(w!(), w!(), w!(), w!()),
+                ENABLE => glEnable(w!()),
+                DISABLE => glDisable(w!()),
+                IMPORT_BUFFER | NATIVE_WAIT => {
+                    let display = d!();
+                    let mut b = ImportBuffer {
+                        display: display as u64,
+                        ..Default::default()
+                    };
+                    if op[0] == IMPORT_BUFFER {
+                        b.length = w!() as u64;
+                        b.width = w!();
+                        b.height = w!();
+                        b.stride_bytes = w!();
+                        b.format = w!() as i32;
+                    }
+                    // No following command can enter the BufReader until
+                    // we reply to the descriptor transfer.
+                    reply!(op[0]);
+                    let fd =
+                        descriptor::recv(&out)?.ok_or_else(|| io::Error::other("missing fd"))?;
+                    if op[0] == IMPORT_BUFFER {
+                        let id = if renderer::import_fd(&mut b, fd.as_fd()) == 0 {
+                            s.images.id(b.image as H)
+                        } else {
+                            0
+                        };
+                        reply!(id)
+                    } else {
+                        reply!(renderer::wait(display, fd.as_fd()).is_ok())
+                    }
+                }
+                DESTROY_IMAGE => {
+                    let (display, id) = (d!(), w!());
+                    let image = s.images.get(id);
+                    let ok = eglDestroyImageKHR(display, image);
+                    if ok != 0 {
+                        renderer::image_destroyed(image);
+                        s.images.0[id as usize - 1] = 0;
+                    }
+                    reply!(ok)
+                }
+                PRESENT | NATIVE_FENCE => {
+                    let file = if op[0] == NATIVE_FENCE {
+                        renderer::fence(d!()).ok()
+                    } else {
+                        let mut p = Present {
+                            image: s.images.get(w!()) as u64,
+                            src_width: w!(),
+                            src_height: w!(),
+                            dst_width: w!(),
+                            dst_height: w!(),
+                            fence: -1,
+                            _reserved: 0,
+                        };
+                        // The daemon has no syscall hooks. A successful
+                        // present transfers ownership of the raw sync_file.
+                        let status = (aim_host_gpu::MODULE.call)(
+                            FN_PRESENT,
+                            (&raw mut p) as u64,
+                            size_of::<Present>() as u64,
+                        );
+                        (status == 0).then(|| OwnedFd::from_raw_fd(p.fence))
+                    };
+                    descriptor::send(&out, file.as_ref().map(AsRawFd::as_raw_fd))?;
+                }
                 FLUSH => glFlush(),
                 FENCE_SYNC => {
                     let sync = glFenceSync(w!(), w!());
@@ -488,6 +574,8 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
 }
 fn main() -> io::Result<()> {
     let path = std::env::args_os().nth(1).unwrap();
+    aim_host_gpu::set_library_dir(&aim_paths::angle());
+    renderer::initialize().map_err(|e| io::Error::other(format!("ANGLE load failed {e}")))?;
     let socket = UnixListener::bind(&path)?;
     println!("ready");
     // The controller closes stdin after all clients have exited.
