@@ -217,6 +217,11 @@ fn new_mount_namespace_clone_preserves_parent_view() {
 }
 
 #[test]
+fn proc_snapshots_opened_after_fork_are_independent() {
+    check("fork_proc_pool");
+}
+
+#[test]
 fn fork_returns_twice_and_wait4_reports_the_exit() {
     check("fork_wait");
 }
@@ -994,6 +999,7 @@ fn native_fork_study() {
 
     for case in [
         "fork_wait",
+        "fork_proc_pool",
         "pipe_echo",
         "fork_new_code",
         "epoll_fork",

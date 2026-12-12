@@ -371,6 +371,33 @@ static void clone_new_mount_namespace(void) {
   printf("ok clone_new_mount_namespace\n");
 }
 
+// A snapshot opened after fork must not reuse the other process's backing file.
+static void fork_proc_pool(void) {
+  int fd = open("/proc/self/comm", O_RDONLY);
+  CHECK(fd >= 0 && close(fd) == 0, "warm proc pool");
+  int ready[2];
+  CHECK(pipe(ready) == 0, "pipe");
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  char buf[32] = {0};
+  if (pid == 0) {
+    close(ready[1]);
+    CHECK(read(ready[0], buf, 1) == 1, "parent ready");
+    int other = open("/proc/self/status", O_RDONLY);
+    CHECK(other >= 0 && read(other, buf, sizeof(buf)) > 0, "child status");
+    _exit(0);
+  }
+  close(ready[0]);
+  fd = open("/proc/self/comm", O_RDONLY);
+  CHECK(fd >= 0 && write(ready[1], "x", 1) == 1, "parent comm");
+  int st;
+  CHECK(waitpid(pid, &st, 0) == pid && st == 0, "wait child");
+  CHECK(read(fd, buf, sizeof(buf)) == 8 && !memcmp(buf, "process\n", 8), "proc snapshot changed");
+  close(ready[1]);
+  close(fd);
+  printf("ok fork_proc_pool\n");
+}
+
 static void fork_wait(void) {
   // Leave an idle timer worker, then exercise timed waits on both sides.
   CHECK(usleep(1000) == 0, "sleep before fork");
@@ -2601,6 +2628,7 @@ int main(int argc, char** argv) {
       {"socket_inode_owner_fork", socket_inode_owner_fork},
       {"default_sigchld_sigtimedwait", default_sigchld_sigtimedwait},
       {"clone_new_mount_namespace", clone_new_mount_namespace},
+      {"fork_proc_pool", fork_proc_pool},
       {"oom_score_adj", oom_score_adj}, {"fork_wait", fork_wait},     {"fork_new_code", fork_new_code},
       {"pipe_echo", pipe_echo},     {"mount_ns", mount_ns},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},

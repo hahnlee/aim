@@ -21,8 +21,9 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 Zygote uses spawn by default. The [native fork study](fork.md#android-zygote-study)
 booted system_server and launched Settings through the [GPU daemon](../tools/gpu-study/README.md#settings-through-the-daemon)
-on three disposable boots. A [child fault](https://github.com/hahnlee/aim/issues/3126)
-keeps the experiment opt-in.
+on three disposable boots. Draining the proc file pool before fork now
+isolates new snapshots, including reads of the SELinux context
+([#3126](https://github.com/hahnlee/aim/issues/3126)).
 
 ## How to reproduce
 

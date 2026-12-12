@@ -148,6 +148,8 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         resume();
         return Err(errno::from_darwin(err));
     }
+    // Neither process may refill a pooled proc file the other inherited.
+    procfs::fork_prepare();
     // SAFETY: only this thread remains in the isolated study process.
     let pid = unsafe { libc::fork() };
     let error = errno::last();
