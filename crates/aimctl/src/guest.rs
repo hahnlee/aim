@@ -110,21 +110,26 @@ pub struct Usage {
     pub cpu: f64,
 }
 
-/// The guest's processes in `ps -o pid=,rss=,%cpu=,command=` output:
-/// guest-init (`guest`, which also hosts binder) and the linux-run
+/// The guest's processes in `ps -o pid=,ppid=,rss=,%cpu=,command=` output:
+/// guest-init (`guest`, which also hosts binder), its log daemon and the linux-run
 /// processes on its filesystem view.
 pub fn usage(ps: &str, guest: u32, path_map: &str) -> Usage {
     let needle = format!("--path-map {path_map}");
     let mut u = Usage::default();
     for line in ps.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(pid), Some(kib), Some(cpu), Some(program)) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(pid), Some(parent), Some(kib), Some(cpu), Some(program)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
             continue;
         };
-        let ours =
-            pid.parse() == Ok(guest) || (program.ends_with("/linux-run") && line.contains(&needle));
+        let ours = pid.parse() == Ok(guest)
+            || (parent.parse() == Ok(guest) && program.ends_with("/aim-logd"))
+            || (program.ends_with("/linux-run") && line.contains(&needle));
         if !ours {
             continue;
         }
@@ -138,7 +143,7 @@ pub fn usage(ps: &str, guest: u32, path_map: &str) -> Usage {
 /// [`usage`] of the running guest.
 pub fn measure(files: &Files, guest: u32) -> Usage {
     let ps = Command::new("/bin/ps")
-        .args(["-axww", "-o", "pid=,rss=,%cpu=,command="])
+        .args(["-axww", "-o", "pid=,ppid=,rss=,%cpu=,command="])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
@@ -162,7 +167,7 @@ mod tests {
             host_runtime: "/selected-runtime".into(),
             userdata: "/selected-templates".into(),
             binder_trace: None,
-            private_logd: false,
+            private_logd: None,
             adb_port: None,
         };
         let original = State {
@@ -255,18 +260,20 @@ mod tests {
     #[test]
     fn processes_of_one_guest() {
         let ps = "\
-  101  2048   1.5 /t/release/guest-init --image /i --data /d --run
-  102 10240  20.0 /t/release/linux-run --root /i --path-map /d/run/path-map /system/bin/logd
-  103 20480   0.5 /t/release/linux-run --path-map /d/run/path-map --fork-child 3,4
-  104 40960   9.0 /t/release/linux-run --root /i --path-map /other/run/path-map /system/bin/logd
-  105   512   0.0 /bin/zsh -c linux-run --path-map /d/run/path-map
+  101 100  2048   1.5 /t/release/guest-init --image /i --data /d --run
+  102 101 10240  20.0 /t/release/linux-run --root /i --path-map /d/run/path-map /system/bin/logd
+  103 102 20480   0.5 /t/release/linux-run --path-map /d/run/path-map --fork-child 3,4
+  104 99 40960   9.0 /t/release/linux-run --root /i --path-map /other/run/path-map /system/bin/logd
+  106 101  1024   2.5 /t/release/aim-logd --inherited /d/run/identity/by-pid
+  107  99  2048   3.5 /t/release/aim-logd --inherited /other/run/identity/by-pid
+  105 100   512   0.0 /bin/zsh -c linux-run --path-map /d/run/path-map
 ";
         assert_eq!(
             usage(ps, 101, "/d/run/path-map"),
             Usage {
-                processes: 3,
-                rss_kib: 32768,
-                cpu: 22.0
+                processes: 4,
+                rss_kib: 33792,
+                cpu: 24.5
             }
         );
         assert_eq!(usage("", 1, "/d"), Usage::default());

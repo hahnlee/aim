@@ -3,7 +3,7 @@
 //! [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]
 //! [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]]
 //! [--binder-shadow SERVICES --binder-shadow-log FILE] [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]
-//! [--ce-keychain FILE] [--private-logd PATH]`
+//! [--ce-keychain FILE] [--image-logd PATH] [--android-logd | --private-logd PATH]`
 //!
 //! Development entry point for aimd's init role. With `--run`, the data
 //! directory's persistent content lives in a case-sensitive disk image
@@ -35,7 +35,7 @@ fn usage() -> ! {
          \x20                 [--linux-run PATH] [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]\n\
          \x20                 [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]] [--binder-shadow a,b --binder-shadow-log FILE]\n\
          \x20                 [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]\n\
-         \x20                 [--ce-keychain FILE] [--private-logd PATH]\n\
+         \x20                 [--ce-keychain FILE] [--image-logd PATH] [--android-logd | --private-logd PATH]\n\
          \x20 --package-constructor-capture DIR captures the initial construction once; automatic reboots preserve the output and omit this option."
     );
     std::process::exit(2);
@@ -94,12 +94,16 @@ fn main() {
     let mut quiet = false;
     let mut userdata = None;
     let mut private_logd = None;
+    let mut image_logd = None;
+    let mut android_logd = false;
     let mut ce_keychain = None;
     let mut package_constructor_capture = None;
     while let Some(arg) = args.next() {
         let option_index = argument_count - args.len() - 1;
         let mut value = || args.next().unwrap_or_else(|| usage());
         match arg.as_str() {
+            "--image-logd" => image_logd = Some(PathBuf::from(value())),
+            "--android-logd" => android_logd = true,
             "--private-logd" => private_logd = Some(PathBuf::from(value())),
             "--image" => image = Some(PathBuf::from(value())),
             "--data" => data = Some(PathBuf::from(value())),
@@ -172,11 +176,9 @@ fn main() {
     let mut options = BootOptions::new(image, data, mode);
     options.runtime = runtime;
     options.only = only;
-    if private_logd.is_some() {
-        if mode != RunMode::Run || ce_keychain.is_none() || options.only.is_some() {
-            usage();
-        }
-        exclude.extend(["logd".into(), "logd-reinit".into()]);
+    let full_boot = mode == RunMode::Run && options.only.is_none() && !exclude.contains("logd");
+    if private_logd.is_some() && (android_logd || !full_boot) {
+        usage();
     }
     options.exclude = exclude;
     options.linux_run = linux_run;
@@ -211,6 +213,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if full_boot
+        && !android_logd
+        && private_logd.is_none()
+        && boot.property("ro.vendor.aim.logd").as_deref() == Some("native")
+    {
+        private_logd = image_logd;
+    }
     if let Some(program) = private_logd {
         if let Err(error) = boot.start_private_logd(&program) {
             boot.executor.fatal = Some(format!("private logd: {error}"));

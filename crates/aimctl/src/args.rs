@@ -26,7 +26,8 @@ pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
   --host-runtime DIR    host programs for start/run
   --userdata DIR        data templates for start/run
   --binder-trace FILE    native Binder diagnostic trace for start/run
-  --private-logd         experimental native logging for disposable headless boots
+  --android-logd         use Android logd instead of the image default
+  --private-logd         force native logging on a full guest
   --adb-port PORT        named TCP adb port for start/run (nonzero u16)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,7 +143,11 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         match a.as_str() {
             "--" => verbatim = true,
             "--data" => data = Some(value(&mut it, "--data")?),
-            "--private-logd" if matches!(name, "start" | "run") => inputs.private_logd = true,
+            "--private-logd" | "--android-logd" if matches!(name, "start" | "run") => {
+                if inputs.private_logd.replace(a == "--private-logd").is_some() {
+                    return Err(usage_error("choose one log daemon".into()));
+                }
+            }
             "--image" if matches!(name, "start" | "run") => {
                 inputs.image = Some(value(&mut it, "--image")?)
             }
@@ -206,11 +211,6 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         (true, false, None) => DisplayMode::Windows,
         (false, false, None) => DisplayMode::Device,
     };
-    if inputs.private_logd && (!headless || data.is_none()) {
-        return Err(usage_error(
-            "--private-logd requires --headless and explicit --data".into(),
-        ));
-    }
     let command = match name {
         "start" => none(&rest).map(|_| Command::Start(display))?,
         "run" => none(&rest).map(|_| Command::Run(display))?,
@@ -253,11 +253,17 @@ mod tests {
     }
 
     #[test]
-    fn private_logging_requires_an_explicit_headless_guest() {
-        assert!(p("start --headless --private-logd").is_err());
-        assert!(p("run --data /d --private-logd").is_err());
+    fn logging_defaults_to_the_image_in_all_display_modes() {
+        for args in ["start", "run --windows", "start --headless"] {
+            assert_eq!(p(args).unwrap().inputs.private_logd, None);
+        }
+        assert_eq!(
+            p("run --android-logd").unwrap().inputs.private_logd,
+            Some(false)
+        );
+        assert!(p("start --private-logd --android-logd").is_err());
         let a = p("start --headless --data /d --private-logd").unwrap();
-        assert!(a.inputs.private_logd);
+        assert_eq!(a.inputs.private_logd, Some(true));
         assert_eq!(
             command("shell echo --private-logd"),
             Command::Shell(vec!["echo".into(), "--private-logd".into()])

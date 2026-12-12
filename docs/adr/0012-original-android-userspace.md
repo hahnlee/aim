@@ -553,19 +553,23 @@ code), as a device vendor's settings component would. Android's
 `KeyboardLayoutManager` still picks and applies the layout; nothing in the
 framework is patched ([input.md](../input.md), "Layouts").
 
+### Native logging
+
+The vendor/build.prop replacement selects `ro.vendor.aim.logd=native`
+for full AIM boots. Init passes the original logd.rc sockets to aim-logd
+and excludes only the logd service. Android's logd-reinit still runs.
+This reduces CPU spent processing logs. App hosts and template generation
+keep their existing service selection. Use `--android-logd` for Android's
+original access policy, audit inputs, pruning and statistics.
+See [limitations and measurements](../boot-status/timeline.md#native-logging)
+and [#3110](https://github.com/hahnlee/aim/issues/3110).
+
 ### Kept original on the syscall layer
 
-servicemanager, logd, installd, zygote/app_process (`fork` spawns a fresh
+servicemanager, installd, zygote/app_process (`fork` spawns a fresh
 `linux-run` that takes over the parent, `docs/fork.md`), SurfaceFlinger,
 inputflinger, audioserver, cameraserver, MediaProvider and DnsResolver.
 
-- **Logging experiment:** [#3110](https://github.com/hahnlee/aim/issues/3110)
-  isolates the cost of Android logd on a disposable headless boot. The
-  explicit `--private-logd` test uses init's service exclusion mechanism
-  for logd and logd-reinit and passes the data and control sockets from
-  logd.rc to a Darwin process. It leaves the image, rc files and default boot intact.
-  A shipping replacement requires the overlay exception and Android access
-  controls. See [test scope](../boot-status/timeline.md#private-boot-experiment).
 - **Scoped storage:** the original MediaProvider FUSE daemon serves
   `/storage/emulated`. `/dev/fuse` is implemented in the syscall layer, since
   FUSE is a documented kernel protocol like binder. Bulk I/O may later get a

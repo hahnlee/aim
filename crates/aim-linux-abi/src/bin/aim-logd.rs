@@ -1,6 +1,5 @@
-//! Native logdw/logdr/logd for a private single-user test guest.
-//! The launcher keeps stdin open and owns the disposable socket directory.
-//! LXCR is transport metadata. It cannot authorize access to a shared guest.
+//! Native logdw/logdr/logd. Init owns the sockets and writer credentials.
+//! Standalone tests use a disposable directory and trust the sender.
 use aim_storage::datagram_auth as auth;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -53,6 +52,13 @@ impl Buffer {
 }
 
 impl Store {
+    fn resize(&mut self, sizes: [usize; BUFFERS]) {
+        for (buffer, limit) in self.buffers.iter_mut().zip(sizes) {
+            buffer.limit = Some(limit);
+            self.evicted += buffer.trim();
+        }
+    }
+
     fn push(&mut self, packet: &[u8]) {
         if !(FRAME + HEADER + 1..=MAX_PACKET).contains(&packet.len())
             || &packet[..4] != b"LXCR"
@@ -181,9 +187,61 @@ impl Query {
     }
 }
 
-#[derive(Default)]
+struct Guest {
+    table: PathBuf,
+    properties: PathBuf,
+    logd_uid: u32,
+}
+
+impl Guest {
+    fn sizes(&self) -> io::Result<[usize; BUFFERS]> {
+        configured_sizes(|key| aim_android_init::props::areas::read_from_dir(&self.properties, key))
+    }
+}
+
+// Android system/logging/logd/LogSize.cpp only honors overrides on
+// debuggable desktop and automotive builds.
+fn configured_sizes(
+    get: impl Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<[usize; BUFFERS]> {
+    let enabled =
+        |key| get(key).map(|s| matches!(s.as_deref(), Some("1" | "true" | "on" | "yes" | "y")));
+    if !enabled("ro.debuggable")? {
+        return Ok([if enabled("ro.config.low_ram")? {
+            65536
+        } else {
+            CAPACITY
+        }; BUFFERS]);
+    }
+    if !matches!(
+        get("ro.hardware.type")?.as_deref(),
+        Some("desktop" | "automotive")
+    ) {
+        return Ok([CAPACITY; BUFFERS]);
+    }
+    let size = |suffix: &str| -> io::Result<Option<usize>> {
+        for prefix in ["persist", "ro"] {
+            if let Some(value) = get(&format!("{prefix}.logd.size{suffix}"))?
+                && let Ok(n) = buffer_size(&value)
+            {
+                return Ok(Some(n));
+            }
+        }
+        Ok(None)
+    };
+    let mut sizes = [size("")?.unwrap_or(CAPACITY); BUFFERS];
+    for (slot, name) in sizes.iter_mut().zip([
+        "main", "radio", "events", "system", "crash", "stats", "security", "kernel",
+    ]) {
+        if let Some(n) = size(&format!(".{name}"))? {
+            *slot = n;
+        }
+    }
+    Ok(sizes)
+}
+
 struct Logs {
-    identities: Option<PathBuf>,
+    guest: Option<Guest>,
     store: Mutex<Store>,
     changed: Condvar,
 }
@@ -194,9 +252,9 @@ fn peer(stream: &UnixStream, logs: &Logs) -> io::Result<(u32, Option<u32>)> {
     stream.set_write_timeout(timeout)?;
     let pid = auth::peer_pid(stream)?;
     let ids = logs
-        .identities
+        .guest
         .as_ref()
-        .map(|table| auth::credentials(table, pid))
+        .map(|guest| auth::credentials(&guest.table, pid))
         .transpose()?;
     Ok((pid as u32, ids.map(|(uid, _)| uid)))
 }
@@ -320,7 +378,18 @@ fn serve_control(mut stream: UnixStream, logs: &Logs) -> io::Result<()> {
         .strip_suffix(&[0])
         .and_then(|b| std::str::from_utf8(b).ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid logd command"))?;
-    let mut response = control_request(&mut logs.store.lock().unwrap(), uid, text);
+    let mut response = if text == "reinit" {
+        match &logs.guest {
+            Some(guest) if uid == Some(0) || uid == Some(guest.logd_uid) => {
+                let sizes = guest.sizes()?;
+                logs.store.lock().unwrap().resize(sizes);
+                "success".into()
+            }
+            _ => "Permission Denied".into(),
+        }
+    } else {
+        control_request(&mut logs.store.lock().unwrap(), uid, text)
+    };
     response.push('\0');
     stream.write_all(response.as_bytes())
 }
@@ -329,18 +398,18 @@ fn run(
     socket: UnixDatagram,
     listener: UnixListener,
     control: UnixListener,
-    identities: Option<PathBuf>,
+    guest: Option<Guest>,
     store: Store,
 ) -> io::Result<()> {
     // During the init restart delay the same socket queues device-wide writes.
-    let boot_key = if identities.is_some() {
+    let boot_key = if guest.is_some() {
         let mut key = [0; 32];
         io::stdin().read_exact(&mut key)?;
         Some(key)
     } else {
         None
     };
-    let size: i32 = if identities.is_some() {
+    let size: i32 = if guest.is_some() {
         2 * 1024 * 1024
     } else {
         212_992
@@ -360,7 +429,7 @@ fn run(
     }
     socket.set_nonblocking(true)?;
     let logs = Arc::new(Logs {
-        identities,
+        guest,
         store: Mutex::new(store),
         changed: Condvar::new(),
     });
@@ -471,12 +540,16 @@ fn main() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("usage: aim-logd NEW_SOCKET_DIR"))?;
     if path == "--inherited" {
         let mut args = std::env::args_os().skip(2);
-        let table = PathBuf::from(args.next().ok_or_else(invalid)?);
+        let guest = Guest {
+            table: PathBuf::from(args.next().ok_or_else(invalid)?),
+            properties: PathBuf::from(args.next().ok_or_else(invalid)?),
+            logd_uid: args
+                .next()
+                .and_then(|s| s.to_str()?.parse().ok())
+                .ok_or_else(invalid)?,
+        };
         let mut store = Store::default();
-        for buffer in &mut store.buffers {
-            let size = args.next().ok_or_else(invalid)?;
-            buffer.limit = Some(buffer_size(size.to_str().ok_or_else(invalid)?)?);
-        }
+        store.resize(guest.sizes()?);
         let mut fd = || -> io::Result<i32> {
             let n = args
                 .next()
@@ -501,7 +574,7 @@ fn main() -> io::Result<()> {
                 UnixDatagram::from_raw_fd(writer),
                 UnixListener::from_raw_fd(reader),
                 UnixListener::from_raw_fd(control),
-                Some(table),
+                Some(guest),
                 store,
             )
         };
@@ -539,6 +612,60 @@ mod tests {
         p[FRAME] = id;
         p.push(byte);
         p
+    }
+
+    #[test]
+    fn buffer_policy_matches_build_and_device_type() {
+        let sizes = |debug, hardware| {
+            configured_sizes(|key| {
+                Ok(Some(
+                    match key {
+                        "ro.debuggable" => debug,
+                        "ro.hardware.type" => hardware,
+                        "persist.logd.size" => "512K",
+                        "ro.logd.size" => "1M",
+                        "ro.logd.size.stats" => "64K",
+                        "persist.logd.size.stats" => "invalid",
+                        "persist.logd.size.main" => "2M",
+                        _ => return Ok(None),
+                    }
+                    .to_string(),
+                ))
+            })
+            .unwrap()
+        };
+        assert_eq!(sizes("0", "desktop"), [CAPACITY; BUFFERS]);
+        assert_eq!(sizes("1", "phone"), [CAPACITY; BUFFERS]);
+        for hardware in ["desktop", "automotive"] {
+            let limits = sizes("1", hardware);
+            assert_eq!(limits[0], 2 * 1024 * 1024);
+            assert_eq!(limits[1], 512 * 1024);
+            assert_eq!(limits[5], 65536);
+        }
+        assert_eq!(
+            configured_sizes(|key| Ok((key == "ro.config.low_ram").then(|| "true".into())))
+                .unwrap(),
+            [65536; BUFFERS]
+        );
+        assert!(configured_sizes(|_| Err(invalid())).is_err());
+    }
+
+    #[test]
+    fn reload_trims_only_overfull_buffers_without_resetting_serials() {
+        let mut s = Store::default();
+        let mut p = packet(0, 1, 2, 3);
+        p.resize(MAX_PACKET, 0);
+        for _ in 0..17 {
+            s.push(&p);
+        }
+        s.push(&packet(3, 1, 2, 7));
+        s.resize([65536; BUFFERS]);
+        assert_eq!(s.evicted, 1);
+        assert_eq!(s.buffers[0].entries.front().unwrap().serial, 2);
+        assert_eq!(s.buffers[3].entries.front().unwrap().serial, 18);
+        s.resize([CAPACITY; BUFFERS]);
+        assert_eq!(s.buffers[0].used, 65536);
+        assert_eq!(s.serial, 18);
     }
 
     #[test]

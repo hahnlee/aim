@@ -64,6 +64,7 @@ ro.hardware.audio.tinyalsa.period_count=4
 ro.hardware.audio.tinyalsa.period_size_multiplier=2
 ro.hardware.audio.tinyalsa.host_latency_ms=80
 ro.incremental.enable=yes
+ro.vendor.aim.logd=native
 ro.logd.size=1M
 ro.surface_flinger.has_HDR_display=false
 ro.surface_flinger.has_wide_color_display=false

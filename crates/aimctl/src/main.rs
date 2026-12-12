@@ -379,7 +379,7 @@ mod tests {
                 host_runtime: root.clone(),
                 userdata: root.clone(),
                 binder_trace: None,
-                private_logd: false,
+                private_logd: None,
                 adb_port: None,
             },
         };
