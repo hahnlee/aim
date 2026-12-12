@@ -145,11 +145,55 @@ fn new_timer_kq() -> Option<i32> {
     // Out of the guest's way and out of /proc/self/fd. If the guest closes
     // it anyway, arming fails with EBADF and a new one is made.
     let kq = super::fdtab::hide(kq);
-    std::thread::Builder::new()
+    #[cfg_attr(not(feature = "native-fork-study"), allow(unused_variables))]
+    let worker = std::thread::Builder::new()
         .name("linux-abi-timers".into())
         .spawn(move || timer_loop(kq))
         .ok()?;
+    #[cfg(feature = "native-fork-study")]
+    {
+        *WORKER.lock().unwrap() = Some(worker);
+    }
     Some(kq)
+}
+
+#[cfg(feature = "native-fork-study")]
+static WORKER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+#[cfg(feature = "native-fork-study")]
+pub(super) fn worker_count() -> i32 {
+    WORKER.lock().unwrap().is_some() as i32
+}
+
+// Only the caller remains and no POSIX timer or timerfd needs this queue.
+// Both processes create a fresh queue on the next timed wait.
+#[cfg(feature = "native-fork-study")]
+pub(super) fn retire_idle_worker() -> Result<(), i32> {
+    let mut slot = TIMER_KQ.lock().unwrap();
+    let kq = *slot;
+    if kq < 0 {
+        return Ok(());
+    }
+    // Timer ids start at one. Zero wakes the worker just to exit.
+    let wake = timer_event(
+        0,
+        libc::EV_ADD | libc::EV_ONESHOT,
+        libc::NOTE_NSECONDS,
+        1,
+        0,
+    );
+    if kevent(kq, &wake) < 0 {
+        return Err(crate::errno::last());
+    }
+    *slot = -1;
+    drop(slot);
+    WORKER.lock().unwrap().take().unwrap().join().unwrap();
+    super::fdtab::unhide(kq);
+    // SAFETY: the queue belongs to the retired worker.
+    unsafe {
+        libc::close(kq);
+    }
+    Ok(())
 }
 
 /// The current timer kqueue; `stale` (one that failed with EBADF) is
@@ -267,6 +311,10 @@ fn timer_loop(kq: i32) {
             return;
         }
         for ev in &evs[..n as usize] {
+            #[cfg(feature = "native-fork-study")]
+            if ev.ident == 0 {
+                return;
+            }
             if ev.udata & PTIMER_EXPIRY != 0 {
                 super::ptimer::expired(ev.ident);
             } else if ev.udata == TIMERFD_EXPIRY {

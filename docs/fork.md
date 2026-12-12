@@ -55,8 +55,9 @@ requires both the Cargo feature and the CLI option `--native-fork-study`.
 Use only disposable standalone test roots. The option rejects boot path
 maps, external process tables, Binder and graphics configuration. The
 study covers ordinary SIGCHLD forks with one guest thread and no active
-host modules. Other cases, including a running timerfd worker, use spawn.
-It stops and joins the external signal router and verifies that only the
+host modules. Open timerfds and POSIX timers require spawn. An idle timer worker
+is joined and its queue retired before fork. Timed waits restart it lazily
+in each process. The runner joins the external signal router and verifies that only the
 calling host thread remains before invoking Darwin fork. Failure to reach
 that state within 5 ms returns EAGAIN.
 

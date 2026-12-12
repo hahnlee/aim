@@ -8,7 +8,7 @@ use super::{
 use crate::{
     context::{self, GuestContext},
     errno::{self, EAGAIN, EIO},
-    sys::{cred, fdtab, posix_locks, procfs, pty_owner, signal, thread, wait},
+    sys::{cred, fdtab, park, posix_locks, procfs, ptimer, pty_owner, signal, thread, wait},
 };
 use std::{
     io::{Read, Write},
@@ -46,7 +46,10 @@ pub(super) fn eligible(flags: u64, setup: &ChildSetup) -> bool {
         && setup.thread_of.is_none()
         && !crate::hostcall::used()
         && thread::with_table(|t| t.len() == 1)
-        && host_threads() == Some(2)
+        && !ptimer::any()
+        && fdtab::fds_where(|k| matches!(k, fdtab::Kind::Timer(_) | fdtab::Kind::Binder(_)))
+            .is_empty()
+        && host_threads() == Some(2 + park::worker_count())
 }
 
 fn io(e: std::io::Error) -> i32 {
@@ -88,6 +91,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(io)?;
     }
+    park::retire_idle_worker()?;
     signal::stop_router();
     // pthread_join can return just before Darwin retires the Mach thread.
     let deadline = std::time::Instant::now() + Duration::from_millis(5);

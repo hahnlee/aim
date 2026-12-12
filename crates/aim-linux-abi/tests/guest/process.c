@@ -372,11 +372,14 @@ static void clone_new_mount_namespace(void) {
 }
 
 static void fork_wait(void) {
+  // Leave an idle timer worker, then exercise timed waits on both sides.
+  CHECK(usleep(1000) == 0, "sleep before fork");
   pid_t parent = getpid();
   int p[2];
   CHECK(pipe(p) == 0, "pipe");
   pid_t pid = fork();
   CHECK(pid >= 0, "fork");
+  CHECK(usleep(1000) == 0, "sleep after fork");
   if (pid == 0) {
     close(p[0]);
     pid_t me[3] = {getpid(), getppid(), gettid()};

@@ -21,7 +21,7 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 The isolated [GPU daemon study](../tools/gpu-study/README.md#settings-through-the-daemon)
 rendered Settings through Skia OpenGL with Metal in the daemon. Zygote
-still uses spawn. The [native fork study](fork.md#standalone-native-fork-study) runs standalone NDK tests only.
+still uses spawn. The [native fork study](fork.md#standalone-native-fork-study) covers standalone NDK tests, including idle timer worker retirement.
 
 ## How to reproduce
 
