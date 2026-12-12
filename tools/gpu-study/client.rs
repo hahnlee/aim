@@ -32,6 +32,7 @@ struct Link {
     socket: UnixStream,
     queued: Vec<u8>,
     egl_error_consumed: bool,
+    gl_error_empty: bool,
     context: Option<Context>,
     pixels: Option<shared::Mapping>,
 }
@@ -70,6 +71,7 @@ fn connect() -> Link {
         socket,
         queued: vec![],
         egl_error_consumed: false,
+        gl_error_empty: false,
         context: None,
         pixels: None,
     }
@@ -92,6 +94,9 @@ impl Drop for Link {
 impl Link {
     fn submit(&mut self, op: u8, words: &[u32], data: &[u8]) {
         self.egl_error_consumed = false;
+        if op != EGL_ERROR {
+            self.gl_error_empty = false;
+        }
         let q = &mut self.queued;
         q.push(op);
         for w in words {
@@ -309,7 +314,18 @@ extern "C" fn eglGetError() -> u32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn glGetError() -> u32 {
-    ask(GL_ERROR, &[])
+    // ANGLE can queue multiple distinct errors. Only a zero reply proves
+    // the current context is drained. eglGetError reads a separate TLS slot.
+    const GL_NO_ERROR: u32 = 0;
+    with_link(|l| {
+        if l.gl_error_empty {
+            return GL_NO_ERROR;
+        }
+        l.submit(GL_ERROR, &[], &[]);
+        let error = l.word();
+        l.gl_error_empty = error == GL_NO_ERROR && l.context.is_some();
+        error
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn glCreateProgram() -> u32 {

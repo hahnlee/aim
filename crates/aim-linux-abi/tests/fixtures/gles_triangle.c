@@ -893,6 +893,13 @@ static void* render_thread(void* data) {
     CHECK(eglGetCurrentContext() == t->second && eglGetCurrentSurface(EGL_DRAW) == t->b,
           "failed bind replaced worker state");
     glEnable(0xffffffffu);
+    glViewport(0, 0, -1, 1);
+    GLenum a = glGetError(), b = glGetError();
+    CHECK((a == GL_INVALID_ENUM && b == GL_INVALID_VALUE) ||
+          (b == GL_INVALID_ENUM && a == GL_INVALID_VALUE), "worker error flags %x %x", a, b);
+    CHECK(glGetError() == GL_NO_ERROR && eglGetError() == EGL_SUCCESS &&
+          glGetError() == GL_NO_ERROR, "worker errors not drained");
+    glEnable(0xffffffffu);
     glFinish();
     pthread_barrier_wait(&t->barrier);
     pthread_barrier_wait(&t->barrier);
@@ -909,7 +916,9 @@ static void* render_thread(void* data) {
     pthread_barrier_wait(&t->barrier);
     pthread_barrier_wait(&t->barrier);
     CHECK(eglGetCurrentContext() == t->second, "destroy unbound worker");
+    CHECK(glGetError() == GL_NO_ERROR, "worker before migration");
     CHECK(eglMakeCurrent(t->dpy, t->a, t->a, t->first), "migration %x", eglGetError());
+    CHECK(glGetError() == GL_INVALID_ENUM && glGetError() == GL_NO_ERROR, "migrated error");
     // Reuse the first context's program, viewport and vertex array.
     glClearColor(1, 1, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -948,6 +957,7 @@ static void thread_handoff(EGLDisplay dpy, EGLConfig config, EGLContext ctx, EGL
     CHECK(!glIsSync(t.sync) && glGetError() == GL_NO_ERROR, "shared fence deletion");
     import_fence(dpy, t.fence);
     CHECK(eglDestroySurface(dpy, t.b) && eglDestroyContext(dpy, t.second), "worker cleanup");
+    glEnable(0xffffffffu); // Leave an error on the context for its next owner.
     CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "main unbind");
     pthread_barrier_wait(&t.barrier);
     CHECK(pthread_join(worker, NULL) == 0, "join worker");

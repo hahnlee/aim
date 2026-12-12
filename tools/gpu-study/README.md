@@ -56,9 +56,15 @@ The threaded probe parks one context with an unsubmitted draw while
 the other reads its own pixels. It checks the parked draw after resuming,
 then renders 128 frames per context with alternating clear colors and no
 per-frame barriers. It checks that a competing bind fails without disturbing
-state and verifies error isolation and cross-thread fence transfer. It destroys the worker's
-objects while current, migrates the main context to the worker, then checks
-an Android ImageReader window with a pending fence and buffer reuse.
+state and verifies error isolation and cross-thread fence transfer. It drains
+two distinct GL errors, destroys the worker's objects while current and
+checks that a pending error follows the main context to the worker. It then
+checks an Android ImageReader window with a pending fence and buffer reuse.
+
+The client reuses a GL_NO_ERROR reply only while the same context stays
+current and no command other than eglGetError has been submitted. A nonzero
+reply can leave other error flags pending. Submitting work invalidates the
+result even if the command buffer has already flushed.
 
 ANGLE assigns serials when creating Metal command buffers. Separate
 contexts can submit them in reverse order. Waiting on the queue head can
