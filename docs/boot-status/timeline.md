@@ -180,8 +180,23 @@ the guest, reuse the same data and omit the option for Android logd.
 
 Init excludes logd and logd-reinit for this run. It passes the logdw, logdr
 and logd sockets from logd.rc to aim-logd and publishes logd.ready after
-the daemon acknowledges startup. An unexpected exit fails the boot. Normal
-shutdown records accepted, rejected and evicted counts in the resident log.
+the daemon acknowledges startup. Normal shutdown records accepted,
+rejected and evicted counts in the resident log.
+
+On exit, init clears logd.ready and the debug PID and marks init.svc.logd
+as restarting. The restart period in logd.rc defaults to five seconds
+between starts. Init keeps all three sockets bound. The 2 MiB datagram
+queue can hold writes during the delay, but it can overflow. Stored history
+is lost on exit and active readers must reconnect. A failed start or
+readiness handshake still ends the test guest.
+
+In a headless boot, two consecutive SIGTERMs to aim-logd left the same
+guest-init running. The second restart waited for the remaining period.
+After startup activity settled, logcat returned all three messages sent
+during the wait in order. In a busier run one marker was missing when the
+main buffer had filled and evictions had begun. The check cannot distinguish
+a dropped write from an evicted entry ([#3108](https://github.com/hahnlee/aim/issues/3108)).
+Both runs recovered buffer queries and cold-started Settings.
 
 The daemon reads the image's ro.logd.size properties at startup (1 MiB
 default, 64 KiB for stats on this image). It counts uncompressed record
@@ -204,7 +219,7 @@ The reader checks the Darwin peer PID and looks up its guest effective UID.
 Only guest root can read across UIDs. Mixed requests including logcat -b all
 return supported buffers only. Writer credentials remain in-band. The
 experiment lacks full Android access policy, audit and kernel inputs,
-statistics and pruning commands, property reload and automatic restarts
+statistics and pruning commands, and property reload
 ([#3110](https://github.com/hahnlee/aim/issues/3110)).
 
 Before control support, eight interleaved pairs on 2026-12-12 reused one
@@ -224,5 +239,3 @@ Settings reported eight cold launches with Android logd and seven warm
 launches and one cold with aim-logd, so launch times are not comparable.
 The last four pairs included a reader fix for mixed buffer requests.
 Both default and all-buffer dumps returned the marker in a separate check.
-Terminating aim-logd during a test ended that guest with a fatal error,
-detached its data disk and allowed another boot on the same data.

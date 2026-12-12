@@ -13,9 +13,9 @@ time was 2.736 s with Android logd and 2.749 s in the
 [private native experiment](boot-status/timeline.md#private-boot-experiment).
 Estimated guest CPU fell 7.4%. Boot times overlapped.
 
-Android logd remains the default. The private daemon passed a separate
-boot check with logcat time filters, buffer resizing and clearing during
-live reads. See [log reception](boot-status/timeline.md#log-reception)
+Android logd remains the default. In a separate private boot, init
+restarted aim-logd twice without rebooting Android. Logcat recovered
+and Settings launched. See [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 

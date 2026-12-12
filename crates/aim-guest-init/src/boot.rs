@@ -1516,14 +1516,8 @@ impl Boot {
                 }
             }
             PropertyEvent::ChildExited => {
-                if let Some(logd) = &mut self.private_logd {
-                    match logd.0.try_wait() {
-                        Ok(None) => {}
-                        Ok(Some(status)) => {
-                            self.executor.fatal = Some(format!("private logd exited: {status}"))
-                        }
-                        Err(e) => self.executor.fatal = Some(format!("private logd wait: {e}")),
-                    }
+                if let Err(e) = self.reap_private_logd() {
+                    self.executor.fatal = Some(format!("private logd wait: {e}"));
                 }
             }
         }
@@ -1629,6 +1623,14 @@ impl Boot {
             if self.executor.shutdown.is_some() {
                 self.report.shutdown = self.executor.shutdown.clone();
                 break;
+            }
+            let logd_deadline = self.private_logd.as_ref().and_then(PrivateLogd::deadline);
+            if logd_deadline.is_some_and(|at| Instant::now() >= at) {
+                if let Err(e) = self.launch_private_logd() {
+                    self.executor.fatal = Some(format!("private logd restart: {e}"));
+                    break;
+                }
+                continue;
             }
             let at = self.elapsed();
             let started = Instant::now();
@@ -1753,7 +1755,7 @@ impl Boot {
                 }
             }
             let mut timeout = Duration::from_millis(100);
-            if let Some(next) = next_process_action {
+            for next in next_process_action.into_iter().chain(logd_deadline) {
                 timeout = timeout.min(next.saturating_duration_since(Instant::now()));
             }
             if let Some(receiver) = &self.events {

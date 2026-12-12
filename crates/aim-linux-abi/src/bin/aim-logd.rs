@@ -357,7 +357,12 @@ fn run(
     identities: Option<PathBuf>,
     store: Store,
 ) -> io::Result<()> {
-    let size: i32 = 212_992;
+    // During the init restart delay the same socket queues device-wide writes.
+    let size: i32 = if identities.is_some() {
+        2 * 1024 * 1024
+    } else {
+        212_992
+    };
     // SAFETY: a live socket and an integer socket option.
     if unsafe {
         libc::setsockopt(
