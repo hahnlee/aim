@@ -21,9 +21,11 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 Standard boots use [native fork](fork.md#android-zygote-study) for eligible
 zygote children and [a GPU daemon](../tools/gpu-study/README.md) for GLES.
-Four disposable boots reached completion in 3.74–4.71 s. Settings, Clock,
-Contacts and Calendar submitted frames in each. Direct ANGLE still uses spawn.
-Runtime locks avoid [post-fork dispatch traps](https://github.com/hahnlee/aim/issues/3127).
+Three disposable boots reached completion in 3.75–3.99 s with 13–14 spawn
+fallbacks each. Settings, Clock, Contacts and Calendar submitted frames
+in each. Runtime locks avoid [dispatch traps](https://github.com/hahnlee/aim/issues/3127).
+[MediaProvider](https://github.com/hahnlee/aim/issues/3128) faulted in all
+three runs and [GMS UI](https://github.com/hahnlee/aim/issues/3129) aborted once.
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles
 client-side multi-draw indices and transfers over 64 MiB. Its build checks
 922 proxy exports, 7 Android paths and 6 non-Metal entries.

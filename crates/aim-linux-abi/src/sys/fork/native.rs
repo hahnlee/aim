@@ -45,20 +45,56 @@ fn host_threads() -> Option<i32> {
     }
 }
 
-pub(super) fn eligible(flags: u64, setup: &ChildSetup) -> bool {
-    enabled()
-        && flags & !(super::CLONE_CHILD_SETTID | super::CLONE_CHILD_CLEARTID) == 17
-        && setup.traced.is_none()
-        && setup.thread_of.is_none()
-        && !crate::hostcall::used()
-        && thread::with_table(|t| t.len() == 1)
-        && !ptimer::any()
-        && fdtab::fds_where(|k| matches!(k, fdtab::Kind::Timer(_) | fdtab::Kind::Binder(_)))
-            .is_empty()
-        && !pty_owner::connected()
-        && aim_host_gpu::fork_state()[0] == 0
-        && host_threads()
-            == Some(2 + park::worker_count() + crate::started_verity_client().is_some() as i32)
+pub(super) fn blocker(flags: u64, setup: &ChildSetup) -> Option<&'static str> {
+    if !enabled() {
+        return Some("disabled");
+    }
+    if setup.traced.is_some() {
+        return Some("traced");
+    }
+    if setup.thread_of.is_some() {
+        return Some("own-files-thread");
+    }
+    let flags = flags & !(super::CLONE_CHILD_SETTID | super::CLONE_CHILD_CLEARTID);
+    if flags != 17 && flags != (super::CLONE_VM | super::CLONE_VFORK | 17) {
+        return Some("flags");
+    }
+    if crate::hostcall::used() {
+        return Some("host-module");
+    }
+    if thread::with_table(|t| t.len() != 1) {
+        return Some("guest-threads");
+    }
+    if ptimer::any() {
+        return Some("posix-timer");
+    }
+    if let Some((_, kind)) =
+        fdtab::fds_where(|k| matches!(k, fdtab::Kind::Timer(_) | fdtab::Kind::Binder(_))).first()
+    {
+        return Some(if matches!(kind, fdtab::Kind::Timer(_)) {
+            "timerfd"
+        } else {
+            "binder"
+        });
+    }
+    if pty_owner::connected() {
+        return Some("pty");
+    }
+    if aim_host_gpu::fork_state()[0] != 0 {
+        return Some("gpu");
+    }
+    let expected = 2 + park::worker_count() + crate::started_verity_client().is_some() as i32;
+    // clear_child_tid wakes the joiner before pthread_exit retires the
+    // Mach thread. Only retry surplus threads after all guest peers left.
+    let mut count = host_threads();
+    if count.is_some_and(|n| n > expected) {
+        let deadline = std::time::Instant::now() + Duration::from_millis(10);
+        while count.is_some_and(|n| n > expected) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(50));
+            count = host_threads();
+        }
+    }
+    (count != Some(expected)).then_some("host-threads")
 }
 
 fn io(e: std::io::Error) -> i32 {
@@ -232,6 +268,15 @@ fn restore(
         if unsafe { libc::dup2(child.as_raw_fd(), fd) } < 0 {
             return Err(errno::last());
         }
+    }
+    // A nested child must not prolong its grandparent's vfork wait.
+    super::finish_vfork()?;
+    if let Some((rd, wr)) = setup.vfork {
+        // SAFETY: the child owns its copies of both pipe ends.
+        if unsafe { libc::close(rd) } < 0 {
+            return Err(errno::last());
+        }
+        super::hold_vfork(fdtab::hide(wr));
     }
     crate::patch::realias_after_fork()?;
     child.read_exact(&mut [0]).map_err(io)?;

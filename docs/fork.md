@@ -54,8 +54,8 @@ The [standalone test](../crates/aim-linux-abi/src/sys/fork/native.rs)
 requires the default `native-fork` feature and the CLI option `--native-fork-study`.
 Use only disposable standalone test roots. The option rejects boot path
 maps, external process tables, Binder and graphics configuration. The
-study covers ordinary SIGCHLD forks with one guest thread and no active
-host modules. Open timerfds and POSIX timers require spawn. An idle timer worker
+study covers ordinary SIGCHLD forks and vfork with one guest thread and
+no active host modules. Open timerfds and POSIX timers require spawn. An idle timer worker
 is joined and its queue retired before fork. Timed waits restart it lazily
 in each process. The runner joins the external signal router and verifies that only the
 calling host thread remains before invoking Darwin fork. Failure to reach
@@ -94,12 +94,25 @@ and spawn together, pass `--gpu DIR` to guest-init instead of
 `--gpu-daemon DIR`. The userdata template uses direct ANGLE.
 Building aim-linux-abi with `--no-default-features` removes native fork.
 
-Four disposable headless boots with the expanded default renderer
-reached `sys.boot_completed` in 3.74–4.71 s. In each, system_server and
-Settings, Clock, Contacts and Calendar acknowledged the same zygote
-parent. All sixteen app launches submitted frames. Earlier boots logged
-the known [libc fault](https://github.com/hahnlee/aim/issues/2647).
-These checks cover the matching image driver and the tested apps only.
+Three disposable headless boots reached `sys.boot_completed` in 3.75–3.99 s.
+In each, system_server and Settings, Clock, Contacts and Calendar acknowledged
+the same zygote parent. All twelve app launches submitted frames.
+[MediaProvider](https://github.com/hahnlee/aim/issues/3128) faulted in
+`do_forget` in all three runs. [GMS UI](https://github.com/hahnlee/aim/issues/3129)
+aborted once.
+
+Service logs recorded 88, 88 and 89 native children and 13, 13 and 14
+fallbacks. Each `[native-fork] spawn` record identifies the first blocker.
+Per run, eight had live guest peers (three zygote, two vold, one artd,
+one traced_probes and one Calendar), two odsign forks held Binder files,
+and three were debuggerd's private thread and traced clones. One WebView
+fork still had host workers. The other five WebView children used fork.
+
+A joiner may wake before the last pthread exits. With no guest peers,
+the runtime rechecks surplus host threads for up to 10 ms before choosing
+spawn. A vfork parent waits on a private pipe until the child exits or
+successfully replaces its image. In-place exec releases the writer at
+the descriptor commit. All three dmesgd vfork calls used Darwin fork.
 
 Eligibility depends on live state. Multiple guest threads, active host
 modules, a cached PTY owner, open Binder or timer descriptors, POSIX

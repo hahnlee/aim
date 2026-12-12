@@ -1736,7 +1736,8 @@ fn become_child(h: Handover) -> String {
         return error;
     }
     drop(h);
-    if let Some((rd, _)) = vfork {
+    if let Some((rd, wr)) = vfork {
+        super::hold_vfork(wr);
         // SAFETY: the parent's end of its wait pipe, inherited.
         if let Err(error) = fdtab::close_fork_private(rd) {
             return format!("vfork reader close: errno {error}");

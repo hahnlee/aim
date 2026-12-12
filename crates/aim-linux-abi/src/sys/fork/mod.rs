@@ -188,6 +188,22 @@ pub fn clone3(ctx: &mut GuestContext, a: [u64; 6]) -> i64 {
     )
 }
 
+// Darwin closes this private writer on exec or exit. In-place exec
+// commits within the same host process and must release it explicitly.
+static VFORK_WRITER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn hold_vfork(fd: i32) {
+    VFORK_WRITER.store(fd, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn finish_vfork() -> Result<(), errno::Errno> {
+    let fd = VFORK_WRITER.swap(-1, std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        super::fdtab::close_fork_private(fd)?;
+    }
+    Ok(())
+}
+
 fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
     if r.flags & CLONE_NEWNS != 0 {
         if r.flags & CLONE_FS != 0 {
@@ -242,10 +258,16 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
         thread_of: own_files_thread.then(|| unsafe { libc::getpid() }),
     };
     #[cfg(feature = "native-fork")]
-    if native::eligible(r.flags, &setup) {
-        return native::fork(ctx, &setup).map_or_else(|e| e, i64::from);
-    }
-    let pid = match spawn::fork(ctx, &setup, runtime) {
+    let blocker = native::blocker(r.flags, &setup);
+    #[cfg(feature = "native-fork")]
+    let result = match blocker {
+        None => native::fork(ctx, &setup),
+        Some(_) => spawn::fork(ctx, &setup, runtime),
+    };
+    #[cfg(not(feature = "native-fork"))]
+    let result = spawn::fork(ctx, &setup, runtime);
+    let pid = match result {
+        Ok(0) => return 0,
         Ok(pid) => pid,
         Err(e) => {
             for fd in done.into_iter().filter(|&fd| fd >= 0) {
@@ -255,6 +277,14 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
             return e;
         }
     };
+    #[cfg(feature = "native-fork")]
+    if let Some(reason) = blocker.filter(|_| native::enabled()) {
+        crate::diag!(
+            "[native-fork] spawn pid={pid} parent={} reason={reason} flags={:#x}",
+            std::process::id(),
+            r.flags
+        );
+    }
     if own_files_thread {
         own_files_thread_started(pid, &r);
     }

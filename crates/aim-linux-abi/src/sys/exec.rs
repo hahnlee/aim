@@ -422,7 +422,9 @@ fn in_place(
             // or loading after the close.
             drop(mem_epoch);
             trace_stage("in-place.close-on-exec");
-            if let Err(error) = super::fs::close_on_exec() {
+            if let Err(error) =
+                super::fs::close_on_exec().and_then(|()| super::fork::finish_vfork())
+            {
                 crate::diag!("[linux-abi] exec descriptor close: errno {error}");
                 super::signal::die(SIGSEGV)
             }

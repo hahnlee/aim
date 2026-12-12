@@ -313,6 +313,7 @@ fn a_pipe_connects_parent_and_child() {
 
 #[test]
 fn vfork_execs_an_image_binary() {
+    check("vfork_wait");
     check("exec_image");
 }
 
@@ -997,10 +998,22 @@ fn native_fork_study() {
             && !String::from_utf8_lossy(&fallback.stderr).contains("[native-fork] ready")
     );
 
+    let joined = linux_run(root, &["--native-fork-study", PROGRAM, "fork_join"], |_| {});
+    let log = String::from_utf8_lossy(&joined.stderr);
+    assert!(
+        joined.status.success()
+            && String::from_utf8_lossy(&joined.stdout).contains("ok fork_join")
+            && log.matches("reason=guest-threads").count() == 1
+            && log.matches("[native-fork] ready pid=").count() == 1,
+        "{log}"
+    );
+
     for case in [
         "fork_wait",
         "fork_proc_pool",
         "fork_contention",
+        "vfork_wait",
+        "exec_image",
         "pipe_echo",
         "fork_new_code",
         "epoll_fork",

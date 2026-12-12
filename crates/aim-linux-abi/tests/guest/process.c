@@ -441,6 +441,33 @@ static void fork_contention(void) {
   puts("ok fork_contention");
 }
 
+static void* wait_for_join(void* arg) {
+  char byte;
+  return read(*(int*)arg, &byte, 1) == 1 ? NULL : arg;
+}
+
+static void fork_join(void) {
+  int pipefd[2];
+  CHECK(pipe(pipefd) == 0, "pipe");
+  pthread_t peer;
+  CHECK(pthread_create(&peer, NULL, wait_for_join, pipefd) == 0, "peer");
+  for (int i = 0; i < 2; ++i) {
+    if (i == 1) {
+      void* result;
+      CHECK(write(pipefd[1], "x", 1) == 1, "wake");
+      CHECK(pthread_join(peer, &result) == 0 && !result, "join");
+    }
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (!pid) _exit(0);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "wait");
+  }
+  close(pipefd[0]);
+  close(pipefd[1]);
+  puts("ok fork_join");
+}
+
 static void fork_wait(void) {
   // Leave an idle timer worker, then exercise timed waits on both sides.
   CHECK(usleep(1000) == 0, "sleep before fork");
@@ -519,6 +546,36 @@ static int run_capture(int use_vfork, const char* path, char* const argv[], char
   int st;
   CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
   return st;
+}
+
+// A successful in-place exec releases the parent before the new image
+// exits. A failed exec must leave it waiting for the child.
+static void vfork_wait(void) {
+  int p[2];
+  CHECK(pipe(p) == 0, "pipe");
+  char fd[24];
+  snprintf(fd, sizeof(fd), "%d", p[0]);
+  for (int exec = 0; exec <= 1; ++exec) {
+    pid_t pid = vfork();
+    CHECK(pid >= 0, "vfork");
+    if (!pid) {
+      char* args[] = {"vfork-reader", fd, NULL};
+      execve("/no-such-vfork-program", args, NULL);
+      struct pollfd f = {p[0], POLLIN, 0};
+      if (poll(&f, 1, 20) != 0) _exit(2);
+      if (!exec) _exit(0);
+      execve(self_path, args, NULL);
+      _exit(3);
+    }
+    CHECK(write(p[1], "x", 1) == 1, "wake child");
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "vfork status %#x", status);
+    char byte;
+    CHECK(read(p[0], &byte, 1) == 1, "drain");
+  }
+  close(p[0]);
+  close(p[1]);
+  puts("ok vfork_wait");
 }
 
 static void exec_image(void) {
@@ -2638,6 +2695,10 @@ int main(int argc, char** argv) {
   // An empty argv arrives as one empty argv[0].
   if (argc == 1 && argv[0][0] == 0) return 3;
   if (strcmp(argv[0], "exit") == 0) return 0;
+  if (strcmp(argv[0], "vfork-reader") == 0 && argc == 2) {
+    struct pollfd f = {atoi(argv[1]), POLLIN, 0};
+    return poll(&f, 1, 3000) == 1 && (f.revents & POLLIN) ? 0 : 4;
+  }
   if (strcmp(argv[0], "execstate") == 0 && argc == 3) return exec_state_child(argv);
   if (strcmp(argv[0], "ids") == 0) {
     struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
@@ -2672,9 +2733,11 @@ int main(int argc, char** argv) {
       {"default_sigchld_sigtimedwait", default_sigchld_sigtimedwait},
       {"clone_new_mount_namespace", clone_new_mount_namespace},
       {"fork_proc_pool", fork_proc_pool},
+      {"fork_join", fork_join},
       {"fork_contention", fork_contention},
       {"oom_score_adj", oom_score_adj}, {"fork_wait", fork_wait},     {"fork_new_code", fork_new_code},
       {"pipe_echo", pipe_echo},     {"mount_ns", mount_ns},
+      {"vfork_wait", vfork_wait},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},
       {"exec_script", exec_script}, {"exec_state", exec_state},
       {"waitid_variants", waitid_variants},
