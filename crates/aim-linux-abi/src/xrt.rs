@@ -115,11 +115,11 @@ pub(crate) fn fd_path(fd: i32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
 }
 
-fn is_elf_fd(fd: i32) -> bool {
+fn is_elf_fd(fd: i32) -> Option<bool> {
     let mut head = [0u8; 20];
     // SAFETY: reading into a local buffer.
     let n = unsafe { libc::pread(fd, head.as_mut_ptr().cast(), head.len(), 0) };
-    n == head.len() as isize && xlate::elf::is_aarch64_elf(&head)
+    (n == head.len() as isize).then(|| xlate::elf::is_aarch64_elf(&head))
 }
 
 /// Decide what an original at `host` (with stat `st`) maps as, from the
@@ -211,10 +211,13 @@ pub fn on_open(fd: i32, host: &CStr, guest: &str, host_flags: i32) {
     let s = match state(&st) {
         Some(s) => s,
         None => {
-            let s = match decide(Path::new(std::ffi::OsStr::from_bytes(host.to_bytes())), &st) {
-                Some(s) => s,
-                None if is_elf_fd(fd) => FileState::Uncached(None),
-                None => FileState::Other,
+            // Only AArch64 ELFs are indexed. A short or failed read
+            // still needs the index in case a translation is available.
+            let path = Path::new(std::ffi::OsStr::from_bytes(host.to_bytes()));
+            let s = match is_elf_fd(fd) {
+                Some(false) => FileState::Other,
+                Some(true) => decide(path, &st).unwrap_or(FileState::Uncached(None)),
+                None => decide(path, &st).unwrap_or(FileState::Other),
             };
             set_state(st, s.clone());
             s

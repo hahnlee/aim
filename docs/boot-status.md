@@ -703,10 +703,15 @@ guest-init --image <derived> --data <data> --run \
   stopping at each page boundary. In isolation, 1,000 `execve` calls
   with 128 short arguments and a missing executable took 8.4 ms (was
   74.4 ms). This measures argument handling and failed lookup only.
-  In a separate fresh boot the wait for `odsign.key.done` was 232 ms.
-  Generating the keystore key took 96 ms within that interval. With no
-  prior cache metadata, odsign ran odrefresh twice. On the following
-  boot the wait was 72 ms and odrefresh reported valid artifacts.
+  The single-image attachment check filters by backing path before
+  enumerating APFS media. Once an original file is open, a complete
+  non-AArch64-ELF header rules out a translation index lookup, including
+  during odrefresh. Across four fresh boots per build, median attachment
+  time went from 378 to 375 ms and the wait for `odsign.key.done` from
+  147 to 136 ms. This includes key creation and two odrefresh invocations
+  on fresh data. Key creation varied widely. In four repeat boots per
+  build, the same wait was 65 and 66 ms and boot completion took 2.685
+  and 2.689 s. Neither an overall speedup nor a CPU saving is established.
 - The device has no boot animation (`debug.sf.nobootanimation`);
   `--exclude bootanim` still works but is no longer needed.
 - The device is `aim` (`androidboot.hardware=aim`):
