@@ -27,6 +27,11 @@ def report(paths):
         ("draw_hd_us", "hd", 5, 1),
         ("draw_only_hd_us", "hd_only", 5, 1),
         ("fenced_hd_us", "fenced", 5, 1),
+        ("fence_wait_delete_us", "phases", 5, 1),
+        ("fence_draw_us", "phases", 6, 1),
+        ("fence_create_us", "phases", 7, 1),
+        ("fence_flush_us", "phases", 8, 1),
+        ("fence_drain_us", "phases", 9, 1),
         ("idle_finish_us", "idle_finish", 5, 1),
         ("window_us", "window", 3, 1),
         ("native_fence_us", "window", 4, 1),
@@ -40,6 +45,9 @@ def report(paths):
             if kind == "native" and row[1] == "0":
                 continue
             values[row[2]].append(float(row[column]) / scale)
+        # Older captures only timed the complete fenced loop.
+        if kind == "phases" and not any(values.values()):
+            continue
         count = {"native": 10, "sample": 8, "window": 8}.get(kind, 16) * len(paths)
         if any(len(v) != count for v in values.values()):
             raise ValueError(f"incomplete measurements for {label}")

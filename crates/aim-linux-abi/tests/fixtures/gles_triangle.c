@@ -188,16 +188,29 @@ static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint
     // Bound outstanding work without waiting for the newest frame each time.
     enum { depth = 3 };
     GLsync pending[depth] = {0};
+    double wait = 0, issue = 0, create = 0, flush = 0;
     t = now_ns();
     for (int i = 0; i < 100; i++) {
+        double start = now_ns();
         if (i >= depth) wait_frame(pending[i % depth]);
+        double ready = now_ns();
         draw_frame(program, i & 1, 0, !(i & 1), WIDTH, HEIGHT);
+        double drawn = now_ns();
         pending[i % depth] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         CHECK(pending[i % depth], "frame fence %d", i);
+        double created = now_ns();
         glFlush();
+        flush += now_ns() - created;
+        wait += ready - start;
+        issue += drawn - ready;
+        create += created - drawn;
     }
+    double drain = now_ns();
     for (int i = 100 - depth; i < 100; i++) wait_frame(pending[i % depth]);
-    printf("fenced %d %.2f\n", inited, (now_ns() - t) / 1e5);
+    double end = now_ns();
+    printf("fenced %d %.2f\n", inited, (end - t) / 1e5);
+    printf("phases %d %.3f %.3f %.3f %.3f %.3f\n", inited, wait / 1e5, issue / 1e5,
+           create / 1e5, flush / 1e5, (end - drain) / 1e5);
     glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     CHECK(glGetError() == GL_NO_ERROR && pixels[0] == 255 && pixels[2] == 0 &&
           pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "fenced pixels");

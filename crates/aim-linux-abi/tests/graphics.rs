@@ -503,6 +503,7 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
                     || s.starts_with("hd ")
                     || s.starts_with("hd_only ")
                     || s.starts_with("idle_finish ")
+                    || s.starts_with("phases ")
                     || s.starts_with("fenced ")
             }) {
                 eprintln!("frame {pair} {name} {line}");

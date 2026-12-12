@@ -262,3 +262,11 @@ the daemon. Allowing three frames in flight took 47.16 and 52.19 µs per
 frame, including the final drain. This measures throughput. An application's
 `glFinish` still waits for completion. Without new work a finish took
 0.016 and 2.837 µs respectively.
+
+The fenced loop also reports time spent waiting for and deleting the
+oldest fence, issuing draws, creating a fence, flushing, and draining the
+last three frames. Each phase is divided by all 100 frames. The total
+includes clock reads. Compare totals directly since phase medians need
+not add up. On the proxy, fence creation submits queued draws and the
+wait can include an earlier flush. These are caller-visible costs, not
+isolated GPU or socket times.
