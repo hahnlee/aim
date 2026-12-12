@@ -880,6 +880,7 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     use std::os::fd::FromRawFd;
     install_storage_registrar().map_err(|_| crate::errno::EIO)?;
     let mut kind = None;
+    let mut is_socket = false;
     let mut socket_allowed = false;
     let mut fuse = None;
     let descriptor = aim_storage::private_fd::PrivateFd::allocate(|| {
@@ -890,7 +891,9 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         if unsafe { libc::fstat(fd, &mut stat) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        match stat.st_mode & libc::S_IFMT {
+        let ty = stat.st_mode & libc::S_IFMT;
+        is_socket = ty == libc::S_IFSOCK;
+        match ty {
             libc::S_IFSOCK => super::net::adopt(fd),
             libc::S_IFDIR => {
                 super::dir::adopt_directory(fd).map_err(std::io::Error::from_raw_os_error)?
@@ -899,10 +902,10 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         }
         kind = get(fd);
         fuse = super::fuse_client::get(fd);
-        socket_allowed = stat.st_mode & libc::S_IFMT == libc::S_IFSOCK
+        socket_allowed = is_socket
             && matches!(kind, None | Some(Kind::Sock(_)))
             && !super::fuse_device::is_device(fd)
-            && super::fuse_client::get(fd).is_none();
+            && fuse.is_none();
         // Straight into the hidden range, so that hiding moves nothing.
         let held = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, hidden_base()) };
         if held < 0 {
@@ -915,7 +918,8 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         use std::os::fd::AsRawFd;
         if let Some(file) = &fuse {
             super::fuse_client::install_private_alias(descriptor.as_raw_fd(), file.clone())?;
-        } else {
+        } else if is_socket {
+            // Only a socket can carry an inherited FUSE marker (SO_LINGER).
             if let Some(error) = super::fuse_client::inherited_error(descriptor.as_raw_fd()) {
                 return Err(error);
             }
@@ -1928,6 +1932,11 @@ static HIDDEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// Move a descriptor the layer keeps for itself (an eventfd's peer end)
 /// high up, out of the guest's way, and leave it out of `/proc/self/fd`.
 pub fn hide(fd: i32) -> i32 {
+    // Pins already above every possible base need no second getdtablesize.
+    if fd >= OPEN_MAX * 3 / 4 {
+        keep_hidden(fd);
+        return fd;
+    }
     let base = hidden_base();
     // SAFETY: duplicating our own fd, then closing the original.
     let high = if fd >= base {
@@ -1941,8 +1950,7 @@ pub fn hide(fd: i32) -> i32 {
     } else {
         fd
     };
-    HIDDEN.lock().unwrap().push(fd);
-    set_slow(fd, true);
+    keep_hidden(fd);
     fd
 }
 
@@ -2426,6 +2434,10 @@ mod tests {
         let kq = unsafe { libc::kqueue() };
         let fd = hide(kq);
         assert!(fd >= hidden_base() && fd < 10240, "{fd}");
+        // A pin arrives already duplicated high. Rehiding preserves its slot.
+        unhide(fd);
+        assert_eq!(hide(fd), fd);
+        assert!(is_hidden(fd));
         // SAFETY: a file action list of our own, destroyed here.
         let r = unsafe {
             let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
@@ -2626,6 +2638,7 @@ mod publication_tests {
         let duplicate = super::super::fs::dup([extra as u64, 0, 0, 0, 0, 0]);
         assert!(duplicate >= 0 && visible(duplicate as i32));
         let pin = pin_guest(extra).unwrap();
+        assert!(!pin.socket_allowed());
         assert!(is_hidden(pin.descriptor().as_raw_fd()));
         assert!(!visible(pin.descriptor().as_raw_fd()));
         assert_eq!(super::super::fs::close([extra as u64, 0, 0, 0, 0, 0]), 0);

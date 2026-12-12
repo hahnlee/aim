@@ -248,7 +248,7 @@ impl Ioctl {
     }
     pub fn encode(&self) -> Vec<u8> {
         let segments: usize = self.segments.iter().map(|(_, b)| 12 + b.len()).sum();
-        let fds = 4 * (self.fds.len() + self.reserved.len());
+        let fds = 8 * self.fds.len() + 4 * self.reserved.len();
         let mut w = Writer::with_capacity(28 + self.arg.len() + segments + fds);
         w.u32(IOCTL_VERSION).u32(self.cmd).bytes(&self.arg);
         w.u32(self.segments.len() as u32);
@@ -351,8 +351,9 @@ impl IoctlReply {
     }
     pub fn encode(&self) -> Vec<u8> {
         let writes: usize = self.writes.iter().map(|(_, b)| 12 + b.len()).sum();
-        let fds = 4 * (self.installs.len() + self.closes.len());
-        let mut w = Writer::with_capacity(28 + self.arg.len() + writes + fds);
+        let fds = 8 * self.installs.len() + 4 * self.closes.len();
+        let deliveries = 16 * self.deliveries.len();
+        let mut w = Writer::with_capacity(36 + self.arg.len() + writes + fds + deliveries);
         w.u32(IOCTL_VERSION).i32(self.status).bytes(&self.arg);
         w.u32(self.writes.len() as u32);
         for (addr, bytes) in &self.writes {

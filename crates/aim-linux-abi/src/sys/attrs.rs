@@ -557,7 +557,7 @@ thread_local! {
     static HELD_INODE_LOCKS: std::cell::RefCell<Vec<(i32,u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn host_stat(host: Host) -> Result<libc::stat, crate::errno::Errno> {
+pub(super) fn host_stat(host: Host) -> Result<libc::stat, crate::errno::Errno> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let result = unsafe {
         match host {

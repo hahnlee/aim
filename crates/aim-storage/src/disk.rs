@@ -180,9 +180,20 @@ fn run_output_until(command: &mut Command, deadline: Instant) -> Result<Output, 
 /// detaches, succeeds with some attached images or their devices left out
 /// (#653).
 pub fn attached() -> Result<Vec<Attached>, String> {
-    let mounts = mounts()?;
+    inventory(None)
+}
+
+fn inventory(filter: Option<&Path>) -> Result<Vec<Attached>, String> {
+    let mut mounted = None;
     let mut out = Vec::new();
     for device in registry::Object::matching(c"AppleDiskImageDevice")? {
+        // Avoid walking unrelated APFS containers when checking one image.
+        let Some(image) = device.path(c"DiskImageURL") else {
+            continue;
+        };
+        if filter.is_some_and(|path| path != image) {
+            continue;
+        }
         let mut media = Vec::new();
         device.media(&mut media);
         let Some((first, writable)) = media.first().map(|(d, w)| (d.clone(), *w)) else {
@@ -190,8 +201,9 @@ pub fn attached() -> Result<Vec<Attached>, String> {
             continue;
         };
         let devices: Vec<String> = media.into_iter().map(|(d, _)| d).collect();
-        let Some(image) = device.path(c"DiskImageURL") else {
-            continue;
+        let mounts = match &mounted {
+            Some(mounts) => mounts,
+            None => mounted.insert(mounts()?),
         };
         out.push(Attached {
             image,
@@ -246,10 +258,7 @@ fn mounts() -> Result<Vec<(String, PathBuf)>, String> {
 /// The attachments of `image` (its real path).
 pub fn attachments_of(image: &Path) -> Result<Vec<Attached>, String> {
     let image = std::fs::canonicalize(image).map_err(|e| format!("{}: {e}", image.display()))?;
-    Ok(attached()?
-        .into_iter()
-        .filter(|a| a.image == image)
-        .collect())
+    inventory(Some(&image))
 }
 
 /// How to attach an image.

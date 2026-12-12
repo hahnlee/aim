@@ -973,29 +973,27 @@ fn gather_writes(bwr: &WriteRead, mem: &mut dyn UserMemory, io: &mut Ioctl) {
     io.segments.push((start, stream));
 }
 
-fn read_segment(mem: &mut dyn UserMemory, addr: u64, len: u64, io: &mut Ioctl) -> Option<Vec<u8>> {
+fn read_segment(mem: &mut dyn UserMemory, addr: u64, len: u64) -> Option<Vec<u8>> {
     if len == 0 || len > MAX_MAPPING as u64 {
         return None;
     }
-    let bytes = mem.read(addr, len as usize).ok()?;
-    io.segments.push((addr, bytes.clone()));
-    Some(bytes)
+    mem.read(addr, len as usize).ok()
 }
 
 /// A transaction's data and offsets, its scatter-gather buffers, and the
 /// fds of its FD and FDA objects.
 fn gather_transaction(tr: &TransactionData, sg: bool, mem: &mut dyn UserMemory, io: &mut Ioctl) {
-    let data = read_segment(mem, tr.buffer, tr.data_size, io).unwrap_or_default();
-    let offsets = read_segment(mem, tr.offsets, tr.offsets_size, io).unwrap_or_default();
+    let data = read_segment(mem, tr.buffer, tr.data_size);
+    let offsets = read_segment(mem, tr.offsets, tr.offsets_size);
     let mut buffers: Vec<Option<(u64, Vec<u8>)>> = Vec::new();
     let add_fd = |fd: u32, io: &mut Ioctl| {
         if !io.fds.contains(&fd) {
             io.fds.push(fd);
         }
     };
-    for chunk in offsets.chunks_exact(8) {
+    for chunk in offsets.as_deref().unwrap_or_default().chunks_exact(8) {
         let off = u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
-        let object = |len: usize| data.get(off..off.checked_add(len)?);
+        let object = |len: usize| data.as_ref()?.get(off..off.checked_add(len)?);
         let mut buffer = None;
         match object(4).map(|k| u32::from_le_bytes(k.try_into().unwrap())) {
             Some(BINDER_TYPE_FD) => {
@@ -1006,7 +1004,7 @@ fn gather_transaction(tr: &TransactionData, sg: bool, mem: &mut dyn UserMemory, 
             Some(BINDER_TYPE_PTR) if sg => {
                 if let Some(o) = object(BUFFER_OBJECT_SIZE) {
                     let bp = BufferObject::decode(o);
-                    buffer = read_segment(mem, bp.buffer, bp.length, io).map(|b| (bp.buffer, b));
+                    buffer = read_segment(mem, bp.buffer, bp.length).map(|b| (bp.buffer, b));
                 }
             }
             Some(BINDER_TYPE_FDA) if sg => {
@@ -1024,13 +1022,87 @@ fn gather_transaction(tr: &TransactionData, sg: bool, mem: &mut dyn UserMemory, 
             }
             _ => {}
         }
-        buffers.push(buffer);
+        if sg {
+            buffers.push(buffer);
+        }
     }
+    // Move the original snapshots into wire order after the last FDA
+    // object has had a chance to reference an earlier buffer.
+    if let Some(data) = data {
+        io.segments.push((tr.buffer, data));
+    }
+    if let Some(offsets) = offsets {
+        io.segments.push((tr.offsets, offsets));
+    }
+    io.segments.extend(buffers.into_iter().flatten());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_transaction_moves_snapshots_in_wire_order() {
+        struct Memory(HashMap<u64, Vec<u8>>);
+        impl UserMemory for Memory {
+            fn read(&mut self, address: u64, len: usize) -> Result<Vec<u8>, Errno> {
+                let bytes = self.0.remove(&address).unwrap();
+                assert_eq!(bytes.len(), len);
+                Ok(bytes)
+            }
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Errno> {
+                unreachable!()
+            }
+        }
+
+        let mut data = FlatBinderObject {
+            kind: BINDER_TYPE_FD,
+            binder: 7,
+            ..Default::default()
+        }
+        .encode()
+        .to_vec();
+        let mut offsets = Writer::default();
+        offsets.u64(0).u64(data.len() as u64);
+        let ptr = BufferObject {
+            buffer: 0x3000,
+            length: 8,
+            ..Default::default()
+        };
+        data.extend(ptr.encode());
+        offsets.u64(data.len() as u64);
+        let array = FdArrayObject {
+            num_fds: 2,
+            parent: 1,
+            parent_offset: 0,
+        };
+        data.extend(array.encode());
+        let tr = TransactionData {
+            buffer: 0x1000,
+            data_size: data.len() as u64,
+            offsets: 0x2000,
+            offsets_size: offsets.0.len() as u64,
+            ..Default::default()
+        };
+        let mut parent = Writer::default();
+        parent.u32(7).u32(9);
+        let parts = [
+            (tr.buffer, data),
+            (tr.offsets, offsets.0),
+            (ptr.buffer, parent.0),
+        ];
+        let original = parts
+            .each_ref()
+            .map(|(addr, bytes)| (*addr, bytes.as_ptr()));
+        let mut mem = Memory(HashMap::from(parts));
+        let mut io = Ioctl::default();
+        gather_transaction(&tr, true, &mut mem, &mut io);
+        assert_eq!(io.fds, [7, 9]);
+        assert_eq!(io.segments.len(), original.len());
+        for ((addr, bytes), expected) in io.segments.iter().zip(original) {
+            assert_eq!((*addr, bytes.as_ptr()), expected);
+        }
+    }
 
     fn is_socket(fd: i32) -> bool {
         // SAFETY: fstat into a local buffer.

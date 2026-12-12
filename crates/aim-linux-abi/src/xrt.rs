@@ -115,11 +115,11 @@ pub(crate) fn fd_path(fd: i32) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
 }
 
-fn is_elf_fd(fd: i32) -> bool {
+fn is_elf_fd(fd: i32) -> Option<bool> {
     let mut head = [0u8; 20];
     // SAFETY: reading into a local buffer.
     let n = unsafe { libc::pread(fd, head.as_mut_ptr().cast(), head.len(), 0) };
-    n == head.len() as isize && xlate::elf::is_aarch64_elf(&head)
+    (n == head.len() as isize).then(|| xlate::elf::is_aarch64_elf(&head))
 }
 
 /// Decide what an original at `host` (with stat `st`) maps as, from the
@@ -160,21 +160,33 @@ fn open_published(path: &Path, guest: &str, cloexec: i32) -> Option<i32> {
 /// index, is opened as the translated file right away. That is one host
 /// open, and the original's contents (in a compressed image, a
 /// decompression) are never read. None: the caller opens `host` and calls
-/// [`on_open`].
-pub fn open_translated(host: &CStr, guest: &str, host_flags: i32) -> Option<i32> {
+/// [`on_open`]. `known` is the unmodified host stat from walking a
+/// read-only image path, never the guest's emulated attributes.
+pub(crate) fn open_translated(
+    host: &CStr,
+    guest: &str,
+    host_flags: i32,
+    known: Option<&libc::stat>,
+) -> Option<i32> {
     let other = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_TRUNC;
     if host_flags & libc::O_ACCMODE != libc::O_RDONLY || host_flags & other != 0 {
         return None;
     }
-    // SAFETY: stat into a local buffer.
-    let mut raw: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(host.as_ptr(), &mut raw) } != 0
-        || raw.st_mode & libc::S_IFMT != libc::S_IFREG
-        || raw.st_size < 64
-    {
+    let mut buf;
+    let raw = if let Some(st) = known {
+        st
+    } else {
+        // SAFETY: stat into a local buffer.
+        buf = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(host.as_ptr(), &mut buf) } != 0 {
+            return None;
+        }
+        &buf
+    };
+    if raw.st_mode & libc::S_IFMT != libc::S_IFREG || raw.st_size < 64 {
         return None;
     }
-    let st = FileStat::from_libc(&raw);
+    let st = FileStat::from_libc(raw);
     let s = match state(&st) {
         Some(s) => s,
         None => {
@@ -211,10 +223,13 @@ pub fn on_open(fd: i32, host: &CStr, guest: &str, host_flags: i32) {
     let s = match state(&st) {
         Some(s) => s,
         None => {
-            let s = match decide(Path::new(std::ffi::OsStr::from_bytes(host.to_bytes())), &st) {
-                Some(s) => s,
-                None if is_elf_fd(fd) => FileState::Uncached(None),
-                None => FileState::Other,
+            // Only AArch64 ELFs are indexed. A short or failed read
+            // still needs the index in case a translation is available.
+            let path = Path::new(std::ffi::OsStr::from_bytes(host.to_bytes()));
+            let s = match is_elf_fd(fd) {
+                Some(false) => FileState::Other,
+                Some(true) => decide(path, &st).unwrap_or(FileState::Uncached(None)),
+                None => decide(path, &st).unwrap_or(FileState::Other),
             };
             set_state(st, s.clone());
             s
