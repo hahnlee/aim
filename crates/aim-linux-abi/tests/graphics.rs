@@ -446,6 +446,7 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
         eprintln!("{name} {stdout} {}", String::from_utf8_lossy(&out.stderr));
         assert!(
             out.status.success()
+                && stdout.contains("ok mapped vertices, indexed draw and padded texture rows")
                 && stdout.contains("ok concurrent EGL")
                 && stdout.contains("ok ordered window fence")
         );

@@ -6,6 +6,7 @@ use std::{
     sync::Mutex,
     thread::{self, ThreadId},
 };
+mod render;
 mod wire;
 use aim_host_gpu::renderer;
 use aim_hostcall::gpu::{FN_PRESENT, ImportBuffer, Present};
@@ -32,6 +33,11 @@ unsafe extern "C" {
     fn eglGetPlatformDisplay(platform: u32, native: H, attrs: *const isize) -> H;
     fn eglInitialize(d: H, major: *mut u32, minor: *mut u32) -> u32;
     fn eglChooseConfig(d: H, a: *const u32, c: *mut H, n: u32, count: *mut u32) -> u32;
+    fn eglGetConfigs(d: H, configs: *mut H, size: u32, n: *mut u32) -> u32;
+    fn eglQuerySurface(d: H, s: H, k: u32, p: *mut u32) -> u32;
+    fn eglQueryContext(d: H, c: H, k: u32, p: *mut u32) -> u32;
+    fn eglSurfaceAttrib(d: H, s: H, k: u32, v: u32) -> u32;
+    fn glGetStringi(k: u32, i: u32) -> *const c_char;
     fn eglGetConfigAttrib(d: H, c: H, k: u32, v: *mut u32) -> u32;
     fn eglCreateContext(d: H, c: H, share: H, a: *const u32) -> H;
     fn eglCreatePbufferSurface(d: H, c: H, a: *const u32) -> H;
@@ -166,6 +172,7 @@ impl Objects {
 }
 #[derive(Default)]
 struct Session {
+    presents: u64,
     d: H,
     images: Objects,
     contexts: Objects,
@@ -280,7 +287,7 @@ impl Input {
         }
     }
     fn bytes(&mut self, n: usize) -> io::Result<Vec<u8>> {
-        assert!(n <= 1 << 20);
+        assert!(n <= LIMIT);
         let mut b = vec![0; n];
         self.0.read_exact(&mut b)?;
         Ok(b)
@@ -337,24 +344,23 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                     let ok = eglInitialize(d!(), &mut a, &mut b);
                     reply!(ok, a, b)
                 }
-                CHOOSE_CONFIG => {
+                CHOOSE_CONFIG | CONFIGS => {
                     let d = d!();
                     let size = w!();
                     assert!(size <= 4096);
-                    let a = r.attrs()?;
+                    let a = if op[0] == CONFIGS { vec![] } else { r.attrs()? };
                     let mut c = vec![0; size as usize];
                     let mut n = 0;
-                    let ok = eglChooseConfig(
-                        d,
-                        a.as_ptr(),
-                        if size == 0 {
-                            std::ptr::null_mut()
-                        } else {
-                            c.as_mut_ptr()
-                        },
-                        size,
-                        &mut n,
-                    );
+                    let p = if size == 0 {
+                        std::ptr::null_mut()
+                    } else {
+                        c.as_mut_ptr()
+                    };
+                    let ok = if op[0] == CONFIGS {
+                        eglGetConfigs(d, p, size, &mut n)
+                    } else {
+                        eglChooseConfig(d, a.as_ptr(), p, size, &mut n)
+                    };
                     let mut v = vec![ok, n];
                     if ok != 0 {
                         let mut s = session.lock().unwrap();
@@ -409,9 +415,28 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                     }
                     reply!(ok)
                 }
-                QUERY_STRING | GL_STRING => {
+                QUERY_SURFACE | QUERY_CONTEXT | SURFACE_ATTRIB => {
+                    let (d, id, k) = (d!(), w!(), w!());
+                    let mut value = 0;
+                    let arg = if op[0] == SURFACE_ATTRIB { w!() } else { 0 };
+                    let s = session.lock().unwrap();
+                    match op[0] {
+                        QUERY_SURFACE => {
+                            let ok = eglQuerySurface(d, s.surfaces.get(id), k, &mut value);
+                            reply!(ok, value)
+                        }
+                        QUERY_CONTEXT => {
+                            let ok = eglQueryContext(d, s.contexts.get(id), k, &mut value);
+                            reply!(ok, value)
+                        }
+                        _ => reply!(eglSurfaceAttrib(d, s.surfaces.get(id), k, arg)),
+                    }
+                }
+                QUERY_STRING | GL_STRING | STRING_I => {
                     let p = if op[0] == QUERY_STRING {
                         eglQueryString(d!(), w!())
+                    } else if op[0] == STRING_I {
+                        glGetStringi(w!(), w!())
                     } else {
                         glGetString(w!())
                     };
@@ -457,7 +482,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                 CLEAR => glClear(w!()),
                 ENABLE_ARRAY => {
                     let i = w!();
-                    assert_eq!(i, 0);
+
                     glEnableVertexAttribArray(i)
                 }
                 CLEAR_COLOR => glClearColor(
@@ -565,6 +590,9 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                             (&raw mut p) as u64,
                             size_of::<Present>() as u64,
                         );
+                        if status == 0 {
+                            session.lock().unwrap().presents += 1;
+                        }
                         (status == 0).then(|| OwnedFd::from_raw_fd(p.fence))
                     };
                     descriptor::send(&out, file.as_ref().map(AsRawFd::as_raw_fd))?;
@@ -616,7 +644,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                         return Err(io::Error::other("mapping acknowledgement"));
                     }
                 }
-                _ => return Err(io::Error::other("unknown GPU command")),
+                _ => render::execute(op[0], &mut r, &mut out, session)?,
             }
         }
         if r.0.read(&mut op)? == 0 {
@@ -632,6 +660,21 @@ fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
     if first != [SESSION] {
         // The native process-start control uses a single preconnected stream.
         return serve(control, first, &session);
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut size = size_of_val(&pid) as libc::socklen_t;
+    // SAFETY: LOCAL_PEERPID fills one pid_t on a connected control socket.
+    if unsafe {
+        libc::getsockopt(
+            control.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut size,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     control.set_read_timeout(None)?;
     control.write_all(&[SESSION])?;
@@ -658,6 +701,10 @@ fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
         }
         for worker in workers {
             worker.join().unwrap()?;
+        }
+        let presents = session.lock().unwrap().presents;
+        if presents != 0 {
+            eprintln!("GPU session pid={pid} presents={presents}");
         }
         Ok(())
     })

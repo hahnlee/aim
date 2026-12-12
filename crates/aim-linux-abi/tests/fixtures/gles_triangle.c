@@ -728,6 +728,57 @@ static void surface_control_buffers(EGLDisplay dpy, EGLConfig config, EGLContext
     printf("ok SurfaceControl-style handoff: 240 frames, 3 buffers, acquire/release fences, all pixels\n");
 }
 
+// Skia uses buffer offsets for vertex and index data and padded texture rows.
+static void buffered_frame(void) {
+    GLuint buffers[2], tex, fbo;
+    const float triangle[] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
+    const uint16_t elements[] = {0xffff, 0, 1, 2};
+    glGenBuffers(2, buffers);
+    glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+    glBufferData(GL_ARRAY_BUFFER, 8 + sizeof(triangle), NULL, GL_DYNAMIC_DRAW);
+    void* p = glMapBufferRange(GL_ARRAY_BUFFER, 8, sizeof(triangle),
+                               GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+    CHECK(p, "map vertices");
+    memcpy(p, triangle, sizeof(triangle));
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER), "unmap vertices");
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void*)8);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(elements), NULL, GL_STATIC_DRAW);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(elements), elements);
+    p = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(elements), GL_MAP_READ_BIT);
+    CHECK(p && !memcmp(p, elements, sizeof(elements)), "index readback");
+    CHECK(glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER), "unmap indices");
+
+    uint8_t rows[H][W + 1][4] = {0};
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) rows[y][x][2] = rows[y][x][3] = 255;
+    }
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, W + 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "texture target");
+    glDrawRangeElements(GL_TRIANGLES, 0, 2, 3, GL_UNSIGNED_SHORT, (const void*)2);
+    uint8_t pixels[W * H * 4];
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0x0000ffff, "buffered draw");
+    for (int y = 0; y < H; ++y) {
+        CHECK(at(pixels, W * 4, 0, y) == 0x0000ffff, "texture row %d", y);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(2, buffers);
+    CHECK(glGetError() == GL_NO_ERROR, "buffered GL error");
+    printf("ok mapped vertices, indexed draw and padded texture rows\n");
+}
+
 static void window_frames(EGLDisplay, EGLContext, EGLSurface, GLuint, int);
 
 // One display, two concurrent render threads sharing a program. Each has
@@ -1013,6 +1064,7 @@ int main(int argc, char** argv) {
     printf("ok pbuffer clear + triangle\n");
 
     if (argc > 1 && strcmp(argv[1], "threads") == 0) {
+        buffered_frame();
         thread_handoff(dpy, config, ctx, pbuffer, prog);
         CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
         CHECK(eglDestroySurface(dpy, pbuffer) && eglDestroyContext(dpy, ctx), "release EGL");

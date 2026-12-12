@@ -19,6 +19,9 @@ and [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
+The isolated [GPU daemon study](../tools/gpu-study/README.md#settings-through-the-daemon)
+also booted and rendered Settings through Skia OpenGL. Boot defaults are unchanged.
+
 ## How to reproduce
 
 After [building AIM](build.md), run `cargo aim boot` for a device window

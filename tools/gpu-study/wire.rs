@@ -53,3 +53,111 @@ pub const DISABLE: u8 = 49;
 pub const SCISSOR: u8 = 50;
 pub const SESSION: u8 = 51;
 pub const RELEASE_THREAD: u8 = 52;
+pub const COMMAND: u8 = 53;
+pub const CONFIGS: u8 = 54;
+pub const QUERY_CONTEXT: u8 = 55;
+pub const QUERY_SURFACE: u8 = 56;
+pub const SURFACE_ATTRIB: u8 = 57;
+pub const IMAGE_TEXTURE: u8 = 58;
+pub const OBJECTS: u8 = 59;
+pub const DELETE: u8 = 60;
+pub const GET_STATE: u8 = 61;
+pub const PRECISION: u8 = 62;
+pub const INTERNAL_FORMAT: u8 = 63;
+pub const ATTACHED: u8 = 64;
+pub const PROGRAM_BINARY: u8 = 65;
+pub const LOAD_BINARY: u8 = 66;
+pub const NAME: u8 = 67;
+pub const LABEL: u8 = 68;
+pub const UNIFORM: u8 = 69;
+pub const BUFFER_DATA: u8 = 70;
+pub const BUFFER_SUB: u8 = 71;
+pub const MAP: u8 = 72;
+pub const UNMAP: u8 = 73;
+pub const ATTRIBUTE: u8 = 74;
+pub const DRAW_BUFFER: u8 = 75;
+pub const TEX_UPLOAD: u8 = 76;
+pub const STATUS: u8 = 77;
+pub const IS_TEXTURE: u8 = 78;
+pub const STRING_I: u8 = 79;
+pub const BIND_BUFFER: u8 = 80;
+pub const PIXEL_STORE: u8 = 81;
+pub const LIMIT: usize = 64 << 20;
+macro_rules! commands {
+    ($($name:ident($($a:ident: $t:ty),*) $(requires $binding:literal)?;)*) => {
+        #[allow(non_camel_case_types)]
+        #[repr(u32)]
+        pub enum Command { $($name,)* }
+    }
+}
+include!("calls.rs");
+
+pub trait Word: Sized {
+    fn encode(self) -> u32;
+    fn decode(word: u32) -> Self;
+}
+macro_rules! integer {
+    ($($t:ty),*) => {$(impl Word for $t {
+        fn encode(self)->u32 { self as u32 }
+        fn decode(word:u32)->Self { word as Self }
+    })*}
+}
+integer!(u32, i32, u8);
+impl Word for usize {
+    fn encode(self) -> u32 {
+        self.try_into().unwrap()
+    }
+    fn decode(word: u32) -> Self {
+        word as usize
+    }
+}
+impl Word for f32 {
+    fn encode(self) -> u32 {
+        self.to_bits()
+    }
+    fn decode(word: u32) -> Self {
+        Self::from_bits(word)
+    }
+}
+
+pub fn upload_size(w: u32, h: u32, format: u32, ty: u32, row: usize, align: usize) -> usize {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let channels = match format {
+        0x1903 | 0x1906 | 0x1909 => 1,
+        0x8227 | 0x190a => 2,
+        0x1907 => 3,
+        0x1908 | 0x80e1 => 4,
+        _ => panic!("unsupported texture format {format:x}"),
+    };
+    let bpp = match ty {
+        0x1401 => channels,
+        0x140b => 2 * channels,
+        0x1406 => 4 * channels,
+        0x8363 | 0x8033 | 0x8034 => 2,
+        0x8368 => 4,
+        _ => panic!("unsupported texture type {ty:x}"),
+    };
+    let row = if row == 0 { w as usize } else { row };
+    let align = if align == 0 { 4 } else { align };
+    assert!(
+        matches!(align, 1 | 2 | 4 | 8) && row <= LIMIT && w <= LIMIT as u32 && h <= LIMIT as u32
+    );
+    let n = (row * bpp).next_multiple_of(align) * (h as usize - 1) + w as usize * bpp;
+    assert!(n <= LIMIT);
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_does_not_read_padding_after_the_last_row() {
+        assert_eq!(upload_size(3, 2, 0x1907, 0x1401, 0, 4), 12 + 9);
+        assert_eq!(upload_size(2, 3, 0x1908, 0x1401, 5, 8), 48 + 8);
+        assert_eq!(upload_size(0, 3, 0x1908, 0x1401, 5, 8), 0);
+        assert_eq!(upload_size(4, 1, 0x1907, 0x8363, 0, 4), 8);
+    }
+}

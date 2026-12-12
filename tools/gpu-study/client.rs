@@ -4,10 +4,8 @@
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
+mod proxy;
 mod wire;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -29,18 +27,19 @@ struct DlInfo {
 unsafe extern "C" {
     fn dladdr(p: *const c_void, info: *mut DlInfo) -> i32;
 }
+type Context = Arc<Mutex<proxy::State>>;
 struct Link {
     socket: UnixStream,
     queued: Vec<u8>,
-    vertex: Option<Arc<AtomicUsize>>,
+    context: Option<Context>,
     pixels: Option<shared::Mapping>,
 }
 
 // Client-side arrays are context state, even when a different thread
 // makes the context current. Never send a client pointer to the renderer.
-fn vertices() -> &'static Mutex<HashMap<H, Arc<AtomicUsize>>> {
-    static ARRAYS: OnceLock<Mutex<HashMap<H, Arc<AtomicUsize>>>> = OnceLock::new();
-    ARRAYS.get_or_init(Default::default)
+fn contexts() -> &'static Mutex<HashMap<H, Context>> {
+    static CONTEXTS: OnceLock<Mutex<HashMap<H, Context>>> = OnceLock::new();
+    CONTEXTS.get_or_init(Default::default)
 }
 
 fn connect() -> Link {
@@ -69,7 +68,7 @@ fn connect() -> Link {
     Link {
         socket,
         queued: vec![],
-        vertex: None,
+        context: None,
         pixels: None,
     }
 }
@@ -229,7 +228,7 @@ unsafe extern "C" fn eglCreateContext(d: H, c: H, share: H, a: *const i32) -> H 
         l.submit_words(&unsafe { attrs(a) });
         let ctx = l.word() as H;
         if ctx != 0 {
-            vertices().lock().unwrap().insert(ctx, Arc::default());
+            contexts().lock().unwrap().insert(ctx, Arc::default());
         }
         ctx
     })
@@ -254,7 +253,7 @@ extern "C" fn eglDestroyContext(d: H, context: H) -> u32 {
 extern "C" fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32 {
     let ok = ask(MAKE_CURRENT, &[d as u32, a as u32, b as u32, c as u32]);
     if ok != 0 {
-        with_link(|l| l.vertex = vertices().lock().unwrap().get(&c).cloned());
+        with_link(|l| l.context = contexts().lock().unwrap().get(&c).cloned());
         CURRENT.set(c);
     }
     ok
@@ -264,7 +263,7 @@ extern "C" fn eglReleaseThread() -> u32 {
     let ok = ask(RELEASE_THREAD, &[]);
     if ok != 0 {
         CURRENT.set(0);
-        with_link(|l| l.vertex = None);
+        with_link(|l| l.context = None);
     }
     ok
 }
@@ -360,18 +359,37 @@ extern "C" fn glVertexAttribPointer(
     stride: i32,
     p: *const c_void,
 ) {
-    assert_eq!((i, n, k, norm, stride), (0, 2, 0x1406, 0, 0));
     with_link(|l| {
-        l.vertex
-            .as_ref()
-            .unwrap()
-            .store(p as usize, Ordering::Release)
-    });
+        if l.state().array != 0 {
+            if i == 0 {
+                l.state().vertex = 0
+            }
+            l.submit(
+                ATTRIBUTE,
+                &[
+                    i,
+                    n as u32,
+                    k,
+                    norm as u32,
+                    stride as u32,
+                    (p as usize).encode(),
+                ],
+                &[],
+            );
+        } else {
+            assert_eq!((i, n, k, norm, stride), (0, 2, 0x1406, 0, 0));
+            l.state().vertex = p as usize;
+        }
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn glDrawArrays(mode: u32, first: i32, n: i32) {
     with_link(|l| {
-        let vertex = l.vertex.as_ref().unwrap().load(Ordering::Acquire);
+        let vertex = l.state().vertex;
+        if vertex == 0 {
+            l.submit(DRAW_BUFFER, &[mode, first as u32, n as u32], &[]);
+            return;
+        }
         assert!(vertex != 0 && first == 0 && (0..=65536).contains(&n));
         let bytes = unsafe {
             std::slice::from_raw_parts(

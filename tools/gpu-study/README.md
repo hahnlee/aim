@@ -33,7 +33,7 @@ done
 python3 tools/gpu-study/report.py target/aim/gpu-study/run-{1,2,3}.log
 ```
 
-Only use this transport with the trusted fixture. Each guest process owns
+Use this transport only with trusted inputs. Each guest process owns
 a control socket and a session with shared EGL object tables. Each calling
 thread attaches a private command stream over that socket and has a dedicated
 ANGLE worker. A successful bind or release updates only that thread. Client
@@ -70,12 +70,42 @@ queries. The test uses distinct render targets and a shared program. It
 does not exercise concurrent writes to the same resource.
 See [#3120](https://github.com/hahnlee/aim/issues/3120).
 
-This is a GLES 3 pbuffer and window subset for client-side
-two-float position arrays, RGBA8 readback and the fixture's EGL attributes.
-It assumes valid arguments and aborts on unsupported layouts or transport
-failures. ANGLE's strings do not specify the proxy's capabilities.
-The study does not cover arbitrary APKs, SurfaceFlinger composition,
-device loss or Vulkan. See [#3117](https://github.com/hahnlee/aim/issues/3117).
+## Settings through the daemon
+
+A disposable headless Android boot reached `sys.boot_completed=1` with
+the proxy selected for the guest. Settings used Skia OpenGL. After a
+swipe, `dumpsys gfxinfo com.android.settings` counted 108 frames, one
+janky. The daemon reported 108 successful presents for the same peer
+PID. Captures from aim-display showed Korean text and icons and a changed
+list position under the search field. This is a functional check of one
+launch and scroll, with no comparative performance claim.
+
+Reproduction requires a matching build of `linux-run` with the platform
+hook and a disposable clone of the derived root with the study's
+`libGLES_aim.so` at `vendor/lib64/egl/libGLES_aim.so`. An older guest
+driver cannot pass gralloc descriptors to the daemon. Use a private
+directory containing the study's `libEGL.dylib` and a relative symlink
+`libGLESv2.dylib` to it. Start `daemon DIR/gpu.sock` and keep stdin open
+until the guest stops. Pass that directory as `guest-init --gpu DIR`
+with fresh data. Launch Settings, record its PID and graphics statistics,
+then close the daemon's stdin after shutdown to collect session totals.
+A present counts a successful buffer submission, not physical scanout.
+
+The [command list](calls.rs) covers fixed-width state and draw calls.
+The [proxy](proxy.rs) and [renderer](render.rs) also handle shader
+binaries, uniforms, buffer mapping, texture uploads and EGL images.
+The threaded fixture checks mapped vertices at a nonzero offset, an
+indexed draw, index readback and padded texture rows on both paths.
+
+This subset assumes valid inputs. Client arrays use a single two-float
+position attribute. Indexed draws require a bound element buffer. Maps
+must be unmapped in the same context, with no explicit flush. Unsynchronized
+write-only maps must replace the mapped range. Pixel transfers use client
+memory, no row or pixel skips, and RGBA8 readback. The daemon reserves the
+pack buffer binding. Unsupported layouts and transport failures can abort.
+ANGLE's extension strings exceed the supported calls. The probe does not
+establish arbitrary APK compatibility, full composition coverage, device
+loss recovery or Vulkan support. See [#3117](https://github.com/hahnlee/aim/issues/3117).
 
 ## Window buffers and native fences
 
