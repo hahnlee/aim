@@ -7,11 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-12
 
-Before writer authentication, all 16 repeat boots verified odsign, loaded BPF, reached
+All 16 repeat boots verified odsign, loaded BPF programs, reached
 `sys.boot_completed=1` and launched Settings. Median aimctl-to-completion
-time was 2.736 s with Android logd and 2.749 s in the
+time was 2.724 s with Android logd and 2.678 s in the authenticated
 [private native experiment](boot-status/timeline.md#private-boot-experiment).
-Estimated guest CPU fell 7.4%. Boot times overlapped.
+Median guest CPU time to completion fell 4.0%. Boot times overlapped.
 
 Android logd remains the default. In private boots, two unprivileged UIDs
 saw only their own records and could not clear the main buffer. Authenticated

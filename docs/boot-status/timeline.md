@@ -230,21 +230,26 @@ experiment lacks full Android access policy, audit and kernel inputs,
 statistics and pruning commands, and property reload
 ([#3110](https://github.com/hahnlee/aim/issues/3110)).
 
-Before controls and writer authentication, eight interleaved pairs on
-2026-12-12 reused one
-disposable data image at 60 Hz. All 16 boots reached completion, returned a test message through
-logcat and launched Settings. Medians were as follows.
+On 2026-12-12, eight pairs of repeat boots with writer authentication
+enabled for aim-logd reused one disposable data image at 60 Hz. Each
+daemon ran first in four pairs. All 16 boots completed and launched
+Settings. Medians exclude the initial Android logd setup boot.
 
 | Measurement | Android logd | aim-logd |
 | --- | ---: | ---: |
-| aimctl start to sys.boot_completed | 2.736 s | 2.749 s |
-| guest-init start to sys.boot_completed | 2.718 s | 2.729 s |
-| Estimated guest-init tree CPU to completion | 8.436 s | 7.812 s |
-| Daemon CPU by five seconds after guest-init start (last four pairs) | 569 ms | 97 ms |
+| aimctl start to sys.boot_completed | 2.724 s | 2.678 s |
+| guest-init start to sys.boot_completed | 2.707 s | 2.660 s |
+| Estimated guest-init tree CPU to completion | 8.279 s | 7.944 s |
+| Estimated tree CPU at five seconds | 30.183 s | 29.645 s |
+| Daemon CPU at five seconds | 533 ms | 130 ms |
 
-The host sampled process CPU with proc_pid_rusage roughly every 18 ms.
-The launcher times overlapped (2.645–2.837 s and 2.646–3.064 s).
-Settings reported eight cold launches with Android logd and seven warm
-launches and one cold with aim-logd, so launch times are not comparable.
-The last four pairs included a reader fix for mixed buffer requests.
-Both default and all-buffer dumps returned the marker in a separate check.
+The host sampled process CPU with proc_pid_rusage roughly every 18 ms
+from guest-init start. Tree CPU to completion was lower with aim-logd in
+all eight pairs. Elapsed time was lower in five, with overlapping ranges
+(2.638–2.798 s and 2.629–2.821 s). Settings launched cold eight times
+with Android logd and once with aim-logd, so launch times are not comparable.
+
+The logcat dump contained the test message in seven Android logd runs
+and all eight aim-logd runs. The missing marker alone cannot establish
+a dropped write ([#3108](https://github.com/hahnlee/aim/issues/3108)).
+The native daemon reported zero rejections and 4,468–6,891 evictions per run.
