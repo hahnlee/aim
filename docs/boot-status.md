@@ -9666,6 +9666,16 @@ in all four pairs (median 198 versus 161 ms). The small sample and
 overlapping boot times limit attribution. Both builds still reported
 liblog drops after screen enable (#3108).
 
+An isolated logdw experiment uses the image's liblog and a private socket.
+Run `cargo test --release -p aim-linux-abi --test ndk native_log_ingress -- --ignored --nocapture`.
+For 512 queued 128-byte packets, median receiver CPU per record was 0.78 µs
+with a Darwin socket read into Rust storage and 2.46 µs with guest recvmsg
+and SCM_CREDENTIALS (20 batches each). A concurrent native reader received
+all 180,000 sequenced writes in six bursts and retained the latest 512
+records. This measures ingress only. The test trusts its isolated sender,
+and the frame alone cannot authenticate a writer. The original logd still
+owns the boot sockets, access control, storage and readers.
+
 ## Debugging
 
 The original logd runs, and every service logs to it. Read it with the

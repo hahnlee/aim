@@ -1462,3 +1462,6 @@ fn inherited_init_sockets() {
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_inherit failed:\n{out}");
 }
+
+#[path = "ndk/log_ingress.rs"]
+mod log_ingress;
