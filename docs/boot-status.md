@@ -712,6 +712,17 @@ guest-init --image <derived> --data <data> --run \
   on fresh data. Key creation varied widely. In four repeat boots per
   build, the same wait was 65 and 66 ms and boot completion took 2.685
   and 2.689 s. Neither an overall speedup nor a CPU saving is established.
+- Guest-init keeps the shared inode-mode generation mapped and the
+  append-only fs-attrs table open after first use for the lifetime of
+  its filesystem owner. Each recording still advances the generation.
+  In four interleaved pairs of repeat boots on one disposable data image
+  (M6, original SystemServer, headless, 2026-12-12), the 738 init
+  `mkdir`, `chmod` and `chown` commands before zygote took 51.2 ms
+  in total at the median (was 63.6 ms), faster in every pair. Median
+  boot completion went from 2.683 to 2.605 s and estimated guest-init
+  tree CPU time to completion from 8.31 to 8.04 CPU seconds. Both
+  ranges overlap and one pair regressed on both measures. All eight
+  boots verified odsign, loaded BPF programs and cold-started Settings.
 - The device has no boot animation (`debug.sf.nobootanimation`);
   `--exclude bootanim` still works but is no longer needed.
 - The device is `aim` (`androidboot.hardware=aim`):
