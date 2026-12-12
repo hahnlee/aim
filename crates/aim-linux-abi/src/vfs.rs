@@ -279,7 +279,7 @@ fn publish_fuse_route(
     if mount_propagation(propagation_path) != Propagation::Shared {
         return Ok(());
     }
-    let _lock = fuse_table_lock()?;
+    let lock = fuse_table_lock()?;
     let lines = fuse_table_lines()?;
     let namespace = mount_namespace_id().ok_or(errno::ENODEV)?;
     let mut retained = Vec::new();
@@ -322,21 +322,7 @@ fn publish_fuse_route(
         }
         lines.push(fields.join("\t"));
     }
-    let path = fuse_table().ok_or(errno::ENODEV)?;
-    let temporary = path.with_extension(format!("{}.new", std::process::id()));
-    use std::io::Write as _;
-    let mut output = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .mode(0o600)
-        .open(&temporary)
-        .map_err(|_| errno::EIO)?;
-    output
-        .write_all(lines.join("\n").as_bytes())
-        .map_err(|_| errno::EIO)?;
-    std::fs::rename(&temporary, &path).map_err(|_| errno::EIO)
+    replace_fuse_table(&lock, &lines)
 }
 fn publish_plain_mount(
     guest: &str,
@@ -374,10 +360,13 @@ fn publish_plain_mount(
     if fields.iter().any(|field| field.contains(['\t', '\n'])) {
         return Err(errno::EINVAL);
     }
-    let _lock = fuse_table_lock()?;
+    let lock = fuse_table_lock()?;
     let mut lines = fuse_table_lines()?;
     lines.retain(|line| line.split('\t').next() != Some(guest));
     lines.push(fields.join("\t"));
+    replace_fuse_table(&lock, &lines)
+}
+fn replace_fuse_table(_lock: &FuseTableLock, lines: &[String]) -> Result<(), Errno> {
     let path = fuse_table().ok_or(errno::ENODEV)?;
     let temporary = path.with_extension(format!("{}.new", std::process::id()));
     use std::io::Write as _;
@@ -392,13 +381,16 @@ fn publish_plain_mount(
     output
         .write_all(lines.join("\n").as_bytes())
         .map_err(|_| errno::EIO)?;
+    // Invalidate before rename. Readers seeing a new generation take the
+    // same lock, so even a publisher dying after rename cannot hide an update.
+    vfs().journal.invalidate();
     std::fs::rename(&temporary, &path).map_err(|_| errno::EIO)
 }
 /// What the last refresh read and made: while the shared table (replaced
 /// whole by rename), the namespace records and this process's mounts and
 /// propagation are unchanged, a refresh would make the same mounts again.
 struct FuseRefresh {
-    table: Option<(u64, i64, i64, i64, i64)>,
+    table: u64,
     records: std::sync::Arc<Vec<aim_storage::mount_namespace::MountRecord>>,
     rules: Vec<(String, Propagation)>,
     private: bool,
@@ -407,39 +399,19 @@ struct FuseRefresh {
     generation: Option<u64>,
 }
 static LAST_FUSE_REFRESH: Mutex<Option<FuseRefresh>> = Mutex::new(None);
-fn fuse_table_identity() -> Result<Option<(u64, i64, i64, i64, i64)>, Errno> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(fuse_table().ok_or(errno::ENODEV)?) {
-        Ok(stat) => Ok(Some((
-            stat.ino(),
-            stat.size() as i64,
-            stat.mtime(),
-            stat.mtime_nsec(),
-            stat.ctime_nsec(),
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(errno::EIO),
-    }
-}
 pub fn refresh_fuse_mounts() -> Result<(), Errno> {
     refresh_namespace()?;
-    if fuse_table().is_none() {
+    if runtime_dir().is_none() {
         return Ok(());
     }
-    let namespace = NAMESPACE_VIEW
+    let (namespace, receiving) = NAMESPACE_VIEW
         .lock()
         .unwrap()
         .as_ref()
-        .map(|view| view.owner.clone())
-        .ok_or(errno::ENODEV)?;
-    let receiving = NAMESPACE_VIEW
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|view| view.records.clone())
+        .map(|view| (view.owner.clone(), view.records.clone()))
         .ok_or(errno::ENODEV)?;
     let mut last = LAST_FUSE_REFRESH.lock().unwrap();
-    let table = fuse_table_identity()?;
+    let table = vfs().journal.current();
     if last.as_mut().is_some_and(|last| {
         last.table == table
             && std::sync::Arc::ptr_eq(&last.records, &receiving)
@@ -460,7 +432,7 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
     }
     *last = None;
     let _lock = fuse_table_lock()?;
-    let table = fuse_table_identity()?;
+    let table = vfs().journal.current();
     let lines = fuse_table_lines()?;
     let mut mounts = vfs().mounts.write().unwrap();
     let old = mounts
@@ -1103,6 +1075,7 @@ struct Vfs {
     read_only_dev: Option<i32>,
     /// Longest guest prefix first; among equal prefixes the latest mount.
     mounts: MountTable,
+    journal: aim_storage::mount_namespace::Generation,
     /// Directory holding the path map (the guest-init runtime directory).
     runtime: Option<PathBuf>,
     cwd: Mutex<String>,
@@ -1511,7 +1484,11 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
         runtime = Some(directory);
     }
     let read_only_dev = read_only_dev(&root);
+    let journal =
+        aim_storage::mount_namespace::Generation::propagation(runtime.as_deref().unwrap())
+            .map_err(|error| format!("mount propagation generation: {error}"))?;
     let _ = VFS.set(Vfs {
+        journal,
         root,
         mapped: map.is_some(),
         read_only_dev,
@@ -3653,6 +3630,39 @@ mod tests {
         crate::sys::fdtab::withdraw_guest(file.as_raw_fd()).unwrap();
     }
     use super::*;
+
+    #[test]
+    fn journal_invalidation_survives_publisher_exit() {
+        if crate::sys::fdtab::isolated_kernel_test(
+            "vfs::tests::journal_invalidation_survives_publisher_exit",
+        ) {
+            return;
+        }
+        let (_guard, _) = test_view();
+        refresh_fuse_mounts().unwrap();
+        let table = fuse_table().unwrap();
+        let temporary = table.with_extension("test");
+        std::fs::write(&temporary, "malformed").unwrap();
+        let lock = fuse_table_lock().unwrap();
+        let from = host_cstring(temporary).unwrap();
+        let to = host_cstring(table).unwrap();
+        let journal = &vfs().journal;
+        // SAFETY: only a shared atomic increment and async-signal-safe
+        // operations in the child. Exit immediately after replacing the file.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            journal.invalidate();
+            unsafe { libc::_exit(libc::rename(from.as_ptr(), to.as_ptr())) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        drop(lock);
+        assert_eq!(status, 0);
+        assert_eq!(refresh_fuse_mounts(), Err(errno::EIO));
+        replace_fuse_table(&fuse_table_lock().unwrap(), &[]).unwrap();
+        refresh_fuse_mounts().unwrap();
+    }
 
     #[test]
     #[ignore = "real upstream mutation helper exercised by namespace_process_probe"]

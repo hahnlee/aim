@@ -8,9 +8,9 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-12
 
 All eight repeat boots verified odsign, loaded BPF and launched Settings.
-With [indexed mount lookup and incremental paths](boot-status/timeline.md#path-lookup),
-median aimctl start to boot completion fell from 2.751 to 2.636 s.
-CPU in the first five seconds increased by 4%.
+With [shared mount invalidation](boot-status/timeline.md#path-lookup),
+median aimctl start to boot completion fell from 2.618 to 2.579 s.
+CPU to boot completion fell 2.8%, while CPU in the first five seconds rose 1.1%.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`
