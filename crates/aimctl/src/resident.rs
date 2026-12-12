@@ -14,6 +14,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::args::DisplayMode;
 use crate::program;
 use crate::state::{self, Files, State};
 
@@ -90,7 +91,7 @@ fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
 /// log, and back once guest-init has laid out the guest.
 pub fn start(
     files: &Files,
-    windows: bool,
+    mode: DisplayMode,
     selected: &crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     check_free(files)?;
@@ -103,10 +104,8 @@ pub fn start(
         .arg("--data")
         .arg(&files.data)
         .arg("run")
-        .args(selected.arguments());
-    if windows {
-        command.arg("--windows");
-    }
+        .args(selected.arguments())
+        .args(mode.run_args());
     // SAFETY: setsid is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
@@ -160,17 +159,19 @@ fn tail(path: &Path, bytes: u64) -> String {
 }
 
 /// aim-display's arguments: its socket and capture file in the state
-/// directory, and a phone-sized device window or window mode with the
-/// shims.
-fn display_args(files: &Files, windows: bool) -> Vec<OsString> {
+/// directory, and the selected display mode.
+fn display_args(files: &Files, mode: DisplayMode) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--socket".into(), files.display().into()];
-    if windows {
-        args.extend(["--mode", "windows"].map(OsString::from));
-        // The shims show the guest's notifications.
-        args.push("--apps".into());
-        args.push(files.apps().into());
-    } else {
-        args.extend(["--size", "1080x1920"].map(OsString::from));
+    match mode {
+        DisplayMode::Device => args.extend(["--size", "1080x1920"].map(OsString::from)),
+        DisplayMode::Windows => {
+            args.extend(["--mode", "windows", "--apps"].map(OsString::from));
+            args.push(files.apps().into());
+        }
+        DisplayMode::Headless(hz) => {
+            args.extend(["--mode", "headless", "--refresh-rate"].map(OsString::from));
+            args.push(hz.to_string().into());
+        }
     }
     args.push("--capture".into());
     args.push(files.capture().into());
@@ -286,12 +287,12 @@ fn end(children: &mut [Child], patience: Duration) -> Vec<u32> {
 
 fn start_display(
     files: &Files,
-    windows: bool,
+    mode: DisplayMode,
     selected: &crate::inputs::Inputs,
 ) -> Result<Child, String> {
     let _ = fs::remove_file(files.display());
     Command::new(selected.program("aim-display"))
-        .args(display_args(files, windows))
+        .args(display_args(files, mode))
         .spawn()
         .map_err(|e| format!("aim-display: {e}"))
 }
@@ -317,7 +318,7 @@ fn display_state(
 /// SIGTERM, SIGINT or SIGHUP stops it.
 pub fn run(
     files: &Files,
-    windows: bool,
+    mode: DisplayMode,
     selected: crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
@@ -342,7 +343,7 @@ pub fn run(
     let mut state = State {
         pid: std::process::id(),
         guest: None,
-        windows,
+        mode,
         started: now(),
         inputs: selected,
     };
@@ -472,7 +473,7 @@ fn sweep_memfds(inputs: &crate::inputs::Inputs, deadline: Instant) -> Result<(),
 }
 
 fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
-    let mut children = Children(vec![start_display(files, state.windows, &state.inputs)?]);
+    let mut children = Children(vec![start_display(files, state.mode, &state.inputs)?]);
     // guest-init prepares the boot while the display server starts, and
     // waits for it before anything that connects to it.
     let mut guest = Command::new(state.inputs.program("guest-init"))
@@ -495,7 +496,7 @@ fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
         if display.is_none() {
             display = display_state(files, &mut children.0[0], display_deadline)?;
             match display {
-                Some(true) if state.windows => children.0.push(
+                Some(true) if state.mode == DisplayMode::Windows => children.0.push(
                     Command::new(program("aim-apps"))
                         .args(shims_args(files, files.is_default(), &state.inputs))
                         .spawn()
@@ -897,7 +898,7 @@ mod tests {
     fn the_display_server_lives_in_the_state_directory() {
         let files = Files::of(Path::new("/d")).unwrap();
         assert_eq!(
-            strings(&display_args(&files, false)),
+            strings(&display_args(&files, DisplayMode::Device)),
             [
                 "--socket",
                 "/d.aimctl/display",
@@ -908,7 +909,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            strings(&display_args(&files, true)),
+            strings(&display_args(&files, DisplayMode::Windows)),
             [
                 "--socket",
                 "/d.aimctl/display",
@@ -920,6 +921,27 @@ mod tests {
                 "/d.aimctl/capture.bmp"
             ]
         );
+    }
+
+    #[test]
+    fn resident_starts_the_selected_headless_clock() {
+        let files = Files::of(Path::new("/d")).unwrap();
+        for hz in [60, 90, 120] {
+            let args = display_args(&files, DisplayMode::Headless(hz));
+            assert_eq!(
+                strings(&args),
+                [
+                    "--socket",
+                    "/d.aimctl/display",
+                    "--mode",
+                    "headless",
+                    "--refresh-rate",
+                    &hz.to_string(),
+                    "--capture",
+                    "/d.aimctl/capture.bmp"
+                ]
+            );
+        }
     }
 
     #[test]

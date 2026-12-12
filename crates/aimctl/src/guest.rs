@@ -167,7 +167,7 @@ mod tests {
         let original = State {
             pid: 1,
             guest: Some(42),
-            windows: false,
+            mode: crate::args::DisplayMode::Device,
             started: 0,
             inputs: selected,
         };

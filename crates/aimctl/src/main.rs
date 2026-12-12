@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use args::Command as Cmd;
+use args::{Command as Cmd, DisplayMode};
 use guest::Guest;
 use spawn::Stdio;
 use state::{Files, State};
@@ -60,8 +60,8 @@ fn run(a: args::Args) -> Result<ExitCode, String> {
     let files = Files::of(&data)?;
     match a.command {
         Cmd::Help => unreachable!(),
-        Cmd::Start { windows } => resident::start(&files, windows, &a.inputs.resolve()?),
-        Cmd::Run { windows } => resident::run(&files, windows, a.inputs.resolve()?),
+        Cmd::Start(mode) => resident::start(&files, mode, &a.inputs.resolve()?),
+        Cmd::Run(mode) => resident::run(&files, mode, a.inputs.resolve()?),
         Cmd::Stop => resident::stop(&files),
         Cmd::Status => status(&files),
         Cmd::Shell(command) => shell(&files, &command),
@@ -124,10 +124,10 @@ fn status(files: &Files) -> Result<ExitCode, String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let mode = if s.windows {
-            "window mode"
-        } else {
-            "device mode"
+        let mode = match s.mode {
+            DisplayMode::Windows => "window mode".to_owned(),
+            DisplayMode::Device => "device mode".to_owned(),
+            DisplayMode::Headless(hz) => format!("headless, {hz} Hz"),
         };
         println!("pid:     {} ({mode})", s.pid);
         println!("uptime:  {}", duration(now.saturating_sub(s.started)));
@@ -281,7 +281,7 @@ fn open(files: &Files, package: &str) -> Result<ExitCode, String> {
     let guest = booted(files)?;
     // In window mode the app's shim hosts its windows under its own Dock
     // icon, and opening it launches the app.
-    if state.windows
+    if state.mode == DisplayMode::Windows
         && let Some(shim) = shim_of(&files.apps(), package)
     {
         let status = Command::new("/usr/bin/open")
@@ -372,7 +372,7 @@ mod tests {
         let state = State {
             pid: std::process::id(),
             guest: Some(std::process::id()),
-            windows: true,
+            mode: DisplayMode::Windows,
             started: 0,
             inputs: inputs::Inputs {
                 image: root.clone(),

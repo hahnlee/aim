@@ -9251,7 +9251,8 @@ GMS in all four (gone since; see "First boot").
 ## First boot (2026-09-30, #241, #375)
 
 The template builder now starts `aim-display --mode headless`, with a fixed
-1080x1920 display and a 60 Hz software clock (#607). No task, panel or native
+1080x1920 display and the default 60 Hz software clock (#607). Resident
+headless guests can select the rate with `aimctl start --headless --refresh-rate HZ`. No task, panel or native
 UI surface opens a host window. Host clock and build-argument checks pass;
 the GPU protocol/window check has no Metal device here and is not run. No
 build-time guest boot was rerun (2026-10-28).

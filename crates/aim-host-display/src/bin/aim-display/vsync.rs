@@ -199,17 +199,17 @@ pub fn create(sink: Sink) -> Result<i64, String> {
 
 /// A virtual display has no physical refresh source. Its clock advances on a
 /// fixed timeline, skipping missed refreshes instead of accumulating drift.
-const HEADLESS_PERIOD: i64 = 1_000_000_000 / 60;
 static HEADLESS: AtomicBool = AtomicBool::new(false);
 static WAKE: Condvar = Condvar::new();
 
-pub fn create_headless(sink: Sink) -> Result<i64, String> {
+pub fn create_headless(sink: Sink, hz: u16) -> Result<i64, String> {
+    let period_ns = 1_000_000_000 / i64::from(hz);
     *SINK.lock().unwrap() = Some(sink);
     HEADLESS.store(true, Ordering::Relaxed);
     std::thread::Builder::new()
         .name("headless-vsync".into())
-        .spawn(|| {
-            let period = Duration::from_nanos(HEADLESS_PERIOD as u64);
+        .spawn(move || {
+            let period = Duration::from_nanos(period_ns as u64);
             loop {
                 let mut link = LINK.lock().unwrap();
                 while link.started_ns.is_none() {
@@ -227,12 +227,12 @@ pub fn create_headless(sink: Sink) -> Result<i64, String> {
                     let started_ns = (!std::mem::replace(&mut link.ticked, true))
                         .then_some(link.started_ns)
                         .flatten();
-                    link.last = Some((timestamp_ns, HEADLESS_PERIOD));
+                    link.last = Some((timestamp_ns, period_ns));
                     drop(link);
                     if let Some(sink) = SINK.lock().unwrap().as_ref() {
                         sink(Tick {
                             timestamp_ns,
-                            period_ns: HEADLESS_PERIOD,
+                            period_ns,
                             now_ns,
                             started_ns,
                         });
@@ -244,7 +244,7 @@ pub fn create_headless(sink: Sink) -> Result<i64, String> {
             }
         })
         .map_err(|e| format!("headless vsync: {e}"))?;
-    Ok(HEADLESS_PERIOD)
+    Ok(period_ns)
 }
 
 /// Run the link while `wanted()`. Updates are serialized, so concurrent
@@ -315,13 +315,18 @@ mod tests {
 
     #[test]
     fn headless_clock_starts_stops_and_restarts_without_a_display_link() {
+        let hz = 90;
+        let period_ns = 1_000_000_000 / i64::from(hz);
         let (send, receive) = std::sync::mpsc::channel();
         assert_eq!(
-            create_headless(Box::new(move |tick| {
-                send.send(tick).unwrap();
-            }))
+            create_headless(
+                Box::new(move |tick| {
+                    send.send(tick).unwrap();
+                }),
+                hz
+            )
             .unwrap(),
-            HEADLESS_PERIOD
+            period_ns
         );
         assert!(receive.recv_timeout(Duration::from_millis(40)).is_err());
         for _ in 0..2 {
@@ -330,7 +335,7 @@ mod tests {
             assert!(first.started_ns.is_some());
             let next = receive.recv_timeout(Duration::from_secs(1)).unwrap();
             assert!(next.started_ns.is_none());
-            assert_eq!(next.period_ns, HEADLESS_PERIOD);
+            assert_eq!(next.period_ns, period_ns);
             assert!(next.timestamp_ns > first.timestamp_ns);
             assert!(next.timestamp_ns <= next.now_ns);
             update(|| false);
