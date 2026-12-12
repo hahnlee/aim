@@ -129,8 +129,15 @@ impl Objects {
         if let Some(i) = self.0.iter().position(|x| *x == h) {
             return i as u32 + 1;
         }
+        if let Some(i) = self.0.iter().position(|x| *x == 0) {
+            self.0[i] = h;
+            return i as u32 + 1;
+        }
         self.0.push(h);
         self.0.len() as u32
+    }
+    fn live(&self) -> impl Iterator<Item = H> + '_ {
+        self.0.iter().copied().filter(|&h| h != 0)
     }
     fn get(&self, i: u32) -> H {
         if i == 0 { 0 } else { self.0[i as usize - 1] }
@@ -144,6 +151,22 @@ struct Session {
     pool: H,
     pack: PackBuffer,
     frames: usize,
+    retired: Vec<(u8, u32)>,
+}
+impl Session {
+    fn collect(&mut self, current: [u32; 3]) {
+        self.retired.retain(|&(kind, id)| {
+            let (objects, bound) = if kind == DESTROY_SURFACE {
+                (&mut self.surfaces, current[..2].contains(&id))
+            } else {
+                (&mut self.contexts, current[2] == id)
+            };
+            if !bound {
+                objects.0[id as usize - 1] = 0;
+            }
+            bound
+        });
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -151,10 +174,11 @@ impl Drop for Session {
             if self.d != 0 {
                 self.pack.reset();
                 eglMakeCurrent(self.d, 0, 0, 0);
-                for &s in &self.surfaces.0 {
+                self.collect([0; 3]);
+                for s in self.surfaces.live() {
                     assert_ne!(eglDestroySurface(self.d, s), 0)
                 }
-                for &c in &self.contexts.0 {
+                for c in self.contexts.live() {
                     assert_ne!(eglDestroyContext(self.d, c), 0)
                 }
             }
@@ -162,7 +186,7 @@ impl Drop for Session {
             objc_autoreleasePoolPop(self.pool);
             eprintln!(
                 "closed contexts={} frames={}",
-                self.contexts.0.len(),
+                self.contexts.live().count(),
                 self.frames
             );
         }
@@ -204,6 +228,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
         pool: unsafe { objc_autoreleasePoolPush() },
         pack: PackBuffer::default(),
         frames: 0,
+        retired: vec![],
     };
     macro_rules! w {
         () => {
@@ -230,6 +255,9 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
     let mut pixels = Vec::new();
     let mut shared = None::<shared::Mapping>;
     let mut vertices = Vec::new();
+    // EGL keeps a destroyed current object alive until its last binding
+    // goes away. Reserve its wire ID until then, even across failed binds.
+    let mut current = [0; 3];
     loop {
         // SAFETY: sizes are bounded before allocating output storage. Every
         // pointer passed to ANGLE belongs to this request or the active session.
@@ -281,14 +309,33 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                     let q = eglCreatePbufferSurface(d!(), s.configs.get(w!()), r.attrs()?.as_ptr());
                     reply!(s.surfaces.id(q))
                 }
+                DESTROY_SURFACE | DESTROY_CONTEXT => {
+                    let (d, id) = (d!(), w!());
+                    let ok = if op[0] == DESTROY_SURFACE {
+                        eglDestroySurface(d, s.surfaces.get(id))
+                    } else {
+                        eglDestroyContext(d, s.contexts.get(id))
+                    };
+                    if ok != 0 {
+                        s.retired.push((op[0], id));
+                        s.collect(current);
+                    }
+                    reply!(ok)
+                }
                 MAKE_CURRENT => {
+                    let (d, draw, read, ctx) = (d!(), w!(), w!(), w!());
                     s.pack.reset();
-                    reply!(eglMakeCurrent(
-                        d!(),
-                        s.surfaces.get(w!()),
-                        s.surfaces.get(w!()),
-                        s.contexts.get(w!())
-                    ))
+                    let ok = eglMakeCurrent(
+                        d,
+                        s.surfaces.get(draw),
+                        s.surfaces.get(read),
+                        s.contexts.get(ctx),
+                    );
+                    if ok != 0 {
+                        current = [draw, read, ctx];
+                        s.collect(current);
+                    }
+                    reply!(ok)
                 }
                 QUERY_STRING | GL_STRING => {
                     let p = if op[0] == QUERY_STRING {

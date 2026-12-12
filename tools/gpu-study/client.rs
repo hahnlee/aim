@@ -196,6 +196,14 @@ unsafe extern "C" fn eglCreatePbufferSurface(d: H, c: H, a: *const i32) -> H {
     l.word() as H
 }
 #[unsafe(no_mangle)]
+extern "C" fn eglDestroySurface(d: H, surface: H) -> u32 {
+    ask(DESTROY_SURFACE, &[d as u32, surface as u32])
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglDestroyContext(d: H, context: H) -> u32 {
+    ask(DESTROY_CONTEXT, &[d as u32, context as u32])
+}
+#[unsafe(no_mangle)]
 extern "C" fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32 {
     let ok = ask(MAKE_CURRENT, &[d as u32, a as u32, b as u32, c as u32]);
     if ok != 0 {

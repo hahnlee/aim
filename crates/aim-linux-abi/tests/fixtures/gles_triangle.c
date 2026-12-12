@@ -153,6 +153,8 @@ static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint
     CHECK(glGetError() == GL_NO_ERROR && pixels[2] == 255 &&
           pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "draw-only pixels");
     free(pixels);
+    CHECK(eglDestroySurface(dpy, surface), "destroy current large surface");
+    CHECK(eglGetCurrentSurface(EGL_DRAW) == surface, "destroy lost current surface");
     printf("hd %d %.1f %.1f\n", inited, draw / N / 1e3, copy / N / 1e3);
 }
 
@@ -221,6 +223,15 @@ static void child_draws(EGLDisplay dpy, int inited, double start) {
         printf("gpu %d %.1f %.1f %.2f\n", inited, (first - start) / 1e3,
                (sync - first) / 1e5, (batch - sync) / 5e5);
         large_frame(dpy, config, ctx, p, inited);
+        CHECK(eglMakeCurrent(dpy, pbuffer, pbuffer, ctx), "restore small pbuffer");
+        CHECK(eglDestroyContext(dpy, ctx), "destroy current context");
+        CHECK(eglGetCurrentContext() == ctx, "destroy lost current context");
+        frame(p, 1, 0, 0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        CHECK(glGetError() == GL_NO_ERROR && pixels[0] == 255 && pixels[2] == 0,
+              "draw after deferred destroy");
+        CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
+        CHECK(eglDestroySurface(dpy, pbuffer), "destroy unbound pbuffer");
     }
     exit(0);
 }

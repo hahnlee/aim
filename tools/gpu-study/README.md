@@ -29,7 +29,10 @@ python3 tools/gpu-study/report.py target/aim/gpu-study/run-{1,2,3}.log
 ```
 
 Only use this transport with the trusted fixture. Each connection owns
-a render thread and separate context, surface and config tables. Shader
+a render thread and separate context, surface and config tables.
+Explicit context and surface destruction goes to ANGLE immediately.
+The proxy reserves a destroyed object's ID until it is no longer current.
+The fixture draws after requesting destruction, then unbinds. Shader
 source, names and vertex bytes are copied. Void calls queue up to an
 8 KiB flush threshold. Queries drain earlier commands. For guest
 readback the daemon packs RGBA8 into a reusable GLES pixel pack buffer,
@@ -145,3 +148,14 @@ with the previous daemon measured 5.972 ms per 1080p read (16 cases).
 The direct control still uses client memory. These comparisons combine
 transport and backend choices. In particular, the drawing times include
 scheduling and GPU completion and do not isolate a change to GPU execution.
+
+## After main's Metal readback change (#3118)
+
+Build ANGLE on main at a48bf5588 before running this branch's fixture
+against the same output directory. Three starts with eight alternating
+pairs each matched all 48 full images. The median first pixel took
+62.316 ms directly and 24.413 ms remotely. Median readback took 0.775
+and 0.483 ms. Whole workload time fell from 389.921 to 282.635 ms and
+estimated CPU from 166.690 to 136.685 ms. The 1080p draw-only loop
+waiting on glFinish each frame took 172.895 µs directly and 196.955 µs
+remotely. These measurements precede the explicit destruction checks.
