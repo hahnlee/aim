@@ -15,6 +15,7 @@ cargo rustc --release --locked -j 1 -p aim-host-gpu --features gpu-study --examp
 cargo build --release --locked -j 1 -p aim-host-gpu --example gpu_client
 cp "$CARGO_TARGET_DIR/release/examples/gpu_daemon" "$out/daemon"
 cp "$CARGO_TARGET_DIR/release/examples/libgpu_client.dylib" "$out/libEGL.dylib"
+python3 tools/gpu-study/registry.py --check "$out/libEGL.dylib"
 if [ "${1:-}" != --boot ]; then
     cargo build --release --locked -j 1 -p aim-host-gpu --example gpu_native
     cp "$CARGO_TARGET_DIR/release/examples/gpu_native" "$out/native"

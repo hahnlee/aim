@@ -5,7 +5,6 @@ commands! {
     glBindRenderbuffer(target: u32, renderbuffer: u32);
     glBindSampler(unit: u32, sampler: u32);
     glBindTexture(target: u32, texture: u32);
-    glBindVertexArray(array: u32);
     glBlendEquation(mode: u32);
     glBlendEquationSeparate(modeRGB: u32, modeAlpha: u32);
     glBlendFunc(sfactor: u32, dfactor: u32);
@@ -20,12 +19,6 @@ commands! {
     glDepthMask(flag: u8);
     glDepthRangef(n: f32, f: f32);
     glDetachShader(program: u32, shader: u32);
-    glDisableVertexAttribArray(index: u32);
-    glDrawArraysInstanced(mode: u32, first: i32, count: i32, instancecount: i32);
-    glDrawElements(mode: u32, count: i32, r#type: u32, indices: usize) requires 0x8895;
-    glDrawElementsInstanced(mode: u32, count: i32, r#type: u32, indices: usize, instancecount: i32) requires 0x8895;
-    glDrawElementsInstancedBaseVertexBaseInstanceEXT(mode: u32, count: i32, r#type: u32, indices: usize, instancecount: i32, basevertex: i32, baseinstance: u32) requires 0x8895;
-    glDrawRangeElements(mode: u32, start: u32, end: u32, count: i32, r#type: u32, indices: usize) requires 0x8895;
     glFramebufferRenderbuffer(target: u32, attachment: u32, renderbuffertarget: u32, renderbuffer: u32);
     glFramebufferTexture2D(target: u32, attachment: u32, textarget: u32, texture: u32, level: i32);
     glFramebufferTexture2DMultisampleEXT(target: u32, attachment: u32, textarget: u32, texture: u32, level: i32, samples: i32);

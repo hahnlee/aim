@@ -318,6 +318,9 @@ fn child_draw(addr: &libc::sockaddr_un, input: i32) -> ! {
     let (_, fd) = session(addr);
     send(fd, CURRENT_DISPLAY, &[]);
     let ok = word(fd) == 0 && client_with_input(fd, input);
+    // Terminate this display while the parent continues reading its own surface.
+    send(fd, TERMINATE, &[1]);
+    let ok = ok && word(fd) == 1;
     unsafe { _exit(if ok { 0 } else { 1 }) }
 }
 

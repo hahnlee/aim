@@ -1,11 +1,14 @@
-// Experimental multi-thread GLES transport. The probe loads
+// Multi-thread GLES transport. Guest-init loads
 // this library under both ANGLE sonames from a private directory.
 #![allow(non_snake_case)]
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
+mod arrays;
+mod encode;
 mod proxy;
+mod queries;
 mod wire;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -255,7 +258,11 @@ extern "C" fn eglDestroySurface(d: H, surface: H) -> u32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglDestroyContext(d: H, context: H) -> u32 {
-    ask(DESTROY_CONTEXT, &[d as u32, context as u32])
+    let ok = ask(DESTROY_CONTEXT, &[d as u32, context as u32]);
+    if ok != 0 {
+        contexts().lock().unwrap().remove(&context);
+    }
+    ok
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32 {
@@ -383,65 +390,53 @@ queued!(LINK, glLinkProgram, p);
 queued!(VIEWPORT, glViewport, x, y, w, h);
 queued!(USE_PROGRAM, glUseProgram, p);
 queued!(CLEAR, glClear, b);
-queued!(ENABLE_ARRAY, glEnableVertexAttribArray, i);
+
 #[unsafe(no_mangle)]
 extern "C" fn glClearColor(r: f32, g: f32, b: f32, a: f32) {
     with_link(|l| l.submit(CLEAR_COLOR, &[r, g, b, a].map(f32::to_bits), &[]))
 }
 #[unsafe(no_mangle)]
-extern "C" fn glVertexAttribPointer(
-    i: u32,
-    n: i32,
-    k: u32,
-    norm: u8,
-    stride: i32,
-    p: *const c_void,
-) {
-    with_link(|l| {
-        if l.state().array != 0 {
-            if i == 0 {
-                l.state().vertex = 0
-            }
-            l.submit(
-                ATTRIBUTE,
-                &[
-                    i,
-                    n as u32,
-                    k,
-                    norm as u32,
-                    stride as u32,
-                    (p as usize).encode(),
-                ],
-                &[],
-            );
-        } else {
-            assert_eq!((i, n, k, norm, stride), (0, 2, 0x1406, 0, 0));
-            l.state().vertex = p as usize;
-        }
-    })
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn glDrawArrays(mode: u32, first: i32, n: i32) {
-    with_link(|l| {
-        let vertex = l.state().vertex;
-        if vertex == 0 {
-            l.submit(DRAW_BUFFER, &[mode, first as u32, n as u32], &[]);
-            return;
-        }
-        assert!(vertex != 0 && first == 0 && (0..=65536).contains(&n));
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                (vertex as *const u8).add(first as usize * 8),
-                n as usize * 8,
+unsafe extern "C" fn glReadPixels(x: u32, y: u32, w: u32, h: u32, f: u32, t: u32, p: *mut u8) {
+    let (pack, layout) = with_link(|l| {
+        let state = l.state();
+        (state.pack, state.pack_layout)
+    });
+    if (f, t) != (0x1908, 0x1401)
+        || w > 4096
+        || h > 4096
+        || pack != 0
+        || !matches!(layout, [0, 0, 0, 0 | 1 | 2 | 4])
+    {
+        let read = |dst, cap| {
+            encode::glReadPixelsRobustANGLE(
+                x as i32, y as i32, w as i32, h as i32, f, t, cap, 0, 0, 0, dst,
             )
         };
-        l.submit(DRAW, &[mode, n as u32], bytes);
-    })
-}
-#[unsafe(no_mangle)]
-unsafe extern "C" fn glReadPixels(x: u32, y: u32, w: u32, h: u32, f: u32, t: u32, p: *mut u8) {
-    assert_eq!((f, t), (0x1908, 0x1401));
-    assert!(w <= 4096 && h <= 4096 && !p.is_null());
+        if pack != 0 || p.is_null() || (w as i32) <= 0 || (h as i32) <= 0 {
+            return read(p as usize, LIMIT as i32);
+        }
+        // The renderer's staging buffer starts zeroed. Leave skipped
+        // pixels and alignment gaps in the caller's memory untouched.
+        let [row, rows, pixels, align] = layout;
+        let n = upload_span(w, h, f, t, row as usize, align as usize, [rows, pixels]);
+        let width = w as usize * pixel_bytes(f as i64, t as i64) as usize;
+        if n == width * h as usize && rows == 0 && pixels == 0 {
+            return read(p as usize, n as i32);
+        }
+        let mut data = vec![0u8; n];
+        read(data.as_mut_ptr() as usize, n as i32);
+        let stride = upload_size(w, 2, f, t, row as usize, align as usize) - width;
+        for i in 0..h as usize {
+            let offset = n - width - stride * (h as usize - 1 - i);
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr().add(offset), p.add(offset), width)
+            };
+        }
+        return;
+    }
+    if w == 0 || h == 0 {
+        return;
+    }
     with_link(|l| {
         if l.pixels.is_none() {
             l.submit(SHARED, &[], &[]);

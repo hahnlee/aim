@@ -43,7 +43,11 @@ pub fn node() -> Node {
 
 pub fn daemon() -> Node {
     let out = aim_paths::gpu_daemon();
-    let mut inputs = vec![repo("Cargo.toml"), repo("Cargo.lock")];
+    let mut inputs = vec![
+        repo("Cargo.toml"),
+        repo("Cargo.lock"),
+        repo("tools/gen-gpu-thunks.py"),
+    ];
     for dir in [
         "tools/gpu-study",
         "crates/aim-host-gpu",

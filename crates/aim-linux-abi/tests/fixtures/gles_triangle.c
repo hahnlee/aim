@@ -755,8 +755,17 @@ static void buffered_frame(void) {
     void* p = glMapBufferRange(GL_ARRAY_BUFFER, 8, sizeof(triangle),
                                GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
     CHECK(p, "map vertices");
+    void* mapped = NULL;
+    glGetBufferPointerv(GL_ARRAY_BUFFER, GL_BUFFER_MAP_POINTER, &mapped);
+    CHECK(mapped == p, "map pointer belongs to calling process");
     memcpy(p, triangle, sizeof(triangle));
     CHECK(glUnmapBuffer(GL_ARRAY_BUFFER), "unmap vertices");
+    p = glMapBufferRange(GL_ARRAY_BUFFER, 8, sizeof(triangle),
+                         GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
+    CHECK(p, "explicit flush map");
+    memcpy(p, triangle, sizeof(triangle));
+    glFlushMappedBufferRange(GL_ARRAY_BUFFER, 0, sizeof(triangle));
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER), "unmap flushed vertices");
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void*)8);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
@@ -772,7 +781,18 @@ static void buffered_frame(void) {
     }
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
-    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+    GLboolean mask[4] = {0};
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    CHECK(mask[0] && mask[1] && mask[2] && mask[3], "boolean vector query");
+    GLint64 max = 0;
+    glGetInteger64v(GL_MAX_TEXTURE_SIZE, &max);
+    CHECK(max >= W, "64-bit limit query");
+    GLuint query = 0;
+    glGenQueries(1, &query);
+    CHECK(query != 0, "generate query");
+    glDeleteQueries(1, &query);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+    CHECK(glGetError() == GL_NO_ERROR, "flat registry calls");
     glPixelStorei(GL_UNPACK_ROW_LENGTH, W + 1);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rows);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -784,6 +804,58 @@ static void buffered_frame(void) {
     uint8_t pixels[W * H * 4];
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     check_frame(pixels, W * 4, 0x0000ffff, "buffered draw");
+    // Interleaved client arrays, non-zero first and client-side indices.
+    static const GLfloat interleaved[][4] = {
+        {0, 0, 0, 0}, {-0.5f, -0.5f, 1, 2}, {0.5f, -0.5f, 3, 4}, {0, 0.5f, 5, 6},
+    };
+    const uint16_t order[] = {1, 2, 3};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(interleaved[0]), interleaved);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(interleaved[0]), &interleaved[0][2]);
+    glEnableVertexAttribArray(1);
+    void* client = NULL;
+    glGetVertexAttribPointerv(1, GL_VERTEX_ATTRIB_ARRAY_POINTER, &client);
+    CHECK(client == &interleaved[0][2], "client pointer round trip");
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 1, 3);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0x0000ffff, "strided client arrays");
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, order);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0x0000ffff, "indexed client arrays");
+    glDisableVertexAttribArray(1);
+    CHECK(glGetError() == GL_NO_ERROR, "client arrays");
+    uint8_t padded[24];
+    memset(padded, 0x5a, sizeof(padded));
+    glPixelStorei(GL_PACK_ROW_LENGTH, 2);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    glReadPixels(0, 0, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, padded);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    for (unsigned i = 0; i < sizeof(padded); ++i) {
+        CHECK(padded[i] == ((i >= 12 && i % 8 >= 4) ? pixels[i % 4] : 0x5a),
+              "pack preserves skipped pixels");
+    }
+    GLuint transfer;
+    glGenBuffers(1, &transfer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, transfer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 8, NULL, GL_STREAM_READ);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)4);
+    uint8_t* packed = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 4, 4, GL_MAP_READ_BIT);
+    CHECK(packed && !memcmp(packed, pixels, 4), "pack offset");
+    CHECK(glUnmapBuffer(GL_PIXEL_PACK_BUFFER), "unmap packed pixel");
+    CHECK(glGetError() == GL_NO_ERROR, "pack error");
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, transfer);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)4);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glDeleteBuffers(1, &transfer);
+    GLenum transfer_error = glGetError();
+    CHECK(transfer_error == GL_NO_ERROR, "pixel transfers %x", transfer_error);
     for (int y = 0; y < H; ++y) {
         CHECK(at(pixels, W * 4, 0, y) == 0x0000ffff, "texture row %d", y);
     }
@@ -821,7 +893,20 @@ static void recompile_shader(void) {
         glUseProgram(p);
         GLint location = glGetUniformLocation(p, "tint");
         CHECK((location >= 0) == (sources[i] == tint), "recompile uniform %d", i);
-        if (location >= 0) glUniform4f(location, 1, 0, 0, 1);
+        if (location >= 0) {
+            glUniform4f(location, 1, 0, 0, 1);
+            GLfloat color[5] = {0, 0, 0, 0, 42};
+            glGetUniformfv(p, location, color);
+            CHECK(color[0] == 1 && color[1] == 0 && color[2] == 0 &&
+                  color[3] == 1 && color[4] == 42, "uniform result bounds");
+            char name[32];
+            GLsizei length = 0;
+            GLint size = 0;
+            GLenum type = 0;
+            glGetActiveUniform(p, 0, sizeof(name), &length, &size, &type, name);
+            CHECK(length == 4 && !strcmp(name, "tint") && size == 1 &&
+                  type == GL_FLOAT_VEC4, "uniform metadata");
+        }
         frame(p, 0, 0, 1);
         uint8_t pixel[4];
         glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);

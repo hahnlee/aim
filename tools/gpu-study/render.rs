@@ -20,9 +20,8 @@ macro_rules! commands {
 include!("calls.rs");
 unsafe extern "C" {
     fn glPixelStorei(key: u32, value: u32);
+    fn glGetFixedv(k: u32, p: *mut u32);
     fn glGetIntegerv(k: u32, p: *mut u32);
-    fn glGetFloatvRobustANGLE(k: u32, size: i32, len: *mut i32, p: *mut u32);
-    fn glGetIntegervRobustANGLE(k: u32, size: i32, len: *mut i32, p: *mut u32);
     fn glGetShaderPrecisionFormat(s: u32, k: u32, range: *mut u32, precision: *mut u32);
     fn glGetInternalformativ(t: u32, f: u32, k: u32, n: u32, p: *mut u32);
     fn glGetAttachedShaders(program: u32, max: u32, n: *mut u32, p: *mut u32);
@@ -38,7 +37,7 @@ unsafe extern "C" {
     fn glIsTexture(id: u32) -> u8;
     fn glBufferSubData(t: u32, offset: usize, size: usize, p: *const u8);
     fn glGetBufferPointerv(target: u32, k: u32, p: *mut *mut u8);
-    fn glGetBufferParameteriv(target: u32, k: u32, p: *mut u32);
+    fn glFlushMappedBufferRange(target: u32, offset: isize, length: isize);
     fn glTexSubImage2D(
         t: u32,
         level: u32,
@@ -69,7 +68,7 @@ unsafe extern "C" {
     fn glUniformMatrix3fv(loc: u32, n: u32, transpose: u8, p: *const u32);
     fn glUniformMatrix4fv(loc: u32, n: u32, transpose: u8, p: *const u32);
 }
-fn integer(key: u32) -> u32 {
+pub(super) fn integer(key: u32) -> u32 {
     let mut value = 0;
     unsafe { glGetIntegerv(key, &mut value) };
     value
@@ -82,7 +81,13 @@ fn bound(target: u32) -> u32 {
         0x88ec => 0x88ef,
         0x8f36 | 0x8f37 => target,
         0x8a11 => 0x8a28,
-        _ => panic!("unsupported map target {target:x}"),
+        0x8c8e => 0x8c8f,
+        0x8f3f => 0x8f43,
+        0x90ee => 0x90ef,
+        0x90d2 => 0x90d3,
+        0x92c0 => 0x92c1,
+        0x8c2a => 0x8c2a,
+        _ => return 0,
     })
 }
 fn bytes(words: &[u32]) -> &[u8] {
@@ -163,11 +168,19 @@ pub(super) fn execute(
                 let mut v = [0; 512];
                 let mut len = 0;
                 let get = if float != 0 {
-                    glGetFloatvRobustANGLE
+                    decode::glGetFloatvRobustANGLE
                 } else {
-                    glGetIntegervRobustANGLE
+                    decode::glGetIntegervRobustANGLE
                 };
-                get(key, v.len() as i32, &mut len, v.as_mut_ptr());
+                get(
+                    key,
+                    v.len() as i32,
+                    &raw mut len as usize,
+                    v.as_mut_ptr() as usize,
+                );
+                if float == 2 && len > 0 {
+                    glGetFixedv(key, v.as_mut_ptr());
+                }
                 out.write_all(bytes(&[len as u32]))?;
                 out.write_all(bytes(&v[..len as usize]))?;
             }
@@ -258,6 +271,26 @@ pub(super) fn execute(
                 let b = r.bytes(n)?;
                 glBufferSubData(t, o, n, b.as_ptr())
             }
+            MAPPED_ID => {
+                let (target, key) = (w!(), w!());
+                let mut p = std::ptr::null_mut();
+                glGetBufferPointerv(target, key, &mut p);
+                out.write_all(bytes(&[if p.is_null() { 0 } else { bound(target) }]))?;
+            }
+            FLUSH_MAP => {
+                let (target, offset, len, n) = (w!(), w!() as usize, w!() as usize, w!() as usize);
+                if n > 0 {
+                    let mut p = std::ptr::null_mut();
+                    let mut size = 0i32;
+                    glGetBufferPointerv(target, 0x88bd, &mut p);
+                    decode::glGetBufferParameteriv(target, 0x9120, &raw mut size as usize);
+                    if p.is_null() || n != len || offset + n > size.max(0) as usize {
+                        return Err(io::Error::other("invalid mapped range"));
+                    }
+                    r.0.read_exact(std::slice::from_raw_parts_mut(p.add(offset), n))?;
+                }
+                glFlushMappedBufferRange(target, offset as isize, len as isize);
+            }
             MAP => {
                 let (target, offset, n, access) = (w!(), w!(), w!() as usize, w!());
                 assert!(n <= LIMIT);
@@ -276,10 +309,10 @@ pub(super) fn execute(
                 glGetBufferPointerv(target, 0x88bd, &mut p);
                 out.write_all(bytes(&[if p.is_null() { 0 } else { bound(target) }]))?;
                 if !p.is_null() {
-                    let (mut n, mut access) = (0, 0);
-                    glGetBufferParameteriv(target, 0x9120, &mut n);
-                    glGetBufferParameteriv(target, 0x911f, &mut access);
-                    if access & 2 != 0 {
+                    let (mut n, mut access) = (0i32, 0i32);
+                    decode::glGetBufferParameteriv(target, 0x9120, &raw mut n as usize);
+                    decode::glGetBufferParameteriv(target, 0x911f, &raw mut access as usize);
+                    if access & 0x12 == 2 {
                         let b = r.bytes(n as usize)?;
                         std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
                     }
@@ -298,20 +331,29 @@ pub(super) fn execute(
                     w!(),
                     w!() as usize,
                 );
-                assert_eq!(integer(0x88ef), 0);
-                assert_eq!(
-                    n,
-                    upload_size(
-                        w,
-                        h,
-                        f,
-                        ty,
-                        integer(0xcf2) as usize,
-                        integer(0xcf5) as usize
-                    )
-                );
-                let b = r.bytes(n)?;
-                glTexSubImage2D(t, level, x, y, w, h, f, ty, b.as_ptr())
+                if n == u32::MAX as usize {
+                    let offset = w!() as usize | (w!() as usize) << 32;
+                    if integer(0x88ef) == 0 {
+                        return Err(io::Error::other("pixel unpack buffer not bound"));
+                    }
+                    glTexSubImage2D(t, level, x, y, w, h, f, ty, offset as *const u8)
+                } else {
+                    assert_eq!(integer(0x88ef), 0);
+                    assert_eq!(
+                        n,
+                        upload_span(
+                            w,
+                            h,
+                            f,
+                            ty,
+                            integer(0xcf2) as usize,
+                            integer(0xcf5) as usize,
+                            [integer(0xcf3), integer(0xcf4)]
+                        )
+                    );
+                    let b = r.bytes(n)?;
+                    glTexSubImage2D(t, level, x, y, w, h, f, ty, b.as_ptr())
+                }
             }
             _ => return Err(io::Error::other("unknown GPU command")),
         }

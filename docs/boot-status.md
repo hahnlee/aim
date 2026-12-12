@@ -5,9 +5,9 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-12
+## Latest check · 2026-12-13
 
-All eight repeat boots verified odsign, loaded BPF and launched Settings.
+Eight earlier repeat boots verified odsign, loaded BPF and launched Settings.
 With [shared mount invalidation](boot-status/timeline.md#path-lookup),
 median aimctl start to boot completion fell from 2.618 to 2.579 s.
 CPU to boot completion fell 2.8%, while CPU in the first five seconds rose 1.1%.
@@ -21,9 +21,10 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 Standard boots use [native fork](fork.md#android-zygote-study) for eligible
 zygote children and [a GPU daemon](../tools/gpu-study/README.md) for GLES.
-System_server, Settings, Clock, Contacts and Calendar ran this way on
-disposable data. Direct ANGLE still uses spawn. The proxy supports a
-[subset of GLES](https://github.com/hahnlee/aim/issues/3117).
+Four disposable boots reached completion in 3.73–4.11 s. Settings, Clock,
+Contacts and Calendar submitted frames in each. Direct ANGLE still uses spawn.
+The [renderer coverage](../tools/gpu-study/README.md#renderer-coverage)
+check accounts for 922 proxy exports, 7 Android paths and 6 non-Metal entries.
 
 ## How to reproduce
 

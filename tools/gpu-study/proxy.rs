@@ -16,9 +16,10 @@ include!("calls.rs");
 extern "C" fn glBindBuffer(target: u32, buffer: u32) {
     with_link(|l| {
         match target {
+            0x8893 => l.state().arrays.bind_elements(buffer),
             0x8892 => l.state().array = buffer,
-            // Pixel transfers in this probe use guest memory exclusively.
-            0x88eb | 0x88ec => assert_eq!(buffer, 0),
+            0x88eb => l.state().pack = buffer,
+            0x88ec => l.state().unpack = buffer,
             _ => {}
         }
         l.submit(BIND_BUFFER, &[target, buffer], &[])
@@ -41,7 +42,7 @@ fn data<'a>(p: *const u8, n: usize) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(p, n) }
 }
 impl Link {
-    fn copy_to(&mut self, p: *mut u8, n: usize) {
+    pub(super) fn copy_to(&mut self, p: *mut u8, n: usize) {
         assert!(n <= LIMIT);
         if n > 0 {
             assert!(!p.is_null());
@@ -55,19 +56,23 @@ impl Link {
 
 #[derive(Default)]
 pub(super) struct State {
-    pub vertex: usize,
+    pub arrays: arrays::Arrays,
     pub array: u32,
+    pub pack: u32,
+    pub unpack: u32,
+    pub pack_layout: [u32; 4],
+    pub skips: [u32; 2],
     align: usize,
     row: usize,
-    maps: HashMap<u32, (Vec<u8>, u32)>,
+    pub(super) maps: HashMap<u32, (Vec<u8>, u32)>,
 }
 impl State {
     fn pixel_store(&mut self, key: u32, v: u32) {
         match key {
             0xcf5 if matches!(v, 1 | 2 | 4 | 8) => self.align = v as usize,
             0xcf2 if (v as i32) >= 0 => self.row = v as usize,
-            0xd05 => assert!(matches!(v, 1 | 2 | 4)),
-            0xcf3 | 0xcf4 | 0xd02 | 0xd03 | 0xd04 => assert_eq!(v, 0),
+            0xd02..=0xd05 if (v as i32) >= 0 => self.pack_layout[(key - 0xd02) as usize] = v,
+            0xcf3 | 0xcf4 if (v as i32) >= 0 => self.skips[(key - 0xcf3) as usize] = v,
             _ => {}
         }
     }
@@ -95,8 +100,13 @@ extern "C" fn glBufferSubData(target: u32, offset: usize, size: usize, p: *const
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn glMapBufferRange(target: u32, offset: usize, size: usize, access: u32) -> *mut u8 {
-    assert!(size <= LIMIT && access & 0x10 == 0);
+pub(super) extern "C" fn glMapBufferRange(
+    target: u32,
+    offset: usize,
+    size: usize,
+    access: u32,
+) -> *mut u8 {
+    assert!(size <= LIMIT);
     with_link(|l| {
         l.submit(MAP, &[target, offset.encode(), size.encode(), access], &[]);
         let id = l.word();
@@ -115,13 +125,13 @@ extern "C" fn glMapBufferRange(target: u32, offset: usize, size: usize, access: 
     })
 }
 #[unsafe(no_mangle)]
-extern "C" fn glUnmapBuffer(target: u32) -> u8 {
+pub(super) extern "C" fn glUnmapBuffer(target: u32) -> u8 {
     with_link(|l| {
         l.submit(UNMAP, &[target], &[]);
         let id = l.word();
         if id != 0 {
             let (bytes, access) = l.state().maps.remove(&id).unwrap();
-            if access & 2 != 0 {
+            if access & 0x12 == 2 {
                 l.socket.write_all(&bytes).unwrap()
             }
         }
@@ -143,13 +153,28 @@ extern "C" fn glTexSubImage2D(
     with_link(|l| {
         let n = {
             let s = l.state();
-            upload_size(w, h, format, ty, s.row, s.align)
+            if s.unpack != 0 {
+                None
+            } else {
+                Some(upload_span(w, h, format, ty, s.row, s.align, s.skips))
+            }
         };
-        l.submit(
-            TEX_UPLOAD,
-            &[target, level, x, y, w, h, format, ty, n.encode()],
-            data(p, n),
-        )
+        let args = [
+            target,
+            level,
+            x,
+            y,
+            w,
+            h,
+            format,
+            ty,
+            n.map_or(u32::MAX, Word::encode),
+        ];
+        if let Some(n) = n {
+            l.submit(TEX_UPLOAD, &args, data(p, n))
+        } else {
+            l.submit(TEX_UPLOAD, &args, &(p as usize).to_le_bytes())
+        }
     })
 }
 macro_rules! objects {
@@ -167,7 +192,15 @@ macro_rules! objects {
                     for id in bytes.chunks_exact(4) {
                         let id = u32::from_le_bytes(id.try_into().unwrap());
                         if s.array == id { s.array = 0; }
+                        if s.pack==id {s.pack=0;}
+                        if s.unpack==id {s.unpack=0;}
+                        s.arrays.delete(id);
                         s.maps.remove(&id);
+                    }
+                }
+                if $i == 5 {
+                    for id in bytes.chunks_exact(4) {
+                        l.state().arrays.delete_vao(u32::from_le_bytes(id.try_into().unwrap()));
                     }
                 }
                 l.submit(DELETE, &[$i, n], bytes)

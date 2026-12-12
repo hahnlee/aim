@@ -12,13 +12,14 @@ build = root / "_build/angle-source/out/AimRelease"
 out = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else root / "target/aim/gpu-study/angle"
 out.mkdir(exist_ok=True, parents=True)
 metal = build.parents[1] / "src/libANGLE/renderer/metal"
-sources = [metal / "mtl_command_buffer.mm", metal / "ShaderMtl.mm", metal.parents[1] / "Shader.cpp"]
+sources = [metal / "mtl_command_buffer.mm", metal / "ShaderMtl.mm", metal.parents[1] / "Shader.cpp",
+           build.parents[1] / "src/libGLESv2/global_state.cpp"]
 library = "libGLESv2.dylib"
 commands = json.loads(subprocess.check_output(
     ["ninja", "-t", "compdb", "-x", "objcxx", "cxx", "solink"], cwd=build))
 for source in sources:
     shutil.copyfile(source, out / source.name)
-for patch in ("metal-queue.patch", "metal-translation.patch"):
+for patch in ("metal-queue.patch", "metal-translation.patch", "egl-session.patch"):
     subprocess.run(["patch", "-s", "-F", "0", "-i", here / patch], cwd=out, check=True)
 objects = {}
 for source in sources:

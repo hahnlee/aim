@@ -6,6 +6,7 @@ use std::{
     sync::Mutex,
     thread::{self, ThreadId},
 };
+mod decode;
 mod render;
 mod wire;
 use aim_host_gpu::renderer;
@@ -31,6 +32,26 @@ type H = usize;
 unsafe extern "C" {
 
     fn eglGetPlatformDisplay(platform: u32, native: H, attrs: *const isize) -> H;
+    fn eglQueryDisplayAttribEXT(d: H, k: u32, v: *mut H) -> u32;
+    fn eglQueryDisplayAttribANGLE(d: H, k: u32, v: *mut H) -> u32;
+    fn eglQueryDeviceAttribEXT(d: H, k: u32, v: *mut H) -> u32;
+    fn eglQueryDeviceStringEXT(d: H, k: u32) -> *const c_char;
+    fn eglQuerySurfacePointerANGLE(d: H, s: H, k: u32, v: *mut H) -> u32;
+    fn eglQueryDebugKHR(k: u32, v: *mut H) -> u32;
+    fn eglSetValidationEnabledANGLE(enabled: u32);
+    fn eglLabelObjectKHR(d: H, kind: u32, object: H, label: H) -> i32;
+    fn eglCopyMetalSharedEventANGLE(d: H, sync: H) -> H;
+    fn objc_release(object: H);
+    fn eglTerminate(d: H) -> u32;
+    fn eglQueryStringiANGLE(d: H, name: u32, index: u32) -> *const c_char;
+    fn eglProgramCacheQueryANGLE(
+        d: H,
+        index: u32,
+        key: *mut u8,
+        key_size: *mut i32,
+        binary: *mut u8,
+        size: *mut i32,
+    );
     fn eglInitialize(d: H, major: *mut u32, minor: *mut u32) -> u32;
     fn eglChooseConfig(d: H, a: *const u32, c: *mut H, n: u32, count: *mut u32) -> u32;
     fn eglGetConfigs(d: H, configs: *mut H, size: u32, n: *mut u32) -> u32;
@@ -53,6 +74,8 @@ unsafe extern "C" {
     fn glGetString(k: u32) -> *const c_char;
     fn eglGetError() -> u32;
     fn glGetError() -> u32;
+    fn glImportMemoryFdEXT(object: u32, size: u64, ty: u32, fd: i32);
+    fn glImportSemaphoreFdEXT(object: u32, ty: u32, fd: i32);
     fn glCreateProgram() -> u32;
     fn glCreateShader(k: u32) -> u32;
     fn glShaderSource(s: u32, n: u32, src: *const *const u8, len: *const i32);
@@ -80,6 +103,17 @@ unsafe extern "C" {
     fn glClear(mask: u32);
     fn glClearColor(r: f32, g: f32, b: f32, a: f32);
     fn glEnableVertexAttribArray(i: u32);
+    fn glDisableVertexAttribArray(i: u32);
+    fn glEnableClientState(i: u32);
+    fn glDisableClientState(i: u32);
+    fn glVertexPointer(n: u32, t: u32, s: u32, p: *const u8);
+    fn glNormalPointer(t: u32, s: u32, p: *const u8);
+    fn glColorPointer(n: u32, t: u32, s: u32, p: *const u8);
+    fn glTexCoordPointer(n: u32, t: u32, s: u32, p: *const u8);
+    fn glPointSizePointerOES(t: u32, s: u32, p: *const u8);
+    fn glWeightPointerOES(n: u32, t: u32, s: u32, p: *const u8);
+    fn glMatrixIndexPointerOES(n: u32, t: u32, s: u32, p: *const u8);
+    fn glBindVertexArray(id: u32);
     fn glVertexAttribPointer(i: u32, n: i32, k: u32, norm: u8, stride: i32, p: *const u8);
     fn glDrawArrays(mode: u32, first: i32, n: u32);
     fn glGenBuffers(n: i32, ids: *mut u32);
@@ -169,21 +203,76 @@ impl Objects {
         self.0.iter().copied().filter(|&h| h != 0)
     }
     fn get(&self, i: u32) -> H {
-        if i == 0 { 0 } else { self.0[i as usize - 1] }
+        self.0
+            .get((i as usize).wrapping_sub(1))
+            .copied()
+            .unwrap_or(0)
     }
 }
 #[derive(Default)]
 struct Session {
+    display_key: usize,
+    arrays: HashMap<(u32, u32), Vec<u8>>,
     presents: u64,
     d: H,
     images: Objects,
+    devices: Objects,
+    events: Objects,
+    pixmaps: Objects,
+    buffers: Objects,
+    no_validation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    errors: HashMap<u32, std::collections::VecDeque<u32>>,
+    native_objects: Objects,
+    syncs: Objects,
+    streams: Objects,
     contexts: Objects,
     surfaces: Objects,
     configs: Objects,
     bindings: HashMap<ThreadId, [u32; 3]>,
     retired: Vec<(u8, u32)>,
 }
+// Reuse a key only after every worker has released the display. With a
+// shared EGLDisplay one process could terminate another process's contexts.
+static DISPLAY_KEYS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
 impl Session {
+    fn key(&mut self) -> usize {
+        if self.display_key == 0 {
+            let mut keys = DISPLAY_KEYS.lock().unwrap();
+            let index = keys.iter().position(|v| !*v).unwrap_or(keys.len());
+            if index == keys.len() {
+                keys.push(true);
+            } else {
+                keys[index] = true;
+            }
+            self.display_key = index + 1;
+        }
+        self.display_key
+    }
+    fn terminate(&mut self, display: H) -> u32 {
+        let ok = unsafe { eglTerminate(display) };
+        if ok != 0 {
+            for image in self.images.live() {
+                renderer::image_destroyed(image);
+            }
+            for ctx in self.contexts.live() {
+                renderer::context_destroyed(ctx);
+            }
+            for objects in [
+                &mut self.images,
+                &mut self.contexts,
+                &mut self.configs,
+                &mut self.surfaces,
+                &mut self.syncs,
+                &mut self.streams,
+            ] {
+                objects.0.clear();
+            }
+            self.retired.clear();
+            self.errors.clear();
+        }
+        ok
+    }
+
     fn bind(&mut self, current: [u32; 3]) {
         let tid = thread::current().id();
         if current == [0; 3] {
@@ -211,6 +300,8 @@ impl Session {
             if !bound {
                 if kind == DESTROY_CONTEXT {
                     renderer::context_destroyed(objects.get(id));
+                    self.errors.remove(&id);
+                    self.arrays.retain(|&(ctx, _), _| ctx != id);
                 }
                 objects.0[id as usize - 1] = 0;
             }
@@ -224,20 +315,23 @@ impl Drop for Session {
             if self.d != 0 {
                 let pool = objc_autoreleasePoolPush();
                 assert!(self.bindings.is_empty());
-                for image in self.images.live() {
-                    assert_ne!(eglDestroyImageKHR(self.d, image), 0);
-                    renderer::image_destroyed(image);
-                }
-                for s in self.surfaces.live() {
-                    assert_ne!(eglDestroySurface(self.d, s), 0)
-                }
-                for c in self.contexts.live() {
-                    assert_ne!(eglDestroyContext(self.d, c), 0);
-                    renderer::context_destroyed(c);
+                if self.terminate(self.d) == 0 {
+                    eprintln!(
+                        "GPU session failed: eglTerminate error {:#x}",
+                        eglGetError()
+                    );
                 }
                 eglReleaseThread();
                 objc_autoreleasePoolPop(pool);
             }
+        }
+        for event in self.events.0.drain(..) {
+            if event != 0 {
+                unsafe { objc_release(event) }
+            }
+        }
+        if self.display_key != 0 {
+            DISPLAY_KEYS.lock().unwrap()[self.display_key - 1] = false;
         }
     }
 }
@@ -331,16 +425,116 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
     let mut pixels = Vec::new();
     let mut shared = None::<shared::Mapping>;
     let mut vertices = Vec::new();
+    let mut validation = true;
+    let no_validation = session.lock().unwrap().no_validation.clone();
     loop {
         let mut in_flight = None;
         // SAFETY: sizes are bounded before allocating output storage. Every
         // pointer passed to ANGLE belongs to this request or the active session.
         unsafe {
+            let enabled = !no_validation.load(std::sync::atomic::Ordering::Relaxed);
+            if enabled != validation {
+                eglSetValidationEnabledANGLE(enabled as u32);
+                validation = enabled;
+            }
             match op[0] {
+                VALIDATION => {
+                    let enabled = w!() != 0;
+                    eglSetValidationEnabledANGLE(enabled as u32);
+                    no_validation.store(!enabled, std::sync::atomic::Ordering::Relaxed);
+                    validation = enabled;
+                    reply!(VALIDATION)
+                }
+                LABEL_OBJECT => {
+                    let (display, kind, id, label) =
+                        (d!(), w!(), w!(), w!() as usize | (w!() as usize) << 32);
+                    let s = session.lock().unwrap();
+                    let object = match kind {
+                        0x33b1 => display,
+                        0x33b2 => s.contexts.get(id),
+                        0x33b3 => s.surfaces.get(id),
+                        0x33b4 => s.images.get(id),
+                        0x33b5 => s.syncs.get(id),
+                        0x33b6 => s.streams.get(id),
+                        _ => 0,
+                    };
+                    reply!(eglLabelObjectKHR(display, kind, object, label))
+                }
+                COPY_EVENT => {
+                    let (display, id) = (d!(), w!());
+                    let mut s = session.lock().unwrap();
+                    let event = eglCopyMetalSharedEventANGLE(display, s.syncs.get(id));
+                    if event != 0 && s.events.live().any(|e| e == event) {
+                        objc_release(event);
+                    }
+                    reply!(s.events.id(event))
+                }
                 DISPLAY => {
                     let mut s = session.lock().unwrap();
-                    s.d = eglGetPlatformDisplay(0x3202, 0, [0x3203, 0x3489, 0x3038].as_ptr());
+                    let key = s.key() as isize;
+                    s.d = eglGetPlatformDisplay(
+                        0x3202,
+                        0,
+                        [0x3203, 0x3489, 0x34dc, key, 0x3038].as_ptr(),
+                    );
                     reply!(s.d != 0)
+                }
+                EGL_ATTRIBUTE => {
+                    let (kind, id, surface, key) = (w!(), w!(), w!(), w!());
+                    let mut s = session.lock().unwrap();
+                    let d = if id == 1 { s.d } else { 0 };
+                    let mut value = 0;
+                    let ok = match kind {
+                        0 => eglQueryDisplayAttribEXT(d, key, &mut value),
+                        1 => eglQueryDisplayAttribANGLE(d, key, &mut value),
+                        2 => eglQueryDeviceAttribEXT(s.devices.get(id), key, &mut value),
+                        3 => {
+                            eglQuerySurfacePointerANGLE(d, s.surfaces.get(surface), key, &mut value)
+                        }
+                        4 => eglQueryDebugKHR(key, &mut value),
+                        _ => return Err(io::Error::other("unknown attribute query")),
+                    };
+                    if ok != 0 {
+                        value = match (kind, key) {
+                            (0 | 1, 0x322c) => s.devices.id(value) as H,
+                            (2 | 3, _) | (4, 0x33b8) => s.native_objects.id(value) as H,
+                            _ => value,
+                        };
+                    }
+                    reply!(ok);
+                    out.write_all(&value.to_le_bytes())?;
+                }
+                TERMINATE => {
+                    let display = d!();
+                    worker.pack.reset();
+                    reply!(session.lock().unwrap().terminate(display))
+                }
+                PROGRAM_CACHE => {
+                    let (display, index, a, b) = (d!(), w!(), w!() as usize, w!() as usize);
+                    assert!(a <= LIMIT && b <= LIMIT);
+                    let (mut k, mut n) = (a as i32, b as i32);
+                    let mut key = vec![0; a];
+                    let mut binary = vec![0; b];
+                    let ptr = |v: &mut Vec<u8>| {
+                        if v.is_empty() {
+                            std::ptr::null_mut()
+                        } else {
+                            v.as_mut_ptr()
+                        }
+                    };
+                    eglProgramCacheQueryANGLE(
+                        display,
+                        index,
+                        ptr(&mut key),
+                        &mut k,
+                        ptr(&mut binary),
+                        &mut n,
+                    );
+                    reply!(k, n);
+                    if k as usize <= a && n as usize <= b {
+                        out.write_all(&key[..k as usize])?;
+                        out.write_all(&binary[..n as usize])?;
+                    }
                 }
                 INITIALIZE => {
                     let (mut a, mut b) = (0, 0);
@@ -437,9 +631,15 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                         _ => reply!(eglSurfaceAttrib(d, s.surfaces.get(id), k, arg)),
                     }
                 }
-                QUERY_STRING | GL_STRING | STRING_I => {
+                QUERY_STRING | GL_STRING | STRING_I | EGL_STRING_I | DEVICE_STRING => {
                     let p = if op[0] == QUERY_STRING {
                         eglQueryString(d!(), w!())
+                    } else if op[0] == DEVICE_STRING {
+                        let id = w!();
+                        let device = session.lock().unwrap().devices.get(id);
+                        eglQueryDeviceStringEXT(device, w!())
+                    } else if op[0] == EGL_STRING_I {
+                        eglQueryStringiANGLE(d!(), w!(), w!())
                     } else if op[0] == STRING_I {
                         glGetStringi(w!(), w!())
                     } else {
@@ -454,7 +654,49 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                     }
                 }
                 EGL_ERROR => reply!(eglGetError()),
-                GL_ERROR => reply!(glGetError()),
+                GL_ERROR => {
+                    let mut s = session.lock().unwrap();
+                    let ctx = s.bindings.get(&thread::current().id()).map_or(0, |v| v[2]);
+                    let error = s
+                        .errors
+                        .get_mut(&ctx)
+                        .and_then(|q| q.pop_front())
+                        .unwrap_or_else(|| glGetError());
+                    reply!(error)
+                }
+                IMPORT_FD => {
+                    let (memory, object, size, ty) =
+                        (w!() != 0, w!(), w!() as u64 | (w!() as u64) << 32, w!());
+                    reply!(IMPORT_FD);
+                    let file = descriptor::recv(&out)?;
+                    let fd = file.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+                    let mut s = session.lock().unwrap();
+                    let ctx = s.bindings.get(&thread::current().id()).map_or(0, |v| v[2]);
+                    let pending = s.errors.entry(ctx).or_default();
+                    for _ in 0..16 {
+                        let error = glGetError();
+                        if error == 0 {
+                            break;
+                        }
+                        if !pending.contains(&error) {
+                            pending.push_back(error);
+                        }
+                    }
+                    if memory {
+                        glImportMemoryFdEXT(object, size, ty, fd);
+                    } else {
+                        glImportSemaphoreFdEXT(object, ty, fd);
+                    }
+                    let error = glGetError();
+                    if error == 0 {
+                        if let Some(file) = file {
+                            std::mem::forget(file);
+                        }
+                    } else if !pending.contains(&error) {
+                        pending.push_back(error);
+                    }
+                    reply!(error == 0)
+                }
                 CREATE_PROGRAM => reply!(glCreateProgram()),
                 CREATE_SHADER => reply!(glCreateShader(w!())),
                 SHADER_SOURCE => {
@@ -496,6 +738,52 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                     f32::from_bits(w!()),
                     f32::from_bits(w!()),
                 ),
+                VAO => glBindVertexArray(w!()),
+                ARRAY_STATE => {
+                    let (i, on) = (w!(), w!() != 0);
+                    match (i >= 0x8000, on) {
+                        (true, true) => glEnableClientState(i),
+                        (true, false) => glDisableClientState(i),
+                        (false, true) => glEnableVertexAttribArray(i),
+                        (false, false) => glDisableVertexAttribArray(i),
+                    }
+                }
+                ARRAY_SOURCE => {
+                    let (i, n, ty, norm, stride, buffer) = (w!(), w!(), w!(), w!(), w!(), w!());
+                    let bound = render::integer(0x8894);
+                    let p = if buffer != 0 {
+                        if bound != buffer {
+                            return Err(io::Error::other("vertex buffer binding changed"));
+                        }
+                        (w!() as usize | (w!() as usize) << 32) as *const u8
+                    } else {
+                        let (offset, length) = (w!() as usize, w!() as usize);
+                        assert!(offset + length <= LIMIT);
+                        let data = r.bytes(length)?;
+                        let mut s = session.lock().unwrap();
+                        let ctx = s.bindings[&thread::current().id()][2];
+                        let v = s.arrays.entry((ctx, i)).or_default();
+                        v.resize(offset + length, 0);
+                        v[offset..].copy_from_slice(&data);
+                        if bound != 0 {
+                            glBindBuffer(0x8892, 0);
+                        }
+                        v.as_ptr()
+                    };
+                    match i {
+                        0x8074 => glVertexPointer(n, ty, stride, p),
+                        0x8075 => glNormalPointer(ty, stride, p),
+                        0x8076 => glColorPointer(n, ty, stride, p),
+                        0x8078 => glTexCoordPointer(n, ty, stride, p),
+                        0x8844 => glMatrixIndexPointerOES(n, ty, stride, p),
+                        0x86ad => glWeightPointerOES(n, ty, stride, p),
+                        0x8b9c => glPointSizePointerOES(ty, stride, p),
+                        _ => glVertexAttribPointer(i, n as i32, ty, norm as u8, stride as i32, p),
+                    }
+                    if buffer == 0 && bound != 0 {
+                        glBindBuffer(0x8892, bound);
+                    }
+                }
                 DRAW => {
                     let mode = w!();
                     let n = w!();
@@ -653,6 +941,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                         return Err(io::Error::other("mapping acknowledgement"));
                     }
                 }
+                REGISTRY => decode::execute(&mut r, &mut out, session)?,
                 _ => render::execute(op[0], &mut r, &mut out, session)?,
             }
         }
@@ -699,6 +988,7 @@ fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
                     return Ok(());
                 }
                 serve(socket, op, session)
+                    .map_err(|e| io::Error::new(e.kind(), format!("pid={pid}: {e}")))
             }));
             let mut i = 0;
             while i < workers.len() {

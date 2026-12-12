@@ -126,21 +126,7 @@ pub fn upload_size(w: u32, h: u32, format: u32, ty: u32, row: usize, align: usiz
     if w == 0 || h == 0 {
         return 0;
     }
-    let channels = match format {
-        0x1903 | 0x1906 | 0x1909 => 1,
-        0x8227 | 0x190a => 2,
-        0x1907 => 3,
-        0x1908 | 0x80e1 => 4,
-        _ => panic!("unsupported texture format {format:x}"),
-    };
-    let bpp = match ty {
-        0x1401 => channels,
-        0x140b => 2 * channels,
-        0x1406 => 4 * channels,
-        0x8363 | 0x8033 | 0x8034 => 2,
-        0x8368 => 4,
-        _ => panic!("unsupported texture type {ty:x}"),
-    };
+    let bpp = pixel_bytes(format as i64, ty as i64) as usize;
     let row = if row == 0 { w as usize } else { row };
     let align = if align == 0 { 4 } else { align };
     assert!(
@@ -156,6 +142,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_pixel_local_clear_values_have_four_components() {
+        for key in 0x96e7..=0x96eb {
+            assert_eq!(components(key), 1);
+        }
+        for key in 0x96ec..=0x96ee {
+            assert_eq!(components(key), 4);
+        }
+    }
+
+    #[test]
     fn upload_does_not_read_padding_after_the_last_row() {
         assert_eq!(upload_size(3, 2, 0x1907, 0x1401, 0, 4), 12 + 9);
         assert_eq!(upload_size(2, 3, 0x1908, 0x1401, 5, 8), 48 + 8);
@@ -163,3 +159,139 @@ mod tests {
         assert_eq!(upload_size(4, 1, 0x1907, 0x8363, 0, 4), 8);
     }
 }
+
+pub const REGISTRY: u8 = 84;
+
+pub fn clear_bytes(buffer: i64) -> i64 {
+    if buffer == 0x1800 { 16 } else { 4 }
+}
+
+pub fn components(key: i64) -> i64 {
+    match key {
+        0x1004
+        | 0x2201
+        | 0x2501
+        | 0x2502
+        | 0x1200..=0x1203
+        | 0x1600
+        | 0x1602
+        | 0x0b66
+        | 0x0b53
+        | 0x8626
+        | 0x8b9d
+        | 0x0ba2
+        | 0x0c10
+        | 0x96ec..=0x96ee
+        | 0x0c23 => 4,
+        0x1204 | 0x8129 => 3,
+        0x0b70 => 2,
+        _ => 1,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[allow(non_camel_case_types)]
+pub enum Payload {
+    offsets,
+    input,
+    output,
+    string,
+    strings,
+    attrs,
+}
+
+pub trait Scalar {
+    fn bits(self) -> u64;
+    fn from_bits64(v: u64) -> Self;
+}
+macro_rules! scalar {
+    ($($ty:ty),*) => {$(impl Scalar for $ty {
+        fn bits(self) -> u64 { self as u64 }
+        fn from_bits64(v: u64) -> Self { v as Self }
+    })*}
+}
+scalar!(u8, i8, i16, u16, i32, u32, i64, u64, isize, usize);
+impl Scalar for f32 {
+    fn bits(self) -> u64 {
+        self.to_bits() as u64
+    }
+    fn from_bits64(v: u64) -> Self {
+        Self::from_bits(v as u32)
+    }
+}
+impl Scalar for () {
+    fn bits(self) -> u64 {
+        0
+    }
+    fn from_bits64(_: u64) -> Self {}
+}
+#[allow(non_camel_case_types)]
+pub type unit = ();
+#[allow(non_camel_case_types)]
+pub type syncs = usize;
+#[allow(non_camel_case_types)]
+pub type streams = usize;
+pub const MAPPED_ID: u8 = 85;
+pub const FLUSH_MAP: u8 = 86;
+
+pub fn pixel_bytes(format: i64, ty: i64) -> i64 {
+    let channels = match format {
+        0x1901..=0x1906 | 0x1909 | 0x8d94..=0x8d96 => 1,
+        0x8227 | 0x8228 | 0x190a | 0x84f9 => 2,
+        0x1907 | 0x80e0 | 0x8d98 | 0x8c40 => 3,
+        0x1908 | 0x80e1 | 0x8d99 | 0x8c42 => 4,
+        _ => 0,
+    };
+    match ty {
+        0x1400 | 0x1401 => channels,
+        0x1402 | 0x1403 | 0x140b | 0x8d61 => 2 * channels,
+        0x1404..=0x1406 | 0x140c => 4 * channels,
+        0x8363..=0x8366 | 0x8033 | 0x8034 => 2,
+        0x8367 | 0x8368 | 0x8035 | 0x8036 | 0x84fa | 0x8c3b | 0x8c3e => 4,
+        0x8dad => 8,
+        _ => 0,
+    }
+}
+
+pub fn perf_bytes(key: i64) -> i64 {
+    if key == 0x8bc1 { 16 } else { 4 }
+}
+#[allow(non_camel_case_types)]
+pub type images = usize;
+
+pub fn upload_span(
+    w: u32,
+    h: u32,
+    f: u32,
+    ty: u32,
+    row: usize,
+    align: usize,
+    skips: [u32; 2],
+) -> usize {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let stride = if row == 0 { w as usize } else { row };
+    let len = upload_size(w, h.checked_add(skips[0]).unwrap(), f, ty, stride, align)
+        + skips[1] as usize * pixel_bytes(f as i64, ty as i64) as usize;
+    assert!(len <= LIMIT);
+    len
+}
+pub const TERMINATE: u8 = 87;
+pub const EGL_STRING_I: u8 = 88;
+pub const PROGRAM_CACHE: u8 = 89;
+pub const VAO: u8 = 90;
+pub const ARRAY_STATE: u8 = 91;
+pub const ARRAY_SOURCE: u8 = 92;
+pub const EGL_ATTRIBUTE: u8 = 93;
+pub const DEVICE_STRING: u8 = 94;
+pub const IMPORT_FD: u8 = 95;
+pub const VALIDATION: u8 = 96;
+pub const LABEL_OBJECT: u8 = 97;
+pub const COPY_EVENT: u8 = 98;
+#[allow(non_camel_case_types)]
+pub type devices = usize;
+#[allow(non_camel_case_types)]
+pub type surfaces = usize;
+#[allow(non_camel_case_types)]
+pub type buffers = usize;

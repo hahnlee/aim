@@ -1,0 +1,5 @@
+--- global_state.cpp
++++ global_state.cpp
+@@ -31 +31 @@
+-bool g_EGLValidationEnabled = true;
++thread_local bool g_EGLValidationEnabled = true;

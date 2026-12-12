@@ -94,10 +94,10 @@ and spawn together, pass `--gpu DIR` to guest-init instead of
 `--gpu-daemon DIR`. The userdata template uses direct ANGLE.
 Building aim-linux-abi with `--no-default-features` removes native fork.
 
-Three consecutive disposable headless boots with the default renderer
-reached `sys.boot_completed` in 3.05–3.38 s. In each, system_server and
+Four disposable headless boots with the expanded default renderer
+reached `sys.boot_completed` in 3.73–4.11 s. In each, system_server and
 Settings, Clock, Contacts and Calendar acknowledged the same zygote
-parent. All twelve app launches submitted frames. Each boot also logged
+parent. All sixteen app launches submitted frames. Earlier boots logged
 the known [libc fault](https://github.com/hahnlee/aim/issues/2647).
 These checks cover the matching image driver and the tested apps only.
 

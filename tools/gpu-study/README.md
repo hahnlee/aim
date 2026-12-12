@@ -1,7 +1,7 @@
 # Persistent Metal renderer
 
 Standard boots use the renderer with eligible [native forks](../../docs/fork.md#android-zygote-study). Guest-init owns the daemon and its private socket.
-The standalone comparison below uses spawn on both paths.
+The standalone comparison exercises both direct ANGLE and the daemon.
 
 This macOS arm64 experiment runs the Android graphics test through two
 backends. The control runs ANGLE in process. The other
@@ -152,15 +152,30 @@ binaries, uniforms, buffer mapping, texture uploads and EGL images.
 The threaded fixture checks mapped vertices at a nonzero offset, an
 indexed draw, index readback and padded texture rows on both paths.
 
-This subset assumes valid inputs. Client arrays use a single two-float
-position attribute. Indexed draws require a bound element buffer. Maps
-must be unmapped in the same context, with no explicit flush. Unsynchronized
-write-only maps must replace the mapped range. Pixel transfers use client
-memory, no row or pixel skips, and RGBA8 readback. The daemon reserves the
-pack buffer binding. Unsupported layouts and transport failures can abort.
-ANGLE's extension strings exceed the supported calls. The probe does not
-establish arbitrary APK compatibility, full composition coverage, device
-loss recovery or Vulkan support. See [#3117](https://github.com/hahnlee/aim/issues/3117).
+### Renderer coverage
+
+`python3 tools/gpu-study/registry.py` regenerates the typed call list from the
+pinned ANGLE registry. Both renderer builds check the compiled exports
+against the 935-entry host table. The proxy provides 922 symbols. Android
+handles the two display lookups, three window constructors, native buffer
+conversion and native fence duplication. Metal does not expose the remaining
+six Vulkan image, Vulkan storage flag and D3D stream entry points. The
+explicit sets are in [registry.py](registry.py). Symbol coverage establishes
+routing only. The [graphics test](../../crates/aim-linux-abi/tests/graphics.rs)
+checks the exercised layouts and results.
+
+Scalar commands preserve register widths. Flat pointer payloads use bounded
+copies. The daemon checks the actual buffer binding before requesting pixel
+or index data or accepting an offset. Context state tracks vertex sources,
+mapped ranges and pixel layout. Multi-draw element arrays require a bound
+index buffer. A single transfer is limited to 64 MiB. Use trusted input.
+Malformed layouts or broken connections can still abort the client.
+See [#3117](https://github.com/hahnlee/aim/issues/3117).
+
+Each session gets its own ANGLE display key. A private build of ANGLE makes
+the EGL validation switch thread-local. Workers apply their own session's
+setting before dispatch. The native comparison terminates each child display
+while the parent continues checking its original pixels.
 
 ## Window buffers and native fences
 

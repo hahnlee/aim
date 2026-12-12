@@ -358,33 +358,11 @@ fn graphics(study: bool) {
         .unwrap();
     assert!(built.success());
     if study {
-        compare(&guest, &dir);
+        compare(&guest, &dir, &allocator_log);
         let _ = aim_linux_abi::cache::remove_tree(&dir);
         return;
     }
-    let out = guest.run(&["/data/local/tmp/gles_triangle"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    eprintln!("{stdout}");
-    assert!(
-        out.status.success()
-            && stdout.contains("ok SurfaceControl-style handoff: 240 frames, 3 buffers, acquire/release fences, all pixels")
-            && stdout.contains("ok native fences: sync_file wait, info, merge, import, fork")
-            && stdout.contains("ok done"),
-        "{:?}\n{stdout}\n{}\nallocator:\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr),
-        log_of(&allocator_log)
-    );
-    let out = guest.pending_fence("pending");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    eprintln!("{stdout}");
-    assert!(
-        out.status.success()
-            && stdout.contains("ok pending native fence: timeout, context-free wait, ownership"),
-        "{:?}\n{stdout}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr),
-    );
+    full_graphics(&guest, &allocator_log);
     // Zygote's pattern: the display got (or initialized) before a fork
     // without exec, and a shader no cache has seen compiled in the child.
     let out = guest.run(&["/data/local/tmp/gles_triangle", "fork"]);
@@ -399,7 +377,33 @@ fn graphics(study: bool) {
     let _ = aim_linux_abi::cache::remove_tree(&dir);
 }
 
-fn compare(guest: &Guest<'_>, dir: &Path) {
+fn full_graphics(guest: &Guest<'_>, allocator_log: &Path) {
+    let out = guest.run(&["/data/local/tmp/gles_triangle"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!("{stdout}");
+    assert!(
+        out.status.success()
+            && stdout.contains("ok SurfaceControl-style handoff: 240 frames, 3 buffers, acquire/release fences, all pixels")
+            && stdout.contains("ok native fences: sync_file wait, info, merge, import, fork")
+            && stdout.contains("ok done"),
+        "{:?}\n{stdout}\n{}\nallocator:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        log_of(allocator_log)
+    );
+    let out = guest.pending_fence("pending");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!("{stdout}");
+    assert!(
+        out.status.success()
+            && stdout.contains("ok pending native fence: timeout, context-free wait, ownership"),
+        "{:?}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+fn compare(guest: &Guest<'_>, dir: &Path, allocator_log: &Path) {
     use std::io::BufRead;
     use std::os::unix::fs::{DirBuilderExt, symlink};
     let bin = aim_paths::out().join("gpu-study");
@@ -428,6 +432,7 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
         binder: guest.binder.clone(),
         gpu,
     };
+    full_graphics(&remote, allocator_log);
     for (name, g) in [("direct", guest), ("remote", &remote)] {
         let start = Instant::now();
         let out = g.run(&["/data/local/tmp/gles_triangle", "fork"]);
