@@ -51,3 +51,5 @@ pub const BIND_FRAMEBUFFER: u8 = 47;
 pub const ENABLE: u8 = 48;
 pub const DISABLE: u8 = 49;
 pub const SCISSOR: u8 = 50;
+pub const SESSION: u8 = 51;
+pub const RELEASE_THREAD: u8 = 52;

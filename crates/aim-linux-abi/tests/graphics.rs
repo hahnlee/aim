@@ -436,6 +436,17 @@ fn compare(guest: &Guest<'_>, dir: &Path) {
         );
     }
 
+    for (name, g) in [("direct", guest), ("remote", &remote)] {
+        let out = g.pending_fence("threads");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        eprintln!("{name} {stdout} {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success()
+                && stdout.contains("ok concurrent EGL")
+                && stdout.contains("ok ordered window fence")
+        );
+    }
+
     let control = Command::new(bin.join("native"))
         .arg(remote.gpu.join("gpu.sock"))
         .output()

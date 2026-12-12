@@ -1,7 +1,13 @@
-// Experimental single-render-thread GLES transport. The probe loads
+// Experimental multi-thread GLES transport. The probe loads
 // this library under both ANGLE sonames from a private directory.
 #![allow(non_snake_case)]
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 mod wire;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -26,33 +32,62 @@ unsafe extern "C" {
 struct Link {
     socket: UnixStream,
     queued: Vec<u8>,
-    strings: Vec<CString>,
-    vertex: usize,
+    vertex: Option<Arc<AtomicUsize>>,
     pixels: Option<shared::Mapping>,
 }
-fn link() -> std::sync::MutexGuard<'static, Link> {
-    static LINK: OnceLock<Mutex<Link>> = OnceLock::new();
-    LINK.get_or_init(|| {
+
+// Client-side arrays are context state, even when a different thread
+// makes the context current. Never send a client pointer to the renderer.
+fn vertices() -> &'static Mutex<HashMap<H, Arc<AtomicUsize>>> {
+    static ARRAYS: OnceLock<Mutex<HashMap<H, Arc<AtomicUsize>>>> = OnceLock::new();
+    ARRAYS.get_or_init(Default::default)
+}
+
+fn connect() -> Link {
+    static CONTROL: OnceLock<Mutex<UnixStream>> = OnceLock::new();
+    let control = CONTROL.get_or_init(|| {
         let mut i: DlInfo = unsafe { std::mem::zeroed() };
-        assert_ne!(unsafe { dladdr(link as *const c_void, &mut i) }, 0);
+        assert_ne!(unsafe { dladdr(connect as *const c_void, &mut i) }, 0);
         let path = Path::new(std::ffi::OsStr::from_bytes(
             unsafe { CStr::from_ptr(i.file) }.to_bytes(),
         ));
-        let socket = UnixStream::connect(path.with_file_name("gpu.sock")).unwrap();
+        let mut socket = UnixStream::connect(path.with_file_name("gpu.sock")).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
-        Mutex::new(Link {
-            socket,
-            queued: vec![],
-            strings: vec![],
-            vertex: 0,
-            pixels: None,
-        })
-    })
-    .lock()
-    .unwrap()
+        socket.write_all(&[SESSION]).unwrap();
+        let mut ack = [0];
+        socket.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [SESSION]);
+        Mutex::new(socket)
+    });
+    let (socket, worker) = UnixStream::pair().unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    descriptor::send(&control.lock().unwrap(), Some(worker.as_raw_fd())).unwrap();
+    Link {
+        socket,
+        queued: vec![],
+        vertex: None,
+        pixels: None,
+    }
 }
+
+fn with_link<T>(f: impl FnOnce(&mut Link) -> T) -> T {
+    thread_local! {
+        static LINK: std::cell::RefCell<Link> = std::cell::RefCell::new(connect());
+    }
+    LINK.with_borrow_mut(f)
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // Submit pending commands before EOF releases the worker's context.
+        self.flush();
+    }
+}
+
 impl Link {
     fn submit(&mut self, op: u8, words: &[u32], data: &[u8]) {
         let q = &mut self.queued;
@@ -87,17 +122,21 @@ impl Link {
         let mut b = vec![0; len];
         self.receive(&mut b);
         let s = CString::from_vec_with_nul(b).unwrap();
-        if let Some(old) = self.strings.iter().find(|old| **old == s) {
+        // Display strings may outlive the thread which queried them.
+        static STRINGS: Mutex<Vec<CString>> = Mutex::new(Vec::new());
+        let mut strings = STRINGS.lock().unwrap();
+        if let Some(old) = strings.iter().find(|old| **old == s) {
             return old.as_ptr();
         }
-        self.strings.push(s);
-        self.strings.last().unwrap().as_ptr()
+        strings.push(s);
+        strings.last().unwrap().as_ptr()
     }
 }
 fn ask(op: u8, w: &[u32]) -> u32 {
-    let mut l = link();
-    l.submit(op, w, &[]);
-    l.word()
+    with_link(|l| {
+        l.submit(op, w, &[]);
+        l.word()
+    })
 }
 unsafe fn attrs(mut p: *const i32) -> Vec<u32> {
     let mut v = vec![];
@@ -126,22 +165,23 @@ unsafe extern "C" fn eglGetPlatformDisplay(platform: u32, native: H, a: *const i
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn eglInitialize(d: H, major: *mut u32, minor: *mut u32) -> u32 {
-    let mut l = link();
-    l.submit(INITIALIZE, &[d as u32], &[]);
-    let r = l.word();
-    let a = l.word();
-    let b = l.word();
-    if r != 0 {
-        unsafe {
-            if !major.is_null() {
-                *major = a
-            }
-            if !minor.is_null() {
-                *minor = b
+    with_link(|l| {
+        l.submit(INITIALIZE, &[d as u32], &[]);
+        let r = l.word();
+        let a = l.word();
+        let b = l.word();
+        if r != 0 {
+            unsafe {
+                if !major.is_null() {
+                    *major = a
+                }
+                if !minor.is_null() {
+                    *minor = b
+                }
             }
         }
-    }
-    r
+        r
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn eglChooseConfig(
@@ -151,28 +191,29 @@ unsafe extern "C" fn eglChooseConfig(
     size: i32,
     n: *mut u32,
 ) -> u32 {
-    let mut l = link();
-    let a = unsafe { attrs(a) };
-    l.submit(
-        CHOOSE_CONFIG,
-        &[d as u32, if out.is_null() { 0 } else { size as u32 }],
-        &[],
-    );
-    l.submit_words(&a);
-    let ok = l.word();
-    let count = l.word();
-    if ok != 0 {
-        unsafe {
-            *n = count;
-            if !out.is_null() {
-                assert!(count <= size as u32);
-                for i in 0..count {
-                    *out.add(i as usize) = l.word() as H;
+    with_link(|l| {
+        let a = unsafe { attrs(a) };
+        l.submit(
+            CHOOSE_CONFIG,
+            &[d as u32, if out.is_null() { 0 } else { size as u32 }],
+            &[],
+        );
+        l.submit_words(&a);
+        let ok = l.word();
+        let count = l.word();
+        if ok != 0 {
+            unsafe {
+                *n = count;
+                if !out.is_null() {
+                    assert!(count <= size as u32);
+                    for i in 0..count {
+                        *out.add(i as usize) = l.word() as H;
+                    }
                 }
             }
         }
-    }
-    ok
+        ok
+    })
 }
 impl Link {
     fn submit_words(&mut self, w: &[u32]) {
@@ -183,17 +224,23 @@ impl Link {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn eglCreateContext(d: H, c: H, share: H, a: *const i32) -> H {
-    let mut l = link();
-    l.submit(CREATE_CONTEXT, &[d as u32, c as u32, share as u32], &[]);
-    l.submit_words(&unsafe { attrs(a) });
-    l.word() as H
+    with_link(|l| {
+        l.submit(CREATE_CONTEXT, &[d as u32, c as u32, share as u32], &[]);
+        l.submit_words(&unsafe { attrs(a) });
+        let ctx = l.word() as H;
+        if ctx != 0 {
+            vertices().lock().unwrap().insert(ctx, Arc::default());
+        }
+        ctx
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn eglCreatePbufferSurface(d: H, c: H, a: *const i32) -> H {
-    let mut l = link();
-    l.submit(CREATE_PBUFFER, &[d as u32, c as u32], &[]);
-    l.submit_words(&unsafe { attrs(a) });
-    l.word() as H
+    with_link(|l| {
+        l.submit(CREATE_PBUFFER, &[d as u32, c as u32], &[]);
+        l.submit_words(&unsafe { attrs(a) });
+        l.word() as H
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglDestroySurface(d: H, surface: H) -> u32 {
@@ -207,21 +254,33 @@ extern "C" fn eglDestroyContext(d: H, context: H) -> u32 {
 extern "C" fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32 {
     let ok = ask(MAKE_CURRENT, &[d as u32, a as u32, b as u32, c as u32]);
     if ok != 0 {
+        with_link(|l| l.vertex = vertices().lock().unwrap().get(&c).cloned());
         CURRENT.set(c);
     }
     ok
 }
 #[unsafe(no_mangle)]
+extern "C" fn eglReleaseThread() -> u32 {
+    let ok = ask(RELEASE_THREAD, &[]);
+    if ok != 0 {
+        CURRENT.set(0);
+        with_link(|l| l.vertex = None);
+    }
+    ok
+}
+#[unsafe(no_mangle)]
 extern "C" fn eglQueryString(d: H, k: u32) -> *const c_char {
-    let mut l = link();
-    l.submit(QUERY_STRING, &[d as u32, k], &[]);
-    l.string()
+    with_link(|l| {
+        l.submit(QUERY_STRING, &[d as u32, k], &[]);
+        l.string()
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn glGetString(k: u32) -> *const c_char {
-    let mut l = link();
-    l.submit(GL_STRING, &[k], &[]);
-    l.string()
+    with_link(|l| {
+        l.submit(GL_STRING, &[k], &[]);
+        l.string()
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglGetError() -> u32 {
@@ -258,12 +317,12 @@ unsafe extern "C" fn glShaderSource(
             });
         }
     }
-    link().submit(SHADER_SOURCE, &[shader, src.len() as u32], &src)
+    with_link(|l| l.submit(SHADER_SOURCE, &[shader, src.len() as u32], &src))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn glBindAttribLocation(p: u32, i: u32, name: *const c_char) {
     let bytes = unsafe { CStr::from_ptr(name) }.to_bytes();
-    link().submit(BIND_ATTRIB, &[p, i, bytes.len() as u32], bytes)
+    with_link(|l| l.submit(BIND_ATTRIB, &[p, i, bytes.len() as u32], bytes))
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn glGetShaderiv(s: u32, k: u32, v: *mut u32) {
@@ -277,7 +336,7 @@ macro_rules! queued {
     ($id:ident, $name:ident, $($a:ident),*) => {
         #[unsafe(no_mangle)]
         extern "C" fn $name($($a:u32),*) {
-            link().submit($id, &[$($a),*], &[])
+            with_link(|l| l.submit($id, &[$($a),*], &[]))
         }
     }
 }
@@ -290,7 +349,7 @@ queued!(CLEAR, glClear, b);
 queued!(ENABLE_ARRAY, glEnableVertexAttribArray, i);
 #[unsafe(no_mangle)]
 extern "C" fn glClearColor(r: f32, g: f32, b: f32, a: f32) {
-    link().submit(CLEAR_COLOR, &[r, g, b, a].map(f32::to_bits), &[])
+    with_link(|l| l.submit(CLEAR_COLOR, &[r, g, b, a].map(f32::to_bits), &[]))
 }
 #[unsafe(no_mangle)]
 extern "C" fn glVertexAttribPointer(
@@ -302,56 +361,65 @@ extern "C" fn glVertexAttribPointer(
     p: *const c_void,
 ) {
     assert_eq!((i, n, k, norm, stride), (0, 2, 0x1406, 0, 0));
-    link().vertex = p as usize;
+    with_link(|l| {
+        l.vertex
+            .as_ref()
+            .unwrap()
+            .store(p as usize, Ordering::Release)
+    });
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn glDrawArrays(mode: u32, first: i32, n: i32) {
-    let mut l = link();
-    assert!(l.vertex != 0 && first == 0 && (0..=65536).contains(&n));
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            (l.vertex as *const u8).add(first as usize * 8),
-            n as usize * 8,
-        )
-    };
-    l.submit(DRAW, &[mode, n as u32], bytes);
+    with_link(|l| {
+        let vertex = l.vertex.as_ref().unwrap().load(Ordering::Acquire);
+        assert!(vertex != 0 && first == 0 && (0..=65536).contains(&n));
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (vertex as *const u8).add(first as usize * 8),
+                n as usize * 8,
+            )
+        };
+        l.submit(DRAW, &[mode, n as u32], bytes);
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn glReadPixels(x: u32, y: u32, w: u32, h: u32, f: u32, t: u32, p: *mut u8) {
     assert_eq!((f, t), (0x1908, 0x1401));
     assert!(w <= 4096 && h <= 4096 && !p.is_null());
-    let mut l = link();
-    if l.pixels.is_none() {
-        l.submit(SHARED, &[], &[]);
-        let mut name = [0; 28];
-        l.receive(&mut name);
-        l.pixels = Some(shared::Mapping::open(&name, false).unwrap());
-        l.socket.write_all(&[SHARED]).unwrap();
-    }
-    l.submit(READ_PIXELS, &[x, y, w, h], &[]);
-    assert_eq!(l.word(), READ_PIXELS as u32);
-    // SAFETY: readback completed before the response. The lock prevents
-    // another request until this guest buffer has been populated.
-    unsafe {
-        std::ptr::copy_nonoverlapping(l.pixels.as_ref().unwrap().ptr(), p, (w * h * 4) as usize)
-    }
+    with_link(|l| {
+        if l.pixels.is_none() {
+            l.submit(SHARED, &[], &[]);
+            let mut name = [0; 28];
+            l.receive(&mut name);
+            l.pixels = Some(shared::Mapping::open(&name, false).unwrap());
+            l.socket.write_all(&[SHARED]).unwrap();
+        }
+        l.submit(READ_PIXELS, &[x, y, w, h], &[]);
+        assert_eq!(l.word(), READ_PIXELS as u32);
+        // SAFETY: readback completed before the response. The lock prevents
+        // another request until this guest buffer has been populated.
+        unsafe {
+            std::ptr::copy_nonoverlapping(l.pixels.as_ref().unwrap().ptr(), p, (w * h * 4) as usize)
+        }
+    })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn eglGetConfigAttrib(d: H, c: H, k: u32, v: *mut u32) -> u32 {
-    let mut l = link();
-    l.submit(CONFIG_ATTRIB, &[d as u32, c as u32, k], &[]);
-    let ok = l.word();
-    let val = l.word();
-    if ok != 0 {
-        unsafe { *v = val }
-    }
-    ok
+    with_link(|l| {
+        l.submit(CONFIG_ATTRIB, &[d as u32, c as u32, k], &[]);
+        let ok = l.word();
+        let val = l.word();
+        if ok != 0 {
+            unsafe { *v = val }
+        }
+        ok
+    })
 }
 #[unsafe(no_mangle)]
 extern "C" fn eglGetCurrentDisplay() -> H {
     ask(CURRENT_DISPLAY, &[]) as H
 }
-// The probe changes the thread binding only through eglMakeCurrent.
+// Track successful eglMakeCurrent and eglReleaseThread locally.
 // glUseProgram queries it for external samplers, even in a draw batch.
 thread_local! {
     static CURRENT: std::cell::Cell<H> = const { std::cell::Cell::new(0) };
@@ -372,9 +440,10 @@ extern "C" fn glFinish() {
 
 #[unsafe(no_mangle)]
 extern "C" fn glFlush() {
-    let mut l = link();
-    l.submit(FLUSH, &[], &[]);
-    l.flush();
+    with_link(|l| {
+        l.submit(FLUSH, &[], &[]);
+        l.flush();
+    })
 }
 
 // At the ANGLE pin a GLsync encodes a share-group SyncID (Context::fenceSync).
@@ -388,7 +457,7 @@ extern "C" fn glIsSync(sync: H) -> u8 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn glDeleteSync(sync: H) {
-    link().submit(DELETE_SYNC, &[sync as u32], &[]);
+    with_link(|l| l.submit(DELETE_SYNC, &[sync as u32], &[]));
 }
 fn wait_args(sync: H, flags: u32, timeout: u64) -> [u32; 4] {
     [sync as u32, flags, timeout as u32, (timeout >> 32) as u32]
@@ -399,7 +468,7 @@ extern "C" fn glClientWaitSync(sync: H, flags: u32, timeout: u64) -> u32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn glWaitSync(sync: H, flags: u32, timeout: u64) {
-    link().submit(WAIT_SYNC, &wait_args(sync, flags, timeout), &[]);
+    with_link(|l| l.submit(WAIT_SYNC, &wait_args(sync, flags, timeout), &[]));
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn glGetSynciv(
@@ -409,20 +478,21 @@ unsafe extern "C" fn glGetSynciv(
     length: *mut i32,
     values: *mut i32,
 ) {
-    let mut l = link();
-    l.submit(GET_SYNC, &[sync as u32, key, count as u32], &[]);
-    let n = l.word() as i32;
-    let value = l.word() as i32;
-    // SAFETY: GLES provides space for count outputs and an optional length.
-    // ANGLE leaves length at -1 on validation errors.
-    unsafe {
-        if n == 1 && count > 0 {
-            *values = value;
+    with_link(|l| {
+        l.submit(GET_SYNC, &[sync as u32, key, count as u32], &[]);
+        let n = l.word() as i32;
+        let value = l.word() as i32;
+        // SAFETY: GLES provides space for count outputs and an optional length.
+        // ANGLE leaves length at -1 on validation errors.
+        unsafe {
+            if n == 1 && count > 0 {
+                *values = value;
+            }
+            if n >= 0 && !length.is_null() {
+                *length = n;
+            }
         }
-        if n >= 0 && !length.is_null() {
-            *length = n;
-        }
-    }
+    })
 }
 
 mod descriptor;
@@ -452,65 +522,66 @@ impl Link {
 unsafe extern "C" fn aim_gpu_platform_v1(func: u32, args: *mut c_void) -> i64 {
     use aim_hostcall::gpu::*;
     use std::os::fd::IntoRawFd;
-    let mut l = link();
-    // SAFETY: the host module validates the typed argument block.
-    unsafe {
-        match func {
-            FN_IMPORT_FD => {
-                let a = &mut *args.cast::<ImportFd>();
-                let b = &mut a.buffer;
-                if b.length > u32::MAX as u64 {
-                    return -22;
-                }
-                let r = l.send_fd(
-                    IMPORT_BUFFER,
-                    &[
-                        b.display as u32,
-                        b.length as u32,
-                        b.width,
-                        b.height,
-                        b.stride_bytes,
-                        b.format as u32,
-                    ],
-                    a.fd,
-                );
-                return match r {
-                    Ok(id) if id != 0 => {
-                        b.image = id as u64;
-                        0
+    with_link(|l| {
+        // SAFETY: the host module validates the typed argument block.
+        unsafe {
+            match func {
+                FN_IMPORT_FD => {
+                    let a = &mut *args.cast::<ImportFd>();
+                    let b = &mut a.buffer;
+                    if b.length > u32::MAX as u64 {
+                        return -22;
                     }
-                    _ => -22,
-                };
+                    let r = l.send_fd(
+                        IMPORT_BUFFER,
+                        &[
+                            b.display as u32,
+                            b.length as u32,
+                            b.width,
+                            b.height,
+                            b.stride_bytes,
+                            b.format as u32,
+                        ],
+                        a.fd,
+                    );
+                    return match r {
+                        Ok(id) if id != 0 => {
+                            b.image = id as u64;
+                            0
+                        }
+                        _ => -22,
+                    };
+                }
+                FN_WAIT => {
+                    let w = &*args.cast::<Wait>();
+                    return if matches!(l.send_fd(NATIVE_WAIT, &[w.display as u32], w.fd), Ok(1)) {
+                        0
+                    } else {
+                        -22
+                    };
+                }
+                FN_FENCE => l.submit(NATIVE_FENCE, &[(*args.cast::<Fence>()).display as u32], &[]),
+                FN_PRESENT => {
+                    let p = &*args.cast::<Present>();
+                    l.submit(
+                        PRESENT,
+                        &[
+                            p.image as u32,
+                            p.src_width,
+                            p.src_height,
+                            p.dst_width,
+                            p.dst_height,
+                        ],
+                        &[],
+                    );
+                }
+                _ => return -22,
             }
-            FN_WAIT => {
-                let w = &*args.cast::<Wait>();
-                return if matches!(l.send_fd(NATIVE_WAIT, &[w.display as u32], w.fd), Ok(1)) {
-                    0
-                } else {
-                    -22
-                };
-            }
-            FN_FENCE => l.submit(NATIVE_FENCE, &[(*args.cast::<Fence>()).display as u32], &[]),
-            FN_PRESENT => {
-                let p = &*args.cast::<Present>();
-                l.submit(
-                    PRESENT,
-                    &[
-                        p.image as u32,
-                        p.src_width,
-                        p.src_height,
-                        p.dst_width,
-                        p.dst_height,
-                    ],
-                    &[],
-                );
-            }
-            _ => return -22,
         }
-    }
-    l.flush();
-    match descriptor::recv(&l.socket) {
-        Ok(Some(fd)) => fd.into_raw_fd() as i64,
-        _ => -22,
-    }
+        l.flush();
+        match descriptor::recv(&l.socket) {
+            Ok(Some(fd)) => fd.into_raw_fd() as i64,
+            _ => -22,
+        }
+    })
 }

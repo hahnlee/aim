@@ -523,6 +523,19 @@ pub unsafe extern "C" fn eglMakeCurrent(
 /// # Safety
 /// EGL's contract.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eglReleaseThread() -> EGLBoolean {
+    // SAFETY: only releases the calling thread's EGL state.
+    let ok = unsafe { host::eglReleaseThread() };
+    if ok == EGL_TRUE {
+        CURRENT.set((0, 0));
+        ERROR.set(EGL_SUCCESS);
+    }
+    ok
+}
+
+/// # Safety
+/// EGL's contract.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eglGetCurrentSurface(which: EGLint) -> EGLSurface {
     let (draw, read) = CURRENT.get();
     (if which == EGL_DRAW { draw } else { read }) as EGLSurface

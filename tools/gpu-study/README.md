@@ -30,27 +30,42 @@ done
 python3 tools/gpu-study/report.py target/aim/gpu-study/run-{1,2,3}.log
 ```
 
-Only use this transport with the trusted fixture. Each connection owns
-a render thread and separate context, surface and config tables.
+Only use this transport with the trusted fixture. Each guest process owns
+a control socket and a session with shared EGL object tables. Each calling
+thread attaches a private command stream over that socket and has a dedicated
+ANGLE worker. A successful bind or release updates only that thread. Client
+vertex pointers stay with the context across thread handoff.
 Explicit context and surface destruction goes to ANGLE immediately.
 The proxy reserves a destroyed object's ID until it is no longer current.
 The fixture draws after requesting destruction, then unbinds. Shader
 source, names and vertex bytes are copied. Void calls queue up to an
-8 KiB flush threshold. Queries drain earlier commands. For guest
-readback the daemon packs RGBA8 into a reusable GLES pixel pack buffer,
-maps it for reading, copies the pixels into the session's POSIX shared
+8 KiB flush threshold. Queries drain earlier commands. With a single bound context
+the daemon packs RGBA8 into a reusable GLES pixel pack buffer,
+maps it for reading, copies the pixels into the thread's POSIX shared
 mapping and unmaps the buffer before acknowledging completion. The client opens
 it read-only, acknowledges the open so the server can unlink the name,
-then copies completed pixels into the caller's buffer. The mapping reserves
+then copies completed pixels into the caller's buffer. Each mapping reserves
 64 MiB of virtual space. Only the pages read back need to be touched.
 The test waits for every renderer thread to finish and checks daemon exit.
 
-This is a single-render-thread GLES 3 pbuffer and window subset for client-side
+The threaded probe renders 32 frames on each of two shared contexts,
+checks that a competing bind fails without disturbing state, and verifies
+error isolation and cross-thread fence transfer. It destroys the worker's
+objects while current, migrates the main context to the worker, then checks
+an Android ImageReader window with a pending fence and buffer reuse.
+
+The probe drains both command streams before CPU readback and waits for
+both reads before drawing again. With multiple contexts bound the daemon
+reads directly into each mapping to avoid interleaving pack and map calls.
+Independent, unsynchronized readback can hang in the pinned ANGLE Metal
+backend even in-process (see [#3120](https://github.com/hahnlee/aim/issues/3120)).
+
+This is a GLES 3 pbuffer and window subset for client-side
 two-float position arrays, RGBA8 readback and the fixture's EGL attributes.
 It assumes valid arguments and aborts on unsupported layouts or transport
 failures. ANGLE's strings do not specify the proxy's capabilities.
-The study does not cover concurrent contexts on multiple threads,
-SurfaceFlinger composition, device loss or Vulkan. See [#3117](https://github.com/hahnlee/aim/issues/3117).
+The study does not cover arbitrary APKs, SurfaceFlinger composition,
+device loss or Vulkan. See [#3117](https://github.com/hahnlee/aim/issues/3117).
 
 ## Window buffers and native fences
 
@@ -117,7 +132,8 @@ The guest's external sampler support checks the current context after
 `glUseProgram`. Each query used to flush the command queue and wait for
 the server. Counting commands showed exactly 500 such round trips per
 500-draw batch in each of 16 samples. The client now records the thread's
-binding on successful `eglMakeCurrent`, including unbind. A failed change
+binding on successful `eglMakeCurrent`, including unbind, and clears it
+on successful `eglReleaseThread`. A failed change
 leaves the old binding intact. This eliminated all 500 queries in each
 of 16 instrumented samples. No shared command queue was needed.
 

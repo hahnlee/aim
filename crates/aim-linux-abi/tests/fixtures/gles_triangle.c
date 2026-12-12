@@ -24,6 +24,7 @@
 #include <linux/sync_file.h>
 #include <media/NdkImageReader.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -727,6 +728,96 @@ static void surface_control_buffers(EGLDisplay dpy, EGLConfig config, EGLContext
     printf("ok SurfaceControl-style handoff: 240 frames, 3 buffers, acquire/release fences, all pixels\n");
 }
 
+static void window_frames(EGLDisplay, EGLContext, EGLSurface, GLuint, int);
+
+// One display, two concurrent render threads sharing a program. Each has
+// its own surface and error state. Then transfer the first context intact.
+struct thread_case {
+    EGLDisplay dpy;
+    EGLContext first, second;
+    EGLSurface a, b;
+    GLuint prog;
+    pthread_barrier_t barrier;
+    int fence;
+};
+
+static void threaded_frames(struct thread_case* t, int second) {
+    uint8_t pixels[W * H * 4];
+    for (int i = 0; i < 32; i++) {
+        frame(t->prog, !second, 0, second);
+        glFlush();
+        // Drain both streams before CPU readback. ANGLE Metal can wait
+        // on another context's uncommitted command buffer.
+        CHECK(glGetError() == GL_NO_ERROR, "thread draw %d", second);
+        pthread_barrier_wait(&t->barrier);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        check_frame(pixels, W * 4, second ? 0x0000ffff : 0xff0000ff, "thread");
+        CHECK(glGetError() == GL_NO_ERROR, "thread GL %d", second);
+        pthread_barrier_wait(&t->barrier);
+    }
+}
+
+static void* render_thread(void* data) {
+    struct thread_case* t = data;
+    CHECK(eglGetCurrentContext() == EGL_NO_CONTEXT, "new thread already bound");
+    CHECK(eglMakeCurrent(t->dpy, t->b, t->b, t->second), "worker bind %x", eglGetError());
+    CHECK(!eglMakeCurrent(t->dpy, t->a, t->a, t->first), "stole current context");
+    CHECK(eglGetError() == EGL_BAD_ACCESS, "expected EGL_BAD_ACCESS");
+    CHECK(eglGetCurrentContext() == t->second && eglGetCurrentSurface(EGL_DRAW) == t->b,
+          "failed bind replaced worker state");
+    glEnable(0xffffffffu);
+    glFinish();
+    pthread_barrier_wait(&t->barrier);
+    pthread_barrier_wait(&t->barrier);
+    CHECK(glGetError() == GL_INVALID_ENUM, "missing worker error");
+    threaded_frames(t, 1);
+    static const float empty[6] = {0};
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, empty);
+    t->fence = export_fence(t->dpy);
+    pthread_barrier_wait(&t->barrier);
+    pthread_barrier_wait(&t->barrier);
+    CHECK(eglGetCurrentContext() == t->second, "destroy unbound worker");
+    CHECK(eglMakeCurrent(t->dpy, t->a, t->a, t->first), "migration %x", eglGetError());
+    // Reuse the first context's program, viewport and vertex array.
+    glClearColor(1, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    uint8_t pixels[W * H * 4];
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0xffff00ff, "migrated context");
+    window_frames(t->dpy, t->first, t->a, t->prog, 1);
+    CHECK(eglReleaseThread(), "worker release");
+    CHECK(eglGetCurrentContext() == EGL_NO_CONTEXT && eglGetCurrentSurface(EGL_DRAW) == EGL_NO_SURFACE,
+          "released thread still bound");
+    return NULL;
+}
+
+static void thread_handoff(EGLDisplay dpy, EGLConfig config, EGLContext ctx, EGLSurface surface,
+                           GLuint prog) {
+    const EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    const EGLint size[] = {EGL_WIDTH, W, EGL_HEIGHT, H, EGL_NONE};
+    struct thread_case t = {.dpy = dpy, .first = ctx, .a = surface, .prog = prog};
+    t.second = eglCreateContext(dpy, config, ctx, attrs);
+    t.b = eglCreatePbufferSurface(dpy, config, size);
+    CHECK(t.second && t.b, "shared context setup");
+    CHECK(pthread_barrier_init(&t.barrier, NULL, 2) == 0, "thread barrier");
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, render_thread, &t) == 0, "create render thread");
+    pthread_barrier_wait(&t.barrier);
+    CHECK(glGetError() == GL_NO_ERROR && eglGetError() == EGL_SUCCESS, "worker error leaked");
+    pthread_barrier_wait(&t.barrier);
+    threaded_frames(&t, 0);
+    pthread_barrier_wait(&t.barrier);
+    import_fence(dpy, t.fence);
+    CHECK(eglDestroySurface(dpy, t.b) && eglDestroyContext(dpy, t.second), "worker cleanup");
+    CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "main unbind");
+    pthread_barrier_wait(&t.barrier);
+    CHECK(pthread_join(worker, NULL) == 0, "join worker");
+    pthread_barrier_destroy(&t.barrier);
+    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "restore context %x", eglGetError());
+    printf("ok concurrent EGL, isolated errors, shared program and context migration\n");
+}
+
 static void window_frames(EGLDisplay dpy, EGLContext ctx, EGLSurface pbuffer, GLuint prog, int gated) {
     uint8_t* cpu = NULL;
     EGLint n = 0;
@@ -907,6 +998,13 @@ int main(int argc, char** argv) {
     CHECK(glGetError() == GL_NO_ERROR, "GL error");
     printf("ok pbuffer clear + triangle\n");
 
+    if (argc > 1 && strcmp(argv[1], "threads") == 0) {
+        thread_handoff(dpy, config, ctx, pbuffer, prog);
+        CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
+        CHECK(eglDestroySurface(dpy, pbuffer) && eglDestroyContext(dpy, ctx), "release EGL");
+        AHardwareBuffer_release(ahb);
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "window") == 0) {
         native_fences(dpy, prog);
         window_frames(dpy, ctx, pbuffer, prog, 1);

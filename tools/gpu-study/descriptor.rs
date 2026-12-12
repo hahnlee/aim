@@ -13,12 +13,19 @@ pub fn send(socket: &UnixStream, fd: Option<RawFd>) -> io::Result<()> {
     wire::send(socket.as_fd(), &[fd.is_some() as u8], fd)
 }
 pub fn recv(socket: &UnixStream) -> io::Result<Option<OwnedFd>> {
+    receive(socket, false)
+}
+
+pub fn receive(socket: &UnixStream, worker: bool) -> io::Result<Option<OwnedFd>> {
     let mut tag = [0];
     let mut fds = vec![];
-    if !wire::recv(socket.as_fd(), &mut tag, &mut fds)?
-        || tag[0] > 1
-        || tag[0] as usize != fds.len()
-    {
+    if !wire::recv(socket.as_fd(), &mut tag, &mut fds)? {
+        if worker {
+            return Ok(None);
+        }
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    if (worker && tag[0] != 1) || tag[0] > 1 || tag[0] as usize != fds.len() {
         return Err(io::Error::other("malformed GPU descriptor transfer"));
     }
     let fd = fds.pop();
@@ -35,6 +42,16 @@ pub fn recv(socket: &UnixStream) -> io::Result<Option<OwnedFd>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_stream_requires_a_descriptor_and_allows_clean_eof() {
+        let (a, b) = UnixStream::pair().unwrap();
+        send(&a, None).unwrap();
+        assert!(receive(&b, true).is_err());
+        drop(a);
+        assert!(receive(&b, true).unwrap().is_none());
+        assert_eq!(recv(&b).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
 
     #[test]
     fn transferred_fence_outlives_sender_and_is_close_on_exec() {

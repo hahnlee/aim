@@ -1,6 +1,11 @@
-// One render thread per trusted test process. Only typed session-local
+// One worker per calling thread of a trusted test process. Only typed session-local
 // indices and copied data cross the socket. ANGLE pointers stay here.
 mod descriptor;
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    thread::{self, ThreadId},
+};
 mod wire;
 use aim_host_gpu::renderer;
 use aim_hostcall::gpu::{FN_PRESENT, ImportBuffer, Present};
@@ -159,26 +164,45 @@ impl Objects {
         if i == 0 { 0 } else { self.0[i as usize - 1] }
     }
 }
+#[derive(Default)]
 struct Session {
     d: H,
     images: Objects,
     contexts: Objects,
     surfaces: Objects,
     configs: Objects,
-    pool: H,
-    pack: PackBuffer,
-    frames: usize,
+    bindings: HashMap<ThreadId, [u32; 3]>,
     retired: Vec<(u8, u32)>,
 }
 impl Session {
-    fn collect(&mut self, current: [u32; 3]) {
+    fn bind(&mut self, current: [u32; 3]) {
+        let tid = thread::current().id();
+        if current == [0; 3] {
+            self.bindings.remove(&tid);
+        } else {
+            self.bindings.insert(tid, current);
+        }
+        self.collect();
+    }
+
+    // A destroyed object stays current until the last thread unbinds it.
+    fn collect(&mut self) {
         self.retired.retain(|&(kind, id)| {
             let (objects, bound) = if kind == DESTROY_SURFACE {
-                (&mut self.surfaces, current[..2].contains(&id))
+                (
+                    &mut self.surfaces,
+                    self.bindings.values().any(|v| v[..2].contains(&id)),
+                )
             } else {
-                (&mut self.contexts, current[2] == id)
+                (
+                    &mut self.contexts,
+                    self.bindings.values().any(|v| v[2] == id),
+                )
             };
             if !bound {
+                if kind == DESTROY_CONTEXT {
+                    renderer::context_destroyed(objects.get(id));
+                }
                 objects.0[id as usize - 1] = 0;
             }
             bound
@@ -189,9 +213,8 @@ impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
             if self.d != 0 {
-                self.pack.reset();
-                eglMakeCurrent(self.d, 0, 0, 0);
-                self.collect([0; 3]);
+                let pool = objc_autoreleasePoolPush();
+                assert!(self.bindings.is_empty());
                 for image in self.images.live() {
                     assert_ne!(eglDestroyImageKHR(self.d, image), 0);
                     renderer::image_destroyed(image);
@@ -203,17 +226,40 @@ impl Drop for Session {
                     assert_ne!(eglDestroyContext(self.d, c), 0);
                     renderer::context_destroyed(c);
                 }
+                eglReleaseThread();
+                objc_autoreleasePoolPop(pool);
             }
-            eglReleaseThread();
-            objc_autoreleasePoolPop(self.pool);
-            eprintln!(
-                "closed contexts={} frames={}",
-                self.contexts.live().count(),
-                self.frames
-            );
         }
     }
 }
+
+struct Worker<'a> {
+    session: &'a Mutex<Session>,
+    pack: PackBuffer,
+    pool: H,
+}
+
+impl Worker<'_> {
+    fn release(&mut self) -> u32 {
+        self.pack.reset();
+        let mut s = self.session.lock().unwrap();
+        // SAFETY: release only this worker's ANGLE thread state.
+        let ok = unsafe { eglReleaseThread() };
+        if ok != 0 {
+            s.bind([0; 3]);
+        }
+        ok
+    }
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        self.release();
+        // SAFETY: the pool was pushed by this thread.
+        unsafe { objc_autoreleasePoolPop(self.pool) };
+    }
+}
+
 struct Input(BufReader<UnixStream>);
 impl Input {
     fn word(&mut self) -> io::Result<u32> {
@@ -240,18 +286,12 @@ impl Input {
         Ok(b)
     }
 }
-fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
+fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::Result<()> {
     let mut r = Input(BufReader::new(out.try_clone()?));
-    let mut s = Session {
-        d: 0,
-        images: Objects::default(),
-        contexts: Objects::default(),
-        surfaces: Objects::default(),
-        configs: Objects::default(),
-        pool: unsafe { objc_autoreleasePoolPush() },
+    let mut worker = Worker {
+        session,
         pack: PackBuffer::default(),
-        frames: 0,
-        retired: vec![],
+        pool: unsafe { objc_autoreleasePoolPush() },
     };
     macro_rules! w {
         () => {
@@ -271,22 +311,24 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
         () => {{
             let id = w!();
             assert!(id <= 1);
-            if id == 0 { 0 } else { s.d }
+            if id == 0 {
+                0
+            } else {
+                session.lock().unwrap().d
+            }
         }};
     }
 
     let mut pixels = Vec::new();
     let mut shared = None::<shared::Mapping>;
     let mut vertices = Vec::new();
-    // EGL keeps a destroyed current object alive until its last binding
-    // goes away. Reserve its wire ID until then, even across failed binds.
-    let mut current = [0; 3];
     loop {
         // SAFETY: sizes are bounded before allocating output storage. Every
         // pointer passed to ANGLE belongs to this request or the active session.
         unsafe {
             match op[0] {
                 DISPLAY => {
+                    let mut s = session.lock().unwrap();
                     s.d = eglGetPlatformDisplay(0x3202, 0, [0x3203, 0x3489, 0x3038].as_ptr());
                     reply!(s.d != 0)
                 }
@@ -315,42 +357,47 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                     );
                     let mut v = vec![ok, n];
                     if ok != 0 {
+                        let mut s = session.lock().unwrap();
                         v.extend(c.into_iter().take(n as usize).map(|c| s.configs.id(c)))
                     }
                     out.write_all(&v.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
                 }
                 CREATE_CONTEXT => {
+                    let (d, config, share, attrs) = (d!(), w!(), w!(), r.attrs()?);
+                    let mut s = session.lock().unwrap();
                     let c = eglCreateContext(
-                        d!(),
-                        s.configs.get(w!()),
-                        s.contexts.get(w!()),
-                        r.attrs()?.as_ptr(),
+                        d,
+                        s.configs.get(config),
+                        s.contexts.get(share),
+                        attrs.as_ptr(),
                     );
                     reply!(s.contexts.id(c))
                 }
                 CREATE_PBUFFER => {
-                    let q = eglCreatePbufferSurface(d!(), s.configs.get(w!()), r.attrs()?.as_ptr());
+                    let (d, config, attrs) = (d!(), w!(), r.attrs()?);
+                    let mut s = session.lock().unwrap();
+                    let q = eglCreatePbufferSurface(d, s.configs.get(config), attrs.as_ptr());
                     reply!(s.surfaces.id(q))
                 }
                 DESTROY_SURFACE | DESTROY_CONTEXT => {
                     let (d, id) = (d!(), w!());
+                    let mut s = session.lock().unwrap();
                     let ok = if op[0] == DESTROY_SURFACE {
                         eglDestroySurface(d, s.surfaces.get(id))
                     } else {
                         eglDestroyContext(d, s.contexts.get(id))
                     };
                     if ok != 0 {
-                        if op[0] == DESTROY_CONTEXT {
-                            renderer::context_destroyed(s.contexts.get(id));
-                        }
                         s.retired.push((op[0], id));
-                        s.collect(current);
+                        s.collect();
                     }
                     reply!(ok)
                 }
+                RELEASE_THREAD => reply!(worker.release()),
                 MAKE_CURRENT => {
                     let (d, draw, read, ctx) = (d!(), w!(), w!(), w!());
-                    s.pack.reset();
+                    worker.pack.reset();
+                    let mut s = session.lock().unwrap();
                     let ok = eglMakeCurrent(
                         d,
                         s.surfaces.get(draw),
@@ -358,8 +405,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                         s.contexts.get(ctx),
                     );
                     if ok != 0 {
-                        current = [draw, read, ctx];
-                        s.collect(current);
+                        s.bind([draw, read, ctx]);
                     }
                     reply!(ok)
                 }
@@ -433,22 +479,32 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                     let (x, y, w, h) = (w!(), w!(), w!(), w!());
                     assert!(w <= 4096 && h <= 4096);
                     if let Some(m) = &shared {
-                        s.pack.read(x, y, w, h, m.ptr())?;
+                        // A second pack between glReadPixels and the map can
+                        // leave ANGLE waiting on an uncommitted Metal buffer.
+                        if session.lock().unwrap().bindings.len() > 1 {
+                            glReadPixels(x, y, w, h, 0x1908, 0x1401, m.ptr());
+                        } else {
+                            worker.pack.read(x, y, w, h, m.ptr())?;
+                        }
                         reply!(READ_PIXELS)
                     } else {
                         pixels.resize((w * h * 4) as usize, 0);
                         glReadPixels(x, y, w, h, 0x1908, 0x1401, pixels.as_mut_ptr());
                         out.write_all(&pixels)?;
                     }
-                    s.frames += 1;
                 }
                 CONFIG_ATTRIB => {
                     let mut v = 0;
-                    let ok = eglGetConfigAttrib(d!(), s.configs.get(w!()), w!(), &mut v);
+                    let (d, config, attr) = (d!(), w!(), w!());
+                    let config = session.lock().unwrap().configs.get(config);
+                    let ok = eglGetConfigAttrib(d, config, attr, &mut v);
                     reply!(ok, v)
                 }
                 CURRENT_DISPLAY => reply!(eglGetCurrentDisplay() != 0),
-                CURRENT_SURFACE => reply!(s.surfaces.id(eglGetCurrentSurface(w!()))),
+                CURRENT_SURFACE => {
+                    let surface = eglGetCurrentSurface(w!());
+                    reply!(session.lock().unwrap().surfaces.id(surface))
+                }
                 BIND_FRAMEBUFFER => glBindFramebuffer(w!(), w!()),
                 SCISSOR => glScissor(w!(), w!(), w!(), w!()),
                 ENABLE => glEnable(w!()),
@@ -473,7 +529,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                         descriptor::recv(&out)?.ok_or_else(|| io::Error::other("missing fd"))?;
                     if op[0] == IMPORT_BUFFER {
                         let id = if renderer::import_fd(&mut b, fd.as_fd()) == 0 {
-                            s.images.id(b.image as H)
+                            session.lock().unwrap().images.id(b.image as H)
                         } else {
                             0
                         };
@@ -484,6 +540,7 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                 }
                 DESTROY_IMAGE => {
                     let (display, id) = (d!(), w!());
+                    let mut s = session.lock().unwrap();
                     let image = s.images.get(id);
                     let ok = eglDestroyImageKHR(display, image);
                     if ok != 0 {
@@ -496,8 +553,10 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
                     let file = if op[0] == NATIVE_FENCE {
                         renderer::fence(d!()).ok()
                     } else {
+                        let id = w!();
+                        let image = session.lock().unwrap().images.get(id);
                         let mut p = Present {
-                            image: s.images.get(w!()) as u64,
+                            image: image as u64,
                             src_width: w!(),
                             src_height: w!(),
                             dst_width: w!(),
@@ -572,6 +631,44 @@ fn serve(mut out: UnixStream, mut op: [u8; 1]) -> io::Result<()> {
     }
     Ok(())
 }
+// The control socket is a process capability. Each attached socket has its
+// own ordered stream, so a blocking GL wait never stalls a sibling thread.
+fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
+    let session = Mutex::new(Session::default());
+    if first != [SESSION] {
+        // The native process-start control uses a single preconnected stream.
+        return serve(control, first, &session);
+    }
+    control.set_read_timeout(None)?;
+    control.write_all(&[SESSION])?;
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        while let Some(fd) = descriptor::receive(&control, true)? {
+            let mut socket = UnixStream::from(fd);
+            let session = &session;
+            workers.push(scope.spawn(move || {
+                let mut op = [0];
+                if socket.read(&mut op)? == 0 {
+                    return Ok(());
+                }
+                serve(socket, op, session)
+            }));
+            let mut i = 0;
+            while i < workers.len() {
+                if workers[i].is_finished() {
+                    workers.swap_remove(i).join().unwrap()?;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for worker in workers {
+            worker.join().unwrap()?;
+        }
+        Ok(())
+    })
+}
+
 fn main() -> io::Result<()> {
     let path = std::env::args_os().nth(1).unwrap();
     aim_host_gpu::set_library_dir(&aim_paths::angle());
@@ -599,7 +696,7 @@ fn main() -> io::Result<()> {
             stream.write_all(&[0])?;
             break;
         }
-        workers.push(std::thread::spawn(move || serve(stream, first)));
+        workers.push(std::thread::spawn(move || process(stream, first)));
     }
     stop.join().unwrap()?;
     for handle in workers {

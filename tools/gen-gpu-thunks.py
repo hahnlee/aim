@@ -80,7 +80,7 @@ GUEST = {
     "eglGetConfigAttrib": "egl", "eglCreateWindowSurface": "egl",
     "eglCreatePlatformWindowSurface": "egl",
     "eglCreatePlatformWindowSurfaceEXT": "egl", "eglDestroySurface": "egl",
-    "eglMakeCurrent": "egl", "eglGetCurrentSurface": "egl",
+    "eglMakeCurrent": "egl", "eglGetCurrentSurface": "egl", "eglReleaseThread": "egl",
     "eglSwapBuffers": "egl", "eglSwapBuffersWithDamageKHR": "egl",
     "eglSwapBuffersWithDamageEXT": "egl", "eglSetDamageRegionKHR": "egl",
     "eglSwapInterval": "egl", "eglQuerySurface": "egl",

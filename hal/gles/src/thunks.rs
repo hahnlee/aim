@@ -4937,10 +4937,6 @@ pub unsafe extern "C" fn eglReleaseTexImage(dpy: EGLDisplay, surface: EGLSurface
     unsafe { host::eglReleaseTexImage(dpy, surface, buffer) }
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn eglReleaseThread() -> EGLBoolean {
-    unsafe { host::eglReleaseThread() }
-}
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eglSetValidationEnabledANGLE(validationState: EGLBoolean) {
     unsafe { host::eglSetValidationEnabledANGLE(validationState) }
 }
@@ -8286,7 +8282,7 @@ pub static PROCS: [Proc; 941] = [
     Proc { name: "eglReleaseExternalContextANGLE", addr: eglReleaseExternalContextANGLE as *const c_void, id: 86 },
     Proc { name: "eglReleaseHighPowerGPUANGLE", addr: eglReleaseHighPowerGPUANGLE as *const c_void, id: 87 },
     Proc { name: "eglReleaseTexImage", addr: eglReleaseTexImage as *const c_void, id: 88 },
-    Proc { name: "eglReleaseThread", addr: eglReleaseThread as *const c_void, id: 89 },
+    Proc { name: "eglReleaseThread", addr: crate::egl::eglReleaseThread as *const c_void, id: -1 },
     Proc { name: "eglSetBlobCacheFuncsANDROID", addr: crate::egl::eglSetBlobCacheFuncsANDROID as *const c_void, id: -1 },
     Proc { name: "eglSetDamageRegionKHR", addr: crate::egl::eglSetDamageRegionKHR as *const c_void, id: -1 },
     Proc { name: "eglSetValidationEnabledANGLE", addr: eglSetValidationEnabledANGLE as *const c_void, id: 91 },
