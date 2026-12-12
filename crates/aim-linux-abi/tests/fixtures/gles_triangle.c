@@ -99,6 +99,58 @@ static void frame(GLuint prog, float r, float g, float b) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+// Exercise Metal's whole-texture read with odd dimensions, padding, a
+// skipped row and pixel, and a distinct lower-left corner.
+static void packed_readback(EGLDisplay dpy, EGLConfig config, EGLContext ctx, EGLSurface previous) {
+    enum { width = 257, height = 259, stride = 260, count = stride * (height + 1) };
+    const EGLint attrs[] = {EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE};
+    EGLSurface surface = eglCreatePbufferSurface(dpy, config, attrs);
+    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "readback surface");
+    glClearColor(1, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, 23, 37);
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+
+    uint32_t* pixels = calloc(count, sizeof(*pixels));
+    CHECK(pixels, "readback allocation");
+    glPixelStorei(GL_PACK_ALIGNMENT, 8);
+    glPixelStorei(GL_PACK_ROW_LENGTH, stride - 1);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR, "packed read");
+    for (int i = 0; i < count; i++) {
+        int x = i % stride - 1, y = i / stride - 1;
+        uint32_t expected = 0;
+        if (x >= 0 && x < width && y >= 0)
+            expected = x < 23 && y < 37 ? 0xffff0000 : 0xff0000ff;
+        CHECK(pixels[i] == expected, "packed read at %d,%d: %08x", x, y, pixels[i]);
+    }
+    free(pixels);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+
+    // With an app-owned pack buffer the last argument is a byte offset.
+    GLuint pbo;
+    glGenBuffers(1, &pbo);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+    const int bytes = width * height * 4 + 4;
+    glBufferData(GL_PIXEL_PACK_BUFFER, bytes, NULL, GL_STREAM_READ);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, (void*)4);
+    const uint32_t* mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, bytes, GL_MAP_READ_BIT);
+    CHECK(mapped && mapped[1] == 0xffff0000 && mapped[width * height] == 0xff0000ff,
+          "pack buffer offset");
+    CHECK(glUnmapBuffer(GL_PIXEL_PACK_BUFFER) && glGetError() == GL_NO_ERROR, "unmap pack buffer");
+    glDeleteBuffers(1, &pbo);
+    CHECK(eglMakeCurrent(dpy, previous, previous, ctx), "restore pbuffer");
+    eglDestroySurface(dpy, surface);
+}
+
 // In a fork child: a context on `dpy` (asked for again and initialized
 // here unless `inited`, as an app's RenderThread does, which makes the host
 // start ANGLE's display on a thread of its own), a program whose fragment
@@ -648,6 +700,8 @@ int main(int argc, char** argv) {
     check_frame(pixels, W * 4, 0xff0000ff, "pbuffer");
     CHECK(glGetError() == GL_NO_ERROR, "GL error");
     printf("ok pbuffer clear + triangle\n");
+
+    packed_readback(dpy, config, ctx, pbuffer);
 
     // 4. The same into the AHardwareBuffer, as an EGLImage-backed texture.
     EGLClientBuffer client = eglGetNativeClientBufferANDROID(ahb);
