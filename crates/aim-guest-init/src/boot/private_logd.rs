@@ -1,4 +1,4 @@
-//! Private boot experiment. Init owns the sockets and the daemon's lifetime.
+//! Native log service. Init owns the sockets and the daemon's lifetime.
 use super::Boot;
 use aim_storage::datagram_auth as auth;
 use std::io::{self, BufRead, BufReader, Write};
@@ -176,10 +176,10 @@ impl Boot {
     pub fn start_private_logd(&mut self, program: &Path) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
         if self.private_logd.is_some()
-            || self.options.ce_keychain.is_none()
-            || !self.options.exclude.contains("logd")
+            || self.options.only.is_some()
+            || self.executor.exclude.contains("logd")
         {
-            return Err("private logd requires a separate guest without Android logd".into());
+            return Err("native logd requires the full logd service".into());
         }
         let record = self
             .executor
@@ -223,6 +223,7 @@ impl Boot {
             "/dev/socket/logdw",
         )
         .map_err(|e| e.to_string())?;
+        self.executor.exclude.insert("logd".into());
         self.private_logd = Some(PrivateLogd {
             issuer: Some(issuer),
             command,

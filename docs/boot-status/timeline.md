@@ -176,8 +176,7 @@ with a Darwin socket read into Rust storage and 2.46 µs with guest recvmsg
 and SCM_CREDENTIALS (20 batches each). A concurrent native reader received
 all 180,000 sequenced writes in six bursts and retained the latest 512
 records. This measures ingress only. The test trusts its isolated sender,
-and the frame alone cannot authenticate a writer. Android logd owns the
-sockets, storage and access checks on default boots.
+and the frame alone cannot authenticate a writer. Full boots authenticate writers as described below.
 
 ### Standalone native log daemon
 
@@ -194,14 +193,15 @@ liblog producer sent 30,000 numbered messages. Each PID-filtered dump
 returned the last 1,807 in order (28,193 through 29,999). Older entries
 were evicted as the buffer filled.
 
-### Private boot experiment
+### Native logging
 
-Use trusted workloads and disposable data only. After `cargo aim build`,
-run the [headless check](../boot-status.md#how-to-reproduce) with
-`--private-logd` on the start command. To repeat the comparison, stop
-the guest, reuse the same data and omit the option for Android logd.
+Full AIM boots through aimctl and cargo aim boot use aim-logd by default.
+Use `aimctl start --android-logd` or `cargo aim boot -- --android-logd`
+for Android logd. Compare on the same disposable data directory, stopping
+the guest between runs. Images without the vendor selection retain Android
+logd unless explicitly started with `aimctl start --private-logd`.
 
-Init excludes only logd for this run. It passes the logdw, logdr
+For native logging, init excludes only logd. It passes the logdw, logdr
 and logd sockets from logd.rc to aim-logd and publishes logd.ready after
 the daemon acknowledges startup. Normal shutdown records accepted,
 rejected and evicted counts in the resident log.
@@ -256,11 +256,20 @@ In a private boot, aim-logd rejected an unsigned packet and an invalid
 tag. UIDs 12001 and 12002 each read only their own records and neither
 could clear main. Only verified guest root could read across UIDs.
 Mixed requests including logcat -b all return supported buffers only. The
-experiment lacks full Android access policy, audit and kernel inputs,
+native daemon lacks full Android access policy, audit and kernel inputs,
 statistics, prune policy and debug event-tag reload
 ([#3110](https://github.com/hahnlee/aim/issues/3110)).
 
-On 2026-12-12, eight pairs of repeat boots with writer authentication
+With buffer reload enabled, four repeat-boot pairs on 2026-12-12
+alternated which daemon ran first in two pairs each. Median daemon CPU
+in the first five seconds fell from 494 to 122 ms. Estimated tree CPU to
+boot completion fell from 8.182 to 7.782 s in the medians and was lower
+in all four pairs. Wall time from aimctl start was 2.689 versus 2.666 s.
+Tree CPU at five seconds rose from 29.405 to 29.923 s in the medians,
+with two pairs favoring each daemon. This supports a daemon CPU saving.
+The effect on total CPU after boot remains uncertain.
+
+Before buffer reload, eight pairs of repeat boots with writer authentication
 enabled for aim-logd reused one disposable data image at 60 Hz. Each
 daemon ran first in four pairs. All 16 boots completed and launched
 Settings. Medians exclude the initial Android logd setup boot.

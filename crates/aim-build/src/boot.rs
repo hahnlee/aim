@@ -46,6 +46,8 @@ pub fn run(
         stop::running(now.clone());
     }
     let mut init = guest_init(ctx, &data, &dir.join("display"))
+        .arg("--image-logd")
+        .arg(ctx.workspace.host_bin("aim-logd"))
         .args(extra)
         .process_group(0)
         .spawn()

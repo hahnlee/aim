@@ -71,10 +71,10 @@ fn check_free(files: &Files) -> Result<(), String> {
     Ok(())
 }
 
-fn inputs(files: &Files, selected: &crate::inputs::Inputs) -> Result<(), String> {
-    if selected.private_logd {
-        if files.is_default() || selected.app_host_services()?.is_some() {
-            return Err("--private-logd requires a disposable full guest".into());
+fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
+    if selected.private_logd == Some(true) {
+        if selected.app_host_services()?.is_some() {
+            return Err("--private-logd requires a full guest".into());
         }
         if !selected.program("aim-logd").is_file() {
             return Err("missing aim-logd in the selected host runtime".into());
@@ -103,7 +103,7 @@ pub fn start(
     selected: &crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     check_free(files)?;
-    inputs(files, selected)?;
+    inputs(selected)?;
     fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
     let log =
         fs::File::create(files.log()).map_err(|e| format!("{}: {e}", files.log().display()))?;
@@ -233,9 +233,6 @@ fn guest_init_args(
         selected.program("linux-run").into(),
         "--quiet".into(),
     ];
-    if selected.private_logd {
-        args.extend(["--private-logd".into(), selected.program("aim-logd").into()]);
-    }
     if let Some(path) = &selected.binder_trace {
         args.extend(["--binder-trace".into(), path.clone().into()]);
     }
@@ -247,6 +244,13 @@ fn guest_init_args(
     }
     if let Some(services) = selected.app_host_services()? {
         args.extend(["--only".into(), services.join(",").into()]);
+    } else if selected.private_logd != Some(false) {
+        let flag = if selected.private_logd == Some(true) {
+            "--private-logd"
+        } else {
+            "--image-logd"
+        };
+        args.extend([flag.into(), selected.program("aim-logd").into()]);
     }
     // A data directory other than the user's own is a throwaway one (a
     // test's): its CE secrets stay in a keychain file beside it, which
@@ -341,7 +345,7 @@ pub fn run(
             files.data.display()
         ));
     }
-    inputs(files, &selected)?;
+    inputs(&selected)?;
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: the handler only stores to an atomic.
         unsafe {
@@ -1003,6 +1007,7 @@ mod tests {
         };
         let args = guest_init_args(&files, &selected).unwrap();
         let args = strings(&args);
+        assert!(!args.contains(&"--image-logd"));
         assert_eq!(
             args[args.iter().position(|a| *a == "--only").unwrap() + 1],
             "logd,zygote"
@@ -1021,7 +1026,7 @@ mod tests {
             host_runtime: "/runtime".into(),
             userdata: "/templates".into(),
             binder_trace: Some("/trace.tsv".into()),
-            private_logd: false,
+            private_logd: None,
             adb_port: Some(5637),
         };
         let args = guest_init_args(&files, &selected).unwrap();
@@ -1029,6 +1034,7 @@ mod tests {
         let after = |flag: &str| args[args.iter().position(|arg| *arg == flag).unwrap() + 1];
         assert_eq!(after("--image"), "/image");
         assert_eq!(after("--linux-run"), "/runtime/linux-run");
+        assert_eq!(after("--image-logd"), "/runtime/aim-logd");
         assert_eq!(after("--userdata"), "/templates");
         assert_eq!(after("--binder-trace"), "/trace.tsv");
         assert_eq!(after("--androidboot"), "aim.adb.port=5637");

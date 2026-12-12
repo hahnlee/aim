@@ -27,10 +27,16 @@ For example, `aimctl start --headless --refresh-rate 120` requests a
 120 Hz guest vsync clock. The headless rate accepts integers from 1 to
 1000 Hz and defaults to 60 Hz. Both visible modes follow the Mac display.
 
+Full AIM boots use native `aim-logd`. Use `aimctl start --android-logd`
+or `aimctl run --android-logd` for Android's original service, including
+its full access policy, statistics and pruning. The choice lasts one boot.
+The legacy `--private-logd` option forces the native daemon on full images.
+App hosts keep their own service list.
+
 Every command takes `--data DIR`, the data directory; the default is
 `~/Library/Application Support/aim/data`. Tests and checks use a
 disposable one. `aimctl` runs the programs beside it (`guest-init`,
-`aim-display`, `aim-apps`, `linux-run`, as `cargo aim build` puts them in
+`aim-display`, `aim-apps`, `aim-logd`, `linux-run`, as `cargo aim build` puts them in
 `target/release`) on the derived image, ANGLE and MoltenVK that `cargo aim
 build` built (docs/build.md).
 

@@ -62,7 +62,7 @@ reason = "the device's fstab for mount_all and vold: /data file-encrypted (filee
 [[replace]]
 path = "/vendor/build.prop"
 source = "image/vendor/build.prop"
-reason = "the emulator's own with what claims its hardware gone (ADR 0010): ro.kernel.qemu, the ranchu power, gralloc and UWB device, ro.soc.* (aim-guest-init sets the Mac's), and the board is aim; a set ro.* property cannot be unset by a later file or setprop"
+reason = "the emulator's own with what claims its hardware gone (ADR 0010): ro.kernel.qemu, the ranchu power, gralloc and UWB device, ro.soc.* (aim-guest-init sets the Mac's), the board is aim, and ro.vendor.aim.logd selects the native replacement for the logd service (ADR 0012); a set ro.* property cannot be unset by a later file or setprop"
 
 [[replace]]
 path = "/product/etc/build.prop"

@@ -1,6 +1,5 @@
-//! Native logdw/logdr/logd for a private single-user test guest.
-//! The launcher keeps stdin open and owns the disposable socket directory.
-//! LXCR is transport metadata. It cannot authorize access to a shared guest.
+//! Native logdw/logdr/logd. Init owns the sockets and writer credentials.
+//! Standalone tests use a disposable directory and trust the sender.
 use aim_storage::datagram_auth as auth;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
