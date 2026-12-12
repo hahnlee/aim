@@ -91,6 +91,13 @@ with fresh data. Launch Settings, record its PID and graphics statistics,
 then close the daemon's stdin after shutdown to collect session totals.
 A present counts a successful buffer submission, not physical scanout.
 
+For CPU comparisons include an idle control. During seconds 15–25 after
+start, a Chromium GPU thread in the Google app consumed about seven core
+seconds even without a Settings launch. A missing `eglBindAPI` made context
+creation retry continuously. The proxy forwards API selection and queries
+to the calling thread's ANGLE worker. The fixture checks that a failed
+selection preserves the previous API (see [#3121](https://github.com/hahnlee/aim/issues/3121)).
+
 The [command list](calls.rs) covers fixed-width state and draw calls.
 The [proxy](proxy.rs) and [renderer](render.rs) also handle shader
 binaries, uniforms, buffer mapping, texture uploads and EGL images.

@@ -82,6 +82,8 @@ pub const IS_TEXTURE: u8 = 78;
 pub const STRING_I: u8 = 79;
 pub const BIND_BUFFER: u8 = 80;
 pub const PIXEL_STORE: u8 = 81;
+pub const BIND_API: u8 = 82;
+pub const QUERY_API: u8 = 83;
 pub const LIMIT: usize = 64 << 20;
 macro_rules! commands {
     ($($name:ident($($a:ident: $t:ty),*) $(requires $binding:literal)?;)*) => {

@@ -259,6 +259,14 @@ extern "C" fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32 {
     ok
 }
 #[unsafe(no_mangle)]
+extern "C" fn eglBindAPI(api: u32) -> u32 {
+    ask(BIND_API, &[api])
+}
+#[unsafe(no_mangle)]
+extern "C" fn eglQueryAPI() -> u32 {
+    ask(QUERY_API, &[])
+}
+#[unsafe(no_mangle)]
 extern "C" fn eglReleaseThread() -> u32 {
     let ok = ask(RELEASE_THREAD, &[]);
     if ok != 0 {

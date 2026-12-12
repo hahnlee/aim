@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn eglMakeCurrent(d: H, a: H, b: H, c: H) -> u32;
     fn eglDestroySurface(d: H, s: H) -> u32;
     fn eglDestroyContext(d: H, c: H) -> u32;
+    fn eglBindAPI(api: u32) -> u32;
+    fn eglQueryAPI() -> u32;
     fn eglReleaseThread() -> u32;
     fn eglGetCurrentDisplay() -> H;
     fn eglGetCurrentSurface(k: u32) -> H;
@@ -399,6 +401,8 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                     }
                     reply!(ok)
                 }
+                BIND_API => reply!(eglBindAPI(w!())),
+                QUERY_API => reply!(eglQueryAPI()),
                 RELEASE_THREAD => reply!(worker.release()),
                 MAKE_CURRENT => {
                     let (d, draw, read, ctx) = (d!(), w!(), w!(), w!());

@@ -825,6 +825,10 @@ static void threaded_frames(struct thread_case* t, int second) {
 static void* render_thread(void* data) {
     struct thread_case* t = data;
     CHECK(eglGetCurrentContext() == EGL_NO_CONTEXT, "new thread already bound");
+    CHECK(eglBindAPI(EGL_OPENGL_ES_API), "bind GLES API %x", eglGetError());
+    CHECK(eglQueryAPI() == EGL_OPENGL_ES_API, "wrong client API");
+    CHECK(!eglBindAPI(0xffffffffu) && eglGetError() == EGL_BAD_PARAMETER, "invalid API");
+    CHECK(eglQueryAPI() == EGL_OPENGL_ES_API, "failed bind changed client API");
     CHECK(eglMakeCurrent(t->dpy, t->b, t->b, t->second), "worker bind %x", eglGetError());
     CHECK(!eglMakeCurrent(t->dpy, t->a, t->a, t->first), "stole current context");
     CHECK(eglGetError() == EGL_BAD_ACCESS, "expected EGL_BAD_ACCESS");
