@@ -26,6 +26,44 @@ pub struct Generation {
 unsafe impl Send for Generation {}
 unsafe impl Sync for Generation {}
 impl Generation {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        file.set_len(4096)?;
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            address: address.cast(),
+        })
+    }
+
+    /// All namespaces in one runtime share a propagation journal.
+    pub fn propagation(runtime: &Path) -> io::Result<Self> {
+        Self::open(&runtime.join("fuse-mounts.generation"))
+    }
+
+    /// Called under the journal lock before publishing a new table.
+    pub fn invalidate(&self) {
+        // SAFETY: the mapped page is writable and shared by all publishers.
+        unsafe { (*self.address).fetch_add(1, std::sync::atomic::Ordering::AcqRel) };
+    }
+
     pub fn current(&self) -> u64 {
         unsafe { (*self.address).load(std::sync::atomic::Ordering::Acquire) }
     }
@@ -54,30 +92,7 @@ impl Namespace {
         &self.runtime
     }
     pub fn generation(&self) -> io::Result<Generation> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(self.directory().join(format!("{}.generation", self.id)))?;
-        file.set_len(4096)?;
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Generation {
-            address: address.cast(),
-        })
+        Generation::open(&self.directory().join(format!("{}.generation", self.id)))
     }
     fn publish_generation(&self, generation: u64) -> io::Result<()> {
         let page = self.generation()?;
@@ -524,6 +539,9 @@ mod tests {
         let mut id = String::new();
         input.read_line(&mut root).unwrap();
         input.read_line(&mut id).unwrap();
+        Generation::propagation(Path::new(root.trim()))
+            .unwrap()
+            .invalidate();
         Namespace::open(Path::new(root.trim()), id.trim())
             .unwrap()
             .append("rw\t/child-real-mount\t/actual-child-host\ttmpfs\ttmpfs\n")
@@ -536,6 +554,7 @@ mod tests {
         owner.initialize("root\t/\t/actual-root\n").unwrap();
         let generation = owner.generation().unwrap();
         let before = generation.current();
+        let journal = Generation::propagation(&root).unwrap();
         let mut child = Child(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -556,6 +575,7 @@ mod tests {
         )
         .unwrap();
         assert!(child.0.wait().unwrap().success());
+        assert_eq!(journal.current(), 1);
         assert!(generation.current() > before);
         assert_eq!(owner.read().unwrap().events.len(), 1);
         drop(generation);

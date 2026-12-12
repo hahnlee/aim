@@ -170,6 +170,16 @@ fell from 42.894 to 41.126 s and from 36.228 to 34.886 s. Both pairs
 still used more CPU in the first five seconds from guest-init start.
 The earlier boot shifts the sampling window relative to app startup.
 
+In four subsequent pairs, a shared generation counter replaced stat of
+the propagation journal on each path walk. Writers invalidate the counter
+under the journal lock before rename. A reader observing the change takes
+the lock before loading the new table, including after a publisher exits.
+The same three lookup batches took 5.8, 19.1 and 8.8 ms, down from 10.3,
+23.6 and 13.6 ms. Median aimctl start to completion fell from 2.618 to
+2.579 s (three pairs faster). Estimated CPU to completion fell from
+7.860 to 7.637 s. CPU in the first five seconds rose from 30.097 to
+30.425 s. All eight boots launched Settings.
+
 ## Log reception
 
 In one instrumented boot, 16,003 of the first 16,384 guest syscalls on
