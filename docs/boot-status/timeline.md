@@ -150,26 +150,27 @@ instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
 
 ## Early service waits
 
-The original BPF loaders run in sequence. `netbpfload` re-reads its ELF objects through
-stdio with 189,000 `lseek`
-and 95,000 4 KiB `read` calls. While a process has one thread and no other
-descriptor refers to a read-only file's description, the layer holds its
-offset. Repeated `SEEK_SET` and `SEEK_CUR` calls
-that yield a valid held position update it under the offset lock without
-pinning the host descriptor again. Reads still pin the descriptor. The layer
-keeps up to eight
-4 KiB reads by inode and exact offset on the read-only image device,
-including short reads at EOF. Stdio repeatedly seeks to unaligned offsets.
-Writable volumes use `pread`, and multiple buffers use `preadv`. Other
-syscalls and host calls first give the offset back (#3033).
+The original BPF loaders run in sequence. In one diagnostic boot,
+`netbpfload` made 100,140 held 4 KiB reads at just 356 distinct
+(inode, offset) pairs. Replaying the trace against the eight-entry FIFO
+gave 818 misses. Bionic stdio discards buffered input on each successful
+seek, even for nearby offsets.
 
-Four alternating pairs of stopped clones on the M6 (2026-12-13) measured
-median [bpfloader](https://github.com/hahnlee/aim/issues/561) wait at
-109 ms with read reuse and aligned arm64 pair copies, down from 135 ms.
-Zygote started at 949 instead of 995 ms and boot completed at 2.595
-instead of 2.628 s. All four pairs improved both BPF and boot completion.
-Two earlier pairs also reduced BPF time, with one slower overall boot.
-All twelve boots loaded BPF and verified odsign.
+While a process has one thread and a read-only file description is
+unshared, the layer holds its offset (#3033). Valid held `SEEK_SET` and
+`SEEK_CUR` operations and scalar 4 KiB cache hits need no host fd pin.
+Only the immutable image can supply cached bytes, keyed by inode and exact
+offset, including short reads at EOF. Guest memory is still checked.
+Misses and copy faults use the pinned path. Writable volumes use `pread`
+and multiple buffers use `preadv`. Other syscalls and host calls first
+return the offset to the host.
+
+Replaying the 49,129 `netd.o` offsets with two seeks and one read each
+on the M6 reduced median guest process CPU from 7.65 to 7.13 ms across
+eight alternating pairs. All eight improved. In eight separate stopped-clone
+pairs against 3de6b0d17, median [bpfloader](https://github.com/hahnlee/aim/issues/561)
+wait fell from 122.2 to 120.7 ms (five faster), while median Zygote start
+moved from 940 to 948 ms. Boot completion improved in only three pairs.
 
 The five [`vdc` commands](https://github.com/hahnlee/aim/issues/3067)
 reached vold threads within 8 µs in a Binder trace. Keystore2 maintenance

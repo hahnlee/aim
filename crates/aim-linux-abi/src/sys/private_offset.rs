@@ -177,6 +177,26 @@ fn host_seek(offsets: &mut Vec<Held>, fd: i32, current: i64, offset: i64, whence
     }
 }
 
+/// Like `seek_held`, a cache hit uses no host descriptor. Prepare guest
+/// memory outside the offset lock, then use only the current entry. Misses
+/// and partial copies go through the usual pinned read.
+pub fn read_cached(fd: i32, address: u64, len: usize) -> Option<i64> {
+    if len != BLOCK || !held() {
+        return None;
+    }
+    super::fdtab::require_guest_visible(fd).ok()?;
+    {
+        let offsets = OFFSETS.lock().unwrap();
+        offsets.iter().find(|entry| entry.fd == fd)?.image?;
+    }
+    super::user_memory::prepare_file_write(address, len, false).ok()?;
+    let mut offsets = OFFSETS.lock().unwrap();
+    let entry = offsets.iter_mut().find(|entry| entry.fd == fd)?;
+    let n = image_read(None, entry.image?, entry.offset, address)?;
+    entry.offset += n;
+    Some(n)
+}
+
 /// `read` or `readv` of `fd` at its held offset; None when the layer holds
 /// none for it.
 pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
@@ -188,7 +208,7 @@ pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     let offset = &mut entry.offset;
     if let ([one], Some(image)) = (iov, entry.image)
         && one.iov_len == BLOCK
-        && let Some(n) = image_read(fd, image, *offset, one.iov_base as u64)
+        && let Some(n) = image_read(Some(fd), image, *offset, one.iov_base as u64)
     {
         *offset += n.max(0);
         return Some(n);
@@ -217,7 +237,7 @@ struct Block {
     bytes: Box<[u8; BLOCK]>,
     len: usize,
 }
-fn image_read(fd: i32, image: ImageFile, offset: i64, address: u64) -> Option<i64> {
+fn image_read(fd: Option<i32>, image: ImageFile, offset: i64, address: u64) -> Option<i64> {
     use std::collections::VecDeque;
     static CACHE: Mutex<VecDeque<Block>> = Mutex::new(VecDeque::new());
     let mut cache = CACHE.lock().unwrap();
@@ -227,6 +247,7 @@ fn image_read(fd: i32, image: ImageFile, offset: i64, address: u64) -> Option<i6
     {
         b
     } else {
+        let fd = fd?;
         let mut bytes = if cache.len() == 8 {
             cache.pop_front()?.bytes
         } else {
@@ -327,17 +348,36 @@ mod tests {
                 inode: meta.ino(),
                 size: meta.len() as i64,
             };
-            for _ in 0..2 {
+            super::super::fd_visibility::publish(fd, false).unwrap();
+            OFFSETS.lock().unwrap().push(Held {
+                fd,
+                offset: 3,
+                image: Some(image),
+            });
+            HELD.store(true, Ordering::Relaxed);
+            assert_eq!(read_cached(fd, addr, BLOCK), None);
+            assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(3));
+            for source in [Some(fd), None] {
                 buf.fill(0);
-                assert_eq!(image_read(fd, image, 3, addr), Some(BLOCK as i64));
+                assert_eq!(image_read(source, image, 3, addr), Some(BLOCK as i64));
                 assert_eq!(buf, [byte; BLOCK]);
                 buf.fill(0);
-                assert_eq!(image_read(fd, image, BLOCK as i64, addr), Some(9));
+                assert_eq!(image_read(source, image, BLOCK as i64, addr), Some(9));
                 assert_eq!(&buf[..9], &[byte; 9]);
                 assert_eq!(buf[9], 0);
-                assert_eq!(image_read(fd, image, image.size, addr), Some(0));
-                assert_eq!(image_read(fd, image, 3, 1), None);
+                assert_eq!(image_read(source, image, image.size, addr), Some(0));
+                assert_eq!(image_read(source, image, 3, 1), None);
             }
+            assert_eq!(read_cached(fd, 1, BLOCK), None);
+            assert_eq!(read_cached(fd, addr, BLOCK - 1), None);
+            assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(3));
+            buf.fill(0);
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(BLOCK as i64));
+            assert_eq!(buf, [byte; BLOCK]);
+            assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(3 + BLOCK as i64));
+            super::super::fdtab::withdraw_guest(fd).unwrap();
+            assert_eq!(read_cached(fd, addr, BLOCK), None);
+            assert!(!held());
         }
         std::fs::remove_dir_all(root).unwrap();
     }

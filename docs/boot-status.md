@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-13
 
-With the default [Runtime APEX libc](boot-status/files.md#canonical-paths)
-and [sysfs changes](boot-status/files.md#kernel-file-lookups), repeat boot
-took a median 2.258 s vs 2.310 s on 5b0b1b8a1. Six of eight pairs were
-faster. One candidate took 2.620 s. All 16 headless boots used clones of
-one stopped guest, passed BPF and odsign, and used native fork without
-fallback. Startup variation limits attribution to the file changes.
+With [cached image reads](boot-status/timeline.md#early-service-waits),
+median repeat boot was 2.314 s vs 2.322 s on 3de6b0d17. Only three of
+eight pairs were faster, so there is no clear boot speedup. All 16
+headless clones of one stopped guest passed BPF and odsign and forked
+SystemServer natively. Other Zygote children fell back to spawn for
+`host-threads` once on the baseline and twice on the candidate.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

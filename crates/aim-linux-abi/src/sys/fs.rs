@@ -1256,6 +1256,9 @@ fn one(buf: u64, len: usize) -> [libc::iovec; 1] {
 
 pub fn read(a: [u64; 6]) -> i64 {
     let (fd, buf, len) = (a[0] as i32, a[1], a[2] as usize);
+    if let Some(r) = super::private_offset::read_cached(fd, buf, len) {
+        return r;
+    }
     if let Some(r) = special_read(fd, &one(buf, len), true) {
         return r;
     }
