@@ -51,11 +51,26 @@ and the frame alone cannot authenticate a writer. Full boots authenticate writer
 ### Socket retirement and SystemServer
 
 Before socket I/O, the syscall layer asks the Binder daemon to release
-socket backings whose last carrier closed. This synchronous check now
-uses a bounded Mach call with a separate reply port. If the client or
-registry is busy the authenticated Unix channel handles the check.
-Descriptor transfers still use that channel. The log writer continues
-to sign the same payload it sends and the daemon checks the signature.
+socket backings whose last carrier closed. One diagnostic boot counted
+30,697 such Mach requests in about 3.25 s of control service activity.
+The server combines its reply and the next audited receive in one Mach
+call. Each client request keeps its own bounded reply port. The
+authenticated Unix fallback for busy owners and the descriptor transfer
+protocol are unchanged.
+
+In 20 alternating pairs against e25c52926, the in-process
+`socket_retirement_barrier` test issued 20,000 timed checks per build
+after 2,000 warm-ups. Median time per check fell from 3.105 to 2.636 µs
+(faster in all pairs) and caller CPU from 1.769 to 1.542 µs (18 pairs).
+Reusing the client's reply port alone slowed seven of eight boots.
+Combining both changes slowed 11 of 14, despite lower control thread CPU
+in all 14 pairs.
+
+With only the server change, median Binder control thread CPU up to
+estimated boot completion fell from 53.2 to 46.7 ms in eight alternating
+pairs (lower in all eight). Over the first 3.45 s it fell from 136 to
+130 ms. Total guest-init CPU in that window rose from 1,541 to 1,554 ms,
+including post-boot work. The slowest baseline boot (2.624 s) is included.
 
 In one diagnostic boot per build, between system_run and enable_screen,
 the SystemServer main thread issued 3,168 `writev` calls on its log socket.

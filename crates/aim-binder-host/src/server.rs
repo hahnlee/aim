@@ -571,8 +571,14 @@ impl Server {
 
     fn control_loop(self: Arc<Self>) {
         let mut buf = Buffer::default();
+        let mut drain: Option<(Port, Msg)> = None;
         loop {
-            let Ok(req) = mach::receive(&mut buf, self.set) else {
+            let reply = drain.take();
+            let Ok(req) = mach::receive_control(
+                &mut buf,
+                self.set,
+                reply.as_ref().map(|(to, msg)| (*to, msg)),
+            ) else {
                 continue;
             };
             if req.local == self.service
@@ -658,7 +664,12 @@ impl Server {
                 ports,
                 data: w.0,
             };
-            mach::reply(&mut buf, req.reply, &msg);
+            if req.local == self.service && req.id == wire::DRAIN_SOCKET_SCM {
+                // No file rights or registry guards survive this reply.
+                drain = Some((req.reply, msg));
+            } else {
+                mach::reply(&mut buf, req.reply, &msg);
+            }
         }
     }
 

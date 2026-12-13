@@ -7,11 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [borrowed Binder messages](boot-status/performance.md#mach-receive-costs),
-median repeat boot was 2.263 s vs 2.265 s on 95d8ec2c4, faster in seven
-of 16 pairs. All 32 stopped-image clones passed BPF and odsign, forked
-SystemServer natively and detached normally. Two other baseline children
-and one candidate child fell back to spawn.
+With [combined socket retirement replies and receives](boot-status/logging.md#socket-retirement-and-systemserver),
+median repeat boot was 2.276 s vs 2.319 s on e25c52926, faster in six
+of eight pairs. All 16 stopped-image clones passed BPF and odsign,
+forked SystemServer natively and detached normally without spawn fallback.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

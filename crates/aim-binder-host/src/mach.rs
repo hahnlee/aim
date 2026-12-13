@@ -536,15 +536,35 @@ pub fn receive(buf: &mut Buffer, port: Port) -> Result<Received, Kern> {
 pub(crate) fn receive_thread<'a>(
     buf: &'a mut Buffer,
     port: Port,
-    mut answer: Option<(Port, &Msg)>,
+    answer: Option<(Port, &Msg)>,
 ) -> Result<ThreadMessage<'a>, Kern> {
+    receive_after_reply(buf, port, answer, RCV_MSG)?;
+    Ok(decode_message(buf.bytes()))
+}
+
+/// Combine a completed control reply with the next audited receive.
+pub(crate) fn receive_control(
+    buf: &mut Buffer,
+    port: Port,
+    answer: Option<(Port, &Msg)>,
+) -> Result<Received, Kern> {
+    receive_after_reply(buf, port, answer, receive_options())?;
+    Ok(decode(buf))
+}
+
+fn receive_after_reply(
+    buf: &mut Buffer,
+    port: Port,
+    mut answer: Option<(Port, &Msg)>,
+    receive: i32,
+) -> Result<(), Kern> {
     loop {
         let (options, size) = match answer {
             Some((to, msg)) => (
-                SEND_MSG | RCV_MSG,
+                SEND_MSG | receive,
                 encode(buf, msg, (to, MOVE_SEND_ONCE), (NULL, 0)),
             ),
-            None => (RCV_MSG, 0),
+            None => (receive, 0),
         };
         if let Err(kr) = exchange(buf, port, options, size) {
             if kr & SEND_ERROR_MASK == SEND_ERROR
@@ -556,7 +576,7 @@ pub(crate) fn receive_thread<'a>(
             }
             return Err(kr);
         }
-        return Ok(decode_message(buf.bytes()));
+        return Ok(());
     }
 }
 

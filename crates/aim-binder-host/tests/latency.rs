@@ -213,3 +213,29 @@ fn small_call_round_trip_latency() {
         ioctls as f64 / (warmup + iterations + 1) as f64,
     );
 }
+
+#[test]
+fn socket_retirement_barrier() {
+    let name = format!("dev.aim.test.binder-host.drain.{}", std::process::id());
+    let _server = Server::start(&name).unwrap();
+    let client = Client::connect(&name).unwrap();
+    let mut buffer = aim_binder_host::mach::Buffer::default();
+    let iterations = if cfg!(debug_assertions) { 100 } else { 20_000 };
+    for _ in 0..iterations / 10 {
+        assert!(client.try_drain_sockets(&mut buffer).unwrap());
+    }
+    let start = Instant::now();
+    let before = thread_times();
+    for _ in 0..iterations {
+        assert!(client.try_drain_sockets(&mut buffer).unwrap());
+    }
+    let after = thread_times();
+    let elapsed = start.elapsed();
+    let cpu = (after.0 - before.0) + (after.1 - before.1);
+    let us = |d: Duration| d.as_secs_f64() * 1e6 / iterations as f64;
+    eprintln!(
+        "socket retirement ({iterations} calls): {:.3} µs elapsed, {:.3} µs caller CPU",
+        us(elapsed),
+        us(cpu)
+    );
+}
