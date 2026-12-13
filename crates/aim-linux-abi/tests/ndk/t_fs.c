@@ -153,6 +153,14 @@ static void at_calls(void) {
   CHECK(faccessat(dfd, "at/ref", R_OK, 0) == 0);
   CHECK(write(fd, "abc", 3) == 3);
   CHECK(fstatat(dfd, "at/ref", &st, 0) == 0 && st.st_size == 3);
+  // Finish a nested absolute link, then the relative target, then the
+  // caller's suffix. NOFOLLOW applies only to that final component.
+  CHECK(symlinkat(base, dfd, "absolute") == 0);
+  CHECK(symlinkat("../absolute/at", dfd, "at/again") == 0);
+  CHECK(fstatat(dfd, "at/again//ref", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode));
+  CHECK(fstatat(dfd, "at/again//ref", &st, 0) == 0 && S_ISREG(st.st_mode) && st.st_size == 3);
+  CHECK(unlinkat(dfd, "at/again", 0) == 0);
+  CHECK(unlinkat(dfd, "absolute", 0) == 0);
   CHECK(linkat(dfd, "at/f", dfd, "at/g", 0) == 0);
   CHECK(fstatat(dfd, "at/f", &st, 0) == 0 && st.st_nlink == 2);
   struct timespec ts[2] = {{1000000000, 0}, {1000000000, 500}};

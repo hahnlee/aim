@@ -63,6 +63,26 @@ The separate [repeat boots](../boot-status.md) had no profiling. Median
 Zygote start also shifted from 947 to 931 ms, so the boot difference
 cannot be attributed to installd alone.
 
+### ELF path walks
+
+The resolver reads the input one component at a time, stacking directory
+bases and symlink targets ahead of the remaining input. It reuses one
+host path buffer per walk and checks mounts and search permissions at
+each component. Only actual links need fscrypt target handling.
+
+Median guest CPU per 1,000 open/stat/close cycles against ecd8d7b57,
+eight alternating pairs with five timed batches after warm-up:
+
+| Path | Before | After |
+| --- | ---: | ---: |
+| `/system/lib64/libc++.so` | 9.852 ms | 9.619 ms |
+| `/system/lib64/libc.so` symlink | 11.235 ms | 10.953 ms |
+| `/apex/com.android.runtime/lib64/bionic/libc.so` | 10.143 ms | 9.816 ms |
+| Missing library under `/system/lib64` (open only) | 1.219 ms | 1.076 ms |
+
+All four improved in every pair. Including [four fixed mappings](performance.md#file-mappings)
+of libc++ per open took 21.44 vs 21.58 ms (six pairs faster).
+
 ### Kernel file lookups
 
 Directory checks reuse the current walk's kernfs stat and omit sysfs
