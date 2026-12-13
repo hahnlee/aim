@@ -119,29 +119,39 @@ files by `linux-translate --image`):
 without it every ELF of every process took the load-time rewrite, a
 private rewritten copy of its code, and loading a program took 2.7 ms
 instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
-(2026-11-11). The longest are bpfloader and
-`aconfigd-mainline init` (0.12-0.36 s) (#529). bpfloader takes about
-0.25 s on a warm resident boot (median of 9, was 0.29 s): three process
-images (netbpfload execs uprobestatsbpfload, then the platform bpfloader);
-netbpfload re-reads its ELF objects through stdio with 189,000 `lseek`
+(2026-11-11).
+
+## Early service waits
+
+The original BPF loaders run in sequence. `netbpfload` re-reads its ELF objects through
+stdio with 189,000 `lseek`
 and 95,000 4 KiB `read` calls. While a process has one thread and no other
 descriptor refers to a read-only file's description, the layer holds its
 offset. Repeated `SEEK_SET` and `SEEK_CUR` calls
 that yield a valid held position update it under the offset lock without
-pinning the host descriptor again. A single buffer uses `pread` and multiple
-buffers use `preadv`. Other syscalls and host calls first give the offset
-back (#3033). On the M6, skipping a second pin for seeks reduced
-100,000 seek pairs with a 4 KiB read each from 40.6 to 38.0 ms.
+pinning the host descriptor again. Reads still pin the descriptor. The layer
+keeps up to eight
+4 KiB reads by inode and exact offset on the read-only image device,
+including short reads at EOF. Stdio repeatedly seeks to unaligned offsets.
+Writable volumes use `pread`, and multiple buffers use `preadv`. Other
+syscalls and host calls first give the offset back (#3033).
 
-Extending this to reads reduced the same benchmark from 39.8 to 37.4 ms
-but did not improve boot. In ten interleaved pairs on one disposable
-image with Android logd (2026-12-12), median bpfloader wait went from
-137.1 to 140.3 ms, guest-init to zygote from 0.986 to 1.000 s and aimctl
-to boot completion (estimated) from 2.637 to 2.685 s. The median paired
-difference was +17.6 ms, or +1.5 ms excluding one pair with a 1.04 s
-delay spread across several phases. BPF was faster in five pairs.
-All 20 boots verified odsign, loaded BPF and launched Settings.
-Reads still pin the descriptor.
+Four alternating pairs of stopped clones on the M6 (2026-12-13) measured
+median [bpfloader](https://github.com/hahnlee/aim/issues/561) wait at
+109 ms with read reuse and aligned arm64 pair copies, down from 135 ms.
+Zygote started at 949 instead of 995 ms and boot completed at 2.595
+instead of 2.628 s. All four pairs improved both BPF and boot completion.
+Two earlier pairs also reduced BPF time, with one slower overall boot.
+All twelve boots loaded BPF and verified odsign.
+
+In a separate diagnostic boot, three of the five
+[`vdc` commands](https://github.com/hahnlee/aim/issues/3067) spent 8, 16 and
+20 ms in individual Binder calls. For
+[mainline aconfigd](https://github.com/hahnlee/aim/issues/3065), 67 opens
+over 150 µs accounted for 15 ms and 22 `copy_file_range` calls over
+that threshold for 5 ms. Reducing the inode lease shards from 256 to
+32 saved under 2 ms of median aconfigd wait across three pairs and
+slowed all three boots. The shard count stays at 256.
 
 The 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own

@@ -7,7 +7,8 @@
 //! to a read-only regular file's open description (Darwin's
 //! `PROC_FP_SHARED`), nothing but this thread can see or move its offset, so
 //! the layer holds the offset itself: `lseek` sets it, `read` and `readv`
-//! read at it with `pread` or `preadv` and advance it.
+//! read at it and advance it. Only the mounted read-only root can reuse
+//! bytes from a previous read.
 //!
 //! Every other syscall, and every host call, first writes the held offsets
 //! back to their descriptions and stops holding them ([`release`]): only
@@ -24,7 +25,19 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 static HELD: AtomicBool = AtomicBool::new(false);
 /// The held offsets, by fd; a few at a time, and none once the process has
 /// a second thread.
-static OFFSETS: Mutex<Vec<(i32, i64)>> = Mutex::new(Vec::new());
+struct Held {
+    fd: i32,
+    offset: i64,
+    image: Option<ImageFile>,
+}
+
+#[derive(Clone, Copy)]
+struct ImageFile {
+    inode: u64,
+    size: i64,
+}
+
+static OFFSETS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 /// Nonzero for an fd whose description other descriptors refer to: the
 /// host's offset is the one, and the description is not checked again.
 static SHARED: [AtomicU8; super::fdtab::SLOW_FDS] =
@@ -34,8 +47,8 @@ fn shared(fd: i32) -> Option<&'static AtomicU8> {
     usize::try_from(fd).ok().and_then(|at| SHARED.get(at))
 }
 
-fn remove(offsets: &mut Vec<(i32, i64)>, fd: i32) {
-    offsets.retain(|(known, _)| *known != fd);
+fn remove(offsets: &mut Vec<Held>, fd: i32) {
+    offsets.retain(|entry| entry.fd != fd);
     HELD.store(!offsets.is_empty(), Ordering::Relaxed);
 }
 
@@ -67,8 +80,8 @@ pub fn held() -> bool {
 /// Writes every held offset back to its description and stops holding it.
 pub fn release() {
     let mut offsets = OFFSETS.lock().unwrap();
-    for &(fd, offset) in offsets.iter() {
-        restore(fd, offset);
+    for entry in offsets.iter() {
+        restore(entry.fd, entry.offset);
     }
     offsets.clear();
     HELD.store(false, Ordering::Relaxed);
@@ -84,8 +97,8 @@ pub fn forget(fd: i32) {
         return;
     }
     let mut offsets = OFFSETS.lock().unwrap();
-    if let Some(&(_, offset)) = offsets.iter().find(|(known, _)| *known == fd) {
-        restore(fd, offset);
+    if let Some(entry) = offsets.iter().find(|entry| entry.fd == fd) {
+        restore(fd, entry.offset);
         remove(&mut offsets, fd);
     }
 }
@@ -107,7 +120,7 @@ pub fn seek_held(fd: i32, offset: i64, whence: i32) -> Option<i64> {
         return None;
     }
     let mut offsets = OFFSETS.lock().unwrap();
-    let (_, current) = offsets.iter_mut().find(|(known, _)| *known == fd)?;
+    let current = &mut offsets.iter_mut().find(|entry| entry.fd == fd)?.offset;
     *current = target(*current, offset, whence)?;
     Some(*current)
 }
@@ -122,9 +135,9 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
         return None;
     }
     let mut offsets = OFFSETS.lock().unwrap();
-    let position = offsets.iter().position(|(known, _)| *known == fd);
-    let current = match position {
-        Some(i) => offsets[i].1,
+    let position = offsets.iter().position(|entry| entry.fd == fd);
+    let (current, image) = match position {
+        Some(i) => (offsets[i].offset, offsets[i].image),
         None => match unshared_offset(fd) {
             Some(current) => current,
             None => {
@@ -139,9 +152,13 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
         return Some(host_seek(&mut offsets, fd, current, offset, whence));
     };
     if let Some(i) = position {
-        offsets[i].1 = target;
+        offsets[i].offset = target;
     } else {
-        offsets.push((fd, target));
+        offsets.push(Held {
+            fd,
+            offset: target,
+            image,
+        });
         HELD.store(true, Ordering::Relaxed);
     }
     Some(target)
@@ -149,13 +166,7 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
 
 /// The host's own answer (SEEK_END, SEEK_DATA, SEEK_HOLE, a bad offset or
 /// whence) from the held position, which the host then holds again.
-fn host_seek(
-    offsets: &mut Vec<(i32, i64)>,
-    fd: i32,
-    current: i64,
-    offset: i64,
-    whence: i32,
-) -> i64 {
+fn host_seek(offsets: &mut Vec<Held>, fd: i32, current: i64, offset: i64, whence: i32) -> i64 {
     // SAFETY: plain lseeks of a descriptor this process holds.
     unsafe {
         if libc::lseek(fd, current, libc::SEEK_SET) != current {
@@ -173,7 +184,15 @@ pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
         return None;
     }
     let mut offsets = OFFSETS.lock().unwrap();
-    let (_, offset) = offsets.iter_mut().find(|(known, _)| *known == fd)?;
+    let entry = offsets.iter_mut().find(|entry| entry.fd == fd)?;
+    let offset = &mut entry.offset;
+    if let ([one], Some(image)) = (iov, entry.image)
+        && one.iov_len == BLOCK
+        && let Some(n) = image_read(fd, image, *offset, one.iov_base as u64)
+    {
+        *offset += n.max(0);
+        return Some(n);
+    }
     // SAFETY: guest buffers, as the host read would take them.
     let n = unsafe {
         match iov {
@@ -188,14 +207,73 @@ pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     Some(n as i64)
 }
 
+// Stdio can seek back to an arbitrary byte, including EOF. Retain a
+// bounded number of such reads only on the immutable root device. The
+// inode, not the transient descriptor, identifies the content.
+const BLOCK: usize = 4096;
+struct Block {
+    inode: u64,
+    offset: i64,
+    bytes: Box<[u8; BLOCK]>,
+    len: usize,
+}
+fn image_read(fd: i32, image: ImageFile, offset: i64, address: u64) -> Option<i64> {
+    use std::collections::VecDeque;
+    static CACHE: Mutex<VecDeque<Block>> = Mutex::new(VecDeque::new());
+    let mut cache = CACHE.lock().unwrap();
+    let block = if let Some(b) = cache
+        .iter()
+        .find(|b| b.inode == image.inode && b.offset == offset)
+    {
+        b
+    } else {
+        let mut bytes = if cache.len() == 8 {
+            cache.pop_front()?.bytes
+        } else {
+            Box::new([0; BLOCK])
+        };
+        // SAFETY: the pinned regular file and owned buffer outlive pread.
+        let n = unsafe { libc::pread(fd, bytes.as_mut_ptr().cast(), BLOCK, offset) };
+        if n < 0 {
+            return Some(-(crate::errno::last() as i64));
+        }
+        // A short transfer before EOF can be transient.
+        if n < BLOCK as isize && offset < image.size - n as i64 {
+            super::user_memory::write_exact(address, &bytes[..n as usize]).ok()?;
+            return Some(n as i64);
+        }
+        cache.push_back(Block {
+            inode: image.inode,
+            offset,
+            bytes,
+            len: n as usize,
+        });
+        cache.back()?
+    };
+    // Darwin handles partial transfers when the destination faults.
+    if block.len != 0 {
+        super::user_memory::write_exact(address, &block.bytes[..block.len]).ok()?;
+    }
+    Some(block.len as i64)
+}
+
 /// The host offset of `fd` when no other descriptor refers to its open
 /// description (`PROC_FP_SHARED`: its fileglob has one reference).
-fn unshared_offset(fd: i32) -> Option<i64> {
+fn unshared_offset(fd: i32) -> Option<(i64, Option<ImageFile>)> {
     const PROC_PIDFDVNODEINFO: i32 = 1;
     const PROC_FP_SHARED: u32 = 1;
-    // struct vnode_fdinfo (176 bytes) begins with struct proc_fileinfo:
-    // fi_openflags, fi_status, then the 64-bit fi_offset.
-    let mut info = [0u64; 22];
+    // Darwin vnode_fdinfo starts with a proc_fileinfo.
+    #[repr(C)]
+    struct VnodeFdInfo {
+        open_flags: u32,
+        status: u32,
+        offset: i64,
+        kind: i32,
+        guard_flags: u32,
+        vnode: libc::vnode_info,
+    }
+    const { assert!(std::mem::size_of::<VnodeFdInfo>() == 176) };
+    let mut info = std::mem::MaybeUninit::<VnodeFdInfo>::uninit();
     // SAFETY: a buffer of the flavour's size.
     let n = unsafe {
         libc::proc_pidfdinfo(
@@ -206,7 +284,61 @@ fn unshared_offset(fd: i32) -> Option<i64> {
             std::mem::size_of_val(&info) as i32,
         )
     };
-    let status = (info[0] >> 32) as u32;
-    (n == std::mem::size_of_val(&info) as i32 && status & PROC_FP_SHARED == 0)
-        .then_some(info[1] as i64)
+    if n != std::mem::size_of_val(&info) as i32 {
+        return None;
+    }
+    // SAFETY: proc_pidfdinfo returned the complete vnode_fdinfo.
+    let info = unsafe { info.assume_init() };
+    if info.status & PROC_FP_SHARED != 0 {
+        return None;
+    }
+    let stat = info.vnode.vi_stat;
+    let image = crate::vfs::on_read_only_root(stat.vst_dev as i32).then_some(ImageFile {
+        inode: stat.vst_ino,
+        size: stat.vst_size,
+    });
+    Some((info.offset, image))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn image_reads_distinguish_inodes_and_handle_short_reads_and_faults() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::private_offset::tests::image_reads_distinguish_inodes_and_handle_short_reads_and_faults",
+        ) {
+            return;
+        }
+        let root = aim_paths::scratch_dir("image-reads");
+        let mut buf = [0u8; BLOCK];
+        let addr = buf.as_mut_ptr() as u64;
+        for byte in [1u8, 2] {
+            let path = root.join(byte.to_string());
+            std::fs::write(&path, [byte; BLOCK + 9]).unwrap();
+            let file = std::fs::File::open(path).unwrap();
+            let fd = file.as_raw_fd();
+            let meta = file.metadata().unwrap();
+            assert!(unshared_offset(fd).unwrap().1.is_none());
+            let image = ImageFile {
+                inode: meta.ino(),
+                size: meta.len() as i64,
+            };
+            for _ in 0..2 {
+                buf.fill(0);
+                assert_eq!(image_read(fd, image, 3, addr), Some(BLOCK as i64));
+                assert_eq!(buf, [byte; BLOCK]);
+                buf.fill(0);
+                assert_eq!(image_read(fd, image, BLOCK as i64, addr), Some(9));
+                assert_eq!(&buf[..9], &[byte; 9]);
+                assert_eq!(buf[9], 0);
+                assert_eq!(image_read(fd, image, image.size, addr), Some(0));
+                assert_eq!(image_read(fd, image, 3, 1), None);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

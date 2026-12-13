@@ -131,7 +131,7 @@ unsafe extern "C" {
         output: *mut u32,
     ) -> i32;
     fn aim_user_pager();
-    static aim_user_copy_ex_table: [ExceptionEntry; 4];
+    static aim_user_copy_ex_table: [ExceptionEntry; 6];
     static aim_user_atomic_ex_table: [ExceptionEntry; 4];
 }
 
@@ -720,8 +720,11 @@ mod tests {
             unsafe { libc::mprotect((address + PAGE) as *mut _, PAGE as usize, libc::PROT_NONE) },
             0
         );
-        for (prefix, count) in [(16, 32), (3, 7)] {
-            let mut bytes = [0xa5u8; 32];
+        #[repr(align(16))]
+        struct Aligned([u8; 64]);
+        for (prefix, count) in [(16, 32), (32, 64), (8, 32), (3, 7)] {
+            let mut aligned = Aligned([0xa5; 64]);
+            let bytes = &mut aligned.0;
             initialize_fault_slot();
             let copied =
                 unsafe { aim_user_copy(address + PAGE - prefix, bytes.as_mut_ptr() as u64, count) };
