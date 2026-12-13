@@ -233,13 +233,24 @@ accounted for 50 path opens. During APEX scanning,
 `PackageManagerService.getSystemPackageScanFlags` checks partitions in
 reverse order. Each `containsFile` canonicalizes the same candidate again.
 
-[Path-only descriptors](https://github.com/hahnlee/aim/issues/3193) now
-keep the original inode and skip both translation hooks. Four alternating
-pairs of stopped clones measured median system scan at 149.5 vs 143.5 ms
-and boot completion at 2.581 vs 2.524 s. The control included a 3.353 s
-boot. All four candidates also started Zygote earlier. Median process
-CPU for 1,000 path opens, fd readlinks and closes of a compressed APEX
-fell from 35.99 to 33.78 ms. Android still requests each path.
+[Path-only descriptors](https://github.com/hahnlee/aim/issues/3193)
+keep the original inode and skip both translation hooks. The
+`/proc/self/fd/N` walk checks directory metadata without building the
+root, process or fd listings. Four alternating pairs of stopped clones
+compared this change with ee99560ae. Median process CPU for 1,000
+`O_PATH` opens, fd readlinks and closes fell from 33.60 to 30.55 ms
+for a compressed APEX and from 37.80 to 33.59 ms for libc, faster in
+every pair for both. The system scan took 145 vs 142 ms. Boot completion
+took 2.567 vs 2.514 s, with three faster pairs. Zygote also started
+earlier in three pairs.
+
+Four separate alternating pairs sampled the aimctl process tree every
+5 ms. Median SystemServer CPU during the system scan moved from 202 to
+198 ms. Estimated tree CPU to boot completion moved from 7.756 to 7.812 s
+and elapsed time from 2.565 to 2.614 s. Short-lived processes may escape
+sampling. One control used the [host-thread fallback](https://github.com/hahnlee/aim/issues/3175).
+The slowest candidate (2.936 s) was already 163 ms behind at odsign
+verification. The lookup gains did not consistently shorten boot.
 
 Kernfs has no fscrypt policy. Directory walks now skip policy probes on
 that mount type. A nested data mount still uses its own policy. In three

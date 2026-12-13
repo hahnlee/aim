@@ -11,10 +11,11 @@ New data reached boot completion in 2.96 and 2.87 s with a
 [matching template](first-boot.md#image-changes-and-existing-data).
 With only a stale template, the empty fallback took 6.87 and 7.46 s.
 
-Four alternating repeat-boot pairs verified odsign and BPF. Keeping
-[path-only opens](boot-status/timeline.md#path-lookup) on the original
-inode preserved access flags and identity. Median boot completion moved
-from 2.581 to 2.524 s. All four pairs improved, including before Zygote.
+Skipping [procfs directory listings during stat](boot-status/timeline.md#path-lookup)
+reduced CPU for repeated path lookups. Four alternating pairs measured
+median repeat boot at 2.567 vs 2.514 s. Four separate CPU-sampled pairs
+measured 2.565 vs 2.614 s. Only one of eight new boots finished under
+2.5 s. All 16 verified odsign and BPF.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`

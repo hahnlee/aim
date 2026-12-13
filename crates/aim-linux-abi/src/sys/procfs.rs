@@ -1187,6 +1187,7 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
         return None;
     }
     Some(match rest {
+        "" if !listed => Node::Dir(Vec::new()),
         "" => {
             let e = PID_ENTRIES
                 .iter()
@@ -1297,10 +1298,8 @@ pub fn node(guest: &str) -> Option<Node> {
     node_listed(guest, true)
 }
 
-/// [`node`], with the entries of `/proc` and `/proc/<pid>/fd` only when
-/// `listed`: `stat` needs a directory's kind, and every path walk through
-/// `/proc/self/fd/N` stats both, while listing them walks the pid
-/// namespace's processes and every descriptor slot.
+/// A stat or existence check needs the directory kind without its entries.
+/// A walk through `/proc/self/fd/N` checks the root, process and fd directories.
 fn node_listed(guest: &str, listed: bool) -> Option<Node> {
     if let Some(node) = super::fuse_sysfs::node(guest) {
         return node.ok();
@@ -1310,6 +1309,7 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
         let (first, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let me = pid();
         return Some(match first {
+            "" if !listed => Node::Dir(Vec::new()),
             "" => {
                 let mut e = entries(&[
                     ("self", dir::DT_LNK),
@@ -1326,13 +1326,11 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                     ("uptime", dir::DT_REG),
                     ("version", dir::DT_REG),
                 ]);
-                if listed {
-                    e.extend(
-                        pids()
-                            .into_iter()
-                            .map(|p| Entry::new(p as u64, dir::DT_DIR, p.to_string())),
-                    );
-                }
+                e.extend(
+                    pids()
+                        .into_iter()
+                        .map(|p| Entry::new(p as u64, dir::DT_DIR, p.to_string())),
+                );
                 Node::Dir(e)
             }
             "self" if tail.is_empty() => Node::Link(me.to_string()),
@@ -1528,7 +1526,7 @@ fn recorded(guest: &str) -> Option<(PathBuf, libc::stat)> {
     }
     // A value written for a process or thread lasts as long as it does.
     if let Some(n) = proc_entry(&canonical(guest))
-        && node(&format!("/proc/{n}")).is_none()
+        && node_listed(&format!("/proc/{n}"), false).is_none()
     {
         return None;
     }
@@ -2532,7 +2530,7 @@ mod tests {
     }
 
     #[test]
-    fn stat_of_proc_and_an_fd_directory_lists_neither() {
+    fn stat_through_proc_fd_builds_no_directory_entries() {
         let (_view, _) = crate::vfs::test_view();
         let file = std::fs::File::open("/dev/null").unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
@@ -2548,9 +2546,10 @@ mod tests {
         let fds = format!("/proc/{me}/fd");
         assert!(names(super::node(&fds)).contains(&fd.to_string()));
         assert!(names(super::node("/proc")).contains(&me.to_string()));
-        assert!(names(super::node_listed(&fds, false)).is_empty());
-        assert!(!names(super::node_listed("/proc", false)).contains(&me.to_string()));
-        for path in ["/proc", fds.as_str()] {
+        let process = format!("/proc/{me}");
+        assert!(names(super::node(&process)).contains(&"fd".to_string()));
+        for path in ["/proc", process.as_str(), fds.as_str()] {
+            assert!(names(super::node_listed(path, false)).is_empty());
             let st = super::stat(path, true).unwrap().unwrap();
             assert_eq!(st.st_mode, libc::S_IFDIR | 0o555, "{path}");
         }
