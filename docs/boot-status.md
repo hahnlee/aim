@@ -7,12 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [lighter VM protection checks](boot-status/performance.md#vm-protections),
-median repeat boot was 2.335 s vs 2.323 s on c4f88f14b. Only three of
-eight pairs were faster. The CPU savings in isolated mapping tests did
-not translate into faster boot. All 16 headless clones of one stopped
-guest passed BPF and odsign, used native fork without fallback and
-detached normally.
+With [range-based discard and mapping updates](boot-status/performance.md#discarding-private-pages),
+median repeat boot was 2.256 s vs 2.284 s on bd55748a7. Five of eight
+alternating pairs were faster. Boot variation limits attribution. All
+16 headless clones of one stopped guest passed BPF and odsign, used
+native fork without fallback and detached normally.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

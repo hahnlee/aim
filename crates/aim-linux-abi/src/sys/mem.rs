@@ -1453,20 +1453,15 @@ fn discard_private(addr: u64, len: u64) -> i64 {
 
 /// Reload the file contents of copied pages in fresh `[lo, lo+n)`.
 fn refill_copy(lo: u64, n: u64, prot: i32) -> Result<(), i64> {
-    let mut cur = lo;
-    while cur < lo + n {
-        let Some((copy, offset)) = copies::find(cur) else {
-            cur += PAGE;
-            continue;
-        };
-        let end = copy.end.min(lo + n);
+    for (cur, copy) in copies::pieces(lo, lo + n) {
+        let end = copy.end;
         let path = std::ffi::CString::new(copy.host.as_os_str().as_bytes())
             .map_err(|_| -(errno::EINVAL as i64))?;
         let source = super::verified_source::VerifiedSource::open(&path, false)
             .map_err(|error| -(error as i64))?;
         let mut bytes = vec![0; (end - cur) as usize];
         source
-            .read_exact_at(&mut bytes, offset)
+            .read_exact_at(&mut bytes, copy.offset)
             .map_err(|error| -(error as i64))?;
         if prot & libc::PROT_WRITE == 0
             && host_mprotect(cur, end - cur, prot | libc::PROT_WRITE) < 0
@@ -1479,7 +1474,6 @@ fn refill_copy(lo: u64, n: u64, prot: i32) -> Result<(), i64> {
         if prot & libc::PROT_WRITE == 0 && host_mprotect(cur, end - cur, prot) < 0 {
             return Err(-(errno::last() as i64));
         }
-        cur = end;
     }
     Ok(())
 }
@@ -2380,6 +2374,41 @@ mod tests {
         unsafe {
             libc::munmap(ptr, bytes);
         }
+    }
+
+    #[test]
+    fn discard_restores_clipped_file_copies_and_zeroes_the_gap() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::mem::tests::discard_restores_clipped_file_copies_and_zeroes_the_gap",
+        ) {
+            return;
+        }
+        let (_guard, dir) = crate::vfs::test_view();
+        let path = dir.join("data/pages");
+        let page = PAGE as usize;
+        std::fs::write(&path, [vec![1u8; page], vec![2; page]].concat()).unwrap();
+        let base = host_mmap(
+            0,
+            5 * PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+        .unwrap();
+        // SAFETY: this isolated test owns all five writable pages.
+        unsafe { std::ptr::write_bytes(base as *mut u8, 9, 5 * page) };
+        copies::note(base, 2 * PAGE, &path, "/data/pages", 0);
+        copies::note(base + 3 * PAGE, 2 * PAGE, &path, "/data/pages", 0);
+        assert_eq!(madvise([base + PAGE, 3 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
+        // SAFETY: discard leaves the entire mapping readable.
+        let pages = unsafe { std::slice::from_raw_parts(base as *const u8, 5 * page) };
+        for (bytes, expected) in pages.chunks_exact(page).zip([9, 2, 0, 1, 9]) {
+            assert!(bytes.iter().all(|&b| b == expected));
+        }
+        copies::forget(base, base + 5 * PAGE);
+        // SAFETY: release the test mapping, including the replaced pages.
+        assert_eq!(unsafe { libc::munmap(base as *mut _, 5 * page) }, 0);
     }
 
     #[test]

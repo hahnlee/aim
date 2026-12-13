@@ -24,14 +24,21 @@ pub struct Copy {
 
 static COPIES: Mutex<BTreeMap<u64, Copy>> = Mutex::new(BTreeMap::new());
 
+// Records are disjoint. Walking backwards from hi can stop at the first
+// record ending at or below lo.
+fn overlaps(m: &BTreeMap<u64, Copy>, lo: u64, hi: u64) -> impl Iterator<Item = (&u64, &Copy)> {
+    m.range(..hi)
+        .rev()
+        .take_while(move |(_, c)| lo < hi && c.end > lo)
+}
+
 /// Drop what is recorded for `[lo, hi)`, keeping the parts outside it.
 pub fn forget(lo: u64, hi: u64) {
-    let mut m = COPIES.lock().unwrap();
-    let hit: Vec<u64> = m
-        .range(..hi)
-        .filter(|(s, c)| **s < hi && c.end > lo)
-        .map(|(s, _)| *s)
-        .collect();
+    remove(&mut COPIES.lock().unwrap(), lo, hi);
+}
+
+fn remove(m: &mut BTreeMap<u64, Copy>, lo: u64, hi: u64) {
+    let hit: Vec<u64> = overlaps(m, lo, hi).map(|(&s, _)| s).collect();
     for s in hit {
         let c = m.remove(&s).unwrap();
         if s < lo {
@@ -61,9 +68,13 @@ pub fn note(start: u64, len: u64, host: &Path, guest: &str, offset: u64) {
 
 /// As [`note`], for the file with device and inode `id`.
 pub fn note_file(start: u64, len: u64, host: &Path, guest: &str, offset: u64, id: (u64, u64)) {
+    if len == 0 {
+        return;
+    }
     let (dev, ino) = id;
-    forget(start, start + len);
-    COPIES.lock().unwrap().insert(
+    let mut m = COPIES.lock().unwrap();
+    remove(&mut m, start, start + len);
+    m.insert(
         start,
         Copy {
             end: start + len,
@@ -83,29 +94,35 @@ pub fn find(addr: u64) -> Option<(Copy, u64)> {
     (addr < c.end).then(|| (c.clone(), c.offset + (addr - s)))
 }
 
+/// Snapshot only the file-backed pieces to refill, in address order.
+/// No map lock is held while opening or reading the files.
+pub fn pieces(lo: u64, hi: u64) -> Vec<(u64, Copy)> {
+    clipped(&COPIES.lock().unwrap(), lo, hi)
+}
+
+fn clipped(m: &BTreeMap<u64, Copy>, lo: u64, hi: u64) -> Vec<(u64, Copy)> {
+    let mut parts: Vec<_> = overlaps(m, lo, hi)
+        .map(|(&s, c)| {
+            let start = s.max(lo);
+            let mut part = c.clone();
+            part.offset += start - s;
+            part.end = part.end.min(hi);
+            (start, part)
+        })
+        .collect();
+    parts.reverse();
+    parts
+}
+
 /// mremap moved `[old, old+len)` to `new`.
 pub fn moved(old: u64, new: u64, len: u64) {
-    let parts: Vec<(u64, Copy)> = {
-        let m = COPIES.lock().unwrap();
-        m.range(..old + len)
-            .filter(|(s, c)| **s < old + len && c.end > old)
-            .map(|(s, c)| (*s, c.clone()))
-            .collect()
-    };
-    forget(old, old + len);
-    forget(new, new + len);
     let mut m = COPIES.lock().unwrap();
-    for (s, c) in parts {
-        let lo = s.max(old);
-        let hi = c.end.min(old + len);
-        m.insert(
-            new + (lo - old),
-            Copy {
-                end: new + (hi - old),
-                offset: c.offset + (lo - s),
-                ..c
-            },
-        );
+    let parts = clipped(&m, old, old + len);
+    remove(&mut m, old, old + len);
+    remove(&mut m, new, new + len);
+    for (s, mut c) in parts {
+        c.end = new + (c.end - old);
+        m.insert(new + (s - old), c);
     }
 }
 
@@ -138,4 +155,45 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
         )
     });
     COPIES.lock().unwrap().extend(v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disjoint_copies_keep_file_offsets_across_holes_splits_and_moves() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::copies::tests::disjoint_copies_keep_file_offsets_across_holes_splits_and_moves",
+        ) {
+            return;
+        }
+        let record =
+            |start, len, off| note_file(start, len, Path::new("image"), "image", off, (1, 2));
+        let ranges = |lo, hi| {
+            pieces(lo, hi)
+                .into_iter()
+                .map(|(start, c)| (start, c.end, c.offset))
+                .collect::<Vec<_>>()
+        };
+        record(10, 30, 100);
+        record(50, 20, 200);
+        record(80, 30, 300);
+        assert!(ranges(40, 50).is_empty());
+        assert!(ranges(20, 20).is_empty());
+        assert_eq!(ranges(15, 60), [(15, 40, 105), (50, 60, 200)]);
+        forget(20, 30);
+        assert_eq!(ranges(0, 40), [(10, 20, 100), (30, 40, 120)]);
+        moved(35, 85, 20);
+        assert_eq!(ranges(0, 80), [(10, 20, 100), (30, 35, 120), (55, 70, 205)]);
+        assert_eq!(
+            ranges(80, 110),
+            [
+                (80, 85, 300),
+                (85, 90, 125),
+                (100, 105, 200),
+                (105, 110, 325)
+            ]
+        );
+    }
 }

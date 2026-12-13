@@ -24,6 +24,32 @@ Times cover a whole batch. Both seek workloads improved in every pair.
 The mapping includes map and unmap per batch. It tests an alternative
 access pattern, not an Android loader change.
 
+## Discarding private pages
+
+In a diagnostic boot, Zygote made 29,349 `MADV_DONTNEED` calls before
+boot completion. Of those, 28,525 covered 256 KiB. SystemServer made
+224 calls. After Darwin replaces private pages, the runtime now looks
+up copied file ranges once per anonymous region, skipping gaps. Updating
+the same index on map, unmap and move also visits only overlapping records.
+On one profiled boot per build, Zygote thread CPU summed across these
+discard calls was 46.8 ms on bd55748a7 and 38.9 ms for 29,407 calls after
+the change. These instrumented runs are excluded from the boot comparison.
+
+Median guest CPU per 1,000 iterations on the M6 in eight alternating pairs:
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Discard 256 KiB without touching pages | 0.685 ms | 0.580 ms |
+| Discard 1 MiB without touching pages | 1.098 ms | 0.578 ms |
+| Write each page, discard 256 KiB, check zeros | 8.558 ms | 8.459 ms |
+| Private file map and unmap, one page | 3.949 ms | 3.965 ms |
+
+In a separate eight-pair test, mapping 16 MiB of anonymous memory took
+1.1 µs on the candidate. Writing one byte per 16 KiB page took 441 µs
+on first touch vs 443 µs before, then 4.3 µs on a second pass. After
+discarding in 256 KiB chunks, writing again took 497 vs 470 µs (four
+pairs faster). The range lookup does not improve first-touch faults.
+
 ## VM protections
 
 Protection checks use Darwin region information without vnode paths.
