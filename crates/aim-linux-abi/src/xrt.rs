@@ -456,13 +456,9 @@ pub(crate) fn original_guest_path_for(st: &FileStat) -> Option<String> {
     }
 }
 
-/// Guest path of the original behind a translated file mapped from `host`
-/// (for `/proc/self/maps`).
+/// Guest path of the original behind a translated file at `host`.
 pub fn original_guest_path_of_host(host: &Path) -> Option<String> {
-    match state(&FileStat::of_path(host).ok()?)? {
-        FileState::Translated { guest } => Some(guest),
-        _ => None,
-    }
+    original_guest_path_for(&FileStat::of_path(host).ok()?)
 }
 
 /// The loader mapped `host` for the guest file `guest`.

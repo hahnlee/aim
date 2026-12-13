@@ -170,7 +170,7 @@ fn record_mapped(key: (u64, u64), name: Vec<u8>) {
     let mut names = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
     if names.len() >= MAPPED_KEPT && !names.contains_key(&key) {
         let live: std::collections::HashSet<(u64, u64)> = super::vmmap::regions(0, u64::MAX)
-            .filter_map(|r| r.file.map(|(_, d, i)| (d, i)))
+            .filter_map(|r| r.file.map(|(_, st)| (st.dev, st.ino)))
             .collect();
         names.retain(|k, _| live.contains(k));
     }

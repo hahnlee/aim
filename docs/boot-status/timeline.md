@@ -379,6 +379,27 @@ attributed to page accounting. All twelve verified BPF, odsign and
 native SystemServer fork. A separate boot rendered all five apps with
 82 native forks and no fallback.
 
+### Mapped file identity
+
+Darwin's VM region query supplies the device, inode, size and modification
+time of the mapped file. The maps walk now uses those fields directly to
+find the original guest name of a translated file. One diagnostic boot
+per binary against 80d338f6a measured 13.60 vs 11.86 ms of thread CPU
+for the VM walk and 37.06 vs 35.22 ms for the full smaps open.
+
+Standalone guests mapped the first page of `platform.xml` 1,024 times.
+Each full maps and smaps read showed the guest path 1,024 times.
+After one warm-up and five measured reads per guest, median process CPU
+across 12 alternating pairs fell from 2.91 to 2.28 ms for `maps`, 10.93
+to 10.29 ms for `smaps`, and 10.70 to 10.06 ms for `smaps_rollup`.
+Every pair improved for all three files.
+
+Six alternating pairs after one warm-up per binary booted clones of
+the same stopped guest without instrumentation. Median completion was
+2.480 vs 2.488 s. Three pairs were faster. All twelve verified BPF,
+odsign and native SystemServer fork. A separate boot rendered all five
+apps with 83 native forks and no fallback.
+
 ## Descriptor links
 
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`

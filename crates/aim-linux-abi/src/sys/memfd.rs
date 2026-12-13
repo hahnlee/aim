@@ -1022,7 +1022,7 @@ fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
     for (start, len, off) in made {
         for r in vmmap::regions(start, start + len) {
             if r.shared
-                && r.file.as_ref().is_some_and(|f| (f.1, f.2) == k)
+                && r.file.as_ref().is_some_and(|(_, st)| (st.dev, st.ino) == k)
                 && r.offset == off + (r.start - start)
                 && !views.iter().any(|v| v.start == r.start)
             {
@@ -1254,7 +1254,7 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
 pub fn before_exec_protect(lo: u64, hi: u64) -> Result<(), i64> {
     let keys: Vec<Key> = vmmap::regions(lo, hi)
         .filter(|r| r.shared)
-        .filter_map(|r| r.file.map(|f| (f.1, f.2)))
+        .filter_map(|r| r.file.map(|(_, st)| (st.dev, st.ino)))
         .filter(|k| with(|m| m.contains_key(k)))
         .collect();
     for k in keys {

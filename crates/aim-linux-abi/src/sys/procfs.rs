@@ -628,15 +628,16 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
         // A host file outside the guest's view (linux-run, dyld, host
         // libraries, the process record) reads as anonymous memory: its
         // path is the Mac's, not a file of the guest.
-        let shmem_file = r.file.as_ref().and_then(|(path, d, i)| {
-            super::memfd::link_name(path, *d, *i).or_else(|| super::ashmem::map_name(*d, *i))
+        let shmem_file = r.file.as_ref().and_then(|(path, st)| {
+            super::memfd::link_name(path, st.dev, st.ino)
+                .or_else(|| super::ashmem::map_name(st.dev, st.ino))
         });
         let mut shmem = shmem_file.is_some();
-        let guest_file = r.file.as_ref().and_then(|(path, d, i)| {
+        let guest_file = r.file.as_ref().and_then(|(path, st)| {
             shmem_file
-                .or_else(|| crate::xrt::original_guest_path_of_host(path))
+                .or_else(|| crate::xrt::original_guest_path_for(st))
                 .or_else(|| paths.as_ref().and_then(|view| view.guest_path(path)))
-                .map(|n| (n, *d, *i))
+                .map(|n| (n, st.dev, st.ino))
         });
         if let Some((n, d, i)) = guest_file {
             // A fork child's copy of a private file mapping reports

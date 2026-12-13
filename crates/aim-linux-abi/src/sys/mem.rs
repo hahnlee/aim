@@ -908,7 +908,7 @@ fn unrewritten_file(addr: u64) -> bool {
     vmmap::region_at(addr).is_some_and(|r| {
         r.file
             .as_ref()
-            .is_some_and(|(host, _, _)| r.shared || xrt::is_shared_source(host))
+            .is_some_and(|(host, _)| r.shared || xrt::is_shared_source(host))
     })
 }
 
@@ -1412,7 +1412,7 @@ fn discard_private(addr: u64, len: u64) -> i64 {
         }
         let (lo, n) = (r.start, r.end - r.start);
         let fresh = match &r.file {
-            Some((path, _, _)) => {
+            Some((path, _)) => {
                 let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
                     continue;
                 };
@@ -1579,7 +1579,7 @@ fn extend_at(addr: u64, len: u64, like: u64, replace: bool) -> Result<(), i64> {
     let copy = copies::find(like);
     let file = match (&copy, &r.file) {
         (Some((c, off)), _) => Some((c.host.clone(), off + PAGE, false)),
-        (None, Some((host, _, _))) if prot & PROT_EXEC == 0 => {
+        (None, Some((host, _))) if prot & PROT_EXEC == 0 => {
             Some((host.clone(), r.offset + (like - r.start) + PAGE, r.shared))
         }
         _ => None,

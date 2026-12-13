@@ -8,9 +8,9 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
-is built on macOS. [Bounded page scans](boot-status/timeline.md#referenced-pages)
-cut standalone smaps CPU by 8–23%. Median repeat boot time was
-2.461 vs 2.402 s, with four of six pairs faster.
+is built on macOS. Reusing [mapped file identity](boot-status/timeline.md#mapped-file-identity)
+cut standalone maps CPU by 21.5% with 1,024 file mappings. Median repeat
+boot time was 2.480 vs 2.488 s, with three of six pairs faster.
 Settings, Clock, Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
 

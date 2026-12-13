@@ -1,6 +1,7 @@
 //! Walking this process's VM map, for `/proc/self/maps` and `smaps`,
 //! madvise and memfd views.
 
+use crate::cache::FileStat;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -50,8 +51,8 @@ pub struct Region {
     pub shared: bool,
     /// File offset of `start`, for file-backed regions.
     pub offset: u64,
-    /// The backing file, if any: host path, device and inode.
-    pub file: Option<(PathBuf, u64, u64)>,
+    /// The backing file, if any: host path and identity from the same VM query.
+    pub file: Option<(PathBuf, FileStat)>,
     /// Darwin's page counts of the whole entry, which clipping keeps.
     pub usage: Usage,
 }
@@ -204,8 +205,13 @@ pub fn region_at(addr: u64) -> Option<Region> {
         let st = &r.vip.vip_vi.vi_stat;
         (
             PathBuf::from(OsStr::from_bytes(&raw[..len])),
-            st.vst_dev as u32 as u64,
-            st.vst_ino,
+            FileStat {
+                dev: st.vst_dev as u32 as u64,
+                ino: st.vst_ino,
+                size: st.vst_size as u64,
+                mtime_s: st.vst_mtime,
+                mtime_ns: st.vst_mtimensec,
+            },
         )
     });
     Some(Region {
@@ -271,4 +277,30 @@ pub fn regions(lo: u64, hi: u64) -> impl Iterator<Item = Region> {
         cur = r.end;
         Some(r)
     })
+}
+
+#[test]
+fn mapped_file_identity_matches_the_translation_key() {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let fd = file.as_raw_fd();
+    let (expected, _) = FileStat::of_fd(fd).unwrap();
+    let len = super::mem::PAGE as usize;
+    // SAFETY: map one page of the open executable without write access.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            fd,
+            0,
+        )
+    };
+    assert_ne!(p, libc::MAP_FAILED);
+    let region = region_at(p as u64);
+    // SAFETY: release only the mapping made above.
+    assert_eq!(unsafe { libc::munmap(p, len) }, 0);
+    assert_eq!(region.unwrap().file.unwrap().1, expected);
 }
