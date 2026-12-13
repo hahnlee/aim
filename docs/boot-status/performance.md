@@ -26,29 +26,31 @@ access pattern, not an Android loader change.
 
 ## Discarding private pages
 
-In a diagnostic boot, Zygote made 29,349 `MADV_DONTNEED` calls before
-boot completion. Of those, 28,525 covered 256 KiB. SystemServer made
-224 calls. After Darwin replaces private pages, the runtime now looks
-up copied file ranges once per anonymous region, skipping gaps. Updating
-the same index on map, unmap and move also visits only overlapping records.
-On one profiled boot per build, Zygote thread CPU summed across these
-discard calls was 46.8 ms on bd55748a7 and 38.9 ms for 29,407 calls after
-the change. These instrumented runs are excluded from the boot comparison.
+In a diagnostic boot, Darwin reported 28,591 of 29,517 private
+non-executable regions discarded by Zygote as empty before boot
+completion. Of those, 28,025 were 256 KiB. Only 12 of 208 regions in
+SystemServer were empty. Counts are per region, not per syscall.
 
-Median guest CPU per 1,000 iterations on the M6 in eight alternating pairs:
+For a writable anonymous region marked `SM_EMPTY` with no resident or
+compressed pages, the runtime tries Darwin `MADV_ZERO` instead of replacing
+the mapping. Refusal falls back to remapping. In a native test on macOS
+27.0.1, zeroing 16 MiB of written memory left all 1,024 pages resident,
+so populated private regions still use replacement to release the pages.
+Copied file ranges are restored in address order after either operation.
+
+Median guest CPU per 1,000 iterations on the M6 in eight alternating
+pairs against 745dc39d6:
 
 | Operation | Before | After |
 | --- | ---: | ---: |
-| Discard 256 KiB without touching pages | 0.685 ms | 0.580 ms |
-| Discard 1 MiB without touching pages | 1.098 ms | 0.578 ms |
-| Write each page, discard 256 KiB, check zeros | 8.558 ms | 8.459 ms |
-| Private file map and unmap, one page | 3.949 ms | 3.965 ms |
+| Discard untouched 256 KiB | 0.580 ms | 0.393 ms |
+| Discard untouched 1 MiB | 0.580 ms | 0.393 ms |
+| Write each page, discard 256 KiB, check zeros | 8.584 ms | 8.564 ms |
 
-In a separate eight-pair test, mapping 16 MiB of anonymous memory took
-1.1 µs on the candidate. Writing one byte per 16 KiB page took 441 µs
-on first touch vs 443 µs before, then 4.3 µs on a second pass. After
-discarding in 256 KiB chunks, writing again took 497 vs 470 µs (four
-pairs faster). The range lookup does not improve first-touch faults.
+Both untouched sizes improved in all eight pairs. Writing one byte per
+16 KiB page in a new 16 MiB mapping took 447 vs 446 µs before. After
+discarding in 256 KiB chunks, writing again took 496 vs 498 µs before.
+Neither first-touch measurement showed a consistent gain.
 
 ## VM protections
 

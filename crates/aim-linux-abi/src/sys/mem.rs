@@ -1397,8 +1397,8 @@ pub(super) fn allocate(len: u64) -> Result<u64, i64> {
 
 /// Linux MADV_DONTNEED on private memory must read back zeros (anonymous)
 /// or the file's contents (file-backed); Darwin's does not guarantee it.
-/// Replace each private, non-executable piece with fresh memory of the
-/// same protection. Shared mappings keep their contents, as on Linux.
+/// Replace populated private, non-executable pieces with fresh memory of
+/// the same protection. Shared mappings keep their contents, as on Linux.
 fn discard_private(addr: u64, len: u64) -> i64 {
     for r in vmmap::regions(addr, addr + len) {
         let prot = r.prot as i32 & (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
@@ -1429,6 +1429,19 @@ fn discard_private(addr: u64, len: u64) -> i64 {
                 // SAFETY: our temporary fd.
                 unsafe { libc::close(fd) };
                 m
+            }
+            // MADV_ZERO leaves resident pages allocated. Only ask Darwin
+            // to zero an empty, writable private region. The kernel also
+            // checks for submaps and copy-on-write objects. A failed
+            // advisory request falls back to replacing the mapping.
+            None if prot & libc::PROT_WRITE != 0
+                && r.usage.share_mode == vmmap::SM_EMPTY
+                && r.usage.resident == 0
+                && r.usage.swapped_out == 0
+                // SAFETY: the mapped, page-aligned portion of the guest range.
+                && unsafe { libc::madvise(lo as *mut _, n as usize, libc::MADV_ZERO) } == 0 =>
+            {
+                Ok(lo)
             }
             None => host_mmap(
                 lo,
@@ -2373,6 +2386,48 @@ mod tests {
         assert_eq!(unlock(ptr as u64, bytes as u64), 0);
         unsafe {
             libc::munmap(ptr, bytes);
+        }
+    }
+
+    #[test]
+    fn discard_keeps_empty_pages_cold_and_releases_written_pages() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::mem::tests::discard_keeps_empty_pages_cold_and_releases_written_pages",
+        ) {
+            return;
+        }
+        let base = host_mmap(
+            0,
+            3 * PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+        .unwrap();
+        let middle = base + PAGE;
+        let discard = || {
+            assert_eq!(madvise([middle, PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
+            let mut resident = 0i8;
+            // SAFETY: the middle page is mapped and the vector holds one byte.
+            assert_eq!(
+                unsafe { libc::mincore(middle as *const _, PAGE as usize, &mut resident) },
+                0
+            );
+            assert_eq!(resident & 1, 0);
+        };
+        discard();
+        discard();
+        // SAFETY: all three pages belong to this test and are writable.
+        unsafe { std::ptr::write_bytes(base as *mut u8, 7, (3 * PAGE) as usize) };
+        discard();
+        // SAFETY: the discard preserves the mapping and its permissions.
+        unsafe {
+            assert_eq!((base as *const u8).read_volatile(), 7);
+            assert_eq!((middle as *const u8).read_volatile(), 0);
+            assert_eq!(((middle + PAGE) as *const u8).read_volatile(), 7);
+            (middle as *mut u8).write_volatile(9);
+            assert_eq!(libc::munmap(base as *mut _, (3 * PAGE) as usize), 0);
         }
     }
 

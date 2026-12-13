@@ -7,11 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [range-based discard and mapping updates](boot-status/performance.md#discarding-private-pages),
-median repeat boot was 2.256 s vs 2.284 s on bd55748a7. Five of eight
-alternating pairs were faster. Boot variation limits attribution. All
-16 headless clones of one stopped guest passed BPF and odsign, used
-native fork without fallback and detached normally.
+With [empty-page discard](boot-status/performance.md#discarding-private-pages),
+median repeat boot was 2.306 s vs 2.283 s on 745dc39d6. Each build won
+four of eight pairs. Median Zygote launch moved from 945 to 974 ms.
+From `boot_progress_start` to `system_run`, the median fell from 430 to
+409 ms (seven pairs faster). All 16 stopped-image clones passed BPF and
+odsign, forked SystemServer natively and detached normally. One other
+baseline child fell back to spawn for `host-threads`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
