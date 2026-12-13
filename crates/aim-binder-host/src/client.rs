@@ -274,6 +274,32 @@ impl Client {
     pub(crate) fn from_service_port(service: Port) -> Self {
         Self { service }
     }
+    /// A retirement barrier carries no rights. Use a private reply port
+    /// so a timeout cannot deliver a late reply to a later Binder call.
+    pub fn try_drain_sockets(&self, buf: &mut Buffer) -> Result<bool, Errno> {
+        let request = Msg {
+            id: wire::DRAIN_SOCKET_SCM,
+            ports: vec![],
+            data: vec![],
+        };
+        let port = mach::new_port(false).map_err(|_| errno::ENOMEM)?;
+        let reply = mach::call_bounded(buf, self.service, port, &request, 1000);
+        mach::destroy_receive(port);
+        let reply = reply.map_err(|_| EIO)?;
+        if !reply.ports.is_empty() || reply.id != wire::REPLY {
+            for port in reply.ports {
+                mach::release_send(port);
+            }
+            return Err(wire::EPROTO);
+        }
+        status(&reply)?;
+        match reply.data.get(4..) {
+            Some([0]) => Ok(false),
+            Some([1]) => Ok(true),
+            _ => Err(wire::EPROTO),
+        }
+    }
+
     pub fn socket_scm_endpoint(&self) -> Result<crate::socket_scm::Endpoint, Errno> {
         let request = Msg {
             id: wire::SOCKET_SCM_CHANNEL,
@@ -813,8 +839,8 @@ impl BinderFile {
                 if reads {
                     t.reserved.refill(reserve);
                     io.grow = t.reserved.fds.len() >= reserve;
+                    io.reserved = t.reserved.fds.iter().map(|fd| *fd as u32).collect();
                 }
-                io.reserved = t.reserved.fds.iter().map(|fd| *fd as u32).collect();
                 let port = self.thread_port(t, tid)?;
                 let msg = Msg {
                     id: wire::IOCTL,

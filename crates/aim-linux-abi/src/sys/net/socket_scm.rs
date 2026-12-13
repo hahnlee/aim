@@ -33,8 +33,12 @@ impl Drop for Export {
 #[derive(Default)]
 struct Channel {
     endpoint: Option<PrivateFd>,
+    drain_buffer: Option<aim_binder_host::mach::Buffer>,
 }
-static CHANNEL: std::sync::Mutex<Channel> = std::sync::Mutex::new(Channel { endpoint: None });
+static CHANNEL: std::sync::Mutex<Channel> = std::sync::Mutex::new(Channel {
+    endpoint: None,
+    drain_buffer: None,
+});
 
 pub(crate) fn reset() {
     CHANNEL.lock().unwrap().endpoint = None;
@@ -272,6 +276,9 @@ pub(crate) fn drain() -> Result<(), Errno> {
             return Ok(());
         }
         initialize(&mut state)?;
+    }
+    if binder::try_drain_sockets(state.drain_buffer.get_or_insert_with(Default::default))? {
+        return Ok(());
     }
     let reply = exchange_initialized(&mut state, aim_binder_host::socket_scm::request_drain)?;
     if reply.class != 0 || reply.descriptor.is_some() || reply.receipt.is_some() {

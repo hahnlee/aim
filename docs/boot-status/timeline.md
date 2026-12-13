@@ -379,6 +379,14 @@ attributed to page accounting. All twelve verified BPF, odsign and
 native SystemServer fork. A separate boot rendered all five apps with
 82 native forks and no fallback.
 
+Adjacent resident mappings fitting together in 256 pages share one
+mincore call. Accounting splits the vector at the original mapping
+boundaries and retains each resident limit. A failed query retries
+the mappings individually. With 1,024 file mappings, 12 alternating
+standalone pairs measured median process CPU of 9.92 vs 10.07 ms for
+smaps (9 faster) and 9.68 vs 9.82 ms for smaps_rollup (10 faster).
+Each process ran a warm-up and five measured reads per report.
+
 ### Mapped file identity
 
 Darwin's VM region query supplies the device, inode, size and modification
@@ -604,6 +612,39 @@ and SCM_CREDENTIALS (20 batches each). A concurrent native reader received
 all 180,000 sequenced writes in six bursts and retained the latest 512
 records. This measures ingress only. The test trusts its isolated sender,
 and the frame alone cannot authenticate a writer. Full boots authenticate writers as described below.
+
+### Socket retirement and SystemServer
+
+Before socket I/O, the syscall layer asks the Binder daemon to release
+socket backings whose last carrier closed. This synchronous check now
+uses a bounded Mach call with a separate reply port. If the client or
+registry is busy the authenticated Unix channel handles the check.
+Descriptor transfers still use that channel. The log writer continues
+to sign the same payload it sends and the daemon checks the signature.
+
+In one diagnostic boot per build, between system_run and enable_screen,
+the SystemServer main thread issued 3,168 `writev` calls on its log socket.
+Cumulative thread CPU fell from 42.3 to 32.5 ms and elapsed time inside
+those calls from 83.5 to 67.4 ms. Both runs had phase timers and the
+second also traced Binder commands and futex wakes.
+
+In that second boot 582 main-thread Binder reads starting with
+`BC_TRANSACTION` took 81.0 ms elapsed and 3.7 ms of CPU. Write-only
+requests now omit the placeholder fd list. A private futex wake of one thread
+unlinks the first matching waiter directly, retaining the thread before
+publishing the wake. Across 12 alternating pairs of 5,000 two-thread
+round trips, the median of guest p50s was 4.79 vs 4.86 µs. Six pairs
+were faster, so the latency effect is uncertain.
+
+On 2026-12-13, four pairs of serial boots alternated order against
+c63680a30 on clones of one stopped guest after a warm-up per binary.
+Median boot took 2.378 vs 2.399 s. Two pairs gained 42–60 ms, one
+differed by 1 µs and one lost 21 ms. From PM ready to AMS ready the
+median was 310.5 vs 317.5 ms, faster in all four pairs. This measures
+the combined changes including [smaps](#referenced-pages). All eight
+verified BPF, odsign and native SystemServer fork, with zero logd
+rejections or spawn fallbacks. One control logged a
+[GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
 
 ### Standalone native log daemon
 

@@ -104,6 +104,17 @@ pub(crate) fn binder_from_carrier(carrier: BorrowedFd<'_>) -> io::Result<(OwnedF
         reply.receipt.ok_or_else(|| error(libc::EPROTO))?,
     ))
 }
+/// The Mach control thread must not wait for a carrier transfer holding
+/// the registry across a Unix send. Let the requester use its channel then.
+pub(crate) fn try_drain() -> io::Result<bool> {
+    pipe_token::healthy()?;
+    let Ok(mut registry) = REGISTRY.try_lock() else {
+        return Ok(false);
+    };
+    prune(&mut registry)?;
+    Ok(true)
+}
+
 fn drain_native() -> io::Result<NativeReply> {
     let mut registry = REGISTRY.lock().unwrap();
     prune(&mut registry)?;
@@ -807,6 +818,12 @@ pub(crate) fn registered_class(fd: i32) -> io::Result<u32> {
 pub(crate) mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn mach_drain_defers_to_the_channel_during_a_transfer() {
+        let _transfer = REGISTRY.lock().unwrap();
+        assert!(!try_drain().unwrap());
+    }
 
     /// XNU's sosetopt rejects options after a full shutdown, including
     /// when the peer closes after Watermark::set and before its restore.

@@ -183,6 +183,19 @@ unsafe fn link(b: &Bucket, w: *mut Waiter) {
     }
 }
 
+/// # Safety
+/// The waiter is unlinked and alive under its bucket lock. Retain the
+/// thread before publishing the wake, after which the waiter may be gone.
+unsafe fn claim_waiter(w: *mut Waiter) -> Arc<Thread> {
+    // SAFETY: caller contract; `thread` came from Arc::into_raw.
+    unsafe {
+        Arc::increment_strong_count((*w).thread);
+        let thread = Arc::from_raw((*w).thread);
+        (*w).woken.store(1, SeqCst);
+        thread
+    }
+}
+
 /// Wake unlinked waiters. Claim under the lock, unpark after: a claimed
 /// waiter may return (and its stack frame die) at once, so only its
 /// thread (kept alive by a reference taken under the lock) is touched.
@@ -192,12 +205,8 @@ impl Wakes {
     /// # Safety
     /// `w` is unlinked and alive; the caller holds its bucket's lock.
     unsafe fn claim(&mut self, w: *mut Waiter) {
-        // SAFETY: caller contract; `thread` came from Arc::into_raw.
-        unsafe {
-            Arc::increment_strong_count((*w).thread);
-            self.0.push(Arc::from_raw((*w).thread));
-            (*w).woken.store(1, SeqCst);
-        }
+        // SAFETY: caller contract.
+        self.0.push(unsafe { claim_waiter(w) });
     }
 
     fn run(self) {
@@ -276,6 +285,29 @@ fn table_wait(
 
 fn table_wake(addr: u64, n: u32, bitset: u32) -> i64 {
     let b = bucket(addr);
+    let matches = |w: &Waiter| !w.pi && w.addr.load(SeqCst) == addr && w.bitset & bitset != 0;
+    if n == 1 {
+        // Stop at the first match without allocating either wake list.
+        let lock = Locked::one(b);
+        // SAFETY: the bucket lock protects the links through removal.
+        let thread = unsafe {
+            let mut link = b.head.get();
+            loop {
+                let w = *link;
+                if w.is_null() {
+                    return 0;
+                }
+                if matches(&*w) {
+                    *link = (*w).next;
+                    break claim_waiter(w);
+                }
+                link = &mut (*w).next;
+            }
+        };
+        drop(lock);
+        thread.park.unpark();
+        return 1;
+    }
     let mut wakes = Wakes(Vec::new());
     {
         let _l = Locked::one(b);
@@ -283,8 +315,7 @@ fn table_wake(addr: u64, n: u32, bitset: u32) -> i64 {
         // SAFETY: under the lock.
         for w in unsafe {
             drain(b, |w| {
-                let hit =
-                    left > 0 && !w.pi && w.addr.load(SeqCst) == addr && w.bitset & bitset != 0;
+                let hit = left > 0 && matches(w);
                 left -= hit as u32;
                 hit
             })
