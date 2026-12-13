@@ -94,11 +94,21 @@ per-process state:
 Splitting that state across host processes would need cross-process
 locking. The owner is the daemon (#168). A guest keeps only its fd → driver
 process mapping, its receive mapping and its Mach ports. One lock guards
-the core. Thread wakes are delivered after it is released, so a woken reader
-does not block on the lock it was woken under. That brought the in-process
-p50 from 13.5 to 9.2 µs. The maps keyed by the driver's ids and guest tids
-use a multiplicative hash: SipHash was the largest share of the daemon's
-user time per call.
+the core. The driver allocates a condition variable on the first blocking
+read. Hosted reads park and use a callback. The first callback in a batch
+fits inline. Additional callbacks follow it in order after the lock is
+released. The maps keyed by driver IDs and guest TIDs use a multiplicative
+hash.
+
+In four diagnostic boot pairs against bb485c2ca, median elapsed time
+summed across threads for the first 30,000 lock acquisitions fell from
+20.98 to 20.22 ms. Acquisitions over 10 µs rose from 474.5 to 500.5
+(medians), more in all four pairs. Timing the inline payload copies in
+the daemon's first 20,000 Mach sends took about 0.4 ms per run. These
+totals include timer overhead and do not measure boot latency.
+In 12 alternating pairs of 20,000 small calls through the daemon,
+median p50 was 11.21 vs 11.19 µs and p99 was 20.88 vs 21.21 µs
+(lower in ten pairs).
 
 ## Driver–process path
 

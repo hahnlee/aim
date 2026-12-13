@@ -7,12 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [lazy Binder resume allocation](binder-driver.md), median repeat
-boot was 2.247 s vs 2.278 s on 1e098e308. Only four of eight pairs were
-faster. All 16 clones passed BPF and odsign, forked SystemServer natively
-and detached normally. Other zygote children used [spawn
-fallback](https://github.com/hahnlee/aim/issues/3175) twice on the
-baseline. One candidate logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+With [Binder wake allocation changes](binder-driver.md), median repeat
+boot was 2.234 s vs 2.218 s on bb485c2ca, faster in three of eight
+pairs. All 16 clones passed BPF and odsign, forked SystemServer natively
+and detached normally. One other zygote child used [spawn
+fallback](https://github.com/hahnlee/aim/issues/3175) on the candidate.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

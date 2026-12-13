@@ -106,7 +106,8 @@ pub(crate) struct Thread {
     pub reply_error: Option<u32>,
     pub ee: ExtendedError,
     pub interrupted: bool,
-    pub wait: Arc<Condvar>,
+    /// Only blocking reads need a condition variable. Hosted reads park.
+    pub wait: Option<Arc<Condvar>>,
     /// The read that would wait here instead returned to its caller
     /// ([`crate::Driver::ioctl_or_park`]); this resumes it.
     pub parked: Option<Resume>,
@@ -127,7 +128,7 @@ impl Thread {
             reply_error: None,
             ee: ExtendedError::default(),
             interrupted: false,
-            wait: Arc::new(Condvar::new()),
+            wait: None,
             parked: None,
         }
     }
@@ -268,12 +269,7 @@ pub(crate) struct State {
     pub txns: IdMap<TxnId, Txn>,
     pub deaths: IdMap<DeathId, Death>,
     next_id: u64,
-    /// Thread wakes to deliver once the lock is released.
-    pub wakes: Vec<Arc<Condvar>>,
-    /// Parked reads to resume once the lock is released.
-    pub resumes: Vec<Resume>,
-    /// External wakes to deliver once the lock is released.
-    pub notifications: Vec<(Notifier, Option<Tid>)>,
+    pending: PendingWakes,
     /// Transactions being traced ([`crate::Driver::start_trace`]).
     pub trace: Option<crate::trace::Trace>,
     /// Transactions being copied ([`crate::Driver::shadow`]).
@@ -281,7 +277,10 @@ pub(crate) struct State {
 }
 
 /// Wakes collected under the lock, delivered after it is released.
+#[derive(Default)]
 pub(crate) struct PendingWakes {
+    // A transaction usually resumes just one reader.
+    first: Option<Resume>,
     wakes: Vec<Arc<Condvar>>,
     resumes: Vec<Resume>,
     notifications: Vec<(Notifier, Option<Tid>)>,
@@ -289,10 +288,13 @@ pub(crate) struct PendingWakes {
 
 impl PendingWakes {
     pub fn is_empty(&self) -> bool {
-        self.wakes.is_empty() && self.resumes.is_empty() && self.notifications.is_empty()
+        self.first.is_none() && self.wakes.is_empty() && self.notifications.is_empty()
     }
 
     pub fn deliver(self) {
+        if let Some(resume) = self.first {
+            resume();
+        }
         for resume in self.resumes {
             resume();
         }
@@ -307,10 +309,14 @@ impl PendingWakes {
 
 impl State {
     pub fn take_wakes(&mut self) -> PendingWakes {
-        PendingWakes {
-            wakes: std::mem::take(&mut self.wakes),
-            resumes: std::mem::take(&mut self.resumes),
-            notifications: std::mem::take(&mut self.notifications),
+        std::mem::take(&mut self.pending)
+    }
+
+    pub(crate) fn queue_resume(&mut self, resume: Resume) {
+        if self.pending.first.is_none() {
+            self.pending.first = Some(resume);
+        } else {
+            self.pending.resumes.push(resume);
         }
     }
 
@@ -397,9 +403,15 @@ impl State {
         match t.parked.take() {
             Some(resume) => {
                 p.waiting_threads.retain(|t| *t != tid);
-                self.resumes.push(resume);
+                self.queue_resume(resume);
             }
-            None => self.wakes.push(t.wait.clone()),
+            None => {
+                if t.looper & LOOPER_WAITING != 0
+                    && let Some(wait) = &t.wait
+                {
+                    self.pending.wakes.push(wait.clone());
+                }
+            }
         }
     }
 
@@ -413,7 +425,7 @@ impl State {
             .is_some_and(|t| t.looper & LOOPER_POLL != 0)
             && let Some(n) = &p.notifier
         {
-            self.notifications.push((n.clone(), Some(tid)));
+            self.pending.notifications.push((n.clone(), Some(tid)));
         }
     }
 
@@ -464,7 +476,7 @@ impl State {
                 if let Some(p) = self.procs.get(&proc)
                     && let Some(n) = &p.notifier
                 {
-                    self.notifications.push((n.clone(), None));
+                    self.pending.notifications.push((n.clone(), None));
                 }
             }
         }
@@ -818,4 +830,26 @@ impl State {
             self.deaths.remove(&death);
         }
     }
+}
+
+#[test]
+fn queued_resumes_survive_a_second_batch_and_run_in_order() {
+    let mut state = State::default();
+    let (send, recv) = std::sync::mpsc::channel();
+    let queue = |state: &mut State, n| {
+        let send = send.clone();
+        state.queue_resume(Box::new(move || send.send(n).unwrap()));
+    };
+    queue(&mut state, 1);
+    queue(&mut state, 2);
+    queue(&mut state, 3);
+    let batch = state.take_wakes();
+    assert!(state.take_wakes().is_empty());
+    queue(&mut state, 4);
+    let single = state.take_wakes();
+    assert!(!single.is_empty());
+    assert!(recv.try_recv().is_err());
+    batch.deliver();
+    single.deliver();
+    assert_eq!(recv.try_iter().collect::<Vec<_>>(), [1, 2, 3, 4]);
 }

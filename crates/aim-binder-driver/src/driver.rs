@@ -571,7 +571,6 @@ impl Driver {
                     t.looper &= !LOOPER_WAITING;
                     return (st, Err(errno::EINTR));
                 }
-                let wait = t.wait.clone();
                 // Deliver the wakes this ioctl caused before sleeping, then
                 // look for work again: it may have arrived meanwhile.
                 let pending = st.take_wakes();
@@ -588,13 +587,14 @@ impl Driver {
                         .waiting_threads
                         .push_back(tid);
                 }
+                let t = st.thread(proc, tid).unwrap();
                 if let Some(make_resume) = park.take() {
                     // Nothing was read: the retry starts this read over.
-                    let t = st.thread(proc, tid).unwrap();
                     t.looper &= !LOOPER_WAITING;
                     t.parked = Some(make_resume());
                     return (st, Ok(()));
                 }
+                let wait = t.wait.get_or_insert_default().clone();
                 st = wait.wait(st).unwrap_or_else(|e| e.into_inner());
                 if let Some(p) = st.procs.get_mut(&proc) {
                     p.waiting_threads.retain(|t| *t != tid);
