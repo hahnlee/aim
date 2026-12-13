@@ -14,12 +14,13 @@
 
 use parking_lot::RwLock;
 use std::ffi::CString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::dir::{self, DirStream, Entry};
 use super::fdtab::{self, Kind};
 use super::vmmap;
+use crate::cache::FileStat;
 use crate::errno::{self, EACCES, ENOENT, Errno};
 use crate::vfs::{self, Area};
 
@@ -106,6 +107,14 @@ fn pid() -> i32 {
 
 /// Guest path of an open host fd.
 pub fn fd_guest_path(fd: i32) -> Result<String, Errno> {
+    fd_guest_path_known(fd, None)
+}
+
+/// A pinned mapping already has both the file identity and the host path.
+pub(super) fn fd_guest_path_known(
+    fd: i32,
+    known: Option<(&FileStat, &Path)>,
+) -> Result<String, Errno> {
     if let Some(Kind::TracePipe(open)) = fdtab::get(fd) {
         return Ok(open.path.clone());
     }
@@ -115,24 +124,30 @@ pub fn fd_guest_path(fd: i32) -> Result<String, Errno> {
             .map_err(|error| errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
         return Ok(reference.guest);
     }
-    backing_path(fd, || crate::xrt::original_guest_path(fd))
+    backing_path(fd, known.map(|(key, _)| key), known.map(|(_, path)| path))
 }
 
-fn backing_path(fd: i32, translated: impl FnOnce() -> Option<String>) -> Result<String, Errno> {
+fn backing_path(fd: i32, key: Option<&FileStat>, known: Option<&Path>) -> Result<String, Errno> {
     if let Some(Kind::ProcMem(open)) = fdtab::get(fd) {
         return Ok(format!("/proc/{}/mem", open.guest_pid));
     }
-    if let Some(p) = translated() {
+    let translated = match key {
+        Some(key) => crate::xrt::original_guest_path_for(key),
+        None => crate::xrt::original_guest_path(fd),
+    };
+    if let Some(p) = translated {
         return Ok(p);
     }
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
-        return Err(errno::last());
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    let host = PathBuf::from(String::from_utf8_lossy(&buf[..len]).into_owned());
-    Ok(vfs::guest_path_of_host(&host).unwrap_or_else(|| host.display().to_string()))
+    let path;
+    let host = match known {
+        Some(host) => host,
+        None => {
+            path = crate::xrt::fd_path(fd).ok_or_else(errno::last)?;
+            &path
+        }
+    };
+    let text = host.to_string_lossy();
+    Ok(vfs::guest_path_of_host(Path::new(text.as_ref())).unwrap_or_else(|| text.into_owned()))
 }
 
 /// Target of `/proc/self/fd/N`.
@@ -172,7 +187,7 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
         libc::S_IFIFO => return Some(format!("pipe:[{}]", st.st_ino)),
         _ => {}
     }
-    let path = backing_path(fd, || crate::xrt::original_guest_path_for(&key)).ok()?;
+    let path = backing_path(fd, Some(&key), None).ok()?;
     super::tmpfile::fd_link(&path, &st).or(Some(path))
 }
 
@@ -2362,6 +2377,30 @@ pub fn is_self_exe(path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapping_uses_the_captured_path_while_fd_links_follow_renames() {
+        use std::os::fd::AsRawFd;
+        let (_view, dir) = crate::vfs::test_view();
+        let old = dir.join("data/mapping-original");
+        let new = dir.join("data/mapping-renamed");
+        let file = std::fs::File::create(&old).unwrap();
+        let fd = file.as_raw_fd();
+        let (key, _) = super::FileStat::of_fd(fd).unwrap();
+        let host = crate::xrt::fd_path(fd).unwrap();
+        let original = super::fd_guest_path(fd).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(
+            super::fd_guest_path_known(fd, Some((&key, &host))).unwrap(),
+            original
+        );
+        assert!(
+            super::fd_guest_path(fd)
+                .unwrap()
+                .ends_with("/mapping-renamed")
+        );
+        std::fs::remove_file(new).unwrap();
+    }
+
     /// /proc/sys/fs/inotify/max_queued_events is the limit the queue keeps.
     #[test]
     fn inotify_max_queued_events_is_the_queue_limit() {

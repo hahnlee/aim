@@ -26,9 +26,11 @@ access pattern, not an Android loader change.
 
 ## File mappings
 
-Within one `mmap`, ashmem, DMA heap and private file checks share a
-Darwin stat of the pinned descriptor. Translation still checks the
-executable source separately. When no applicable limit is finite, `mmap`
+Within one `mmap`, device checks, private file mapping, diagnostics and
+mapping records share a Darwin stat of the pinned descriptor. Mapping
+records use one `F_GETPATH` for both host and guest names. Later fd
+queries still follow renames. Translation checks the executable source
+separately. When no applicable limit is finite, `mmap`
 and `mprotect` skip the limit calculation but still account for changes
 so a later finite limit sees the current mappings.
 
@@ -36,21 +38,25 @@ A private mapping can borrow a plain read-only descriptor classified by
 earlier I/O when the main thread is the only guest thread and the fd
 table is unshared. Other mappings keep a duplicate across VM operations.
 
-Median guest CPU per 1,000 iterations on the first page of translated
-`/system/lib64/libc++.so`. Each comparison used eight alternating pairs,
-five batches per guest after warm-up. The second experiment called
-`fstat` before timing. Neither mapping loop touched newly mapped pages.
+Median guest CPU per 1,000 iterations on translated `/system/lib64/libc++.so`
+in eight alternating pairs, five timed batches per guest after warm-up.
+The single-page loops called `fstat` before timing and left new pages
+untouched. The four-page loop opened and statted the file, reserved
+space, mapped R, RX, R and RW pages at fixed addresses, closed the fd,
+checked the ELF magic and unmapped the range.
 
-| Operation | 9d335514f → c651dd8db | c651dd8db → borrow |
+| Operation | 0af00f210 | Reuse mapping metadata |
 | --- | ---: | ---: |
-| Private read-only map and unmap | 3.797 → 3.305 ms | 3.329 → 2.647 ms |
-| Private read-execute map and unmap | 3.553 → 3.326 ms | 3.312 → 2.644 ms |
-| Change read-only to read-write and back | 1.005 → 0.988 ms | 0.989 → 0.987 ms |
+| Private read-only map and unmap | 2.701 ms | 2.223 ms |
+| Private read-execute map and unmap | 2.691 ms | 2.431 ms |
+| Four-page loop | 21.291 ms | 19.682 ms |
+| Change read-only to read-write and back | 1.008 ms | 1.000 ms |
 
-Both mapping loops used less CPU in every pair of both experiments.
-In eight further pairs, 1,000 cycles of open, stat, reserve, four
-fixed private page mappings (R, RX, R, RW), close, ELF magic check and
-unmap took 21.44 vs 24.21 ms on c651dd8db, lower in every pair.
+All three mapping loops used less CPU in every pair. In eight separate
+boot pairs, guest-init CPU rose in seven pairs despite using the same
+guest-init binary. This 3.45 s window includes native services and
+post-boot work but excludes the child processes running the changed
+mapping code.
 
 ## Discarding private pages
 

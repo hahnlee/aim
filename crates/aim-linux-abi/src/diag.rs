@@ -112,10 +112,11 @@ pub fn register_module(start: u64, end: u64, name: String) {
 }
 
 /// Record an executable mapping created by the guest from an fd.
-pub fn register_fd_module(start: u64, len: u64, fd: i32, off: u64) {
+pub(crate) fn register_fd_module(start: u64, len: u64, fd: i32, off: u64, st: &libc::stat) {
+    let key = crate::cache::FileStat::from_libc(st);
     let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    let name = if let Some(p) = crate::xrt::original_guest_path(fd) {
+    let name = if let Some(p) = crate::xrt::original_guest_path_for(&key) {
         p
     } else if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0 {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(0);

@@ -685,7 +685,9 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
                 Ok(b) => b,
                 Err(e) => return e,
             };
-            crate::diag::register_fd_module(b, len, fd, off);
+            if let Some(st) = &file {
+                crate::diag::register_fd_module(b, len, fd, off, st);
+            }
             (b, Finish::Protect)
         } else if !exec && file.as_ref().is_some_and(maps_file) {
             // The file itself, copy-on-write.
@@ -729,7 +731,9 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
                     return e;
                 }
                 if exec {
-                    crate::diag::register_fd_module(b, len, fd, off);
+                    if let Some(st) = &file {
+                        crate::diag::register_fd_module(b, len, fd, off, st);
+                    }
                     let source = source.unwrap_or_else(|| xrt::exec_source(fd, off));
                     if let Err(error) = rewrite_file_copy(b, len, fd, off, &source) {
                         window::unmap(b, len);
@@ -783,8 +787,8 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     }
     copies::forget(base, base + len);
     super::fuse_cache::forget(base, len);
-    if noted {
-        note_file_copy(base, len, fd, off);
+    if noted && let Some(st) = &file {
+        note_file_copy(base, len, fd, off, st);
     }
     base as i64
 }
@@ -816,21 +820,11 @@ pub fn exec_reset() -> Result<(), crate::errno::Errno> {
 
 /// Record that `[base, base+len)` maps (or holds a copy of) `fd` from
 /// `off`.
-fn note_file_copy(base: u64, len: u64, fd: i32, off: u64) {
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes; fstat into a local
-    // buffer.
-    let st = unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        if libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) < 0 || libc::fstat(fd, &mut st) < 0 {
-            return;
-        }
-        st
-    };
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    let host = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n]));
-    let guest = super::procfs::fd_guest_path(fd).unwrap_or_default();
-    let id = (st.st_dev as u32 as u64, st.st_ino);
+fn note_file_copy(base: u64, len: u64, fd: i32, off: u64, st: &libc::stat) {
+    let Some(host) = xrt::fd_path(fd) else { return };
+    let key = crate::cache::FileStat::from_libc(st);
+    let guest = super::procfs::fd_guest_path_known(fd, Some((&key, &host))).unwrap_or_default();
+    let id = (key.dev, key.ino);
     copies::note_file(base, len, &host, &guest, off, id);
 }
 

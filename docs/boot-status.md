@@ -7,11 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With the [shared translation index](boot-status/files.md#shared-translation-index),
-median repeat boot was 2.248 s vs 2.247 s on 680902095. Five of eight
-pairs were faster, with no clear overall speedup. All 16 stopped-image
-clones passed BPF and odsign, forked SystemServer natively and detached
-normally. One other child per build fell back to spawn for `host-threads`.
+With [mapping metadata reuse](boot-status/performance.md#file-mappings),
+median repeat boot was 2.285 s vs 2.318 s on 0af00f210, faster in seven
+of eight pairs. Guest-init CPU in the first 3.45 s rose from 1.734 to
+1.783 s. All 16 stopped-image clones passed BPF and odsign, forked
+SystemServer natively and detached normally. One other baseline child
+fell back to spawn for `host-threads`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
