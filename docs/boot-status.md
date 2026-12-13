@@ -7,12 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-13
 
-With [cached image reads](boot-status/timeline.md#early-service-waits),
-median repeat boot was 2.314 s vs 2.322 s on 3de6b0d17. Only three of
-eight pairs were faster, so there is no clear boot speedup. All 16
-headless clones of one stopped guest passed BPF and odsign and forked
-SystemServer natively. Other Zygote children fell back to spawn for
-`host-threads` once on the baseline and twice on the candidate.
+With [atomic socket-close checks](boot-status/performance.md#syscall-dispatch),
+median repeat boot was 2.320 s vs 2.333 s on b68a5ea30. Five of eight
+pairs were faster, within run-to-run variation. All 16 stopped-image
+clones passed BPF and odsign and forked SystemServer natively. Other
+Zygote children used spawn three times on the baseline. The last
+candidate [failed to detach](https://github.com/hahnlee/aim/issues/2798)
+after boot. Its baseline used a separate mount point.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

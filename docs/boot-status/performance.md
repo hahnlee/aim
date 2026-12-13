@@ -2,6 +2,28 @@
 
 [Boot status](../boot-status.md)
 
+## Syscall dispatch
+
+The Rust dispatcher samples an atomic socket-close generation on entry
+and return. Drains still serialize and acknowledge only the generation
+seen before the drain. A concurrent close stays pending (#1229).
+
+On the M6, an arm64 guest replayed the 49,129 offsets recorded for
+`netd.o` during [BPF loading](timeline.md#early-service-waits). Median
+process CPU in eight alternating pairs against b68a5ea30, with five
+timed batches per guest after warm-up:
+
+| Operation per offset | Before | After |
+| --- | ---: | ---: |
+| Held `lseek(SEEK_CUR)` | 1.473 ms | 1.232 ms |
+| `SEEK_SET`, `SEEK_CUR`, 4 KiB read | 7.047 ms | 6.327 ms |
+| Copy the same ranges from one private file mapping | 1.345 ms | 1.341 ms |
+| Assembly-only `getpid` control | 0.076 ms | 0.076 ms |
+
+Times cover a whole batch. Both seek workloads improved in every pair.
+The mapping includes map and unmap per batch. It tests an alternative
+access pattern, not an Android loader change.
+
 ## Compiled oat files (2026-09-30)
 
 The boot image extension holds all 31 mainline BCP jars, as the original's,
