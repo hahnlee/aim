@@ -1566,37 +1566,12 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
 
 fn mutation_admission(
     pinned: &super::fdtab::Pinned,
-) -> Result<
-    Option<(
-        aim_storage::fsverity::Admission,
-        aim_storage::inode_lease::WriterLease,
-    )>,
-    crate::errno::Errno,
-> {
+) -> Result<Option<aim_storage::inode_lease::WriterLease>, crate::errno::Errno> {
     let Some(super::fdtab::Kind::Regular(description)) = pinned.kind() else {
         return Ok(None);
     };
     description.check_write()?;
-    let admission = description
-        .store
-        .lock_inode(&pinned.descriptor())
-        .map_err(verity_error)?;
-    if admission.identity() != description.identity {
-        return Err(crate::errno::EBADF);
-    }
-    if admission.enabled().map_err(verity_error)?.is_some() {
-        return Err(crate::errno::EPERM);
-    }
-    let writer = admission.writer_lease().map_err(verity_error)?;
-    Ok(Some((admission, writer)))
-}
-fn verity_error(error: aim_storage::fsverity::Error) -> crate::errno::Errno {
-    match error {
-        aim_storage::fsverity::Error::Linux(error) => error,
-        aim_storage::fsverity::Error::Io(error) => {
-            errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-        }
-    }
+    description.mutation_lease(pinned.descriptor())
 }
 
 const FALLOC_FL_KEEP_SIZE: u64 = 1;

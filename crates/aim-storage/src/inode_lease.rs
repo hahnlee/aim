@@ -40,13 +40,16 @@ impl Identity {
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
+        Ok(Self::from_stat(&stat))
+    }
+    fn from_stat(stat: &libc::stat) -> Self {
+        Self {
             dev: stat.st_dev as u32 as u64,
             ino: stat.st_ino,
             generation: stat.st_gen,
             birth_seconds: stat.st_birthtime,
             birth_nanoseconds: stat.st_birthtime_nsec,
-        })
+        }
     }
     /// The lock byte of this identity in its device's lock files: the
     /// first 62 bits of a SHA-256 of all but the device.
@@ -93,6 +96,7 @@ struct Inner {
     source: PrivateFd,
     directory: Arc<LeaseDirectory>,
     identity: Identity,
+    slot: i64,
     offset: OffsetFile,
 }
 #[derive(Clone)]
@@ -246,12 +250,13 @@ impl Inode {
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let identity = Identity::from_fd(source.as_fd())?;
+        let identity = Identity::from_stat(&stat);
         let directory = lease_directory(directory)?;
         Ok(Self(Arc::new(Inner {
             source,
             directory,
             identity,
+            slot: identity.slot(),
             offset: OffsetFile {
                 descriptor: std::sync::OnceLock::new(),
                 held: Mutex::new(false),
@@ -275,7 +280,7 @@ impl Inode {
         let name = std::ffi::CString::new(format!(
             "{:x}.{kind}.{:02x}",
             identity.dev,
-            identity.slot() >> 54
+            self.slot() >> 54
         ))
         .unwrap();
         let fd = PrivateFd::allocate(|| {
@@ -316,7 +321,7 @@ impl Inode {
         Ok(fd)
     }
     fn slot(&self) -> i64 {
-        self.identity().slot()
+        self.0.slot
     }
     pub fn admission(&self) -> io::Result<Admission> {
         if Identity::from_fd(self.source())? != self.identity() {

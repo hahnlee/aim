@@ -144,14 +144,26 @@ instead of 2.628 s. All four pairs improved both BPF and boot completion.
 Two earlier pairs also reduced BPF time, with one slower overall boot.
 All twelve boots loaded BPF and verified odsign.
 
-In a separate diagnostic boot, three of the five
-[`vdc` commands](https://github.com/hahnlee/aim/issues/3067) spent 8, 16 and
-20 ms in individual Binder calls. For
+In a separate Binder trace, the five
+[`vdc` commands](https://github.com/hahnlee/aim/issues/3067) blocked init
+for 131 ms. Their vold calls took 49 ms in total and each reached a
+server thread within 8 µs. Of 17.6 ms in `earlyBootEnded`, 17.4 ms
+was spent in keystore2 maintenance. Both checkpoint calls took under
+0.1 ms each. In a syscall trace of
 [mainline aconfigd](https://github.com/hahnlee/aim/issues/3065), 67 opens
 over 150 µs accounted for 15 ms and 22 `copy_file_range` calls over
 that threshold for 5 ms. Reducing the inode lease shards from 256 to
 32 saved under 2 ms of median aconfigd wait across three pairs and
 slowed all three boots. The shard count stays at 256.
+
+Writable DATA descriptions keep their writer lease through truncation
+and allocation. Read-only `O_TRUNC` still takes a temporary lease.
+Four alternating pairs of stopped clones reduced median aconfigd waits
+from 120 to 113 ms. The five vdc calls totaled 121 and 120 ms respectively.
+Median boot completion moved from 2.621 to 2.596 s, faster in three
+pairs. One baseline took 3.389 s, with delays across multiple stages.
+In a separate pair, five batches of 1,500 shell truncations of one file
+took 238 and 170 ms per batch at the median, including shell startup.
 
 The 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own
