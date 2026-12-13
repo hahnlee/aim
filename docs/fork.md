@@ -151,7 +151,14 @@ Contacts, system_server, Play Store and GMS. Each used five native
 descendants. The crash helper also reported a [GMS unstable fault](https://github.com/hahnlee/aim/issues/659)
 with the original PID and TID after the [inotify wait fix](https://github.com/hahnlee/aim/issues/3144).
 
-Other observed failures include a [Play Store abort](https://github.com/hahnlee/aim/issues/3149),
+The [Play Store abort](https://github.com/hahnlee/aim/issues/3149) preceded
+the crash helper clone. The original PID exited 5 ms before crash_dump64
+reported its missing proc entry. Three boots without the CPU sampler saw
+no abort. A fourth boot produced complete sequential backtraces for
+system_server, Play Store and GMS with five native descendants each.
+The initial Play Store signal remains unexplained.
+
+Other observed failures include
 [a Clock abort](https://github.com/hahnlee/aim/issues/3140),
 a [boot.oat null fault](https://github.com/hahnlee/aim/issues/3135),
 a [SurfaceFlinger restart](https://github.com/hahnlee/aim/issues/3134)

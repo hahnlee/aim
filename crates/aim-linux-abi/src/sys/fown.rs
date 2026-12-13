@@ -229,15 +229,22 @@ impl Fown {
         }
     }
 
-    /// Change the record, made shared first: whatever process holds the
-    /// file may copy it from now on.
-    fn update(&self, change: impl FnOnce(&mut Record)) -> Result<(), Errno> {
+    /// A fork can precede the first F_SETOWN or F_SETFL.
+    pub(super) fn share(&self) -> Result<(), Errno> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shared.is_none() {
             let shared = Shared::new()?;
             shared.write(&state.local)?;
             state.shared = Some(shared);
         }
+        Ok(())
+    }
+
+    /// Change the record, made shared first: whatever process holds the
+    /// file may copy it from now on.
+    fn update(&self, change: impl FnOnce(&mut Record)) -> Result<(), Errno> {
+        self.share()?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let shared = state.shared.as_ref().unwrap();
         // Another holder's change between the read and the write would be
         // lost; this process's threads wait on the state's lock.

@@ -163,6 +163,15 @@ pub(super) fn consumed(pid: i32, fd: i32, events: &[u8]) -> Result<(), i32> {
     call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
 }
 
+pub(super) fn inotify_async(pid: i32, id: u64, guest: i32, on: bool) -> Result<(), i32> {
+    let req = request(agent::INOTIFY_ASYNC, |w| {
+        w.u64(id);
+        w.i32(guest);
+        w.bool(on);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
 pub(super) fn epoll_edges(
     pid: i32,
     group: u64,
