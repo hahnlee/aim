@@ -334,6 +334,15 @@ static VERITY_PENDING: std::sync::Mutex<
 pub(crate) fn verity_client() -> Option<std::sync::Arc<aim_storage::verity_control::Client>> {
     let mut current = VERITY_RUNTIME.lock().unwrap();
     if current.is_none()
+        && VERITY_DEFERRED.load(std::sync::atomic::Ordering::Relaxed)
+        && !vfs::data_pending()
+    {
+        if let Err(error) = load_verity_runtime() {
+            diag!("verity coordinator: {error}");
+            unsafe { libc::_exit(127) }
+        }
+    }
+    if current.is_none()
         && let Some((config, store)) = VERITY_PENDING.lock().unwrap().take()
     {
         match sys::verity_control::Runtime::start_with_store(
@@ -361,7 +370,22 @@ pub(crate) fn started_verity_client() -> Option<std::sync::Arc<aim_storage::veri
         .as_ref()
         .map(|runtime| runtime.client.clone())
 }
+static VERITY_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn start_verity_runtime() -> Result<(), String> {
+    let current = VERITY_RUNTIME.lock().unwrap();
+    if current.is_some() {
+        return Err("verity process registration already initialized".into());
+    }
+    if vfs::data_pending() {
+        VERITY_DEFERRED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    load_verity_runtime()
+}
+
+fn load_verity_runtime() -> Result<(), String> {
+    VERITY_DEFERRED.store(false, std::sync::atomic::Ordering::Relaxed);
     let Some(runtime) = vfs::runtime_dir() else {
         return Ok(());
     };
@@ -373,7 +397,7 @@ pub(crate) fn start_verity_runtime() -> Result<(), String> {
             Err(error) => return Err(format!("verity coordinator owner: {error}")),
         };
     let mut pending = VERITY_PENDING.lock().unwrap();
-    if pending.is_some() || VERITY_RUNTIME.lock().unwrap().is_some() {
+    if pending.is_some() {
         return Err("verity process registration already initialized".into());
     }
     let store = sys::regular_file::configured_store()

@@ -1,17 +1,15 @@
 //! `/data`, `/metadata` and `/cache`: the data directory's image
 //! (docs/storage.md), attached on another thread from the boot's start.
-//! Run mode waits for it before starting the verity owner and running
-//! init's queue. In a dry run, init's first `mount_all` prepares the
-//! directory in place.
+//! The first mount_all waits for it on images with an fs action.
 
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use aim_android_image::identity::read_tree_identity;
 use aim_android_image::system_server::APP_HOST_SERVICES;
-use aim_services::boot_trace;
+use aim_services::{NativeServices, boot_trace};
 use aim_storage::data::{self, DataImage};
 use aim_storage::fscrypt::CeProtector;
 
@@ -29,6 +27,9 @@ pub struct DataMount {
     mounted: Option<(Duration, Duration)>,
     /// Declared before the image: finishes before it is detached.
     sweep: Option<Sweep>,
+    verity: Option<aim_storage::verity_control::RunningServer>,
+    deferred: bool,
+    services: Option<Weak<NativeServices>>,
     image: Option<DataImage>,
 }
 
@@ -80,17 +81,30 @@ impl DataMount {
             attached: None,
             mounted: None,
             sweep: None,
+            verity: None,
+            deferred: false,
+            services: None,
             image: None,
         })
     }
 
-    /// Waits for the attach and lays out the persistent directories, once;
-    /// returns how long it waited.
-    pub fn mount(&mut self) -> Result<Duration, String> {
-        let start = Instant::now();
-        if self.mounted.is_some() {
-            return Ok(Duration::ZERO);
+    /// Hide the persistent mounts from early guests until both owners
+    /// have published their locators.
+    pub fn prepare(
+        &mut self,
+        deferred: bool,
+        services: Option<&Arc<NativeServices>>,
+    ) -> Result<(), String> {
+        self.services = services.map(Arc::downgrade);
+        if !deferred {
+            return self.mount().map(drop);
         }
+        std::fs::write(self.layout.runtime.join("data-pending"), []).map_err(|e| e.to_string())?;
+        self.deferred = true;
+        Ok(())
+    }
+
+    fn finish_attach(&mut self, start: Instant) -> Result<(), String> {
         if let Some(pending) = self.pending.take() {
             let (image, attached) = pending
                 .join()
@@ -108,7 +122,49 @@ impl DataMount {
             }
             self.image = Some(image);
         }
+        Ok(())
+    }
+
+    /// Waits for the attach and lays out the persistent directories, once;
+    /// returns how long it waited.
+    pub fn mount(&mut self) -> Result<Duration, String> {
+        let start = Instant::now();
+        if self.mounted.is_some() {
+            return Ok(Duration::ZERO);
+        }
+        self.finish_attach(start)?;
         self.sweep = Some(self.layout.prepare_data().map_err(|e| e.to_string())?);
+        if self.image.is_some() {
+            let layout = &self.layout;
+            let started = Instant::now();
+            let store = Arc::new(
+                aim_storage::fsverity::Store::new(
+                    &layout.data.join("fs-verity"),
+                    &layout.runtime.join("fs-verity-leases"),
+                )
+                .map_err(|error| format!("verity store: {error:?}"))?,
+            );
+            let owner = aim_storage::verity_control::RunningServer::start_private_with_store(
+                Duration::from_secs(5),
+                store,
+            )
+            .map_err(|error| format!("native verity control startup: {error}"))?;
+            aim_storage::verity_control::OwnerConfig {
+                endpoint: owner.endpoint().to_path_buf(),
+                process: owner.process,
+            }
+            .write(&layout.runtime.join("verity-control-owner"))
+            .map_err(|error| format!("native verity owner locator: {error}"))?;
+            self.verity = Some(owner);
+            boot_trace::span("init", "verity owner started", "", started);
+            if self.deferred {
+                std::fs::remove_file(layout.runtime.join("data-pending"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(services) = self.services.take().and_then(|services| services.upgrade()) {
+            services.start_app_host_package_boot();
+        }
         let waited = start.elapsed();
         self.mounted = Some((self.epoch.elapsed(), waited));
         Ok(waited)
@@ -218,9 +274,9 @@ impl DataMount {
     /// exec or exit. The next exec generation, or aimctl after exit, performs
     /// the normal exact-image detach.
     pub fn handoff_detach(&mut self) -> Result<(), String> {
-        if self.pending.is_some() {
-            return Err("DATA detach handoff before mount".into());
-        }
+        // A stop can arrive before init reaches mount_all. Join the
+        // attach without creating directories or starting a new owner.
+        self.finish_attach(Instant::now())?;
         if let Some(image) = self.image.as_mut() {
             image.handoff_detach()?;
         }
@@ -274,6 +330,7 @@ impl Drop for DataMount {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
 
     /// A /data written without policies is refused, so it is recreated,
     /// never mixed; a new one, or one that has a policy, is not.

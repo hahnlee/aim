@@ -34,6 +34,9 @@ struct Configuration {
 }
 static CONFIGURATION: OnceLock<Result<Option<Configuration>, Errno>> = OnceLock::new();
 fn configuration() -> Result<Option<&'static Configuration>, Errno> {
+    if crate::vfs::data_pending() {
+        return Ok(None);
+    }
     match CONFIGURATION.get_or_init(|| {
         let Some(runtime) = vfs::runtime_dir() else {
             return Ok(None);

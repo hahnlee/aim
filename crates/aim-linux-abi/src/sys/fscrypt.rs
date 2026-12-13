@@ -71,6 +71,9 @@ fn io(error: std::io::Error) -> Errno {
 }
 
 fn owner() -> Result<Option<&'static Owner>, Errno> {
+    if crate::vfs::data_pending() {
+        return Ok(None);
+    }
     static OWNER: OnceLock<Result<Option<Owner>, Errno>> = OnceLock::new();
     let Some(runtime) = crate::vfs::runtime_dir() else {
         return Ok(None);

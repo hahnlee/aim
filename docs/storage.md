@@ -43,11 +43,12 @@ bench`) keeps everything of `DATA` in `DATA.asif` beside it:
   `/metadata` and `/cache` are on it. Meanwhile the boot lays out its
   runtime directory (`DATA.run`: `/dev`, sockets, the path map, logs),
   which is not on it, initializes the property areas, writes the APEX
-  list and loads init's scripts; the owners that serve from the image
-  then wait for the attach, the fs-verity store and the native services,
-  before init's first action (`crates/aim-guest-init/src/mount.rs`). The
-  attach takes 0.3 s on a second boot and 0.4-0.5 s on a first, of
-  which the preparation hides 0.15-0.3 s. The runtime directory earlier
+  list and loads init's scripts. With an unconditional `mount_all` in
+  `on fs`, init starts early services and waits at the first `mount_all`.
+  Other images wait during preparation. While `DATA.run/data-pending`
+  exists, guests see the underlying image paths and defer discovery of
+  fscrypt and fs-verity. The mount publishes both owners, removes the
+  marker and starts app-host package boot. The runtime directory earlier
   boots kept in the image (`DATA/run`) is removed at the mount.
 - **One user**: guest-init holds an exclusive lock on `DATA.lock` while the
   image is attached. A second guest-init on the same data fails at once.

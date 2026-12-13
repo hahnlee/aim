@@ -351,7 +351,6 @@ pub struct Boot {
     native_services: Option<Arc<NativeServices>>,
     /// Drops after executor's HostLauncher has killed and reaped its children.
     gpu_daemon: Option<crate::gpu::Daemon>,
-    _verity_control: Option<aim_storage::verity_control::RunningServer>,
     posix_control: Option<Arc<aim_storage::posix_broker::Controller>>,
     _pty_owner: Option<aim_storage::pty_owner::transport::RunningServer>,
     init_registration: Option<aim_storage::process_namespace::InitRegistration>,
@@ -939,6 +938,14 @@ impl Boot {
         }
         report.services_declared = scripts.apex.services.len().max(scripts.boot.services.len());
 
+        let mounts_data = scripts.boot.actions.iter().any(|action| {
+            action.event_trigger == "fs"
+                && action.property_triggers.is_empty()
+                && action
+                    .commands
+                    .iter()
+                    .any(|command| command.builtin == aim_android_init::rc::Builtin::MountAll)
+        });
         let mut manager = ActionManager::new(scripts, vendor_api_level);
         manager.queue_boot(&properties);
         mark("init scripts loaded");
@@ -1164,38 +1171,12 @@ impl Boot {
             }
             _ => None,
         };
-        // The data image has been attaching while the boot prepared and the
-        // owners that do not read it (POSIX locks, PTYs, binder, the native
-        // services' construction) started; those that serve from it wait
-        // for it: the verity store, then the app host's package boot.
-        let verity_control = if options.mode == RunMode::Run {
-            data_mount.borrow_mut().mount()?;
-            mark("data mount ready");
-            let store = Arc::new(
-                aim_storage::fsverity::Store::new(
-                    &layout.data.join("fs-verity"),
-                    &layout.runtime.join("fs-verity-leases"),
-                )
-                .map_err(|error| format!("verity store: {error:?}"))?,
-            );
-            let owner = aim_storage::verity_control::RunningServer::start_private_with_store(
-                Duration::from_secs(5),
-                store,
-            )
-            .map_err(|error| format!("native verity control startup: {error}"))?;
-            aim_storage::verity_control::OwnerConfig {
-                endpoint: owner.endpoint().to_path_buf(),
-                process: owner.process,
-            }
-            .write(&layout.runtime.join("verity-control-owner"))
-            .map_err(|error| format!("native verity owner locator: {error}"))?;
-            mark("verity owner started");
-            Some(owner)
-        } else {
-            None
-        };
-        if let Some(services) = &native_services {
-            services.start_app_host_package_boot();
+        if options.mode == RunMode::Run {
+            // Images without an unconditional fs mount still need DATA
+            // before the first service can start.
+            data_mount
+                .borrow_mut()
+                .prepare(mounts_data, native_services.as_ref())?;
         }
         let linux_run = LinuxRun {
             binary: linux_run_binary,
@@ -1318,7 +1299,6 @@ impl Boot {
             binder,
             native_services,
             gpu_daemon,
-            _verity_control: verity_control,
             posix_control,
             _pty_owner: pty_owner,
             init_registration,
