@@ -8,9 +8,9 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
-is built on macOS. Reading [descriptor links](boot-status/timeline.md#descriptor-links)
-used 13–15% less CPU in standalone tests. Six repeat boot pairs measured
-2.476 vs 2.410 s at the median. Settings, Clock, Contacts, Files and
+is built on macOS. [Directory search](boot-status/timeline.md#directory-search)
+changes reduced standalone open/close CPU by 0.5–1.7%. Median boot
+completion was 2.508 vs 2.454 s in six pairs. Settings, Clock, Contacts, Files and
 Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
 

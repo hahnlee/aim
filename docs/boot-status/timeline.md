@@ -274,6 +274,32 @@ unstable crashes ([pthread aborts](https://github.com/hahnlee/aim/issues/3200)
 and a [SIGSEGV](https://github.com/hahnlee/aim/issues/659)), versus none
 of ten controls. Causality is unknown.
 
+### Directory search
+
+A diagnostic boot of bd3de96a5 measured 899 ms of cumulative thread CPU
+in 16,380 `openat` calls through boot completion, including 231 ms in
+path resolution and 124 ms in final permission checks. One instrumented
+candidate boot measured 908, 231 and 118 ms respectively. These totals
+include instrumentation and overlapping work.
+
+Directory search now checks the FUSE route once per component and uses
+the walk's directory stat on inode cache hits. Writable paths still
+consult the guest mode table when the inode lacks guest attributes.
+In two series of 12 alternating pairs of standalone guests, median
+process CPU per 1,000 read-only open/close cycles fell from 8.73 to
+8.69 ms for `/system/etc/permissions/platform.xml`, 13.35 to 13.23 ms
+for a test file under `/dev` and 16.84 to 16.56 ms for the executable
+under `/data/local/tmp`. Each guest ran one warm-up and five measured
+batches. The candidate used less CPU in 17, 19 and 20 of 24 pairs.
+
+After one warm-up per binary, six alternating pairs of uninstrumented
+boots from clones of the same stopped guest measured 2.508 vs 2.454 s
+at the median, faster in five pairs. Median time to Zygote start also
+shifted from 1.037 to 0.994 s. These runs do not isolate the contribution
+of directory search. All twelve verified BPF, odsign and native
+SystemServer fork. A separate boot rendered all five apps with 84 native
+forks and no fallback.
+
 ## Descriptor links
 
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`
