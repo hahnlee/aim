@@ -63,7 +63,16 @@ struct Launch {
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
 
 /// Record how this process was started, for re-executing it.
-pub fn init(runtime_args: Vec<CString>) {
+pub fn init(mut runtime_args: Vec<CString>) {
+    // Both the initial process and a spawned fork child can launch
+    // descendants. Their exec receipts live in the same runtime.
+    if let Some(runtime) = vfs::standalone_runtime()
+        && !runtime_args
+            .iter()
+            .any(|arg| arg.as_bytes() == b"--runtime")
+    {
+        runtime_args.extend([arg("--runtime"), arg(runtime.as_os_str().as_bytes())]);
+    }
     if let Ok(exe) = std::env::current_exe() {
         let _ = LAUNCH.set(Launch {
             exe: arg(exe.as_os_str().as_bytes()),
@@ -394,6 +403,11 @@ fn in_place(
     let envp: Vec<Vec<u8>> = envp.iter().map(|e| e.as_bytes().to_vec()).collect();
     trace_stage("in-place.handovers.enter");
     super::fork::spawn::wait_handovers();
+    // At the point of no return Linux gives exec a private table.
+    // CLOEXEC processing must never remove a sibling's descriptors.
+    if let Err(error) = super::shared_files::unshare() {
+        return Some(-(error as i64));
+    }
     trace_stage("in-place.reset");
     super::fdtab::adopt_plain();
     super::binder::exec_reset();
@@ -544,6 +558,12 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
     host.extend(argv.iter().cloned());
     trace_stage("relaunch.handovers.enter");
     super::fork::spawn::wait_handovers();
+    // Serialize the snapshot with peer updates. Host exec releases the
+    // membership and transaction locks, while failure keeps membership.
+    let _files = match super::shared_files::begin(false) {
+        Ok(files) => files,
+        Err(error) => return -(error as i64),
+    };
     trace_stage("relaunch.receipt.prepare");
     let mut receipt = match super::exec_fd_receipt::Receipt::prepare() {
         Ok(receipt) => receipt,
@@ -567,7 +587,9 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
             drop(guard);
             return -(error as i64);
         }
-        descriptors.push(fd.to_string());
+        if !super::fdtab::closes_on_host_exec(fd, flags) {
+            descriptors.push(fd.to_string());
+        }
     }
     let mut options = vec![
         arg("--guest-fds"),

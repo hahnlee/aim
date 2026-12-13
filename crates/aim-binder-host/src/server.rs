@@ -467,6 +467,7 @@ impl Readiness {
 
 struct OpenFile {
     handle: ProcHandle,
+    socket_identity: (u64, u64),
     readiness: Mutex<Readiness>,
     /// Thread ports served for this file, destroyed at release.
     threads: Mutex<Vec<Port>>,
@@ -616,6 +617,8 @@ impl Server {
                 } else {
                     Err(errno::EBADF)
                 }
+            } else if req.local == self.service && req.id == wire::INHERIT {
+                self.inherit(&req)
             } else if req.local == self.service && req.id == wire::FILES {
                 self.shared_files(&req)
             } else if req.local == self.service {
@@ -676,6 +679,28 @@ impl Server {
         Ok((ports, w.0))
     }
 
+    fn inherit(&self, req: &Received) -> Result<ControlReply, Errno> {
+        use crate::proxy_file::socket_identity;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if req.ports.len() != 1 || !req.data.is_empty() {
+            return Err(wire::EPROTO);
+        }
+        let fd = mach::port_to_fd(req.ports[0]).ok_or(errno::EBADF)?;
+        // SAFETY: port_to_fd hands us a fresh descriptor.
+        let guest = unsafe { OwnedFd::from_raw_fd(fd) };
+        let (local, peer) = socket_identity(guest.as_raw_fd()).map_err(|_| errno::EBADF)?;
+        if local == 0 || peer == 0 {
+            return Err(errno::EBADF);
+        }
+        // The registry pins each daemon endpoint against final close.
+        for (&port, file) in self.files.lock().unwrap().iter() {
+            if file.socket_identity == (peer, local) {
+                return Ok((vec![(port, mach::MAKE_SEND)], Vec::new()));
+            }
+        }
+        Err(errno::EBADF)
+    }
+
     fn open(&self, req: &Received) -> Result<ControlReply, Errno> {
         let parse = || -> Result<(Device, bool, u32, Option<String>), Errno> {
             let mut r = Reader::new(&req.data);
@@ -697,6 +722,11 @@ impl Server {
             .first()
             .and_then(|p| mach::port_to_fd(*p))
             .ok_or(errno::EBADF)?;
+        let socket_identity = crate::proxy_file::socket_identity(socket).map_err(|_| {
+            // SAFETY: the new socket has not entered the registry yet.
+            unsafe { libc::close(socket) };
+            errno::EBADF
+        })?;
         let Ok(port) = mach::new_port(false) else {
             // SAFETY: closing the fd we just made.
             unsafe { libc::close(socket) };
@@ -711,6 +741,7 @@ impl Server {
         self.driver.set_nonblocking(handle, nonblocking);
         let file = Arc::new(OpenFile {
             handle,
+            socket_identity,
             readiness: Mutex::new(Readiness {
                 socket,
                 ready: false,

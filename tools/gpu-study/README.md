@@ -71,7 +71,11 @@ python3 tools/gpu-study/report.py target/aim/gpu-study/run-{1,2,3}.log
 Use this transport only with trusted inputs. Each guest process owns
 a control socket and a session with shared EGL object tables. Each calling
 thread attaches a private command stream over that socket and has a dedicated
-ANGLE worker. A successful bind or release updates only that thread. Client
+ANGLE worker. The client retains the transferred socket until the daemon
+replies `WORKER_READY` on the control socket. Build the daemon and clients
+together. Before a thread sends its first command, including after a fork
+reset, `eglGetError` reads the initial EGL_SUCCESS without opening a session.
+A successful bind or release updates only that thread. Client
 vertex pointers stay with the context across thread handoff.
 Explicit context and surface destruction goes to ANGLE immediately.
 The proxy reserves a destroyed object's ID until it is no longer current.
@@ -85,6 +89,17 @@ it read-only, acknowledges the open so the server can unlink the name,
 then copies completed pixels into the caller's buffer. Each mapping reserves
 64 MiB of virtual space. Only the pages read back need to be touched.
 The test waits for every renderer thread to finish and checks daemon exit.
+
+A worker that loses its socket releases its ANGLE thread state. Other
+workers can still attach and the session retains its presentation count.
+The daemon stages a mapped range before copying it into the GL buffer.
+It reports a broken stream with PID and opcode. Only a Darwin process
+watch armed before the session acknowledgement can confirm SIGKILL and
+classify a broken connection as a cancelled worker. Missing exit evidence
+or a protocol error still produces a failure. The [worker test](../../crates/aim-host-gpu/tests/worker.rs)
+interrupts a 64 KiB upload after 4 KiB, both by killing the client and
+by closing the sending half of a live worker. It checks two subsequent
+connections in the live session.
 
 The threaded probe parks one context with an unsubmitted draw while
 the other reads its own pixels. It checks the parked draw after resuming,

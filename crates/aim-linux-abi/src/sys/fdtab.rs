@@ -480,24 +480,6 @@ impl Drop for ForkPrivateFd {
         }
     }
 }
-pub(crate) fn fork_writer_receipts() -> Result<Vec<ForkPrivateFd>, crate::errno::Errno> {
-    let mut receipts = Vec::new();
-    let mut targets = std::collections::HashSet::new();
-    for (fd, kind) in fds_where(|kind| matches!(kind, Kind::Regular(_))) {
-        if !visible(fd) {
-            continue;
-        }
-        if let Kind::Regular(description) = kind {
-            if let Some(writer) = &description.writer {
-                use std::os::fd::AsRawFd;
-                if targets.insert(writer.descriptor().as_raw_fd()) {
-                    receipts.push(hold_fork_private(writer.descriptor())?);
-                }
-            }
-        }
-    }
-    Ok(receipts)
-}
 thread_local! {static RESTORED_PRIVATE:std::cell::RefCell<Vec<i32>>=const{std::cell::RefCell::new(Vec::new())};}
 pub(crate) fn take_restored_private_targets() -> Vec<i32> {
     RESTORED_PRIVATE.with(|targets| std::mem::take(&mut *targets.borrow_mut()))
@@ -569,22 +551,32 @@ fn hold_fork_private_locked(
         target,
     })
 }
-/// Each guest fd with its close-on-exec flag and, for a kqueue (which the
-/// child makes again, so it inherits no status flags), its O_NONBLOCK and
-/// O_ASYNC (host bits, else 0); and the receipts of the inherited fds'
-/// owners.
-pub(crate) fn fork_guest_snapshot()
--> Result<(Vec<(i32, bool, i32)>, Vec<ForkPrivateFd>), crate::errno::Errno> {
-    let mut flags = Vec::new();
+/// The same slot list drives inheritance, typed state and publication.
+/// A concurrent producer can make a new slot visible after this snapshot
+/// but cannot replace a captured one under lifecycle admission.
+pub(super) struct ForkFiles {
+    pub slots: Vec<i32>,
+    pub queues: Vec<i32>,
+    pub flags: Vec<(i32, bool, i32)>,
+    pub owners: Vec<ForkPrivateFd>,
+}
+
+pub(super) fn fork_guest_snapshot() -> Result<ForkFiles, crate::errno::Errno> {
+    let slots = super::fd_visibility::visible();
+    let mut flags = Vec::with_capacity(slots.len());
     let mut owners = Vec::new();
-    let kqueues = kqueue_fds();
-    for fd in super::fd_visibility::visible() {
+    let mut queues = Vec::new();
+    for &fd in &slots {
         let value = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if value < 0 {
             return Err(crate::errno::last());
         }
-        let kqueue = kqueues.contains(&fd);
+        let kqueue = matches!(
+            get(fd),
+            Some(Kind::Epoll(_) | Kind::Inotify(_) | Kind::PidFd(_))
+        );
         let status = if kqueue {
+            queues.push(fd);
             // SAFETY: plain fcntl.
             let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
             if status < 0 {
@@ -601,7 +593,12 @@ pub(crate) fn fork_guest_snapshot()
             })?);
         }
     }
-    Ok((flags, owners))
+    Ok(ForkFiles {
+        slots,
+        queues,
+        flags,
+        owners,
+    })
 }
 
 pub type RegularExport = super::regular_file::Export;
@@ -661,7 +658,7 @@ fn install_pty_from(fd: i32, carrier: i32) -> Result<(), crate::errno::Errno> {
             insert(fd, Kind::Pty(description.clone()));
         }
     } else if published {
-        publish_guest(fd)?;
+        publish_existing(fd)?;
     }
     drop(guard);
     drop(retained);
@@ -1129,27 +1126,52 @@ fn set_slow(fd: i32, on: bool) {
     }
 }
 
+/// Check before a host operation that can create or truncate a file or
+/// consume a queued connection. Publication checks the actual slot again.
+pub(super) fn check_capacity() -> Result<(), crate::errno::Errno> {
+    let Ok(limit) = i32::try_from(super::cred::fd_limit()) else {
+        return Ok(());
+    };
+    // Start at the high end, normally empty even with many low fds in use.
+    for fd in (0..limit).rev() {
+        // SAFETY: F_GETFD only queries the slot.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+            return match crate::errno::last() {
+                crate::errno::EBADF => Ok(()),
+                error => Err(error),
+            };
+        }
+    }
+    Err(crate::errno::from_darwin(libc::EMFILE))
+}
+
 /// A producer publishes only after the complete open description is installed.
 pub fn publish_guest(fd: i32) -> Result<(), crate::errno::Errno> {
+    publish_slot(fd, false, true)
+}
+pub fn publish_typed_guest(fd: i32) -> Result<(), crate::errno::Errno> {
+    publish_slot(fd, true, true)
+}
+/// Lowering RLIMIT_NOFILE does not revoke existing descriptors. Restore
+/// and dup3 (which checks the limit before replacing a slot) use this.
+pub(super) fn publish_existing(fd: i32) -> Result<(), crate::errno::Errno> {
+    publish_slot(fd, false, false)
+}
+fn publish_slot(fd: i32, typed: bool, allocate: bool) -> Result<(), crate::errno::Errno> {
     clear_regular_access(fd);
     if is_hidden(fd) || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return Err(crate::errno::EBADF);
     }
-    let typed = get(fd).is_some()
+    if allocate && fd as u64 >= super::cred::fd_limit() && !visible(fd) {
+        return Err(crate::errno::from_darwin(libc::EMFILE));
+    }
+    let typed = typed
+        || get(fd).is_some()
         || super::fuse_device::is_device(fd)
         || super::fuse_client::get(fd).is_some()
         || super::fd_visibility::role(fd) == super::fd_visibility::Role::Typed;
     super::fd_visibility::publish(fd, typed)?;
     set_slow(fd, typed);
-    Ok(())
-}
-pub fn publish_typed_guest(fd: i32) -> Result<(), crate::errno::Errno> {
-    clear_regular_access(fd);
-    if is_hidden(fd) || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-        return Err(crate::errno::EBADF);
-    }
-    super::fd_visibility::publish(fd, true)?;
-    set_slow(fd, true);
     Ok(())
 }
 pub fn visible(fd: i32) -> bool {
@@ -1194,6 +1216,7 @@ pub fn get(fd: i32) -> Option<Kind> {
 
 /// The guest closed `fd` (or is about to replace it with dup2).
 pub fn on_close(fd: i32) {
+    epoll::on_close(fd);
     clear_regular_access(fd);
     super::fuse_client::close(fd);
     super::fasync::on_close(fd);
@@ -1449,12 +1472,22 @@ pub fn anon_name(fd: i32) -> Option<String> {
     )
 }
 
-/// The fds of epolls, inotifies and pidfds: kqueues, which a fork child
-/// makes again on the same numbers.
+/// Darwin discards kqueues across host exec even if FD_CLOEXEC is
+/// temporarily cleared. Leave close-on-exec queues to that commit, out
+/// of both the inherited inventory and the delayed close receipt.
+pub(super) fn closes_on_host_exec(fd: i32, flags: i32) -> bool {
+    flags & libc::FD_CLOEXEC != 0
+        && matches!(
+            get(fd),
+            Some(Kind::Epoll(_) | Kind::Inotify(_) | Kind::PidFd(_))
+        )
+}
+
+/// Reserve even the private kqueue aliases of paused readers. Darwin
+/// discards them too, and dropping a pin must not close a reused slot.
 pub fn kqueue_fds() -> Vec<i32> {
     fds_where(|k| matches!(k, Kind::Epoll(_) | Kind::Inotify(_) | Kind::PidFd(_)))
         .into_iter()
-        .filter(|(fd, _)| visible(*fd))
         .map(|(fd, _)| fd)
         .collect()
 }
@@ -1469,8 +1502,7 @@ pub fn after_fork_child() -> Result<(), crate::errno::Errno> {
     epoll::after_fork_child()?;
     inotify::after_fork_child()?;
     super::fasync::after_fork_child()?;
-    event::after_fork_child();
-    Ok(())
+    event::after_fork_child()
 }
 
 /// Install a borrowed kqueue on its reserved child slot, preserving errors
@@ -1812,7 +1844,7 @@ pub(crate) fn bootstrap(
                 .map_err(|error| context(fd, "socket receipt", error))?;
         }
         let _guard = lifecycle();
-        publish_guest(fd).map_err(|error| context(fd, "publish", error))?;
+        publish_existing(fd).map_err(|error| context(fd, "publish", error))?;
     }
     Ok(())
 }
@@ -1988,17 +2020,23 @@ pub fn is_hidden(fd: i32) -> bool {
     HIDDEN.lock().unwrap().contains(&fd)
 }
 
+#[cfg(test)]
+pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
+    fork_save_slots(w, &super::fd_visibility::visible())
+}
+
 /// Fork: every fd's kind, with fds that share an object (dup'ed ones)
 /// sharing it again in the child, and the layer's hidden fds. The fds
 /// themselves are inherited. Knobs retain their typed owners. Content,
 /// evdev and binder fds stay plain fds: a content file is the parent's to reuse,
 /// an input device is opened again, and a binder file is the parent's
 /// process of the driver.
-pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
+pub(super) fn fork_save_slots(w: &mut super::fork_state::Writer, slots: &[i32]) {
     let table = TABLE.read();
     let mut objects: Vec<*const ()> = Vec::new();
     let mut entries: Vec<(i32, &Kind, usize, bool)> = Vec::new();
-    for (fd, k) in table.iter().filter(|(fd, _)| visible(**fd)) {
+    for fd in slots {
+        let Some(k) = table.get(fd) else { continue };
         let p = match k {
             Kind::Regular(a) => Arc::as_ptr(a) as *const (),
             Kind::Pty(a) => Arc::as_ptr(a) as *const (),
@@ -2048,7 +2086,9 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
                 w.u64(description.flags);
                 w.opt(description.writer.as_ref(), |w, writer| {
                     use std::os::fd::AsRawFd;
-                    w.i32(writer.descriptor().as_raw_fd());
+                    let target = writer.descriptor().as_raw_fd();
+                    w.retain_private(target);
+                    w.i32(target);
                 });
             }
             Kind::Pty(description) => {
@@ -2141,10 +2181,8 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
     // Private targets are installed from the explicit fork receipt before the
     // runtime starts. Parent-only guards and transient pins are not inherited.
     w.seq(std::iter::empty::<i32>(), |w, fd| w.i32(fd));
-    w.seq(super::fd_visibility::visible().into_iter(), |w, fd| {
-        w.i32(fd)
-    });
-    super::fasync::fork_save(w);
+    w.seq(slots.iter(), |w, &fd| w.i32(fd));
+    super::fasync::fork_save_slots(w, slots);
 }
 
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
@@ -2176,23 +2214,22 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
                 match super::signalfd::load(shared) {
                     Ok(description) => Kind::Signal(description),
                     Err(error) => {
-                        eprintln!("signalfd fork restore: errno {error}");
-                        r.invalidate();
+                        r.fail_descriptor("signalfd", fd, error);
                         return (fd, None);
                     }
                 }
             }
             16 => match super::proc_mem::Open::load(fd) {
                 Ok(open) => Kind::ProcMem(open),
-                Err(_) => {
-                    r.invalidate();
+                Err(error) => {
+                    r.fail_descriptor("proc-mem", fd, error);
                     return (fd, None);
                 }
             },
             20 => match super::tracefs::Open::load(r) {
                 Ok(open) => Kind::TracePipe(open),
-                Err(_) => {
-                    r.invalidate();
+                Err(error) => {
+                    r.fail_descriptor("trace-pipe", fd, error);
                     return (fd, None);
                 }
             },
@@ -2236,8 +2273,7 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
                 match super::regular_file::restore(fd, flags, writer) {
                     Ok(description) => Kind::Regular(description),
                     Err(error) => {
-                        eprintln!("regular descriptor fork restore: errno {error}");
-                        r.invalidate();
+                        r.fail_descriptor("regular", fd, error);
                         return (fd, None);
                     }
                 }
@@ -2252,8 +2288,7 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
                 }) {
                     Ok(description) => Kind::Pty(description),
                     Err(error) => {
-                        eprintln!("PTY descriptor fork restore: errno {error}");
-                        r.invalidate();
+                        r.fail_descriptor("pty", fd, error);
                         return (fd, None);
                     }
                 }
@@ -2268,8 +2303,7 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
             if let Kind::Signal(description) = &k
                 && let Err(error) = super::signalfd::install(fd, description)
             {
-                eprintln!("signalfd fork restore: errno {error}");
-                r.invalidate();
+                r.fail_descriptor("signalfd", fd, error);
                 continue;
             }
             insert(fd, k);
@@ -2279,9 +2313,8 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     RESTORED_PRIVATE.with(|targets| targets.borrow_mut().extend(inherited_writers));
     let visible = r.seq(|r| r.i32());
     for fd in visible {
-        if let Err(error) = publish_guest(fd) {
-            eprintln!("fork descriptor publication: errno {error}");
-            r.invalidate();
+        if let Err(error) = publish_existing(fd) {
+            r.fail_descriptor("publish", fd, error);
         }
     }
     super::fasync::fork_restore(r);

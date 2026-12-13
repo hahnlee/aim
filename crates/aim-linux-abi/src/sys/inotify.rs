@@ -318,15 +318,13 @@ fn signal_pending(kq: i32, on: bool) -> bool {
 }
 
 pub fn inotify_init1(a: [u64; 6]) -> i64 {
-    let flags = a[0];
+    create(a[0], None)
+}
+pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -(EINVAL as i64);
     }
-    // SAFETY: plain kqueue.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return -(errno::last() as i64);
-    }
+    let kq = user_try!(super::shared_files::queue(target));
     fdtab::set_flags(kq, flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
     fdtab::insert(
         kq,
@@ -358,6 +356,7 @@ fn inotify_of(fd: i32) -> Result<Arc<Inotify>, i64> {
 
 pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
     let (fd, mask) = (a[0] as i32, a[2] as u32);
+    let txn = user_try!(super::shared_files::begin(false));
     let ino = match inotify_of(fd) {
         Ok(i) => i,
         Err(e) => return e,
@@ -388,11 +387,16 @@ pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
     let mut s = ino.state.lock().unwrap();
     let mirror = s.mirror();
     if let Some((wd, w)) = s.watches.iter_mut().find(|(_, w)| w.dev_ino == dev_ino) {
-        w.mask = if mask & IN_MASK_ADD != 0 {
+        let previous = w.mask;
+        let next = if mask & IN_MASK_ADD != 0 {
             w.mask | mask
         } else {
             mask
         };
+        if let Some(txn) = txn {
+            user_try!(txn.watch(fd, *wd, w.fd, next, Some(previous)));
+        }
+        w.mask = next;
         sync_entries(fd, *wd, w, mirror);
         return *wd as i64;
     }
@@ -418,8 +422,80 @@ pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
         entries: HashMap::new(),
     };
     sync_entries(fd, wd, &mut w, mirror);
+    if let Some(txn) = txn
+        && let Err(error) = txn.watch(fd, wd, wfd, mask, None)
+    {
+        s.next_wd = wd;
+        return -(error as i64);
+    }
     s.watches.insert(wd, w);
     wd as i64
+}
+
+// The sender resolved the path in its own mount namespace. Transfer
+// its vnode, never a pathname to resolve in the receiver's namespace.
+pub(super) fn install_watch(
+    fd: i32,
+    wd: i32,
+    mask: u32,
+    file: std::os::fd::OwnedFd,
+) -> Result<(), i32> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    if wd <= 0 || mask & IN_ALL_EVENTS == 0 || !fdtab::visible(fd) {
+        return Err(EINVAL);
+    }
+    let ino = inotify_of(fd).map_err(|error| -error as i32)?;
+    let raw = file.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the transferred descriptor is owned and st is writable.
+    if unsafe { libc::fstat(raw, &mut st) } < 0
+        || unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(errno::last());
+    }
+    let dev_ino = (st.st_dev as u32 as u64, st.st_ino);
+    let mut s = ino.state.lock().unwrap();
+    let mirror = s.mirror();
+    if let Some(w) = s.watches.get_mut(&wd) {
+        if w.dev_ino != dev_ino {
+            return Err(errno::EIO);
+        }
+        w.mask = mask;
+        sync_entries(fd, wd, w, mirror);
+        return Ok(());
+    }
+    let host = crate::xrt::fd_path(raw).ok_or(errno::ENOENT)?;
+    let host = CString::new(host.as_os_str().as_encoded_bytes()).map_err(|_| EINVAL)?;
+    if !register(fd, wd, raw, mirror) {
+        return Err(errno::last());
+    }
+    let dir = (st.st_mode & libc::S_IFMT == libc::S_IFDIR).then(|| snapshot(&host));
+    let mut w = Watch {
+        fd: file.into_raw_fd(),
+        dev_ino,
+        mask,
+        host,
+        dir,
+        entries: HashMap::new(),
+    };
+    sync_entries(fd, wd, &mut w, mirror);
+    s.next_wd = s.next_wd.max(wd.saturating_add(1));
+    s.watches.insert(wd, w);
+    Ok(())
+}
+
+// A failed add never produced a Linux watch, so it must not emit IN_IGNORED.
+pub(super) fn undo_watch(fd: i32, wd: i32) -> i64 {
+    let ino = match inotify_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let mut s = ino.state.lock().unwrap();
+    if s.next_wd != wd.saturating_add(1) || s.watches.remove(&wd).is_none() {
+        return -(EINVAL as i64);
+    }
+    s.next_wd = wd;
+    0
 }
 
 fn remove(fd: i32, s: &mut State, wd: i32) -> bool {
@@ -611,20 +687,73 @@ fn collect_some(fd: i32, s: &mut State, block: bool) -> i64 {
     n as i64
 }
 
-/// read(2) on an inotify fd; None when `fd` is not one.
-pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
-    let Kind::Inotify(ino) = fdtab::get(fd)? else {
-        return None;
+// A sibling read these events. Match whole records before removing
+// anything so a delayed notification never consumes an unrelated one.
+pub(super) fn consume(fd: i32, events: &[u8]) -> i64 {
+    if !fdtab::visible(fd) {
+        return -(EBADF as i64);
+    }
+    let ino = match inotify_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
     };
     let mut s = ino.state.lock().unwrap();
-    loop {
+    let r = collect(fd, &mut s, false);
+    if r < 0 {
+        return r;
+    }
+    let mut remaining = events;
+    let mut count = 0;
+    for e in &s.queue {
+        if remaining.is_empty() {
+            break;
+        }
+        let Some(rest) = remaining.strip_prefix(e.as_slice()) else {
+            return -(errno::EIO as i64);
+        };
+        remaining = rest;
+        count += 1;
+    }
+    if !remaining.is_empty() {
+        return -(errno::EIO as i64);
+    }
+    for _ in 0..count {
+        s.pop();
+    }
+    signal_pending(fd, !s.queue.is_empty());
+    ino.unlock(s);
+    0
+}
+
+/// read(2) on an inotify fd; None when `fd` is not one.
+pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
+    read_with(fd, buf, len, || fdtab::wait_for(fd, libc::POLLIN))
+}
+
+pub(super) fn read_with(
+    fd: i32,
+    buf: u64,
+    len: usize,
+    mut wait: impl FnMut() -> i64,
+) -> Option<i64> {
+    let mut ino;
+    let (txn, mut s) = loop {
+        let Kind::Inotify(queue) = fdtab::get(fd)? else {
+            return None;
+        };
+        ino = queue;
+        let txn = match super::shared_files::begin(false) {
+            Ok(t) => t,
+            Err(e) => return Some(-(e as i64)),
+        };
+        let mut s = ino.state.lock().unwrap();
         let r = collect(fd, &mut s, false);
         if r < 0 {
             ino.unlock(s);
             return Some(r);
         }
         if !s.queue.is_empty() {
-            break;
+            break (txn, s);
         }
         if fdtab::nonblocking(fd) {
             signal_pending(fd, false);
@@ -632,13 +761,15 @@ pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
             return Some(-(EAGAIN as i64));
         }
         ino.unlock(s);
-        let r = fdtab::wait_for(fd, libc::POLLIN);
-        s = ino.state.lock().unwrap();
+        drop(txn);
+        // A vanished reader leaves no extra queue reference on its stack.
+        drop(ino);
+        let r = wait();
         if r < 0 {
-            ino.unlock(s);
             return Some(r);
         }
-    }
+    };
+    let mut consumed = Vec::new();
     let mut off = 0usize;
     let mut fault = None;
     while let Some(e) = s.queue.front() {
@@ -656,11 +787,26 @@ pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
             fault = Some(error);
             break;
         }
+        if txn.is_some() {
+            consumed.extend_from_slice(e);
+        }
         off += e.len();
         s.pop();
     }
     signal_pending(fd, !s.queue.is_empty());
     ino.unlock(s);
+    if let Some(txn) = txn
+        && !consumed.is_empty()
+    {
+        // read holds a private pin. Find a live shared alias of this queue.
+        let aliases =
+            fdtab::fds_where(|k| matches!(k,Kind::Inotify(other) if Arc::ptr_eq(other,&ino)));
+        if let Some((slot, _)) = aliases.into_iter().find(|(slot, _)| fdtab::visible(*slot))
+            && let Err(error) = txn.each(|peer| super::ptrace::consumed(peer, slot, &consumed))
+        {
+            return Some(-(error as i64));
+        }
+    }
     if let Some(error) = fault {
         return crate::sys::user_memory::CopyError::copy_error(error);
     }

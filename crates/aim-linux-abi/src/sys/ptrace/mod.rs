@@ -60,6 +60,27 @@ static CONNS: LazyLock<Mutex<HashMap<i32, i32>>> = LazyLock::new(Default::defaul
 /// Set once this process traces: its `wait4`s may be for tracees.
 static TRACER: AtomicBool = AtomicBool::new(false);
 
+#[cfg(feature = "native-fork")]
+pub(super) use agent::IdleAgents;
+
+#[cfg(feature = "native-fork")]
+pub(super) fn can_fork(event: Option<(i32, u64)>) -> bool {
+    // All agents are between requests. Check the event again in case
+    // the tracer detached or changed options while peers were stopping.
+    let state = tracee::lock();
+    if !state.ended.is_empty() {
+        return false;
+    }
+    if state.traced.is_empty() {
+        return event.is_none();
+    }
+    state.traced.len() == 1
+        && state
+            .traced
+            .get(&(thread::gettid() as i32))
+            .is_some_and(|t| !t.trap && t.stopped.is_none() && Some((t.tracer, t.options)) == event)
+}
+
 fn request(op: u32, f: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut w = Writer::default();
     w.u32(op);
@@ -70,6 +91,11 @@ fn request(op: u32, f: impl FnOnce(&mut Writer)) -> Vec<u8> {
 /// Send a request to process `pid`'s agent and read its reply: the result
 /// and the rest of the reply. The agent answers at once.
 fn call(pid: i32, req: &[u8]) -> Result<(i64, Vec<u8>), i64> {
+    call_with_fds(pid, req, &[])
+}
+
+fn call_with_fds(pid: i32, req: &[u8], pass: &[i32]) -> Result<(i64, Vec<u8>), i64> {
+    use std::os::fd::BorrowedFd;
     let mut conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
     let fd = match conns.get(&pid) {
         Some(&fd) => fd,
@@ -79,7 +105,14 @@ fn call(pid: i32, req: &[u8]) -> Result<(i64, Vec<u8>), i64> {
             fd
         }
     };
-    let got = if agent::send(fd, req) {
+    // Only pass file table descriptors to the authenticated process agent.
+    let got = if (pass.is_empty() || agent::peer_pid(fd) == pid)
+        && agent::send(fd, req)
+        && (pass.is_empty() || {
+            // SAFETY: the connection is held by CONNS for this entire request.
+            aim_host_display::wire::send_fds(unsafe { BorrowedFd::borrow_raw(fd) }, &[0], pass)
+                .is_ok()
+        }) {
         agent::recv(fd)
     } else {
         None
@@ -93,6 +126,95 @@ fn call(pid: i32, req: &[u8]) -> Result<(i64, Vec<u8>), i64> {
     let mut r = Reader::new(&b);
     let result = r.i64();
     Ok((result, b[8.min(b.len())..].to_vec()))
+}
+
+pub(super) fn file_install(
+    pid: i32,
+    target: i32,
+    flags: i32,
+    kind: u32,
+    files: &[i32],
+) -> Result<(), crate::errno::Errno> {
+    let req = request(agent::FILE_INSTALL, |w| {
+        w.i32(target);
+        w.i32(flags);
+        w.u32(kind);
+    });
+    match call_with_fds(pid, &req, files) {
+        Ok((0, _)) => Ok(()),
+        Ok((error, _)) | Err(error) => Err(-error as i32),
+    }
+}
+
+pub(super) fn watch(pid: i32, fd: i32, wd: i32, mask: u32, vnode: i32) -> Result<(), i32> {
+    let req = request(agent::WATCH, |w| {
+        w.i32(fd);
+        w.i32(wd);
+        w.u32(mask);
+    });
+    match call_with_fds(pid, &req, &[vnode]) {
+        Ok((0, _)) => Ok(()),
+        Ok((error, _)) | Err(error) => Err(-error as i32),
+    }
+}
+
+pub(super) fn consumed(pid: i32, fd: i32, events: &[u8]) -> Result<(), i32> {
+    let req = request(agent::CONSUMED, |w| {
+        w.i32(fd);
+        w.bytes(events);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn epoll_edges(pid: i32, epfd: i32, edges: &[(i32, i16)]) -> Result<(), i32> {
+    let req = request(agent::EPOLL_EDGES, |w| {
+        w.i32(epfd);
+        w.seq(edges.iter(), |w, &(fd, filter)| {
+            w.i32(fd);
+            w.i32(filter as i32);
+        });
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn epoll_change(
+    pid: i32,
+    epfd: i32,
+    op: u64,
+    fd: i32,
+    raw: [u64; 2],
+) -> Result<(), i32> {
+    let req = request(agent::EPOLL_CHANGE, |w| {
+        w.i32(epfd);
+        w.u64(op);
+        w.i32(fd);
+        w.u64(raw[0]);
+        w.u64(raw[1]);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn pidfd(
+    pid: i32,
+    target: i32,
+    nonblock: bool,
+    file: &super::wait::PidFd,
+) -> Result<(), i32> {
+    let req = request(agent::PIDFD, |w| {
+        w.i32(target);
+        w.u32(nonblock as u32);
+        file.save(w);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn file_change(pid: i32, change: [i32; 3]) -> Result<(), crate::errno::Errno> {
+    let req = request(agent::FILE_CHANGE, |w| {
+        for v in change {
+            w.i32(v);
+        }
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
 }
 
 /// A call whose failure is its result.

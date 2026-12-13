@@ -47,9 +47,16 @@ fn contexts() -> &'static Mutex<HashMap<H, Context>> {
     CONTEXTS.get_or_init(Default::default)
 }
 
+type Channel = Mutex<Option<Link>>;
+thread_local! {
+    static THREAD_LINK: Arc<Channel> = Arc::default();
+}
+static LINKS: Mutex<Vec<std::sync::Weak<Channel>>> = Mutex::new(Vec::new());
+static CONTROL: Mutex<Option<UnixStream>> = Mutex::new(None);
+
 fn connect() -> Link {
-    static CONTROL: OnceLock<Mutex<UnixStream>> = OnceLock::new();
-    let control = CONTROL.get_or_init(|| {
+    let mut session = CONTROL.lock().unwrap();
+    let control = session.get_or_insert_with(|| {
         let mut i: DlInfo = unsafe { std::mem::zeroed() };
         assert_ne!(unsafe { dladdr(connect as *const c_void, &mut i) }, 0);
         let path = Path::new(std::ffi::OsStr::from_bytes(
@@ -63,28 +70,58 @@ fn connect() -> Link {
         let mut ack = [0];
         socket.read_exact(&mut ack).unwrap();
         assert_eq!(ack, [SESSION]);
-        Mutex::new(socket)
+        socket
     });
-    let (socket, worker) = UnixStream::pair().unwrap();
-    socket
-        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .unwrap();
-    descriptor::send(&control.lock().unwrap(), Some(worker.as_raw_fd())).unwrap();
-    Link {
+    attach(control).unwrap()
+}
+
+fn attach(control: &mut UnixStream) -> std::io::Result<Link> {
+    let (socket, worker) = UnixStream::pair()?;
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    // Keep the peer open until the daemon owns it. Sending SCM_RIGHTS
+    // alone does not tell us when the daemon has received the socket.
+    descriptor::send(control, Some(worker.as_raw_fd()))?;
+    let mut ack = [0];
+    control.read_exact(&mut ack)?;
+    if ack != [WORKER_READY] {
+        return Err(std::io::Error::other("GPU worker acknowledgement"));
+    }
+    Ok(Link {
         socket,
         queued: vec![],
         egl_error_consumed: false,
         gl_error_empty: false,
         context: None,
         pixels: None,
-    }
+    })
 }
 
 fn with_link<T>(f: impl FnOnce(&mut Link) -> T) -> T {
-    thread_local! {
-        static LINK: std::cell::RefCell<Link> = std::cell::RefCell::new(connect());
+    THREAD_LINK.with(|channel| {
+        let mut slot = channel.lock().unwrap();
+        f(slot.get_or_insert_with(|| {
+            let mut links = LINKS.lock().unwrap();
+            links.retain(|link| link.strong_count() > 0);
+            links.push(Arc::downgrade(channel));
+            connect()
+        }))
+    })
+}
+
+// Called only in a fork child, with all producers stopped. Close even
+// vanished threads' endpoints. Only the parent may submit queued draws.
+#[unsafe(no_mangle)]
+extern "C" fn aim_gpu_child_v1() {
+    for weak in LINKS.lock().unwrap().drain(..) {
+        if let Some(channel) = weak.upgrade()
+            && let Some(mut link) = channel.lock().unwrap().take()
+        {
+            link.queued.clear();
+        }
     }
-    LINK.with_borrow_mut(f)
+    CONTROL.lock().unwrap().take();
+    contexts().lock().unwrap().clear();
+    CURRENT.set(0);
 }
 
 impl Drop for Link {
@@ -315,7 +352,12 @@ extern "C" fn eglGetError() -> u32 {
     // eglGetError clears the worker thread's single error slot. Any
     // intervening command invalidates this knowledge, even after a flush.
     const EGL_SUCCESS: u32 = 0x3000;
-    with_link(|l| {
+    THREAD_LINK.with(|channel| {
+        let mut slot = channel.lock().unwrap();
+        // No command has run on this thread since startup or child reset.
+        let Some(l) = slot.as_mut() else {
+            return EGL_SUCCESS;
+        };
         if l.egl_error_consumed {
             return EGL_SUCCESS;
         }
@@ -641,4 +683,38 @@ unsafe extern "C" fn aim_gpu_platform_v1(func: u32, args: *mut c_void) -> i64 {
             _ => -22,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_must_be_acknowledged_before_use() {
+        let (mut control, mut daemon) = UnixStream::pair().unwrap();
+        daemon.write_all(&[SESSION]).unwrap();
+        assert!(attach(&mut control).is_err());
+        let mut peer = UnixStream::from(descriptor::recv(&daemon).unwrap().unwrap());
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn initial_error_query_needs_no_worker_and_consumes_real_errors_once() {
+        assert_eq!(eglGetError(), 0x3000);
+        THREAD_LINK.with(|c| assert!(c.lock().unwrap().is_none()));
+        let (mut control, mut daemon) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = UnixStream::from(descriptor::recv(&daemon).unwrap().unwrap());
+            daemon.write_all(&[WORKER_READY]).unwrap();
+            let mut op = [0];
+            peer.read_exact(&mut op).unwrap();
+            assert_eq!(op, [EGL_ERROR]);
+            peer.write_all(&0x3008u32.to_le_bytes()).unwrap();
+        });
+        THREAD_LINK.with(|c| *c.lock().unwrap() = Some(attach(&mut control).unwrap()));
+        assert_eq!(eglGetError(), 0x3008);
+        assert_eq!(eglGetError(), 0x3000);
+        THREAD_LINK.with(|c| drop(c.lock().unwrap().take()));
+        server.join().unwrap();
+    }
 }

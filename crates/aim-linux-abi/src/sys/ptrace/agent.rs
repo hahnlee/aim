@@ -44,6 +44,13 @@ pub(super) const CGROUP_POLICY: u32 = 23;
 pub(super) const SCHED: u32 = 24;
 pub(super) const CPU_TIMES: u32 = 25;
 pub(super) const UNIX_SOCKET_METADATA: u32 = 26;
+pub(super) const FILE_CHANGE: u32 = 27;
+pub(super) const FILE_INSTALL: u32 = 28;
+pub(super) const EPOLL_CHANGE: u32 = 29;
+pub(super) const WATCH: u32 = 30;
+pub(super) const CONSUMED: u32 = 31;
+pub(super) const PIDFD: u32 = 32;
+pub(super) const EPOLL_EDGES: u32 = 33;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -344,8 +351,85 @@ pub(crate) fn answer_request() {
     }
 }
 
+// A listening socket and each accepted stream have exactly one reader.
+// Only poll between requests and lock-free status waits can pause without
+// holding locks, copying partial frames or accepting a descriptor.
+#[cfg(feature = "native-fork")]
+static IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(feature = "native-fork")]
+fn change_idle(delta: i32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    while IDLE
+        .fetch_update(SeqCst, SeqCst, |n| (n >= 0).then_some(n + delta))
+        .is_err()
+    {
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+#[cfg_attr(not(feature = "native-fork"), allow(unused_variables))]
+fn readable(fd: i32) -> bool {
+    #[cfg(feature = "native-fork")]
+    if crate::sys::fork::native::enabled() {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        change_idle(1);
+        let ok = loop {
+            // SAFETY: one local descriptor, owned by this worker.
+            if unsafe { libc::poll(&mut p, 1, -1) } >= 0 {
+                break true;
+            }
+            if crate::errno::last() != crate::errno::EINTR {
+                break false;
+            }
+        };
+        change_idle(-1);
+        return ok;
+    }
+    true
+}
+
+#[cfg(feature = "native-fork")]
+pub(in crate::sys) struct IdleAgents(pub i32);
+
+#[cfg(feature = "native-fork")]
+impl IdleAgents {
+    pub(in crate::sys) fn hold(count: i32) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if count < 0 {
+            return None;
+        }
+        IDLE.compare_exchange(count, -1, SeqCst, SeqCst)
+            .ok()
+            .map(Self)
+    }
+
+    pub(in crate::sys) fn reset_child(mut self) -> Result<(), i32> {
+        self.0 = 0;
+        *lock(&LISTENING) = false;
+        lock(&super::CONNS).clear();
+        super::TRACER.store(false, std::sync::atomic::Ordering::Relaxed);
+        tracee::reset_child();
+        for fd in std::mem::take(&mut *lock(&OWN)) {
+            fdtab::close_fork_private(fd)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-fork")]
+impl Drop for IdleAgents {
+    fn drop(&mut self) {
+        IDLE.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn accept_loop(l: i32) {
-    loop {
+    while readable(l) {
         // SAFETY: accepting on our listener.
         let c = unsafe { libc::accept(l, std::ptr::null_mut(), std::ptr::null_mut()) };
         if c < 0 {
@@ -365,7 +449,7 @@ fn accept_loop(l: i32) {
     }
 }
 
-fn peer_pid(fd: i32) -> i32 {
+pub(super) fn peer_pid(fd: i32) -> i32 {
     let mut pid = 0i32;
     let mut len = 4 as libc::socklen_t;
     // SAFETY: an int option into our local.
@@ -383,11 +467,48 @@ fn peer_pid(fd: i32) -> i32 {
 
 fn connection(fd: i32) {
     let peer = peer_pid(fd);
-    while let Some(req) = recv(fd) {
+    while readable(fd)
+        && let Some(req) = recv(fd)
+    {
         let mut r = Reader::new(&req);
         let op = r.u32();
+        if op == FILE_INSTALL || op == WATCH {
+            use crate::sys::shared_files;
+            let target = r.i32();
+            let flags = r.i32();
+            let kind = r.u32();
+            if !r.ok() || shared_files::authorize(peer).is_err() {
+                break;
+            }
+            let mut files = Vec::new();
+            // SAFETY: this thread owns the accepted stream until close below.
+            let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            if !matches!(
+                aim_host_display::wire::recv(socket, &mut [0], &mut files),
+                Ok(true)
+            ) || files.is_empty()
+            {
+                break;
+            }
+            let result = if op == WATCH {
+                if files.len() != 1 {
+                    break;
+                }
+                shared_files::authorize(peer).and_then(|()| {
+                    crate::sys::inotify::install_watch(target, flags, kind, files.pop().unwrap())
+                })
+            } else {
+                shared_files::install(peer, target, flags, kind, files)
+            };
+            if !send(fd, &result.map_or_else(err, |()| reply(0, |_| {}))) {
+                break;
+            }
+            continue;
+        }
         if op == NOTIFY {
-            notify(fd, peer, r.i32());
+            let tid = r.i32();
+            drop(req);
+            notify(fd, peer, tid);
             close(fd);
             return;
         }
@@ -483,6 +604,57 @@ pub(super) fn signals_answered() {
 fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
     use crate::errno::{EINVAL, EIO, ENOENT, EPERM, ESRCH};
     match op {
+        CONSUMED => {
+            let fd = r.i32();
+            let events = r.bytes();
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            if let Err(e) = crate::sys::shared_files::authorize(peer) {
+                return err(e);
+            }
+            reply(crate::sys::inotify::consume(fd, &events), |_| {})
+        }
+        EPOLL_EDGES => {
+            let epfd = r.i32();
+            let edges = r.seq(|r| (r.i32(), r.i32() as i16));
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            if let Err(e) = crate::sys::shared_files::authorize(peer) {
+                return err(e);
+            }
+            reply(crate::sys::epoll::consume_edges(epfd, &edges), |_| {})
+        }
+        EPOLL_CHANGE => {
+            let (epfd, op, fd, raw) = (r.i32(), r.u64(), r.i32(), [r.u64(), r.u64()]);
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            if let Err(e) = crate::sys::shared_files::authorize(peer) {
+                return err(e);
+            }
+            reply(crate::sys::epoll::remote(epfd, op, fd, raw), |_| {})
+        }
+        PIDFD => {
+            let (target, nonblock) = (r.i32(), r.u32());
+            let file = crate::sys::wait::PidFd::load(r);
+            if !r.ok() || nonblock > 1 {
+                return err(EINVAL);
+            }
+            crate::sys::shared_files::install_pidfd(peer, target, nonblock != 0, file)
+                .map_or_else(err, |()| reply(0, |_| {}))
+        }
+        FILE_CHANGE => {
+            let change = [r.i32(), r.i32(), r.i32()];
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            match crate::sys::shared_files::receive(peer, change) {
+                Ok(()) => reply(0, |_| {}),
+                Err(e) => err(e),
+            }
+        }
         CGROUP_POLICY => {
             let policies = r.seq(|r| {
                 (
@@ -770,6 +942,35 @@ fn wait_status(fd: i32, peer: i32, tid: i32) -> bool {
     }
 }
 
+// Wait outside the tracee mutex so a tracer blocked in waitpid can
+// receive a clone event without leaving an inherited condvar waiter.
+#[cfg(feature = "native-fork")]
+static STATUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "native-fork")]
+unsafe extern "C" {
+    fn os_sync_wait_on_address_with_timeout(
+        addr: *mut libc::c_void,
+        value: u64,
+        size: usize,
+        flags: u32,
+        clock: u32,
+        ns: u64,
+    ) -> i32;
+    fn os_sync_wake_by_address_all(addr: *mut libc::c_void, size: usize, flags: u32) -> i32;
+}
+
+pub(super) fn status_changed() {
+    #[cfg(feature = "native-fork")]
+    if crate::sys::fork::native::enabled() {
+        STATUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: the generation is a permanent aligned 32-bit word.
+        unsafe {
+            os_sync_wake_by_address_all(STATUS.as_ptr().cast(), 4, 0);
+        }
+    }
+}
+
 /// Wake once thread `tid` has a status for `peer`. Only WAIT consumes it:
 /// an interrupted NOTIFY must leave the exit report available for retry.
 fn notify(fd: i32, peer: i32, tid: i32) {
@@ -779,6 +980,31 @@ fn notify(fd: i32, peer: i32, tid: i32) {
             Some(t) if t.tracer != peer => err(crate::errno::ESRCH),
             Some(t) if t.report.is_some() => reply(0, |_| {}),
             Some(_) => {
+                #[cfg(feature = "native-fork")]
+                if crate::sys::fork::native::enabled() {
+                    let seen = STATUS.load(std::sync::atomic::Ordering::SeqCst);
+                    drop(g);
+                    change_idle(1);
+                    // SAFETY: the generation was sampled under the state lock.
+                    // Recheck the predicate on every wake, including timeout.
+                    const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
+                    unsafe {
+                        os_sync_wait_on_address_with_timeout(
+                            STATUS.as_ptr().cast(),
+                            seen.into(),
+                            4,
+                            0,
+                            OS_CLOCK_MACH_ABSOLUTE_TIME,
+                            NOTIFY_POLL.as_nanos() as u64,
+                        );
+                    }
+                    change_idle(-1);
+                    if caller_left(fd) {
+                        return;
+                    }
+                    g = tracee::lock();
+                    continue;
+                }
                 g = tracee::wait(g, NOTIFY_POLL);
                 if caller_left(fd) {
                     return;

@@ -463,8 +463,34 @@ fn update_timeout(ts: u64, t0: i64) -> Result<(), crate::errno::Errno> {
     Ok(())
 }
 
-fn host_poll(fds: &mut [libc::pollfd], ms: i32, mask: u64) -> i64 {
-    let old = user_try!(swap_sigmask(mask));
+// Read the guest mask once. A fork carrier can interrupt the host call
+// several times without ending the guest wait.
+struct WaitMask(Option<u64>);
+
+impl WaitMask {
+    fn pending(&self) -> bool {
+        self.0.is_some() && super::thread::current().is_some_and(super::signal::interrupted)
+    }
+
+    fn finish_error(&mut self, n: i64) -> i64 {
+        if n == -(crate::errno::EINTR as i64)
+            && self.pending()
+            && let Some(old) = self.0.take()
+        {
+            super::signal::save_wait_mask(old);
+        }
+        n
+    }
+}
+
+impl Drop for WaitMask {
+    fn drop(&mut self) {
+        restore_sigmask(self.0);
+    }
+}
+
+fn host_poll(fds: &mut [libc::pollfd], ms: i32, mask: &WaitMask) -> i64 {
+    let pending = ms != 0 && mask.pending();
     // SAFETY: a pollfd array we own.
     let fuse_ready = fds.iter().any(|descriptor| {
         super::fuse_device::readiness(descriptor.fd).is_some_and(|events| {
@@ -475,15 +501,49 @@ fn host_poll(fds: &mut [libc::pollfd], ms: i32, mask: u64) -> i64 {
         libc::poll(
             fds.as_mut_ptr(),
             fds.len() as u32,
-            if fuse_ready { 0 } else { ms },
+            if fuse_ready || pending { 0 } else { ms },
         )
     };
     let err = errno::last();
-    restore_sigmask(old);
+    if n == 0 && pending && !fuse_ready {
+        return -(crate::errno::EINTR as i64);
+    }
     if n < 0 { -(err as i64) } else { n as i64 }
 }
 #[cfg(test)]
 thread_local! {pub(super) static BEFORE_WAIT:std::cell::RefCell<Option<Box<dyn FnOnce()>>>=const{std::cell::RefCell::new(None)};}
+
+#[cfg(feature = "native-fork")]
+fn start_peer_wait(
+    ms: i32,
+    pins: &[Option<super::fdtab::Pinned>],
+    pipes: &[Option<PipeEnd>],
+) -> Option<&'static super::thread::Thread> {
+    use super::fdtab::Kind;
+    if ms == 0 || !super::fork::native::enabled() {
+        return None;
+    }
+    let th = super::thread::current()?;
+    for (pin, pipe) in pins.iter().zip(pipes) {
+        if let Some(pin) = pin
+            && pipe.is_none()
+            && !matches!(
+                pin.kind(),
+                Some(
+                    Kind::Timer(_)
+                        | Kind::Event(_)
+                        | Kind::Sock(_)
+                        | Kind::Epoll(_)
+                        | Kind::Inotify(_)
+                )
+            )
+        {
+            return None;
+        }
+    }
+    th.fork_wait.start_poll();
+    Some(th)
+}
 
 pub fn ppoll(a: [u64; 6]) -> i64 {
     let (fds, nfds, ts, mask) = (a[0], a[1], a[2], a[3]);
@@ -601,6 +661,7 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
+    let mut mask = WaitMask(user_try!(swap_sigmask(mask)));
     let t0 = now_ns();
     #[cfg(test)]
     BEFORE_WAIT.with(|hook| {
@@ -634,9 +695,34 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
                 || kept(pin.as_ref(), h.fd)
                     .is_some_and(|kept| kept.events as i16 & (g.events | POLLHUP | POLLERR) != 0)
         });
-        let n = host_poll(&mut host, if invalid || errored { 0 } else { left }, mask);
+        let timeout = if invalid || errored { 0 } else { left };
+        #[cfg(feature = "native-fork")]
+        let peer = if polling.is_none()
+            && hangups.is_none()
+            && ptys.iter().all(Option::is_none)
+            && reaps.iter().all(Option::is_none)
+        {
+            start_peer_wait(timeout, &pins, &pipes)
+        } else {
+            None
+        };
+        let n = host_poll(&mut host, timeout, &mask);
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+        {
+            (guest, host, pins, pipes, ptys, reaps) = th
+                .fork_wait
+                .hold_resources(th, (guest, host, pins, pipes, ptys, reaps));
+            if n == -(crate::errno::EINTR as i64) && !super::signal::interrupted(th) {
+                for h in &mut host {
+                    h.revents = 0;
+                }
+                continue;
+            }
+        }
         if n < 0 {
-            return n;
+            return mask.finish_error(n);
         }
         if let Some(hangups) = &hangups {
             if let Err(error) = hangups.fired(&mut host) {
@@ -780,6 +866,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
+    let mut mask = WaitMask(user_try!(swap_sigmask(mask)));
     let t0 = now_ns();
     loop {
         let left = if ms < 0 {
@@ -803,9 +890,30 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
                     || write && events & (POLLOUT | POLLERR) != 0
             })
         });
-        let n = host_poll(&mut host, if unconnected { 0 } else { left }, mask);
+        let timeout = if unconnected { 0 } else { left };
+        #[cfg(feature = "native-fork")]
+        let peer = if polling.is_none() && ptys.iter().all(Option::is_none) {
+            start_peer_wait(timeout, &pins, &pipes)
+        } else {
+            None
+        };
+        let n = host_poll(&mut host, timeout, &mask);
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+        {
+            (input_sets, host, pins, pipes, ptys, guest_fds) = th
+                .fork_wait
+                .hold_resources(th, (input_sets, host, pins, pipes, ptys, guest_fds));
+            if n == -(crate::errno::EINTR as i64) && !super::signal::interrupted(th) {
+                for h in &mut host {
+                    h.revents = 0;
+                }
+                continue;
+            }
+        }
         if n < 0 {
-            return n;
+            return mask.finish_error(n);
         }
         for descriptor in &mut host {
             if let Some(events) = super::fuse_device::readiness(descriptor.fd) {

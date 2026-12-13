@@ -591,12 +591,18 @@ struct PageState {
     protection: i32,
 }
 struct Slot {
+    // Published before readers opens. A replacement in the same live slot
+    // keeps the range. Reuse after retirement still needs the pinned check.
+    base: AtomicU64,
+    end: AtomicU64,
     readers: AtomicUsize,
     mapping: AtomicPtr<Mapping>,
 }
 impl Slot {
     const fn new() -> Self {
         Self {
+            base: AtomicU64::new(0),
+            end: AtomicU64::new(0),
             readers: AtomicUsize::new(RETIRED),
             mapping: AtomicPtr::new(std::ptr::null_mut()),
         }
@@ -621,13 +627,20 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static VM_EPOCH: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static MEMBERSHIPS: Mutex<std::collections::BTreeSet<[u8; 36]>> =
     Mutex::new(std::collections::BTreeSet::new());
+// Adding mappings cannot drop a coordinator membership. Invalidate on
+// retirement or identity replacement, under the mappings lock.
+static CHECK_RETIREMENTS: AtomicBool = AtomicBool::new(false);
+
 pub fn publish_membership(
     identity: Identity,
     admission: aim_storage::verity_control::RemoteAdmission,
 ) -> io::Result<()> {
     let mut memberships = MEMBERSHIPS.lock().unwrap();
     let identity = identity.to_bytes();
-    if !tracked_identities()?.contains(&identity) {
+    if !MAPPINGS.lock().unwrap().iter().any(|registration| {
+        // SAFETY: the mappings lock pins the current registration.
+        unsafe { &*registration.mapping }.identity.to_bytes() == identity
+    }) {
         return admission.abort();
     }
     admission.published()?;
@@ -662,16 +675,29 @@ pub fn reconcile_memberships() -> io::Result<()> {
         return Ok(());
     };
     let mut memberships = MEMBERSHIPS.lock().unwrap();
-    let tracked = tracked_identities()?;
-    let removed: Vec<_> = memberships.difference(&tracked).copied().collect();
-    if removed.is_empty() {
+    check_retirements(&CHECK_RETIREMENTS, || {
+        let tracked = tracked_identities()?;
+        let removed: Vec<_> = memberships.difference(&tracked).copied().collect();
+        if !removed.is_empty() {
+            client.unmap_many(removed.iter().copied())?;
+            for identity in removed {
+                memberships.remove(&identity);
+            }
+        }
+        Ok(())
+    })
+}
+
+// Serialized by MEMBERSHIPS. Clear before the snapshot so a simultaneous
+// retirement or a failed coordinator request always schedules another pass.
+fn check_retirements(
+    pending: &AtomicBool,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if !pending.swap(false, Ordering::AcqRel) {
         return Ok(());
     }
-    client.unmap_many(removed.iter().copied())?;
-    for identity in removed {
-        memberships.remove(&identity);
-    }
-    Ok(())
+    check().inspect_err(|_| pending.store(true, Ordering::Release))
 }
 
 pub struct VmMutation(parking_lot::RwLockReadGuard<'static, ()>);
@@ -1298,6 +1324,7 @@ impl PreparedMapsGuard {
                     .mapping
                     .store(next, Ordering::Release);
                 registration.mapping = next;
+                CHECK_RETIREMENTS.store(true, Ordering::Release);
                 let pending = unsafe { &*old };
                 *pending.pending_gate.lock().unwrap() = false;
                 pending.pending.store(false, Ordering::Release);
@@ -1880,6 +1907,7 @@ impl Registration {
             std::thread::yield_now();
         }
         slot.mapping.store(std::ptr::null_mut(), Ordering::Release);
+        CHECK_RETIREMENTS.store(true, Ordering::Release);
         USED.fetch_sub(1, Ordering::Release);
         unsafe {
             drop(Box::from_raw(self.mapping));
@@ -2016,6 +2044,8 @@ fn register_inner(
             (length / PAGE) as usize
         ]),
     }));
+    REGISTRY[slot].base.store(base, Ordering::Relaxed);
+    REGISTRY[slot].end.store(base + length, Ordering::Relaxed);
     REGISTRY[slot].mapping.store(mapping, Ordering::Release);
     REGISTRY[slot].readers.store(0, Ordering::Release);
     HIGH.fetch_max(slot + 1, Ordering::Release);
@@ -2027,6 +2057,13 @@ fn register_inner(
 pub fn fault_intent(address: u64, access: Access) -> Option<FaultIntent> {
     for (index, slot) in used_slots().iter().enumerate() {
         let mut readers = slot.readers.load(Ordering::Acquire);
+        // Most user copies miss every mapping. Avoid taking a reader
+        // reference on unrelated slots and contending with their retirement.
+        if address < slot.base.load(Ordering::Relaxed)
+            || address >= slot.end.load(Ordering::Relaxed)
+        {
+            continue;
+        }
         loop {
             if readers == RETIRED || readers == RETIRED - 1 {
                 break;
@@ -2294,6 +2331,24 @@ mod tests {
         fs::{self, File},
         os::unix::fs::FileExt,
     };
+    #[test]
+    fn retirement_retries_failures_and_preserves_concurrent_changes() {
+        let pending = AtomicBool::new(false);
+        check_retirements(&pending, || panic!("unchanged mappings")).unwrap();
+        pending.store(true, Ordering::Release);
+        let error = check_retirements(&pending, || Err(io::Error::from_raw_os_error(libc::EIO)));
+        assert_eq!(error.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert!(pending.load(Ordering::Acquire));
+        check_retirements(&pending, || {
+            assert!(!pending.swap(true, Ordering::AcqRel));
+            Ok(())
+        })
+        .unwrap();
+        assert!(pending.load(Ordering::Acquire));
+        check_retirements(&pending, || Ok(())).unwrap();
+        assert!(!pending.load(Ordering::Acquire));
+    }
+
     #[test]
     fn published_failure_wakes_faults_without_restoring_unverified_access() {
         let root = std::env::temp_dir().join(format!("aim-verity-fail-{}", std::process::id()));
@@ -2669,6 +2724,16 @@ mod tests {
         assert_eq!(
             super::super::vmmap::info_at(base + PAGE * 2).unwrap().prot & 7,
             0
+        );
+        assert_eq!(
+            fault_intent(base + PAGE * 2 - 1, Access::Read)
+                .unwrap()
+                .slot,
+            registration.slot
+        );
+        assert_eq!(
+            fault_intent(base + PAGE * 2, Access::Read).unwrap().slot,
+            forced.slot
         );
         drop(forced);
         assert!(fault_intent(base + PAGE * 2, Access::Read).is_none());

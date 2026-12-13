@@ -10,10 +10,12 @@
 //! | [`INTERRUPT`] | file port | tid | status |
 //! | [`IOCTL`] | thread port | [`Ioctl`] | [`IoctlReply`] |
 //! | [`FILES`] | service port | index of the first file | status, the number of files, then each file's device, inode and size from that index on; their memory entries |
+//! | [`INHERIT`] | service port | inherited readiness socket as a fileport | status; the original file port |
 //! | [`FILE_CLASS`] | service port | actual descriptor as a fileport | status, explicitly registered capability class |
 
 use aim_binder_driver::Errno;
 
+pub const INHERIT: i32 = 0x6264_0013;
 pub const OPEN: i32 = 0x6264_0001;
 pub const FLUSH: i32 = 0x6264_0012;
 pub const THREAD: i32 = 0x6264_0002;

@@ -384,7 +384,7 @@ fn relevant(msg: &[u8]) -> bool {
 /// change and every [`WATCH_PERIOD`]. `socket` is a [`routing_socket`];
 /// without one (-1) it only looks every period.
 pub fn watch(socket: i32, mut changed: impl FnMut()) -> ! {
-    let mut buf = vec![0u8; 2048];
+    let mut buf = [0u8; 2048];
     let mut due = Instant::now();
     loop {
         let now = Instant::now();

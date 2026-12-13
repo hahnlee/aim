@@ -304,7 +304,10 @@ fn session(addr: &libc::sockaddr_un) -> (i32, i32) {
         (*c).cmsg_type = libc::SCM_RIGHTS;
         (*c).cmsg_len = libc::CMSG_LEN(len);
         libc::CMSG_DATA(c).cast::<i32>().write_unaligned(pair[1]);
-        if libc::sendmsg(ctl, &msg, 0) != 1 {
+        if libc::sendmsg(ctl, &msg, 0) != 1
+            || !transfer(ctl, &mut ack, false)
+            || ack != [WORKER_READY]
+        {
             _exit(13);
         }
         libc::close(pair[1]);

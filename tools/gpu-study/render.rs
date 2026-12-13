@@ -287,7 +287,10 @@ pub(super) fn execute(
                     if p.is_null() || n != len || offset + n > size.max(0) as usize {
                         return Err(io::Error::other("invalid mapped range"));
                     }
-                    r.0.read_exact(std::slice::from_raw_parts_mut(p.add(offset), n))?;
+                    // A client can die midway through an upload. Commit only
+                    // complete ranges to the live mapping shared by contexts.
+                    let data = r.bytes(n)?;
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), p.add(offset), n);
                 }
                 glFlushMappedBufferRange(target, offset as isize, len as isize);
             }

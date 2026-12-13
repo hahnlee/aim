@@ -236,6 +236,8 @@ fn map_anon(len: usize, prot: i32) -> *mut libc::c_void {
 /// guard, shadow stack, guard, alternate stack.
 pub struct HostStacks {
     base: u64,
+    #[cfg(feature = "native-fork")]
+    mapped_host_stack: Option<u64>,
 }
 
 /// Stacks of exited threads, reused by new ones (thread pools churn).
@@ -243,9 +245,39 @@ static SPARE_STACKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new
 const MAX_SPARE_STACKS: usize = 64;
 
 impl HostStacks {
+    /// # Safety
+    /// Only for a vanished peer after fork. The initial thread uses a
+    /// separate mapped host stack. Other host stacks belong to pthreads.
+    #[cfg(feature = "native-fork")]
+    pub(crate) unsafe fn discard_peer(self) {
+        unsafe {
+            if let Some(base) = self.mapped_host_stack {
+                libc::munmap(base as *mut _, HOST_STACK_SIZE);
+            }
+            self.recycle();
+        }
+    }
+
+    /// # Safety
+    /// The owning thread no longer uses either stack in this process.
+    unsafe fn recycle(self) {
+        unsafe {
+            let mut spare = SPARE_STACKS.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < MAX_SPARE_STACKS {
+                spare.push(self.base);
+            } else {
+                libc::munmap(self.base as *mut _, STACKS_LEN);
+            }
+        }
+    }
+
     fn map() -> Self {
         if let Some(base) = SPARE_STACKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            return HostStacks { base };
+            return HostStacks {
+                base,
+                #[cfg(feature = "native-fork")]
+                mapped_host_stack: None,
+            };
         }
         let base = map_anon(STACKS_LEN, libc::PROT_READ | libc::PROT_WRITE) as u64;
         // SAFETY: guards inside our fresh mapping.
@@ -257,7 +289,11 @@ impl HostStacks {
                 libc::PROT_NONE,
             );
         }
-        HostStacks { base }
+        HostStacks {
+            base,
+            #[cfg(feature = "native-fork")]
+            mapped_host_stack: None,
+        }
     }
 
     pub(crate) fn scs(&self) -> u64 {
@@ -316,12 +352,7 @@ pub unsafe fn unbind(st: Option<HostStacks>) {
         };
         libc::sigaltstack(&ss, std::ptr::null_mut());
         if let Some(st) = st {
-            let mut spare = SPARE_STACKS.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < MAX_SPARE_STACKS {
-                spare.push(st.base);
-            } else {
-                libc::munmap(st.base as *mut _, STACKS_LEN);
-            }
+            st.recycle();
         }
     }
 }
@@ -348,6 +379,11 @@ pub fn init_thread() -> *mut GuestContext {
     let ptr = Box::into_raw(ctx);
     // SAFETY: the context lives for the thread's lifetime.
     let st = unsafe { bind(ptr, 0) };
+    #[cfg(feature = "native-fork")]
+    let st = HostStacks {
+        mapped_host_stack: Some(stack as u64),
+        ..st
+    };
     crate::sys::register_current(ptr, st);
     ptr
 }

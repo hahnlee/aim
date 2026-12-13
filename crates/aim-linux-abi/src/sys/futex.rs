@@ -97,6 +97,15 @@ static BUCKETS: [Bucket; NBUCKETS] = [const {
     }
 }; NBUCKETS];
 
+#[cfg(feature = "native-fork")]
+pub(super) fn discard_parent_waiters() {
+    for bucket in &BUCKETS {
+        // SAFETY: the fork child is single-threaded. The links point into
+        // parent pthread stacks, which may already be unmapped.
+        unsafe { *bucket.head.get() = std::ptr::null_mut() };
+    }
+}
+
 fn bucket(addr: u64) -> &'static Bucket {
     &BUCKETS[((addr >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize % NBUCKETS]
 }
@@ -239,7 +248,11 @@ fn table_wait(
         if signal::interrupted(th) {
             break -(EINTR as i64);
         }
-        th.park.park(th.tid, deadline);
+        if pi {
+            th.park.park(th.tid, deadline);
+        } else {
+            th.park_for_fork(deadline);
+        }
     };
     if r == 0 {
         return 0;
@@ -524,6 +537,12 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
             },
             None => 0,
         };
+        #[cfg(feature = "native-fork")]
+        let peer = th.filter(|_| super::fork::native::enabled());
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
         armed.store(true, SeqCst);
         let r = if th.is_some_and(|t| t.sig.attn.load(SeqCst) != 0) {
             -libc::EINTR
@@ -540,6 +559,12 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
             }
         };
         armed.store(false, SeqCst);
+        // A fork carrier interrupts the kernel wait without consuming a
+        // futex wake. Disarm before pausing, then reuse the same deadline.
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer {
+            th.fork_wait.finish_wait(th);
+        }
         match -r {
             _ if r >= 0 => return 0,
             libc::ETIMEDOUT => {}

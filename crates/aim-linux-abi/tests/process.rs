@@ -212,6 +212,21 @@ impl Drop for NativeNamespace {
 }
 
 #[test]
+fn clone_files_propagates_changes() {
+    check("clone_replace");
+    check("clone_file_slots");
+    check("clone_poll_files");
+    check("clone_files");
+    check("clone_edges");
+    check("clone_watches");
+}
+
+#[test]
+fn process_clone_sets_tls_tids_and_pidfd() {
+    check("clone_process_options");
+}
+
+#[test]
 fn new_mount_namespace_clone_preserves_parent_view() {
     check("clone_new_mount_namespace");
 }
@@ -353,6 +368,11 @@ fn pidfd_nonblock_is_a_status_flag() {
 }
 
 #[test]
+fn host_exec_closes_kqueues_without_republishing_them() {
+    check("kqueue_host_exec");
+}
+
+#[test]
 fn kqueue_fds_keep_their_own_cloexec_across_fork() {
     check("kqueue_fd_cloexec_fork");
 }
@@ -370,6 +390,16 @@ fn a_forked_o_async_files_record_is_shared_without_lost_changes() {
 #[test]
 fn epoll_fds_survive_fork() {
     check("epoll_fork");
+}
+
+#[test]
+fn fork_keeps_posix_timers_and_pending_signals_in_parent() {
+    check("fork_posix_timer");
+}
+
+#[test]
+fn fork_shares_timerfd_deadlines_and_expirations() {
+    check("fork_timer");
 }
 
 #[test]
@@ -976,6 +1006,131 @@ fn fork_latency_with_a_large_address_space() {
 
 #[cfg(feature = "native-fork")]
 #[test]
+fn native_fork_debugger() {
+    let Some(root) = root() else { return };
+    let program = "/data/local/tmp/t_ptrace";
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ndk/t_ptrace.c");
+    let status = Command::new(ndk_clang().unwrap())
+        .args(["-O1", "-D_GNU_SOURCE", "-Wall", "-Werror", "-o"])
+        .arg(root.join(program.trim_start_matches('/')))
+        .arg(src)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for (args, events, forks) in [
+        (&["--native-fork-study", program, "--fork-events"][..], 1, 4),
+        (
+            &["--native-fork-study", program, "--trace-clone-events", "16"][..],
+            16,
+            32,
+        ),
+    ] {
+        let out = linux_run(root, args, |_| {});
+        let log = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && stdout.contains("PASS")
+                && (events != 1 || stdout.contains("ok own_files_thread"))
+                && stdout.matches("ok trace_clone_events").count() == events
+                && log.matches("[native-fork] ready pid=").count() == forks
+                && !log.contains("[native-fork] spawn"),
+            "{stdout}\n{log}"
+        );
+    }
+}
+
+#[cfg(feature = "native-fork")]
+#[test]
+fn native_fork_waiters() {
+    let Some(root) = root() else { return };
+    let out = linux_run(
+        root,
+        &["--native-fork-study", PROGRAM, "fork_waiters"],
+        |_| {},
+    );
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("ok fork_waiters")
+            && log.matches("[native-fork] ready pid=").count() == 10
+            && !log.contains("[native-fork] fallback")
+            && !log.contains("[native-fork] spawn"),
+        "{log}"
+    );
+}
+
+#[cfg(feature = "native-fork")]
+#[test]
+fn native_fork_binder_pty() {
+    use std::os::unix::net::UnixListener;
+    let Some(root) = root() else { return };
+    let namespace = NativeNamespace::new("fork-binder");
+    let dir = &namespace.directory.canonicalize().unwrap();
+    let locator = dir.join("posix-control-owner");
+    let name = format!("dev.aim.test.fork.{}", std::process::id());
+    let _server = aim_binder_host::server::Server::start(&name).unwrap();
+    let table = dir.join("by-pid");
+    let pty = aim_storage::pty_owner::transport::RunningServer::start_with_credentials(
+        &format!("{name}.pty"),
+        dir,
+        &table,
+    )
+    .unwrap();
+    pty.config.write(&dir.join("pty-control-owner")).unwrap();
+    let map = dir.join("path-map");
+    std::fs::create_dir(dir.join("dev")).unwrap();
+    std::fs::write(
+        &map,
+        format!(
+            "root\t/\t{}\nrw\t/dev\t{}/dev\n",
+            root.display(),
+            dir.display()
+        ),
+    )
+    .unwrap();
+    // Exercise the daemon launch profile without loading a graphics library.
+    let _socket = UnixListener::bind(dir.join("gpu.sock")).unwrap();
+    std::os::unix::fs::symlink("libEGL.dylib", dir.join("libGLESv2.dylib")).unwrap();
+    std::fs::File::create(dir.join("libEGL.dylib")).unwrap();
+    aim_storage::mount_namespace::Namespace::open(dir, "fork-binder")
+        .unwrap()
+        .initialize(&std::fs::read_to_string(&map).unwrap())
+        .unwrap();
+    std::fs::write(table.join("clock-change"), []).unwrap();
+    for (case, forks) in [("fork_binder_pty", 3), ("fork_watchers", 2)] {
+        let out = linux_run(
+            root,
+            &[
+                "--by-pid",
+                table.to_str().unwrap(),
+                "--posix-control",
+                locator.to_str().unwrap(),
+                "--path-map",
+                map.to_str().unwrap(),
+                "--binder",
+                &name,
+                "--gpu",
+                dir.to_str().unwrap(),
+                PROGRAM,
+                case,
+            ],
+            |_| {},
+        );
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {case}"))
+                && log.matches("[native-fork] ready pid=").count() == forks
+                && !log.contains("[native-fork] fallback"),
+            "{case}: {log}"
+        );
+    }
+    drop(pty);
+}
+
+#[cfg(feature = "native-fork")]
+#[test]
 fn native_fork_study() {
     let Some(root) = root() else { return };
     let refused = linux_run(
@@ -986,27 +1141,42 @@ fn native_fork_study() {
     assert_eq!(refused.status.code(), Some(2));
     let incomplete = linux_run(root, &["--native-fork-boot-study", PROGRAM], |_| {});
     assert_eq!(incomplete.status.code(), Some(2));
-    // A live timerfd worker rules out a single-threaded Darwin fork.
-    let fallback = linux_run(
-        root,
-        &["--native-fork-study", PROGRAM, "fork_memory"],
-        |_| {},
-    );
-    assert!(
-        fallback.status.success()
-            && String::from_utf8_lossy(&fallback.stdout).contains("ok fork_memory")
-            && !String::from_utf8_lossy(&fallback.stderr).contains("[native-fork] ready")
-    );
-
-    let joined = linux_run(root, &["--native-fork-study", PROGRAM, "fork_join"], |_| {});
-    let log = String::from_utf8_lossy(&joined.stderr);
-    assert!(
-        joined.status.success()
-            && String::from_utf8_lossy(&joined.stdout).contains("ok fork_join")
-            && log.matches("reason=guest-threads").count() == 1
-            && log.matches("[native-fork] ready pid=").count() == 1,
-        "{log}"
-    );
+    for (case, forks) in [
+        ("fork_memory", 1),
+        ("fork_during_mapping", 2),
+        ("fork_group_exit", 2),
+        ("fork_join", 4),
+        ("clone_replace", 2),
+        ("clone_file_slots", 1),
+        ("clone_poll_files", 1),
+        ("clone_files", 7),
+        ("clone_edges", 1),
+        ("epoll_fork", 1),
+        ("clone_watches", 2),
+        ("clone_process_options", 1),
+        ("clone_new_mount_namespace", 1),
+        ("fork_timer", 2),
+        ("fork_posix_timer", 4),
+        ("fork_socket_poll", 2),
+        ("fork_queue_poll", 2),
+        ("fork_masked_poll", 2),
+        ("fork_pipe_poll", 2),
+        ("fork_inotify_read", 2),
+        ("fork_inotify_select", 2),
+        ("fork_service_waits", 2),
+        ("own_files_thread", 1),
+    ] {
+        let out = linux_run(root, &["--native-fork-study", PROGRAM, case], |_| {});
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {case}"))
+                && log.matches("[native-fork] ready pid=").count() == forks
+                && !log.contains("[native-fork] fallback")
+                && !log.contains("[native-fork] failed"),
+            "{case}: {log}"
+        );
+    }
 
     for case in [
         "fork_wait",

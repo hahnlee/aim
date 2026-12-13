@@ -64,8 +64,13 @@ pub fn any() -> bool {
     !timers().is_empty()
 }
 
-/// Arm the kqueue for `id`'s deadline `next` (outside the table lock: the
-/// timer kqueue's lock is taken before this one across a fork).
+/// Linux leaves all POSIX timers in the parent, even disarmed ones.
+#[cfg(feature = "native-fork")]
+pub(super) fn reset_child() {
+    timers().clear();
+}
+
+/// Arm the kqueue for `id`'s deadline `next` outside the table lock.
 fn arm(id: i32, ident: u64, next: Deadline) {
     let Some(kq) = park::arm_event(ident, PTIMER_EXPIRY, next) else {
         return;

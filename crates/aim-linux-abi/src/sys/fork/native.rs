@@ -1,5 +1,5 @@
-//! Native guest fork. Only the calling host thread may
-//! exist at fork. Active host modules require spawn.
+//! Native guest fork. Other guest threads must acknowledge a lock-free
+//! wait. Active host modules and unknown workers require spawn.
 //! Contended std RwLocks on Darwin can trap in a dispatch semaphore
 //! after fork. Runtime reader/writer locks use parking_lot's pthreads.
 use super::{
@@ -10,7 +10,10 @@ use super::{
 use crate::{
     context::{self, GuestContext},
     errno::{self, EAGAIN, EIO},
-    sys::{cred, fdtab, park, posix_locks, procfs, ptimer, pty_owner, signal, thread, wait},
+    sys::{
+        cred, fdtab, park, posix_locks, procfs, ptimer, ptrace, pty_owner, signal, thread, uplink,
+        wait,
+    },
 };
 use std::{
     io::{Read, Write},
@@ -18,6 +21,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+use thread::fork_wait::Peers;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -45,73 +49,108 @@ fn host_threads() -> Option<i32> {
     }
 }
 
-pub(super) fn blocker(flags: u64, setup: &ChildSetup) -> Option<&'static str> {
+pub(super) struct Prepared {
+    agents: ptrace::IdleAgents,
+    peers: Peers,
+    network: uplink::Paused,
+}
+
+pub(super) fn prepare(flags: u64, setup: &ChildSetup) -> Result<Prepared, &'static str> {
     if !enabled() {
-        return Some("disabled");
-    }
-    if setup.traced.is_some() {
-        return Some("traced");
-    }
-    if setup.thread_of.is_some() {
-        return Some("own-files-thread");
+        return Err("disabled");
     }
     let flags = flags & !(super::CLONE_CHILD_SETTID | super::CLONE_CHILD_CLEARTID);
-    if flags != 17 && flags != (super::CLONE_VM | super::CLONE_VFORK | 17) {
-        return Some("flags");
+    // fork::fork has already stripped the thread-group flags for clones
+    // with a private file table.
+    let supported = if setup.thread_of.is_some() {
+        flags == 0
+    } else {
+        // The common parent path installs pidfds and writes parent_tid.
+        // The child restores its private namespace and TLS before return.
+        let process = flags
+            & !(super::CLONE_PARENT_SETTID
+                | super::CLONE_PIDFD
+                | super::CLONE_SETTLS
+                | super::CLONE_NEWNS);
+        process == 17
+            || process == (super::CLONE_VM | super::CLONE_VFORK | 17)
+            || process == super::CLONE_FILES
+            || process == (super::CLONE_FILES | 17)
+    };
+    if !supported {
+        return Err("flags");
     }
-    if crate::hostcall::used() {
-        return Some("host-module");
+    let peers = Peers::hold().ok_or("guest-threads")?;
+    if crate::hostcall::other_called() {
+        return Err("host-module");
     }
-    if thread::with_table(|t| t.len() != 1) {
-        return Some("guest-threads");
+    if pty_owner::blocks_fork() {
+        return Err("pty");
     }
-    if ptimer::any() {
-        return Some("posix-timer");
+    if crate::hostcall::gpu_called() && !aim_host_gpu::can_reset_child() {
+        return Err("gpu");
     }
-    if let Some((_, kind)) =
-        fdtab::fds_where(|k| matches!(k, fdtab::Kind::Timer(_) | fdtab::Kind::Binder(_))).first()
-    {
-        return Some(if matches!(kind, fdtab::Kind::Timer(_)) {
-            "timerfd"
-        } else {
-            "binder"
-        });
-    }
-    if pty_owner::connected() {
-        return Some("pty");
-    }
-    if aim_host_gpu::fork_state()[0] != 0 {
-        return Some("gpu");
-    }
-    let expected = 2 + park::worker_count() + crate::started_verity_client().is_some() as i32;
-    // clear_child_tid wakes the joiner before pthread_exit retires the
-    // Mach thread. Only retry surplus threads after all guest peers left.
-    let mut count = host_threads();
-    if count.is_some_and(|n| n > expected) {
-        let deadline = std::time::Instant::now() + Duration::from_millis(10);
-        while count.is_some_and(|n| n > expected) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_micros(50));
-            count = host_threads();
+    let network = uplink::Paused::hold().ok_or("uplink")?;
+    let expected = 2
+        + network.count()
+        + peers.len()
+        + park::worker_count()
+        + crate::started_verity_client().is_some() as i32;
+    // Give agents time to finish a request. Extend only while Darwin
+    // still lists a known exiting guest pthread. Both counts must match.
+    let start = std::time::Instant::now();
+    let mut check = Duration::from_millis(10);
+    let agents = loop {
+        let count = host_threads().ok_or("host-threads")?;
+        if let Some(agents) = ptrace::IdleAgents::hold(count - expected) {
+            if host_threads() == Some(count) {
+                break agents;
+            }
         }
+        let elapsed = start.elapsed();
+        if elapsed >= check {
+            if elapsed >= Duration::from_millis(100) || !thread::retiring() {
+                return Err("host-threads");
+            }
+            check = elapsed + Duration::from_millis(5);
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    };
+    if !ptrace::can_fork(setup.traced) {
+        return Err("traced");
     }
-    (count != Some(expected)).then_some("host-threads")
+    Ok(Prepared {
+        agents,
+        peers,
+        network,
+    })
 }
 
 fn io(e: std::io::Error) -> i32 {
     errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))
 }
 
-pub(super) fn fork(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i64> {
-    launch(ctx, setup).map_err(|e| -(e as i64))
+pub(super) fn fork(
+    ctx: &mut GuestContext,
+    setup: &ChildSetup,
+    prepared: Prepared,
+) -> Result<i32, i64> {
+    launch(ctx, setup, prepared).map_err(|e| -(e as i64))
 }
 
-fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
-    let mounts = crate::vfs::fork_mounts_text(false)?;
+fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Result<i32, i32> {
+    let Prepared {
+        agents,
+        peers,
+        network,
+    } = prepared;
+    let mounts = crate::vfs::fork_mounts_text(setup.new_mount_namespace)?;
     let mut w = state::Writer::default();
     procfs::fork_save(&mut w);
     signal::fork_save(&mut w);
     thread::fork_save(&mut w);
     crate::sys::cgroup::fork_save(&mut w);
+    crate::sys::epoll::save_edges(&mut w)?;
     let blob = w.into_bytes();
     let mut queues = Vec::new();
     for fd in fdtab::kqueue_fds() {
@@ -142,7 +181,12 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
             crate::sys::event::share_event(&event)?;
         }
     }
-    park::retire_idle_worker()?;
+    for (_, kind) in fdtab::fds_where(|k| matches!(k, fdtab::Kind::Timer(_))) {
+        if let fdtab::Kind::Timer(timer) = kind {
+            timer.share()?;
+        }
+    }
+    let timer = park::PausedTimer::hold()?;
     let (lease, epoch) = spawn::mapping_lease().map_err(|e| (-e) as i32)?;
     // Only this guest thread can add mappings. The lease now excludes
     // enables, so release the VM lock before joining the control worker.
@@ -167,9 +211,15 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         signal::restart_router(false);
     };
     signal::stop_router();
+    if thread::group_exiting() {
+        resume();
+        return Err(EAGAIN);
+    }
     // pthread_join can return just before Darwin retires the Mach thread.
     let deadline = std::time::Instant::now() + Duration::from_millis(5);
-    while host_threads() != Some(1) {
+    while host_threads()
+        != Some(1 + agents.0 + network.count() + peers.len() + park::worker_count())
+    {
         if std::time::Instant::now() < deadline {
             std::thread::yield_now();
             continue;
@@ -177,8 +227,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         resume();
         return Err(EAGAIN);
     }
-    // SAFETY: the signal router has joined and no other host thread
-    // remains. Defer delivery until inherited pending signals are reset.
+    // SAFETY: workers have joined or paused and peers are held. Defer delivery until inherited pending signals are reset.
     let mut old = 0;
     let all = !0;
     let err = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut old) };
@@ -188,16 +237,26 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
     }
     // Neither process may refill a pooled proc file the other inherited.
     procfs::fork_prepare();
-    // SAFETY: only the calling host thread remains after the checks above.
+    // SAFETY: every other host thread acknowledged a private wait with
+    // signals blocked and no runtime locks. The child discards its copies.
     let pid = unsafe { libc::fork() };
     let error = errno::last();
     if pid == 0 {
+        timer.discard();
+        ptimer::reset_child();
+        peers.discard();
         drop(parent);
         drop(resume);
         drop(lease);
         crate::VERITY_RUNTIME.lock().unwrap().take();
+        // SAFETY: only the caller survived, with the proxy quiescent.
+        unsafe { aim_host_gpu::reset_child() };
         posix_locks::reset_fork();
-        let result = restore(ctx, setup, &mut child, &queues, &blob, old);
+        let result = agents.reset_child().and_then(|_| {
+            restore(
+                ctx, setup, &mut child, &queues, &blob, &mounts, old, network,
+            )
+        });
         if let Err(e) = result {
             crate::diag!("[native-fork] restore {} errno={e}", std::process::id());
             let _ = child.write_all(&e.to_le_bytes());
@@ -205,13 +264,19 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
         }
         return Ok(0);
     }
+    // Register only in the parent, before peers can resume and exit.
+    let _pending = (pid > 0).then(spawn::Pending::begin);
     drop(child);
     // SAFETY: old is the valid mask saved immediately before fork.
     assert_eq!(
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) },
         0
     );
+    drop(agents);
+    drop(network);
     resume();
+    drop(timer);
+    drop(peers);
     if pid < 0 {
         return Err(error);
     }
@@ -238,13 +303,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup) -> Result<i32, i32> {
     };
     if let Err(e) = publish() {
         crate::diag!("[native-fork] publish pid={pid} errno={e}");
-        // SAFETY: this child has not been handed to the guest yet.
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0 && errno::last() == errno::EINTR {
-            }
-        }
-        cred::forget(pid);
+        spawn::reap_unpublished(pid);
         return Err(e);
     }
     crate::diag!(
@@ -260,11 +319,13 @@ fn restore(
     child: &mut UnixStream,
     queues: &[(i32, bool, i32)],
     blob: &[u8],
+    mounts: &str,
     old: libc::sigset_t,
+    network: uplink::Paused,
 ) -> Result<(), i32> {
     // Hold every missing kqueue number before opening any new files.
     for &(fd, _, _) in queues {
-        // SAFETY: the guest owned this slot before Darwin discarded its kqueue.
+        // SAFETY: this slot held a guest kqueue or a private pin.
         if unsafe { libc::dup2(child.as_raw_fd(), fd) } < 0 {
             return Err(errno::last());
         }
@@ -288,13 +349,23 @@ fn restore(
     signal::fork_restore(&mut reader);
     thread::fork_restore(&mut reader);
     crate::sys::cgroup::fork_restore(&mut reader);
+    let cleared = crate::sys::epoll::load_edges(&mut reader);
     if !reader.ok() {
         return Err(EIO);
     }
     wait::after_fork_child()?;
+    pty_owner::reconnect_child()?;
     fdtab::after_fork_child()?;
+    crate::sys::epoll::restore_edges(&cleared)?;
     for &(fd, flags, status) in queues {
-        spawn::restore_descriptor_flags(fd, flags, status)?;
+        // rebind_fork_child has already dropped the vanished peers' pins.
+        if fdtab::visible(fd) {
+            spawn::restore_descriptor_flags(fd, flags, status)?;
+        }
+    }
+    if setup.new_mount_namespace {
+        // Use the same cloned owner the parent published for admission.
+        crate::vfs::load_own_mounts(mounts)?;
     }
     posix_locks::attach_fork()?;
     crate::sys::sharedfile::reset_child();
@@ -304,7 +375,18 @@ fn restore(
     }
     crate::sys::verity_pager::restore_memberships().map_err(io)?;
     let member = crate::started_verity_client().map_or(0, |c| c.member);
+    if let Some(tp) = setup.tls {
+        context::set_guest_tp(tp);
+    }
     child_started(ctx, setup.stack, setup.set_tid, setup.clear_tid);
+    if let Some(group) = setup.thread_of {
+        crate::sys::procrec::set_tgid(group);
+    }
+    if let Some((tracer, options)) = setup.traced {
+        ptrace::born_traced(thread::main_tid(), tracer, options);
+    }
+    super::super::shared_files::child(setup.shared_files)?;
+    network.reset_child()?;
     signal::restart_router(true);
     let err = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
     if err != 0 {

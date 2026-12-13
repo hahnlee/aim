@@ -54,23 +54,26 @@ The [standalone test](../crates/aim-linux-abi/src/sys/fork/native.rs)
 requires the default `native-fork` feature and the CLI option `--native-fork-study`.
 Use only disposable standalone test roots. The option rejects boot path
 maps, external process tables, Binder and graphics configuration. The
-study covers ordinary SIGCHLD forks and vfork with one guest thread and
-no active host modules. Open timerfds and POSIX timers require spawn. An idle timer worker
-is joined and its queue retired before fork. Timed waits restart it lazily
-in each process. The runner joins the external signal router and verifies that only the
-calling host thread remains before invoking Darwin fork. Failure to reach
-that state within 5 ms returns EAGAIN.
+study covers ordinary SIGCHLD forks and vfork without active host modules.
+The timer worker pauses between batches. The parent keeps its kqueue,
+including expirations that arrive during fork. The child discards POSIX
+timer IDs and pending signals, rebuilds shared timerfd watches and starts
+a new worker on demand. After joining the external
+signal router, the runner allows 5 ms for exiting host threads to retire.
+A host thread count mismatch at this stage causes EAGAIN.
 
 The parent publishes the child's mount and identity records and waits for
 acknowledgement. The child re-establishes executable aliases, its own
 process record, main thread and signal state, rebuilds the guest kqueues
 and attaches to the POSIX lock owner. Both processes restart their signal
 routers. The integration test checks the native acknowledgements as well
-as the guest results and exercises the timerfd fallback.
+as the guest results. `fork_posix_timer` checks the parent's blocked
+periodic signal and overrun count across four forks. Each child verifies
+that the old ID is invalid and receives a signal from its own timer.
 
 ```sh
 cargo test --release --locked -p aim-linux-abi \
-  --test process -- native_fork_study --test-threads=1 --nocapture
+  --test process -- native_fork --test-threads=1 --nocapture
 ```
 
 With the same release runner and NDK guest, 4,000 mappings and 300 MiB
@@ -94,38 +97,244 @@ and spawn together, pass `--gpu DIR` to guest-init instead of
 `--gpu-daemon DIR`. The userdata template uses direct ANGLE.
 Building aim-linux-abi with `--no-default-features` removes native fork.
 
-Three disposable headless boots reached `sys.boot_completed` in 3.75–3.99 s.
-In each, system_server and Settings, Clock, Contacts and Calendar acknowledged
-the same zygote parent. All twelve app launches submitted frames.
-[MediaProvider](https://github.com/hahnlee/aim/issues/3128) faulted in
-`do_forget` in all three runs. [GMS UI](https://github.com/hahnlee/aim/issues/3129)
-aborted once.
+Five disposable headless boots reached `sys.boot_completed` in 3.781,
+4.337, 3.789, 3.705 and 3.613 s with 96, 95, 95, 93 and 95 native
+children. Five more boots sent SIGABRT to the test GMS process during
+startup. Each crash report identified the original PID and TID, with five
+native descendants per target. These runs recorded 503 native children.
+Across all ten runs the service logs showed 977 native children and no
+fallback.
 
-Service logs recorded 88, 88 and 89 native children and 13, 13 and 14
-fallbacks. Each `[native-fork] spawn` record identifies the first blocker.
-Per run, eight had live guest peers (three zygote, two vold, one artd,
-one traced_probes and one Calendar), two odsign forks held Binder files,
-and three were debuggerd's private thread and traced clones. One WebView
-fork still had host workers. The other five WebView children used fork.
+Separate probes sent SIGABRT five seconds after startup without launching
+apps. Two of ten probes switched to spawn. The pending peers were in
+`writev` buffer preparation, descriptor cleanup and guest code. With
+[range filtering and QoS donation](https://github.com/hahnlee/aim/issues/3157)
+ten more probes recorded 916 native children, no fallback and ten matching
+dumps. The samples do not isolate either change or rule out contention.
+An earlier Darwin `poll` timeout lacked a caller stack, so its descriptor
+type remains unknown.
 
-A joiner may wake before the last pthread exits. With no guest peers,
-the runtime rechecks surplus host threads for up to 10 ms before choosing
-spawn. A vfork parent waits on a private pipe until the child exits or
+BPF loading and odsign verification succeeded. Settings, Clock, Contacts
+and Calendar shared system_server's zygote and presented frames on all
+40 launches. Contacts triggered 19 instances of the
+[Dialer crash](https://github.com/hahnlee/aim/issues/1919).
+No [shutdown fault](https://github.com/hahnlee/aim/issues/3125) or
+interrupted guest fault was logged.
+
+The second ordinary boot failed the GPU log check. GMS UI presented
+223 frames and its texture upload ended early (op 76). The stop snapshot
+listed that process but the daemon did not confirm SIGKILL. Both repeat
+boots passed. A separate GMS UI upload in a crash test was cancelled
+on confirmed SIGKILL.
+The [worker test](../crates/aim-host-gpu/tests/worker.rs) reproduces a
+[truncated upload](https://github.com/hahnlee/aim/issues/3133) independently.
+A broken link releases that worker while the process can attach more.
+An interrupted mapped upload leaves the live buffer unchanged.
+
+An earlier [GMS abort](https://github.com/hahnlee/aim/issues/3139)
+traced to the [GPU client](https://github.com/hahnlee/aim/issues/3151).
+Both ends of a new worker stream saw EOF on its first `eglGetError`.
+The proxy now reads initial error state locally, and keeps the transferred
+socket until the daemon confirms receipt. Sending SIGABRT tests crash
+handling independently of that transport failure.
+Earlier runs collected complete `debuggerd -b` backtraces from Settings,
+Contacts, system_server, Play Store and GMS. Each used five native
+descendants. The crash helper also reported a [GMS unstable fault](https://github.com/hahnlee/aim/issues/659)
+with the original PID and TID after the [inotify wait fix](https://github.com/hahnlee/aim/issues/3144).
+
+Other observed failures include a [Play Store abort](https://github.com/hahnlee/aim/issues/3149),
+[a Clock abort](https://github.com/hahnlee/aim/issues/3140),
+a [boot.oat null fault](https://github.com/hahnlee/aim/issues/3135),
+a [SurfaceFlinger restart](https://github.com/hahnlee/aim/issues/3134)
+and [MediaProvider faults](https://github.com/hahnlee/aim/issues/3128).
+
+The first fatal signal or exit_group owns the process status. Peers stop
+at guest boundaries. Host _exit ends blocked calls and pure guest loops.
+If a synchronous fault with an installed, unblocked handler reaches a
+guest peer during teardown, the runner logs the fault and parks the peer
+without building a signal frame. Blocked and unhandled faults still take the
+fatal path. Fork children clear inherited exit and pending fatal state.
+`fork_group_exit` checks both normal and signal status with a live peer.
+
+For a process clone, the parent installs the pidfd and writes the parent
+TID. The child sets its own TID and thread pointer before resuming.
+`clone_process_options` checks these outputs together with `clone3` and
+waits through the pidfd. With CLONE_NEWNS the parent publishes the cloned
+namespace before the child attaches to the POSIX lock owner.
+`clone_new_mount_namespace` checks that a bind mount stays in the child.
+
+A private-files clone restores the caller's thread group after creating
+its own process record. Its next fork starts a new group. A traced clone
+can use Darwin fork when only the caller is traced, its options still
+match the event and no stops or exits are pending. The child drops copied
+tracer connections and enters the initial ptrace stop under its new TID.
+`native_fork_debugger` checks the private file table, /proc membership,
+parent PID, clear-TID wake and repeated PTRACE_EVENT_CLONE delivery.
+For debuggerd's snapshot clones, see [shared file tables](#shared-file-tables).
+
+Inherited EGL display recipes survive nested forks and require a fresh
+host on exec. If the only active module is the daemon GPU client, both
+library names resolve to the same proxy and it exports `aim_gpu_child_v1`,
+the child discards all copied worker channels, queued commands, readback
+mappings, contexts and the session socket. It recreates displays on demand.
+Direct Metal calls and other active modules still require spawn.
+The [GPU test](../crates/aim-host-gpu/tests/fork.rs) checks a pixel before
+fork, in the child and again in the parent.
+
+The child recovers the Binder file port by presenting its inherited
+readiness socket to the daemon. The daemon checks both kernel socket
+identities against the live open file. The PTY client reconnects to
+the namespace owner and imports each inherited description through its
+carrier. Duplicates share the restored description. The process test
+`native_fork_binder_pty` exercises both devices across repeated forks,
+including a worker forking while the leader waits for Binder work.
+
+The caller asks [guest peers](https://github.com/hahnlee/aim/issues/3131)
+to pause at supported waits or on syscall return. The Rust trampoline
+also checks before dispatch so a peer can pause before [contending for
+VM locks](https://github.com/hahnlee/aim/issues/3152). `fork_during_mapping`
+exercises both a private-table clone and a fork with four background
+threads changing anonymous mappings and mapping a file across close.
+The child repeats both operations.
+Samples during a GMS pause showed mapping changes rebuilding the full
+verity identity set while other threads waited for the VM epoch and
+descriptor registration. Publication now checks the relevant identity.
+Reconciliation scans the set after a retirement or identity replacement.
+Concurrent retirements and failed coordinator requests leave a scan pending.
+The fork lease still takes the full snapshot. User copies skip unrelated
+verity ranges before incrementing reader counts and recheck the range
+after pinning a possible match.
+
+After 250 µs the caller requests a temporary Darwin QoS override at its
+own priority for outstanding peers. Each override ends before a retry
+or fork. The caller samples remaining threads with Mach thread_get_state. A PC in the guest range
+prompts a host signal so a tight loop can pause without making a syscall.
+The handler checks the interrupted PC, trampoline region and host state
+again. Only an explicit acknowledgement counts. The caller rechecks
+membership after the pause because a peer could have started another
+thread. All attempts share a 50 ms limit. If Mach reports every
+outstanding peer as runnable after 5 ms, the caller sleeps between
+checks and resamples every 5 ms. A single runnable sample previously
+allowed a full 50 ms wait. One GMS test timed out with a single pending
+peer and recorded a fallback decision without a completed spawn or dump.
+A blocked host call may need a paused peer. In that case the caller
+drops all partial claims and lets peers run for 1 ms,
+doubling that interval on each retry. A changed wait or thread table
+also requires a fresh snapshot. No acknowledgement survives a retry.
+On a final timeout, diagnostics sample the PC and up to six host return
+addresses per pending peer. Symbol lookup waits until peers resume.
+`partial_claims_release_peers_needed_by_a_host_call` requires two releases
+before the blocked worker can acknowledge.
+The [request bit](https://github.com/hahnlee/aim/issues/3143) is separate
+from the wait kind. Entering a wait preserves a pending request.
+Cancellation leaves an active wait wakeable. Once the host call returns,
+the peer clears the kind before acknowledging.
+The caller retries outstanding poll and pipe wakeups within the same
+deadline in case the first signal arrived before the blocking call.
+Private futex waits, signal waits and sleeps disarm deadlines before
+acknowledging. A shared futex waiter disarms its signal callback before
+pausing and rechecks the word and deadline after a carrier interrupt.
+Binder drops its pin and retries an interrupted ioctl if no guest signal
+is pending. Pipe, inotify, timerfd and eventfd reads, accept, simple
+epoll waits and [poll or select](https://github.com/hahnlee/aim/issues/3145)
+on pipes, sockets, eventfds, timerfds and
+[epoll or inotify descriptors](https://github.com/hahnlee/aim/issues/3155)
+can retain resources for the parent.
+The child reserves the missing kqueue slots, including private aliases,
+until it drops the vanished readers' pins.
+Interrupted waits recheck signals and deadlines. For
+[masked waits](https://github.com/hahnlee/aim/issues/3156), ppoll and
+pselect keep the temporary mask across retries. `fork_masked_poll`
+checks EINTR, the mask during the handler and restoration on sigreturn.
+The child drops its copies of resources, thread contexts and stack-backed
+futex links without releasing the parent's TIDs.
+`fork_join` requires native fork during a pure guest
+loop, a sched_yield loop, a blocking pipe read and after join. The parent
+keeps its pipe, edge-triggered epoll and signal waits. `fork_socket_poll`
+and `fork_pipe_poll` check a parent waking on a child write. The socket
+test also blocks in a [stream read](https://github.com/hahnlee/aim/issues/3154).
+An untimed scalar Unix or Internet stream reader pauses after returning
+from host I/O, keeping its pinned description. It retries only EINTR
+without a pending guest signal. A configured receive timeout still
+precludes this pause to avoid extending the original deadline.
+`fork_queue_poll` requires a single parent edge after a private-table
+clone and a fork while polling an epoll descriptor. `fork_inotify_read`
+and `fork_inotify_select` exercise both launches with a watch. The second
+child verifies the watch, closes its copy and modifies the file to wake
+the parent.
+[`fork_service_waits`](https://github.com/hahnlee/aim/issues/3146) exercises
+a shared futex, timerfd and eventfd reads and accept together. After
+a private-table clone, a second child wakes all four parent threads.
+`fork_waiters` checks five nice-19 futex waiters and two threads in nanosleep
+and sigsuspend across a private-table clone and nine native forks, including
+one with a disarmed POSIX timer. The waiters keep their priority and only
+the final directed signals may interrupt the sleepers.
+
+A [spawn-only artd run](https://github.com/hahnlee/aim/issues/3137)
+failed while publishing FD 27 with EBADF. A subprocess regression test
+reproduced that error by publishing a new slot after the parent pinned
+the descriptors for spawn. The parent now captures the guest slots once
+and uses them for the transfer list, kqueue placeholders, typed state,
+asynchronous I/O registrations, visibility and flags. A later publication
+stays in the parent. The service log alone cannot identify the producer
+of FD 27.
+
+[Shutdown](https://github.com/hahnlee/aim/issues/3062) retires the PID
+namespace before services stop. Both paths check the live init identity
+against the admitted controller before creating a child. A retired
+namespace returns ENOMEM (pid_namespaces(7)). The child still authenticates
+the owner independently if shutdown races with creation. Three spawn-only
+controls completed boot without an init lookup or FD publication failure.
+One child failed to acknowledge restoration during shutdown.
+
+A [shared timerfd](https://github.com/hahnlee/aim/issues/3130) stores its
+deadline, interval, readiness and cancellation state under a record lock
+in an unlinked file. Each process watches writes on its timer kqueue.
+`fork_timer` verifies that a child can move the deadline and exit before
+a parent poll wakes, and that only one process consumes the expiration.
+
+A joiner may wake before the last pthread exits. After 10 ms of mismatched
+counts, the caller checks whether any of the last 32 departing threads
+still exist by kernel ID. Only a confirmed exit in progress extends the
+wait, with a 100 ms limit. A missing ID never authorizes fork. The host
+count must match twice with the agents frozen for the second check.
+Matching counts require no delay.
+
+A vfork parent waits on a private pipe until the child exits or
 successfully replaces its image. In-place exec releases the writer at
 the descriptor commit. All three dmesgd vfork calls used Darwin fork.
 
-Eligibility depends on live state. Multiple guest threads, active host
-modules, a cached PTY owner, open Binder or timer descriptors, POSIX
-timers, tracing and unexpected host workers keep the spawn path.
-The native path joins the timer, signal and verity workers and checks
-that only the caller remains. Verity pauses between transactions. The
-parent retains its authenticated channel and hands the mapping lease to
+The runner logs `[native-fork] fallback` with the reason and flags
+before attempting spawn. A completed spawn records the child PID.
+Fork errors record the path and errno. A missing completion by itself
+does not prove native execution (see [#3139](https://github.com/hahnlee/aim/issues/3139)).
+
+Eligibility depends on live state. Unacknowledged guest peers, a locally
+launched PTY holder, unsupported trace states and unexpected host workers
+keep the spawn path. The native path joins the signal and verity workers
+and checks the host thread count against the caller, paused peers, the
+paused timer and network workers and idle process agents. Agents pause in poll between
+requests or in a lock-free wait for a trace status change. The child closes inherited control sockets
+and starts listening on demand under its own PID. Verity pauses between transactions. The parent retains its
+authenticated channel and hands the mapping lease to
 the child's new registration before releasing the child. The child
 reconnects Binder, discards inherited Mach names for shared property
 files, reattaches to the lock owner and restores cgroup membership.
 The signal router handles process-agent requests because dispatch
-sources do not survive fork. The namespace watcher relays clock changes
-to absolute realtime timers. Runtime reader/writer locks use pthreads.
+sources do not survive fork. The [clock and link watchers](https://github.com/hahnlee/aim/issues/3148)
+survive nested forks in `fork_watchers`. The namespace clock relay shares
+the timer kqueue. The child registers its own vnode filter. A routing
+watcher can pause between refreshes. The child closes the inherited
+routing socket and starts a watcher with a separate socket.
+
+Darwin discards kqueues on host exec even after clearing FD_CLOEXEC.
+[`kqueue_host_exec`](https://github.com/hahnlee/aim/issues/3147) checks
+that close-on-exec epoll, inotify and pidfd aliases survive failed exec
+and close on successful exec. They stay out of the inherited descriptor
+inventory and the delayed close receipt. [Queues without FD_CLOEXEC](https://github.com/hahnlee/aim/issues/3150)
+still need restoration across a host relaunch.
+
+Runtime reader/writer locks use pthreads.
 A [system_server sample](https://github.com/hahnlee/aim/issues/3127)
 showed the thread table trapping in dispatch semaphore wait and signal
 after fork while cgroup policy lookup raced thread creation.
@@ -242,13 +451,15 @@ The design is the one Cygwin uses on Windows. The parent spawns a fresh
    that file as its own. The child of a traced thread whose options
    report the clone (PTRACE_EVENT_FORK, _VFORK or _CLONE) starts traced
    and stops before its first instruction (`sys/ptrace/`).
-5. **Handover.** A host thread of the parent serves the port. The child
-   sends its reply port and receives the memory entries and the blob in one
-   message. If the child dies first, a no-senders notification ends the
-   wait. `fork` returns once the child has restored the copied task state
-   and acknowledged that it is ready to resume. A parent that exits, execs
-   or dies of a signal waits for its other handovers (`wait_handovers`),
-   since those children cannot start without it.
+5. **Handover.** The calling thread serves the port. The child sends
+   its reply port and receives the memory entries and the blob in one
+   message. The parent waits for restoration and sends the final
+   acknowledgement before returning a PID. If the child dies before
+   requesting state or before confirming readiness, a no-senders
+   notification wakes the caller. It reaps the child and returns an error.
+   Spawn registers the handover before creating the child. Native fork
+   registers it in the parent before resuming peers. Orderly exit waits
+   for registered handovers. SIGKILL can still remove the parent at any time.
 6. **The child** maps every entry at its address. Only the heap window is
    mapped over; any other collision is an error. Code is mapped without
    execute permission and made executable after, as `mmap` and `mprotect`
@@ -273,7 +484,9 @@ The design is the one Cygwin uses on Windows. The parent spawns a fresh
 
 The spawned process is the parent's Darwin child, so `waitpid`, `waitid`,
 pidfds, SIGCHLD, the process group and the session behave as for any
-child. umask and rlimits come with `posix_spawn`.
+child. Darwin passes the umask and host resource limits through
+`posix_spawn`. The guest identity carries Linux resource limits, including
+RLIMIT_NOFILE.
 
 `vfork` takes the same path. The parent waits on a close-on-exec pipe
 whose write end the child holds until it execs or exits. A thread with
@@ -282,7 +495,94 @@ of its parent's in `/proc/<pid>/task` (the parent's process record lists
 it), and its own children's parent is the parent's process, as
 crash_dump checks with `getppid` (its record names that thread group).
 So is `clone(CLONE_FILES)` without CLONE_VM (debuggerd's snapshot of the
-crashing process), whose file table is a copy (#595).
+crashing process).
+
+## Shared file tables
+
+With CLONE_FILES and separate address spaces, the Darwin processes start
+with matching guest slots. Each holds a membership record lock on a private
+unlinked file. A second lock serializes changes. Process agents check the
+sender PID against both locks before applying changes. An ordinary fork
+drops the membership file. In-place exec detaches before resetting the
+image. Host exec holds the transaction through the descriptor snapshot
+and releases both locks on success. Exit releases them automatically.
+
+The `clone_files` guest test exercises both Darwin fork and spawn. It
+checks close, dup3, descriptor flags, close_range, nested clone and
+unshare. It also sends a new pipe and a regular file over SCM_RIGHTS,
+checking pipe data and the shared read offset. It verifies isolation on
+private fork and both kinds of exec. An active POSIX timer forces the
+host relaunch case. Standalone descendants retain the same runtime for
+[exec receipts](https://github.com/hahnlee/aim/issues/3136).
+
+The caller's RLIMIT_NOFILE applies to a new slot. A member with a lower
+limit can still receive it, and lowering a limit preserves existing slots.
+For dup3, each member checks an occupied target before replacement. For a
+vacant target the agents use F_DUPFD and unwind provisional aliases if any
+member refuses the slot. `clone_replace` checks both cases across different
+limits, including offsets, close-on-exec flags and a private fork at limit
+zero. Open and accept check capacity before creating or truncating a file
+or accepting a connection. [Concurrent allocation](https://github.com/hahnlee/aim/issues/3141)
+can still take the last slot between that check and publication.
+
+For eventfd and timerfd, the transfer includes the private socket peer
+and lock file. Each process watches the same timer state. The test races
+16 counter allocations per process, reads the other process's counters,
+checks semaphore mode and consumes a timer after its creator exits.
+It also checks a new memfd, Unix sockets, socketpair and accept4.
+
+Open and accept wait outside the table lock. If a peer has already
+allocated the same host slot, the publisher moves its open description
+to another slot and retries without repeating the operation. Dup and
+F_DUPFD use the peer's own source descriptor to preserve local queue
+state. The `clone_file_slots` test races 72 opens, accepts and duplicates,
+checks flags, offsets and socket data, then connects from a sibling
+while accept waits. It also receives a regular file and a pipe via guest
+SCM_RIGHTS. The receiver publishes only whole descriptors that fit,
+writes the final slot numbers into the control message and reports
+MSG_CTRUNC for the remainder. A failed copyout rolls back peer installs.
+
+Each pidfd carries its target PID and start time. Peers rebuild their
+own exit and reap watches. For signalfd they share the mask file and
+wake readers on mask changes, keeping separate pending signals and
+readiness sockets. `clone_poll_files` exercises CLONE_PIDFD, pidfd_open,
+flag changes, signal delivery, a mask change during poll and child exit.
+
+Darwin kqueues stay local. Each process creates its own epoll or
+inotify queue at the shared descriptor number. Agents relay epoll
+control operations and disable one-shot interests after delivery. Shared
+waiters poll without the table lock, then take it before a nonblocking
+kevent read. The winner sends the delivered edge-triggered filters to
+each peer. Its agent drains matching notifications and rearms unrelated
+filters retrieved in the same batch.
+
+Both ordinary fork and CLONE_FILES compare current readiness with pending
+filters before rebuilding the queue. Native fork snapshots after peers
+pause. Spawn snapshots under the descriptor lifecycle guard. The child
+consumes notifications that rebuilding would replay for previously
+reported levels. `epoll_fork` checks a consumed edge beside a pending
+one through a duplicate, then drains and rewrites the first pipe.
+With [private file tables](https://github.com/hahnlee/aim/issues/3153),
+later waits and interest changes still use separate queues. A slot generation
+invalidates stale interests on close or replacement. Even a no-op kevent
+change can [requeue an edge](https://github.com/hahnlee/aim/issues/3142),
+so duplicate ADD checks the generation without touching the queue.
+`clone_edges` checks inheritance, duplicate ADD, slot reuse, two pipes
+with maxevents one, explicit rearm and competing waiters on an immediate
+and a delayed write.
+
+Inotify passes the watched vnode by SCM_RIGHTS. Readers compare whole
+records before removing matching events from a peer. A blocking read
+releases the table lock before sleeping. `clone_watches` checks a child's
+registrations, the parent's one-shot delivery and rearm, changes to the
+inotify mask, and consumption of IN_MODIFY and IN_IGNORED across processes.
+
+[#595](https://github.com/hahnlee/aim/issues/595) remains open. A new
+edge on the same filter during peer delivery may coalesce with the old
+one. Directory events can coalesce differently between queues. An agent
+failure after admission of an occupied slot can still interrupt replacement
+across members. The guest SCM_RIGHTS check covers a file and a pipe. It
+does not establish support for all device types.
 
 ## What a child does not get
 

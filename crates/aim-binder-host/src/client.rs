@@ -129,6 +129,16 @@ fn identity(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
     (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
 }
 
+/// Discard a peer's idle reservation pool before its pthread disappears
+/// from the fork child. The next Binder read replenishes it.
+pub fn release_placeholders() {
+    THREAD.with(|slot| {
+        if let Some(thread) = slot.borrow_mut().as_mut() {
+            thread.reserved.close();
+        }
+    });
+}
+
 /// Darwin fork copies the descriptor table but not the Mach port namespace.
 /// Do not release names that could already belong to the child.
 pub fn after_native_fork() {
@@ -505,6 +515,21 @@ impl Client {
                 return Ok(out);
             }
         }
+    }
+
+    /// Recover the file send right from the guest end of its socket after fork.
+    pub fn inherit(&self, fd: i32) -> Result<Port, Errno> {
+        let port = mach::fd_to_port(fd).ok_or(errno::EBADF)?;
+        let msg = Msg {
+            id: wire::INHERIT,
+            ports: vec![(port, mach::COPY_SEND)],
+            data: Vec::new(),
+        };
+        let result = with_thread(|t| call(t, self.service, &msg));
+        mach::release_send(port);
+        let reply = result??;
+        status(&reply)?;
+        reply.ports.first().copied().ok_or(wire::EPROTO)
     }
 
     /// `open("/dev/binder")`. Returns the file and the guest fd.

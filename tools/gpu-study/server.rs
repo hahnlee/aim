@@ -389,7 +389,7 @@ impl Input {
         Ok(b)
     }
 }
-fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::Result<()> {
+fn serve(mut out: UnixStream, op: &mut [u8; 1], session: &Mutex<Session>) -> io::Result<()> {
     let mut r = Input(BufReader::new(out.try_clone()?));
     let mut worker = Worker {
         session,
@@ -966,20 +966,94 @@ fn serve(mut out: UnixStream, mut op: [u8; 1], session: &Mutex<Session>) -> io::
                 _ => render::execute(op[0], &mut r, &mut out, session)?,
             }
         }
-        if r.0.read(&mut op)? == 0 {
+        if r.0.read(op)? == 0 {
             break;
         }
         drop(in_flight);
     }
     Ok(())
 }
+// Arm before acknowledging SESSION, while the client is waiting. The
+// watch follows this process across PID reuse. EOF alone proves nothing.
+struct ClientExit {
+    queue: OwnedFd,
+    killed: Mutex<bool>,
+}
+
+impl ClientExit {
+    fn watch(pid: libc::pid_t) -> io::Result<Self> {
+        // SAFETY: the new queue is private and the change lives through kevent.
+        unsafe {
+            let fd = libc::kqueue();
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let queue = OwnedFd::from_raw_fd(fd);
+            let event = libc::kevent {
+                ident: pid as usize,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT | libc::NOTE_EXITSTATUS,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            if libc::kevent(fd, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                queue,
+                killed: Mutex::new(false),
+            })
+        }
+    }
+
+    fn cancelled(&self, kind: io::ErrorKind) -> io::Result<bool> {
+        if !matches!(
+            kind,
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+        ) {
+            return Ok(false);
+        }
+        let mut killed = self.killed.lock().unwrap();
+        if !*killed {
+            // Socket teardown can precede NOTE_EXIT. Only wait on a broken link.
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            };
+            // SAFETY: one initialized output slot on the session's live queue.
+            unsafe {
+                let mut event: libc::kevent = std::mem::zeroed();
+                let n = libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut event,
+                    1,
+                    &timeout,
+                );
+                if n < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                *killed = n == 1
+                    && event.flags & libc::EV_ERROR == 0
+                    && event.fflags & libc::NOTE_EXITSTATUS != 0
+                    && libc::WTERMSIG(event.data as i32) == libc::SIGKILL;
+            }
+        }
+        Ok(*killed)
+    }
+}
+
 // The control socket is a process capability. Each attached socket has its
 // own ordered stream, so a blocking GL wait never stalls a sibling thread.
 fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
     let session = Mutex::new(Session::default());
     if first != [SESSION] {
         // The native process-start control uses a single preconnected stream.
-        return serve(control, first, &session);
+        return serve(control, &mut [first[0]], &session);
     }
     let mut pid: libc::pid_t = 0;
     let mut size = size_of_val(&pid) as libc::socklen_t;
@@ -996,32 +1070,56 @@ fn process(mut control: UnixStream, first: [u8; 1]) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
+    let exit = ClientExit::watch(pid);
     control.set_read_timeout(None)?;
     control.write_all(&[SESSION])?;
     thread::scope(|scope| {
         let mut workers = Vec::new();
         while let Some(fd) = descriptor::receive(&control, true)? {
             let mut socket = UnixStream::from(fd);
+            control.write_all(&[WORKER_READY])?;
             let session = &session;
+            let exit = &exit;
             workers.push(scope.spawn(move || {
                 let mut op = [0];
-                if socket.read(&mut op)? == 0 {
-                    return Ok(());
+                let result = match socket.read(&mut op) {
+                    Ok(0) => return,
+                    Ok(_) => serve(socket, &mut op, session),
+                    Err(e) => Err(e),
+                };
+                // A damaged worker must not take down the control channel
+                // or discard presentation counts from healthy siblings.
+                if let Err(e) = result {
+                    let status = match exit {
+                        Ok(watch) => watch.cancelled(e.kind()),
+                        Err(err) => Err(io::Error::other(err.to_string())),
+                    };
+                    match status {
+                        Ok(true) => eprintln!(
+                            "GPU worker cancelled: pid={pid} SIGKILL op={} error={e}",
+                            op[0]
+                        ),
+                        Ok(false) => {
+                            eprintln!("GPU session failed: pid={pid} op={} error={e}", op[0])
+                        }
+                        Err(err) => eprintln!(
+                            "GPU session failed: pid={pid} op={} error={e} exit watch={err}",
+                            op[0]
+                        ),
+                    }
                 }
-                serve(socket, op, session)
-                    .map_err(|e| io::Error::new(e.kind(), format!("pid={pid}: {e}")))
             }));
             let mut i = 0;
             while i < workers.len() {
                 if workers[i].is_finished() {
-                    workers.swap_remove(i).join().unwrap()?;
+                    workers.swap_remove(i).join().unwrap();
                 } else {
                     i += 1;
                 }
             }
         }
         for worker in workers {
-            worker.join().unwrap()?;
+            worker.join().unwrap();
         }
         let presents = session.lock().unwrap().presents;
         if presents != 0 {

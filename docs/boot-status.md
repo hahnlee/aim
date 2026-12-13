@@ -21,11 +21,17 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 Standard boots use [native fork](fork.md#android-zygote-study) for eligible
 zygote children and [a GPU daemon](../tools/gpu-study/README.md) for GLES.
-Three disposable boots reached completion in 3.75–3.99 s with 13–14 spawn
-fallbacks each. Settings, Clock, Contacts and Calendar submitted frames
-in each. Runtime locks avoid [dispatch traps](https://github.com/hahnlee/aim/issues/3127).
-[MediaProvider](https://github.com/hahnlee/aim/issues/3128) faulted in all
-three runs and [GMS UI](https://github.com/hahnlee/aim/issues/3129) aborted once.
+Five serial boots reached `sys.boot_completed` in 3.613–4.337 s
+(median 3.781 s). Including five GMS SIGABRT tests, 977 children used
+native fork with no recorded fallback. All 40 app launches presented
+frames and all five crash reports identified the target thread.
+One [GMS UI upload](https://github.com/hahnlee/aim/issues/3133) failed
+the GPU log check. [Peer timeouts](https://github.com/hahnlee/aim/issues/3157)
+still trigger spawn.
+Ordinary fork preserves [consumed epoll edges](https://github.com/hahnlee/aim/issues/3153)
+at creation. [Shared event delivery limits](fork.md#shared-file-tables) remain.
+Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
+
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles
 client-side multi-draw indices and transfers over 64 MiB. Its build checks
 922 proxy exports, 7 Android paths and 6 non-Metal entries.

@@ -86,6 +86,9 @@ static OWN: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
 pub(super) fn restore_native_record(reader: &mut super::fork_state::Reader) -> Result<(), i32> {
     let old = OWN.load(Acquire);
     MAPPED[1].store(0, Relaxed);
+    // A process forked by a private-files thread starts a new group.
+    // Do not update the still-mapped parent record.
+    TGID.store(0, Relaxed);
     super::procfs::fork_restore(reader);
     if OWN.load(Acquire) == old || MAPPED[1].load(Relaxed) == 0 {
         return Err(crate::errno::EIO);

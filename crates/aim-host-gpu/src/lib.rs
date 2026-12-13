@@ -10,9 +10,9 @@
 //!
 //! The guest's `EGLDisplay`s are handles of [`display`]: ANGLE's display,
 //! and with it the process's Metal device, is created on first use in the
-//! process that uses it. A guest fork child is a fresh process that takes
-//! the handles over ([`fork_state`]) and loads ANGLE again when the guest
-//! first calls it.
+//! renderer. A spawned child loads the driver on demand ([`fork_state`]).
+//! A native fork child keeps the proxy code and starts a new session
+//! on first use ([`reset_child`]).
 //!
 //! Platform functions are not plain forwards: [`FN_INIT`] loads ANGLE,
 //! [`FN_IMPORT_BUFFER`] turns a mapped graphics buffer into an `EGLImage`
@@ -51,6 +51,9 @@ pub static MODULE: HostModule = HostModule {
 // A renderer proxy may own platform operations as well as GL entry points.
 // Fences cross this boundary as owned host fds, before guest adoption.
 type Platform = unsafe extern "C" fn(u32, *mut c_void) -> i64;
+type ChildReset = unsafe extern "C" fn();
+static CHILD_RESET: OnceLock<ChildReset> = OnceLock::new();
+static LOCAL_PLATFORM: AtomicBool = AtomicBool::new(false);
 static PLATFORM: OnceLock<Platform> = OnceLock::new();
 
 // A platform proxy owns the EGL autorelease pool in its renderer. Even
@@ -268,10 +271,31 @@ fn dlopen(dir: &Path, name: &str) -> *mut c_void {
 /// is initialized, so the first forwarded call loads it here.
 static RELOAD: AtomicBool = AtomicBool::new(false);
 
-/// The state a guest fork child takes over: whether ANGLE is loaded, and
+/// Resolved functions belong to this process. An inherited display recipe
+/// alone does not load a host driver.
+fn driver_loaded() -> bool {
+    RESOLVED.iter().any(|f| f.load(Ordering::Relaxed) != 0)
+}
+
+/// Only the daemon client can discard all inherited renderer endpoints.
+pub fn can_reset_child() -> bool {
+    CHILD_RESET.get().is_some() && !LOCAL_PLATFORM.load(Ordering::Relaxed)
+}
+
+/// # Safety
+/// Call only in a fork child whose parent quiesced every GPU user.
+pub unsafe fn reset_child() {
+    if let Some(reset) = CHILD_RESET.get() {
+        // SAFETY: the proxy has no concurrent producers in the child.
+        unsafe { reset() };
+        display::restore_fork_state(&display::fork_state());
+    }
+}
+
+/// The state a guest fork child takes over: whether ANGLE is needed, and
 /// the display handles.
 pub fn fork_state() -> Vec<u8> {
-    let loaded = RESOLVED.iter().any(|f| f.load(Ordering::Relaxed) != 0);
+    let loaded = RELOAD.load(Ordering::Relaxed) || driver_loaded();
     let mut v = vec![loaded as u8];
     v.extend(display::fork_state());
     v
@@ -299,6 +323,14 @@ fn load() -> Result<(), i64> {
         let platform = unsafe { libc::dlsym(egl, c"aim_gpu_platform_v1".as_ptr()) };
         if !platform.is_null() {
             let _ = PLATFORM.set(unsafe { std::mem::transmute::<*mut c_void, Platform>(platform) });
+        }
+        if !platform.is_null() && egl == gles {
+            // SAFETY: optional proxy ABI, both sonames use this library.
+            let reset = unsafe { libc::dlsym(egl, c"aim_gpu_child_v1".as_ptr()) };
+            if !reset.is_null() {
+                let _ = CHILD_RESET
+                    .set(unsafe { std::mem::transmute::<*mut c_void, ChildReset>(reset) });
+            }
         }
         for (e, slot) in table::ENTRIES.iter().zip(&RESOLVED) {
             let lib = if e.lib == Lib::Egl { egl } else { gles };
@@ -405,6 +437,12 @@ unsafe fn call(func: u32, args: u64, len: u64) -> i64 {
             // SAFETY: validate each block before passing it to the provider.
             return unsafe { platform_call(*platform, func, args, len) }.unwrap_or_else(|e| e);
         }
+    }
+    if matches!(
+        func,
+        FN_IMPORT_FD | FN_IMPORT_BUFFER | FN_PRESENT | FN_FENCE | FN_WAIT
+    ) {
+        LOCAL_PLATFORM.store(true, Ordering::Relaxed);
     }
     // SAFETY (all arms): the registry passes the guest's argument block.
     match func {

@@ -83,6 +83,8 @@ pub struct Thread {
     ctx: *mut GuestContext,
     pub sig: ThreadSignals,
     pub park: Parker,
+    #[cfg(feature = "native-fork")]
+    pub(super) fork_wait: fork_wait::Wait,
     clear_child_tid: AtomicU64,
     robust_list: AtomicU64,
     /// `comm`, as PR_SET_NAME sets it.
@@ -114,6 +116,8 @@ impl Thread {
             ctx,
             sig: ThreadSignals::new(mask),
             park: Parker::default(),
+            #[cfg(feature = "native-fork")]
+            fork_wait: fork_wait::Wait::default(),
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
             name: Mutex::new([0; 16]),
@@ -133,6 +137,17 @@ impl Thread {
         }
     }
 
+    /// Use only at waits with no runtime locks or resources to transfer.
+    /// The parent rechecks the original deadline and signal state on resume.
+    pub(super) fn park_for_fork(&self, deadline: Option<super::clock::Deadline>) {
+        #[cfg(feature = "native-fork")]
+        if super::fork::native::enabled() {
+            self.fork_wait.park(self, deadline);
+            return;
+        }
+        self.park.park(self.tid, deadline);
+    }
+
     /// Raise a host signal on this thread. The caller holds the table lock,
     /// so the host thread cannot finish exiting meanwhile.
     pub fn raise_host_locked(&self, sig: i32) {
@@ -144,7 +159,11 @@ impl Thread {
     }
 
     pub fn accepts_signals(&self) -> bool {
-        !self.exiting.load(SeqCst) && !group_exiting()
+        !self.retiring() && !group_exiting()
+    }
+
+    pub(super) fn retiring(&self) -> bool {
+        self.exiting.load(SeqCst)
     }
 
     pub fn begin_exit(&self) {
@@ -156,22 +175,80 @@ impl Thread {
 /// pthread_kill, so an exclusive lock let a signal flood starve the
 /// target's own lookups (sched_getscheduler) for good (#219).
 static THREADS: LazyLock<RwLock<HashMap<i32, Arc<Thread>>>> = LazyLock::new(Default::default);
+#[cfg(feature = "native-fork")]
+// A joiner can wake before pthread_exit finishes. Remember a bounded
+// batch of host IDs only to decide whether to wait longer. Missing an
+// older ID can cause spawn but never authorizes fork.
+static RETIRED: Mutex<[u64; 32]> = Mutex::new([0; 32]);
+
+#[cfg(feature = "native-fork")]
+pub(super) fn retiring() -> bool {
+    let ids = *RETIRED.lock().unwrap();
+    ids.into_iter().any(still_running)
+}
+
+#[cfg(feature = "native-fork")]
+fn still_running(host: u64) -> bool {
+    host != 0 && super::procfs::host_thread_info(pid(), host).is_some()
+}
+
+#[cfg(all(test, feature = "native-fork"))]
+#[test]
+fn retiring_threads_are_identified_by_kernel_id() {
+    // SAFETY: this pthread is still running.
+    let id = host_id(unsafe { libc::pthread_self() } as usize);
+    assert!(still_running(id));
+    assert!(!still_running(0));
+}
+
 // Transferred under the thread table's write lock, before a joiner wakes.
 static EXITED_CPU: Mutex<(u64, u64)> = Mutex::new((0, 0));
 /// The main thread's exit code once it has called `exit` (the process
 /// exits with it when the last thread does), else -1.
 static LEADER_EXIT: AtomicI32 = AtomicI32::new(-1);
-static GROUP_EXIT: AtomicBool = AtomicBool::new(false);
+// The host pthread finishing the process, possibly the signal router.
+static GROUP_EXIT: AtomicUsize = AtomicUsize::new(0);
 
 pub fn group_exiting() -> bool {
-    GROUP_EXIT.load(SeqCst)
+    GROUP_EXIT.load(SeqCst) != 0
 }
 
-/// Whether this call began the group exit (`SIGNAL_GROUP_EXIT`).
-pub fn begin_group_exit() -> bool {
-    // exit_group(2) ends the whole group; signal(7) handlers must not enter
-    // guest state while process teardown is in progress.
-    !GROUP_EXIT.swap(true, SeqCst)
+pub(super) fn exiting_peer() -> bool {
+    let owner = GROUP_EXIT.load(SeqCst);
+    // SAFETY: the current pthread remains live throughout teardown.
+    owner != 0 && owner != unsafe { libc::pthread_self() } as usize
+}
+
+pub(super) fn await_group_exit() -> ! {
+    loop {
+        // SAFETY: only the exit owner completes teardown and reports status.
+        unsafe { libc::pause() };
+    }
+}
+
+/// The first fatal signal or exit_group owns the final status.
+pub fn begin_group_exit() {
+    // SAFETY: the owner remains live until process death.
+    let owner = unsafe { libc::pthread_self() } as usize;
+    if GROUP_EXIT
+        .compare_exchange(0, owner, SeqCst, SeqCst)
+        .is_err()
+    {
+        await_group_exit();
+    }
+    // A fatal host fault can interrupt a table writer. Never wait for
+    // that lock here. Request a stop at the next guest boundary. Sending
+    // a carrier to every peer can race synchronous faults in _sigtramp.
+    // The final host _exit also stops pure guest loops and blocked calls.
+    if let Some(table) = THREADS.try_read() {
+        for th in table.values() {
+            let p = th.pthread.load(SeqCst);
+            if p == owner || th.exiting.load(SeqCst) {
+                continue;
+            }
+            th.sig.attn.store(1, SeqCst);
+        }
+    }
 }
 
 pub fn with_table<R>(f: impl FnOnce(&HashMap<i32, Arc<Thread>>) -> R) -> R {
@@ -305,6 +382,22 @@ pub(super) fn process_cpu_times() -> Option<(u64, u64)> {
     })
 }
 
+// The table lock pins the pthread while its Mach port is in use.
+fn host_running(port: libc::mach_port_t) -> Option<bool> {
+    // SAFETY: THREAD_BASIC_INFO into a local of its size.
+    unsafe {
+        let mut info: libc::thread_basic_info = std::mem::zeroed();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        let kr = libc::thread_info(
+            port,
+            libc::THREAD_BASIC_INFO as u32,
+            (&mut info as *mut libc::thread_basic_info).cast(),
+            &mut count,
+        );
+        (kr == 0).then_some(info.run_state == libc::TH_STATE_RUNNING)
+    }
+}
+
 /// Call `f` with the Mach port of every other guest thread that is
 /// running (on a core or waiting for one), under the table lock, so none
 /// can finish exiting meanwhile. A thread whose state cannot be read
@@ -316,21 +409,9 @@ pub fn each_running_other(mut f: impl FnMut(libc::mach_port_t)) {
             if p == 0 || is_current(th) {
                 continue;
             }
-            // SAFETY: the pthread is alive while it is in the table (whose
-            // lock is held); THREAD_BASIC_INFO into a local of its size.
-            let (port, running) = unsafe {
-                let port = libc::pthread_mach_thread_np(p as libc::pthread_t);
-                let mut info: libc::thread_basic_info = std::mem::zeroed();
-                let mut count = libc::THREAD_BASIC_INFO_COUNT;
-                let kr = libc::thread_info(
-                    port,
-                    libc::THREAD_BASIC_INFO as u32,
-                    (&mut info as *mut libc::thread_basic_info).cast(),
-                    &mut count,
-                );
-                (port, kr != 0 || info.run_state == libc::TH_STATE_RUNNING)
-            };
-            if running {
+            // SAFETY: the table lock pins the pthread.
+            let port = unsafe { libc::pthread_mach_thread_np(p as libc::pthread_t) };
+            if host_running(port).unwrap_or(true) {
                 f(port);
             }
         }
@@ -497,9 +578,32 @@ pub fn register_current(ctx: *mut GuestContext, stacks: HostStacks) {
 }
 
 #[cfg(feature = "native-fork")]
+pub(super) mod fork_wait;
+
+#[cfg(feature = "native-fork")]
 pub(super) fn rebind_fork_child(ctx: &mut GuestContext) {
     let stacks = current().unwrap().stacks.lock().unwrap().take().unwrap();
-    with_table_mut(|t| t.clear());
+    with_table_mut(|table| {
+        if table.len() > 1 {
+            super::futex::discard_parent_waiters();
+            for th in table.values().filter(|th| th.ctx != ctx) {
+                // SAFETY: each peer's context came from Box::into_raw
+                // in init_thread or clone, and its pthread
+                // did not survive fork. Never run guest exit actions here.
+                unsafe {
+                    drop(Arc::from_raw((*th.ctx).thread));
+                    drop(Box::from_raw(th.ctx));
+                    if let Some(stacks) = th.stacks.lock().unwrap().take() {
+                        stacks.discard_peer();
+                    }
+                }
+            }
+        }
+        table.clear();
+    });
+    *EXITED_CPU.lock().unwrap() = (0, 0);
+    LEADER_EXIT.store(-1, SeqCst);
+    GROUP_EXIT.store(0, SeqCst);
     // SAFETY: register_current stored one strong reference for this
     // context. No other host thread survived the fork.
     unsafe {
@@ -572,6 +676,9 @@ fn spawn(ctx: &GuestContext, flags: u64, newsp: u64, ptid: u64, tls: u64, ctid: 
     }
     let inherited_nice = super::cred::thread_nice(parent.tid);
     let th = with_table_mut(|t| {
+        if group_exiting() {
+            return Err(EAGAIN);
+        }
         let reservation = alloc_tid(t)?;
         let tid = reservation.tid;
         let th = Arc::new(Thread::new(
@@ -700,6 +807,10 @@ extern "C" fn thread_start(arg: *mut libc::c_void) -> *mut libc::c_void {
         std::process::abort();
     }
     drop(boot);
+    // A clone admitted before group exit may only now have a pthread.
+    if group_exiting() {
+        await_group_exit();
+    }
     // SAFETY: the context holds the child's registers.
     unsafe { context::resume(ctx) }
 }
@@ -732,6 +843,12 @@ pub fn exit(a: [u64; 6]) -> ! {
         exited.1 += system;
         super::procrec::gone(th.tid);
         t.remove(&th.tid);
+        #[cfg(feature = "native-fork")]
+        if super::fork::native::enabled() {
+            let mut ids = RETIRED.lock().unwrap();
+            ids.rotate_right(1);
+            ids[0] = host_id(th.pthread.load(SeqCst));
+        }
         super::cred::forget_nice(th.tid);
         t.len()
     });

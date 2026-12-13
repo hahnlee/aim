@@ -302,6 +302,7 @@ pub const IMPORT_FD: u8 = 95;
 pub const VALIDATION: u8 = 96;
 pub const LABEL_OBJECT: u8 = 97;
 pub const COPY_EVENT: u8 = 98;
+pub const WORKER_READY: u8 = 99;
 #[allow(non_camel_case_types)]
 pub type devices = usize;
 #[allow(non_camel_case_types)]

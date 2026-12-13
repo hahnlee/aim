@@ -1,6 +1,6 @@
 //! fork and vfork: `clone` without CLONE_VM, and CLONE_VFORK.
 //!
-//! With the renderer daemon, eligible single-threaded callers use Darwin
+//! With the renderer daemon, eligible callers use Darwin
 //! fork. Otherwise a fresh linux-run takes over a copy-on-write snapshot
 //! of guest memory and runtime state ([`spawn`], [`state`], docs/fork.md).
 //! Direct Metal needs spawn for access to XPC shader compilation.
@@ -11,10 +11,8 @@
 //! child execs or exits, which is all POSIX lets a vfork child do. The
 //! wait is a close-on-exec pipe the child holds.
 //!
-//! CLONE_FILES without CLONE_VM (debuggerd's snapshot process, a double
-//! clone that execs nothing) is a fork too: Darwin processes cannot share
-//! a file table, so the child's is a copy, and what either side opens or
-//! closes afterwards stays its own (#595).
+//! CLONE_FILES without CLONE_VM uses a process and synchronizes guest
+//! descriptor changes through the process agents (shared_files, #595).
 
 #[cfg(feature = "native-fork")]
 pub(crate) mod native;
@@ -50,7 +48,7 @@ const CLONE_NEWNET: u64 = 0x4000_0000;
 const CLONE_NEWTIME: u64 = 0x80;
 
 /// Sharing a process cannot do with another Darwin process, and namespaces
-/// (answered unsupported, ADR 0012). CLONE_FILES is copied (see above).
+/// (answered unsupported, ADR 0012).
 const UNSUPPORTED: u64 = CLONE_FS
     | CLONE_SIGHAND
     | CLONE_THREAD
@@ -227,6 +225,14 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
     let Some(runtime) = super::exec::launch_args() else {
         return -(libc::ENOEXEC as i64);
     };
+    if let Err(error) = super::posix_locks::check_fork_namespace() {
+        return -(error as i64);
+    }
+    let share_files = r.flags & CLONE_FILES != 0;
+    let files = match super::shared_files::begin(share_files) {
+        Ok(files) => files,
+        Err(e) => return -(e as i64),
+    };
     let vfork = r.flags & CLONE_VFORK != 0;
     let mut done = [-1i32; 2];
     // SAFETY: plain pipe creation; both ends close on exec.
@@ -239,6 +245,7 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
     }
     let traced = super::ptrace::clone_event(r.flags);
     let setup = spawn::ChildSetup {
+        shared_files: files.as_ref().filter(|_| share_files).map(|f| f.fd()),
         stack: r.stack,
         new_mount_namespace: r.flags & CLONE_NEWNS != 0,
         tls: (r.flags & CLONE_SETTLS != 0).then_some(r.tls),
@@ -258,18 +265,38 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
         thread_of: own_files_thread.then(|| unsafe { libc::getpid() }),
     };
     #[cfg(feature = "native-fork")]
-    let blocker = native::blocker(r.flags, &setup);
-    #[cfg(feature = "native-fork")]
-    let result = match blocker {
-        None => native::fork(ctx, &setup),
-        Some(_) => spawn::fork(ctx, &setup, runtime),
+    let (result, blocker) = match native::prepare(r.flags, &setup) {
+        Ok(prepared) => (native::fork(ctx, &setup, prepared), None),
+        Err(reason) => {
+            // A signal or a failed handover can interrupt spawn before
+            // there is a child PID to report.
+            if native::enabled() {
+                crate::diag!(
+                    "[native-fork] fallback parent={} reason={reason} flags={:#x}",
+                    std::process::id(),
+                    r.flags
+                );
+            }
+            (spawn::fork(ctx, &setup, runtime), Some(reason))
+        }
     };
     #[cfg(not(feature = "native-fork"))]
     let result = spawn::fork(ctx, &setup, runtime);
+    drop(files);
     let pid = match result {
         Ok(0) => return 0,
         Ok(pid) => pid,
         Err(e) => {
+            #[cfg(feature = "native-fork")]
+            if native::enabled() {
+                let path = if blocker.is_some() { "spawn" } else { "native" };
+                crate::diag!(
+                    "[native-fork] failed parent={} path={path} flags={:#x} errno={}",
+                    std::process::id(),
+                    r.flags,
+                    -e
+                );
+            }
             for fd in done.into_iter().filter(|&fd| fd >= 0) {
                 // SAFETY: our pipe.
                 unsafe { libc::close(fd) };
