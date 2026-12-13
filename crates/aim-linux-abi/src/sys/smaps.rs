@@ -158,8 +158,12 @@ fn account(u: &Usage, kind: Kind, private_map: bool, host_file: bool, referenced
 
 /// The resident pages of `[start, end)` of this process that `mincore`
 /// finds referenced (by this process or another).
-fn referenced(start: u64, end: u64) -> u64 {
-    let mut vec = vec![0 as libc::c_char; ((end - start) / PAGE) as usize];
+fn referenced(start: u64, end: u64, scratch: &mut Vec<libc::c_char>) -> u64 {
+    let pages = ((end - start) / PAGE) as usize;
+    if scratch.len() < pages {
+        scratch.resize(pages, 0);
+    }
+    let vec = &mut scratch[..pages];
     // SAFETY: one byte per page of the range into `vec`.
     let r = unsafe { libc::mincore(start as *const _, (end - start) as usize, vec.as_mut_ptr()) };
     // A range unmapped since the walk has no pages.
@@ -182,10 +186,10 @@ fn kind(v: &Vma) -> Kind {
     }
 }
 
-fn stats(v: &Vma) -> Stats {
+fn stats(v: &Vma, scratch: &mut Vec<libc::c_char>) -> Stats {
     let u = &v.region.usage;
     let referenced = if u.resident > 0 {
-        referenced(v.region.start, v.region.end)
+        referenced(v.region.start, v.region.end, scratch)
     } else {
         0
     };
@@ -200,6 +204,12 @@ fn stats(v: &Vma) -> Stats {
 
 /// One line of sizes: the label, then kB right-aligned to column 24.
 fn put(out: &mut String, label: &str, bytes: u64) {
+    // Most counters are zero. The labels are ASCII and end before column 24.
+    if bytes >> 10 == 0 {
+        out.push_str(label);
+        out.push_str(&"                       0 kB\n"[label.len()..]);
+        return;
+    }
     let pad = (label.len() + 1).max(16);
     let _ = writeln!(out, "{label:<pad$}{:>w$} kB", bytes >> 10, w = 24 - pad);
 }
@@ -239,7 +249,7 @@ fn put_stats(out: &mut String, s: &Stats, rollup: bool) {
 
 /// `show_smap_vma_flags`: the two-letter names of the mapping's `VM_*`
 /// flags in their bits' order.
-fn vm_flags(v: &Vma) -> String {
+fn put_vm_flags(out: &mut String, v: &Vma) {
     let (prot, max, shared) = (v.region.prot, v.region.usage.max_prot, v.region.shared);
     let flags = [
         ("rd", prot & 1 != 0),
@@ -253,40 +263,41 @@ fn vm_flags(v: &Vma) -> String {
         ("gd", v.name == "[stack]"),
         ("lo", v.region.usage.wired),
     ];
-    let mut out = String::from("VmFlags: ");
+    out.push_str("VmFlags: ");
     for (name, _) in flags.iter().filter(|(_, set)| *set) {
         out.push_str(name);
         out.push(' ');
     }
     out.push('\n');
-    out
 }
 
 /// This process's `smaps`, or with `rollup` its `smaps_rollup`.
 pub(super) fn smaps(rollup: bool) -> String {
     let vmas = procfs::vmas();
-    let all: Vec<Stats> = vmas.iter().map(stats).collect();
+    let mut scratch = Vec::new();
+    let all: Vec<Stats> = vmas.iter().map(|v| stats(v, &mut scratch)).collect();
     if rollup {
         let lo = vmas.first().map_or(0, |v| v.region.start);
         let hi = vmas.last().map_or(0, |v| v.region.end);
         format_rollup(lo, hi, &all)
     } else {
-        vmas.iter()
-            .zip(&all)
-            .map(|(v, s)| format_vma(v, s))
-            .collect()
+        // Each mapping has 22 size lines of 28 bytes plus its header and flags.
+        let mut out = String::with_capacity(vmas.len() * 768);
+        for (v, s) in vmas.iter().zip(&all) {
+            put_vma(&mut out, v, s);
+        }
+        out
     }
 }
 
-fn format_vma(v: &Vma, s: &Stats) -> String {
-    let mut out = v.line.clone();
-    put(&mut out, "Size:", v.region.end - v.region.start);
-    put(&mut out, "KernelPageSize:", PAGE);
-    put(&mut out, "MMUPageSize:", PAGE);
-    put_stats(&mut out, s, false);
-    let _ = writeln!(out, "THPeligible:    {:>8}", 0);
-    out.push_str(&vm_flags(v));
-    out
+fn put_vma(out: &mut String, v: &Vma, s: &Stats) {
+    out.push_str(&v.line);
+    put(out, "Size:", v.region.end - v.region.start);
+    put(out, "KernelPageSize:", PAGE);
+    put(out, "MMUPageSize:", PAGE);
+    put_stats(out, s, false);
+    out.push_str("THPeligible:           0\n");
+    put_vm_flags(out, v);
 }
 
 /// `show_smaps_rollup`: a header from the first mapping's start to the last
@@ -422,6 +433,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn zero_kilobytes_keep_the_same_columns_as_larger_counts() {
+        let mut text = String::new();
+        for label in ["Pss:", "Pss_Shmem:", "Private_Hugetlb:"] {
+            for bytes in [0, 1023, 1024, 123456789 << 10] {
+                let pad = (label.len() + 1).max(16);
+                let expected = format!("{label:<pad$}{:>w$} kB\n", bytes >> 10, w = 24 - pad);
+                text.clear();
+                put(&mut text, label, bytes);
+                assert_eq!(text, expected);
+            }
+        }
+    }
+
     /// proc(5)'s layout: the `maps` line, the sizes in kB right-aligned to
     /// column 24, THPeligible, then VmFlags with a space after each.
     #[test]
@@ -432,7 +457,8 @@ mod tests {
         };
         let v = vma(0x7000_0000, 4, 3, false, "[stack]", u);
         let s = account(&u, kind(&v), true, false, 1);
-        let text = format_vma(&v, &s);
+        let mut text = String::new();
+        put_vma(&mut text, &v, &s);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],

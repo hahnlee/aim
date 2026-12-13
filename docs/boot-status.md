@@ -8,10 +8,11 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
-is built on macOS. [Property file opens](boot-status/timeline.md#property-file-opens)
-used 14% less cumulative CPU in one diagnostic pair. Repeat boot times
-varied, with three of six pairs faster. Settings, Clock, Contacts, Files and
-Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
+is built on macOS. [Full smaps reads](boot-status/timeline.md#memory-reports)
+used 8% less CPU in standalone tests. Median repeat boot time was
+2.435 vs 2.420 s. One candidate boot logged a
+[GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+Settings, Clock, Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).

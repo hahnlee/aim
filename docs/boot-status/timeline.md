@@ -328,6 +328,32 @@ at 2,460.6 vs 2,439.5 ms. Three pairs were faster. All twelve verified
 BPF, odsign and native SystemServer fork. A separate boot rendered all
 five apps with 82 native forks and no fallback.
 
+## Memory reports
+
+One diagnostic boot per binary against 5cbe90286 recorded one
+`/proc/<pid>/smaps` open before boot completion. It used 52.25 vs
+46.10 ms of thread CPU. Walking the mappings took 14.21 vs 14.05 ms,
+accounting for pages 30.19 vs 29.90 ms, and formatting 7.40 vs 1.66 ms.
+Each report now reuses a buffer for `mincore` results and writes each
+mapping directly into the output string. Counts are recomputed per read
+of a newly opened file.
+
+Standalone guests split 1,024 pages into alternating read-only and
+read-write mappings, touching every other page. After a warm-up per
+guest and five measured reads per file, median process CPU across 12
+alternating pairs fell from 11.14 to 10.25 ms for a full `smaps` read,
+lower in every pair. The rollup took 10.00 vs 10.02 ms and `maps`
+1.55 vs 1.56 ms, each lower in five pairs.
+
+After one warm-up per binary, six alternating pairs of uninstrumented
+boots from clones of the same stopped guest measured median completion
+at 2.435 vs 2.420 s. Five pairs were faster. This difference exceeds the
+single measured CPU saving and cannot be attributed entirely to smaps.
+All twelve verified BPF, odsign and native SystemServer fork. One
+candidate and no controls logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+A separate candidate boot rendered all five apps with 82 native forks
+and no fallback.
+
 ## Descriptor links
 
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`
