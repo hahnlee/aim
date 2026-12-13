@@ -608,24 +608,42 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
             reply(crate::sys::inotify::consume(fd, &events), |_| {})
         }
         EPOLL_EDGES => {
+            let group = r.u64();
             let epfd = r.i32();
-            let edges = r.seq(|r| (r.i32(), r.i32() as i16));
+            let edges = r.seq(|r| ((r.i32(), r.u64()), r.i32(), r.i32() as i16));
             if !r.ok() {
                 return err(EINVAL);
             }
-            if let Err(e) = crate::sys::shared_files::authorize(peer) {
-                return err(e);
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, epfd) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            // A process without the watched file has no local knote to drain.
+            let edges = edges
+                .into_iter()
+                .filter_map(|(key, fd, filter)| {
+                    crate::sys::epoll::peer_target(group, fd, key).map(|fd| (fd, filter))
+                })
+                .collect::<Vec<_>>();
+            if edges.is_empty() {
+                return reply(0, |_| {});
             }
             reply(crate::sys::epoll::consume_edges(epfd, &edges), |_| {})
         }
         EPOLL_CHANGE => {
+            let key = (r.i32(), r.u64());
+            let group = r.u64();
             let (epfd, op, fd, raw) = (r.i32(), r.u64(), r.i32(), [r.u64(), r.u64()]);
             if !r.ok() {
                 return err(EINVAL);
             }
-            if let Err(e) = crate::sys::shared_files::authorize(peer) {
-                return err(e);
-            }
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, epfd) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            let Some(fd) = crate::sys::epoll::peer_target(group, fd, key) else {
+                return reply(0, |_| {});
+            };
             reply(crate::sys::epoll::remote(epfd, op, fd, raw), |_| {})
         }
         PIDFD => {

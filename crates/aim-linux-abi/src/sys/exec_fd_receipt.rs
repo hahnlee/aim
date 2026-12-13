@@ -285,11 +285,12 @@ fn save_queues(slots: &[i32]) -> Result<(Vec<u8>, Vec<i32>), Errno> {
     });
     epoll::save_edges_for(&mut w, |fd| slots.contains(&fd))?;
     fdtab::save_kinds(&mut w, slots);
-    let private: Vec<_> = w
+    let mut private: Vec<_> = w
         .take_private()?
         .iter()
         .map(|owner| owner.target())
         .collect();
+    private.extend(epoll::group_files(slots));
     w.seq(private.iter(), |w, &fd| w.i32(fd));
     Ok((w.into_bytes(), private))
 }

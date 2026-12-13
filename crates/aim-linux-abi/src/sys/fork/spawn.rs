@@ -768,7 +768,9 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
         return Err(-(EAGAIN as i64));
     }
     let port = new_port()?;
-    let spawned = spawn(exe, runtime, &files, &transfers, port, setup.shared_files);
+    let mut inherited = crate::sys::epoll::group_files(&files.slots);
+    inherited.extend(setup.shared_files);
+    let spawned = spawn(exe, runtime, &files, &transfers, port, &inherited);
     // Its reclaim would wait for the epoch this thread holds.
     debug_assert!(!fdtab::reclaim_pending());
     drop(fd_guard);
@@ -946,7 +948,7 @@ fn spawn(
     files: &fdtab::ForkFiles,
     private_fds: &[(i32, i32)],
     port: Port,
-    inherited: Option<i32>,
+    inherited: &[i32],
 ) -> Result<i32, i64> {
     let kqueues = reservation_text(&files.queues, &files.flags, private_fds, inherited)?;
     let mut argv: Vec<*const libc::c_char> = vec![exe.as_ptr()];
@@ -959,7 +961,7 @@ fn reservation_text(
     kqueues: &[i32],
     fds: &[(i32, bool, i32)],
     transfers: &[(i32, i32)],
-    inherited: Option<i32>,
+    inherited: &[i32],
 ) -> Result<CString, i64> {
     // Only format numbers here. spawn_program_suspended validates the
     // transfers under the fd lifecycle lock before installing file actions.
@@ -979,7 +981,7 @@ fn reservation_text(
         .iter()
         .filter(|(_, target)| !guest.contains(target))
         .map(|(_, target)| target.to_string())
-        .chain(inherited.map(|fd| fd.to_string()))
+        .chain(inherited.iter().map(i32::to_string))
         .collect::<Vec<_>>()
         .join(",");
     CString::new(format!("{queues};{relocations};{private}"))
@@ -992,7 +994,7 @@ fn spawn_program(
     transfers: &[(i32, i32)],
     port: Port,
 ) -> Result<i32, i64> {
-    spawn_program_suspended(exe, argv, transfers, port, false, None)
+    spawn_program_suspended(exe, argv, transfers, port, false, &[])
 }
 fn spawn_program_suspended(
     exe: &CString,
@@ -1000,17 +1002,17 @@ fn spawn_program_suspended(
     transfers: &[(i32, i32)],
     port: Port,
     suspended: bool,
-    inherited: Option<i32>,
+    inherited: &[i32],
 ) -> Result<i32, i64> {
     validate_transfers(transfers)?;
-    if let Some(fd) = inherited
-        && (!(3..10240).contains(&fd)
+    if inherited.iter().any(|&fd| {
+        !(3..10240).contains(&fd)
             || !fdtab::is_hidden(fd)
             || fdtab::visible(fd)
             || transfers
                 .iter()
-                .any(|&(source, target)| source == fd || target == fd))
-    {
+                .any(|&(source, target)| source == fd || target == fd)
+    }) {
         return Err(-(crate::errno::EBADF as i64));
     }
     struct Setup {
@@ -1067,7 +1069,7 @@ fn spawn_program_suspended(
         ))?;
         // Closing even a temporary duplicate releases the parent's
         // process-scoped record locks on the shared file table.
-        if let Some(fd) = inherited {
+        for &fd in inherited {
             checked(posix_spawn_file_actions_addinherit_np(
                 &mut setup.actions,
                 fd,
@@ -1147,7 +1149,7 @@ mod namespace_receipt_tests {
         let mut argv = args.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
         argv.push(std::ptr::null());
         let port = new_port().unwrap();
-        let pid = spawn_program_suspended(&exe, &argv, &[], port, true, None).unwrap();
+        let pid = spawn_program_suspended(&exe, &argv, &[], port, true, &[]).unwrap();
         let process = aim_storage::process_namespace::ProcessIdentity::running(pid).unwrap();
         aim_storage::process_namespace::register_mount_namespace(
             std::path::Path::new(&fields[0]),
@@ -1883,7 +1885,7 @@ mod tests {
     fn reservation_keeps_transfer_order_and_excludes_guest_targets() {
         let fds = [(7, false, 0), (11000, true, 0), (4, true, 0)];
         let transfers = [(8, 11000), (9, 6), (10, 7), (11, 12000), (12, 3)];
-        let text = reservation_text(&[4], &fds, &transfers, None).unwrap();
+        let text = reservation_text(&[4], &fds, &transfers, &[]).unwrap();
         assert_eq!(text.to_bytes(), b"4;8:11000,11:12000;6,12000,3");
     }
 
@@ -2324,7 +2326,7 @@ mod fd_owner_tests {
         {
             transfers.push((owner.source().as_raw_fd(), owner.target()));
         }
-        let reservation = reservation_text(&files.queues, &files.flags, &transfers, None).unwrap();
+        let reservation = reservation_text(&files.queues, &files.flags, &transfers, &[]).unwrap();
         drop(guard);
         let blob = directory.join("state");
         File::create(&blob)
@@ -2470,7 +2472,7 @@ mod fd_owner_tests {
                 .iter()
                 .map(|owner| (owner.source().as_raw_fd(), owner.target()))
                 .collect::<Vec<_>>();
-            let spec = reservation_text(&[], &[], &transfers, None).unwrap();
+            let spec = reservation_text(&[], &[], &transfers, &[]).unwrap();
             let completion =
                 std::env::temp_dir().join(format!("aim-vfork-owner-{}-{mode}", std::process::id()));
             let marker = format!(

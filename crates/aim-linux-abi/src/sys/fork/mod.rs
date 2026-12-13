@@ -232,6 +232,10 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
         Ok(files) => files,
         Err(e) => return -(e as i64),
     };
+    let queues = match super::epoll::fork_groups(!share_files) {
+        Ok(queues) => queues,
+        Err(error) => return -(error as i64),
+    };
     let vfork = r.flags & CLONE_VFORK != 0;
     let mut done = [-1i32; 2];
     // SAFETY: plain pipe creation; both ends close on exec.
@@ -278,6 +282,7 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
             (spawn::fork(ctx, &setup, runtime), Some(reason))
         }
     };
+    drop(queues);
     drop(files);
     let pid = match result {
         Ok(0) => return 0,

@@ -594,10 +594,22 @@ pause. Spawn snapshots under the descriptor lifecycle guard. The child
 consumes notifications that rebuilding would replay for previously
 reported levels. `epoll_fork` checks a consumed edge beside a pending
 one through a duplicate, then drains and rewrites the first pipe.
+
 With [private file tables](https://github.com/hahnlee/aim/issues/3153),
-later waits and interest changes still use separate queues. A slot generation
-invalidates stale interests on close or replacement. Even a no-op kevent
-change can [requeue an edge](https://github.com/hahnlee/aim/issues/3142),
+each inherited epoll has a separate unlinked lock file. The lock spans
+the snapshot and child admission. Membership follows the epoll description
+across dup and host exec. Agents verify the sender's locks and resolve
+the local queue and target before applying control changes or consuming
+edges. Pipes and sockets retain their Darwin inode across fork. Kqueues
+have inode zero and carry a generated identity instead. `fork_edges`
+races waiters using different epoll numbers. `fork_epoll_control` replaces
+a watched slot before ADD and checks one-shot delivery, MOD and DEL
+through a remaining alias. `exec_edges` checks consumption across exec.
+A process with [no local target alias](https://github.com/hahnlee/aim/issues/3168)
+cannot currently observe that file through its copy of the queue.
+
+A slot generation invalidates stale interests on close or replacement.
+Even a no-op kevent change can [requeue an edge](https://github.com/hahnlee/aim/issues/3142),
 so duplicate ADD checks the generation without touching the queue.
 `clone_edges` checks inheritance, duplicate ADD, slot reuse, two pipes
 with maxevents one, explicit rearm and competing waiters on an immediate

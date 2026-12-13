@@ -177,6 +177,7 @@ impl State {
 }
 
 pub struct Inotify {
+    pub(super) id: u64,
     state: Mutex<State>,
 }
 
@@ -329,6 +330,7 @@ pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
     fdtab::insert(
         kq,
         Kind::Inotify(Arc::new(Inotify {
+            id: super::epoll::queue_id(),
             state: Mutex::new(State {
                 next_wd: 1,
                 ..Default::default()
@@ -986,6 +988,7 @@ pub fn set_async(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<()
 /// signals the owner).
 pub(super) fn save(ino: &Inotify, w: &mut super::fork_state::Writer) {
     use std::os::unix::ffi::OsStrExt;
+    w.u64(ino.id);
     let s = ino.state.lock().unwrap();
     w.seq(s.watches.iter(), |w, (wd, x)| {
         w.i32(*wd);
@@ -1017,6 +1020,7 @@ pub(super) fn save(ino: &Inotify, w: &mut super::fork_state::Writer) {
 }
 
 pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
+    let id = r.u64();
     let watches = r.seq(|r| {
         let wd = r.i32();
         let fd = r.i32();
@@ -1049,6 +1053,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
         raised: 0,
     };
     Arc::new(Inotify {
+        id,
         state: Mutex::new(state),
     })
 }

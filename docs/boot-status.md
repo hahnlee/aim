@@ -27,13 +27,14 @@ needs spawn. [Pidfd waits](https://github.com/hahnlee/aim/issues/3166)
 no longer force artd to spawn during first-boot dexopt.
 Two isolated template builds and three boots from their output recorded
 522 native forks without fallback. Three subsequent boots from clones of
-the same stopped data reached `sys.boot_completed` in 2.721–3.434 s
-(median 2.770 s). All 264 forks were native and all 12 launches presented frames.
+the same stopped data reached `sys.boot_completed` in 2.687–2.893 s
+(median 2.710 s). All 270 forks were native and all 12 launches presented frames.
+The first run also recorded a [GMS unstable SIGSEGV](https://github.com/hahnlee/aim/issues/659).
 [Post-OTA data](https://github.com/hahnlee/aim/issues/3158) can trigger additional dexopt work.
 [Child waits](https://github.com/hahnlee/aim/issues/3167) can pause for
 fork. A missing peer acknowledgement still triggers spawn.
-Ordinary fork and [host exec](https://github.com/hahnlee/aim/issues/3150)
-preserve consumed epoll edges. [Shared event delivery limits](fork.md#shared-file-tables) remain.
+[Inherited epolls](fork.md#shared-file-tables) share edge delivery and
+control changes when both processes hold the watched file.
 Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
 
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles

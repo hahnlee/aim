@@ -415,7 +415,7 @@ static void* write_edge(void* arg) {
 
 // Each writer leaves the pipe readable until both copies of the kqueue
 // have been checked. An edge belongs to the epoll instance, not the waiter.
-static void clone_edges(void) {
+static void shared_edges(int private_table, int untraced) {
   int a[2], b[2], p[2], q[2];
   CHECK(!pipe(a) && !pipe(b) && !pipe(p) && !pipe(q), "pipes");
   int ep = epoll_create1(0);
@@ -430,11 +430,18 @@ static void clone_edges(void) {
         e.data.u64 == 1 && write(b[1], "b", 1) == 1, "before clone");
   e.events = EPOLLIN | EPOLLET;
   CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e) == -1 && errno == EEXIST, "duplicate add");
-  pid_t child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  int alias = dup(ep);
+  CHECK(alias >= 0, "edge alias");
+  int flags = (private_table ? 0 : CLONE_FILES) | (untraced ? CLONE_UNTRACED : 0);
+  pid_t child = flags ? syscall(__NR_clone, flags | SIGCHLD, 0, 0, 0, 0) : fork();
   CHECK(child >= 0, "clone");
   struct pollfd peer = {.fd = child ? q[0] : p[0], .events = POLLIN};
   char c;
   if (!child) {
+    if (private_table) {
+      CHECK(close(ep) == 0 && dup2(p[0], ep) == ep, "reuse child epoll slot");
+      ep = alias;
+    }
     struct epoll_event before[2];
     int count = epoll_wait(ep, before, 2, 500);
     CHECK(count == 1 && before[0].data.u64 == 2, "inherited edges %d", count);
@@ -448,6 +455,7 @@ static void clone_edges(void) {
     }
     _exit(0);
   }
+  if (private_table) CHECK(!close(alias), "drop parent alias");
   CHECK(poll(&peer, 1, 3000) == 1 && read(q[0], &c, 1) == 1, "inherited");
   CHECK(!epoll_wait(ep, &e, 1, 0), "consumed pending edge");
   CHECK(read(a[0], &c, 1) == 1 && read(b[0], &c, 1) == 1, "drain");
@@ -489,6 +497,61 @@ static void clone_edges(void) {
   e.data.u64 = 4;
   CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add replacement");
   CHECK(epoll_wait(ep, &e, 1, 500) == 1 && e.data.u64 == 4, "replacement edge");
+}
+
+// Reuse the watched number for a different pipe in the child. Both
+// processes still hold the first pipe, but at different numbers.
+static void fork_epoll_control(void) {
+  int a[2], b[2], go[2], ack[2];
+  CHECK(!pipe(a) && !pipe(b) && !pipe(go) && !pipe(ack), "pipes");
+  int ep = epoll_create1(0), alias = dup(a[0]);
+  CHECK(ep >= 0 && alias >= 0, "queue and alias");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  struct epoll_event e;
+  if (!child) {
+    close(go[1]);
+    close(ack[0]);
+    CHECK(dup2(b[0], a[0]) == a[0], "replace watched number");
+    CHECK(write(ack[1], "r", 1) == 1, "ready");
+    CHECK(read(go[0], &byte, 1) == 1, "registered");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "unrelated replacement reported");
+    CHECK(write(a[1], "a", 1) == 1, "write target");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 12, "one shot");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "deleted");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "deleted registration");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(!close(alias) && read(ack[0], &byte, 1) == 1, "child ready");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 12};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  CHECK(write(b[1], "b", 1) == 1 && write(go[1], "g", 1) == 1, "unrelated write");
+  CHECK(read(ack[0], &byte, 1) == 1, "delivered");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "one-shot replay");
+  e = (struct epoll_event){.events = EPOLLIN, .data.u64 = 13};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e), "rearm");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_DEL, a[0], NULL), "delete");
+  CHECK(write(go[1], "g", 1) == 1, "finish");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "control child");
+  puts("ok fork_epoll_control");
+}
+
+static void fork_edges(void) {
+  shared_edges(1, 0);
+  puts("ok fork_edges");
+}
+
+static void untraced_edges(void) {
+  shared_edges(1, 1);
+  puts("ok untraced_edges");
+}
+
+static void clone_edges(void) {
+  shared_edges(0, 0);
   puts("ok clone_edges");
 }
 
@@ -1858,6 +1921,31 @@ static void vfork_wait(void) {
   close(p[0]);
   close(p[1]);
   puts("ok vfork_wait");
+}
+
+// Rebuild a shared epoll on host exec while the parent is still a member.
+static void exec_edges(void) {
+  int p[2];
+  CHECK(!pipe(p), "exec edge pipe");
+  int ep = epoll_create1(0);
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 73};
+  CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e), "exec edge add");
+  CHECK(write(p[1], "x", 1) == 1, "exec edge write");
+  pid_t child = fork();
+  CHECK(child >= 0, "exec edge fork");
+  if (!child) {
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    timer_t timer;
+    CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec edge timer");
+    char number[32];
+    snprintf(number, sizeof(number), "%d", ep);
+    execl(self_path, "edge-restored", number, NULL);
+    _exit(3);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "exec edge child %#x", status);
+  CHECK(!epoll_wait(ep, &e, 1, 0), "duplicate after exec");
+  puts("ok exec_edges");
 }
 
 static void queue_survivors(void) {
@@ -4081,6 +4169,11 @@ int main(int argc, char** argv) {
   // An empty argv arrives as one empty argv[0].
   if (argc == 1 && argv[0][0] == 0) return 3;
   if (strcmp(argv[0], "exit") == 0) return 0;
+  if (argc == 2 && !strcmp(argv[0], "edge-restored")) {
+    struct epoll_event e;
+    CHECK(epoll_wait(atoi(argv[1]), &e, 1, 1000) == 1 && e.data.u64 == 73, "exec edge");
+    return 0;
+  }
   if (!strcmp(argv[0], "queue-restored")) {
     queue_restored();
     return 0;
@@ -4137,6 +4230,9 @@ int main(int argc, char** argv) {
       {"clone_file_slots", clone_file_slots},
       {"clone_files", clone_files},
       {"clone_edges", clone_edges},
+      {"untraced_edges", untraced_edges},
+      {"fork_edges", fork_edges},
+      {"fork_epoll_control", fork_epoll_control},
       {"clone_watches", clone_watches},
       {"clone_process_options", clone_process_options},
       {"fork_timer", fork_timer},
@@ -4158,6 +4254,7 @@ int main(int argc, char** argv) {
       {"oom_score_adj", oom_score_adj}, {"fork_wait", fork_wait},     {"fork_new_code", fork_new_code},
       {"pipe_echo", pipe_echo},     {"mount_ns", mount_ns},
       {"vfork_wait", vfork_wait},
+      {"exec_edges", exec_edges},
       {"queue_survivors", queue_survivors},
       {"kqueue_host_exec", kqueue_host_exec},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},

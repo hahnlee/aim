@@ -5,6 +5,7 @@
 //! Process agents apply changes to their own guest slots before reply.
 use super::{fdtab, fs, ptrace};
 use crate::errno::{self, Errno};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 
 static FILE: AtomicI32 = AtomicI32::new(-1);
@@ -50,14 +51,15 @@ fn join(fd: i32) -> Result<(), Errno> {
         return Err(errno::last());
     }
     lock(fd, pid() as i64 + 2, 1, libc::F_SETLK, libc::F_WRLCK)?;
-    FILE.store(fd, SeqCst);
     Ok(())
 }
 
 pub(super) fn child(fd: Option<i32>) -> Result<(), Errno> {
     LOCAL.store(false, SeqCst);
     if let Some(fd) = fd {
-        join(fd)
+        join(fd)?;
+        FILE.store(fd, SeqCst);
+        Ok(())
     } else {
         detach()
     }
@@ -71,7 +73,75 @@ fn detach() -> Result<(), Errno> {
     Ok(())
 }
 
+// An epoll inherited without CLONE_FILES shares only its open description.
+// Its lock file is independent of both processes' descriptor tables.
+pub(super) struct Queue {
+    fd: i32,
+    id: u64,
+    local: AtomicBool,
+}
+
+impl Queue {
+    pub(super) fn create(id: u64) -> Result<Arc<Self>, Errno> {
+        let fd = fdtab::hide(crate::vfs::unnamed_file("linux-abi-epoll")?);
+        let queue = Self::load(fd, id);
+        queue.join()?;
+        Ok(queue)
+    }
+
+    pub(super) fn load(fd: i32, id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            fd,
+            id,
+            local: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn join(&self) -> Result<(), Errno> {
+        self.local.store(false, SeqCst);
+        join(self.fd)
+    }
+
+    pub(super) fn fd(&self) -> i32 {
+        self.fd
+    }
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub(super) fn authorize(&self, peer: i32) -> Result<(), Errno> {
+        authorize_on(self.fd, peer)
+    }
+
+    pub(super) fn begin(self: &Arc<Self>) -> Result<Transaction, Errno> {
+        while self
+            .local
+            .compare_exchange(false, true, SeqCst, SeqCst)
+            .is_err()
+        {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        let mut txn = Transaction {
+            file: -1,
+            process: pid(),
+            queue: Some(self.clone()),
+        };
+        lock(self.fd, 0, 1, libc::F_SETLKW, libc::F_WRLCK)?;
+        txn.file = self.fd;
+        Ok(txn)
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        if let Err(error) = fdtab::close_fork_private(self.fd) {
+            crate::diag!("epoll group close: errno {error}");
+        }
+    }
+}
+
 pub(super) struct Transaction {
+    queue: Option<Arc<Queue>>,
     file: i32,
     process: i32,
 }
@@ -81,12 +151,15 @@ impl Drop for Transaction {
         // The child never owns the parent's record lock.
         if self.process == pid() {
             if self.file >= 0
-                && FILE.load(SeqCst) == self.file
+                && (self.queue.is_some() || FILE.load(SeqCst) == self.file)
                 && let Err(e) = lock(self.file, 0, 1, libc::F_SETLK, libc::F_UNLCK)
             {
-                crate::diag!("CLONE_FILES unlock: errno {e}");
+                crate::diag!("shared descriptor unlock: errno {e}");
             }
-            LOCAL.store(false, SeqCst);
+            self.queue
+                .as_ref()
+                .map_or(&LOCAL, |q| &q.local)
+                .store(false, SeqCst);
         }
     }
 }
@@ -100,6 +173,7 @@ pub(super) fn begin(create: bool) -> Result<Option<Transaction>, Errno> {
         std::thread::sleep(std::time::Duration::from_micros(50));
     }
     let mut txn = Transaction {
+        queue: None,
         file: -1,
         process: pid(),
     };
@@ -112,6 +186,7 @@ pub(super) fn begin(create: bool) -> Result<Option<Transaction>, Errno> {
             fdtab::close_fork_private(fd)?;
             return Err(error);
         }
+        FILE.store(fd, SeqCst);
     }
     let fd = FILE.load(SeqCst);
     lock(fd, 0, 1, libc::F_SETLKW, libc::F_WRLCK)?;
@@ -124,6 +199,10 @@ pub(super) fn begin(create: bool) -> Result<Option<Transaction>, Errno> {
 }
 
 impl Transaction {
+    pub(super) fn queue_id(&self) -> u64 {
+        self.queue.as_ref().map_or(0, |q| q.id)
+    }
+
     pub(super) fn fd(&self) -> i32 {
         self.file
     }
@@ -210,7 +289,10 @@ const CHECK_REPLACE: i32 = 16;
 const SIGNAL: u32 = 1 << 31;
 
 pub(crate) fn authorize(peer: i32) -> Result<(), Errno> {
-    let fd = FILE.load(SeqCst);
+    authorize_on(FILE.load(SeqCst), peer)
+}
+
+fn authorize_on(fd: i32, peer: i32) -> Result<(), Errno> {
     if fd < 0
         || peer <= 0
         || owner(fd, 0, 1)? != Some(peer)

@@ -451,6 +451,7 @@ const NOTE_REAP: u32 = 0x1000_0000;
 /// a fork child's copies), as [`fdtab`] keeps an open file's state. Its
 /// O_NONBLOCK is the kqueue's status flag.
 pub struct PidFd {
+    pub(super) id: u64,
     pid: i32,
     process: ProcessIdentity,
     /// Unset only in a fork child until [`after_fork_child`] makes it again.
@@ -488,14 +489,17 @@ impl PidFd {
 
     /// Fork: the open file (its kqueues are made again in the child).
     pub(super) fn save(&self, w: &mut super::fork_state::Writer) {
+        w.u64(self.id);
         w.i32(self.pid);
         w.u64(self.process.start_seconds);
         w.u64(self.process.start_microseconds);
     }
 
     pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Self> {
+        let id = r.u64();
         let pid = r.i32();
         Arc::new(Self {
+            id,
             pid,
             process: ProcessIdentity {
                 host_pid: pid,
@@ -649,6 +653,7 @@ pub(super) fn open_pidfd(pid: i32, nonblock: bool) -> i64 {
     };
     fdtab::set_flags(kq, nonblock, true);
     let pidfd = Arc::new(PidFd {
+        id: super::epoll::queue_id(),
         pid,
         process,
         reap: Mutex::new(Some(reap)),

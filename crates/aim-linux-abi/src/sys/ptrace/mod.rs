@@ -163,10 +163,29 @@ pub(super) fn consumed(pid: i32, fd: i32, events: &[u8]) -> Result<(), i32> {
     call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
 }
 
-pub(super) fn epoll_edges(pid: i32, epfd: i32, edges: &[(i32, i16)]) -> Result<(), i32> {
+pub(super) fn epoll_edges(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    edges: &[(i32, i16)],
+) -> Result<(), i32> {
+    let targets = edges
+        .iter()
+        .map(|&(fd, filter)| {
+            let key = if group == 0 {
+                (0, 0)
+            } else {
+                super::epoll::target(fd)?
+            };
+            Ok::<_, i32>((fd, filter, key))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let req = request(agent::EPOLL_EDGES, |w| {
+        w.u64(group);
         w.i32(epfd);
-        w.seq(edges.iter(), |w, &(fd, filter)| {
+        w.seq(targets.iter(), |w, &(fd, filter, (dev, ino))| {
+            w.i32(dev);
+            w.u64(ino);
             w.i32(fd);
             w.i32(filter as i32);
         });
@@ -176,12 +195,21 @@ pub(super) fn epoll_edges(pid: i32, epfd: i32, edges: &[(i32, i16)]) -> Result<(
 
 pub(super) fn epoll_change(
     pid: i32,
+    group: u64,
     epfd: i32,
     op: u64,
     fd: i32,
     raw: [u64; 2],
 ) -> Result<(), i32> {
+    let (dev, ino) = if group == 0 {
+        (0, 0)
+    } else {
+        super::epoll::target(fd)?
+    };
     let req = request(agent::EPOLL_CHANGE, |w| {
+        w.i32(dev);
+        w.u64(ino);
+        w.u64(group);
         w.i32(epfd);
         w.u64(op);
         w.i32(fd);
