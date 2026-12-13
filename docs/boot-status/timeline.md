@@ -28,8 +28,15 @@ Zygote preload, including 218 and 224 ms for 18,367 classes. A syscall
 trace measured 73 ms in three child waits during preload. Two exec traces
 identified three sequential [idmap2 runs](https://github.com/hahnlee/aim/issues/3184)
 for vendor, product and system_ext. The product group logged a creation
-failure. In two more boots, executable memfds forced all six children
-to re-exec the host runner. From package readiness to ActivityManager readiness took 353
+warning, but all six children exited with status 0 in two follow-up
+traces. The children had only mappings of an executable memfd. Exec
+now discards those views in place. A retained descriptor, shared fd table
+or missing viewer path still requires a fresh runner. Six alternating
+pairs of stopped clones reduced median preload from 270 to 240 ms
+(faster in all six) and boot completion from 2.618 to 2.577 s (four
+faster). The full boot delta includes variation outside preload.
+
+From package readiness to ActivityManager readiness took 353
 and 356 ms. One system log captured 1,914 [SettingsState errors](https://github.com/hahnlee/aim/issues/3185)
 during provider installation. Use event differences because the
 [clock origin](https://github.com/hahnlee/aim/issues/3173) is the Mac's boot.

@@ -578,7 +578,33 @@ static void noexec_sysctl_write(void) {
   noexec_sysctl_read();
 }
 
+// A failed exec leaves both aliases usable. A successful exec discards
+// them, even when the last descriptor was closed before exec.
+static void exec_views(const char* program, int keep_fd) {
+  int fd = memfd_create("exec-views", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* rw = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(rw != MAP_FAILED);
+  const char* rx = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(rx != MAP_FAILED);
+  if (!keep_fd) CHECK(close(fd) == 0);
+  rw[0] = 'a';
+  CHECK(execl("/data/local/tmp/no-such-exec", "missing", (char*)NULL) == -1 && errno == ENOENT);
+  CHECK(rx[0] == 'a');
+  rw[0] = 'b';
+  CHECK(rx[0] == 'b');
+  execl(program, program, "--replaced", (char*)NULL);
+  CHECK(0);
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--replaced")) {
+    DONE();
+  }
+  if (argc == 2 && (!strcmp(argv[1], "--closed") || !strcmp(argv[1], "--open"))) {
+    exec_views(argv[0], !strcmp(argv[1], "--open"));
+    return 1;
+  }
   if (argc > 1 && !strcmp(argv[1], "--noexec")) {
     scope = argc > 2 ? atoi(argv[2]) : 0;
     RUN(noexec_sysctl_read);
