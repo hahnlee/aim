@@ -76,30 +76,31 @@ impl Space {
 
     /// Takes `[lo, hi)` out of the areas, splitting those it cuts.
     fn cut(&mut self, lo: u64, hi: u64) {
-        for (start, end, area) in self.pieces(lo, hi) {
-            self.mapped -= end - start;
-            if area.data() {
-                self.data_mapped -= end - start;
-            }
-        }
+        self.split_at(lo);
         let mut tail = None;
-        if let Some((_, area)) = self.areas.range_mut(..lo).next_back()
-            && area.end > lo
+        for (start, area) in self.areas.extract_if(lo..hi, |_, _| true) {
+            let len = area.end.min(hi) - start;
+            self.mapped -= len;
+            if area.data() {
+                self.data_mapped -= len;
+            }
+            if area.end > hi {
+                tail = Some(area);
+            }
+        }
+        if let Some(area) = tail {
+            self.areas.insert(hi, area);
+        }
+    }
+
+    // Split only at interior boundaries. Neither half changes the totals.
+    fn split_at(&mut self, at: u64) {
+        if let Some((_, area)) = self.areas.range_mut(..at).next_back()
+            && area.end > at
         {
-            if area.end > hi {
-                tail = Some((hi, *area));
-            }
-            area.end = lo;
-        }
-        let inside: Vec<u64> = self.areas.range(lo..hi).map(|(&s, _)| s).collect();
-        for start in inside {
-            let area = self.areas.remove(&start).unwrap();
-            if area.end > hi {
-                tail = Some((hi, area));
-            }
-        }
-        if let Some((start, area)) = tail {
-            self.areas.insert(start, area);
+            let right = *area;
+            area.end = at;
+            self.areas.insert(at, right);
         }
     }
 
@@ -128,31 +129,38 @@ impl Space {
     }
 
     /// The pieces of the areas inside `[lo, hi)`.
-    fn pieces(&self, lo: u64, hi: u64) -> Vec<(u64, u64, Area)> {
-        let mut out = Vec::new();
-        if let Some((_, area)) = self.areas.range(..lo).next_back()
-            && area.end > lo
-        {
-            out.push((lo, area.end.min(hi), *area));
-        }
-        for (&start, area) in self.areas.range(lo..hi) {
-            out.push((start, area.end.min(hi), *area));
-        }
-        out
+    fn pieces(&self, lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64, Area)> + '_ {
+        self.areas
+            .range(..lo)
+            .next_back()
+            .into_iter()
+            .filter(move |(_, area)| area.end > lo)
+            .chain(self.areas.range(lo..hi))
+            .map(move |(&start, area)| (start.max(lo), area.end.min(hi), *area))
     }
 
     /// `mprotect` made `[lo, hi)` writable or not.
     pub fn protect(&mut self, lo: u64, hi: u64, writable: bool) {
-        for (start, end, area) in self.pieces(lo, hi) {
-            self.cut(start, end);
-            self.insert(
-                start,
-                Area {
-                    end,
-                    writable,
-                    ..area
-                },
-            );
+        if lo >= hi
+            || self
+                .pieces(lo, hi)
+                .all(|(_, _, area)| area.writable == writable)
+        {
+            return;
+        }
+        self.split_at(lo);
+        self.split_at(hi);
+        for (&start, area) in self.areas.range_mut(lo..hi) {
+            if area.writable != writable {
+                if !area.shared && !area.stack {
+                    if writable {
+                        self.data_mapped += area.end - start;
+                    } else {
+                        self.data_mapped -= area.end - start;
+                    }
+                }
+                area.writable = writable;
+            }
         }
     }
 
@@ -186,7 +194,7 @@ impl Space {
 
     /// Bytes of `[lo, hi)` already mapped (`count_vma_pages_range`).
     fn mapped_in(&self, lo: u64, hi: u64) -> u64 {
-        self.pieces(lo, hi).iter().map(|(s, e, _)| e - s).sum()
+        self.pieces(lo, hi).map(|(s, e, _)| e - s).sum()
     }
 
     /// `may_expand_vm(mm, flags, len)`.
@@ -360,6 +368,33 @@ mod tests {
             (s.mapped + 3 * PAGE, s.data_mapped + 3 * PAGE)
         );
         assert!(peak >= total);
+    }
+
+    #[test]
+    fn protection_preserves_holes_and_counts_only_private_data() {
+        let mut s = Space::default();
+        s.map(0, 4 * PAGE, PRIVATE_RO);
+        s.protect(PAGE, 3 * PAGE, false);
+        assert_eq!(s.areas.len(), 1);
+        s.map(5 * PAGE, 6 * PAGE, SHARED_RW);
+        s.map(
+            6 * PAGE,
+            8 * PAGE,
+            Kind {
+                stack: true,
+                ..PRIVATE_RO
+            },
+        );
+        s.protect(PAGE, 7 * PAGE, true);
+        assert_eq!(s.totals(0), (7 * PAGE, 3 * PAGE));
+        assert!(!s.kind_at(0).unwrap().writable);
+        assert!(s.kind_at(4 * PAGE).is_none());
+        assert!(s.kind_at(6 * PAGE).unwrap().writable);
+        assert!(!s.kind_at(7 * PAGE).unwrap().writable);
+        s.unmap(2 * PAGE, 6 * PAGE);
+        assert_eq!(s.totals(0), (4 * PAGE, PAGE));
+        s.protect(0, 8 * PAGE, false);
+        assert_eq!(s.totals(0), (4 * PAGE, 0));
     }
 
     #[test]

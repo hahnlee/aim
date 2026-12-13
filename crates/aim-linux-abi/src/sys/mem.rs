@@ -967,8 +967,8 @@ fn mprotect_owned(a: [u64; 6]) -> i64 {
     // Check VM_MAYWRITE before executable/JIT replacement can raise the
     // host maximum protection of a read-only shared mapping.
     if prot & PROT_WRITE != 0
-        && vmmap::regions(addr, addr + len)
-            .any(|r| r.shared && r.usage.max_prot & libc::PROT_WRITE as u32 == 0)
+        && vmmap::infos(addr, addr + len)
+            .any(|r| r.shared && r.max_prot & libc::PROT_WRITE as u32 == 0)
     {
         return -(errno::EACCES as i64);
     }
@@ -977,14 +977,9 @@ fn mprotect_owned(a: [u64; 6]) -> i64 {
         if let Err(error) = super::verity_pager::validate_protection(addr, len, host_prot(prot)) {
             return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
         }
-        let mut previous = Vec::new();
-        for region in vmmap::regions(addr, addr + len) {
-            previous.push((
-                region.start.max(addr),
-                region.end.min(addr + len),
-                region.prot,
-            ));
-        }
+        let previous: Vec<_> = vmmap::infos(addr, addr + len)
+            .map(|region| (region.start, region.end, region.prot))
+            .collect();
         let mut cursor = addr;
         for &(lo, hi) in &ranges {
             if cursor < lo {
@@ -1103,7 +1098,7 @@ pub(super) fn remap_shared(dst: u64, src: u64, len: u64) -> Result<(), i64> {
         return Err(-(ENOMEM as i64));
     }
     // mach_vm_remap sets the inheritance given; keep the source's sharing.
-    for r in vmmap::regions(src, src + len) {
+    for r in vmmap::infos(src, src + len) {
         if r.shared {
             inherit_shared(dst + (r.start - src), r.end - r.start);
         }
@@ -1905,7 +1900,7 @@ pub fn mincore(a: [u64; 6]) -> i64 {
     if addr & (PAGE - 1) != 0 {
         return -(EINVAL as i64);
     }
-    if vmmap::regions(addr, addr + len)
+    if vmmap::infos(addr, addr + len)
         .map(|r| r.end - r.start)
         .sum::<u64>()
         != len

@@ -5,14 +5,14 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-13
+## Latest check · 2026-12-14
 
-With [mapped image reads](boot-status/timeline.md#early-service-waits),
-median repeat boot was 2.320 s vs 2.324 s on 5ba30945b. Each build was
-faster in four pairs. Median BPF wait was 106 vs 114 ms. All 16 headless
-clones of one stopped guest passed BPF and odsign, used native fork
-without fallback and detached normally. After fixing cleanup on a failed
-mapping, fresh and repeat boots also passed (3.124 and 2.249 s).
+With [lighter VM protection checks](boot-status/performance.md#vm-protections),
+median repeat boot was 2.335 s vs 2.323 s on c4f88f14b. Only three of
+eight pairs were faster. The CPU savings in isolated mapping tests did
+not translate into faster boot. All 16 headless clones of one stopped
+guest passed BPF and odsign, used native fork without fallback and
+detached normally.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

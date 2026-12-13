@@ -24,6 +24,27 @@ Times cover a whole batch. Both seek workloads improved in every pair.
 The mapping includes map and unmap per batch. It tests an alternative
 access pattern, not an Android loader change.
 
+## VM protections
+
+Protection checks use Darwin region information without vnode paths.
+The guest accounting tree splits at protection boundaries and changes
+writability in place. Removing a range subtracts the clipped pieces
+directly. The host still applies every requested protection.
+
+Median guest process CPU for 1,000 iterations on the M6, eight
+alternating pairs against c4f88f14b, five timed batches after warm-up:
+
+| One page per iteration | Before | After |
+| --- | ---: | ---: |
+| Private file, read-only to writable and back | 1.664 ms | 1.189 ms |
+| Anonymous, read-only to writable and back | 1.115 ms | 0.918 ms |
+| Anonymous, repeat read-only | 0.448 ms | 0.369 ms |
+| Anonymous map and unmap | 0.976 ms | 0.926 ms |
+| Private file map and unmap | 3.856 ms | 3.783 ms |
+
+The guest also checked that adding write permission to a shared mapping
+of a read-only descriptor returned `EACCES`.
+
 ## Compiled oat files (2026-09-30)
 
 The boot image extension holds all 31 mainline BCP jars, as the original's,

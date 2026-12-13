@@ -108,14 +108,7 @@ impl Usage {
     }
 }
 
-/// A raw VM map entry: bounds and Darwin VM tag.
-pub struct Entry {
-    pub start: u64,
-    pub end: u64,
-    pub tag: u32,
-}
-
-/// A VM map entry as a fork snapshot needs it.
+/// Darwin mapping metadata for protection checks and fork snapshots.
 pub struct Info {
     pub start: u64,
     pub end: u64,
@@ -175,17 +168,6 @@ fn entry_info(addr: u64) -> Option<ProcRegionWithPathInfo> {
     (n >= size).then_some(r)
 }
 
-/// The VM map entry containing `addr`, or the next one above it, including
-/// the heap reference window's reservation.
-pub fn entry_at(addr: u64) -> Option<Entry> {
-    let r = entry_info(addr)?;
-    Some(Entry {
-        start: r.info.address,
-        end: r.info.address + r.info.size,
-        tag: r.info.user_tag,
-    })
-}
-
 /// The region containing `addr`, or the next one above it. Reserved pages
 /// of the heap reference window are not mapped as far as the guest can
 /// tell, so they are skipped.
@@ -235,25 +217,24 @@ pub fn region_at(addr: u64) -> Option<Region> {
     })
 }
 
-/// The shared regions overlapping `[lo, hi)`, clipped to it: the entries
-/// are walked without the path lookup (several microseconds each), which
-/// only the shared ones get.
-pub fn shared_regions(lo: u64, hi: u64) -> Vec<Region> {
-    let mut out = Vec::new();
+/// Like `regions`, without asking Darwin for vnode paths and metadata.
+pub fn infos(lo: u64, hi: u64) -> impl Iterator<Item = Info> {
     let mut cur = lo;
-    while cur < hi {
-        let Some(i) = info_at(cur) else {
-            break;
-        };
-        if i.start >= hi {
-            break;
+    std::iter::from_fn(move || {
+        while cur < hi {
+            let mut i = info_at(cur)?;
+            if i.start >= hi || i.end <= cur {
+                break;
+            }
+            i.start = i.start.max(cur);
+            i.end = i.end.min(hi);
+            cur = i.end;
+            if i.tag != super::window::TAG {
+                return Some(i);
+            }
         }
-        if i.shared && i.tag != super::window::TAG {
-            out.extend(regions(cur.max(i.start), i.end.min(hi)));
-        }
-        cur = i.end;
-    }
-    out
+        None
+    })
 }
 
 /// Regions overlapping `[lo, hi)`, clipped to it.
@@ -299,8 +280,16 @@ fn mapped_file_identity_matches_the_translation_key() {
         )
     };
     assert_ne!(p, libc::MAP_FAILED);
-    let region = region_at(p as u64);
+    let region = region_at(p as u64).unwrap();
+    let (lo, hi) = (p as u64 + 1, p as u64 + len as u64 - 1);
+    let mut entries = infos(lo, hi);
+    let info = entries.next().unwrap();
+    assert!(entries.next().is_none());
+    assert_eq!((info.start, info.end), (lo, hi));
+    assert_eq!(info.prot, region.prot);
+    assert_eq!(info.max_prot, region.usage.max_prot);
+    assert_eq!(info.shared, region.shared);
     // SAFETY: release only the mapping made above.
     assert_eq!(unsafe { libc::munmap(p, len) }, 0);
-    assert_eq!(region.unwrap().file.unwrap().1, expected);
+    assert_eq!(region.file.unwrap().1, expected);
 }

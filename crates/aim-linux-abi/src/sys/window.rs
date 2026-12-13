@@ -75,7 +75,7 @@ pub fn is_free(addr: u64, len: u64) -> bool {
     }
     let mut cur = addr;
     while cur < hi {
-        match vmmap::entry_at(cur) {
+        match vmmap::info_at(cur) {
             Some(e) if e.tag == TAG && e.start <= cur => cur = e.end,
             _ => return false,
         }
@@ -90,7 +90,7 @@ pub fn touches_reserved(lo: u64, hi: u64) -> bool {
     };
     let mut cur = lo;
     while cur < hi {
-        match vmmap::entry_at(cur) {
+        match vmmap::info_at(cur) {
             Some(e) if e.start < hi => {
                 if e.tag == TAG {
                     return true;
