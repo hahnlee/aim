@@ -109,6 +109,10 @@ impl Queue {
         self.id
     }
 
+    pub(super) fn has_peers(&self) -> Result<bool, Errno> {
+        Ok(owner(self.fd, 2, 0)?.is_some())
+    }
+
     pub(super) fn authorize(&self, peer: i32) -> Result<(), Errno> {
         authorize_on(self.fd, peer)
     }

@@ -51,6 +51,7 @@ pub(super) const WATCH: u32 = 30;
 pub(super) const CONSUMED: u32 = 31;
 pub(super) const PIDFD: u32 = 32;
 pub(super) const EPOLL_EDGES: u32 = 33;
+pub(super) const EPOLL_TAKE: u32 = 34;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -607,6 +608,31 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
             }
             reply(crate::sys::inotify::consume(fd, &events), |_| {})
         }
+        EPOLL_TAKE => {
+            let group = r.u64();
+            let limit = r.i32();
+            if !r.ok() || group == 0 || limit <= 0 {
+                return err(EINVAL);
+            }
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, -1) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            match crate::sys::epoll::take(epfd, limit as usize) {
+                Ok(events) => reply(0, |w| {
+                    w.seq(events.iter(), |w, e| {
+                        w.i32(e.fd);
+                        w.u32(e.bits);
+                        w.u64(e.data);
+                        w.i32(e.key.0);
+                        w.u64(e.key.1);
+                        w.u32(e.oneshot as u32);
+                        w.seq(e.filters.iter(), |w, f| w.i32(*f as i32));
+                    })
+                }),
+                Err(e) => err(e),
+            }
+        }
         EPOLL_EDGES => {
             let group = r.u64();
             let epfd = r.i32();
@@ -642,7 +668,7 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                 Err(e) => return err(e),
             };
             let Some(fd) = crate::sys::epoll::peer_target(group, fd, key) else {
-                return reply(0, |_| {});
+                return reply(crate::sys::epoll::missing_target(epfd, op), |_| {});
             };
             reply(crate::sys::epoll::remote(epfd, op, fd, raw), |_| {})
         }

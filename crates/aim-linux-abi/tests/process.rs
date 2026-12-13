@@ -215,6 +215,8 @@ impl Drop for NativeNamespace {
 fn fork_shares_epoll_edges_across_distinct_slots() {
     check("fork_edges");
     check("fork_epoll_control");
+    check("fork_epoll_remote");
+    check("fork_epoll_last_alias");
     check("untraced_edges");
     check("exec_edges");
 }
@@ -1146,6 +1148,8 @@ fn native_fork_default() {
         ("clone_edges", 1),
         ("fork_edges", 1),
         ("fork_epoll_control", 1),
+        ("fork_epoll_remote", 1),
+        ("fork_epoll_last_alias", 1),
         ("epoll_fork", 1),
         ("clone_watches", 2),
         ("clone_process_options", 1),

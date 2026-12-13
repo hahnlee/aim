@@ -605,8 +605,15 @@ have inode zero and carry a generated identity instead. `fork_edges`
 races waiters using different epoll numbers. `fork_epoll_control` replaces
 a watched slot before ADD and checks one-shot delivery, MOD and DEL
 through a remaining alias. `exec_edges` checks consumption across exec.
-A process with [no local target alias](https://github.com/hahnlee/aim/issues/3168)
-cannot currently observe that file through its copy of the queue.
+
+When a waiter has [no local alias](https://github.com/hahnlee/aim/issues/3168),
+the peer agent takes pending events under the same transaction. A private
+registration wakes an existing wait with EVFILT_USER. After a missing
+registration or stale slot, waits [probe peers](https://github.com/hahnlee/aim/issues/3169)
+at intervals of up to 16 ms while peers remain. No extra descriptor keeps
+the pipe open. `fork_epoll_remote` checks delayed ADD, edges, one-shot
+rearm and last close. `fork_epoll_last_alias` checks slot reuse, delivery
+in both directions and EOF on writer exit.
 
 A slot generation invalidates stale interests on close or replacement.
 Even a no-op kevent change can [requeue an edge](https://github.com/hahnlee/aim/issues/3142),

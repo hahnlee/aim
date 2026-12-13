@@ -180,6 +180,15 @@ pub(super) fn epoll_edges(
             Ok::<_, i32>((fd, filter, key))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    send_edges(pid, group, epfd, &targets)
+}
+
+pub(super) fn send_edges(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    targets: &[(i32, i16, super::epoll::Target)],
+) -> Result<(), i32> {
     let req = request(agent::EPOLL_EDGES, |w| {
         w.u64(group);
         w.i32(epfd);
@@ -206,6 +215,18 @@ pub(super) fn epoll_change(
     } else {
         super::epoll::target(fd)?
     };
+    send_change(pid, group, epfd, op, fd, raw, (dev, ino))
+}
+
+pub(super) fn send_change(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    op: u64,
+    fd: i32,
+    raw: [u64; 2],
+    (dev, ino): super::epoll::Target,
+) -> Result<(), i32> {
     let req = request(agent::EPOLL_CHANGE, |w| {
         w.i32(dev);
         w.u64(ino);
@@ -217,6 +238,31 @@ pub(super) fn epoll_change(
         w.u64(raw[1]);
     });
     call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn epoll_take(
+    pid: i32,
+    group: u64,
+    limit: i32,
+) -> Result<Vec<super::epoll::Delivery>, i32> {
+    let req = request(agent::EPOLL_TAKE, |w| {
+        w.u64(group);
+        w.i32(limit);
+    });
+    let bytes = call_result(pid, &req).map_err(|e| -e as i32)?;
+    let mut r = Reader::new(&bytes);
+    let events = r.seq(|r| super::epoll::Delivery {
+        fd: r.i32(),
+        bits: r.u32(),
+        data: r.u64(),
+        key: (r.i32(), r.u64()),
+        oneshot: r.u32() != 0,
+        filters: r.seq(|r| r.i32() as i16),
+    });
+    if !r.ok() || events.len() > limit as usize {
+        return Err(EIO);
+    }
+    Ok(events)
 }
 
 pub(super) fn pidfd(

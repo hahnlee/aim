@@ -499,6 +499,89 @@ static void shared_edges(int private_table, int untraced) {
   CHECK(epoll_wait(ep, &e, 1, 500) == 1 && e.data.u64 == 4, "replacement edge");
 }
 
+static void fork_epoll_last_alias(void) {
+  int a[2], b[2], sync[2];
+  CHECK(!pipe(a) && !pipe(b) && !pipe(sync), "pipes");
+  int ep = epoll_create1(0), alias = dup(a[0]);
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 83};
+  CHECK(alias >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "inherited add");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  if (!child) {
+    close(sync[0]);
+    CHECK(dup2(b[0], a[0]) == a[0] && !close(alias), "drop last local alias");
+    CHECK(write(b[1], "x", 1) == 1 && !epoll_wait(ep, &e, 1, 0), "unrelated pipe");
+    CHECK(read(b[0], &byte, 1) == 1 && read(b[0], &byte, 1) == 1, "writer private");
+    CHECK(write(a[1], "a", 1) == 1, "inherited write");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 83, "inherited edge");
+    e = (struct epoll_event){.events = EPOLLOUT | EPOLLONESHOT, .data.u64 = 84};
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[1], &e), "watch private writer");
+    CHECK(write(sync[1], "r", 1) == 1, "writer ready");
+    CHECK(read(b[0], &byte, 1) == 1, "exit");
+    _exit(0);
+  }
+  close(sync[1]);
+  CHECK(!close(alias) && !close(a[1]), "drop writer");
+  CHECK(write(b[1], "s", 1) == 1, "writer private");
+  CHECK(read(sync[0], &byte, 1) == 1, "registered writer");
+  CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.data.u64 == 84, "remote writer");
+  CHECK(read(a[0], &byte, 1) == 1, "drain");
+  CHECK(write(b[1], "g", 1) == 1, "signal");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "last alias child");
+  struct pollfd reader = {.fd = a[0], .events = POLLIN};
+  CHECK(poll(&reader, 1, 1000) == 1 && (reader.revents & POLLHUP) &&
+        !read(a[0], &byte, 1), "EOF after writer exit");
+  puts("ok fork_epoll_last_alias");
+}
+
+static void fork_epoll_remote(void) {
+  int go[2], ack[2], a[2];
+  CHECK(!pipe(go) && !pipe(ack), "sync");
+  int ep = epoll_create1(0);
+  CHECK(ep >= 0, "queue");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  struct epoll_event e;
+  if (!child) {
+    close(go[1]);
+    close(ack[0]);
+    CHECK(read(go[0], &byte, 1) == 1, "start");
+    CHECK(write(ack[1], "r", 1) == 1, "waiting");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 81 &&
+          (e.events & EPOLLIN), "remote edge");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "remote edge replay");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "modified");
+    CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.data.u64 == 82, "remote one shot");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "closed");
+    CHECK(!epoll_wait(ep, &e, 1, 20), "stale registration");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(!pipe(a), "private pipe");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLET, .data.u64 = 81};
+  CHECK(write(go[1], "g", 1) == 1 && read(ack[0], &byte, 1) == 1, "waiter");
+  usleep(30000);
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  usleep(30000);
+  CHECK(write(a[1], "x", 1) == 1 && read(ack[0], &byte, 1) == 1, "delivery");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "local edge replay");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 82};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e), "modify");
+  CHECK(write(go[1], "g", 1) == 1 && read(ack[0], &byte, 1) == 1, "one shot");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "local one-shot replay");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e) && !close(a[0]), "last close");
+  struct pollfd writer = {.fd = a[1], .events = POLLOUT};
+  CHECK(poll(&writer, 1, 0) == 1 && (writer.revents & POLLERR), "reader retained");
+  CHECK(write(go[1], "g", 1) == 1, "finish");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "remote child");
+  puts("ok fork_epoll_remote");
+}
+
 // Reuse the watched number for a different pipe in the child. Both
 // processes still hold the first pipe, but at different numbers.
 static void fork_epoll_control(void) {
@@ -4232,6 +4315,8 @@ int main(int argc, char** argv) {
       {"clone_edges", clone_edges},
       {"untraced_edges", untraced_edges},
       {"fork_edges", fork_edges},
+      {"fork_epoll_last_alias", fork_epoll_last_alias},
+      {"fork_epoll_remote", fork_epoll_remote},
       {"fork_epoll_control", fork_epoll_control},
       {"clone_watches", clone_watches},
       {"clone_process_options", clone_process_options},
