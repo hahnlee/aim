@@ -123,6 +123,11 @@ runs it alone. The `client` module is what the syscall layer calls
   as it would in the kernel. The thread that brings the work (a daemon
   thread running another guest's transaction or reply, an interrupt, the
   release) runs the parked read and sends its answer.
+  The decoder checks descriptor and segment counts against the remaining
+  message before allocating each list. In eight alternating release-build
+  pairs, decoding a two-segment request with eight reserved descriptors
+  and a one-write reply took a median 140 ns per pair of messages, down
+  from 162.5 ns. This excludes Mach transport and driver execution.
 - **Hand-offs.** A daemon thread sends the answers it produced when it is
   done with a request, one of them in the same `mach_msg` that waits for
   its next request, so the thread it wakes can take this CPU as this one

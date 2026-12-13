@@ -173,6 +173,24 @@ impl Writer {
         self
     }
 
+    fn files(
+        &mut self,
+        fds: &[u32],
+        classes: &[u32],
+        regular: &[Option<RegularMetadata>],
+        sockets: &[Option<aim_storage::socket_inode::Receipt>],
+    ) {
+        self.u32(fds.len() as u32);
+        for (index, fd) in fds.iter().enumerate() {
+            let class = classes.get(index).copied().unwrap_or(0);
+            self.u32(*fd).u32(class);
+            encode_regular(self, class, regular.get(index).and_then(Option::as_ref));
+            if let Some(receipt) = sockets.get(index).copied().flatten() {
+                self.bytes(&receipt.to_bytes());
+            }
+        }
+    }
+
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
         self.u32(b.len() as u32);
         self.0.extend_from_slice(b);
@@ -209,6 +227,31 @@ impl<'a> Reader<'a> {
 
     pub fn u64(&mut self) -> Result<u64, Errno> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+
+    fn descriptors(&mut self) -> Result<Vec<u32>, Errno> {
+        let count = self.u32()? as usize;
+        let bytes = self.take(count.checked_mul(4).ok_or(EPROTO)?)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect())
+    }
+
+    fn segments(&mut self) -> Result<Vec<(u64, Vec<u8>)>, Errno> {
+        let count = self.u32()? as usize;
+        // Each entry needs at least an address and a length before its bytes.
+        if count > self.remaining() / 12 {
+            return Err(EPROTO);
+        }
+        let mut segments = Vec::with_capacity(count);
+        for _ in 0..count {
+            segments.push((self.u64()?, self.bytes()?.to_vec()));
+        }
+        Ok(segments)
     }
 
     pub fn bytes(&mut self) -> Result<&'a [u8], Errno> {
@@ -258,19 +301,7 @@ impl Ioctl {
         for (addr, bytes) in &self.segments {
             w.u64(*addr).bytes(bytes);
         }
-        w.u32(self.fds.len() as u32);
-        for (index, fd) in self.fds.iter().enumerate() {
-            w.u32(*fd)
-                .u32(self.file_classes.get(index).copied().unwrap_or(0));
-            encode_regular(
-                &mut w,
-                self.file_classes.get(index).copied().unwrap_or(0),
-                self.regular.get(index).and_then(Option::as_ref),
-            );
-            if let Some(receipt) = self.sockets.get(index).copied().flatten() {
-                w.bytes(&receipt.to_bytes());
-            }
-        }
+        w.files(&self.fds, &self.file_classes, &self.regular, &self.sockets);
         w.u32(self.reserved.len() as u32);
         for fd in &self.reserved {
             w.u32(*fd);
@@ -287,11 +318,9 @@ impl Ioctl {
         let mut io = Ioctl {
             cmd: r.u32()?,
             arg: r.bytes()?.to_vec(),
+            segments: r.segments()?,
             ..Default::default()
         };
-        for _ in 0..r.u32()? {
-            io.segments.push((r.u64()?, r.bytes()?.to_vec()));
-        }
         for _ in 0..r.u32()? {
             io.fds.push(r.u32()?);
             let class = r.u32()?;
@@ -302,9 +331,7 @@ impl Ioctl {
             io.regular.push(decode_regular(&mut r, class)?);
             io.sockets.push(decode_socket(&mut r, class)?);
         }
-        for _ in 0..r.u32()? {
-            io.reserved.push(r.u32()?);
-        }
+        io.reserved = r.descriptors()?;
         io.grow = match r.u32()? {
             0 => false,
             1 => true,
@@ -362,19 +389,12 @@ impl IoctlReply {
         for (addr, bytes) in &self.writes {
             w.u64(*addr).bytes(bytes);
         }
-        w.u32(self.installs.len() as u32);
-        for (index, fd) in self.installs.iter().enumerate() {
-            w.u32(*fd)
-                .u32(self.file_classes.get(index).copied().unwrap_or(0));
-            encode_regular(
-                &mut w,
-                self.file_classes.get(index).copied().unwrap_or(0),
-                self.regular.get(index).and_then(Option::as_ref),
-            );
-            if let Some(receipt) = self.sockets.get(index).copied().flatten() {
-                w.bytes(&receipt.to_bytes());
-            }
-        }
+        w.files(
+            &self.installs,
+            &self.file_classes,
+            &self.regular,
+            &self.sockets,
+        );
         w.u32(self.closes.len() as u32);
         for fd in &self.closes {
             w.u32(*fd);
@@ -395,11 +415,9 @@ impl IoctlReply {
         let mut rep = IoctlReply {
             status: r.i32()?,
             arg: r.bytes()?.to_vec(),
+            writes: r.segments()?,
             ..Default::default()
         };
-        for _ in 0..r.u32()? {
-            rep.writes.push((r.u64()?, r.bytes()?.to_vec()));
-        }
         for _ in 0..r.u32()? {
             rep.installs.push(r.u32()?);
             let class = r.u32()?;
@@ -410,9 +428,7 @@ impl IoctlReply {
             rep.regular.push(decode_regular(&mut r, class)?);
             rep.sockets.push(decode_socket(&mut r, class)?);
         }
-        for _ in 0..r.u32()? {
-            rep.closes.push(r.u32()?);
-        }
+        rep.closes = r.descriptors()?;
         rep.drain = r.u32()?;
         rep.want_fds = r.u32()?;
         for _ in 0..r.u32()? {
@@ -521,6 +537,20 @@ mod tests {
         assert_eq!(IoctlReply::decode(&old), Err(EPROTO));
     }
     #[test]
+    fn bounded_lists_reject_missing_data() {
+        for count in [1u32, u32::MAX] {
+            let bytes = count.to_le_bytes();
+            assert_eq!(Reader::new(&bytes).descriptors(), Err(EPROTO));
+            assert_eq!(Reader::new(&bytes).segments(), Err(EPROTO));
+        }
+        let mut w = Writer::default();
+        w.u32(1).u64(123).u32(4).u32(17);
+        for end in 0..w.0.len() {
+            assert_eq!(Reader::new(&w.0[..end]).segments(), Err(EPROTO));
+        }
+    }
+
+    #[test]
     fn ioctl_round_trips() {
         let io = Ioctl {
             cmd: 0xc030_6201,
@@ -530,7 +560,7 @@ mod tests {
             file_classes: vec![0, 0],
             regular: vec![None, None],
             sockets: vec![None, None],
-            reserved: vec![9],
+            reserved: (9..17).collect(),
             grow: true,
         };
         assert_eq!(Ioctl::decode(&io.encode()).unwrap(), io);

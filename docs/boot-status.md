@@ -1,16 +1,12 @@
 # Boot status
 
-The default image boots Android 16 through the original SystemServer,
-reaches `sys.boot_completed=1` and launches Settings. The separate
-[app host](app-host.md) starts apps without SystemServer. Its results are
-recorded [separately](boot-status/app-startup.md).
+With the default [Runtime APEX libc](boot-status/files.md#canonical-paths)
+and [Mach socket retirement](boot-status/logging.md#socket-retirement-and-systemserver),
+four headless repeat-boot pairs from the same stopped image reached
+`sys.boot_completed` in a median 2.354 s before and 2.336 s after
+[Binder decoding changes](binder-driver.md#driverprocess-path).
+Each build won two pairs. All eight boots used native fork without fallback.
 
-## Latest check · 2026-12-13
-
-The default [Runtime APEX libc](boot-status/files.md#canonical-paths)
-is built on macOS. With [Mach socket retirement](boot-status/logging.md#socket-retirement-and-systemserver)
-and the memory and synchronization changes, median repeat boot took
-2.378 vs 2.399 s. The PM-to-AMS interval fell in all four pairs.
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
