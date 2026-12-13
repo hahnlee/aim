@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [file mapping changes](boot-status/performance.md#file-mappings),
-median repeat boot was 2.245 s vs 2.283 s on 9d335514f (seven of eight
-pairs faster). Zygote launch was 937 vs 948 ms. The five vdc waits
-totaled 127 ms on both builds. All 16 stopped-image clones passed BPF
-and odsign, forked SystemServer natively and detached normally. One
-other child on each build fell back to spawn for `host-threads`.
+With [borrowed descriptors](boot-status/performance.md#file-mappings),
+median repeat boot was 2.255 s vs 2.251 s on c651dd8db (five of eight
+pairs faster). Zygote launch was 935 vs 938 ms and the five vdc waits
+totaled 125 vs 127 ms. All 16 stopped-image clones passed BPF and odsign,
+forked SystemServer natively and detached normally. Other children fell
+back to spawn for `host-threads` four times vs twice on baseline.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

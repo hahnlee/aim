@@ -262,7 +262,12 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
     }
     use std::os::fd::AsRawFd;
     let guest_fd = a[4] as i32;
-    let held = match super::fdtab::pin_guest(guest_fd) {
+    let pin = if a[3] & MAP_TYPE == MAP_PRIVATE {
+        super::fdtab::pin_private_mapping(guest_fd)
+    } else {
+        super::fdtab::pin_guest(guest_fd)
+    };
+    let held = match pin {
         Ok(held) => held,
         Err(error) => return -(error as i64),
     };
