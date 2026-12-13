@@ -79,7 +79,6 @@ pub fn init(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "native-fork")]
 pub(super) fn reconnect_child() -> Result<(), i32> {
     if let Some(name) = NAME.get() {
         aim_binder_host::client::after_native_fork();
@@ -349,7 +348,6 @@ pub fn ioctl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
         let _ = file.interrupt(tid);
     };
     let r = super::signal::interruptible(&interrupt, || {
-        #[cfg(feature = "native-fork")]
         if cmd as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ
             && super::fork::native::enabled()
             && let Some(th) = super::thread::current()

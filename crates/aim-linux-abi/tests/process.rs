@@ -1004,7 +1004,6 @@ fn fork_latency_with_a_large_address_space() {
     );
 }
 
-#[cfg(feature = "native-fork")]
 #[test]
 fn native_fork_debugger() {
     let Some(root) = root() else { return };
@@ -1018,12 +1017,8 @@ fn native_fork_debugger() {
         .unwrap();
     assert!(status.success());
     for (args, events, forks) in [
-        (&["--native-fork-study", program, "--fork-events"][..], 1, 4),
-        (
-            &["--native-fork-study", program, "--trace-clone-events", "16"][..],
-            16,
-            32,
-        ),
+        (&[program, "--fork-events"][..], 1, 4),
+        (&[program, "--trace-clone-events", "16"][..], 16, 32),
     ] {
         let out = linux_run(root, args, |_| {});
         let log = String::from_utf8_lossy(&out.stderr);
@@ -1040,15 +1035,10 @@ fn native_fork_debugger() {
     }
 }
 
-#[cfg(feature = "native-fork")]
 #[test]
 fn native_fork_waiters() {
     let Some(root) = root() else { return };
-    let out = linux_run(
-        root,
-        &["--native-fork-study", PROGRAM, "fork_waiters"],
-        |_| {},
-    );
+    let out = linux_run(root, &[PROGRAM, "fork_waiters"], |_| {});
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success()
@@ -1060,7 +1050,6 @@ fn native_fork_waiters() {
     );
 }
 
-#[cfg(feature = "native-fork")]
 #[test]
 fn native_fork_binder_pty() {
     use std::os::unix::net::UnixListener;
@@ -1129,18 +1118,9 @@ fn native_fork_binder_pty() {
     drop(pty);
 }
 
-#[cfg(feature = "native-fork")]
 #[test]
-fn native_fork_study() {
+fn native_fork_default() {
     let Some(root) = root() else { return };
-    let refused = linux_run(
-        root,
-        &["--native-fork-study", "--binder", "invalid", PROGRAM],
-        |_| {},
-    );
-    assert_eq!(refused.status.code(), Some(2));
-    let incomplete = linux_run(root, &["--native-fork-boot-study", PROGRAM], |_| {});
-    assert_eq!(incomplete.status.code(), Some(2));
     for (case, forks) in [
         ("fork_memory", 1),
         ("fork_during_mapping", 2),
@@ -1166,7 +1146,7 @@ fn native_fork_study() {
         ("fork_service_waits", 2),
         ("own_files_thread", 1),
     ] {
-        let out = linux_run(root, &["--native-fork-study", PROGRAM, case], |_| {});
+        let out = linux_run(root, &[PROGRAM, case], |_| {});
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success()
@@ -1198,7 +1178,7 @@ fn native_fork_study() {
         "waitid_variants",
         "default_sigchld_sigtimedwait",
     ] {
-        let out = linux_run(root, &["--native-fork-study", PROGRAM, case], |_| {});
+        let out = linux_run(root, &[PROGRAM, case], |_| {});
         let log = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success()
@@ -1207,17 +1187,7 @@ fn native_fork_study() {
             "{case}: {log}"
         );
     }
-    let out = linux_run(
-        root,
-        &[
-            "--native-fork-study",
-            PROGRAM,
-            "bench_mappings",
-            "4000",
-            "300",
-        ],
-        |_| {},
-    );
+    let out = linux_run(root, &[PROGRAM, "bench_mappings", "4000", "300"], |_| {});
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success() && log.matches("[native-fork] ready pid=").count() == 20,

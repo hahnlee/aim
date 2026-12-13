@@ -55,7 +55,6 @@ mod fd_visibility;
 pub(crate) mod fdtab;
 mod fileattr;
 mod fork;
-#[cfg(feature = "native-fork")]
 pub use fork::native::enable_native_fork;
 mod fown;
 mod fs;
@@ -196,7 +195,6 @@ extern "C" fn linux_abi_dispatch(ctx: *mut GuestContext) {
     let run = || {
         // Stop before joining a contended syscall. Nested dispatches can
         // already hold host locks, so check only at the trampoline boundary.
-        #[cfg(feature = "native-fork")]
         // SAFETY: a live trampoline context keeps its thread alive.
         if let Some(th) = unsafe { ctx.thread.as_ref() } {
             th.fork_wait.checkpoint(th);

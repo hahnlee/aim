@@ -276,12 +276,17 @@ pub fn apply_host_sched(nice: i32, policy: i32) -> Result<(), crate::errno::Errn
         || floor >= 25
         || io != 0;
     if !needs_policy && !HOST_POLICY.get() {
-        apply_host_qos(super::cgroup::clamp_qos(
+        match apply_host_qos(super::cgroup::clamp_qos(
             host_qos(nice, policy) as i32,
             floor,
             ceiling,
-        ))?;
-        return apply_host_io(io);
+        )) {
+            Ok(()) => return apply_host_io(io),
+            // A fork child can inherit a thread already opted out of QoS.
+            // Apply the same bounds through explicit pthread policy below.
+            Err(errno::EPERM) => {}
+            Err(error) => return Err(error),
+        }
     }
     let (policy, priority) = match policy {
         SCHED_FIFO => (libc::SCHED_FIFO, 47),

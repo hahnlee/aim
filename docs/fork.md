@@ -48,13 +48,12 @@ calling thread. The spawned path rebuilds process-local clients, workers,
 kqueues and translation aliases before resuming the guest. A successful
 GPU connection covers none of those invariants.
 
-### Standalone native fork study
+### Standalone native fork
 
-The [standalone test](../crates/aim-linux-abi/src/sys/fork/native.rs)
-requires the default `native-fork` feature and the CLI option `--native-fork-study`.
-Use only disposable standalone test roots. The option rejects boot path
-maps, external process tables, Binder and graphics configuration. The
-study covers ordinary SIGCHLD forks and vfork without active host modules.
+Runners without GPU or Vulkan libraries use Darwin fork when eligible.
+The [process tests](../crates/aim-linux-abi/tests/process.rs) use disposable
+standalone roots and the regular runner arguments. They cover ordinary
+SIGCHLD forks and vfork without active host modules.
 The timer worker pauses between batches. The parent keeps its kqueue,
 including expirations that arrive during fork. The child discards POSIX
 timer IDs and pending signals, rebuilds shared timerfd watches and starts
@@ -63,7 +62,10 @@ signal router, the runner allows 5 ms for exiting host threads to retire.
 A host thread count mismatch at this stage causes EAGAIN.
 
 The parent publishes the child's mount and identity records and waits for
-acknowledgement. The child re-establishes executable aliases, its own
+acknowledgement. The child [registers inherited memfd views](https://github.com/hahnlee/aim/issues/3160)
+before the parent can release its mappings. It inherits the [calling thread's
+nice value](https://github.com/hahnlee/aim/issues/3161) and uses an explicit
+pthread policy if Darwin refuses QoS changes. The child re-establishes executable aliases, its own
 process record, main thread and signal state, rebuilds the guest kqueues
 and attaches to the POSIX lock owner. Both processes restart their signal
 routers. The integration test checks the native acknowledgements as well
@@ -91,11 +93,9 @@ a private client directory to services. The runner requires a path map,
 Binder, a Unix socket and the proxy library layout. The daemon owns Metal
 and exits when guest-init closes its control pipe after service teardown.
 
-For a spawn control with the same renderer, pass `--spawn-only` to
-`linux-run`. The option follows spawned children. To use direct ANGLE
-and spawn together, pass `--gpu DIR` to guest-init instead of
-`--gpu-daemon DIR`. The userdata template uses direct ANGLE.
-Building aim-linux-abi with `--no-default-features` removes native fork.
+Direct ANGLE still requires snapshot spawn for XPC. Guest-init selects
+it with `--gpu DIR` instead of `--gpu-daemon DIR`. The userdata template
+uses direct ANGLE. All builds include native fork.
 
 Five repeat boots from a stopped, updated data clone took 2.641, 2.890,
 2.822, 2.804 and 2.720 s to `sys.boot_completed`. Three interleaved boots

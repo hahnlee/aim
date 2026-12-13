@@ -103,7 +103,6 @@ pub(super) fn wait(g: MutexGuard<'static, State>, d: Duration) -> MutexGuard<'st
         .map_or_else(|e| e.into_inner().0, |r| r.0)
 }
 
-#[cfg(feature = "native-fork")]
 pub(super) fn reset_child() {
     // Only the caller could have been traced. Its stop and report belong
     // to the parent. A new child stop is installed after thread rebinding.

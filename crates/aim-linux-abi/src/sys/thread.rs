@@ -83,7 +83,6 @@ pub struct Thread {
     ctx: *mut GuestContext,
     pub sig: ThreadSignals,
     pub park: Parker,
-    #[cfg(feature = "native-fork")]
     pub(super) fork_wait: fork_wait::Wait,
     clear_child_tid: AtomicU64,
     robust_list: AtomicU64,
@@ -116,7 +115,6 @@ impl Thread {
             ctx,
             sig: ThreadSignals::new(mask),
             park: Parker::default(),
-            #[cfg(feature = "native-fork")]
             fork_wait: fork_wait::Wait::default(),
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
@@ -140,7 +138,6 @@ impl Thread {
     /// Use only at waits with no runtime locks or resources to transfer.
     /// The parent rechecks the original deadline and signal state on resume.
     pub(super) fn park_for_fork(&self, deadline: Option<super::clock::Deadline>) {
-        #[cfg(feature = "native-fork")]
         if super::fork::native::enabled() {
             self.fork_wait.park(self, deadline);
             return;
@@ -175,24 +172,21 @@ impl Thread {
 /// pthread_kill, so an exclusive lock let a signal flood starve the
 /// target's own lookups (sched_getscheduler) for good (#219).
 static THREADS: LazyLock<RwLock<HashMap<i32, Arc<Thread>>>> = LazyLock::new(Default::default);
-#[cfg(feature = "native-fork")]
 // A joiner can wake before pthread_exit finishes. Remember a bounded
 // batch of host IDs only to decide whether to wait longer. Missing an
 // older ID can cause spawn but never authorizes fork.
 static RETIRED: Mutex<[u64; 32]> = Mutex::new([0; 32]);
 
-#[cfg(feature = "native-fork")]
 pub(super) fn retiring() -> bool {
     let ids = *RETIRED.lock().unwrap();
     ids.into_iter().any(still_running)
 }
 
-#[cfg(feature = "native-fork")]
 fn still_running(host: u64) -> bool {
     host != 0 && super::procfs::host_thread_info(pid(), host).is_some()
 }
 
-#[cfg(all(test, feature = "native-fork"))]
+#[cfg(test)]
 #[test]
 fn retiring_threads_are_identified_by_kernel_id() {
     // SAFETY: this pthread is still running.
@@ -577,10 +571,8 @@ pub fn register_current(ctx: *mut GuestContext, stacks: HostStacks) {
     }
 }
 
-#[cfg(feature = "native-fork")]
 pub(super) mod fork_wait;
 
-#[cfg(feature = "native-fork")]
 pub(super) fn rebind_fork_child(ctx: &mut GuestContext) {
     let stacks = current().unwrap().stacks.lock().unwrap().take().unwrap();
     with_table_mut(|table| {
@@ -843,7 +835,6 @@ pub fn exit(a: [u64; 6]) -> ! {
         exited.1 += system;
         super::procrec::gone(th.tid);
         t.remove(&th.tid);
-        #[cfg(feature = "native-fork")]
         if super::fork::native::enabled() {
             let mut ids = RETIRED.lock().unwrap();
             ids.rotate_right(1);

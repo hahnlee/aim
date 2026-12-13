@@ -236,7 +236,6 @@ fn map_anon(len: usize, prot: i32) -> *mut libc::c_void {
 /// guard, shadow stack, guard, alternate stack.
 pub struct HostStacks {
     base: u64,
-    #[cfg(feature = "native-fork")]
     mapped_host_stack: Option<u64>,
 }
 
@@ -248,7 +247,6 @@ impl HostStacks {
     /// # Safety
     /// Only for a vanished peer after fork. The initial thread uses a
     /// separate mapped host stack. Other host stacks belong to pthreads.
-    #[cfg(feature = "native-fork")]
     pub(crate) unsafe fn discard_peer(self) {
         unsafe {
             if let Some(base) = self.mapped_host_stack {
@@ -275,7 +273,6 @@ impl HostStacks {
         if let Some(base) = SPARE_STACKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return HostStacks {
                 base,
-                #[cfg(feature = "native-fork")]
                 mapped_host_stack: None,
             };
         }
@@ -291,7 +288,6 @@ impl HostStacks {
         }
         HostStacks {
             base,
-            #[cfg(feature = "native-fork")]
             mapped_host_stack: None,
         }
     }
@@ -379,7 +375,6 @@ pub fn init_thread() -> *mut GuestContext {
     let ptr = Box::into_raw(ctx);
     // SAFETY: the context lives for the thread's lifetime.
     let st = unsafe { bind(ptr, 0) };
-    #[cfg(feature = "native-fork")]
     let st = HostStacks {
         mapped_host_stack: Some(stack as u64),
         ..st

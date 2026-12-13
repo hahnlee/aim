@@ -489,7 +489,6 @@ fn watch_clock() {
     if *watching {
         return;
     }
-    #[cfg(feature = "native-fork")]
     if super::fork::native::enabled()
         && let Some(dir) = super::cred::by_pid_dir()
     {
@@ -551,10 +550,8 @@ fn clock_notifications() -> Result<i32, u32> {
 // libnotify can refuse registration in a fork child. The namespace
 // watcher has its own fresh runtime. One write wakes every subscriber,
 // including processes that forked before a timer was armed.
-#[cfg(feature = "native-fork")]
 const CLOCK_CHANGE: &str = "clock-change";
 
-#[cfg(feature = "native-fork")]
 pub(super) fn relay_clock(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     let fd = clock_notifications()
@@ -579,12 +576,10 @@ pub(super) fn relay_clock(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "native-fork")]
 static RELAY: Mutex<Option<aim_storage::private_fd::PrivateFd>> = Mutex::new(None);
 
 // The timer worker already pauses between batches. Subscribe on its
 // kqueue so a fork child only needs to reinstall the vnode filter.
-#[cfg(feature = "native-fork")]
 fn follow_clock(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let file =
@@ -728,7 +723,6 @@ fn restore_timers() -> Result<(), i32> {
 
 pub fn after_fork_child() -> Result<(), i32> {
     *WATCHING.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    #[cfg(feature = "native-fork")]
     if let Some(file) = RELAY.lock().unwrap().as_ref() {
         use std::os::fd::AsRawFd;
         super::park::watch_clock(file.as_raw_fd())?;
@@ -1049,7 +1043,6 @@ mod clock_set_tests {
         super::read(fd as i32, &mut n as *mut u64 as u64, 8).unwrap()
     }
 
-    #[cfg(feature = "native-fork")]
     #[test]
     fn relay_write_cancels_realtime_timer() {
         if fdtab::isolated_kernel_test(

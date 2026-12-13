@@ -24,22 +24,15 @@ const VM_INHERIT_SHARE: u32 = 0;
 
 /// (device, inode) -> (size, memory entry), fetched on first use.
 type Entries = HashMap<(u64, u64), (u64, Port)>;
-#[cfg(feature = "native-fork")]
 static FILES: std::sync::Mutex<OnceLock<Entries>> = std::sync::Mutex::new(OnceLock::new());
 
-#[cfg(feature = "native-fork")]
 pub(super) fn reset_child() {
     // The mappings survive Darwin fork but memory entry port names do not.
     FILES.lock().unwrap().take();
 }
 
 fn lookup(key: (u64, u64)) -> Option<(u64, Port)> {
-    #[cfg(not(feature = "native-fork"))]
-    static FILES: OnceLock<Entries> = OnceLock::new();
-    #[cfg(feature = "native-fork")]
     let files = FILES.lock().unwrap();
-    #[cfg(not(feature = "native-fork"))]
-    let files = &FILES;
     files
         .get_or_init(|| {
             super::binder::shared_files()

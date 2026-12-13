@@ -430,7 +430,6 @@ struct Owner {
     child: Option<std::process::Child>,
 }
 static OWNER: std::sync::OnceLock<Result<Mutex<Owner>, Errno>> = std::sync::OnceLock::new();
-#[cfg(feature = "native-fork")]
 pub(super) fn blocks_fork() -> bool {
     OWNER.get().is_some_and(|owner| match owner {
         Err(_) => true,
@@ -438,7 +437,6 @@ pub(super) fn blocks_fork() -> bool {
     })
 }
 
-#[cfg(feature = "native-fork")]
 pub(super) fn reconnect_child() -> Result<(), Errno> {
     let Some(owner) = OWNER.get() else {
         return Ok(());

@@ -158,14 +158,11 @@ fn simulate6(text: &str, up: Option<Uplink6>, dns: Vec<Ipv6Addr>, v4: &Uplink) -
 // for periodic refresh). Claim this idle state before copying the task.
 const OFF: i32 = -2;
 const BUSY: i32 = -3;
-#[cfg(feature = "native-fork")]
 const HELD: i32 = -4;
 static WATCHER: AtomicI32 = AtomicI32::new(OFF);
 
-#[cfg(feature = "native-fork")]
 pub(super) struct Paused(i32);
 
-#[cfg(feature = "native-fork")]
 impl Paused {
     pub(super) fn hold() -> Option<Self> {
         let fd = WATCHER.load(SeqCst);
@@ -196,7 +193,6 @@ impl Paused {
     }
 }
 
-#[cfg(feature = "native-fork")]
 impl Drop for Paused {
     fn drop(&mut self) {
         if self.0 != OFF {

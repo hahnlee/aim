@@ -158,22 +158,17 @@ fn new_timer_kq() -> Option<i32> {
     Some(kq)
 }
 
-#[cfg(feature = "native-fork")]
 pub(super) fn worker_count() -> i32 {
     i32::from(*TIMER_KQ.lock().unwrap() >= 0)
 }
 
 // Between batches the worker owns no runtime locks. Even if kevent
 // returns during fork, only the parent processes the returned events.
-#[cfg(feature = "native-fork")]
 static WAITING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-#[cfg(feature = "native-fork")]
 const HELD: i32 = -2;
 
-#[cfg(feature = "native-fork")]
 pub(super) struct PausedTimer(i32);
 
-#[cfg(feature = "native-fork")]
 impl PausedTimer {
     pub(super) fn hold() -> Result<Self, i32> {
         let kq = *TIMER_KQ.lock().unwrap();
@@ -200,7 +195,6 @@ impl PausedTimer {
     }
 }
 
-#[cfg(feature = "native-fork")]
 impl Drop for PausedTimer {
     fn drop(&mut self) {
         WAITING.store(self.0, SeqCst);
@@ -250,10 +244,8 @@ pub(super) fn watch_timer(fd: i32) -> Result<(), i32> {
     watch_write(fd, TIMERFD_EXPIRY)
 }
 
-#[cfg(feature = "native-fork")]
 const CLOCK_CHANGE: u64 = 1 << 61;
 
-#[cfg(feature = "native-fork")]
 pub(super) fn watch_clock(fd: i32) -> Result<(), i32> {
     watch_write(fd, CLOCK_CHANGE)
 }
@@ -333,7 +325,6 @@ fn timer_loop(kq: i32) {
     // SAFETY: an all-zero kevent64_s is valid.
     let mut evs: [libc::kevent64_s; 16] = unsafe { std::mem::zeroed() };
     loop {
-        #[cfg(feature = "native-fork")]
         WAITING.store(kq, SeqCst);
         // SAFETY: waiting for events into a local buffer.
         let n = unsafe {
@@ -348,7 +339,6 @@ fn timer_loop(kq: i32) {
             )
         };
         let interrupted = n < 0 && crate::errno::last() == EINTR;
-        #[cfg(feature = "native-fork")]
         while WAITING.compare_exchange(kq, -1, SeqCst, SeqCst) == Err(HELD) {
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
@@ -360,7 +350,6 @@ fn timer_loop(kq: i32) {
             return;
         }
         for ev in &evs[..n as usize] {
-            #[cfg(feature = "native-fork")]
             if ev.udata == CLOCK_CHANGE {
                 super::event::clock_was_set();
                 continue;

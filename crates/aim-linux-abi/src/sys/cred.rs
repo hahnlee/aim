@@ -471,13 +471,15 @@ fn open_entry_checked(
     Ok((f, stat.st_size as usize))
 }
 
-#[cfg(feature = "native-fork")]
-pub(super) fn reopen_fork_entry() -> Result<(), i32> {
+pub(super) fn reopen_fork_entry(nice: i32) -> Result<(), i32> {
     let dir = BY_PID.get().ok_or(crate::errno::ENOENT)?;
     // SAFETY: the parent published this process's own entry.
     let file = open_entry_checked(dir, unsafe { libc::getpid() }, &current())
         .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
     *ENTRY.lock().unwrap() = Some(file);
+    // The caller becomes the only thread and its nice becomes the leader's.
+    THREAD_NICE.lock().unwrap().clear();
+    with(|id| id.priority = nice);
     Ok(())
 }
 

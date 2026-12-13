@@ -147,6 +147,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
     let mounts = crate::vfs::fork_mounts_text(setup.new_mount_namespace)?;
     let mut w = state::Writer::default();
     procfs::fork_save(&mut w);
+    w.i32(cred::thread_nice(thread::gettid() as i32));
     signal::fork_save(&mut w);
     thread::fork_save(&mut w);
     crate::sys::cgroup::fork_save(&mut w);
@@ -344,7 +345,7 @@ fn restore(
     context::set_thread_group(unsafe { libc::getpid() });
     let mut reader = state::Reader::new(blob);
     crate::sys::procrec::restore_native_record(&mut reader)?;
-    cred::reopen_fork_entry()?;
+    cred::reopen_fork_entry(reader.i32())?;
     thread::rebind_fork_child(ctx);
     signal::fork_restore(&mut reader);
     thread::fork_restore(&mut reader);
