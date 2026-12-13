@@ -532,32 +532,21 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
                     }
                 }
             }
-            let truncation = if let Some(description) = &description {
+            let _lease = if let Some(description) = &description {
                 let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-                match description.store.lock_inode(&source) {
-                    Ok(admission) => match admission.writer_lease() {
-                        Ok(_lease) => errno::check(unsafe { libc::ftruncate(target, 0) } as i64),
-                        Err(error) => {
-                            -(match error {
-                                aim_storage::fsverity::Error::Linux(error) => error,
-                                aim_storage::fsverity::Error::Io(error) => {
-                                    errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-                                }
-                            } as i64)
-                        }
-                    },
+                match description.mutation_lease(source) {
+                    Ok(lease) => lease,
                     Err(error) => {
-                        -(match error {
-                            aim_storage::fsverity::Error::Linux(error) => error,
-                            aim_storage::fsverity::Error::Io(error) => {
-                                errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-                            }
-                        } as i64)
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return -(error as i64);
                     }
                 }
             } else {
-                errno::check(unsafe { libc::ftruncate(target, 0) } as i64)
+                None
             };
+            let truncation = errno::check(unsafe { libc::ftruncate(target, 0) } as i64);
             if truncation < 0 {
                 unsafe {
                     libc::close(fd);

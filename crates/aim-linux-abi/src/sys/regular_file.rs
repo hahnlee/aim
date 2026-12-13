@@ -121,6 +121,22 @@ impl Description {
             inode,
         }))
     }
+    /// Writable opens already hold a writer lease until final close. A
+    /// read-only O_TRUNC needs a temporary lease on the same inode.
+    pub(super) fn mutation_lease(&self, fd: BorrowedFd<'_>) -> Result<Option<WriterLease>, Errno> {
+        if self.writer.is_some() {
+            if Identity::from_fd(fd).map_err(io)? != self.identity {
+                return Err(errno::EBADF);
+            }
+            return Ok(None);
+        }
+        let admission = self.store.lock_inode(&fd).map_err(core)?;
+        if admission.identity() != self.identity {
+            return Err(errno::EBADF);
+        }
+        admission.writer_lease().map(Some).map_err(core)
+    }
+
     pub fn check_write(&self) -> Result<(), Errno> {
         if !matches!(self.flags & 3, 1 | 2) {
             return Err(errno::EBADF);
@@ -671,6 +687,37 @@ mod offset_tests {
             Ok(true)
         );
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn truncation_reuses_a_writer_and_readonly_truncation_excludes_enable() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::regular_file::offset_tests::truncation_reuses_a_writer_and_readonly_truncation_excludes_enable",
+        ) {
+            return;
+        }
+        let (_view, root) = vfs::test_view();
+        let path = root.join("data/truncate-lease");
+        std::fs::write(&path, b"data").unwrap();
+        let store = configured_store().unwrap().unwrap();
+        let reader = File::open(&path).unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        let writable = Description::new(writer.as_fd(), 1, store.clone()).unwrap();
+        assert!(writable.mutation_lease(writer.as_fd()).unwrap().is_none());
+        let other = File::open(&root).unwrap();
+        assert!(matches!(
+            writable.mutation_lease(other.as_fd()),
+            Err(errno::EBADF)
+        ));
+        let admission = store.lock_inode(&reader).unwrap();
+        assert!(matches!(admission.begin_enable(), Err(Error::Linux(26))));
+        drop((admission, writable));
+        let readonly = Description::new(reader.as_fd(), 0, store.clone()).unwrap();
+        let lease = readonly.mutation_lease(reader.as_fd()).unwrap().unwrap();
+        let admission = store.lock_inode(&reader).unwrap();
+        assert!(matches!(admission.begin_enable(), Err(Error::Linux(26))));
+        drop(lease);
+        let _enable = admission.begin_enable().unwrap();
     }
 
     /// A description keeps two host descriptors, its source and the offset
