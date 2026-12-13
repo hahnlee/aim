@@ -952,10 +952,10 @@ impl Worker {
                     // the owner before waiting for an unrelated next request.
                     mach::reply(&mut buf, a.to, &a.msg);
                     drop(a);
-                    mach::receive(&mut buf, self.0.set)
+                    mach::receive_thread(&mut buf, self.0.set, None)
                 }
-                Some(a) => mach::reply_and_receive(&mut buf, a.to, &a.msg, self.0.set),
-                None => mach::receive(&mut buf, self.0.set),
+                Some(a) => mach::receive_thread(&mut buf, self.0.set, Some((a.to, &a.msg))),
+                None => mach::receive_thread(&mut buf, self.0.set, None),
             };
             let Ok(req) = next else { continue };
             let port = req.local;
@@ -979,7 +979,7 @@ impl Worker {
         }
     }
 
-    fn call(&self, req: Received) -> Result<Call, Answer> {
+    fn call(&self, req: mach::ThreadMessage<'_>) -> Result<Call, Answer> {
         let thread = self.0.threads.read().unwrap().get(&req.local).cloned();
         if req.id == wire::REJECT_DELIVERY {
             let result = (|| {

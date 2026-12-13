@@ -45,6 +45,25 @@ following 900 ms. Over the first 3.45 s it was 452 vs 470 ms and total
 guest-init CPU was 1,552 vs 1,597 ms. The fixed window includes varying
 amounts of post-boot work.
 
+### Mach receive costs
+
+Two diagnostic boots timed the first 4,608 successful receives on each
+of 12 workers. Subtracting the mean cost of adjacent thread CPU clock
+reads (144 and 147 ns), decoding the Mach envelope fell from about 266
+to 38 ns per receive when borrowing inline bytes. These estimates exclude
+Binder ioctl parsing. The Mach trap, including a combined reply when
+present, took 4.02 vs 4.07 µs of CPU. Skipping unused audit trailers on
+thread ports did not produce a measurable kernel saving.
+
+In 20 alternating pairs against 95d8ec2c4, 20,000 small calls per run
+measured median p50 at 11.23 vs 11.10 µs and worker CPU per call at
+7.881 vs 7.825 µs. Each metric improved in 12 pairs.
+
+Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
+463 ms (11 pairs lower). Through estimated boot completion it was 126 vs
+125 ms, then 253 vs 248 ms in the following 900 ms. Boot time showed
+no clear improvement. The median paired difference was +5 ms.
+
 ## File mappings
 
 Within one `mmap`, device checks, private file mapping, diagnostics and

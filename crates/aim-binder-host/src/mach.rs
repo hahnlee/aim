@@ -5,6 +5,7 @@
 //! and a byte payload. A payload up to [`INLINE_MAX`] travels inline; a
 //! larger one travels as an out-of-line (copy-on-write) region.
 
+use std::borrow::Cow;
 use std::ffi::CString;
 
 pub type Port = u32;
@@ -372,16 +373,39 @@ fn encode(buf: &mut Buffer, msg: &Msg, remote: (Port, u32), local: (Port, u32)) 
     at as u32
 }
 
+/// A thread port identifies the Binder thread, and a send-once right routes
+/// the answer. Both peers decode inline bytes before reusing their buffers.
+/// Control messages still carry the audit pid in [`Received`].
+pub(crate) struct ThreadMessage<'a> {
+    pub id: i32,
+    pub reply: Port,
+    pub local: Port,
+    pub ports: Vec<Port>,
+    pub data: Cow<'a, [u8]>,
+}
+
 fn decode(buf: &mut Buffer) -> Received {
     let b = buf.bytes();
     let size = get32(b, 4) as usize;
-    let mut r = Received {
+    let r = decode_message(b);
+    Received {
+        id: r.id,
+        reply: r.reply,
+        local: r.local,
+        ports: r.ports,
+        data: r.data.into_owned(),
+        pid: get32(b, size.next_multiple_of(4) + 12 + 8 + 20) as i32,
+    }
+}
+
+fn decode_message(b: &[u8]) -> ThreadMessage<'_> {
+    let size = get32(b, 4) as usize;
+    let mut r = ThreadMessage {
         id: get32(b, 20) as i32,
         reply: get32(b, 8),
         local: get32(b, 12),
         ports: Vec::new(),
-        data: Vec::new(),
-        pid: get32(b, size.next_multiple_of(4) + 12 + 8 + 20) as i32,
+        data: Cow::Borrowed(&[]),
     };
     let mut at = HEADER;
     if get32(b, 0) & MSGH_BITS_COMPLEX != 0 {
@@ -397,7 +421,9 @@ fn decode(buf: &mut Buffer) -> Received {
                     let addr = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
                     let len = get32(b, at + 12) as usize;
                     // SAFETY: the kernel mapped `len` bytes at `addr` for us.
-                    r.data = unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec();
+                    r.data = Cow::Owned(
+                        unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec(),
+                    );
                     unmap(addr, len as u64);
                     at += OOL_DESC;
                 }
@@ -407,7 +433,7 @@ fn decode(buf: &mut Buffer) -> Received {
     if at + 4 <= size {
         let len = get32(b, at) as usize;
         if len > 0 {
-            r.data = b[at + 4..at + 4 + len].to_vec();
+            r.data = Cow::Borrowed(&b[at + 4..at + 4 + len]);
         }
     }
     r
@@ -417,23 +443,38 @@ fn receive_options() -> i32 {
     RCV_MSG | RCV_TRAILER_AUDIT
 }
 
+fn exchange(buf: &mut Buffer, port: Port, options: i32, size: u32) -> Result<(), Kern> {
+    // SAFETY: the buffer fits the optional outgoing message and any reply.
+    check(unsafe {
+        mach_msg(
+            buf.bytes().as_mut_ptr(),
+            options,
+            size,
+            BUFFER as u32,
+            port,
+            0,
+            NULL,
+        )
+    })
+}
+
 /// Send `msg` to `dest` and wait for the answer on `reply_port` (one
 /// `mach_msg`). The answer comes back through a send-once right.
 pub fn call(buf: &mut Buffer, dest: Port, reply_port: Port, msg: &Msg) -> Result<Received, Kern> {
     let size = encode(buf, msg, (dest, COPY_SEND), (reply_port, MAKE_SEND_ONCE));
-    // SAFETY: `buf` holds a well-formed message and has room for the answer.
-    check(unsafe {
-        mach_msg(
-            buf.bytes().as_mut_ptr(),
-            SEND_MSG | receive_options(),
-            size,
-            (BUFFER) as u32,
-            reply_port,
-            0,
-            NULL,
-        )
-    })?;
+    exchange(buf, reply_port, SEND_MSG | receive_options(), size)?;
     Ok(decode(buf))
+}
+
+pub(crate) fn call_thread<'a>(
+    buf: &'a mut Buffer,
+    dest: Port,
+    reply_port: Port,
+    msg: &Msg,
+) -> Result<ThreadMessage<'a>, Kern> {
+    let size = encode(buf, msg, (dest, COPY_SEND), (reply_port, MAKE_SEND_ONCE));
+    exchange(buf, reply_port, SEND_MSG | RCV_MSG, size)?;
+    Ok(decode_message(buf.bytes()))
 }
 
 /// A bounded request/reply exchange for native startup handshakes.
@@ -486,49 +527,36 @@ pub fn call_bounded(
 
 /// Receive one message on `port` (or port set).
 pub fn receive(buf: &mut Buffer, port: Port) -> Result<Received, Kern> {
-    // SAFETY: `buf` has room for any message of this format.
-    check(unsafe {
-        mach_msg(
-            buf.bytes().as_mut_ptr(),
-            receive_options(),
-            0,
-            BUFFER as u32,
-            port,
-            0,
-            NULL,
-        )
-    })?;
+    exchange(buf, port, receive_options(), 0)?;
     Ok(decode(buf))
 }
 
-/// [`reply`], then wait for the next message on `port`, in one `mach_msg`.
-pub fn reply_and_receive(
-    buf: &mut Buffer,
-    to: Port,
-    msg: &Msg,
+/// Receive on the worker port set, optionally replying in the same trap.
+/// No audit trailer is read on this path. Opens still use [`receive`].
+pub(crate) fn receive_thread<'a>(
+    buf: &'a mut Buffer,
     port: Port,
-) -> Result<Received, Kern> {
-    let size = encode(buf, msg, (to, MOVE_SEND_ONCE), (NULL, 0));
-    // SAFETY: `buf` holds a well-formed message and has room for any other.
-    let kr = unsafe {
-        mach_msg(
-            buf.bytes().as_mut_ptr(),
-            SEND_MSG | receive_options(),
-            size,
-            BUFFER as u32,
-            port,
-            0,
-            NULL,
-        )
-    };
-    match kr {
-        0 => Ok(decode(buf)),
-        // The requester is gone: the send failed and nothing was received.
-        kr if kr & SEND_ERROR_MASK == SEND_ERROR => {
-            release_send(to);
-            receive(buf, port)
+    mut answer: Option<(Port, &Msg)>,
+) -> Result<ThreadMessage<'a>, Kern> {
+    loop {
+        let (options, size) = match answer {
+            Some((to, msg)) => (
+                SEND_MSG | RCV_MSG,
+                encode(buf, msg, (to, MOVE_SEND_ONCE), (NULL, 0)),
+            ),
+            None => (RCV_MSG, 0),
+        };
+        if let Err(kr) = exchange(buf, port, options, size) {
+            if kr & SEND_ERROR_MASK == SEND_ERROR
+                && let Some((to, _)) = answer.take()
+            {
+                // The requester is gone. Nothing was received.
+                release_send(to);
+                continue;
+            }
+            return Err(kr);
         }
-        kr => Err(kr),
+        return Ok(decode_message(buf.bytes()));
     }
 }
 
@@ -559,4 +587,49 @@ pub fn reply_bounded(buf: &mut Buffer, to: Port, msg: &Msg, timeout_ms: u32) -> 
         )
     };
     if result == 0 { Ok(()) } else { Err(result) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_messages_borrow_only_inline_bytes_and_control_keeps_the_sender() {
+        let port = new_port(true).unwrap();
+        let reply_port = new_port(false).unwrap();
+        let lengths = [0, 3, INLINE_MAX, INLINE_MAX + 1];
+        let worker = std::thread::spawn(move || {
+            let mut buf = Buffer::default();
+            for _ in lengths {
+                let request = receive_thread(&mut buf, port, None).unwrap();
+                let to = request.reply;
+                let echo = Msg {
+                    id: i32::from(matches!(request.data, Cow::Borrowed(_))),
+                    data: request.data.into_owned(),
+                    ..Msg::default()
+                };
+                reply(&mut buf, to, &echo);
+            }
+            let control = receive(&mut buf, port).unwrap();
+            reply(&mut buf, control.reply, &Msg::default());
+            control.pid
+        });
+        let mut buf = Buffer::default();
+        for len in lengths {
+            let msg = Msg {
+                data: vec![7; len],
+                ..Msg::default()
+            };
+            let response = call_thread(&mut buf, port, reply_port, &msg).unwrap();
+            assert_eq!(response.data.as_ref(), msg.data);
+            assert_eq!(response.id, i32::from(len <= INLINE_MAX));
+            assert_eq!(matches!(response.data, Cow::Borrowed(_)), len <= INLINE_MAX);
+        }
+        let control = call(&mut buf, port, reply_port, &Msg::default()).unwrap();
+        assert_eq!(control.pid, std::process::id() as i32);
+        assert_eq!(worker.join().unwrap(), control.pid);
+        drop_own_send(port);
+        destroy_receive(port);
+        destroy_receive(reply_port);
+    }
 }

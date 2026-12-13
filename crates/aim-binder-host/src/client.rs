@@ -847,7 +847,10 @@ impl BinderFile {
                     ports,
                     data: io.encode(),
                 };
-                let r = call(t, port, &msg)?;
+                let r = match mach::call_thread(&mut t.buf, port, t.reply, &msg) {
+                    Ok(r) if r.id == wire::REPLY => r,
+                    _ => return Err(EIO),
+                };
                 let reply = match IoctlReply::decode(&r.data) {
                     Ok(reply) => reply,
                     Err(error) => {

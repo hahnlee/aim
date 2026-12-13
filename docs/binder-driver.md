@@ -116,6 +116,12 @@ runs it alone. The `client` module is what the syscall layer calls
   one per CPU, receives on the port set of every thread port (#553).
 - **Ioctls.** Each guest binder ioctl is one `mach_msg(SEND|RCV)` from the
   calling thread to its thread port, answered through a send-once right.
+  The worker identifies the thread by its port. These requests and their
+  send-once replies omit the Mach audit trailer. Control messages still
+  request it, including opens that use the sender PID. Both peers borrow
+  inline payloads from their receive buffer during decoding. Out-of-line
+  bytes are copied before unmapping, and parked calls own their decoded
+  arguments and segments.
   The daemon thread that receives it runs `Driver::ioctl_or_park`. A read
   that would wait for work parks instead of blocking the daemon thread,
   which goes back to waiting for requests, so no daemon thread ever

@@ -7,12 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [Binder reply queue reuse](binder-driver.md#driverprocess-path),
-median repeat boot was 2.267 s vs 2.272 s on 3b1dcf0b1, faster in five
-of eight pairs. All 16 stopped-image clones passed BPF and odsign,
-forked SystemServer natively and detached normally without spawn fallback.
-The [CPU samples](boot-status/performance.md#binder-worker-cpu) show no
-consistent saving.
+With [borrowed Binder messages](boot-status/performance.md#mach-receive-costs),
+median repeat boot was 2.263 s vs 2.265 s on 95d8ec2c4, faster in seven
+of 16 pairs. All 32 stopped-image clones passed BPF and odsign, forked
+SystemServer natively and detached normally. Two other baseline children
+and one candidate child fell back to spawn.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
