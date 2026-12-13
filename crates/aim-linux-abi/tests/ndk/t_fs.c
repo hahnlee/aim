@@ -78,6 +78,18 @@ static void stat_layout(void) {
   CHECK(sx.stx_mtime.tv_sec == st.st_mtim.tv_sec);
   CHECK(stat("/system/bin/sh", &st2) == 0);
   CHECK(stat(p("missing"), &st2) == -1 && errno == ENOENT);
+  // Reusing a descriptor must switch between regular and socket metadata.
+  int saved = dup(fd), pair[2];
+  CHECK(saved >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  CHECK(dup2(pair[0], fd) == fd);
+  CHECK(fstat(fd, &st2) == 0 && S_ISSOCK(st2.st_mode));
+  CHECK(fstat(pair[0], &st) == 0 && st.st_ino == st2.st_ino);
+  CHECK(fchmod(saved, 0600) == 0 && dup2(saved, fd) == fd);
+  CHECK(fstat(fd, &st2) == 0 && S_ISREG(st2.st_mode) && (st2.st_mode & 0777) == 0600);
+  CHECK(stat(p("stat.txt"), &st) == 0 && st.st_ino == st2.st_ino && st.st_uid == st2.st_uid);
+  close(pair[0]);
+  close(pair[1]);
+  close(saved);
   close(fd);
   unlink(p("stat.lnk"));
   unlink(p("stat.txt"));

@@ -157,8 +157,9 @@ linkerconfig wait still polls every millisecond and preserves all
 [other exits in the same batch](https://github.com/hahnlee/aim/issues/3206).
 A separate trial with a 10 ms interruptible helper wait and a wake
 channel measured 2.341 s vs 2.281 s across eight alternating pairs.
-The CPU figures in the boot check include native services in guest-init
-and exclude its child processes.
+With only the atomic wake hint, guest-init CPU over the first 3.45 s
+fell from 1758 to 1750 ms vs ee69e47d4 (seven of eight pairs faster).
+This includes native services in guest-init and excludes child processes.
 
 The original BPF loaders run in sequence. In one diagnostic boot,
 `netbpfload` made 100,140 held 4 KiB reads at just 356 distinct

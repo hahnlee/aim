@@ -1810,7 +1810,13 @@ fn attrs_host(r: &vfs::Resolved) -> attrs::Host<'_> {
 fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     let pin = fdtab::pin_guest_io(fd).map_err(|error| -(error as i64))?;
     use std::os::fd::AsRawFd;
-    stat_fd_kernel(pin.descriptor().as_raw_fd())
+    let fd = pin.descriptor().as_raw_fd();
+    // A borrowed plain regular file has no typed or FUSE owner. Its
+    // backing inode can still carry an ashmem or DMA heap marker.
+    if pin.regular_access().is_some() {
+        return stat_host_fd(fd);
+    }
+    stat_fd_kernel(fd)
 }
 pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     if let Some(reference) = fdtab::character_reference(fd) {
@@ -1860,6 +1866,10 @@ pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     {
         return s.map_err(|e| -(e as i64));
     }
+    stat_host_fd(fd)
+}
+
+fn stat_host_fd(fd: i32) -> Result<libc::stat, i64> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: stat buffer on our stack.
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
@@ -1871,13 +1881,15 @@ pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     if super::evdev::fstat(fd, &mut st).is_some() {
         return Ok(st);
     }
-    if let Some(result) = super::net::socket_inode_stat(fd) {
-        return result.map_err(|error| -(error as i64));
-    }
-    if let Some((inode, uid)) = super::net::proc_socket_identity(fd) {
-        st.st_ino = inode;
-        st.st_uid = uid;
-        return Ok(st);
+    if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+        if let Some(result) = super::net::socket_inode_stat(fd) {
+            return result.map_err(|error| -(error as i64));
+        }
+        if let Some((inode, uid)) = super::net::proc_socket_identity(fd) {
+            st.st_ino = inode;
+            st.st_uid = uid;
+            return Ok(st);
+        }
     }
     match st.st_mode & libc::S_IFMT {
         libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK => {

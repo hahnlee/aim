@@ -28,6 +28,21 @@ unstable crashes ([pthread aborts](https://github.com/hahnlee/aim/issues/3200)
 and a [SIGSEGV](https://github.com/hahnlee/aim/issues/659)), versus none
 of ten controls. Causality is unknown.
 
+### Descriptor stat
+
+A diagnostic boot recorded 255 `fstat` and 295 `openat` calls across
+the five original `vdc` processes. A plain regular fd borrowed for I/O
+already excludes typed and FUSE owners. Its stat skips their probes,
+still reads fresh Darwin metadata and handles ashmem and DMA markers.
+Socket metadata is looked up only for host sockets.
+
+In eight alternating standalone pairs, median guest CPU per 1,000
+`fstat` calls on the translated `/system/lib64/libc++.so` fell from
+0.760 to 0.293 ms. Opening, querying and closing it 1,000 times took
+9.89 vs 10.40 ms. Both improved in every pair. The translated inode,
+size, mode and ownership matched between builds (ADR 0012). This saving
+alone accounts for only a fraction of a millisecond across five clients.
+
 ### Directory search
 
 A path walk uses the directory type it just checked when either

@@ -7,13 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [SIGCHLD-driven reaping](boot-status/timeline.md#early-service-waits),
-median guest-init CPU over the first 3.45 s of the launch fell from
-1758 to 1750 ms (7/8 pairs). Median Zygote launch was 940 ms vs 954 ms
-on ee69e47d4. Boot completion was 2.297 s vs 2.286 s (2/8 faster).
-All 16 stopped-image clones passed BPF and odsign, forked SystemServer
-natively and detached normally. Other children fell back to spawn for
-`host-threads` once on baseline and twice on the new build.
+With [regular-file stat](boot-status/files.md#descriptor-stat), median
+init wait across five vdc commands was 125 vs 126 ms on d7ff7085f.
+Zygote launch was 932 vs 952 ms (both faster in all eight pairs).
+Boot completion was 2.247 vs 2.271 s (six pairs faster). BPF loader
+wait also varied by 17 ms, so the full difference cannot be attributed
+to stat. All 16 stopped-image clones passed BPF and odsign, forked
+SystemServer natively and detached normally. One other baseline child
+fell back to spawn for `host-threads`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
