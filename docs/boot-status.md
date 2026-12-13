@@ -7,13 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [empty-page discard](boot-status/performance.md#discarding-private-pages),
-median repeat boot was 2.306 s vs 2.283 s on 745dc39d6. Each build won
-four of eight pairs. Median Zygote launch moved from 945 to 974 ms.
-From `boot_progress_start` to `system_run`, the median fell from 430 to
-409 ms (seven pairs faster). All 16 stopped-image clones passed BPF and
-odsign, forked SystemServer natively and detached normally. One other
-baseline child fell back to spawn for `host-threads`.
+With [SIGCHLD-driven reaping](boot-status/timeline.md#early-service-waits),
+median guest-init CPU over the first 3.45 s of the launch fell from
+1758 to 1750 ms (7/8 pairs). Median Zygote launch was 940 ms vs 954 ms
+on ee69e47d4. Boot completion was 2.297 s vs 2.286 s (2/8 faster).
+All 16 stopped-image clones passed BPF and odsign, forked SystemServer
+natively and detached normally. Other children fell back to spawn for
+`host-threads` once on baseline and twice on the new build.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

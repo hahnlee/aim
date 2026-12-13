@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aim_android_init::PropertyLookup;
@@ -123,6 +125,8 @@ pub struct GuestExecutor {
     pub shutdown: Option<String>,
     /// Exits observed while waiting for a helper, handled afterwards.
     deferred_exits: Vec<(u32, Exit)>,
+    pub(crate) child_exits: Option<Arc<AtomicBool>>,
+    next_reap: Instant,
     /// The running exec service's pid and name.
     pub exec_pid: Option<u32>,
     exec_service: Option<String>,
@@ -160,6 +164,8 @@ impl GuestExecutor {
             fatal: None,
             shutdown: None,
             deferred_exits: Vec::new(),
+            child_exits: None,
+            next_reap: Instant::now(),
             exec_pid: None,
             exec_service: None,
             template_after: None,
@@ -592,22 +598,27 @@ impl GuestExecutor {
         }
         let deadline = Instant::now() + self.helper_timeout;
         loop {
+            let mut helper = None;
             for (exited, exit) in self.launcher.reap() {
                 if exited == pid {
-                    self.effect(Effect::Launch {
-                        service: "linkerconfig".to_string(),
-                        pid,
-                    });
-                    return if exit.is_success() {
-                        crate::service_namespace::linker_config_completed(
-                            &self.planner.layout.runtime,
-                        )?;
-                        Ok(())
-                    } else {
-                        Err(format!("linkerconfig {exit}"))
-                    };
+                    helper = Some(exit);
+                } else {
+                    self.deferred_exits.push((exited, exit));
                 }
-                self.deferred_exits.push((exited, exit));
+            }
+            if let Some(exit) = helper {
+                self.effect(Effect::Launch {
+                    service: "linkerconfig".to_string(),
+                    pid,
+                });
+                return if exit.is_success() {
+                    crate::service_namespace::linker_config_completed(
+                        &self.planner.layout.runtime,
+                    )?;
+                    Ok(())
+                } else {
+                    Err(format!("linkerconfig {exit}"))
+                };
             }
             let stopping =
                 crate::boot::stop_requested() || self.stop_at.is_some_and(|d| Instant::now() >= d);
@@ -1075,7 +1086,17 @@ impl GuestExecutor {
     /// Returns when something is due next.
     pub fn poll_processes(&mut self) -> Option<Instant> {
         let mut exits = std::mem::take(&mut self.deferred_exits);
-        exits.extend(self.launcher.reap());
+        // Consume the wake before scanning so an exit during the scan
+        // remains pending. Keep the idle loop's periodic safety poll.
+        if self
+            .child_exits
+            .as_ref()
+            .is_none_or(|pending| pending.swap(false, Ordering::Relaxed))
+            || Instant::now() >= self.next_reap
+        {
+            self.next_reap = Instant::now() + Duration::from_millis(100);
+            exits.extend(self.launcher.reap());
+        }
         for (pid, exit) in exits {
             self.handle_exit(pid, exit);
         }
@@ -1589,6 +1610,8 @@ mod apex_linkerconfig_tests {
             seen.push((owner.id().to_owned(), inventory, spec.argv.clone()));
             let pid = 1000 + seen.len() as u32;
             self.pending.push((pid, *self.exit.borrow()));
+            // A second service can exit in the same waitpid sweep.
+            self.pending.push((pid + 100, Exit::Code(3)));
             Ok(pid)
         }
         fn kill_group(&mut self, _pid: u32, _signal: i32) {
@@ -1672,7 +1695,28 @@ mod apex_linkerconfig_tests {
         };
         let fs = FsOps::new(first, layout.fs_attrs_file(), true);
         let mut executor = GuestExecutor::new(props, Box::new(launcher), planner, fs, None);
+        let exits = Arc::new(AtomicBool::new(false));
+        executor.child_exits = Some(exits.clone());
         executor.perform_apex_config(true).unwrap();
+        assert_eq!(executor.deferred_exits, [(1101, Exit::Code(3))]);
+        let later = Instant::now() + Duration::from_secs(60);
+        executor.next_reap = later;
+        executor.poll_processes();
+        assert_eq!(executor.next_reap, later);
+        assert!(executor.deferred_exits.is_empty());
+        // A queued wake must bypass the safety timer, then be consumed.
+        exits.store(true, Ordering::Relaxed);
+        executor.poll_processes();
+        assert!(executor.next_reap < later);
+        assert_eq!(
+            executor
+                .log
+                .iter()
+                .filter(|line| line.contains("untracked process 1101 "))
+                .count(),
+            1
+        );
+        assert!(!exits.load(Ordering::Relaxed));
         assert_eq!(executor.launches.len(), 1);
         *selected.borrow_mut() = default;
         executor.fs.map = second.clone();

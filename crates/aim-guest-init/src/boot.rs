@@ -66,7 +66,7 @@ fn init_caught_signal_mask() -> std::io::Result<u64> {
 /// Wakes the boot loop on every SIGCHLD, as init's signalfd does, so a
 /// child's exit (an `exec` ending) is handled at once rather than at the
 /// loop's next timeout. The thread ends with the loop's receiver.
-fn watch_children(events: mpsc::Sender<PropertyEvent>) -> std::io::Result<()> {
+fn watch_children(events: mpsc::Sender<PropertyEvent>) -> std::io::Result<Arc<AtomicBool>> {
     // SAFETY: a new kqueue and its signal filter; EVFILT_SIGNAL records the
     // signal beside its disposition.
     let kq = unsafe { libc::kqueue() };
@@ -88,20 +88,27 @@ fn watch_children(events: mpsc::Sender<PropertyEvent>) -> std::io::Result<()> {
         unsafe { libc::close(kq) };
         return Err(e);
     }
+    // Property requests can be ahead of ChildExited in the event queue.
+    // Publish the hint before waking init so its next poll sees it.
+    let exits = Arc::new(AtomicBool::new(false));
+    let pending = exits.clone();
     std::thread::spawn(move || {
         loop {
             // SAFETY: waiting on our kqueue into a local event.
             let mut event: libc::kevent = unsafe { std::mem::zeroed() };
             let n =
                 unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
-            if n > 0 && events.send(PropertyEvent::ChildExited).is_err() {
-                break;
+            if n > 0 {
+                pending.store(true, Ordering::Relaxed);
+                if events.send(PropertyEvent::ChildExited).is_err() {
+                    break;
+                }
             }
         }
         // SAFETY: our kqueue.
         unsafe { libc::close(kq) };
     });
-    Ok(())
+    Ok(exits)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1276,7 +1283,10 @@ impl Boot {
 
         let (events, sockets) = if options.mode == RunMode::Run {
             crate::mac::watch(event_sender.clone(), tzdata, mac);
-            watch_children(event_sender.clone()).map_err(|e| format!("SIGCHLD watcher: {e}"))?;
+            executor.child_exits = Some(
+                watch_children(event_sender.clone())
+                    .map_err(|e| format!("SIGCHLD watcher: {e}"))?,
+            );
             let sockets = PropertySockets::start(&layout.socket_dir(), event_sender)
                 .map_err(|e| format!("property service sockets: {e}"))?;
             (Some(event_receiver), Some(sockets))
