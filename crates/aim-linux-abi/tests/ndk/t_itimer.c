@@ -94,11 +94,20 @@ static void not_inherited(void) {
   FORK_OR_SKIP(p);
   if (p == 0) {
     struct itimerval cur;
-    _exit(getitimer(ITIMER_REAL, &cur) == 0 && us(cur.it_value) == 0 ? 0 : 1);
+    if (getitimer(ITIMER_REAL, &cur) || us(cur.it_value)) _exit(1);
+    // The child needs a fresh worker, independent of the parent's deadline.
+    got[0] = 0;
+    v.it_value = (struct timeval){0, 20000};
+    if (setitimer(ITIMER_REAL, &v, NULL)) _exit(2);
+    struct timespec ts = {1, 0};
+    while (!got[0] && nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+    }
+    _exit(got[0] == 1 ? 0 : 3);
   }
   int st;
   CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
-  CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
+  struct itimerval old;
+  CHECK(setitimer(ITIMER_REAL, &off, &old) == 0 && us(old.it_value) > 0);
 }
 
 // A timer armed before execve runs on in the new program (argv[1] is

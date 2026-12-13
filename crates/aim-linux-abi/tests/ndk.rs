@@ -183,6 +183,19 @@ impl Drop for Guest {
 }
 
 fn check(name: &str, args: &[&str]) {
+    check_output(name, args, |_| {});
+}
+
+fn native_children(out: &str, count: usize) {
+    assert_eq!(
+        out.matches("[native-fork] ready pid=").count(),
+        count,
+        "{out}"
+    );
+    assert!(!out.contains("[native-fork] fallback"), "{out}");
+}
+
+fn check_output(name: &str, args: &[&str], verify: impl FnOnce(&str)) {
     let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
         aim_paths::skip("the pinned NDK or the extracted image is missing");
         return;
@@ -194,6 +207,7 @@ fn check(name: &str, args: &[&str]) {
     let (ok, out) = g.run(&argv);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "{name} failed:\n{out}");
+    verify(&out);
 }
 
 #[test]
@@ -223,7 +237,7 @@ fn posix_record_locks() {
 
 #[test]
 fn posix_record_lock_stress() {
-    check("t_posix_lock_stress", &[]);
+    check_output("t_posix_lock_stress", &[], |out| native_children(out, 6));
 }
 
 #[test]
@@ -326,8 +340,7 @@ fn pseudo_terminals() {
             "PTY owner process lifecycle failed: {output}"
         );
         if args.len() == 1 {
-            assert!(output.contains("[native-fork] ready pid="), "{output}");
-            assert!(!output.contains("reason=pty "), "{output}");
+            native_children(&output, 7);
         }
     }
 }
@@ -557,7 +570,7 @@ fn cpu_timers() {
 
 #[test]
 fn interval_timers() {
-    check("t_itimer", &[]);
+    check_output("t_itimer", &[], |out| native_children(out, 3));
 }
 
 /// A process that dies of a fault its crash handler took (debuggerd's,
@@ -823,7 +836,7 @@ fn netlink_audit_and_generic() {
 
 #[test]
 fn netlink_user_unicast() {
-    check("t_nlunicast", &[]);
+    check_output("t_nlunicast", &[], |out| native_children(out, 3));
 }
 
 #[test]
@@ -868,6 +881,7 @@ fn lmkd() {
     let (ok, out) = g.run(&[&prog, "/data/local/tmp/lmkd"]);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_lmkd failed:\n{out}");
+    native_children(&out, 2);
 }
 
 /// The host priority of the thread of `pid` named `name`.
@@ -1357,6 +1371,7 @@ fn uevents() {
     let (ok, out) = g.run(&["--display", socket.to_str().unwrap(), &prog]);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_uevent failed:\n{out}");
+    native_children(&out, 1);
 }
 
 #[test]
@@ -1403,6 +1418,7 @@ fn uevents_hotplug() {
         vec![guest.into()],
     );
     assert_eq!(controller.join().unwrap(), b"arq");
+    native_children(&out, 1);
     println!("{out}");
     assert!(
         ok && out.contains("PASS"),

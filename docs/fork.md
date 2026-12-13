@@ -57,7 +57,11 @@ SIGCHLD forks and vfork without active host modules.
 The timer worker pauses between batches. The parent keeps its kqueue,
 including expirations that arrive during fork. The child discards POSIX
 timer IDs and pending signals, rebuilds shared timerfd watches and starts
-a new worker on demand. After joining the external
+a new worker on demand. [Interval timer and input workers](https://github.com/hahnlee/aim/issues/3162)
+publish their idle count outside runtime locks. Fork freezes that count
+until the parent resumes. The child clears its interval timers and CPU
+clock samples and resumes input monitoring at the boot-shared cursor.
+After joining the external
 signal router, the runner allows 5 ms for exiting host threads to retire.
 A host thread count mismatch at this stage causes EAGAIN.
 
@@ -182,8 +186,9 @@ host on exec. If the only active module is the daemon GPU client, both
 library names resolve to the same proxy and it exports `aim_gpu_child_v1`,
 the child discards all copied worker channels, queued commands, readback
 mappings, contexts and the session socket. It recreates displays on demand.
-Direct Metal calls and [other active modules](https://github.com/hahnlee/aim/issues/3163)
-still require spawn.
+[Memory counter reads](https://github.com/hahnlee/aim/issues/3163) leave no host
+objects. Starting a pressure watch creates a worker and pipes and still requires
+spawn, as do direct Metal calls and other stateful host modules.
 The [GPU test](../crates/aim-host-gpu/tests/fork.rs) checks a pixel before
 fork, in the child and again in the parent.
 
@@ -318,7 +323,7 @@ does not prove native execution (see [#3139](https://github.com/hahnlee/aim/issu
 
 Eligibility depends on live state. Unacknowledged guest peers, an unavailable
 PTY owner, unsupported trace states and
-[unexpected host workers](https://github.com/hahnlee/aim/issues/3162)
+unexpected host workers
 keep the spawn path. The native path joins the signal and verity workers
 and checks the host thread count against the caller, paused peers, the
 paused timer and network workers and idle process agents. Agents pause in poll between
