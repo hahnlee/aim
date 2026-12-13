@@ -1230,6 +1230,59 @@ static void fork_queue_poll(void) {
   puts("ok fork_queue_poll");
 }
 
+static void* reap_target(void* arg) {
+  pid_t pid = *(pid_t*)arg;
+  int status;
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42,
+        "waitpid after fork");
+  return NULL;
+}
+
+static void* peek_target(void* arg) {
+  pid_t pid = *(pid_t*)arg;
+  siginfo_t info = {0};
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  CHECK(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && info.si_pid == pid &&
+            info.si_code == CLD_EXITED && info.si_status == 42, "waitid after fork");
+  return NULL;
+}
+
+// Only the second child can release the first, so the wait spans fork.
+static void fork_child_wait(void) {
+  for (int peek = 0; peek < 2; ++peek) {
+    int go[2];
+    CHECK(!pipe(go), "wait barrier");
+    pid_t target = fork();
+    CHECK(target >= 0, "fork wait target");
+    if (!target) {
+      char c;
+      close(go[1]);
+      _exit(read(go[0], &c, 1) == 1 ? 42 : 1);
+    }
+    close(go[0]);
+    pthread_t peer;
+    __atomic_store_n(&peer_ready, 0, __ATOMIC_RELEASE);
+    CHECK(!pthread_create(&peer, NULL, peek ? peek_target : reap_target, &target),
+          "child waiter");
+    while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+    usleep(20000);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork while waiting");
+    if (!child) _exit(write(go[1], "w", 1) == 1 ? 0 : 1);
+    close(go[1]);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status, "wait writer");
+    CHECK(!pthread_join(peer, NULL), "join child waiter");
+    if (peek) {
+      CHECK(waitpid(target, &status, 0) == target && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 42, "reap after peek");
+    }
+    CHECK(waitpid(target, &status, WNOHANG) == -1 && errno == ECHILD, "already reaped");
+  }
+  puts("ok fork_child_wait");
+}
+
 // A peer waits for exit while the new child inherits both the pidfd and
 // an epoll interest that must wake only after the parent reaps the target.
 static void fork_pidfd_poll(void) {
@@ -4019,6 +4072,7 @@ int main(int argc, char** argv) {
       {"fork_posix_timer", fork_posix_timer},
       {"fork_socket_poll", fork_socket_poll},
       {"fork_queue_poll", fork_queue_poll},
+      {"fork_child_wait", fork_child_wait},
       {"fork_pidfd_poll", fork_pidfd_poll},
       {"fork_masked_poll", fork_masked_poll},
       {"fork_pipe_poll", fork_pipe_poll},

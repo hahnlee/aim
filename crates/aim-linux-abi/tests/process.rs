@@ -1139,6 +1139,7 @@ fn native_fork_default() {
         ("fork_posix_timer", 4),
         ("fork_socket_poll", 2),
         ("fork_queue_poll", 2),
+        ("fork_child_wait", 4),
         ("fork_pidfd_poll", 2),
         ("fork_masked_poll", 2),
         ("fork_pipe_poll", 2),

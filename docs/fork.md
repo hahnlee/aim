@@ -282,6 +282,12 @@ and sigsuspend across a private-table clone and nine native forks, including
 one with a disarmed POSIX timer. The waiters keep their priority and only
 the final directed signals may interrupt the sleepers.
 
+Blocking [child waits](https://github.com/hahnlee/aim/issues/3167) in
+`wait4` and `waitid` can pause after a host interrupt. A pending guest
+signal still interrupts the wait. A successful wait publishes its result
+before pausing. `fork_child_wait` makes a sibling release the target
+and checks both direct reaping and a `WNOWAIT` peek followed by one reap.
+
 [Pidfd polling](https://github.com/hahnlee/aim/issues/3166) can pause during
 fork while another thread waits for process exit. Darwin discards kqueues
 at fork. The child releases each copied reap watch reservation before

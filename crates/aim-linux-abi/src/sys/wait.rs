@@ -193,6 +193,29 @@ pub(super) fn put_rusage_of(who: i32, out: u64) -> i64 {
     0
 }
 
+// A blocking wait holds only local output buffers. Retry a fork wakeup,
+// but finish publishing a real child event before pausing at syscall exit.
+fn wait_child(nohang: bool, mut wait: impl FnMut() -> i32) -> i32 {
+    let peer = super::thread::current().filter(|_| !nohang && super::fork::native::enabled());
+    loop {
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
+        let result = wait();
+        let result = if result < 0 { -errno::last() } else { result };
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+            && result == -errno::EINTR
+        {
+            th.fork_wait.checkpoint(th);
+            if !super::signal::interrupted(th) {
+                continue;
+            }
+        }
+        return result;
+    }
+}
+
 pub fn wait4(a: [u64; 6]) -> i64 {
     let mut a = a;
     let pid = a[0] as i32;
@@ -242,9 +265,12 @@ pub fn wait4(a: [u64; 6]) -> i64 {
     let mut st = 0;
     // SAFETY: local buffers.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::wait4(pid, &mut st, hopts, &mut ru) };
+    let r = wait_child(options & WNOHANG != 0, || {
+        // SAFETY: local status and usage buffers.
+        unsafe { libc::wait4(pid, &mut st, hopts, &mut ru) }
+    });
     if r < 0 {
-        return -(errno::last() as i64);
+        return r as i64;
     }
     if r > 0 {
         // Read before the record goes with the entry.
@@ -365,8 +391,12 @@ pub fn waitid(a: [u64; 6]) -> i64 {
     }
     // SAFETY: local siginfo.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::waitid(htype, hid, &mut info, hopts) } < 0 {
-        return -(errno::last() as i64);
+    let r = wait_child(nohang, || {
+        // SAFETY: local siginfo.
+        unsafe { libc::waitid(htype, hid, &mut info, hopts) }
+    });
+    if r < 0 {
+        return r as i64;
     }
     if info.si_pid == 0 && idtype == P_PIDFD && options & WNOHANG == 0 {
         // A non-blocking pidfd whose process is still running.
