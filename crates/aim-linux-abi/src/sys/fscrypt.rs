@@ -664,11 +664,13 @@ pub(super) fn removed(inode: Option<u64>) -> Result<(), Errno> {
 }
 
 /// Whether the host path `host`, of a guest path in `area`, is off the data
-/// filesystem, so that it has no policy: in the tree of a read-only image
-/// root on another host filesystem. A writable area, or a bind of the data
-/// filesystem (read-only ones included, which are image areas), may be on
-/// it.
+/// filesystem, so that it has no policy. Kernfs holds synthetic nodes and
+/// recorded values. A read-only bind can still name data, so image paths
+/// qualify only under a root on a separate filesystem.
 pub(crate) fn off_data(host: &std::path::Path, area: crate::vfs::Area) -> Result<bool, Errno> {
+    if area == crate::vfs::Area::Kernfs {
+        return Ok(true);
+    }
     static IMAGE_DEVICE: OnceLock<Option<u64>> = OnceLock::new();
     if area != crate::vfs::Area::Image
         || !crate::vfs::read_only_root()
@@ -1703,6 +1705,25 @@ mod tests {
         add(&dir, &raw, &root()).unwrap();
         assert!(!locking().unwrap());
         std::fs::remove_dir_all(&host).unwrap();
+    }
+
+    #[test]
+    fn kernfs_excludes_nested_data_mounts_from_its_policy_exemption() {
+        use crate::vfs::{self, Area};
+        let (_guard, view) = vfs::test_view();
+        let sys = "/sys/fscrypt-test";
+        let data = "/sys/fscrypt-test/data";
+        vfs::add_mount(sys, view.join("run/kernfs"), Area::Kernfs, "sysfs", "sysfs").unwrap();
+        vfs::add_mount(data, view.join("data"), Area::Writable, "/data", "bind").unwrap();
+        let check = |guest| {
+            let (host, area) = vfs::lookup(guest);
+            off_data(&host, area).unwrap()
+        };
+        assert!(check("/sys/fscrypt-test/value"));
+        assert!(!check("/sys/fscrypt-test/data/file"));
+        assert!(vfs::remove_mount(data).unwrap());
+        assert!(check("/sys/fscrypt-test/data/file"));
+        assert!(vfs::remove_mount(sys).unwrap());
     }
 
     #[test]
