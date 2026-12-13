@@ -33,10 +33,13 @@
 //!   one `rename`, so readers see a complete entry or none. It is never
 //!   modified afterwards. A version bump changes every key, which
 //!   invalidates all older entries at once.
-//! - The index lets the runtime find an original's entry without hashing it
-//!   or opening anything: one `readlink` per ELF open. Index links are replaced atomically
+//! - A read-only image can share a sorted `paths-v1.bin` snapshot of these
+//!   links across processes. Other lookups use one `readlink` per ELF.
+//!   Index links are replaced atomically
 //!   (`rename` of a new symlink) when a file at a path changes, and are
 //!   checked against the file's current stat, so a stale link is a miss.
+
+mod image_index;
 
 use std::ffi::CString;
 use std::fs;
@@ -125,6 +128,7 @@ pub struct Cache {
     dir: PathBuf,
     /// An image's cache: the tree its index is relative to.
     image_root: Option<PathBuf>,
+    index: Option<std::sync::Arc<image_index::Index>>,
 }
 
 /// What [`Cache::translate_file`] did.
@@ -258,6 +262,7 @@ impl Cache {
         Cache {
             dir: dir.into(),
             image_root: None,
+            index: None,
         }
     }
 
@@ -269,13 +274,18 @@ impl Cache {
         Cache {
             dir: root.parent().unwrap_or(root).join("translated"),
             image_root: Some(root.to_path_buf()),
+            index: None,
         }
     }
 
     /// [`Cache::image`] if the image has a translation cache.
     pub fn image_of(root: &Path) -> Option<Cache> {
-        let cache = Cache::image(root);
-        cache.dir.is_dir().then_some(cache)
+        let mut cache = Cache::image(root);
+        if !cache.dir.is_dir() {
+            return None;
+        }
+        cache.index = image_index::Index::open(&cache.dir).map(std::sync::Arc::new);
+        Some(cache)
     }
 
     pub fn dir(&self) -> &Path {
@@ -334,11 +344,21 @@ impl Cache {
     /// The digest and summary (None in a link written before summaries)
     /// the index records for `host_path`, if the file has not changed since.
     fn read_index(&self, host_path: &Path, st: &FileStat) -> Option<(String, Option<String>)> {
+        if let Some(index) = &self.index
+            && let Some(target) = index.get(host_path.strip_prefix(self.image_root.as_ref()?).ok()?)
+            && let Some(hit) = Self::parse_index(target, &st.image_tag())
+        {
+            return Some(hit);
+        }
         let (link, want) = self.index_link(host_path, st)?;
         let target = fs::read_link(link).ok()?;
-        let mut fields = target.to_str()?.splitn(3, ' ');
+        Self::parse_index(target.to_str()?, &want)
+    }
+
+    fn parse_index(target: &str, want: &str) -> Option<(String, Option<String>)> {
+        let mut fields = target.splitn(3, ' ');
         let (tag, sha) = (fields.next()?, fields.next()?);
-        (tag == want && sha.len() == 64)
+        (tag == want && sha.len() == 64 && sha.as_bytes().iter().all(u8::is_ascii_hexdigit))
             .then(|| (sha.to_string(), fields.next().map(str::to_string)))
     }
 

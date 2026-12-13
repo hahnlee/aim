@@ -199,6 +199,14 @@ is replaced.
 
 ### Lookup order in linux-run
 
+After translation, `linux-translate --image` publishes a sorted snapshot
+of the path links as `translated/paths-v1.bin` by atomic rename. On a
+read-only volume, processes share its pages through Darwin `MAP_SHARED`.
+The header identifies the paths directory. Each lookup checks the file's
+inode, size and modification time against the stored link target.
+Older images, writable volumes, stale snapshots and missing entries
+use the individual links.
+
 For a file under its root `R`, linux-run looks in the image's cache
 `R/../translated` first, then in the user cache (`--cache`, default
 `~/Library/Caches/aim/translated`, indexed by host path), and rewrites at

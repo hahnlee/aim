@@ -83,6 +83,16 @@ eight alternating pairs with five timed batches after warm-up:
 All four improved in every pair. Including [four fixed mappings](performance.md#file-mappings)
 of libc++ per open took 21.44 vs 21.58 ms (six pairs faster).
 
+### Shared translation index
+
+The [mapped index](../storage.md#lookup-order-in-linux-run) matched all
+1,739 path links on the derived image and occupied 389,760 bytes.
+In 16 alternating pairs against 680902095, each fresh guest opened,
+statted and closed 320 distinct libraries in `/system/lib64` twice.
+Median process CPU on the first pass fell from 10.426 to 9.778 ms
+(14 pairs faster). The second pass was even at 3.189 vs 3.175 ms
+(eight pairs faster). The host filesystem cache stayed warm.
+
 ### Kernel file lookups
 
 Directory checks reuse the current walk's kernfs stat and omit sysfs

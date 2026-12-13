@@ -7,12 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [ELF path walks](boot-status/files.md#elf-path-walks), median repeat
-boot was 2.262 s vs 2.292 s on ecd8d7b57. Each build won four pairs.
-Median Zygote launch was 939 vs 945 ms and the five vdc waits totaled
-124 vs 127 ms. All 16 stopped-image clones passed BPF and odsign, forked
-SystemServer natively and detached normally. Two other baseline children
-fell back to spawn for `host-threads`.
+With the [shared translation index](boot-status/files.md#shared-translation-index),
+median repeat boot was 2.248 s vs 2.247 s on 680902095. Five of eight
+pairs were faster, with no clear overall speedup. All 16 stopped-image
+clones passed BPF and odsign, forked SystemServer natively and detached
+normally. One other child per build fell back to spawn for `host-threads`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
