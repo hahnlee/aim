@@ -97,13 +97,19 @@ and spawn together, pass `--gpu DIR` to guest-init instead of
 `--gpu-daemon DIR`. The userdata template uses direct ANGLE.
 Building aim-linux-abi with `--no-default-features` removes native fork.
 
-Five disposable headless boots reached `sys.boot_completed` in 3.781,
-4.337, 3.789, 3.705 and 3.613 s with 96, 95, 95, 93 and 95 native
-children. Five more boots sent SIGABRT to the test GMS process during
-startup. Each crash report identified the original PID and TID, with five
-native descendants per target. These runs recorded 503 native children.
-Across all ten runs the service logs showed 977 native children and no
-fallback.
+Five repeat boots from a stopped, updated data clone took 2.641, 2.890,
+2.822, 2.804 and 2.720 s to `sys.boot_completed`. Three interleaved boots
+from the older clone took 3.746, 3.659 and 3.645 s. The same binary
+launched 455 and 284 native children respectively with no fallback.
+The [older seed](https://github.com/hahnlee/aim/issues/3158) triggered
+permission regrant, code cache clearing and `boot-after-ota` dexopt.
+One matched log pair measured 658 vs 226 ms from PMS start to ready
+and 758 vs 362 ms from PMS ready to AMS ready. Earlier 3.6–4.3 s
+measurements from this seed included update work.
+
+Before the texture transport change, five additional boots sent SIGABRT
+to GMS during startup. Each dump identified the original PID and TID,
+with five native descendants per target and 503 native children overall.
 
 Separate probes sent SIGABRT five seconds after startup without launching
 apps. Two of ten probes switched to spawn. The pending peers were in
@@ -116,20 +122,19 @@ type remains unknown.
 
 BPF loading and odsign verification succeeded. Settings, Clock, Contacts
 and Calendar shared system_server's zygote and presented frames on all
-40 launches. Contacts triggered 19 instances of the
+32 launches. Contacts triggered 16 instances of the
 [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
 No [shutdown fault](https://github.com/hahnlee/aim/issues/3125) or
 interrupted guest fault was logged.
 
-The second ordinary boot failed the GPU log check. GMS UI presented
-223 frames and its texture upload ended early (op 76). The stop snapshot
-listed that process but the daemon did not confirm SIGKILL. Both repeat
-boots passed. A separate GMS UI upload in a crash test was cancelled
-on confirmed SIGKILL.
-The [worker test](../crates/aim-host-gpu/tests/worker.rs) reproduces a
-[truncated upload](https://github.com/hahnlee/aim/issues/3133) independently.
-A broken link releases that worker while the process can attach more.
-An interrupted mapped upload leaves the live buffer unchanged.
+A GMS UI texture upload (op 76) previously ended early after 223 frames,
+without confirmed SIGKILL. The [renderer](../tools/gpu-study/README.md)
+now stages 8 KiB through 64 MiB client textures before publication.
+GMS UI presented 100–115 frames per boot in all eight runs without a
+failed or cancelled worker. The original log lacks the upload length.
+The [worker test](../crates/aim-host-gpu/tests/worker.rs) interrupts an
+unpublished texture and a [streamed buffer](https://github.com/hahnlee/aim/issues/3133)
+and still requires a live client's truncated message to fail.
 
 An earlier [GMS abort](https://github.com/hahnlee/aim/issues/3139)
 traced to the [GPU client](https://github.com/hahnlee/aim/issues/3151).

@@ -159,7 +159,7 @@ glBufferData calls, all with null data. The 176 glBufferSubData calls
 submitted 1,259,036 bytes in 0.84 ms total, including queue flushes.
 Neither command waits for a reply. Subsequent glGetError waits include
 queued renderer work, so they cannot be attributed to copying the payload.
-This workload gives little reason to add a shared upload buffer.
+These measurements cover buffer commands only.
 
 The [command list](calls.rs) covers fixed-width state and draw calls.
 The [proxy](proxy.rs) and [renderer](render.rs) also handle shader
@@ -186,7 +186,17 @@ mapped ranges and pixel layout. The daemon enables ANGLE's emulated
 multi-draw extensions on Metal. A single multi-draw retains every vertex
 range and uses either copied client indices or element buffer offsets.
 
-Large uploads bypass the thread's batch queue. Transfers use a signed
+For `glTexSubImage2D` client pixels from 8 KiB through 64 MiB, each worker
+lazily opens a second shared mapping, writable by the client and read-only
+to the renderer. The command carries an offset only after the full copy.
+The renderer checks the unpack state, byte count and range. Before reuse
+the client waits for the worker to consume prior commands. Ordinary batches
+use up to 4 MiB of the mapping, larger transfers use it individually.
+The [fork test](../../crates/aim-host-gpu/tests/fork.rs) queues five 1 MiB
+stripes, overwrites the source and reads each stripe back. Smaller textures
+stay inline, larger ones stream, and unpack buffers keep their GL offsets.
+
+Other large uploads bypass the thread's batch queue. Transfers use a signed
 32-bit byte limit (2 GiB minus one byte). The threaded test compares a
 64 MiB + 16 byte buffer and checks a pixel read past the 64 MiB boundary.
 Use trusted input. Malformed layouts or broken connections can still abort

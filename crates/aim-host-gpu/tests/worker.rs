@@ -1,5 +1,7 @@
 //! Exercise the real daemon's process and worker boundaries without loading
 //! ANGLE into the test process.
+#[path = "../../../tools/gpu-study/shared.rs"]
+mod shared;
 #[path = "../../../tools/gpu-study/wire.rs"]
 mod wire;
 
@@ -14,7 +16,7 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
-use wire::{BUFFER_SUB, EGL_ERROR, SESSION, WORKER_READY};
+use wire::{BUFFER_SUB, EGL_ERROR, SESSION, UPLOAD_REGION, WORKER_READY};
 
 fn connect(path: &Path) -> UnixStream {
     let mut control = UnixStream::connect(path).unwrap();
@@ -56,6 +58,16 @@ fn partial(control: &UnixStream) -> UnixStream {
 fn interrupted_upload() {
     if std::env::args_os().any(|s| s == "interrupted-upload-client") {
         let control = connect(Path::new("gpu.sock"));
+        // A second worker dies while filling an unpublished texture. The
+        // renderer has the mapping but must never see a partial command.
+        let mut texture = worker(&control);
+        texture.write_all(&[UPLOAD_REGION]).unwrap();
+        let mut name = [0; 28];
+        texture.read_exact(&mut name).unwrap();
+        let region = shared::Mapping::open(&name, false, true).unwrap();
+        texture.write_all(&[UPLOAD_REGION]).unwrap();
+        // SAFETY: the first page of this client's writable upload region.
+        unsafe { region.ptr().write_bytes(1, 4096) };
         let _link = partial(&control);
         // SAFETY: terminate this isolated test client while its upload is live.
         assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGKILL) }, 0);
@@ -109,6 +121,8 @@ fn interrupted_upload() {
         output.status.success() && !log.contains("panicked"),
         "{log}"
     );
+    assert_eq!(log.matches("GPU worker cancelled:").count(), 1, "{log}");
+    assert_eq!(log.matches("GPU session failed:").count(), 1, "{log}");
     assert!(
         log.contains(&format!(
             "GPU worker cancelled: pid={} SIGKILL op={BUFFER_SUB} ",

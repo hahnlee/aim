@@ -37,6 +37,64 @@ fn initialize(dpy: u64) -> bool {
     ) == 1
 }
 
+// Queue five 1 MiB stripes without an intervening query. The proxy must
+// finish reading the first four before recycling their upload space.
+fn texture_stripes() {
+    let mut texture = 0u32;
+    let mut framebuffer = 0u32;
+    x(c"glGenTextures", &[1, (&raw mut texture) as u64]);
+    x(c"glBindTexture", &[0xde1, texture as u64]);
+    x(c"glTexStorage2D", &[0xde1, 1, 0x8058, 1024, 1280]);
+    let mut pixels = vec![0u32; 1024 * 256];
+    for stripe in 0..5 {
+        pixels.fill(0xff00_0010 + stripe);
+        x(
+            c"glTexSubImage2D",
+            &[
+                0xde1,
+                0,
+                0,
+                stripe as u64 * 256,
+                1024,
+                256,
+                0x1908,
+                0x1401,
+                pixels.as_ptr() as u64,
+            ],
+        );
+    }
+    pixels.fill(0);
+    x(c"glGenFramebuffers", &[1, (&raw mut framebuffer) as u64]);
+    x(c"glBindFramebuffer", &[0x8d40, framebuffer as u64]);
+    x(
+        c"glFramebufferTexture2D",
+        &[0x8d40, 0x8ce0, 0xde1, texture as u64, 0],
+    );
+    for stripe in 0..5 {
+        let mut pixel = 0u32;
+        x(
+            c"glReadPixels",
+            &[
+                1023,
+                stripe as u64 * 256 + 255,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                (&raw mut pixel) as u64,
+            ],
+        );
+        assert_eq!(pixel, 0xff00_0010 + stripe);
+    }
+    x(c"glBindFramebuffer", &[0x8d40, 0]);
+    x(
+        c"glDeleteFramebuffers",
+        &[1, (&raw const framebuffer) as u64],
+    );
+    x(c"glDeleteTextures", &[1, (&raw const texture) as u64]);
+    assert_eq!(x(c"glGetError", &[]), 0);
+}
+
 /// Draw a green triangle over red with a compiled program (which needs
 /// Metal's compiler service) and read one pixel back; initialize the
 /// display first unless `initialized`.
@@ -135,6 +193,7 @@ fn draw(dpy: u64, initialized: bool) -> Result<(), String> {
         c"glReadPixels",
         &[8, 8, 1, 1, 0x1908, 0x1401, &mut pixel as *mut _ as u64],
     );
+    texture_stripes();
     x(c"eglMakeCurrent", &[dpy, 0, 0, 0]);
     if pixel != 0xff00_ff00 {
         return Err(format!("pixel {pixel:#010x}"));

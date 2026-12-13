@@ -424,6 +424,7 @@ fn serve(mut out: UnixStream, op: &mut [u8; 1], session: &Mutex<Session>) -> io:
 
     let mut pixels = Vec::new();
     let mut shared = None::<shared::Mapping>;
+    let mut uploads = None::<shared::Mapping>;
     let mut vertices = Vec::new();
     let mut validation = true;
     let no_validation = session.lock().unwrap().no_validation.clone();
@@ -944,7 +945,8 @@ fn serve(mut out: UnixStream, op: &mut [u8; 1], session: &Mutex<Session>) -> io:
                     glFinish();
                     reply!(FINISH)
                 }
-                SHARED => {
+                UPLOAD_DRAIN => reply!(UPLOAD_DRAIN),
+                SHARED | UPLOAD_REGION => {
                     let mut random = [0u8; 12];
                     std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
                     let mut name = [0u8; 28];
@@ -953,17 +955,19 @@ fn serve(mut out: UnixStream, op: &mut [u8; 1], session: &Mutex<Session>) -> io:
                     for b in random {
                         write!(remaining, "{b:02x}")?;
                     }
-                    shared = Some(shared::Mapping::open(&name, true)?);
+                    let upload = op[0] == UPLOAD_REGION;
+                    let slot = if upload { &mut uploads } else { &mut shared };
+                    *slot = Some(shared::Mapping::open(&name, true, upload)?);
                     let name = Name(name);
                     out.write_all(&name.0)?;
                     let mut ack = [0];
                     r.0.read_exact(&mut ack)?;
-                    if ack != [SHARED] {
+                    if ack != *op {
                         return Err(io::Error::other("mapping acknowledgement"));
                     }
                 }
                 REGISTRY => decode::execute(&mut r, &mut out, session)?,
-                _ => render::execute(op[0], &mut r, &mut out, session)?,
+                _ => render::execute(op[0], &mut r, &mut out, session, uploads.as_ref())?,
             }
         }
         if r.0.read(op)? == 0 {

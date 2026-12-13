@@ -102,6 +102,7 @@ pub(super) fn execute(
     r: &mut Input,
     out: &mut UnixStream,
     session: &Mutex<Session>,
+    uploads: Option<&shared::Mapping>,
 ) -> io::Result<()> {
     macro_rules! w {
         () => {
@@ -322,7 +323,7 @@ pub(super) fn execute(
                 }
                 out.write_all(bytes(&[glUnmapBuffer(target) as u32]))?;
             }
-            TEX_UPLOAD => {
+            TEX_UPLOAD | TEX_SHARED => {
                 let (t, level, x, y, w, h, f, ty, n) = (
                     w!(),
                     w!(),
@@ -334,7 +335,7 @@ pub(super) fn execute(
                     w!(),
                     w!() as usize,
                 );
-                if n == u32::MAX as usize {
+                if op == TEX_UPLOAD && n == u32::MAX as usize {
                     let offset = w!() as usize | (w!() as usize) << 32;
                     if integer(0x88ef) == 0 {
                         return Err(io::Error::other("pixel unpack buffer not bound"));
@@ -354,8 +355,16 @@ pub(super) fn execute(
                             [integer(0xcf3), integer(0xcf4)]
                         )
                     );
-                    let b = r.bytes(n)?;
-                    glTexSubImage2D(t, level, x, y, w, h, f, ty, b.as_ptr())
+                    if op == TEX_SHARED {
+                        let at = w!() as usize;
+                        let region = uploads
+                            .filter(|_| at + n <= shared::LIMIT)
+                            .ok_or_else(|| io::Error::other("invalid texture upload range"))?;
+                        glTexSubImage2D(t, level, x, y, w, h, f, ty, region.ptr().add(at))
+                    } else {
+                        let b = r.bytes(n)?;
+                        glTexSubImage2D(t, level, x, y, w, h, f, ty, b.as_ptr())
+                    }
                 }
             }
             _ => return Err(io::Error::other("unknown GPU command")),

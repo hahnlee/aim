@@ -303,6 +303,9 @@ pub const VALIDATION: u8 = 96;
 pub const LABEL_OBJECT: u8 = 97;
 pub const COPY_EVENT: u8 = 98;
 pub const WORKER_READY: u8 = 99;
+pub const UPLOAD_REGION: u8 = 100;
+pub const TEX_SHARED: u8 = 101;
+pub const UPLOAD_DRAIN: u8 = 102;
 #[allow(non_camel_case_types)]
 pub type devices = usize;
 #[allow(non_camel_case_types)]

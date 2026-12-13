@@ -170,7 +170,30 @@ extern "C" fn glTexSubImage2D(
             ty,
             n.map_or(u32::MAX, Word::encode),
         ];
-        if let Some(n) = n {
+        if let Some(n @ 8192..=shared::LIMIT) = n {
+            // Publish the command only after copying the entire texture.
+            // Drain earlier reads before reusing any part of the mapping.
+            if l.uploads.is_none() {
+                l.uploads = Some(l.region(UPLOAD_REGION));
+            }
+            if l.upload_end + n > (4 << 20).max(n) {
+                l.submit(UPLOAD_DRAIN, &[], &[]);
+                assert_eq!(l.word(), UPLOAD_DRAIN as u32);
+                l.upload_end = 0;
+            }
+            let at = l.upload_end;
+            let src = data(p, n);
+            // SAFETY: a disjoint range of this worker's writable region.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    l.uploads.as_ref().unwrap().ptr().add(at),
+                    n,
+                );
+            }
+            l.upload_end = (at + n).next_multiple_of(16);
+            l.submit(TEX_SHARED, &args, &(at as u32).to_le_bytes())
+        } else if let Some(n) = n {
             l.submit(TEX_UPLOAD, &args, data(p, n))
         } else {
             l.submit(TEX_UPLOAD, &args, &(p as usize).to_le_bytes())

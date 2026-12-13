@@ -38,6 +38,8 @@ struct Link {
     gl_error_empty: bool,
     context: Option<Context>,
     pixels: Option<shared::Mapping>,
+    uploads: Option<shared::Mapping>,
+    upload_end: usize,
 }
 
 // Client-side arrays are context state, even when a different thread
@@ -93,6 +95,8 @@ fn attach(control: &mut UnixStream) -> std::io::Result<Link> {
         gl_error_empty: false,
         context: None,
         pixels: None,
+        uploads: None,
+        upload_end: 0,
     })
 }
 
@@ -132,6 +136,15 @@ impl Drop for Link {
 }
 
 impl Link {
+    fn region(&mut self, op: u8) -> shared::Mapping {
+        self.submit(op, &[], &[]);
+        let mut name = [0; 28];
+        self.receive(&mut name);
+        let mapping = shared::Mapping::open(&name, false, op == UPLOAD_REGION).unwrap();
+        self.socket.write_all(&[op]).unwrap();
+        mapping
+    }
+
     fn submit(&mut self, op: u8, words: &[u32], data: &[u8]) {
         self.egl_error_consumed = false;
         if op != EGL_ERROR {
@@ -487,11 +500,7 @@ unsafe extern "C" fn glReadPixels(x: u32, y: u32, w: u32, h: u32, f: u32, t: u32
     }
     with_link(|l| {
         if l.pixels.is_none() {
-            l.submit(SHARED, &[], &[]);
-            let mut name = [0; 28];
-            l.receive(&mut name);
-            l.pixels = Some(shared::Mapping::open(&name, false).unwrap());
-            l.socket.write_all(&[SHARED]).unwrap();
+            l.pixels = Some(l.region(SHARED));
         }
         l.submit(READ_PIXELS, &[x, y, w, h], &[]);
         assert_eq!(l.word(), READ_PIXELS as u32);

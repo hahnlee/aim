@@ -1,4 +1,4 @@
-// A private readback mapping per connection. The server unlinks its
+// Private readback and upload mappings per connection. The server unlinks its
 // temporary name as soon as the client acknowledges opening it.
 use std::{
     ffi::{c_char, c_void},
@@ -21,14 +21,21 @@ unsafe extern "C" {
 }
 pub struct Mapping(usize);
 impl Mapping {
-    pub fn open(name: &[u8; 28], create: bool) -> io::Result<Self> {
+    pub fn open(name: &[u8; 28], create: bool, upload: bool) -> io::Result<Self> {
         assert_eq!(name[27], 0);
         // SAFETY: the generated name is NUL terminated. Darwin O_RDWR,
         // O_CREAT and O_EXCL for the owner, O_RDONLY for the reader.
+        let prot = if create != upload { 3 } else { 1 };
         unsafe {
             let fd = shm_open(
                 name.as_ptr().cast(),
-                if create { 0xa02 } else { 0 },
+                if create {
+                    0xa02
+                } else if upload {
+                    2
+                } else {
+                    0
+                },
                 0o600i32,
             );
             if fd < 0 {
@@ -39,13 +46,13 @@ impl Mapping {
                 let file = std::fs::File::from(fd);
                 let result = file
                     .set_len(LIMIT as u64)
-                    .and_then(|_| Self::map(file.as_raw_fd(), 3));
+                    .and_then(|_| Self::map(file.as_raw_fd(), prot));
                 if result.is_err() {
                     shm_unlink(name.as_ptr().cast());
                 }
                 return result;
             }
-            Self::map(fd.as_raw_fd(), 1)
+            Self::map(fd.as_raw_fd(), prot)
         }
     }
     fn map(fd: i32, prot: i32) -> io::Result<Self> {

@@ -21,13 +21,12 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 Standard boots use [native fork](fork.md#android-zygote-study) for eligible
 zygote children and [a GPU daemon](../tools/gpu-study/README.md) for GLES.
-Five serial boots reached `sys.boot_completed` in 3.613–4.337 s
-(median 3.781 s). Including five GMS SIGABRT tests, 977 children used
-native fork with no recorded fallback. All 40 app launches presented
-frames and all five crash reports identified the target thread.
-One [GMS UI upload](https://github.com/hahnlee/aim/issues/3133) failed
-the GPU log check. [Peer timeouts](https://github.com/hahnlee/aim/issues/3157)
-still trigger spawn.
+Five repeat boots reached `sys.boot_completed` in 2.641–2.890 s
+(median 2.804 s). Three [post-OTA boots](https://github.com/hahnlee/aim/issues/3158)
+from an older data clone took 3.645–3.746 s. All eight used the same build.
+The 739 native children had no recorded fallback. All 32 app launches
+presented frames with no [GPU stream failure](https://github.com/hahnlee/aim/issues/3133).
+[Peer timeouts](https://github.com/hahnlee/aim/issues/3157) still trigger spawn.
 Ordinary fork preserves [consumed epoll edges](https://github.com/hahnlee/aim/issues/3153)
 at creation. [Shared event delivery limits](fork.md#shared-file-tables) remain.
 Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
@@ -56,14 +55,18 @@ target/release/aimctl --data "$data" shell am start -W -S -n com.android.setting
 target/release/aimctl --data "$data" stop
 ```
 
-Repeat with the same `$data` for a warm boot. [First boot](first-boot.md)
+For repeat boots, finish any image update and stop cleanly before
+cloning disposable data. Restoring an older clone repeats the upgrade. [First boot](first-boot.md)
 and [repeat boot measurements](perf-baseline.md) cover different workloads.
 
 ## Boot trace
 
 Run `tools/boot-trace.py "$data"` before the next boot overwrites the trace.
 Use `--timeline` for individual events or `--to init.svc.zygote=running` for
-the early critical path. See [trace format and examples](boot-status/running.md#boot-trace).
+the early critical path. Pass `--logcat FILE` with `aimctl logs -b all -v monotonic`
+output captured during that boot for framework phases and upgrade warnings.
+Logs can roll over, so missing markers do not establish a warm boot.
+See [trace format and examples](boot-status/running.md#boot-trace).
 
 ## Debugging
 
