@@ -456,15 +456,19 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     *INODES.lock().unwrap() = (!known.is_empty()).then_some(known);
 }
 
+fn cached_inode(st: &libc::stat) -> Option<(Option<Attr>, Option<Attr>)> {
+    let inodes = INODES.lock().unwrap();
+    let k = inodes.as_ref()?.get(&(st.st_dev, st.st_ino))?;
+    (k.ctime == (st.st_ctime, st.st_ctime_nsec)).then_some((k.guest, k.original))
+}
+
 /// The guest and original attributes of `host`, whose stat is `st`.
 fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
+    if let Some(attrs) = cached_inode(st) {
+        return attrs;
+    }
     let key = (st.st_dev, st.st_ino);
     let ctime = (st.st_ctime, st.st_ctime_nsec);
-    if let Some(k) = INODES.lock().unwrap().as_ref().and_then(|m| m.get(&key))
-        && k.ctime == ctime
-    {
-        return (k.guest, k.original);
-    }
     // The image's volume is read-only: no guest attribute to read there.
     let guest = if vfs::on_read_only_root(st.st_dev) {
         None
@@ -540,7 +544,10 @@ pub fn lookup(host: Host, guest: impl FnOnce() -> String) -> Attr {
 /// Apply the guest view to `st`, a host stat of `host`. The host owner is
 /// never the guest's.
 pub fn apply(host: Host, guest: impl FnOnce() -> String, st: &mut libc::stat) {
-    let a = lookup_stat(host, guest, st);
+    apply_attr(lookup_stat(host, guest, st), st);
+}
+
+fn apply_attr(a: Attr, st: &mut libc::stat) {
     st.st_uid = a.uid.unwrap_or(0);
     st.st_gid = a.gid.unwrap_or(0);
     if let Some(m) = a.mode {
@@ -1042,6 +1049,16 @@ fn path_stat_known(
     }
     if let Some(stat) = super::procfs::stat(guest, true) {
         return stat;
+    }
+    // A checked walk already has the directory's lstat. On the immutable
+    // root the inode cache alone supplies its attributes (see lookup_stat).
+    if let Some(mut stat) = known.copied()
+        && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+        && vfs::on_read_only_root(stat.st_dev)
+        && let Some((None, original)) = cached_inode(&stat)
+    {
+        apply_attr(original.unwrap_or_default(), &mut stat);
+        return Ok(stat);
     }
     let (host, area) = vfs::lookup(guest);
     use std::os::unix::ffi::OsStrExt;
@@ -1551,10 +1568,10 @@ mod tests {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: host path, local buffer.
         assert_eq!(unsafe { libc::lstat(h.as_ptr(), &mut st) }, 0);
-        let inodes = INODES.lock().unwrap();
-        let known = &inodes.as_ref().unwrap()[&(st.st_dev, st.st_ino)];
-        assert_eq!((known.guest, known.original), (Some(a), None));
-        drop(inodes);
+        assert_eq!(cached_inode(&st), Some((Some(a), None)));
+        let mut stale = st;
+        stale.st_ctime_nsec ^= 1;
+        assert_eq!(cached_inode(&stale), None);
         // ...until the inode changes, from any process: a chmod updates
         // the attribute and the ctime.
         record(

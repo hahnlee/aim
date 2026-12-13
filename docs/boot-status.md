@@ -11,10 +11,10 @@ New data reached boot completion in 2.96 and 2.87 s with a
 [matching template](first-boot.md#image-changes-and-existing-data).
 With only a stale template, the empty fallback took 6.87 and 7.46 s.
 
-Eight earlier repeat boots verified odsign, loaded BPF and launched Settings.
-With [shared mount invalidation](boot-status/timeline.md#path-lookup),
-median aimctl start to boot completion fell from 2.618 to 2.579 s.
-CPU to boot completion fell 2.8%, while CPU in the first five seconds rose 1.1%.
+Eight repeat-boot pairs verified odsign and BPF. Reusing
+[directory attributes](boot-status/timeline.md#path-lookup) reduced CPU
+for file lookup. Boot completion remained mixed (median 2.564 to 2.550 s,
+mean 2.579 to 2.625 s, four pairs faster).
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`
