@@ -110,6 +110,27 @@ In 12 alternating pairs of 20,000 small calls through the daemon,
 median p50 was 11.21 vs 11.19 µs and p99 was 20.88 vs 21.21 µs
 (lower in ten pairs).
 
+### First delivery
+
+The daemon writes one byte to the first page of each new Mach receive
+mapping before publishing it. This moves the initial page fault outside
+the driver lock. The rest of the mapping stays demand-paged.
+
+Three diagnostic boots on bccf2dc41 recorded 24,485 request and reply
+lock sections through `boot_progress_enable_screen`. The 795
+`IServiceManager.addService` requests accounted for the most cumulative
+lock time of any request type (3.03 ms). The longest individual section held
+the lock for 1.08 ms, including 1.07 ms writing an eight-byte reply.
+`IApplicationThread.bindApplication` held it for at least 10 µs in
+22 of 25 requests. Object translation and copying together accounted
+for 374 µs of their 450 µs total, including 10 µs of receiver writes.
+
+In four alternating diagnostic pairs, the median lock hold for the
+first observed delivery per destination PID fell from 5.17 to 3.08 µs.
+Median receiver write time fell from 1.77 µs to one timer tick (42 ns).
+Across all measured acquisitions, cumulative wait rose from 23.1 to
+26.7 ms. Waits can overlap and include scheduling delays.
+
 ## Driver–process path
 
 `aim-binder-host` has two halves. The `server` module is the daemon side,

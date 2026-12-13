@@ -823,6 +823,12 @@ impl Server {
                 let (vm_start, len) = (r.u64()?, r.u64()?);
                 let len = len.min(aim_binder_driver::MAX_MAPPING as u64);
                 let (entry, addr) = mach::new_shared_memory(len).map_err(|_| errno::ENOMEM)?;
+                // Fault in the first receive page before the driver publishes
+                // the buffer. First delivery holds the global Binder lock.
+                if len != 0 {
+                    // SAFETY: this fresh, writable mapping is still private.
+                    unsafe { (addr as *mut u8).write_volatile(0) };
+                }
                 let memory = Arc::new(SharedReceive {
                     addr,
                     len: len as usize,
