@@ -536,22 +536,26 @@ pub(super) fn peer_target(group: u64, fd: i32, key: Target) -> Option<i32> {
         .find(|&other| target(other) == Ok(key))
 }
 
-// An epoll can be held at unrelated slots after an ordinary fork.
-// Keep the descriptions stable between the snapshot and child admission.
+// The group follows the open description, not the descriptor number.
 pub(super) fn fork_groups(private: bool) -> Result<Vec<Transaction>, i32> {
     let mut groups = Vec::new();
-    for (fd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Epoll(_))) {
-        let Kind::Epoll(ep) = kind else {
-            unreachable!()
-        };
+    for (fd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Epoll(_) | Kind::Inotify(_))) {
         if !fdtab::visible(fd) {
             continue;
         }
-        if private && ep.group.get().is_none() {
-            let group = Queue::create(ep.id)?;
-            ep.group.get_or_init(|| group);
+        let (id, cell) = match &kind {
+            Kind::Epoll(ep) => (ep.id, &ep.group),
+            Kind::Inotify(ino) => {
+                ino.share_owner()?;
+                (ino.id, &ino.group)
+            }
+            _ => unreachable!(),
+        };
+        if private && cell.get().is_none() {
+            let group = Queue::create(id)?;
+            cell.get_or_init(|| group);
         }
-        if let Some(group) = ep.group.get() {
+        if let Some(group) = cell.get() {
             groups.push(group.clone());
         }
     }
@@ -563,8 +567,13 @@ pub(super) fn fork_groups(private: bool) -> Result<Vec<Transaction>, i32> {
 pub(super) fn group_files(slots: &[i32]) -> Vec<i32> {
     let mut files = Vec::new();
     for &fd in slots {
-        if let Some(Kind::Epoll(ep)) = fdtab::get(fd)
-            && let Some(group) = ep.group.get()
+        let kind = fdtab::get(fd);
+        let group = match &kind {
+            Some(Kind::Epoll(ep)) => ep.group.get(),
+            Some(Kind::Inotify(ino)) => ino.group.get(),
+            _ => None,
+        };
+        if let Some(group) = group
             && !files.contains(&group.fd())
         {
             files.push(group.fd());

@@ -2,6 +2,32 @@
 
 [Boot status](../boot-status.md)
 
+## Renderer startup
+
+The `prepare` lane of [boot-trace](https://github.com/hahnlee/aim/issues/3081)
+records consecutive intervals from guest-init entry through runtime layout,
+properties, APEX and script loading, and owner startup. The renderer
+handshake needs only its own bundle and socket. It runs during data attach.
+The verity store and package boot still require the mount.
+
+Three pairs of headless boots from clones of one stopped image alternated
+the old and new guest-init on the same signed runner (2026-12-13).
+The renderer was ready before attach finished in all three new boots.
+The median interval from attach completion to logd readiness fell from
+32.5 to 17.8 ms. The handshake took 9.9 ms. Median boot completion fell
+from 2.861 to 2.783 s, with two faster pairs and one slower. Attach and
+post-zygote variation account for much of the difference. All six boots
+verified odsign and BPF, used native fork for all 529 children and
+presented frames on all 24 launches.
+
+Median new-build times were 334 ms for attach completion, 1.116 s for
+zygote service start and another 1.668 s to boot completion. Within the
+last interval the event log measured 265 ms for preload, 228 ms for
+PackageManager, 361 ms from package readiness to ActivityManager readiness
+and 242 ms from there to screen enablement. Use differences between event
+timestamps because [the clock origin](https://github.com/hahnlee/aim/issues/3173)
+is the Mac's boot.
+
 ## Boot timeline (2026-09-30)
 
 One disposable data directory, first and second boot, host load about 9

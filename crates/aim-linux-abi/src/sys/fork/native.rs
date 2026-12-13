@@ -23,7 +23,7 @@ use std::{
 };
 use thread::fork_wait::Peers;
 
-// The interval timer and input watcher publish only waits outside all
+// The interval timer, input and O_ASYNC watchers publish only waits outside all
 // runtime locks. A negative count freezes both transitions until fork ends.
 static IDLE: AtomicI32 = AtomicI32::new(0);
 
@@ -86,7 +86,9 @@ pub(super) fn prepare(flags: u64, setup: &ChildSetup) -> Result<Prepared, &'stat
     if !enabled() {
         return Err("disabled");
     }
-    let flags = flags & !(super::CLONE_CHILD_SETTID | super::CLONE_CHILD_CLEARTID);
+    let untraced = flags & thread::CLONE_UNTRACED != 0;
+    let flags =
+        flags & !(super::CLONE_CHILD_SETTID | super::CLONE_CHILD_CLEARTID | thread::CLONE_UNTRACED);
     // fork::fork has already stripped the thread-group flags for clones
     // with a private file table.
     let supported = if setup.thread_of.is_some() {
@@ -148,7 +150,7 @@ pub(super) fn prepare(flags: u64, setup: &ChildSetup) -> Result<Prepared, &'stat
         }
         std::thread::sleep(Duration::from_micros(50));
     };
-    if !ptrace::can_fork(setup.traced) {
+    if !ptrace::can_fork(setup.traced, untraced) {
         return Err("traced");
     }
     Ok(Prepared {
@@ -280,6 +282,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         let mut workers = workers;
         workers.0 = 0;
         drop(workers);
+        crate::sys::fasync::reset_child();
         wait::discard_reap_watches(&queues);
         crate::sys::itimer::reset_child();
         timer.discard();

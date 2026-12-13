@@ -178,6 +178,7 @@ impl State {
 
 pub struct Inotify {
     pub(super) id: u64,
+    pub(super) group: std::sync::OnceLock<Arc<super::shared_files::Queue>>,
     state: Mutex<State>,
 }
 
@@ -331,6 +332,7 @@ pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
         kq,
         Kind::Inotify(Arc::new(Inotify {
             id: super::epoll::queue_id(),
+            group: Default::default(),
             state: Mutex::new(State {
                 next_wd: 1,
                 ..Default::default()
@@ -857,6 +859,18 @@ pub fn readable(fd: i32) -> Option<bool> {
 }
 
 impl Inotify {
+    pub(super) fn discard_watcher(&self) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(armed) = s.fasync.as_mut().and_then(|f| f.armed.take()) {
+            fdtab::unhide(armed.kq);
+            fdtab::unhide(armed.mirror);
+        }
+    }
+
+    pub(super) fn share_owner(&self) -> Result<(), errno::Errno> {
+        self.state.lock().unwrap().owner.share()
+    }
+
     /// Release the state, then signal the owner for each event queued
     /// under O_ASYNC: sending can reach another process's agent, which the
     /// inotify must not wait on locked.
@@ -962,6 +976,51 @@ fn disarm(armed: Armed) {
 /// F_SETFL's O_ASYNC change (Linux `inotify_fasync`) on inotify `ino`
 /// through guest fd `guest`, whose kqueue is `fd`.
 pub fn set_async(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<(), errno::Errno> {
+    let txn = ino.group.get().map(|g| g.begin()).transpose()?;
+    let old = ino.state.lock().unwrap().fasync.as_ref().map(|f| f.fd);
+    if old.is_some() != on {
+        let change = |enabled, number| {
+            if let Some(txn) = &txn {
+                txn.each(|peer| super::ptrace::inotify_async(peer, ino.id, number, enabled))?;
+            }
+            set_watcher(ino, fd, number, enabled)
+        };
+        if let Err(error) =
+            change(on, guest).and_then(|()| ino.state.lock().unwrap().owner.set_async(on))
+        {
+            if let Err(rollback) = change(!on, old.unwrap_or(guest)) {
+                crate::diag!("inotify O_ASYNC rollback: errno {rollback}");
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+// Arm before acknowledging F_SETFL, even if this holder never reads the
+// status flags. si_fd denotes the setter's number, not our surviving alias.
+pub(super) fn peer_async(peer: i32, id: u64, guest: i32, on: bool) -> Result<(), errno::Errno> {
+    use std::os::fd::AsRawFd;
+    for (fd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Inotify(ino) if ino.id == id)) {
+        let Kind::Inotify(ino) = kind else {
+            unreachable!()
+        };
+        let Some(group) = ino.group.get() else {
+            continue;
+        };
+        group.authorize(peer)?;
+        if !fdtab::visible(fd) {
+            continue;
+        }
+        let pin = fdtab::pin_guest(fd)?;
+        if matches!(pin.kind(), Some(Kind::Inotify(current)) if Arc::ptr_eq(current, &ino)) {
+            return set_watcher(&ino, pin.descriptor().as_raw_fd(), guest, on);
+        }
+    }
+    Err(errno::EBADF)
+}
+
+fn set_watcher(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<(), errno::Errno> {
     let mut s = ino.state.lock().unwrap();
     match (on, s.fasync.is_some()) {
         (true, false) => {
@@ -979,7 +1038,7 @@ pub fn set_async(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<()
         }
         _ => {}
     }
-    s.owner.set_async(on)
+    Ok(())
 }
 
 /// Fork: an inotify is its watches (each on an inherited vnode fd), its
@@ -989,6 +1048,7 @@ pub fn set_async(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<()
 pub(super) fn save(ino: &Inotify, w: &mut super::fork_state::Writer) {
     use std::os::unix::ffi::OsStrExt;
     w.u64(ino.id);
+    w.opt(ino.group.get(), |w, group| w.i32(group.fd()));
     let s = ino.state.lock().unwrap();
     w.seq(s.watches.iter(), |w, (wd, x)| {
         w.i32(*wd);
@@ -1021,6 +1081,7 @@ pub(super) fn save(ino: &Inotify, w: &mut super::fork_state::Writer) {
 
 pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
     let id = r.u64();
+    let group = r.opt(|r| super::shared_files::Queue::load(r.i32(), id));
     let watches = r.seq(|r| {
         let wd = r.i32();
         let fd = r.i32();
@@ -1054,6 +1115,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
     };
     Arc::new(Inotify {
         id,
+        group: group.map(Into::into).unwrap_or_default(),
         state: Mutex::new(state),
     })
 }
@@ -1078,6 +1140,9 @@ pub fn after_fork_child() -> Result<(), errno::Errno> {
                 libc::close(kq);
             }
             result?;
+        }
+        if let Some(group) = ino.group.get() {
+            group.join()?;
         }
         let mut s = ino.state.lock().unwrap_or_else(|e| e.into_inner());
         for (wd, w) in &s.watches {

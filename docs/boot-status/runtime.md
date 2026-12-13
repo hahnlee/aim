@@ -141,7 +141,9 @@ F_SETSIG or F_SETFL in either reaches both; each event is signalled once, by
 the process holding a POSIX record lock on that file, and another takes the
 lock once that process stops watching (clears O_ASYNC, hands the owner to
 Darwin), closes the file or exits; changes to the record hold a second lock
-on it, so concurrent ones from two processes are not lost (#2861). An exec
+on it, so concurrent ones from two processes are not lost (#2861). Inherited
+inotify holders register late O_ASYNC changes through their process agents,
+using the setter's descriptor number for si_fd even after dup (#2953). An exec
 that runs linux-run again carries the record and the registration of each fd
 it keeps (an exec in place keeps them anyway); SCM_RIGHTS does not carry them
 yet, so a receiver sees no owner and no F_SETSIG (#2878). An evdev signals its

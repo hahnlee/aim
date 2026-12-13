@@ -53,6 +53,7 @@ pub(super) const PIDFD: u32 = 32;
 pub(super) const EPOLL_EDGES: u32 = 33;
 pub(super) const EPOLL_TAKE: u32 = 34;
 pub(super) const EPOLL_ARM: u32 = 35;
+pub(super) const INOTIFY_ASYNC: u32 = 36;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -635,6 +636,14 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                 return err(e);
             }
             reply(crate::sys::inotify::consume(fd, &events), |_| {})
+        }
+        INOTIFY_ASYNC => {
+            let (id, guest, on) = (r.u64(), r.i32(), r.bool());
+            if !r.ok() || guest < 0 {
+                return err(EINVAL);
+            }
+            crate::sys::inotify::peer_async(peer, id, guest, on)
+                .map_or_else(err, |()| reply(0, |_| {}))
         }
         EPOLL_TAKE => {
             let group = r.u64();

@@ -180,7 +180,7 @@ pub struct CloneEvent {
 }
 
 pub fn clone_event(flags: u64) -> Option<CloneEvent> {
-    if TRACED.load(SeqCst) == 0 {
+    if flags & crate::sys::thread::CLONE_UNTRACED != 0 || TRACED.load(SeqCst) == 0 {
         return None;
     }
     let event = if flags & CLONE_VFORK != 0 {

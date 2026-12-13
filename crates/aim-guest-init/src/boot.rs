@@ -714,7 +714,13 @@ impl Boot {
             Duration::ZERO,
             format!("boot started at {:.3} (Unix time)", wall.as_secs_f64()),
         )];
-        let mut mark = |what: &str| timeline.push((epoch.elapsed(), what.to_string()));
+        let mut previous = epoch;
+        let mut mark = |what: &str| {
+            let now = Instant::now();
+            boot_trace::between("prepare", what, "", previous, now);
+            previous = now;
+            timeline.push((now - epoch, what.to_string()));
+        };
         let image_lease = aim_storage::system::ImageLease::read_root(&options.image)?;
         let image = ImageRoot::new(&options.image);
         if !image.exists("/system/etc/init/hw/init.rc") {
@@ -995,6 +1001,7 @@ impl Boot {
                 .owner_config()
                 .and_then(|owner| owner.write(&layout.runtime.join("posix-control-owner")))
                 .map_err(|error| error.to_string())?;
+            mark("POSIX owner started");
             Some(controller)
         } else {
             None
@@ -1020,6 +1027,7 @@ impl Boot {
                 .map_err(|error| format!("PTY owner locator: {error}"))?;
             aim_binder_host::pty_file::install_owner(&owner.config)
                 .map_err(|error| format!("PTY transport owner: {error}"))?;
+            mark("PTY owner started");
             Some(owner)
         } else {
             None
@@ -1145,12 +1153,24 @@ impl Boot {
             aim_services::volume::start_for_namespace(server.driver(), native_pid);
             mark("binder host and native services started");
         }
+        // The renderer needs only its bundle and private socket. Finish
+        // its handshake while the data volume is still attaching.
+        let gpu_daemon = match (&options.gpu_daemon, options.mode) {
+            (Some(bundle), RunMode::Run) => {
+                let renderer =
+                    crate::gpu::Daemon::start(bundle).map_err(|e| format!("GPU daemon: {e}"))?;
+                mark("GPU daemon ready");
+                Some(renderer)
+            }
+            _ => None,
+        };
         // The data image has been attaching while the boot prepared and the
         // owners that do not read it (POSIX locks, PTYs, binder, the native
         // services' construction) started; those that serve from it wait
         // for it: the verity store, then the app host's package boot.
         let verity_control = if options.mode == RunMode::Run {
             data_mount.borrow_mut().mount()?;
+            mark("data mount ready");
             let store = Arc::new(
                 aim_storage::fsverity::Store::new(
                     &layout.data.join("fs-verity"),
@@ -1169,6 +1189,7 @@ impl Boot {
             }
             .write(&layout.runtime.join("verity-control-owner"))
             .map_err(|error| format!("native verity owner locator: {error}"))?;
+            mark("verity owner started");
             Some(owner)
         } else {
             None
@@ -1176,12 +1197,6 @@ impl Boot {
         if let Some(services) = &native_services {
             services.start_app_host_package_boot();
         }
-        let gpu_daemon = match (&options.gpu_daemon, options.mode) {
-            (Some(bundle), RunMode::Run) => {
-                Some(crate::gpu::Daemon::start(bundle).map_err(|e| format!("GPU daemon: {e}"))?)
-            }
-            _ => None,
-        };
         let linux_run = LinuxRun {
             binary: linux_run_binary,
             image: options.image.clone(),

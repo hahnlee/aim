@@ -26,15 +26,16 @@ use the [GPU daemon](../tools/gpu-study/README.md). Direct Metal still
 needs spawn. [Pidfd waits](https://github.com/hahnlee/aim/issues/3166)
 no longer force artd to spawn during first-boot dexopt.
 Two isolated template builds and three boots from their output recorded
-522 native forks without fallback. Three subsequent boots from clones of
-the same stopped data reached `sys.boot_completed` in 2.729–3.431 s
-(median 2.731 s). All 264 forks were native and all 12 launches presented frames.
-No fatal signal was logged in these three boots.
+522 native forks without fallback. With [GPU startup during data attach](boot-status/timeline.md#renderer-startup),
+three boots from stopped clones reached `sys.boot_completed` in 2.757–2.814 s
+(median 2.783 s). All 265 forks were native and 12 launches presented frames.
 [Post-OTA data](https://github.com/hahnlee/aim/issues/3158) can trigger additional dexopt work.
 [Child waits](https://github.com/hahnlee/aim/issues/3167) can pause for
 fork. A missing peer acknowledgement still triggers spawn.
 [Inherited epolls](fork.md#shared-file-tables) wake on peer pipe
-readiness without periodic requests.
+readiness without periodic requests. [Inotify](boot-status/runtime.md)
+propagates O_ASYNC enabled after fork. An idle O_ASYNC watcher and
+CLONE_UNTRACED no longer force spawn.
 Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
 
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles

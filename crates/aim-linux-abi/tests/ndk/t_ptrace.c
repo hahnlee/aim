@@ -275,6 +275,31 @@ static void* short_thread(void* arg) {
   return NULL;
 }
 
+// CLONE_UNTRACED suppresses the automatic attach requested by TRACEFORK.
+// The tracee must reap its own child without an intervening event stop.
+static void trace_untraced_clone(void) {
+  int go[2];
+  CHECK(pipe(go) == 0);
+  pid_t c = fork();
+  if (c == 0) {
+    char b;
+    if (read(go[0], &b, 1) != 1) _exit(1);
+    pid_t g = syscall(__NR_clone, CLONE_UNTRACED | SIGCHLD, 0, 0, 0, 0);
+    if (g == 0) _exit(3);
+    int st = 0;
+    if (g < 0 || waitpid(g, &st, 0) != g || !WIFEXITED(st) || WEXITSTATUS(st) != 3)
+      _exit(2);
+    _exit(0);
+  }
+  CHECK(c > 0);
+  CHECK(ptrace(PTRACE_SEIZE, c, 0, PTRACE_O_TRACEFORK) == 0);
+  CHECK(write(go[1], "g", 1) == 1);
+  int st;
+  CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  close(go[0]);
+  close(go[1]);
+}
+
 static unsigned clone_wait_delay;
 
 // PTRACE_O_TRACECLONE: a traced thread's clone(CLONE_FILES) child and its
@@ -422,6 +447,7 @@ static void signals_to_another_process(void) {
 int main(int argc, char** argv) {
   if (argc == 2 && strcmp(argv[1], "--fork-events") == 0) {
     RUN(own_files_thread);
+    RUN(trace_untraced_clone);
     RUN(trace_clone_events);
     DONE();
   }
@@ -440,6 +466,7 @@ int main(int argc, char** argv) {
   RUN(errors);
   RUN(other_process_memory);
   RUN(other_process_proc);
+  RUN(trace_untraced_clone);
   RUN(trace_clone_events);
   RUN(own_files_thread);
   RUN(signals_to_another_process);

@@ -2456,6 +2456,50 @@ static int fasync_signals(int sig, int fd) {
   }
 }
 
+// Set both ownership and O_ASYNC after fork, through a number that no
+// longer exists in the recipient. No F_GETFL or read primes its watcher.
+static void inotify_late_async(void) {
+  int sig = SIGRTMIN + 2;
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  CHECK(!sigprocmask(SIG_BLOCK, &set, NULL), "block");
+  const char* dir = "/data/local/tmp/inotify-late";
+  const char* path = "/data/local/tmp/inotify-late/event";
+  unlink(path);
+  mkdir(dir, 0755);
+  int ino = inotify_init1(IN_NONBLOCK), go[2], ack[2];
+  CHECK(ino >= 0 && inotify_add_watch(ino, dir, IN_CREATE) >= 0, "watch");
+  CHECK(!pipe(go) && !pipe(ack), "pipes");
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  char byte;
+  if (!pid) {
+    close(go[1]);
+    close(ack[0]);
+    int alias = dup(ino);
+    CHECK(alias >= 0 && !close(ino), "move");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "registered");
+    CHECK(!close(open(path, O_CREAT | O_WRONLY, 0644)), "create");
+    CHECK(fasync_signals(sig, ino) == 1, "missing or duplicate event signal");
+    CHECK(fcntl(alias, F_GETFL) & O_ASYNC, "async status");
+    char buf[512];
+    CHECK(read(alias, buf, sizeof(buf)) > 0, "event");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(read(ack[0], &byte, 1) == 1, "ready");
+  CHECK(!fcntl(ino, F_SETOWN, pid) && !fcntl(ino, F_SETSIG, sig), "owner");
+  CHECK(!fcntl(ino, F_SETFL, O_ASYNC | O_NONBLOCK) && !close(ino), "enable and close");
+  CHECK(write(go[1], "g", 1) == 1, "start");
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && !status, "child %#x", status);
+  unlink(path);
+  rmdir(dir);
+  puts("ok inotify_late_async");
+}
+
 // A fork child shares an O_ASYNC socket and inotify with its parent, as
 // Linux's one open file: each event signals the owner once, also after
 // the parent clears and sets O_ASYNC again; F_SETSIG and O_ASYNC through
@@ -4404,6 +4448,7 @@ int main(int argc, char** argv) {
       {"fork_edges", fork_edges},
       {"fork_epoll_last_alias", fork_epoll_last_alias},
       {"fork_epoll_peer_exit", fork_epoll_peer_exit},
+      {"inotify_late_async", inotify_late_async},
       {"fork_epoll_remote", fork_epoll_remote},
       {"fork_epoll_control", fork_epoll_control},
       {"clone_watches", clone_watches},
