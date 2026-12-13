@@ -1229,7 +1229,11 @@ impl GuestProcess for Gathered {
     }
 
     fn copy_to_user(&mut self, address: u64, data: &[u8]) -> Result<(), Errno> {
-        self.reply.writes.push((address, data.to_vec()));
+        self.copy_to_user_owned(address, data.to_vec())
+    }
+
+    fn copy_to_user_owned(&mut self, address: u64, data: Vec<u8>) -> Result<(), Errno> {
+        self.reply.writes.push((address, data));
         Ok(())
     }
 

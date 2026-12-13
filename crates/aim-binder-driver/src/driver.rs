@@ -550,9 +550,6 @@ impl Driver {
             return (st, Err(errno::EFAULT));
         }
         let mut out = Vec::new();
-        if start == 0 {
-            out.extend_from_slice(&BR_NOOP.to_le_bytes());
-        }
         loop {
             let wait_for_proc_work = st.available_for_proc_work(proc, tid);
             let nonblocking = st.procs.get(&proc).is_some_and(|p| p.nonblocking);
@@ -607,6 +604,12 @@ impl Driver {
                 Some(t) => t.looper &= !LOOPER_WAITING,
                 None => return (st, Err(errno::EBADF)),
             }
+            // Parked reads restart. Allocate only when work is available,
+            // allowing for a completion and one transaction after BR_NOOP.
+            if out.is_empty() && start == 0 {
+                out.reserve(12 + TRANSACTION_DATA_SECCTX_SIZE);
+                out.extend_from_slice(&BR_NOOP.to_le_bytes());
+            }
             match st.read_pass(
                 proc,
                 tid,
@@ -621,11 +624,12 @@ impl Driver {
             }
         }
         let spawn = st.should_spawn_looper(proc, tid);
-        let mut result = guest.copy_to_user(bwr.read_buffer + start as u64, &out);
+        let consumed = start + out.len();
+        let mut result = guest.copy_to_user_owned(bwr.read_buffer + start as u64, out);
         if result.is_ok() && spawn {
             result = guest.copy_to_user(bwr.read_buffer, &BR_SPAWN_LOOPER.to_le_bytes());
         }
-        bwr.read_consumed = (start + out.len()) as u64;
+        bwr.read_consumed = consumed as u64;
         (st, result)
     }
 }

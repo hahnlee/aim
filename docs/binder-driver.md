@@ -128,6 +128,10 @@ runs it alone. The `client` module is what the syscall layer calls
   pairs, decoding a two-segment request with eight reserved descriptors
   and a one-write reply took a median 140 ns per pair of messages, down
   from 162.5 ns. This excludes Mach transport and driver execution.
+  Parked reads defer buffer allocation until work arrives. The server
+  moves the completed buffer into its reply. In 12 alternating pairs of
+  20,000 calls through the daemon (`tests/latency.rs`), the median p50
+  fell from 11.40 to 11.17 µs and p90 from 16.00 to 15.29 µs.
 - **Hand-offs.** A daemon thread sends the answers it produced when it is
   done with a request, one of them in the same `mach_msg` that waits for
   its next request, so the thread it wakes can take this CPU as this one
