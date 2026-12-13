@@ -1,5 +1,16 @@
 # Boot status
 
+The default image boots Android 16 through the original SystemServer,
+reaches `sys.boot_completed=1` and launches Settings. The separate
+[app host](app-host.md) starts apps without SystemServer. Its results are
+recorded [separately](boot-status/app-startup.md).
+
+## Latest check · 2026-12-13
+
+After [Binder read buffer changes](binder-driver.md#driverprocess-path),
+two repeat boots on disposable clones completed in 2.219 and 2.320 s
+without fork fallback. These were smoke checks without a paired control.
+
 With the default [Runtime APEX libc](boot-status/files.md#canonical-paths)
 and [Mach socket retirement](boot-status/logging.md#socket-retirement-and-systemserver),
 four headless repeat-boot pairs from the same stopped image reached
