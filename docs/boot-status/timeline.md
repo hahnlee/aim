@@ -227,6 +227,20 @@ post-zygote timing also varied. The cache alone cannot explain the gap.
 
 ## Path lookup
 
+Kernfs has no fscrypt policy. Directory walks now skip policy probes on
+that mount type. A nested data mount still uses its own policy. In three
+diagnostic boots per build, SystemServer main-thread samples during the
+system scan showed `lstat` under `fscrypt::path_lock` in 65 of 1,780
+samples before and zero of 1,746 after. Host `__open` and futex waits
+accounted for 257 and 236 samples after the change. These are wall-time
+samples, including waits.
+
+Four separate alternating pairs from one stopped image reduced median
+system scan from 150 to 143.5 ms and median boot from 2.595 to 2.557 s.
+Three boots were faster. The full delta includes earlier boot stages.
+After boot, median process CPU for 1,000 readlinks of an open file via
+`/proc/self/fd` fell from 15.85 to 14.50 ms (five batches per boot).
+
 On 2026-12-13, directory search began reusing inode attributes from the
 read-only root when device, inode and ctime match. Four alternating pairs
 measured guest process CPU for 3,000 stat calls after boot (median of
@@ -234,8 +248,9 @@ five timed batches per boot, then median across boots). For
 `/system/etc/permissions/platform.xml` it fell from 5.24 to 4.51 ms,
 for a missing sibling from 10.89 to 10.02 ms and with an extra
 `permissions/../` from 13.88 to 13.02 ms. Each improved in all four pairs.
-Across eight pairs including these four, the median system scan moved
-from 149 to 148.5 ms. The slowest candidate boot (3.040 s) was already
+Across eight pairs including these four, median boot completion moved
+from 2.564 to 2.550 s (mean 2.579 to 2.625 s, four faster) and the
+median system scan from 149 to 148.5 ms. The slowest candidate boot (3.040 s) was already
 232 ms behind its control at Zygote start. No consistent boot gain.
 
 On 2026-12-12, four pairs compared aca599939 with a build that groups
