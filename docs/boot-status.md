@@ -21,16 +21,20 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 
 All builds use [native fork](fork.md#android-zygote-study) for eligible
 headless and GPU proxy clients, including callers with interval timers,
-input monitoring or standalone PTYs. Standard boots use the
-[GPU daemon](../tools/gpu-study/README.md). Direct Metal still needs spawn.
-With [fixed SCM frame sizes](https://github.com/hahnlee/aim/issues/3164),
-three repeat boots reached `sys.boot_completed` in 2.765–2.993 s
-(median 2.775 s). All 272 children acknowledged native fork without
-fallback. All 12 app launches presented frames. [Post-OTA data](https://github.com/hahnlee/aim/issues/3158)
-can trigger additional dexopt work.
-[Peer timeouts](https://github.com/hahnlee/aim/issues/3157) still trigger spawn.
-Ordinary fork preserves [consumed epoll edges](https://github.com/hahnlee/aim/issues/3153)
-at creation. [Shared event delivery limits](fork.md#shared-file-tables) remain.
+input monitoring or standalone PTYs. Standard boots and template creation
+use the [GPU daemon](../tools/gpu-study/README.md). Direct Metal still
+needs spawn. [Pidfd waits](https://github.com/hahnlee/aim/issues/3166)
+no longer force artd to spawn during first-boot dexopt.
+Two isolated template builds and three boots from their output recorded
+522 native forks without fallback. Three subsequent boots from clones of
+the same stopped data reached `sys.boot_completed` in 2.729–3.431 s
+(median 2.731 s). All 264 forks were native and all 12 launches presented frames.
+No fatal signal was logged in these three boots.
+[Post-OTA data](https://github.com/hahnlee/aim/issues/3158) can trigger additional dexopt work.
+[Child waits](https://github.com/hahnlee/aim/issues/3167) can pause for
+fork. A missing peer acknowledgement still triggers spawn.
+[Inherited epolls](fork.md#shared-file-tables) wake on peer pipe
+readiness without periodic requests.
 Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
 
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles

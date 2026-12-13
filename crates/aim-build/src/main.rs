@@ -53,7 +53,7 @@ commands:
                          the change of every median from A to B
   template --output NEWDIR --image EXISTING_ROOT --host-runtime BIN_DIR
            --display-bin FILE --empty-template FILE [--boot-timeout SECONDS]
-                         isolated first-boot template from existing inputs;
+                         isolated first boot with the existing gpu-daemon bundle;
                          no graph build and no shared template replacement
   check-service-java DEX STUB_DEX
                          verify linkage and generated transaction codes; no build

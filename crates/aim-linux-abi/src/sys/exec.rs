@@ -108,6 +108,7 @@ pub struct ExecState {
     /// The owners of O_ASYNC files kept in the layer (`fasync::exec_text`).
     pub fasync: String,
     pub close_receipt: Option<i32>,
+    pub queue_slots: Vec<i32>,
 }
 
 const SIG_SETMASK: u64 = 2;
@@ -116,7 +117,7 @@ const SIG_IGN: u64 = 1;
 impl ExecState {
     pub fn commit_cloexec(&self) -> Result<(), String> {
         if let Some(fd) = self.close_receipt {
-            super::exec_fd_receipt::consume(fd)
+            super::exec_fd_receipt::consume(fd, &self.queue_slots)
                 .map_err(|error| format!("exec descriptor receipt: errno {error}"))?;
         }
         Ok(())
@@ -173,6 +174,7 @@ impl ExecState {
             regular_fds: String::new(),
             fasync: String::new(),
             close_receipt: None,
+            queue_slots: Vec::new(),
         }
     }
 }
@@ -572,25 +574,14 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
     trace_stage("relaunch.lifecycle.enter");
     let guard = super::fdtab::lifecycle();
     trace_stage("relaunch.receipt.capture");
-    if let Some(receipt) = &mut receipt {
-        if let Err(error) = receipt.capture() {
+    let descriptors = match receipt.capture() {
+        Ok(fds) => fds,
+        Err(error) => {
             drop(guard);
             return -(error as i64);
         }
-    }
+    };
     trace_stage("relaunch.descriptors");
-    let mut descriptors = Vec::new();
-    for fd in super::fd_visibility::visible() {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            let error = errno::last();
-            drop(guard);
-            return -(error as i64);
-        }
-        if !super::fdtab::closes_on_host_exec(fd, flags) {
-            descriptors.push(fd.to_string());
-        }
-    }
     let mut options = vec![
         arg("--guest-fds"),
         arg(descriptors.join(",")),
@@ -618,8 +609,17 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
     if !fasync.is_empty() {
         options.extend([arg("--fasync"), arg(fasync)]);
     }
-    if let Some(receipt) = &receipt {
-        options.extend([arg("--exec-close-receipt"), arg(receipt.fd().to_string())]);
+    options.extend([arg("--exec-close-receipt"), arg(receipt.fd().to_string())]);
+    if !receipt.queues.is_empty() {
+        options.extend([
+            arg("--exec-queues"),
+            arg(receipt
+                .queues
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")),
+        ]);
     }
     host.splice(1..1, options);
     let mut hargv: Vec<*const libc::c_char> = host.iter().map(|s| s.as_ptr()).collect();
@@ -635,22 +635,19 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
             return -(error as i64);
         }
     };
-    let cloexec_flags = match &receipt {
-        Some(receipt) => match receipt.retain_for_host_exec() {
-            Ok(flags) => Some(flags),
-            Err(error) => {
-                drop(guard);
-                drop(writer_flags);
-                return -(error as i64);
-            }
-        },
-        None => None,
+    let cloexec_flags = match receipt.retain_for_host_exec() {
+        Ok(flags) => flags,
+        Err(error) => {
+            drop(guard);
+            drop(writer_flags);
+            return -(error as i64);
+        }
     };
     trace_stage("relaunch.host-exec");
     unsafe { libc::execve(hargv[0], hargv.as_ptr(), henv.as_ptr()) };
     let error = errno::last();
-    drop(guard);
     drop(cloexec_flags);
+    drop(guard);
     drop(writer_flags);
     drop(records);
     drop(receipt);

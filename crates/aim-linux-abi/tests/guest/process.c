@@ -415,7 +415,7 @@ static void* write_edge(void* arg) {
 
 // Each writer leaves the pipe readable until both copies of the kqueue
 // have been checked. An edge belongs to the epoll instance, not the waiter.
-static void clone_edges(void) {
+static void shared_edges(int private_table, int untraced) {
   int a[2], b[2], p[2], q[2];
   CHECK(!pipe(a) && !pipe(b) && !pipe(p) && !pipe(q), "pipes");
   int ep = epoll_create1(0);
@@ -430,11 +430,18 @@ static void clone_edges(void) {
         e.data.u64 == 1 && write(b[1], "b", 1) == 1, "before clone");
   e.events = EPOLLIN | EPOLLET;
   CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e) == -1 && errno == EEXIST, "duplicate add");
-  pid_t child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  int alias = dup(ep);
+  CHECK(alias >= 0, "edge alias");
+  int flags = (private_table ? 0 : CLONE_FILES) | (untraced ? CLONE_UNTRACED : 0);
+  pid_t child = flags ? syscall(__NR_clone, flags | SIGCHLD, 0, 0, 0, 0) : fork();
   CHECK(child >= 0, "clone");
   struct pollfd peer = {.fd = child ? q[0] : p[0], .events = POLLIN};
   char c;
   if (!child) {
+    if (private_table) {
+      CHECK(close(ep) == 0 && dup2(p[0], ep) == ep, "reuse child epoll slot");
+      ep = alias;
+    }
     struct epoll_event before[2];
     int count = epoll_wait(ep, before, 2, 500);
     CHECK(count == 1 && before[0].data.u64 == 2, "inherited edges %d", count);
@@ -448,6 +455,7 @@ static void clone_edges(void) {
     }
     _exit(0);
   }
+  if (private_table) CHECK(!close(alias), "drop parent alias");
   CHECK(poll(&peer, 1, 3000) == 1 && read(q[0], &c, 1) == 1, "inherited");
   CHECK(!epoll_wait(ep, &e, 1, 0), "consumed pending edge");
   CHECK(read(a[0], &c, 1) == 1 && read(b[0], &c, 1) == 1, "drain");
@@ -489,6 +497,144 @@ static void clone_edges(void) {
   e.data.u64 = 4;
   CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add replacement");
   CHECK(epoll_wait(ep, &e, 1, 500) == 1 && e.data.u64 == 4, "replacement edge");
+}
+
+static void fork_epoll_last_alias(void) {
+  int a[2], b[2], sync[2];
+  CHECK(!pipe(a) && !pipe(b) && !pipe(sync), "pipes");
+  int ep = epoll_create1(0), alias = dup(a[0]);
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 83};
+  CHECK(alias >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "inherited add");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  if (!child) {
+    close(sync[0]);
+    CHECK(dup2(b[0], a[0]) == a[0] && !close(alias), "drop last local alias");
+    CHECK(write(b[1], "x", 1) == 1 && !epoll_wait(ep, &e, 1, 0), "unrelated pipe");
+    CHECK(read(b[0], &byte, 1) == 1 && read(b[0], &byte, 1) == 1, "writer private");
+    CHECK(write(a[1], "a", 1) == 1, "inherited write");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 83, "inherited edge");
+    e = (struct epoll_event){.events = EPOLLOUT | EPOLLONESHOT, .data.u64 = 84};
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[1], &e), "watch private writer");
+    CHECK(write(sync[1], "r", 1) == 1, "writer ready");
+    CHECK(read(b[0], &byte, 1) == 1, "exit");
+    _exit(0);
+  }
+  close(sync[1]);
+  CHECK(!close(alias) && !close(a[1]), "drop writer");
+  CHECK(write(b[1], "s", 1) == 1, "writer private");
+  CHECK(read(sync[0], &byte, 1) == 1, "registered writer");
+  CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.data.u64 == 84, "remote writer");
+  CHECK(read(a[0], &byte, 1) == 1, "drain");
+  CHECK(write(b[1], "g", 1) == 1, "signal");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "last alias child");
+  struct pollfd reader = {.fd = a[0], .events = POLLIN};
+  CHECK(poll(&reader, 1, 1000) == 1 && (reader.revents & POLLHUP) &&
+        !read(a[0], &byte, 1), "EOF after writer exit");
+  puts("ok fork_epoll_last_alias");
+}
+
+static void fork_epoll_remote(void) {
+  int go[2], ack[2], a[2];
+  CHECK(!pipe(go) && !pipe(ack), "sync");
+  int ep = epoll_create1(0);
+  CHECK(ep >= 0, "queue");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  struct epoll_event e;
+  if (!child) {
+    close(go[1]);
+    close(ack[0]);
+    CHECK(read(go[0], &byte, 1) == 1, "start");
+    CHECK(write(ack[1], "r", 1) == 1, "waiting");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 81 &&
+          (e.events & EPOLLIN), "remote edge");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "remote edge replay");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "modified");
+    CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.data.u64 == 82, "remote one shot");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "closed");
+    CHECK(!epoll_wait(ep, &e, 1, 20), "stale registration");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(!pipe(a), "private pipe");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLET, .data.u64 = 81};
+  CHECK(write(go[1], "g", 1) == 1 && read(ack[0], &byte, 1) == 1, "waiter");
+  usleep(30000);
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  usleep(30000);
+  CHECK(write(a[1], "x", 1) == 1 && read(ack[0], &byte, 1) == 1, "delivery");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "local edge replay");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 82};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e), "modify");
+  CHECK(write(go[1], "g", 1) == 1 && read(ack[0], &byte, 1) == 1, "one shot");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "local one-shot replay");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e) && !close(a[0]), "last close");
+  struct pollfd writer = {.fd = a[1], .events = POLLOUT};
+  CHECK(poll(&writer, 1, 0) == 1 && (writer.revents & POLLERR), "reader retained");
+  CHECK(write(go[1], "g", 1) == 1, "finish");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "remote child");
+  puts("ok fork_epoll_remote");
+}
+
+// Reuse the watched number for a different pipe in the child. Both
+// processes still hold the first pipe, but at different numbers.
+static void fork_epoll_control(void) {
+  int a[2], b[2], go[2], ack[2];
+  CHECK(!pipe(a) && !pipe(b) && !pipe(go) && !pipe(ack), "pipes");
+  int ep = epoll_create1(0), alias = dup(a[0]);
+  CHECK(ep >= 0 && alias >= 0, "queue and alias");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  struct epoll_event e;
+  if (!child) {
+    close(go[1]);
+    close(ack[0]);
+    CHECK(dup2(b[0], a[0]) == a[0], "replace watched number");
+    CHECK(write(ack[1], "r", 1) == 1, "ready");
+    CHECK(read(go[0], &byte, 1) == 1, "registered");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "unrelated replacement reported");
+    CHECK(write(a[1], "a", 1) == 1, "write target");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 12, "one shot");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "deleted");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "deleted registration");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(!close(alias) && read(ack[0], &byte, 1) == 1, "child ready");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 12};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  CHECK(write(b[1], "b", 1) == 1 && write(go[1], "g", 1) == 1, "unrelated write");
+  CHECK(read(ack[0], &byte, 1) == 1, "delivered");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "one-shot replay");
+  e = (struct epoll_event){.events = EPOLLIN, .data.u64 = 13};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e), "rearm");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_DEL, a[0], NULL), "delete");
+  CHECK(write(go[1], "g", 1) == 1, "finish");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "control child");
+  puts("ok fork_epoll_control");
+}
+
+static void fork_edges(void) {
+  shared_edges(1, 0);
+  puts("ok fork_edges");
+}
+
+static void untraced_edges(void) {
+  shared_edges(1, 1);
+  puts("ok untraced_edges");
+}
+
+static void clone_edges(void) {
+  shared_edges(0, 0);
   puts("ok clone_edges");
 }
 
@@ -1230,6 +1376,101 @@ static void fork_queue_poll(void) {
   puts("ok fork_queue_poll");
 }
 
+static void* reap_target(void* arg) {
+  pid_t pid = *(pid_t*)arg;
+  int status;
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42,
+        "waitpid after fork");
+  return NULL;
+}
+
+static void* peek_target(void* arg) {
+  pid_t pid = *(pid_t*)arg;
+  siginfo_t info = {0};
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  CHECK(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && info.si_pid == pid &&
+            info.si_code == CLD_EXITED && info.si_status == 42, "waitid after fork");
+  return NULL;
+}
+
+// Only the second child can release the first, so the wait spans fork.
+static void fork_child_wait(void) {
+  for (int peek = 0; peek < 2; ++peek) {
+    int go[2];
+    CHECK(!pipe(go), "wait barrier");
+    pid_t target = fork();
+    CHECK(target >= 0, "fork wait target");
+    if (!target) {
+      char c;
+      close(go[1]);
+      _exit(read(go[0], &c, 1) == 1 ? 42 : 1);
+    }
+    close(go[0]);
+    pthread_t peer;
+    __atomic_store_n(&peer_ready, 0, __ATOMIC_RELEASE);
+    CHECK(!pthread_create(&peer, NULL, peek ? peek_target : reap_target, &target),
+          "child waiter");
+    while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+    usleep(20000);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork while waiting");
+    if (!child) _exit(write(go[1], "w", 1) == 1 ? 0 : 1);
+    close(go[1]);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status, "wait writer");
+    CHECK(!pthread_join(peer, NULL), "join child waiter");
+    if (peek) {
+      CHECK(waitpid(target, &status, 0) == target && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 42, "reap after peek");
+    }
+    CHECK(waitpid(target, &status, WNOHANG) == -1 && errno == ECHILD, "already reaped");
+  }
+  puts("ok fork_child_wait");
+}
+
+// A peer waits for exit while the new child inherits both the pidfd and
+// an epoll interest that must wake only after the parent reaps the target.
+static void fork_pidfd_poll(void) {
+  int go[2];
+  CHECK(!pipe(go), "pidfd barrier");
+  pid_t target = fork();
+  CHECK(target >= 0, "fork target");
+  if (!target) {
+    char c;
+    close(go[1]);
+    _exit(read(go[0], &c, 1) == 1 ? 0 : 1);
+  }
+  close(go[0]);
+  int fd = pidfd_open(target, 0), ep = epoll_create1(0);
+  struct epoll_event ev = {.events = 0, .data.fd = fd};
+  CHECK(fd >= 0 && ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev), "watch reap");
+  pthread_t peer;
+  CHECK(!pthread_create(&peer, NULL, poll_readable, &fd), "pidfd poller");
+  while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+  usleep(20000);
+  pid_t child = fork();
+  CHECK(child >= 0, "fork observer");
+  if (!child) {
+    struct pollfd p = {.fd = fd};
+    CHECK(!poll(&p, 1, 0) && !epoll_wait(ep, &ev, 1, 0), "early reap");
+    CHECK(write(go[1], "x", 1) == 1, "release target");
+    CHECK(poll(&p, 1, 5000) == 1 && p.revents == POLLHUP, "child reap %#x", p.revents);
+    CHECK(epoll_wait(ep, &ev, 1, 5000) == 1 && ev.data.fd == fd &&
+          ev.events == EPOLLHUP, "child epoll reap %#x", ev.events);
+    _exit(0);
+  }
+  close(go[1]);
+  void* result;
+  CHECK(!pthread_join(peer, &result) && !result, "pidfd exit");
+  int status;
+  CHECK(waitpid(target, &status, 0) == target && !status, "reap target");
+  CHECK(waitpid(child, &status, 0) == child && !status, "reap observer");
+  close(fd);
+  close(ep);
+  puts("ok fork_pidfd_poll");
+}
+
 static void fork_pipe_poll(void) {
   int fds[2];
   CHECK(!pipe(fds), "pipe");
@@ -1763,6 +2004,98 @@ static void vfork_wait(void) {
   close(p[0]);
   close(p[1]);
   puts("ok vfork_wait");
+}
+
+// Rebuild a shared epoll on host exec while the parent is still a member.
+static void exec_edges(void) {
+  int p[2];
+  CHECK(!pipe(p), "exec edge pipe");
+  int ep = epoll_create1(0);
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 73};
+  CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e), "exec edge add");
+  CHECK(write(p[1], "x", 1) == 1, "exec edge write");
+  pid_t child = fork();
+  CHECK(child >= 0, "exec edge fork");
+  if (!child) {
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    timer_t timer;
+    CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec edge timer");
+    char number[32];
+    snprintf(number, sizeof(number), "%d", ep);
+    execl(self_path, "edge-restored", number, NULL);
+    _exit(3);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "exec edge child %#x", status);
+  CHECK(!epoll_wait(ep, &e, 1, 0), "duplicate after exec");
+  puts("ok exec_edges");
+}
+
+static void queue_survivors(void) {
+  struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+  timer_t timer;
+  CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec timer");
+  int p[2];
+  CHECK(!pipe(p) && dup2(p[0], 510) == 510 && dup2(p[1], 511) == 511, "exec pipe");
+  close(p[0]);
+  close(p[1]);
+  int ep = epoll_create1(EPOLL_CLOEXEC), ino = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  pid_t child = fork();
+  CHECK(child >= 0, "queue child");
+  if (!child) _exit(37);
+  int pid = pidfd_open(child, 0);
+  int queues[] = {ep, ino, pid};
+  for (int i = 0; i < 3; i++) {
+    CHECK(dup2(queues[i], 520 + i) == 520 + i && dup2(queues[i], 530 + i) == 530 + i,
+          "survivors %d", i);
+  }
+  CHECK(dup2(ep, 0) == 0, "queue on stdin");
+  struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.u64 = 77};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, 510, &event) && write(511, "a", 1) == 1, "edge");
+  CHECK(epoll_wait(ep, &event, 1, 1000) == 1 && event.data.u64 == 77, "consume edge");
+  event = (struct epoll_event){.events = EPOLLIN | EPOLLET, .data.u64 = 88};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, 522, &event), "watch pidfd");
+  siginfo_t info = {0};
+  CHECK(!waitid(P_PID, child, &info, WEXITED | WNOWAIT) && info.si_status == 37, "zombie");
+  int file = open("/data/local/tmp/queue-file", O_CREAT | O_TRUNC | O_RDWR, 0600);
+  CHECK(file >= 0 && dup2(file, 512) == 512, "watch file");
+  close(file);
+  CHECK(inotify_add_watch(ino, "/data/local/tmp/queue-file", IN_MODIFY) > 0, "watch");
+  CHECK(write(512, "b", 1) == 1, "modify");
+  struct pollfd ready = {.fd = ino, .events = POLLIN};
+  CHECK(poll(&ready, 1, 1000) == 1, "pending modification");
+  execl(self_path, "queue-restored", NULL);
+  CHECK(0, "exec survivors");
+}
+
+static void queue_restored(void) {
+  for (int i = 0; i < 3; i++) {
+    CHECK(fcntl(520 + i, F_GETFD) == 0 && fcntl(530 + i, F_GETFD) == 0, "open %d", i);
+  }
+  struct epoll_event event;
+  CHECK(epoll_wait(530, &event, 1, 1000) == 1 && event.data.u64 == 88 &&
+            (event.events & EPOLLIN), "pending pidfd edge");
+  CHECK(!epoll_wait(0, &event, 1, 0), "consumed edge replayed");
+  char byte;
+  CHECK(read(510, &byte, 1) == 1 && write(511, "c", 1) == 1, "new edge");
+  CHECK(epoll_wait(530, &event, 1, 1000) == 1 && event.data.u64 == 77, "missing edge");
+  CHECK(!epoll_wait(520, &event, 1, 0), "duplicate edge");
+  struct inotify_event note;
+  CHECK((fcntl(521, F_GETFL) & O_NONBLOCK) && read(521, &note, sizeof(note)) == sizeof(note)
+            && note.mask == IN_MODIFY, "pending note");
+  CHECK(read(531, &note, sizeof(note)) == -1 && errno == EAGAIN, "duplicate note");
+  CHECK(write(512, "d", 1) == 1, "modify after exec");
+  struct pollfd ready = {.fd = 531, .events = POLLIN};
+  CHECK(poll(&ready, 1, 1000) == 1 && read(531, &note, sizeof(note)) == sizeof(note)
+            && note.mask == IN_MODIFY, "new note");
+  siginfo_t info = {0};
+  CHECK(!waitid(P_PIDFD, 532, &info, WEXITED) && info.si_status == 37, "reap via alias");
+  ready = (struct pollfd){.fd = 522};
+  CHECK(poll(&ready, 1, 1000) == 1 && ready.revents == POLLHUP, "pidfd reap");
+  CHECK(epoll_wait(520, &event, 1, 1000) == 1 && event.data.u64 == 88 &&
+            (event.events & EPOLLHUP), "epoll reap");
+  unlink("/data/local/tmp/queue-file");
+  puts("ok queue_survivors");
 }
 
 static void kqueue_host_exec(void) {
@@ -3700,6 +4033,89 @@ static int cmp(const void* a, const void* b) {
   return x < y ? -1 : x > y;
 }
 
+// A peer closing its notification stream only invalidates that subscription.
+// It must neither report an event nor restart the guest's timeout.
+static void fork_epoll_peer_exit(void) {
+  int ep = epoll_create1(0), sync[2], ack[2];
+  CHECK(ep >= 0 && !pipe(sync) && !pipe(ack), "sync");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  struct epoll_event e = {.events = EPOLLIN, .data.u64 = 86};
+  char byte;
+  if (!child) {
+    close(sync[0]);
+    close(ack[1]);
+    int a[2];
+    CHECK(!pipe(a) && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "private add");
+    CHECK(write(sync[1], "r", 1) == 1 && read(ack[0], &byte, 1) == 1, "armed");
+    usleep(30000);
+    _exit(0);
+  }
+  close(sync[1]);
+  close(ack[0]);
+  CHECK(read(sync[0], &byte, 1) == 1, "registered");
+  for (int i = 0; i < 4; ++i)
+    CHECK(!epoll_wait(ep, &e, 1, 3), "cancel remote wait");
+  CHECK(write(ack[1], "g", 1) == 1, "exit");
+  double start = now_us();
+  CHECK(!epoll_wait(ep, &e, 1, 100), "peer exit while waiting");
+  CHECK(now_us() - start >= 95000, "early timeout");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "peer exit");
+  puts("ok fork_epoll_peer_exit");
+}
+
+// The target exists only in the writer. Timestamp each write after the
+// waiter has gone idle, then measure through epoll_wait returning.
+static void bench_epoll_remote(void) {
+  enum { N = 40 };
+  int ep = epoll_create1(0), sync[2], ack[2], a[2];
+  CHECK(ep >= 0 && !pipe(sync) && !pipe(ack), "sync");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 85};
+  char byte;
+  if (!child) {
+    close(sync[1]);
+    close(ack[0]);
+    CHECK(read(sync[0], &byte, 1) == 1, "registered");
+    double t[N];
+    for (int i = 0; i < N; ++i) {
+      CHECK(write(ack[1], "r", 1) == 1, "waiting");
+      CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 85, "delayed edge");
+      double end = now_us(), start;
+      CHECK(read(sync[0], &start, sizeof(start)) == sizeof(start), "timestamp");
+      t[i] = end - start;
+    }
+    CHECK(write(ack[1], "r", 1) == 1, "last edge");
+    qsort(t, N, sizeof(double), cmp);
+    dprintf(1, "bench remote epoll p50 %.0f us p90 %.0f us\n", t[N / 2], t[N * 9 / 10]);
+    CHECK(read(sync[0], &byte, 1) == 1, "deleted");
+    dprintf(2, "idle begin\n");
+    double start = now_us();
+    CHECK(!epoll_wait(ep, &e, 1, 500), "idle after delete");
+    dprintf(2, "idle end %.0f us\n", now_us() - start);
+    _exit(0);
+  }
+  close(sync[0]);
+  close(ack[1]);
+  CHECK(!pipe(a) && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  CHECK(write(sync[1], "g", 1) == 1, "start");
+  for (int i = 0; i < N; ++i) {
+    CHECK(read(ack[0], &byte, 1) == 1, "ready");
+    if (i) CHECK(read(a[0], &byte, 1) == 1, "drain");
+    usleep(5000 + (i * 7919) % 28000);
+    double start = now_us();
+    CHECK(write(a[1], "x", 1) == 1, "write");
+    CHECK(write(sync[1], &start, sizeof(start)) == sizeof(start), "send timestamp");
+  }
+  CHECK(read(ack[0], &byte, 1) == 1, "last delivery");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_DEL, a[0], NULL), "delete");
+  CHECK(write(sync[1], "g", 1) == 1, "idle");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "remote benchmark");
+}
+
 // fork+exit+wait and fork+exec+wait latency (p50 and p90 over N runs).
 static void bench(void) {
   enum { N = 50 };
@@ -3919,6 +4335,15 @@ int main(int argc, char** argv) {
   // An empty argv arrives as one empty argv[0].
   if (argc == 1 && argv[0][0] == 0) return 3;
   if (strcmp(argv[0], "exit") == 0) return 0;
+  if (argc == 2 && !strcmp(argv[0], "edge-restored")) {
+    struct epoll_event e;
+    CHECK(epoll_wait(atoi(argv[1]), &e, 1, 1000) == 1 && e.data.u64 == 73, "exec edge");
+    return 0;
+  }
+  if (!strcmp(argv[0], "queue-restored")) {
+    queue_restored();
+    return 0;
+  }
   if (!strcmp(argv[0], "queue-exec")) {
     for (int i = 0; i < 3; i++) CHECK(fcntl(512 + i, F_GETFD) == -1 && errno == EBADF, "closed");
     puts("ok kqueue_host_exec");
@@ -3952,6 +4377,10 @@ int main(int argc, char** argv) {
     pid_namespace(atoi(argv[2]));
     return 0;
   }
+  if (strcmp(which, "bench_epoll_remote") == 0) {
+    bench_epoll_remote();
+    return 0;
+  }
   if (strcmp(which, "bench_mappings") == 0 && argc == 4) {
     bench_mappings(atoi(argv[2]), atoi(argv[3]));
     return 0;
@@ -3971,12 +4400,20 @@ int main(int argc, char** argv) {
       {"clone_file_slots", clone_file_slots},
       {"clone_files", clone_files},
       {"clone_edges", clone_edges},
+      {"untraced_edges", untraced_edges},
+      {"fork_edges", fork_edges},
+      {"fork_epoll_last_alias", fork_epoll_last_alias},
+      {"fork_epoll_peer_exit", fork_epoll_peer_exit},
+      {"fork_epoll_remote", fork_epoll_remote},
+      {"fork_epoll_control", fork_epoll_control},
       {"clone_watches", clone_watches},
       {"clone_process_options", clone_process_options},
       {"fork_timer", fork_timer},
       {"fork_posix_timer", fork_posix_timer},
       {"fork_socket_poll", fork_socket_poll},
       {"fork_queue_poll", fork_queue_poll},
+      {"fork_child_wait", fork_child_wait},
+      {"fork_pidfd_poll", fork_pidfd_poll},
       {"fork_masked_poll", fork_masked_poll},
       {"fork_pipe_poll", fork_pipe_poll},
       {"fork_inotify_read", fork_inotify_read},
@@ -3990,6 +4427,8 @@ int main(int argc, char** argv) {
       {"oom_score_adj", oom_score_adj}, {"fork_wait", fork_wait},     {"fork_new_code", fork_new_code},
       {"pipe_echo", pipe_echo},     {"mount_ns", mount_ns},
       {"vfork_wait", vfork_wait},
+      {"exec_edges", exec_edges},
+      {"queue_survivors", queue_survivors},
       {"kqueue_host_exec", kqueue_host_exec},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},
       {"exec_script", exec_script}, {"exec_state", exec_state},

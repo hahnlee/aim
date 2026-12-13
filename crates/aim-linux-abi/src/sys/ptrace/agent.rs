@@ -51,6 +51,8 @@ pub(super) const WATCH: u32 = 30;
 pub(super) const CONSUMED: u32 = 31;
 pub(super) const PIDFD: u32 = 32;
 pub(super) const EPOLL_EDGES: u32 = 33;
+pub(super) const EPOLL_TAKE: u32 = 34;
+pub(super) const EPOLL_ARM: u32 = 35;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -365,27 +367,29 @@ fn change_idle(delta: i32) {
     }
 }
 
+fn idle_poll<const N: usize>(slots: [i32; N]) -> Result<(), i32> {
+    let mut fds = slots.map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    change_idle(1);
+    let result = loop {
+        // SAFETY: the local array has N initialized poll slots.
+        if unsafe { libc::poll(fds.as_mut_ptr(), N as u32, -1) } >= 0 {
+            break Ok(());
+        }
+        let error = crate::errno::last();
+        if error != crate::errno::EINTR {
+            break Err(error);
+        }
+    };
+    change_idle(-1);
+    result
+}
+
 fn readable(fd: i32) -> bool {
-    if crate::sys::fork::native::enabled() {
-        let mut p = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        change_idle(1);
-        let ok = loop {
-            // SAFETY: one local descriptor, owned by this worker.
-            if unsafe { libc::poll(&mut p, 1, -1) } >= 0 {
-                break true;
-            }
-            if crate::errno::last() != crate::errno::EINTR {
-                break false;
-            }
-        };
-        change_idle(-1);
-        return ok;
-    }
-    true
+    !crate::sys::fork::native::enabled() || idle_poll([fd]).is_ok()
 }
 
 pub(in crate::sys) struct IdleAgents(pub i32);
@@ -497,6 +501,31 @@ fn connection(fd: i32) {
             }
             continue;
         }
+        if op == EPOLL_ARM {
+            let group = r.u64();
+            let slot = if r.ok() && group != 0 {
+                crate::sys::epoll::peer_slot(peer, group, -1)
+            } else {
+                Err(crate::errno::EINVAL)
+            };
+            drop(req);
+            match slot {
+                Ok(epfd) => {
+                    // Closing this stream wakes the waiter. Closure at the
+                    // other end cancels our poll. Neither consumes a knote.
+                    if send(fd, &reply(0, |_| {}))
+                        && let Err(error) = idle_poll([fd, epfd])
+                    {
+                        crate::diag!("epoll subscription poll: errno {error}");
+                    }
+                }
+                Err(e) => {
+                    send(fd, &err(e));
+                }
+            }
+            close(fd);
+            return;
+        }
         if op == NOTIFY {
             let tid = r.i32();
             drop(req);
@@ -607,25 +636,68 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
             }
             reply(crate::sys::inotify::consume(fd, &events), |_| {})
         }
+        EPOLL_TAKE => {
+            let group = r.u64();
+            let limit = r.i32();
+            if !r.ok() || group == 0 || limit <= 0 {
+                return err(EINVAL);
+            }
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, -1) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            match crate::sys::epoll::take(epfd, limit as usize) {
+                Ok(events) => reply(0, |w| {
+                    w.seq(events.iter(), |w, e| {
+                        w.i32(e.fd);
+                        w.u32(e.bits);
+                        w.u64(e.data);
+                        w.i32(e.key.0);
+                        w.u64(e.key.1);
+                        w.u32(e.oneshot as u32);
+                        w.seq(e.filters.iter(), |w, f| w.i32(*f as i32));
+                    })
+                }),
+                Err(e) => err(e),
+            }
+        }
         EPOLL_EDGES => {
+            let group = r.u64();
             let epfd = r.i32();
-            let edges = r.seq(|r| (r.i32(), r.i32() as i16));
+            let edges = r.seq(|r| ((r.i32(), r.u64()), r.i32(), r.i32() as i16));
             if !r.ok() {
                 return err(EINVAL);
             }
-            if let Err(e) = crate::sys::shared_files::authorize(peer) {
-                return err(e);
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, epfd) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            // A process without the watched file has no local knote to drain.
+            let edges = edges
+                .into_iter()
+                .filter_map(|(key, fd, filter)| {
+                    crate::sys::epoll::peer_target(group, fd, key).map(|fd| (fd, filter))
+                })
+                .collect::<Vec<_>>();
+            if edges.is_empty() {
+                return reply(0, |_| {});
             }
             reply(crate::sys::epoll::consume_edges(epfd, &edges), |_| {})
         }
         EPOLL_CHANGE => {
+            let key = (r.i32(), r.u64());
+            let group = r.u64();
             let (epfd, op, fd, raw) = (r.i32(), r.u64(), r.i32(), [r.u64(), r.u64()]);
             if !r.ok() {
                 return err(EINVAL);
             }
-            if let Err(e) = crate::sys::shared_files::authorize(peer) {
-                return err(e);
-            }
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, epfd) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            let Some(fd) = crate::sys::epoll::peer_target(group, fd, key) else {
+                return reply(crate::sys::epoll::missing_target(epfd, op), |_| {});
+            };
             reply(crate::sys::epoll::remote(epfd, op, fd, raw), |_| {})
         }
         PIDFD => {

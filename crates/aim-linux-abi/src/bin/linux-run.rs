@@ -257,6 +257,19 @@ fn main() {
                 }
                 state.close_receipt = Some(fd);
             }
+            "--exec-queues" => {
+                let slots = value();
+                let list = slots.to_str().unwrap_or_else(|| usage());
+                if state.close_receipt.is_none() || !state.queue_slots.is_empty() {
+                    usage();
+                }
+                state.queue_slots =
+                    aim_linux_abi::sys::parse_guest_fds(list).unwrap_or_else(|_| usage());
+                aim_linux_abi::sys::reserve_fork_fds(list).unwrap_or_else(|error| {
+                    eprintln!("linux-run: exec queue reservation: errno {error}");
+                    std::process::exit(2)
+                });
+            }
             "--guest-fds" => {
                 explicit_guest_fds = true;
                 guest_fds = aim_linux_abi::sys::parse_guest_fds(&value().to_string_lossy())

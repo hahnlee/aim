@@ -98,8 +98,8 @@ Binder, a Unix socket and the proxy library layout. The daemon owns Metal
 and exits when guest-init closes its control pipe after service teardown.
 
 Direct ANGLE still requires snapshot spawn for XPC. Guest-init selects
-it with `--gpu DIR` instead of `--gpu-daemon DIR`. The userdata template
-uses direct ANGLE. All builds include native fork.
+it with `--gpu DIR` instead of `--gpu-daemon DIR`. Both template builders use the
+GPU daemon. All builds include native fork.
 
 Five repeat boots from a stopped, updated data clone took 2.641, 2.890,
 2.822, 2.804 and 2.720 s to `sys.boot_completed`. Three interleaved boots
@@ -282,6 +282,19 @@ and sigsuspend across a private-table clone and nine native forks, including
 one with a disarmed POSIX timer. The waiters keep their priority and only
 the final directed signals may interrupt the sleepers.
 
+Blocking [child waits](https://github.com/hahnlee/aim/issues/3167) in
+`wait4` and `waitid` can pause after a host interrupt. A pending guest
+signal still interrupts the wait. A successful wait publishes its result
+before pausing. `fork_child_wait` makes a sibling release the target
+and checks both direct reaping and a `WNOWAIT` peek followed by one reap.
+
+[Pidfd polling](https://github.com/hahnlee/aim/issues/3166) can pause during
+fork while another thread waits for process exit. Darwin discards kqueues
+at fork. The child releases each copied reap watch reservation before
+its number can be reused, then rebuilds the watch and its epoll aliases.
+`fork_pidfd_poll` distinguishes the parent's exit notification from the
+child's poll and epoll hangups after reap.
+
 A [spawn-only artd run](https://github.com/hahnlee/aim/issues/3137)
 failed while publishing FD 27 with EBADF. A subprocess regression test
 reproduced that error by publishing a new slot after the parent pinned
@@ -344,8 +357,14 @@ Darwin discards kqueues on host exec even after clearing FD_CLOEXEC.
 [`kqueue_host_exec`](https://github.com/hahnlee/aim/issues/3147) checks
 that close-on-exec epoll, inotify and pidfd aliases survive failed exec
 and close on successful exec. They stay out of the inherited descriptor
-inventory and the delayed close receipt. [Queues without FD_CLOEXEC](https://github.com/hahnlee/aim/issues/3150)
-still need restoration across a host relaunch.
+inventory and the delayed close receipt.
+For [surviving queues](https://github.com/hahnlee/aim/issues/3150), the
+new runner reserves the missing slots before runtime setup. The exec
+receipt carries alias groups, status flags, inotify watches and queued
+records, pidfd identities and epoll interests. The runner restores pidfds
+and inotify before registering epoll interests, then suppresses edges
+consumed before exec. `queue_survivors` checks these across a forced host
+relaunch, including a standard stream and a child awaiting reap.
 
 Runtime reader/writer locks use pthreads.
 A [system_server sample](https://github.com/hahnlee/aim/issues/3127)
@@ -575,10 +594,35 @@ pause. Spawn snapshots under the descriptor lifecycle guard. The child
 consumes notifications that rebuilding would replay for previously
 reported levels. `epoll_fork` checks a consumed edge beside a pending
 one through a duplicate, then drains and rewrites the first pipe.
+
 With [private file tables](https://github.com/hahnlee/aim/issues/3153),
-later waits and interest changes still use separate queues. A slot generation
-invalidates stale interests on close or replacement. Even a no-op kevent
-change can [requeue an edge](https://github.com/hahnlee/aim/issues/3142),
+each inherited epoll has a separate unlinked lock file. The lock spans
+the snapshot and child admission. Membership follows the epoll description
+across dup and host exec. Agents verify the sender's locks and resolve
+the local queue and target before applying control changes or consuming
+edges. Pipes and sockets retain their Darwin inode across fork. Kqueues
+have inode zero and carry a generated identity instead. `fork_edges`
+races waiters using different epoll numbers. `fork_epoll_control` replaces
+a watched slot before ADD and checks one-shot delivery, MOD and DEL
+through a remaining alias. `exec_edges` checks consumption across exec.
+
+When a waiter has [no local alias](https://github.com/hahnlee/aim/issues/3168),
+the peer agent takes pending events under the same transaction. A private
+registration wakes an existing wait with EVFILT_USER. After a missing
+registration or stale slot, blocking waits [subscribe to peer readiness](https://github.com/hahnlee/aim/issues/3169)
+under the queue lock and release it before sleeping. Each peer polls its
+kqueue and a dedicated stream. Closing the stream wakes the other side
+on readiness or cancellation. No extra descriptor keeps the pipe open.
+Zero-time waits query peers directly.
+
+`fork_epoll_remote` checks delayed ADD, edges, one-shot rearm and last
+close. `fork_epoll_last_alias` checks slot reuse, delivery in both directions
+and EOF on writer exit. `fork_epoll_peer_exit` covers cancellation and
+timeout across peer exit. `bench_epoll_remote` measures 40 delayed writes
+and a 500 ms idle wait after deletion.
+
+A slot generation invalidates stale interests on close or replacement.
+Even a no-op kevent change can [requeue an edge](https://github.com/hahnlee/aim/issues/3142),
 so duplicate ADD checks the generation without touching the queue.
 `clone_edges` checks inheritance, duplicate ADD, slot reuse, two pipes
 with maxevents one, explicit rearm and competing waiters on an immediate

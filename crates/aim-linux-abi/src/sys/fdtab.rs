@@ -1472,17 +1472,6 @@ pub fn anon_name(fd: i32) -> Option<String> {
     )
 }
 
-/// Darwin discards kqueues across host exec even if FD_CLOEXEC is
-/// temporarily cleared. Leave close-on-exec queues to that commit, out
-/// of both the inherited inventory and the delayed close receipt.
-pub(super) fn closes_on_host_exec(fd: i32, flags: i32) -> bool {
-    flags & libc::FD_CLOEXEC != 0
-        && matches!(
-            get(fd),
-            Some(Kind::Epoll(_) | Kind::Inotify(_) | Kind::PidFd(_))
-        )
-}
-
 /// Reserve even the private kqueue aliases of paused readers. Darwin
 /// discards them too, and dropping a pin must not close a reused slot.
 pub fn kqueue_fds() -> Vec<i32> {
@@ -2033,6 +2022,15 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
 /// an input device is opened again, and a binder file is the parent's
 /// process of the driver.
 pub(super) fn fork_save_slots(w: &mut super::fork_state::Writer, slots: &[i32]) {
+    save_kinds(w, slots);
+    // Private targets are installed from the explicit fork receipt before the
+    // runtime starts. Parent-only guards and transient pins are not inherited.
+    w.seq(std::iter::empty::<i32>(), |w, fd| w.i32(fd));
+    w.seq(slots.iter(), |w, &fd| w.i32(fd));
+    super::fasync::fork_save_slots(w, slots);
+}
+
+pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
     let table = TABLE.read();
     let mut objects: Vec<*const ()> = Vec::new();
     let mut entries: Vec<(i32, &Kind, usize, bool)> = Vec::new();
@@ -2179,14 +2177,9 @@ pub(super) fn fork_save_slots(w: &mut super::fork_state::Writer, slots: &[i32]) 
             Kind::Content | Kind::Evdev(_) | Kind::Binder(_) => unreachable!(),
         }
     });
-    // Private targets are installed from the explicit fork receipt before the
-    // runtime starts. Parent-only guards and transient pins are not inherited.
-    w.seq(std::iter::empty::<i32>(), |w, fd| w.i32(fd));
-    w.seq(slots.iter(), |w, &fd| w.i32(fd));
-    super::fasync::fork_save_slots(w, slots);
 }
 
-pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
+pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
     let mut objects: Vec<Kind> = Vec::new();
     let mut inherited_writers = Vec::new();
     let entries = r.seq(|r| {
@@ -2310,8 +2303,12 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
             insert(fd, k);
         }
     }
-    keep_inherited_hidden(r.seq(|r| r.i32()));
     RESTORED_PRIVATE.with(|targets| targets.borrow_mut().extend(inherited_writers));
+}
+
+pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
+    restore_kinds(r);
+    keep_inherited_hidden(r.seq(|r| r.i32()));
     let visible = r.seq(|r| r.i32());
     for fd in visible {
         if let Err(error) = publish_existing(fd) {

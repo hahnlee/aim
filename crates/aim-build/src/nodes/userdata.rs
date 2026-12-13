@@ -227,13 +227,13 @@ pub fn template() -> Node {
             Dep::order_only("host/linux-run"),
             Dep::order_only("host/aim-display"),
             Dep::order_only("host/aim-binderd"),
-            Dep::order_only("angle"),
+            Dep::order_only("gpu-daemon"),
         ],
         inputs: Vec::new(),
         // Named after the SKU, which the build boot names.
         outputs: Vec::new(),
         tools: Vec::new(),
-        recipe: 6,
+        recipe: 7,
         action: Action::UserdataTemplate,
         boot: true,
     }
@@ -337,6 +337,7 @@ fn isolated_output(config: &IsolatedTemplate) -> Result<PathBuf, String> {
     let output = canonical_future(&config.output)?;
     for input in [
         out(),
+        aim_paths::gpu_daemon(),
         config.image.clone(),
         config.host_runtime.clone(),
         config.display.clone(),
@@ -363,6 +364,8 @@ fn template_inputs(config: &IsolatedTemplate) -> Result<serde_json::Value, Strin
         "identity": aim_android_image::identity::read_tree_identity(&config.image)?.ok_or("template image has no identity")?,
         "overlay_receipt_sha256": hash(&config.image.join(".overlay-receipt"))?,
         "host_runtime": fs::canonicalize(&config.host_runtime).map_err(|error| error.to_string())?,
+        "gpu_daemon_sha256": crate::hash::tree_hash(&aim_paths::gpu_daemon())
+            .map_err(|error| format!("{}: {error}", aim_paths::gpu_daemon().display()))?,
         "guest_init_sha256": hash(&config.host_runtime.join("guest-init"))?,
         "linux_run_sha256": hash(&config.host_runtime.join("linux-run"))?,
         "posix_lock_holder_sha256": hash(&config.host_runtime.join("aim-lock-holder"))?,
@@ -608,8 +611,8 @@ fn first_boot_owned(
                 .arg("--data")
                 .arg(dir)
                 .arg("--run")
-                .arg("--gpu")
-                .arg(aim_paths::angle())
+                .arg("--gpu-daemon")
+                .arg(aim_paths::gpu_daemon())
                 .arg("--vulkan")
                 .arg(aim_paths::moltenvk())
                 .arg("--display")
@@ -618,11 +621,7 @@ fn first_boot_owned(
                 .arg(config.output.join("inputs"));
             command
         }
-        None => {
-            let mut command = boot::guest_init_base(ctx, dir, &display_dir.0.join("display"));
-            command.arg("--gpu").arg(aim_paths::angle());
-            command
-        }
+        None => boot::guest_init(ctx, dir, &display_dir.0.join("display")),
     };
     if native_package {
         command
@@ -1040,6 +1039,17 @@ fn check(
 mod isolation_tests {
     use super::*;
     #[test]
+    fn template_orders_the_renderer_before_first_boot() {
+        let node = template();
+        assert!(
+            node.deps
+                .iter()
+                .any(|d| d.node == "gpu-daemon" && d.order_only)
+        );
+        assert!(!node.deps.iter().any(|d| d.node == "angle"));
+    }
+
+    #[test]
     fn protected_inputs_and_symlink_aliases_cannot_be_outputs() {
         let directory =
             std::env::temp_dir().join(format!("aim-template-isolation-{}", std::process::id()));
@@ -1057,6 +1067,8 @@ mod isolation_tests {
             boot_timeout: DEFAULT_BOOT_TIMEOUT,
         };
         assert!(isolated_output(&config).is_ok());
+        config.output = aim_paths::gpu_daemon().join("must-not-create");
+        assert!(isolated_output(&config).is_err());
         config.output = out().join("must-not-create");
         assert!(isolated_output(&config).is_err());
         config.output = image.join("nested");

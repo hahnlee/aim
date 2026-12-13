@@ -163,10 +163,38 @@ pub(super) fn consumed(pid: i32, fd: i32, events: &[u8]) -> Result<(), i32> {
     call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
 }
 
-pub(super) fn epoll_edges(pid: i32, epfd: i32, edges: &[(i32, i16)]) -> Result<(), i32> {
+pub(super) fn epoll_edges(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    edges: &[(i32, i16)],
+) -> Result<(), i32> {
+    let targets = edges
+        .iter()
+        .map(|&(fd, filter)| {
+            let key = if group == 0 {
+                (0, 0)
+            } else {
+                super::epoll::target(fd)?
+            };
+            Ok::<_, i32>((fd, filter, key))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    send_edges(pid, group, epfd, &targets)
+}
+
+pub(super) fn send_edges(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    targets: &[(i32, i16, super::epoll::Target)],
+) -> Result<(), i32> {
     let req = request(agent::EPOLL_EDGES, |w| {
+        w.u64(group);
         w.i32(epfd);
-        w.seq(edges.iter(), |w, &(fd, filter)| {
+        w.seq(targets.iter(), |w, &(fd, filter, (dev, ino))| {
+            w.i32(dev);
+            w.u64(ino);
             w.i32(fd);
             w.i32(filter as i32);
         });
@@ -176,12 +204,33 @@ pub(super) fn epoll_edges(pid: i32, epfd: i32, edges: &[(i32, i16)]) -> Result<(
 
 pub(super) fn epoll_change(
     pid: i32,
+    group: u64,
     epfd: i32,
     op: u64,
     fd: i32,
     raw: [u64; 2],
 ) -> Result<(), i32> {
+    let (dev, ino) = if group == 0 {
+        (0, 0)
+    } else {
+        super::epoll::target(fd)?
+    };
+    send_change(pid, group, epfd, op, fd, raw, (dev, ino))
+}
+
+pub(super) fn send_change(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    op: u64,
+    fd: i32,
+    raw: [u64; 2],
+    (dev, ino): super::epoll::Target,
+) -> Result<(), i32> {
     let req = request(agent::EPOLL_CHANGE, |w| {
+        w.i32(dev);
+        w.u64(ino);
+        w.u64(group);
         w.i32(epfd);
         w.u64(op);
         w.i32(fd);
@@ -189,6 +238,65 @@ pub(super) fn epoll_change(
         w.u64(raw[1]);
     });
     call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+// Keep readiness out of the cached request stream. A timeout, signal or
+// local event cancels the peer's wait by dropping this connection.
+pub(super) struct EpollWake(i32);
+
+impl EpollWake {
+    pub(super) fn arm(pid: i32, group: u64) -> Result<Self, i32> {
+        let wake = Self(agent::connect(pid).map_err(|e| -e as i32)?);
+        let req = request(agent::EPOLL_ARM, |w| w.u64(group));
+        if agent::peer_pid(wake.0) != pid || !agent::send(wake.0, &req) {
+            return Err(ESRCH);
+        }
+        let bytes = agent::recv(wake.0).ok_or(ESRCH)?;
+        let mut r = Reader::new(&bytes);
+        let result = r.i64();
+        if !r.ok() {
+            return Err(EIO);
+        }
+        if result < 0 {
+            return Err(-result as i32);
+        }
+        Ok(wake)
+    }
+
+    pub(super) fn fd(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for EpollWake {
+    fn drop(&mut self) {
+        agent::close(self.0);
+    }
+}
+
+pub(super) fn epoll_take(
+    pid: i32,
+    group: u64,
+    limit: i32,
+) -> Result<Vec<super::epoll::Delivery>, i32> {
+    let req = request(agent::EPOLL_TAKE, |w| {
+        w.u64(group);
+        w.i32(limit);
+    });
+    let bytes = call_result(pid, &req).map_err(|e| -e as i32)?;
+    let mut r = Reader::new(&bytes);
+    let events = r.seq(|r| super::epoll::Delivery {
+        fd: r.i32(),
+        bits: r.u32(),
+        data: r.u64(),
+        key: (r.i32(), r.u64()),
+        oneshot: r.u32() != 0,
+        filters: r.seq(|r| r.i32() as i16),
+    });
+    if !r.ok() || events.len() > limit as usize {
+        return Err(EIO);
+    }
+    Ok(events)
 }
 
 pub(super) fn pidfd(

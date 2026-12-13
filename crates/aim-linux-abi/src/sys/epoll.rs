@@ -19,10 +19,11 @@
 //!   Closing an fd drops its knotes and invalidates its saved interests.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use super::fdtab::{self, Kind};
+use super::shared_files::{Queue, Transaction};
 use super::wait::ReapAlias;
 use crate::errno::{self, EBADF, EEXIST, EINVAL, ENOENT, EPERM};
 
@@ -282,6 +283,10 @@ fn pty_ctl(
 }
 
 pub struct Epoll {
+    id: u64,
+    group: std::sync::OnceLock<Arc<Queue>>,
+    remote: AtomicBool,
+    turn: AtomicU64,
     interest: Mutex<HashMap<i32, Interest>>,
     /// The pidfd interests' own fds of their reap watches.
     reaps: Mutex<HashMap<i32, ReapAlias>>,
@@ -487,6 +492,112 @@ fn epoll_of(epfd: i32) -> Result<Arc<Epoll>, i64> {
     }
 }
 
+// Darwin reports the same zero inode for all kqueues. Give their
+// descriptions an identity carried by fork, exec and dup.
+pub(super) fn queue_id() -> u64 {
+    // Exec can retain queues while resetting process-local counters.
+    let mut id = 0u64;
+    while id == 0 {
+        // SAFETY: the buffer is exactly one local u64.
+        unsafe { libc::arc4random_buf(std::ptr::addr_of_mut!(id).cast(), size_of_val(&id)) };
+    }
+    id
+}
+
+pub(super) type Target = (i32, u64);
+
+pub(super) fn target(fd: i32) -> Result<Target, i32> {
+    if !fdtab::visible(fd) {
+        return Err(EBADF);
+    }
+    match fdtab::get(fd) {
+        Some(Kind::Epoll(ep)) => Ok((i32::MIN, ep.id)),
+        Some(Kind::Inotify(ino)) => Ok((i32::MIN, ino.id)),
+        Some(Kind::PidFd(pid)) => Ok((i32::MIN, pid.id)),
+        _ => {
+            // SAFETY: fstat fills a local record. Pipes and sockets carry
+            // their inode across dup and fork.
+            let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+            if unsafe { libc::fstat(fd, &mut st) } < 0 {
+                return Err(errno::last());
+            }
+            Ok((st.st_dev, st.st_ino))
+        }
+    }
+}
+
+// Never apply a change to a different file reusing the sender's slot.
+pub(super) fn peer_target(group: u64, fd: i32, key: Target) -> Option<i32> {
+    if group == 0 || target(fd) == Ok(key) {
+        return Some(fd);
+    }
+    super::fd_visibility::visible()
+        .into_iter()
+        .find(|&other| target(other) == Ok(key))
+}
+
+// An epoll can be held at unrelated slots after an ordinary fork.
+// Keep the descriptions stable between the snapshot and child admission.
+pub(super) fn fork_groups(private: bool) -> Result<Vec<Transaction>, i32> {
+    let mut groups = Vec::new();
+    for (fd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Epoll(_))) {
+        let Kind::Epoll(ep) = kind else {
+            unreachable!()
+        };
+        if !fdtab::visible(fd) {
+            continue;
+        }
+        if private && ep.group.get().is_none() {
+            let group = Queue::create(ep.id)?;
+            ep.group.get_or_init(|| group);
+        }
+        if let Some(group) = ep.group.get() {
+            groups.push(group.clone());
+        }
+    }
+    groups.sort_unstable_by_key(|q| q.id());
+    groups.dedup_by_key(|q| q.id());
+    groups.iter().map(|q| q.begin()).collect()
+}
+
+pub(super) fn group_files(slots: &[i32]) -> Vec<i32> {
+    let mut files = Vec::new();
+    for &fd in slots {
+        if let Some(Kind::Epoll(ep)) = fdtab::get(fd)
+            && let Some(group) = ep.group.get()
+            && !files.contains(&group.fd())
+        {
+            files.push(group.fd());
+        }
+    }
+    files
+}
+
+fn transaction(ep: &Epoll) -> Result<Option<Transaction>, i32> {
+    match ep.group.get() {
+        Some(group) => group.begin().map(Some),
+        None => super::shared_files::begin(false),
+    }
+}
+
+pub(super) fn peer_slot(peer: i32, id: u64, epfd: i32) -> Result<i32, i32> {
+    if id == 0 {
+        super::shared_files::authorize(peer)?;
+        return Ok(epfd);
+    }
+    for (slot, kind) in fdtab::fds_where(|k| matches!(k, Kind::Epoll(_))) {
+        if let Kind::Epoll(ep) = kind
+            && let Some(group) = ep.group.get()
+            && group.id() == id
+            && fdtab::visible(slot)
+        {
+            group.authorize(peer)?;
+            return Ok(slot);
+        }
+    }
+    Err(EBADF)
+}
+
 pub fn epoll_create1(a: [u64; 6]) -> i64 {
     create(a[0], None)
 }
@@ -499,6 +610,10 @@ pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
     fdtab::insert(
         kq,
         Kind::Epoll(Arc::new(Epoll {
+            id: queue_id(),
+            group: Default::default(),
+            remote: AtomicBool::new(false),
+            turn: AtomicU64::new(0),
             interest: Mutex::new(HashMap::new()),
             reaps: Mutex::new(HashMap::new()),
             ptys: Mutex::new(Vec::new()),
@@ -516,7 +631,11 @@ pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
 
 pub fn epoll_ctl(a: [u64; 6]) -> i64 {
     let (epfd, op, fd, ev) = (a[0] as i32, a[1], a[2] as i32, a[3]);
-    let txn = user_try!(super::shared_files::begin(false));
+    let ep = match epoll_of(epfd) {
+        Ok(ep) => ep,
+        Err(error) => return error,
+    };
+    let txn = user_try!(transaction(&ep));
     let mut raw = [0; 2];
     let result = control(epfd, op, fd, || {
         // SAFETY: arm64 epoll_event has two words, data at offset 8.
@@ -526,7 +645,14 @@ pub fn epoll_ctl(a: [u64; 6]) -> i64 {
     if result == 0
         && let Some(txn) = txn
     {
-        user_try!(txn.each(|peer| super::ptrace::epoll_change(peer, epfd, op, fd, raw)));
+        user_try!(txn.each(|peer| super::ptrace::epoll_change(
+            peer,
+            txn.queue_id(),
+            epfd,
+            op,
+            fd,
+            raw
+        )));
     }
     result
 }
@@ -536,7 +662,14 @@ pub(super) type ClearedEdges = Vec<(i32, Vec<(i32, i16)>)>;
 // Snapshot under the spawn descriptor guard or after native peers pause.
 // A private descriptor table still inherits the same epoll ready list.
 pub(super) fn save_edges(w: &mut super::fork_state::Writer) -> Result<(), i32> {
-    let cleared = cleared_edges()?;
+    save_edges_for(w, |_| true)
+}
+
+pub(super) fn save_edges_for(
+    w: &mut super::fork_state::Writer,
+    include: impl Fn(i32) -> bool,
+) -> Result<(), i32> {
+    let cleared = cleared_edges(include)?;
     w.seq(cleared.iter(), |w, (epfd, edges)| {
         w.i32(*epfd);
         w.seq(edges.iter(), |w, &(slot, filter)| {
@@ -555,14 +688,14 @@ pub(super) fn load_edges(r: &mut super::fork_state::Reader) -> ClearedEdges {
 // every ready descriptor. A level that is ready but absent from the
 // parent's pending list has already been consumed. Suppress only those
 // initial notifications, keeping newly ready filters armed.
-fn cleared_edges() -> Result<ClearedEdges, i32> {
+fn cleared_edges(include: impl Fn(i32) -> bool) -> Result<ClearedEdges, i32> {
     let mut cleared = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (epfd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Epoll(_))) {
         let Kind::Epoll(ep) = kind else {
             unreachable!()
         };
-        if !fdtab::visible(epfd) || !seen.insert(Arc::as_ptr(&ep)) {
+        if !include(epfd) || !fdtab::visible(epfd) || !seen.insert(Arc::as_ptr(&ep)) {
             continue;
         }
         let interests = ep.interest.lock().unwrap();
@@ -844,7 +977,9 @@ fn control(epfd: i32, op: u64, fd: i32, ev: impl FnOnce() -> Result<[u64; 2], i3
     }
     match new {
         Some(n) => {
-            interest.insert(fd, n);
+            if interest.insert(fd, n).is_some() && old.is_none() && ep.group.get().is_some() {
+                ep.remote.store(true, Ordering::Release);
+            }
             if let Some(alias) = alias.take() {
                 reaps.insert(fd, alias);
             }
@@ -1092,6 +1227,160 @@ fn poll_ms(timeout: Option<libc::timespec>) -> i32 {
     })
 }
 
+// Wake a local wait that started before a peer registered a private fd.
+// No periodic wakeups are needed while all registrations are mirrored.
+pub(super) fn missing_target(epfd: i32, op: u64) -> i64 {
+    if !matches!(op, EPOLL_CTL_ADD | EPOLL_CTL_MOD) {
+        return 0;
+    }
+    let ep = match epoll_of(epfd) {
+        Ok(ep) => ep,
+        Err(e) => return e,
+    };
+    ep.remote.store(true, Ordering::Release);
+    let mut change = kev(-1, libc::EVFILT_USER, libc::EV_ADD | libc::EV_ONESHOT);
+    change.fflags = libc::NOTE_TRIGGER;
+    apply(epfd, &[change])
+}
+
+fn needs_peer(ep: &Epoll, interests: &HashMap<i32, Interest>) -> bool {
+    if ep.remote.load(Ordering::Acquire) {
+        return true;
+    }
+    if ep.group.get().is_some() && interests.iter().any(|(&fd, i)| !i.current(fd)) {
+        ep.remote.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+// The waiter owns the group transaction. Only the agent that has the
+// target needs a descriptor for it. Passing an extra fd would postpone EOF.
+pub(super) struct Delivery {
+    pub fd: i32,
+    pub bits: u32,
+    pub data: u64,
+    pub key: Target,
+    pub oneshot: bool,
+    pub filters: Vec<i16>,
+}
+
+pub(super) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32> {
+    let ep = epoll_of(epfd).map_err(|e| -e as i32)?;
+    let count = 2 * ep.interest.lock().unwrap().len() + 3 * ep.ptys.lock().unwrap().len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut kevs = Vec::with_capacity(count);
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: kevs has room for count events, and the timeout is immediate.
+    let n = unsafe {
+        libc::kevent(
+            epfd,
+            std::ptr::null(),
+            0,
+            kevs.as_mut_ptr(),
+            count as i32,
+            &zero,
+        )
+    };
+    if n < 0 {
+        return Err(errno::last());
+    }
+    // SAFETY: kevent initialized the returned prefix.
+    unsafe { kevs.set_len(n as usize) };
+    let mut edges = Vec::new();
+    let (found, rearm) = ready(
+        &ep,
+        &kevs,
+        limit,
+        &signal_interests(&ep),
+        &kept_interests(&ep),
+        &polled_maps(&ep),
+        Some(&mut edges),
+    );
+    let result = apply(epfd, &rearm);
+    if result < 0 {
+        return Err(-result as i32);
+    }
+    found
+        .into_iter()
+        .map(|(fd, bits, data)| {
+            let oneshot = ep
+                .interest
+                .lock()
+                .unwrap()
+                .get(&fd)
+                .is_some_and(|i| i.disabled && i.events & EPOLLONESHOT != 0);
+            Ok(Delivery {
+                fd,
+                bits,
+                data,
+                key: target(fd)?,
+                oneshot,
+                filters: edges
+                    .iter()
+                    .filter_map(|&(slot, filter)| (slot == fd).then_some(filter))
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+fn take_from_peer(txn: &Transaction, epfd: i32, limit: i32) -> Result<Vec<(i32, u32, u64)>, i32> {
+    let group = txn.queue_id();
+    let mut found = Vec::new();
+    txn.each(|owner| {
+        if !found.is_empty() {
+            return Ok(());
+        }
+        let events = super::ptrace::epoll_take(owner, group, limit)?;
+        let edges = events
+            .iter()
+            .flat_map(|e| e.filters.iter().map(|&f| (e.fd, f, e.key)))
+            .collect::<Vec<_>>();
+        // A third member or the caller may have a copy of this knote.
+        if !edges.is_empty() || events.iter().any(|e| e.oneshot) {
+            let local = edges
+                .iter()
+                .filter_map(|&(fd, f, key)| peer_target(group, fd, key).map(|slot| (slot, f)))
+                .collect::<Vec<_>>();
+            if !local.is_empty() {
+                let result = consume_edges(epfd, &local);
+                if result < 0 {
+                    return Err(-result as i32);
+                }
+            }
+            for e in events.iter().filter(|e| e.oneshot) {
+                if let Some(fd) = peer_target(group, e.fd, e.key) {
+                    let result = remote(epfd, 0, fd, [0, e.data]);
+                    if result < 0 {
+                        return Err(-result as i32);
+                    }
+                }
+            }
+            txn.each(|peer| {
+                if peer == owner {
+                    return Ok(());
+                }
+                if !edges.is_empty() {
+                    super::ptrace::send_edges(peer, group, epfd, &edges)?;
+                }
+                for e in events.iter().filter(|e| e.oneshot) {
+                    super::ptrace::send_change(peer, group, epfd, 0, e.fd, [0, e.data], e.key)?;
+                }
+                Ok(())
+            })?;
+        }
+        found.extend(events.into_iter().map(|e| (e.fd, e.bits, e.data)));
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>, mask: u64) -> i64 {
     let mut ep = match epoll_of(epfd) {
         Ok(e) => e,
@@ -1108,7 +1397,11 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
     // Every pending knote at once (an interest has a read and a write
     // knote, a pty also its notification), so an fd's filters merge into
     // one event and the fds past `maxevents` are re-armed, not lost.
-    let knotes = 2 * ep.interest.lock().unwrap().len() + 3 * ep.ptys.lock().unwrap().len();
+    let knotes = {
+        let interests = ep.interest.lock().unwrap();
+        needs_peer(&ep, &interests);
+        2 * interests.len() + 3 * ep.ptys.lock().unwrap().len()
+    };
     let fetch = knotes.max(maxevents as usize).min(i32::MAX as usize);
     let mut kevs: Vec<libc::kevent> = Vec::with_capacity(fetch);
     let deadline = timeout.map(|t| now_ns() + t.tv_sec * 1_000_000_000 + t.tv_nsec);
@@ -1116,14 +1409,17 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         tv_sec: 0,
         tv_nsec: 0,
     };
-    let out = loop {
-        let left = deadline.map(|d| {
+    let remaining = || {
+        deadline.map(|d| {
             let ns = (d - now_ns()).max(0);
             libc::timespec {
                 tv_sec: ns / 1_000_000_000,
                 tv_nsec: ns % 1_000_000_000,
             }
-        });
+        })
+    };
+    let out = loop {
+        let left = remaining();
         // The signalfd interests as of now, as another thread may have
         // changed them, or reported or disabled one, since the last wait.
         let signals = signal_interests(&ep);
@@ -1157,6 +1453,22 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
                 wait.map_or(std::ptr::null(), |t| t as *const _),
             )
         };
+        // Authorize subscriptions under the group lock, then release it
+        // before sleeping. Zero-time queries take ready events directly.
+        let peers = ep.remote.load(Ordering::Acquire)
+            && user_try!(ep.group.get().map(|q| q.has_peers()).transpose()).unwrap_or(false);
+        let mut wakes = Vec::new();
+        let mut ms = poll_ms(wait);
+        if peers
+            && ms != 0
+            && let Some(txn) = user_try!(transaction(&ep))
+        {
+            user_try!(txn.each(|pid| {
+                wakes.push(super::ptrace::EpollWake::arm(pid, txn.queue_id())?);
+                Ok(())
+            }));
+            ms = poll_ms(remaining());
+        }
         let old_mask = user_try!(super::poll::swap_sigmask(mask));
         // With signalfds the wait is on the kqueue and the wake token, then
         // the kqueue is read without waiting.
@@ -1173,7 +1485,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         }
         // Wait for readability without consuming edges. Competing members
         // must take the table transaction before reading their local kqueue.
-        let shared = super::shared_files::active();
+        let shared = ep.group.get().is_some() || super::shared_files::active();
         let (n, woke) = if !shared && polling.is_none() {
             let n = fetch_events(wait.as_ref());
             (n, n != 0)
@@ -1194,14 +1506,21 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
                 polling.sync();
                 fds[1].fd = polling.fd();
             }
-            // SAFETY: the second pollfd is used only with a wake token.
-            match unsafe {
-                libc::poll(
-                    fds.as_mut_ptr(),
-                    1 + polling.is_some() as u32,
-                    poll_ms(wait),
-                )
-            } {
+            let count = 1 + polling.is_some() as usize;
+            let mut extended;
+            let fds = if wakes.is_empty() {
+                &mut fds[..count]
+            } else {
+                extended = fds[..count].to_vec();
+                extended.extend(wakes.iter().map(|wake| libc::pollfd {
+                    fd: wake.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }));
+                &mut extended[..]
+            };
+            // SAFETY: the slice owns all poll slots for this call.
+            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, ms) } {
                 woke if woke <= 0 => (woke, woke != 0),
                 _ if shared => (0, true),
                 _ => (fetch_events(Some(&zero)), true),
@@ -1209,6 +1528,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         };
         let err = errno::last();
         super::poll::restore_sigmask(old_mask);
+        drop(wakes);
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -1227,7 +1547,21 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         if n < 0 {
             return -(err as i64);
         }
-        let txn = user_try!(super::shared_files::begin(false));
+        // A subscription timeout needs no final RPC. A zero-time query
+        // still has to inspect the peer even if no local knote fired.
+        if !woke && ms > 0 && peers {
+            break Vec::new();
+        }
+        let txn = user_try!(transaction(&ep));
+        // Alternate the first queue examined so a continuously readable
+        // local level cannot starve a remote edge when maxevents is one.
+        let remote_first = peers && ep.turn.fetch_add(1, Ordering::Relaxed) % 2 == 1;
+        if remote_first && let Some(txn) = &txn {
+            let found = user_try!(take_from_peer(txn, epfd, maxevents));
+            if !found.is_empty() {
+                break found;
+            }
+        }
         let n = if shared && woke {
             let n = fetch_events(Some(&zero));
             if n < 0 {
@@ -1240,7 +1574,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         // SAFETY: the kernel filled n entries.
         unsafe { kevs.set_len(n as usize) };
         let mut edges = Vec::new();
-        let (found, rearm) = ready(
+        let (mut found, rearm) = ready(
             &ep,
             &kevs,
             maxevents as usize,
@@ -1255,7 +1589,12 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         }
         if let Some(txn) = txn {
             if !edges.is_empty() {
-                user_try!(txn.each(|peer| super::ptrace::epoll_edges(peer, epfd, &edges)));
+                user_try!(txn.each(|peer| super::ptrace::epoll_edges(
+                    peer,
+                    txn.queue_id(),
+                    epfd,
+                    &edges
+                )));
             }
             for &(fd, _, data) in &found {
                 if ep
@@ -1267,12 +1606,16 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
                 {
                     user_try!(txn.each(|peer| super::ptrace::epoll_change(
                         peer,
+                        txn.queue_id(),
                         epfd,
                         0,
                         fd,
                         [0, data]
                     )));
                 }
+            }
+            if peers && !remote_first && found.is_empty() {
+                found = user_try!(take_from_peer(&txn, epfd, maxevents));
             }
         }
         // An inotify fd that woke the wait with nothing to read, or an
@@ -1593,7 +1936,10 @@ pub fn epoll_pwait2(a: [u64; 6]) -> i64 {
 /// Fork: an epoll is its interest list (its kqueue is made again in the
 /// child, by [`after_fork_child`]).
 pub(super) fn save(ep: &Epoll, w: &mut super::fork_state::Writer) {
+    w.u64(ep.id);
+    w.opt(ep.group.get(), |w, group| w.i32(group.fd()));
     let interest = ep.interest.lock().unwrap();
+    w.bool(needs_peer(ep, &interest));
     let live: Vec<_> = interest.iter().filter(|(fd, i)| i.current(**fd)).collect();
     w.seq(live.into_iter(), |w, (fd, i)| {
         w.i32(*fd);
@@ -1615,6 +1961,9 @@ pub(super) fn save(ep: &Epoll, w: &mut super::fork_state::Writer) {
 }
 
 pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Epoll> {
+    let id = r.u64();
+    let group = r.opt(|r| Queue::load(r.i32(), id));
+    let remote = AtomicBool::new(r.bool());
     let interest = r.seq(|r| {
         let fd = r.i32();
         (
@@ -1668,10 +2017,20 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Epoll> {
         valid
     });
     Arc::new(Epoll {
+        id,
+        group: group.map(Into::into).unwrap_or_default(),
+        remote,
+        turn: AtomicU64::new(0),
         interest: Mutex::new(interest.into_iter().collect()),
         reaps: Mutex::new(HashMap::new()),
         ptys: Mutex::new(ptys.into_iter().flatten().collect()),
     })
+}
+
+pub(super) fn discard_reap_aliases(ep: &Epoll) {
+    for (_, alias) in ep.reaps.lock().unwrap().drain() {
+        alias.discard();
+    }
 }
 
 /// Fork child: kqueues are not inherited. Make each epoll again on its fd
@@ -1715,9 +2074,16 @@ fn rebuild(epolls: Vec<(i32, Arc<Epoll>)>) -> Result<(), errno::Errno> {
         }
     }
     for (fd, ep) in made {
+        if let Some(group) = ep.group.get() {
+            group.join()?;
+        }
         let mut interest = ep.interest.lock().unwrap_or_else(|e| e.into_inner());
         let mut reaps = ep.reaps.lock().unwrap_or_else(|e| e.into_inner());
-        interest.retain(|&fd, i| i.current(fd));
+        let before = interest.len();
+        interest.retain(|&fd, i| fdtab::visible(fd) && i.current(fd));
+        if before != interest.len() && ep.group.get().is_some() {
+            ep.remote.store(true, Ordering::Release);
+        }
         for &t in interest.keys() {
             if let Some(alias) = ReapAlias::new(t).transpose()? {
                 reaps.insert(t, alias);

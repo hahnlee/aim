@@ -1,4 +1,10 @@
-//! Kernel-private close-on-exec receipts survive only a successful host exec.
+//! Kernel-private close and queue receipts survive only a successful host exec.
+use super::{
+    epoll,
+    fdtab::{self, Kind},
+    fork_state::{Reader, Writer},
+    inotify, wait,
+};
 use crate::{
     errno::{self, Errno},
     vfs,
@@ -20,7 +26,7 @@ use std::{
 };
 const HEADER: usize = 128;
 const RECORD: usize = 40;
-const MAGIC: &[u8; 8] = b"AIMEXCL2";
+const MAGIC: &[u8; 8] = b"AIMEXCL3";
 fn io(error: std::io::Error) -> Errno {
     errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
 }
@@ -30,6 +36,8 @@ pub struct Receipt {
     path: PathBuf,
     bytes: Vec<u8>,
     captured: Vec<(i32, i32, Identity)>,
+    pub(super) queues: Vec<i32>,
+    private: Vec<i32>,
     process: ProcessIdentity,
     identity: Identity,
 }
@@ -53,7 +61,7 @@ impl Drop for Receipt {
     }
 }
 impl Receipt {
-    pub fn prepare() -> Result<Option<Self>, Errno> {
+    pub fn prepare() -> Result<Self, Errno> {
         let runtime = vfs::runtime_dir().ok_or(errno::EINVAL)?;
         let directory = runtime.join("exec-fd-receipts");
         match fs::create_dir(&directory) {
@@ -112,15 +120,17 @@ impl Receipt {
             Ok((carrier, bytes, process, identity))
         })();
         match result {
-            Ok((carrier, bytes, process, identity)) => Ok(Some(Self {
+            Ok((carrier, bytes, process, identity)) => Ok(Self {
                 writer,
                 carrier,
                 path,
                 bytes,
                 captured: Vec::new(),
+                queues: Vec::new(),
+                private: Vec::new(),
                 process,
                 identity,
-            })),
+            }),
             Err(error) => {
                 fs::remove_file(&path).map_err(io)?;
                 Err(error)
@@ -131,25 +141,44 @@ impl Receipt {
         self.carrier.as_raw_fd()
     }
     /// Caller holds the lifecycle gate through capture and the actual exec syscall.
-    pub fn capture(&mut self) -> Result<(), Errno> {
+    pub fn capture(&mut self) -> Result<Vec<String>, Errno> {
+        let mut inherited = Vec::new();
         let mut captured = Vec::new();
+        let mut queues = Vec::new();
         for fd in super::fd_visibility::visible() {
             let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
             if flags < 0 {
                 return Err(errno::last());
             }
-            if flags & libc::FD_CLOEXEC == 0 || super::fdtab::closes_on_host_exec(fd, flags) {
+            let cloexec = flags & libc::FD_CLOEXEC != 0;
+            match fdtab::get(fd) {
+                Some(Kind::Inotify(ino)) if !cloexec => {
+                    inotify::collect_for_exec(fd, &ino)?;
+                    queues.push(fd);
+                    continue;
+                }
+                Some(Kind::Inotify(_) | Kind::Epoll(_) | Kind::PidFd(_)) => {
+                    if !cloexec {
+                        queues.push(fd);
+                    }
+                    continue;
+                }
+                _ => inherited.push(fd.to_string()),
+            }
+            if !cloexec {
                 continue;
             }
             let identity = Identity::from_fd(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) })
                 .map_err(io)?;
             captured.push((fd, flags, identity));
         }
+        let (payload, private) = save_queues(&queues)?;
         let count = captured.len();
         let count32 = u32::try_from(count).map_err(|_| errno::ENOMEM)?;
         let length = count
             .checked_mul(RECORD)
             .and_then(|records| HEADER.checked_add(records))
+            .and_then(|size| size.checked_add(payload.len()))
             .ok_or(errno::ENOMEM)?;
         let file_length = i64::try_from(length).map_err(|_| errno::ENOMEM)?;
         let mut bytes = Vec::new();
@@ -166,7 +195,11 @@ impl Receipt {
         bytes[24..32].copy_from_slice(&self.process.start_microseconds.to_le_bytes());
         bytes[32..68].copy_from_slice(&self.identity.to_bytes());
         bytes[68..72].copy_from_slice(&count32.to_le_bytes());
-        let digest = Sha256::digest(&bytes[HEADER..]);
+        bytes[HEADER + count * RECORD..].copy_from_slice(&payload);
+        let digest = Sha256::new()
+            .chain_update(count32.to_le_bytes())
+            .chain_update(&bytes[HEADER..])
+            .finalize();
         bytes[80..112].copy_from_slice(&digest);
         if unsafe { libc::ftruncate(self.writer.as_raw_fd(), file_length) } < 0 {
             return Err(errno::last());
@@ -191,7 +224,9 @@ impl Receipt {
         }
         self.bytes = bytes;
         self.captured = captured;
-        Ok(())
+        self.queues = queues;
+        self.private = private;
+        Ok(inherited)
     }
     pub fn retain_for_host_exec(&self) -> Result<HostExecFlags, Errno> {
         let mut changed = HostExecFlags(Vec::new());
@@ -216,13 +251,100 @@ impl Receipt {
             }
             changed.0.push((*fd, flags));
         }
+        // The lifecycle gate pins private watch files through execve. Undo
+        // every flag change if the host rejects the new image.
+        for &fd in &self.private {
+            if fdtab::visible(fd) {
+                return Err(errno::EPERM);
+            }
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0
+            {
+                return Err(errno::last());
+            }
+            changed.0.push((fd, flags));
+        }
         Ok(changed)
     }
 }
+// Reserve the queue numbers before runtime startup. The receipt carries
+// the typed open descriptions once per alias group, plus the hidden vnode
+// and owner descriptors needed to re-register the watches.
+fn save_queues(slots: &[i32]) -> Result<(Vec<u8>, Vec<i32>), Errno> {
+    if slots.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut w = Writer::default();
+    w.seq(slots.iter(), |w, &fd| {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            w.error(errno::last());
+        }
+        w.i32(fd);
+        w.i32(flags & (libc::O_NONBLOCK | libc::O_ASYNC));
+    });
+    epoll::save_edges_for(&mut w, |fd| slots.contains(&fd))?;
+    fdtab::save_kinds(&mut w, slots);
+    let mut private: Vec<_> = w
+        .take_private()?
+        .iter()
+        .map(|owner| owner.target())
+        .collect();
+    private.extend(epoll::group_files(slots));
+    w.seq(private.iter(), |w, &fd| w.i32(fd));
+    Ok((w.into_bytes(), private))
+}
+
+fn restore_queues(payload: &[u8], slots: &[i32]) -> Result<(), Errno> {
+    if payload.is_empty() && slots.is_empty() {
+        return Ok(());
+    }
+    let mut r = Reader::new(payload);
+    let flags = r.seq(|r| (r.i32(), r.i32()));
+    if !flags.iter().map(|p| p.0).eq(slots.iter().copied())
+        || slots
+            .iter()
+            .any(|&fd| fdtab::visible(fd) || fdtab::is_hidden(fd))
+    {
+        return Err(errno::EPERM);
+    }
+    let edges = epoll::load_edges(&mut r);
+    fdtab::restore_kinds(&mut r);
+    let private = r.seq(|r| r.i32());
+    if !r.ok() {
+        return Err(errno::EINVAL);
+    }
+    for fd in private {
+        if fdtab::visible(fd) || slots.contains(&fd) {
+            return Err(errno::EPERM);
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(errno::last());
+        }
+        super::fd_visibility::hide(fd)?;
+        fdtab::keep_hidden(fd);
+    }
+    // Restoring a PTY observation duplicates its private carriers.
+    for fd in fdtab::take_restored_private_targets() {
+        fdtab::close_fork_private(fd)?;
+    }
+    for &fd in slots {
+        fdtab::publish_existing(fd)?;
+    }
+    wait::after_fork_child()?;
+    inotify::after_fork_child()?;
+    epoll::after_fork_child()?;
+    for (fd, status) in flags {
+        super::fork::spawn::restore_descriptor_flags(fd, false, status)?;
+    }
+    epoll::restore_edges(&edges)
+}
+
 struct OpenReceipt {
     file: PrivateFile,
     path: PathBuf,
     header: [u8; HEADER],
+    length: usize,
 }
 fn open(fd: i32) -> Result<OpenReceipt, Errno> {
     if fd < 0 || super::fdtab::visible(fd) {
@@ -276,7 +398,12 @@ fn open(fd: i32) -> Result<OpenReceipt, Errno> {
     {
         return Err(errno::EPERM);
     }
-    Ok(OpenReceipt { file, path, header })
+    Ok(OpenReceipt {
+        file,
+        path,
+        header,
+        length: metadata.len() as usize,
+    })
 }
 pub fn discard(fd: i32) -> Result<(), Errno> {
     let OpenReceipt { file, path, .. } = open(fd)?;
@@ -284,23 +411,37 @@ pub fn discard(fd: i32) -> Result<(), Errno> {
     drop(file);
     Ok(())
 }
-pub fn consume(fd: i32) -> Result<(), Errno> {
+pub fn consume(fd: i32, slots: &[i32]) -> Result<(), Errno> {
     let OpenReceipt {
         mut file,
         path,
         header,
+        length,
     } = open(fd)?;
     let count = u32::from_le_bytes(header[68..72].try_into().unwrap()) as usize;
     if count > 1 << 20 {
         return Err(errno::EINVAL);
     }
-    let mut bytes = vec![0; count * RECORD];
+    let size = length.checked_sub(HEADER).ok_or(errno::EINVAL)?;
+    if size < count * RECORD {
+        return Err(errno::EINVAL);
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| errno::ENOMEM)?;
+    bytes.resize(size, 0);
     file.read_exact(&mut bytes).map_err(io)?;
-    if Sha256::digest(&bytes).as_slice() != &header[80..112] {
+    if Sha256::new()
+        .chain_update(&header[68..72])
+        .chain_update(&bytes)
+        .finalize()
+        .as_slice()
+        != &header[80..112]
+    {
         return Err(errno::EIO);
     }
     let mut targets = Vec::with_capacity(count);
-    for bytes in bytes.chunks_exact(RECORD) {
+    let (records, payload) = bytes.split_at(count * RECORD);
+    for bytes in records.chunks_exact(RECORD) {
         let target = i32::from_le_bytes(bytes[..4].try_into().unwrap());
         if target < 0 || !super::fdtab::visible(target) {
             return Err(errno::EPERM);
@@ -315,7 +456,8 @@ pub fn consume(fd: i32) -> Result<(), Errno> {
     }
     fs::remove_file(path).map_err(io)?;
     drop(file);
-    super::fdtab::close_exec_batch(targets)
+    super::fdtab::close_exec_batch(targets)?;
+    restore_queues(payload, slots)
 }
 
 #[cfg(test)]
@@ -368,7 +510,7 @@ mod tests {
                 description.writer.is_some(),
                 "CLOEXEC writer carrier was not restored before commit"
             );
-            consume(option("RECEIPT=").parse().unwrap()).unwrap();
+            consume(option("RECEIPT=").parse().unwrap(), &[]).unwrap();
             println!("SUCCESS_EXEC_OK");
             return;
         }
@@ -404,7 +546,7 @@ mod tests {
             super::super::fs::fcntl([fd as u64, 2, libc::FD_CLOEXEC as u64, 0, 0, 0]),
             0
         );
-        let mut receipt = Receipt::prepare().unwrap().unwrap();
+        let mut receipt = Receipt::prepare().unwrap();
         let guard = super::super::fdtab::lifecycle();
         receipt.capture().unwrap();
         let missing =
@@ -421,7 +563,7 @@ mod tests {
         );
         drop(guard);
         drop(receipt);
-        let mut discarded = Receipt::prepare().unwrap().unwrap();
+        let mut discarded = Receipt::prepare().unwrap();
         let guard = super::super::fdtab::lifecycle();
         discarded.capture().unwrap();
         drop(guard);
@@ -438,7 +580,7 @@ mod tests {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "exec");
-        let mut receipt = Receipt::prepare().unwrap().unwrap();
+        let mut receipt = Receipt::prepare().unwrap();
         let regular = super::super::fdtab::regular_exec_text().unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.args([
@@ -543,7 +685,7 @@ mod tests {
         let legacy = HEADER + 36 * limit.rlim_cur.min(1 << 20) as usize;
         assert!(legacy > 1 << 20, "test requires a large RLIMIT_NOFILE");
         let (_view, _root) = vfs::test_view();
-        let mut receipt = Receipt::prepare().unwrap().unwrap();
+        let mut receipt = Receipt::prepare().unwrap();
         assert_eq!(receipt.bytes.len(), HEADER);
         assert_eq!(fs::metadata(&receipt.path).unwrap().len(), HEADER as u64);
         let guard = super::super::fdtab::lifecycle();

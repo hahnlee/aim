@@ -193,7 +193,7 @@ fn check(reexport: bool) {
         .chain([&stdout, &stderr])
         .map(|owner| (owner.source().as_raw_fd(), owner.target()))
         .collect::<Vec<_>>();
-    let reservation = reservation_text(&files.queues, &files.flags, &transfers, None).unwrap();
+    let reservation = reservation_text(&files.queues, &files.flags, &transfers, &[]).unwrap();
     drop(guard);
     let blob = directory.join("state");
     std::fs::write(&blob, writer.into_bytes()).unwrap();

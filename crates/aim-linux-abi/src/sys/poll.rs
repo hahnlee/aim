@@ -530,6 +530,7 @@ fn start_peer_wait(
                 pin.kind(),
                 Some(
                     Kind::Timer(_)
+                        | Kind::PidFd(_)
                         | Kind::Event(_)
                         | Kind::Sock(_)
                         | Kind::Epoll(_)

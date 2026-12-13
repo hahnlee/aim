@@ -212,6 +212,17 @@ impl Drop for NativeNamespace {
 }
 
 #[test]
+fn fork_shares_epoll_edges_across_distinct_slots() {
+    check("fork_edges");
+    check("fork_epoll_control");
+    check("fork_epoll_remote");
+    check("fork_epoll_peer_exit");
+    check("fork_epoll_last_alias");
+    check("untraced_edges");
+    check("exec_edges");
+}
+
+#[test]
 fn clone_files_propagates_changes() {
     check("clone_replace");
     check("clone_file_slots");
@@ -365,6 +376,11 @@ fn a_dup_of_a_pidfd_is_the_same_pidfd() {
 #[test]
 fn pidfd_nonblock_is_a_status_flag() {
     check("pidfd_setfl");
+}
+
+#[test]
+fn host_exec_preserves_kqueue_aliases_and_pending_events() {
+    check("queue_survivors");
 }
 
 #[test]
@@ -1131,6 +1147,11 @@ fn native_fork_default() {
         ("clone_poll_files", 1),
         ("clone_files", 7),
         ("clone_edges", 1),
+        ("fork_edges", 1),
+        ("fork_epoll_control", 1),
+        ("fork_epoll_remote", 1),
+        ("fork_epoll_peer_exit", 1),
+        ("fork_epoll_last_alias", 1),
         ("epoll_fork", 1),
         ("clone_watches", 2),
         ("clone_process_options", 1),
@@ -1139,6 +1160,8 @@ fn native_fork_default() {
         ("fork_posix_timer", 4),
         ("fork_socket_poll", 2),
         ("fork_queue_poll", 2),
+        ("fork_child_wait", 4),
+        ("fork_pidfd_poll", 2),
         ("fork_masked_poll", 2),
         ("fork_pipe_poll", 2),
         ("fork_inotify_read", 2),
@@ -1153,6 +1176,7 @@ fn native_fork_default() {
                 && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {case}"))
                 && log.matches("[native-fork] ready pid=").count() == forks
                 && !log.contains("[native-fork] fallback")
+                && !log.contains("pidfd reap watch close:")
                 && !log.contains("[native-fork] failed"),
             "{case}: {log}"
         );

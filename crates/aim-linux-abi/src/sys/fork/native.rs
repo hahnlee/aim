@@ -280,6 +280,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         let mut workers = workers;
         workers.0 = 0;
         drop(workers);
+        wait::discard_reap_watches(&queues);
         crate::sys::itimer::reset_child();
         timer.discard();
         ptimer::reset_child();
