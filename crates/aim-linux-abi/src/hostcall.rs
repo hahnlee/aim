@@ -92,7 +92,10 @@ pub fn call(module: u64, func: u64, args: u64, len: u64) -> i64 {
     }
     if m.id == module::GPU {
         GPU.store(true, Ordering::Relaxed);
-    } else if m.id != module::CORE {
+    } else if m.id != module::CORE
+        // Reading counters retains no host objects. FN_WATCH owns a worker and pipes.
+        && (m.id, func) != (module::MEMORY, aim_hostcall::memory::FN_READ)
+    {
         OTHER.store(true, Ordering::Relaxed);
     }
     // SAFETY: the module validates the argument block (HostModule::call).

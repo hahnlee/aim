@@ -1093,7 +1093,6 @@ fn poll_ms(timeout: Option<libc::timespec>) -> i32 {
 }
 
 fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>, mask: u64) -> i64 {
-    #[cfg_attr(not(feature = "native-fork"), allow(unused_mut))]
     let mut ep = match epoll_of(epfd) {
         Ok(e) => e,
         Err(e) => return e,
@@ -1161,7 +1160,6 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         let old_mask = user_try!(super::poll::swap_sigmask(mask));
         // With signalfds the wait is on the kqueue and the wake token, then
         // the kqueue is read without waiting.
-        #[cfg(feature = "native-fork")]
         let peer = super::thread::current().filter(|_| {
             mask == 0
                 && polling.is_none()
@@ -1170,7 +1168,6 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
                 && wait.is_none_or(|t| t.tv_sec != 0 || t.tv_nsec != 0)
                 && super::fork::native::enabled()
         });
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer {
             th.fork_wait.start_poll();
         }
@@ -1212,7 +1209,6 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         };
         let err = errno::last();
         super::poll::restore_sigmask(old_mask);
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {

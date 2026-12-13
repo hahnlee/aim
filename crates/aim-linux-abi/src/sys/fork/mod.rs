@@ -1,7 +1,7 @@
 //! fork and vfork: `clone` without CLONE_VM, and CLONE_VFORK.
 //!
-//! With the renderer daemon, eligible callers use Darwin
-//! fork. Otherwise a fresh linux-run takes over a copy-on-write snapshot
+//! Eligible headless and GPU proxy callers use Darwin fork. Otherwise
+//! a fresh linux-run takes over a copy-on-write snapshot
 //! of guest memory and runtime state ([`spawn`], [`state`], docs/fork.md).
 //! Direct Metal needs spawn for access to XPC shader compilation.
 //! The child resumes the forking thread's registers with 0 in x0, as its main thread
@@ -14,7 +14,6 @@
 //! CLONE_FILES without CLONE_VM uses a process and synchronizes guest
 //! descriptor changes through the process agents (shared_files, #595).
 
-#[cfg(feature = "native-fork")]
 pub(crate) mod native;
 pub(crate) mod spawn;
 pub(crate) mod state;
@@ -264,7 +263,6 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
         // SAFETY: trivial.
         thread_of: own_files_thread.then(|| unsafe { libc::getpid() }),
     };
-    #[cfg(feature = "native-fork")]
     let (result, blocker) = match native::prepare(r.flags, &setup) {
         Ok(prepared) => (native::fork(ctx, &setup, prepared), None),
         Err(reason) => {
@@ -280,14 +278,11 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
             (spawn::fork(ctx, &setup, runtime), Some(reason))
         }
     };
-    #[cfg(not(feature = "native-fork"))]
-    let result = spawn::fork(ctx, &setup, runtime);
     drop(files);
     let pid = match result {
         Ok(0) => return 0,
         Ok(pid) => pid,
         Err(e) => {
-            #[cfg(feature = "native-fork")]
             if native::enabled() {
                 let path = if blocker.is_some() { "spawn" } else { "native" };
                 crate::diag!(
@@ -304,7 +299,6 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
             return e;
         }
     };
-    #[cfg(feature = "native-fork")]
     if let Some(reason) = blocker.filter(|_| native::enabled()) {
         crate::diag!(
             "[native-fork] spawn pid={pid} parent={} reason={reason} flags={:#x}",

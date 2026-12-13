@@ -65,7 +65,6 @@ pub fn any() -> bool {
 }
 
 /// Linux leaves all POSIX timers in the parent, even disarmed ones.
-#[cfg(feature = "native-fork")]
 pub(super) fn reset_child() {
     timers().clear();
 }

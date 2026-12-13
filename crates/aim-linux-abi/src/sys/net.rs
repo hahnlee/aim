@@ -1694,12 +1694,9 @@ pub fn accept4(a: [u64; 6]) -> i64 {
     }
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
-    #[cfg(feature = "native-fork")]
     let mut input = input;
     let nfd = loop {
-        #[cfg(feature = "native-fork")]
         let peer = super::thread::current().filter(|_| super::fork::native::enabled());
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer {
             th.fork_wait.start_poll();
         }
@@ -1712,7 +1709,6 @@ pub fn accept4(a: [u64; 6]) -> i64 {
             )
         };
         let err = errno::last();
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -3715,7 +3711,6 @@ pub(super) fn socket_chowned(fd: i32, uid: u32) {
 
 // Stream reads consume no framing bytes before returning EINTR. A
 // timed receive cannot be restarted with a new full timeout.
-#[cfg(feature = "native-fork")]
 pub(super) fn can_pause_read(pin: &fdtab::Pinned) -> bool {
     use std::os::fd::AsRawFd;
     if !pin.socket_allowed()

@@ -14,7 +14,7 @@
 //! table are the parent's); execve keeps them (`--itimers`).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::clock::TICK_NS;
@@ -38,7 +38,7 @@ struct Timer {
 
 struct Timers {
     t: [Timer; 3],
-    started: bool,
+    worker: Option<std::thread::Thread>,
 }
 
 static TIMERS: Mutex<Timers> = Mutex::new(Timers {
@@ -46,9 +46,17 @@ static TIMERS: Mutex<Timers> = Mutex::new(Timers {
         interval: 0,
         next: 0,
     }; 3],
-    started: false,
+    worker: None,
 });
-static CHANGED: Condvar = Condvar::new();
+
+pub(super) fn reset_child() {
+    let mut g = timers();
+    g.worker = None;
+    g.t = [Timer::default(); 3];
+    for seen in &CPU_SEEN {
+        seen.store(0, Relaxed);
+    }
+}
 
 fn timers() -> MutexGuard<'static, Timers> {
     TIMERS.lock().unwrap_or_else(|e| e.into_inner())
@@ -88,8 +96,16 @@ fn cpus() -> u64 {
 
 /// The timer thread: fire what is due, then sleep until the next check.
 fn run() {
-    let mut g = timers();
+    // SAFETY: block guest signals on this private host worker.
+    unsafe {
+        let all = !0;
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut()),
+            0
+        );
+    }
     loop {
+        let mut g = timers();
         let mut wait: Option<u64> = None;
         for (which, &sig) in SIGNALS.iter().enumerate() {
             let tm = g.t[which];
@@ -112,15 +128,12 @@ fn run() {
             };
             wait = Some(wait.map_or(sleep, |w| w.min(sleep)));
         }
-        g = match wait {
-            None => CHANGED.wait(g).unwrap_or_else(|e| e.into_inner()),
-            Some(ns) => {
-                CHANGED
-                    .wait_timeout(g, Duration::from_nanos(ns))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0
-            }
-        };
+        drop(g);
+        // An earlier unpark leaves a token, including between unlock and park.
+        super::fork::native::idle_wait(|| match wait {
+            None => std::thread::park(),
+            Some(ns) => std::thread::park_timeout(Duration::from_nanos(ns)),
+        });
     }
 }
 
@@ -133,14 +146,15 @@ fn set(which: usize, interval: u64, value: u64) -> [u64; 2] {
         interval,
         next: if value == 0 { 0 } else { now(which) + value },
     };
-    if value != 0 && !g.started {
+    if let Some(worker) = &g.worker {
+        worker.unpark();
+    } else if value != 0 {
         let spawned = std::thread::Builder::new().name("itimer".into()).spawn(run);
         match spawned {
-            Ok(_) => g.started = true,
+            Ok(handle) => g.worker = Some(handle.thread().clone()),
             Err(e) => crate::diag!("[linux-abi] setitimer: no timer thread: {e}"),
         }
     }
-    CHANGED.notify_all();
     old
 }
 

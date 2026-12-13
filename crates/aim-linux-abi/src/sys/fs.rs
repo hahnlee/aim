@@ -850,7 +850,6 @@ fn special_read(fd: i32, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
     {
         return Some(result);
     }
-    #[cfg(feature = "native-fork")]
     if _scalar
         && matches!(
             pin.kind(),
@@ -880,7 +879,6 @@ fn special_read(fd: i32, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
             event::read_with(actual, buf, len, wait)
         };
     }
-    #[cfg(feature = "native-fork")]
     if _scalar
         && pin.regular_access().is_none()
         && super::fork::native::enabled()
@@ -2975,7 +2973,6 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
         return r;
     }
     if let Some(r) = super::binder::ioctl(fd, req, arg) {
-        #[cfg(feature = "native-fork")]
         if req as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ
             && super::fork::native::enabled()
             && let Some(th) = super::thread::current()

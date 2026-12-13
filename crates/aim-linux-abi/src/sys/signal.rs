@@ -657,11 +657,9 @@ fn unkillable_drops(pid: i32, sig: i32) -> bool {
 fn route_external() {
     loop {
         EXTERNAL_ROUTER.park(0, None);
-        #[cfg(feature = "native-fork")]
         if STOP_ROUTER.load(SeqCst) {
             return;
         }
-        #[cfg(feature = "native-fork")]
         if AGENT_REQUEST.swap(false, SeqCst) {
             super::ptrace::answer_request();
         }
@@ -1005,7 +1003,6 @@ extern "C" fn linux_abi_deliver(ctx: *mut GuestContext) {
             th.sig.attn.store(0, SeqCst);
             return;
         }
-        #[cfg(feature = "native-fork")]
         th.fork_wait.checkpoint(th);
         super::ptrace::trap_stop(th.tid, &Cpu::from_ctx(ctx));
         let taken = lock(&th.sig.stash).take().or_else(|| take(th));
@@ -1096,7 +1093,6 @@ unsafe fn act_now(ctx: *mut GuestContext, m: &mut DarwinMcontext) {
             if let Some(th) = thread_of(unsafe { &*ctx }) {
                 // A guest loop may never cross the syscall trampoline.
                 // No host activation or runtime lock is live at this PC.
-                #[cfg(feature = "native-fork")]
                 if super::arena::contains(pc, 4) {
                     th.fork_wait.checkpoint(th);
                 }
@@ -1243,7 +1239,6 @@ impl Drop for HostErrno {
 extern "C" fn host_handler(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     // A signal can arrive between a host syscall and its errno read.
     let _errno = HostErrno::save();
-    #[cfg(feature = "native-fork")]
     if sig == libc::SIGINFO {
         AGENT_REQUEST.store(true, SeqCst);
         EXTERNAL_ROUTER.unpark();
@@ -1462,18 +1457,14 @@ fn forward(hsig: i32, extra: i32) {
     );
 }
 
-#[cfg(feature = "native-fork")]
 // Dispatch sources do not survive fork. Route SIGINFO to the same
 // listener from the signal router, outside the signal handler.
 pub(crate) fn watch_agent() {
     forward(libc::SIGINFO, 0);
 }
 
-#[cfg(feature = "native-fork")]
 static AGENT_REQUEST: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "native-fork")]
 static STOP_ROUTER: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "native-fork")]
 static ROUTER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
 fn start_router() {
@@ -1481,22 +1472,17 @@ fn start_router() {
         .name("linux-abi-signals".into())
         .spawn(route_external)
         .expect("the external signal router thread");
-    #[cfg(feature = "native-fork")]
     {
         *ROUTER.lock().unwrap() = Some(handle);
     }
-    #[cfg(not(feature = "native-fork"))]
-    drop(handle);
 }
 
-#[cfg(feature = "native-fork")]
 pub(super) fn stop_router() {
     STOP_ROUTER.store(true, SeqCst);
     EXTERNAL_ROUTER.unpark();
     ROUTER.lock().unwrap().take().unwrap().join().unwrap();
 }
 
-#[cfg(feature = "native-fork")]
 pub(super) fn restart_router(child: bool) {
     if child {
         *process() = Pending::new();

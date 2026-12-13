@@ -18,10 +18,36 @@ use crate::{
 use std::{
     io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering, Ordering::SeqCst},
     time::Duration,
 };
 use thread::fork_wait::Peers;
+
+// The interval timer and input watcher publish only waits outside all
+// runtime locks. A negative count freezes both transitions until fork ends.
+static IDLE: AtomicI32 = AtomicI32::new(0);
+
+pub(in crate::sys) fn idle_wait(wait: impl FnOnce()) {
+    let change = |delta| {
+        while IDLE
+            .try_update(SeqCst, SeqCst, |n| (n >= 0).then_some(n + delta))
+            .is_err()
+        {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    };
+    change(1);
+    wait();
+    change(-1);
+}
+
+struct Workers(i32);
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        IDLE.store(self.0, SeqCst);
+    }
+}
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -51,6 +77,7 @@ fn host_threads() -> Option<i32> {
 
 pub(super) struct Prepared {
     agents: ptrace::IdleAgents,
+    workers: Workers,
     peers: Peers,
     network: uplink::Paused,
 }
@@ -100,11 +127,16 @@ pub(super) fn prepare(flags: u64, setup: &ChildSetup) -> Result<Prepared, &'stat
     // still lists a known exiting guest pthread. Both counts must match.
     let start = std::time::Instant::now();
     let mut check = Duration::from_millis(10);
-    let agents = loop {
+    let (agents, workers) = loop {
         let count = host_threads().ok_or("host-threads")?;
-        if let Some(agents) = ptrace::IdleAgents::hold(count - expected) {
+        let idle = IDLE.load(SeqCst);
+        if idle >= 0
+            && let Some(agents) = ptrace::IdleAgents::hold(count - expected - idle)
+            && IDLE.compare_exchange(idle, -1, SeqCst, SeqCst).is_ok()
+        {
+            let workers = Workers(idle);
             if host_threads() == Some(count) {
-                break agents;
+                break (agents, workers);
             }
         }
         let elapsed = start.elapsed();
@@ -121,6 +153,7 @@ pub(super) fn prepare(flags: u64, setup: &ChildSetup) -> Result<Prepared, &'stat
     }
     Ok(Prepared {
         agents,
+        workers,
         peers,
         network,
     })
@@ -141,12 +174,14 @@ pub(super) fn fork(
 fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Result<i32, i32> {
     let Prepared {
         agents,
+        workers,
         peers,
         network,
     } = prepared;
     let mounts = crate::vfs::fork_mounts_text(setup.new_mount_namespace)?;
     let mut w = state::Writer::default();
     procfs::fork_save(&mut w);
+    w.i32(cred::thread_nice(thread::gettid() as i32));
     signal::fork_save(&mut w);
     thread::fork_save(&mut w);
     crate::sys::cgroup::fork_save(&mut w);
@@ -218,7 +253,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
     // pthread_join can return just before Darwin retires the Mach thread.
     let deadline = std::time::Instant::now() + Duration::from_millis(5);
     while host_threads()
-        != Some(1 + agents.0 + network.count() + peers.len() + park::worker_count())
+        != Some(1 + agents.0 + workers.0 + network.count() + peers.len() + park::worker_count())
     {
         if std::time::Instant::now() < deadline {
             std::thread::yield_now();
@@ -242,6 +277,10 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
     let pid = unsafe { libc::fork() };
     let error = errno::last();
     if pid == 0 {
+        let mut workers = workers;
+        workers.0 = 0;
+        drop(workers);
+        crate::sys::itimer::reset_child();
         timer.discard();
         ptimer::reset_child();
         peers.discard();
@@ -272,6 +311,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) },
         0
     );
+    drop(workers);
     drop(agents);
     drop(network);
     resume();
@@ -344,7 +384,7 @@ fn restore(
     context::set_thread_group(unsafe { libc::getpid() });
     let mut reader = state::Reader::new(blob);
     crate::sys::procrec::restore_native_record(&mut reader)?;
-    cred::reopen_fork_entry()?;
+    cred::reopen_fork_entry(reader.i32())?;
     thread::rebind_fork_child(ctx);
     signal::fork_restore(&mut reader);
     thread::fork_restore(&mut reader);
@@ -387,6 +427,7 @@ fn restore(
     }
     super::super::shared_files::child(setup.shared_files)?;
     network.reset_child()?;
+    crate::sys::evdev::restart_child().map_err(io)?;
     signal::restart_router(true);
     let err = unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &old, std::ptr::null_mut()) };
     if err != 0 {

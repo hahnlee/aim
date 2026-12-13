@@ -1344,8 +1344,6 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
     });
 }
 
-/// The child has its parent's shared views, so it puts its own
-/// [`VIEW_ATTR`] on the files the parent had put its on.
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     let v = r.seq(|r| {
         (
@@ -1360,19 +1358,30 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
             },
         )
     });
+    with(|m| m.extend(v));
+}
+
+/// The child has its parent's shared views, so it puts its own
+/// [`VIEW_ATTR`] on the files the parent had put its on.
+pub(super) fn after_fork_child() -> Result<(), errno::Errno> {
     let me = std::process::id();
-    for (_, f) in &v {
-        if let Some(path) = &f.viewer {
+    with(|m| {
+        for f in m.values_mut() {
+            let Some(path) = &f.viewer else { continue };
+            if f.views.is_empty() && f.anon.is_none() {
+                f.viewer = None;
+                continue;
+            }
             let value = f
                 .anon
                 .map(|(base, size)| format!("{base:x}:{size:x}"))
                 .unwrap_or_default();
-            set_attr(None, Some(path), &format!("{VIEW_ATTR}{me}"), &value);
+            if !set_attr(None, Some(path), &format!("{VIEW_ATTR}{me}"), &value) {
+                return Err(errno::last());
+            }
         }
-    }
-    with(|m| {
-        m.extend(v);
-    });
+        Ok(())
+    })
 }
 
 #[cfg(test)]

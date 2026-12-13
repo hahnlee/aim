@@ -19,13 +19,15 @@ and [log reception](boot-status/timeline.md#log-reception)
 for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
-Standard boots use [native fork](fork.md#android-zygote-study) for eligible
-zygote children and [a GPU daemon](../tools/gpu-study/README.md) for GLES.
-Five repeat boots reached `sys.boot_completed` in 2.641–2.890 s
-(median 2.804 s). Three [post-OTA boots](https://github.com/hahnlee/aim/issues/3158)
-from an older data clone took 3.645–3.746 s. All eight used the same build.
-The 739 native children had no recorded fallback. All 32 app launches
-presented frames with no [GPU stream failure](https://github.com/hahnlee/aim/issues/3133).
+All builds use [native fork](fork.md#android-zygote-study) for eligible
+headless and GPU proxy clients, including callers with interval timers,
+input monitoring or standalone PTYs. Standard boots use the
+[GPU daemon](../tools/gpu-study/README.md). Direct Metal still needs spawn.
+With [fixed SCM frame sizes](https://github.com/hahnlee/aim/issues/3164),
+three repeat boots reached `sys.boot_completed` in 2.765–2.993 s
+(median 2.775 s). All 272 children acknowledged native fork without
+fallback. All 12 app launches presented frames. [Post-OTA data](https://github.com/hahnlee/aim/issues/3158)
+can trigger additional dexopt work.
 [Peer timeouts](https://github.com/hahnlee/aim/issues/3157) still trigger spawn.
 Ordinary fork preserves [consumed epoll edges](https://github.com/hahnlee/aim/issues/3153)
 at creation. [Shared event delivery limits](fork.md#shared-file-tables) remain.

@@ -97,7 +97,6 @@ static BUCKETS: [Bucket; NBUCKETS] = [const {
     }
 }; NBUCKETS];
 
-#[cfg(feature = "native-fork")]
 pub(super) fn discard_parent_waiters() {
     for bucket in &BUCKETS {
         // SAFETY: the fork child is single-threaded. The links point into
@@ -537,9 +536,7 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
             },
             None => 0,
         };
-        #[cfg(feature = "native-fork")]
         let peer = th.filter(|_| super::fork::native::enabled());
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer {
             th.fork_wait.start_poll();
         }
@@ -561,7 +558,6 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
         armed.store(false, SeqCst);
         // A fork carrier interrupts the kernel wait without consuming a
         // futex wake. Disarm before pausing, then reuse the same deadline.
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer {
             th.fork_wait.finish_wait(th);
         }

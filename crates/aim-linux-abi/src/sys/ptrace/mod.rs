@@ -29,7 +29,6 @@ use crate::errno::{EINTR, EINVAL, EIO, EPERM, ESRCH};
 use crate::sys::fork_state::{Reader, Writer};
 use crate::sys::{cred, pidns, thread};
 
-#[cfg(feature = "native-fork")]
 pub(crate) use agent::answer_request;
 pub use agent::{fork_restore, fork_save, socket_path, start};
 pub(in crate::sys) use tracee::thread_ended;
@@ -60,10 +59,8 @@ static CONNS: LazyLock<Mutex<HashMap<i32, i32>>> = LazyLock::new(Default::defaul
 /// Set once this process traces: its `wait4`s may be for tracees.
 static TRACER: AtomicBool = AtomicBool::new(false);
 
-#[cfg(feature = "native-fork")]
 pub(super) use agent::IdleAgents;
 
-#[cfg(feature = "native-fork")]
 pub(super) fn can_fork(event: Option<(i32, u64)>) -> bool {
     // All agents are between requests. Check the event again in case
     // the tracer detached or changed options while peers were stopping.

@@ -309,7 +309,6 @@ pub fn start() {
     if crate::sys::cred::by_pid_dir().is_none() {
         return;
     }
-    #[cfg(feature = "native-fork")]
     if crate::sys::fork::native::enabled() {
         crate::sys::signal::watch_agent();
         return;
@@ -354,10 +353,8 @@ pub(crate) fn answer_request() {
 // A listening socket and each accepted stream have exactly one reader.
 // Only poll between requests and lock-free status waits can pause without
 // holding locks, copying partial frames or accepting a descriptor.
-#[cfg(feature = "native-fork")]
 static IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-#[cfg(feature = "native-fork")]
 fn change_idle(delta: i32) {
     use std::sync::atomic::Ordering::SeqCst;
     while IDLE
@@ -368,9 +365,7 @@ fn change_idle(delta: i32) {
     }
 }
 
-#[cfg_attr(not(feature = "native-fork"), allow(unused_variables))]
 fn readable(fd: i32) -> bool {
-    #[cfg(feature = "native-fork")]
     if crate::sys::fork::native::enabled() {
         let mut p = libc::pollfd {
             fd,
@@ -393,10 +388,8 @@ fn readable(fd: i32) -> bool {
     true
 }
 
-#[cfg(feature = "native-fork")]
 pub(in crate::sys) struct IdleAgents(pub i32);
 
-#[cfg(feature = "native-fork")]
 impl IdleAgents {
     pub(in crate::sys) fn hold(count: i32) -> Option<Self> {
         use std::sync::atomic::Ordering::SeqCst;
@@ -421,7 +414,6 @@ impl IdleAgents {
     }
 }
 
-#[cfg(feature = "native-fork")]
 impl Drop for IdleAgents {
     fn drop(&mut self) {
         IDLE.store(self.0, std::sync::atomic::Ordering::SeqCst);
@@ -944,10 +936,8 @@ fn wait_status(fd: i32, peer: i32, tid: i32) -> bool {
 
 // Wait outside the tracee mutex so a tracer blocked in waitpid can
 // receive a clone event without leaving an inherited condvar waiter.
-#[cfg(feature = "native-fork")]
 static STATUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-#[cfg(feature = "native-fork")]
 unsafe extern "C" {
     fn os_sync_wait_on_address_with_timeout(
         addr: *mut libc::c_void,
@@ -961,7 +951,6 @@ unsafe extern "C" {
 }
 
 pub(super) fn status_changed() {
-    #[cfg(feature = "native-fork")]
     if crate::sys::fork::native::enabled() {
         STATUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // SAFETY: the generation is a permanent aligned 32-bit word.
@@ -980,7 +969,6 @@ fn notify(fd: i32, peer: i32, tid: i32) {
             Some(t) if t.tracer != peer => err(crate::errno::ESRCH),
             Some(t) if t.report.is_some() => reply(0, |_| {}),
             Some(_) => {
-                #[cfg(feature = "native-fork")]
                 if crate::sys::fork::native::enabled() {
                     let seen = STATUS.load(std::sync::atomic::Ordering::SeqCst);
                     drop(g);

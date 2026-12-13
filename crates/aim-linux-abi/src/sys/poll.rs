@@ -513,7 +513,6 @@ fn host_poll(fds: &mut [libc::pollfd], ms: i32, mask: &WaitMask) -> i64 {
 #[cfg(test)]
 thread_local! {pub(super) static BEFORE_WAIT:std::cell::RefCell<Option<Box<dyn FnOnce()>>>=const{std::cell::RefCell::new(None)};}
 
-#[cfg(feature = "native-fork")]
 fn start_peer_wait(
     ms: i32,
     pins: &[Option<super::fdtab::Pinned>],
@@ -696,7 +695,6 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
                     .is_some_and(|kept| kept.events as i16 & (g.events | POLLHUP | POLLERR) != 0)
         });
         let timeout = if invalid || errored { 0 } else { left };
-        #[cfg(feature = "native-fork")]
         let peer = if polling.is_none()
             && hangups.is_none()
             && ptys.iter().all(Option::is_none)
@@ -707,7 +705,6 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             None
         };
         let n = host_poll(&mut host, timeout, &mask);
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -891,14 +888,12 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             })
         });
         let timeout = if unconnected { 0 } else { left };
-        #[cfg(feature = "native-fork")]
         let peer = if polling.is_none() && ptys.iter().all(Option::is_none) {
             start_peer_wait(timeout, &pins, &pipes)
         } else {
             None
         };
         let n = host_poll(&mut host, timeout, &mask);
-        #[cfg(feature = "native-fork")]
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
