@@ -7,11 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [mapping metadata reuse](boot-status/performance.md#file-mappings),
-median repeat boot was 2.285 s vs 2.318 s on 0af00f210, faster in seven
-of eight pairs. Guest-init CPU in the first 3.45 s rose from 1.734 to
-1.783 s. All 16 stopped-image clones passed BPF and odsign, forked
-SystemServer natively and detached normally. One other baseline child
+With [runtime cleanup](boot-status/timeline.md#runtime-cleanup), guest-init
+CPU over the first 3.45 s fell from 1.777 to 1.581 s vs 7b6b9c60b in
+eight alternating pairs. Median repeat boot was 2.284 vs 2.305 s, faster
+in four pairs. All 16 stopped-image clones passed BPF and odsign, forked
+SystemServer natively and detached normally. One other child per build
 fell back to spawn for `host-threads`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar

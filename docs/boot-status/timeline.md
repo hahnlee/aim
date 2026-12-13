@@ -4,6 +4,22 @@
 
 Related measurements cover [files and memory](files.md) and [logging](logging.md).
 
+## Runtime cleanup
+
+Guest-init moves the previous runtime aside and removes it in the
+background. It now attempts removal directly. On permission denial it
+restores owner access on restricted directories and retries. This avoids
+changing the mode of files with other hard links ([#3207](https://github.com/hahnlee/aim/issues/3207)).
+
+In eight alternating pairs against 7b6b9c60b, only guest-init changed.
+The last observed CPU time of the short-lived `runtime-sweep` thread
+fell from 521 to 334 ms (median, sampled about every 10–13 ms).
+Guest-init CPU over the first 3.45 s fell in every pair, including its
+native services and excluding child processes. CPU in the first 900 ms
+after estimated boot completion was similar (496 vs 486 ms).
+Cleanup overlaps boot, so its CPU saving does not translate directly
+into elapsed time.
+
 ## Renderer startup
 
 The `prepare` lane of [boot-trace](https://github.com/hahnlee/aim/issues/3081)

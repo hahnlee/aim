@@ -588,8 +588,7 @@ impl Layout {
                 )));
             }
             if ours {
-                make_writable_recursive(&self.runtime);
-                fs::remove_dir_all(&self.runtime)?;
+                remove_runtime(&self.runtime)?;
             }
         }
         fs::create_dir_all(&self.runtime)?;
@@ -669,8 +668,9 @@ fn remove_in_background(dir: PathBuf) -> io::Result<Sweep> {
     let thread = std::thread::Builder::new()
         .name("runtime-sweep".into())
         .spawn(move || {
-            make_writable_recursive(&dir);
-            let _ = fs::remove_dir_all(&dir);
+            if let Err(error) = remove_runtime(&dir) {
+                eprintln!("guest-init: sweeping {}: {error}", dir.display());
+            }
         })?;
     Ok(Sweep(Some(thread)))
 }
@@ -687,23 +687,34 @@ impl Drop for Sweep {
     }
 }
 
-fn make_writable_recursive(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.file_type().is_symlink() {
-        return;
+// Darwin checks the parent directory on unlink. A file can have another
+// name outside the retired tree, so never change its permissions.
+fn remove_runtime(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            allow_directory_removal(path)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+fn allow_directory_removal(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(());
     }
     let mode = metadata.permissions().mode();
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
-    if metadata.is_dir()
-        && let Ok(read) = fs::read_dir(path)
-    {
-        for entry in read.flatten() {
-            make_writable_recursive(&entry.path());
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            allow_directory_removal(&entry.path())?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -746,6 +757,28 @@ mod tests {
             Some(libc::ELOOP)
         );
         assert!(fs::read_dir(foreign).unwrap().next().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_cleanup_preserves_linked_files_and_handles_restricted_directories() {
+        let dir = std::env::temp_dir().join(format!("aim-runtime-cleanup-{}", std::process::id()));
+        let runtime = dir.join("runtime");
+        let nested = runtime.join("restricted");
+        fs::create_dir_all(&nested).unwrap();
+        let original = dir.join("original");
+        fs::write(&original, b"keep").unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::hard_link(&original, nested.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&dir, nested.join("outside")).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o000)).unwrap();
+        remove_runtime(&runtime).unwrap();
+        assert!(!runtime.exists());
+        assert_eq!(fs::read(&original).unwrap(), b"keep");
+        assert_eq!(
+            fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

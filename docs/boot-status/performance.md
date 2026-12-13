@@ -52,11 +52,14 @@ checked the ELF magic and unmapped the range.
 | Four-page loop | 21.291 ms | 19.682 ms |
 | Change read-only to read-write and back | 1.008 ms | 1.000 ms |
 
-All three mapping loops used less CPU in every pair. In eight separate
-boot pairs, guest-init CPU rose in seven pairs despite using the same
-guest-init binary. This 3.45 s window includes native services and
-post-boot work but excludes the child processes running the changed
-mapping code.
+All three mapping loops used less CPU in every pair. Guest-init CPU
+over the first 3.45 s rose in seven of eight boot pairs with the same
+guest-init binary. In eight more pairs with Darwin thread sampling it
+rose in four. Faster boots left more time for Binder and POSIX work in
+the fixed window. The median paired CPU difference was −1.2 ms up to
+estimated boot completion and −1.2 ms in the following 900 ms. The
+estimate adds the boot trace timestamp to guest-init process start.
+The samples do not establish a CPU regression.
 
 ## Discarding private pages
 
