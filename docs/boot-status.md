@@ -8,10 +8,9 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
-is built on macOS. [Full smaps reads](boot-status/timeline.md#memory-reports)
-used 8% less CPU in standalone tests. Median repeat boot time was
-2.435 vs 2.420 s. One candidate boot logged a
-[GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+is built on macOS. [Bounded page scans](boot-status/timeline.md#referenced-pages)
+cut standalone smaps CPU by 8–23%. Median repeat boot time was
+2.461 vs 2.402 s, with four of six pairs faster.
 Settings, Clock, Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
 

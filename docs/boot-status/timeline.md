@@ -354,6 +354,31 @@ candidate and no controls logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/
 A separate candidate boot rendered all five apps with 82 native forks
 and no fallback.
 
+### Referenced pages
+
+In a diagnostic boot of 48bb56678, 30 of 2,762 `mincore` calls covered
+more than 1,024 pages each and used 20.7 of 30.0 ms. The report caps
+Referenced at the resident count from the VM walk. Scanning 256 pages
+at a time lets it stop once that cap is reached. One boot per binary
+with only phase timers measured 30.01 vs 22.02 ms for page accounting
+and 46.46 vs 38.50 ms for the full `smaps` open.
+
+Twelve alternating pairs of standalone guests each ran one warm-up and
+five measured full reads per layout. Median process CPU fell from 10.68
+to 8.24 ms with only the first two of 7,937 pages touched, 10.73 to
+9.85 ms with the last page also touched and 9.50 to 8.66 ms with all
+2,049 pages touched. Each layout was faster in every pair. The reads
+include the rest of the process. Both binaries reported identical Rss
+and Referenced for the test mappings (32, 48 and 32,784 kB).
+
+Six alternating boot pairs after a warm-up per binary used clones of
+one stopped guest without instrumentation. Median boot completion was
+2.461 vs 2.402 s, faster in four pairs. Median time to Zygote also
+shifted from 1.033 to 0.993 s. The full boot difference cannot be
+attributed to page accounting. All twelve verified BPF, odsign and
+native SystemServer fork. A separate boot rendered all five apps with
+82 native forks and no fallback.
+
 ## Descriptor links
 
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`

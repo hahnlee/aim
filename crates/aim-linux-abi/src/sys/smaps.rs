@@ -156,24 +156,29 @@ fn account(u: &Usage, kind: Kind, private_map: bool, host_file: bool, referenced
     }
 }
 
+const CHUNK_PAGES: usize = 256;
+type PageBuffer = [libc::c_char; CHUNK_PAGES];
+
 /// The resident pages of `[start, end)` of this process that `mincore`
 /// finds referenced (by this process or another).
-fn referenced(start: u64, end: u64, scratch: &mut Vec<libc::c_char>) -> u64 {
-    let pages = ((end - start) / PAGE) as usize;
-    if scratch.len() < pages {
-        scratch.resize(pages, 0);
+fn referenced(mut start: u64, end: u64, resident: u64, scratch: &mut PageBuffer) -> u64 {
+    let flags = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
+    let mut count = 0;
+    // account caps Referenced at the resident count from the VM walk.
+    // Sparse reservations often reach that bound in the first chunk.
+    while start < end && count < resident {
+        let len = (end - start).min(scratch.len() as u64 * PAGE);
+        // SAFETY: scratch holds one byte per page of this page-aligned range.
+        if unsafe { libc::mincore(start as *const _, len as usize, scratch.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        count += scratch[..(len / PAGE) as usize]
+            .iter()
+            .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & flags != 0)
+            .count() as u64;
+        start += len;
     }
-    let vec = &mut scratch[..pages];
-    // SAFETY: one byte per page of the range into `vec`.
-    let r = unsafe { libc::mincore(start as *const _, (end - start) as usize, vec.as_mut_ptr()) };
-    // A range unmapped since the walk has no pages.
-    if r != 0 {
-        return 0;
-    }
-    let referenced = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
-    vec.iter()
-        .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & referenced != 0)
-        .count() as u64
+    count
 }
 
 fn kind(v: &Vma) -> Kind {
@@ -186,13 +191,9 @@ fn kind(v: &Vma) -> Kind {
     }
 }
 
-fn stats(v: &Vma, scratch: &mut Vec<libc::c_char>) -> Stats {
+fn stats(v: &Vma, scratch: &mut PageBuffer) -> Stats {
     let u = &v.region.usage;
-    let referenced = if u.resident > 0 {
-        referenced(v.region.start, v.region.end, scratch)
-    } else {
-        0
-    };
+    let referenced = referenced(v.region.start, v.region.end, u.resident, scratch);
     account(
         u,
         kind(v),
@@ -274,7 +275,7 @@ fn put_vm_flags(out: &mut String, v: &Vma) {
 /// This process's `smaps`, or with `rollup` its `smaps_rollup`.
 pub(super) fn smaps(rollup: bool) -> String {
     let vmas = procfs::vmas();
-    let mut scratch = Vec::new();
+    let mut scratch = [0; CHUNK_PAGES];
     let all: Vec<Stats> = vmas.iter().map(|v| stats(v, &mut scratch)).collect();
     if rollup {
         let lo = vmas.first().map_or(0, |v| v.region.start);
@@ -549,7 +550,8 @@ mod tests {
     /// mapping's Rss grows as its pages are touched.
     #[test]
     fn touched_pages_grow_rss() {
-        let len = 64 * PAGE as usize;
+        let pages = 2 * CHUNK_PAGES + 1;
+        let len = pages * PAGE as usize;
         // SAFETY: a fresh anonymous mapping, unmapped below.
         let p = unsafe {
             libc::mmap(
@@ -591,6 +593,27 @@ mod tests {
             unsafe { *(p as *mut u8).add(i * PAGE as usize) = 1 };
         }
         assert!(rss() >= before + 32 * PAGE / 1024, "before {before} kB");
+        // Touch the single page in the final partial chunk. Compare the
+        // bounded scan with one mincore query over the entire mapping.
+        let mut scratch = [0; CHUNK_PAGES];
+        let end = start + len as u64;
+        assert_eq!(referenced(start, end, 0, &mut scratch), 0);
+        // SAFETY: the last byte of the mapping made above.
+        unsafe { *p.cast::<u8>().add(len - 1) = 1 };
+        let mut full = vec![0; pages];
+        // SAFETY: one output byte per page of this live mapping.
+        assert_eq!(unsafe { libc::mincore(p, len, full.as_mut_ptr()) }, 0);
+        let flags = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
+        let expected = full
+            .iter()
+            .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & flags != 0)
+            .count() as u64;
+        for resident in [1, 32, 33, pages as u64] {
+            assert_eq!(
+                referenced(start, end, resident, &mut scratch).min(resident),
+                expected.min(resident)
+            );
+        }
         let rollup = smaps(true);
         assert!(rollup.lines().nth(1).unwrap().starts_with("Rss:"));
         // SAFETY: the mapping made above.
