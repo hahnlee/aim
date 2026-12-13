@@ -571,7 +571,7 @@ and excludes only the logd service. Android's logd-reinit still runs.
 This reduces CPU spent processing logs. App hosts and template generation
 keep their existing service selection. Use `--android-logd` for Android's
 original access policy, audit inputs, pruning and statistics.
-See [limitations and measurements](../boot-status/timeline.md#native-logging)
+See [limitations and measurements](../boot-status/logging.md#native-logging)
 and [#3110](https://github.com/hahnlee/aim/issues/3110).
 
 ### Kept original on the syscall layer

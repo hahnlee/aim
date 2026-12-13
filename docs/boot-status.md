@@ -7,45 +7,23 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-13
 
-The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
-is built on macOS. With [Mach socket retirement](boot-status/timeline.md#socket-retirement-and-systemserver)
+The default [Runtime APEX libc](boot-status/files.md#canonical-paths)
+is built on macOS. With [Mach socket retirement](boot-status/logging.md#socket-retirement-and-systemserver)
 and the memory and synchronization changes, median repeat boot took
 2.378 vs 2.399 s. The PM-to-AMS interval fell in all four pairs.
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
 
-A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
-Full AIM boots use native aim-logd. Use `aimctl start --android-logd`
-for the original service. See [limits and tests](boot-status/timeline.md#native-logging)
-and [log reception](boot-status/timeline.md#log-reception)
-for [log drops](https://github.com/hahnlee/aim/issues/3108) and
-[launch variation](https://github.com/hahnlee/aim/issues/3109).
+Full boots use native [aim-logd](boot-status/logging.md#native-logging).
+Use `aimctl start --android-logd` for Android logd.
+[Log drops](https://github.com/hahnlee/aim/issues/3108) and
+[launch variation](https://github.com/hahnlee/aim/issues/3109) affect measurements.
 
-All builds use [native fork](fork.md#android-zygote-study) for eligible
-headless and GPU proxy clients, including callers with interval timers,
-input monitoring or standalone PTYs. Standard boots and template creation
-use the [GPU daemon](../tools/gpu-study/README.md). Direct Metal still
-needs spawn. [Pidfd waits](https://github.com/hahnlee/aim/issues/3166)
-no longer force artd to spawn during first-boot dexopt.
-[Zygote retains shared mappings](https://github.com/hahnlee/aim/issues/3198)
-across fork after memfd cleanup removes their backing names.
-Two isolated template builds and three boots from their output recorded
-522 native forks without fallback. After [reusing writer leases](boot-status/timeline.md#early-service-waits),
-four stopped clones reached `sys.boot_completed` in 2.551–2.666 s
-(median 2.596 s). An [intermittent secondary spawn](https://github.com/hahnlee/aim/issues/3175)
-remains under investigation.
-[Post-OTA data](https://github.com/hahnlee/aim/issues/3158) can trigger additional dexopt work.
-[Child waits](https://github.com/hahnlee/aim/issues/3167) can pause for
-fork. A missing peer acknowledgement still triggers spawn.
-[Inherited epolls](fork.md#shared-file-tables) wake on peer pipe
-readiness without periodic requests. [Inotify](boot-status/runtime.md)
-propagates O_ASYNC enabled after fork. An idle O_ASYNC watcher and
-CLONE_UNTRACED no longer force spawn.
-
-The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles
-client-side multi-draw indices and transfers over 64 MiB. Its build checks
-922 proxy exports, 7 Android paths and 6 non-Metal entries.
+Eligible headless and [GPU daemon](../tools/gpu-study/README.md) clients
+use [native fork](fork.md#android-zygote-study). Direct Metal requires spawn.
+A missing peer acknowledgement can also trigger
+[spawn fallback](https://github.com/hahnlee/aim/issues/3175).
 
 ## How to reproduce
 
@@ -67,9 +45,9 @@ target/release/aimctl --data "$data" shell am start -W -S -n com.android.setting
 target/release/aimctl --data "$data" stop
 ```
 
-For repeat boots, finish any image update and stop cleanly before
-cloning disposable data. Restoring an older clone repeats the upgrade. [First boot](first-boot.md)
-and [repeat boot measurements](perf-baseline.md) cover different workloads.
+Finish any [image upgrade](https://github.com/hahnlee/aim/issues/3158)
+and stop cleanly before cloning disposable data. [First boot](first-boot.md)
+and [repeat boot](perf-baseline.md) measure different workloads.
 
 ## Boot trace
 
@@ -95,7 +73,7 @@ describe which Android components run unchanged.
 | Area | Evidence |
 | --- | --- |
 | Boot stages | [Early services and Java](boot-status/early-boot.md) · [Boot completion and app checks](boot-status/acceptance.md) |
-| Performance | [Boot timeline](boot-status/timeline.md) · [CPU, memory and first boot](boot-status/performance.md) |
+| Performance | [Boot timeline](boot-status/timeline.md) · [Files and memory](boot-status/files.md) · [Logging](boot-status/logging.md) · [CPU, memory and first boot](boot-status/performance.md) |
 | Runtime | [ART, signals, descriptors and storage](boot-status/runtime.md) · [Guest startup and shutdown](boot-status/running.md#how-to-reproduce) |
 | System services | [Native services](boot-status/services.md) · [PackageManager evidence by topic](boot-status/packages.md) |
 | App host | [Startup and package readiness](boot-status/app-startup.md) · [Framework services](boot-status/app-host.md) |

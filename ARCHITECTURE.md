@@ -1,20 +1,18 @@
 # Architecture
 
-AIM follows [ADR 0012](docs/adr/0012-original-android-userspace.md): the
-pinned Android 16 arm64 userspace runs **unmodified** as macOS processes on
-the Darwin kernel, and AIM implements only what lies below it. There is no VM
-and no hypervisor.
+The [pinned Android userspace](docs/adr/0012-original-android-userspace.md)
+runs as native macOS processes on Apple Silicon. AIM keeps APKs and the
+source image intact. The [overlay](image/overlay.toml) records changes to
+the derived image.
 
 ```
- guest (original arm64 ELF)      linker64, bionic, ART*, framework, services, apps
-                                 our vendor HALs and daemons (hal/, daemons/)
+ guest (arm64 ELF)               linker64, bionic, ART, framework, services, apps
+                                 vendor HALs and daemons (hal/, daemons/)
  ─────────── Linux syscalls ───────────────────── host-call ──────────────────
  host (macOS)                    aim-linux-abi         aim-host-* modules
                                  aim-binder-*          aim-display (window)
                                  aim-guest-init        ANGLE (Metal)
 ```
-
-\* ART is the one rebuilt component (see "Exceptions").
 
 ## Boundaries
 
@@ -25,9 +23,9 @@ and no hypervisor.
   signals with Linux contexts, sockets, epoll, and fork/exec. The few
   instructions that depend on x18 or TPIDR_EL0 are rewritten once per file
   into a cache (`linux-translate`); the image itself is never modified.
-- **Binder** (`crates/aim-binder-driver`, `crates/aim-binder-host`). The Linux
-  binder driver's semantics as a library, with the cross-process state in the
-  `aim-binderd` daemon ([docs/binder-driver.md](docs/binder-driver.md)).
+- **Binder** (`crates/aim-binder-driver`, `crates/aim-binder-host`). In a
+  standard boot, `guest-init` hosts the cross-process [Binder server](docs/binder-driver.md).
+  `aim-binderd` runs it as a standalone daemon.
 - **Host-call** (`crates/aim-hostcall`, `crates/aim-host-*`). A narrow,
   versioned C ABI through which guest HALs reach their host implementations,
   as Wine's `.drv` modules do ([docs/host-call.md](docs/host-call.md)). The
@@ -48,10 +46,12 @@ and no hypervisor.
 
 ## Exceptions
 
-Where the original cannot run as-is, the smallest maintainable rebuild from
-AOSP source replaces it, listed as a `replace` in the overlay. Reflection or
-by-name bypasses are never an option.
+[Native services](docs/adr/0013-native-system-services.md) and
+[in-process framework APIs](docs/adr/0014-in-process-framework-surfaces.md)
+have separate compatibility requirements. Rebuilds include the following.
 
+- **bionic** — The [arm64 Runtime APEX libc](docs/build.md#arm64-bionic)
+  builds on macOS. The bootstrap libc and `linker64` stay original.
 - **ART:** macOS arm64 cannot map below 4 GiB, so libart and dex2oat are
   rebuilt with base-relative compressed references (`patches/art-android/`,
   [docs/art-exception-patches.md](docs/art-exception-patches.md)) and the boot
