@@ -378,6 +378,20 @@ static void proc_dirs(void) {
   char real[PATH_MAX], want[64];
   snprintf(want, sizeof want, "/proc/%d/fd", getpid());
   CHECK(realpath("/proc/self/fd", real) != NULL && !strcmp(real, want));
+
+  // A cached translation must not replace a path reference to the image ELF.
+  const char* lib = "/apex/com.android.runtime/lib64/bionic/libc.so";
+  int path = open(lib, O_PATH | O_CLOEXEC);
+  CHECK(path >= 0 && fcntl(path, F_GETFL) == O_PATH);
+  CHECK(fcntl(path, F_GETFD) == FD_CLOEXEC);
+  CHECK(read(path, real, 1) == -1 && errno == EBADF);
+  struct stat original;
+  CHECK(stat(lib, &original) == 0 && fstat(path, &st) == 0);
+  CHECK(st.st_dev == original.st_dev && st.st_ino == original.st_ino);
+  snprintf(want, sizeof want, "/proc/self/fd/%d", path);
+  ssize_t len = readlink(want, real, sizeof real);
+  CHECK(len == (ssize_t)strlen(lib) && !memcmp(real, lib, len));
+  CHECK(close(path) == 0);
 }
 
 // vold, netd and libprocessgroup read the mount table.

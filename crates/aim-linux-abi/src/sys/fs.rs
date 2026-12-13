@@ -395,9 +395,11 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
             return -(error as i64);
         }
     }
-    // An original ELF with a translation-cache entry is opened as the
-    // translated file, before the guest reads its headers.
-    if let Some(fd) = crate::xrt::open_translated(&r.host, &r.guest, hflags, image_stat.as_ref()) {
+    // O_PATH pins the original inode even when a translated ELF exists.
+    if flags & O_PATH == 0
+        && let Some(fd) =
+            crate::xrt::open_translated(&r.host, &r.guest, hflags, image_stat.as_ref())
+    {
         return fd as i64;
     }
     if flags & O_PATH == 0 && (r.guest == "/dev/ptmx" || pts.is_some()) {
@@ -557,9 +559,8 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         if let Some(description) = description {
             fdtab::insert(fd, Kind::Regular(description));
         }
+        crate::xrt::on_open(fd, &r.host, &r.guest, hflags);
     }
-    // Or it is replaced by the translated file here.
-    crate::xrt::on_open(fd, &r.host, &r.guest, hflags);
     if matches!(r.guest.as_str(), "/dev/random" | "/dev/urandom") {
         super::random::adopt(fd);
     }
