@@ -286,6 +286,13 @@ impl Service {
                                     Err(_) => return,
                                 }
                             }
+                            // After the hello this endpoint only receives fixed-size requests.
+                            if !matches!(
+                                set_watermark(server.as_raw_fd(), REQUEST as i32),
+                                Ok(true)
+                            ) {
+                                return;
+                            }
                             let ready = [0x52u8];
                             if unsafe {
                                 libc::send(server.as_raw_fd(), ready.as_ptr().cast(), 1, 0)
@@ -409,6 +416,10 @@ pub fn authenticate(channel: i32, endpoint: &Endpoint) -> io::Result<()> {
                 if count != 1 || descriptor.is_some() || ready != [0x52] {
                     return Err(error(libc::EPROTO));
                 }
+                // The channel is dedicated to fixed-size replies from now on.
+                if !set_watermark(channel, RESPONSE as i32)? {
+                    return Err(error(libc::ECONNRESET));
+                }
                 return Ok(());
             }
             Err(failure) => match failure.kind() {
@@ -466,7 +477,7 @@ fn wait_auth_io(fd: i32, events: i16, deadline: std::time::Instant) -> io::Resul
 }
 fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root::SocketQueueRoot) {
     loop {
-        match wait_frame(server.as_raw_fd(), REQUEST, 1000) {
+        match wait_queued(server.as_raw_fd(), REQUEST, 1000) {
             Ok(()) => {}
             Err(failure) if failure.kind() == io::ErrorKind::TimedOut => continue,
             Err(_) => break,
@@ -579,9 +590,14 @@ fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root:
 /// error, so a partial frame blocks instead of spinning; readable with
 /// fewer bytes is the peer's EOF.
 fn wait_frame(fd: i32, length: usize, timeout_ms: i32) -> io::Result<()> {
-    let watermark = Watermark::set(fd, length)?;
+    let _watermark = Watermark::set(fd, length)?;
+    wait_queued(fd, length, timeout_ms)
+}
+
+/// The endpoint's low water mark already matches the next frame.
+fn wait_queued(fd: i32, length: usize, timeout_ms: i32) -> io::Result<()> {
     let start = std::time::Instant::now();
-    let result = loop {
+    loop {
         let remaining = timeout_ms as i64 - start.elapsed().as_millis() as i64;
         if remaining <= 0 {
             break Err(io::Error::new(
@@ -613,9 +629,7 @@ fn wait_frame(fd: i32, length: usize, timeout_ms: i32) -> io::Result<()> {
             break Ok(());
         }
         break Err(error(libc::ECONNRESET));
-    };
-    drop(watermark);
-    result
+    }
 }
 
 /// `SO_RCVLOWAT` raised for a wait and put back after it.
@@ -703,10 +717,10 @@ pub fn request_drain(channel: i32) -> io::Result<()> {
     }
     Ok(())
 }
-/// Wait without holding the ABI allocation gate. The single channel owner
-/// serializes requests and the following private receive allocation.
+/// Wait on an authenticated channel without holding the ABI allocation gate.
+/// The single channel owner serializes requests and the following private receive allocation.
 pub fn wait_reply(channel: i32) -> io::Result<()> {
-    wait_frame(channel, RESPONSE, 1000)
+    wait_queued(channel, RESPONSE, 1000)
 }
 /// Call inside the ABI's receive/private allocation guard. No blocking I/O.
 pub fn receive_reply(channel: i32) -> io::Result<Reply> {
@@ -928,6 +942,28 @@ pub(crate) mod tests {
             receive_ready(self.socket.as_raw_fd()).unwrap()
         }
     }
+    #[test]
+    fn authenticated_channel_waits_for_each_complete_request() {
+        use std::io::Write;
+        let channel = Channel::new();
+        let mut socket = UnixStream::from(channel.socket);
+        let fd = socket.as_raw_fd();
+        let mut request = [0; REQUEST];
+        request[0] = DRAIN;
+        for split in [1, REQUEST - 1] {
+            socket.write_all(&request[..split]).unwrap();
+            assert_eq!(
+                wait_queued(fd, RESPONSE, 20).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            socket.write_all(&request[split..]).unwrap();
+            wait_reply(fd).unwrap();
+            let reply = receive_reply(fd).unwrap();
+            assert_eq!(reply.class, 0);
+            assert!(reply.descriptor.is_none() && reply.receipt.is_none());
+        }
+    }
+
     fn carrier(backing: OwnedFd, receipt: Receipt) -> OwnedFd {
         Channel::new().create(backing, receipt)
     }
