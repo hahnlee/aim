@@ -219,6 +219,7 @@ fn socket_retirement_barrier() {
     let name = format!("dev.aim.test.binder-host.drain.{}", std::process::id());
     let _server = Server::start(&name).unwrap();
     let client = Client::connect(&name).unwrap();
+    client.socket_scm_endpoint().unwrap();
     let mut buffer = aim_binder_host::mach::Buffer::default();
     let iterations = if cfg!(debug_assertions) { 100 } else { 20_000 };
     for _ in 0..iterations / 10 {

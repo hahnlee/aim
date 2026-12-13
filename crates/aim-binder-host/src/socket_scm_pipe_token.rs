@@ -86,6 +86,7 @@ impl Reactor {
         }
     }
     fn record(&self, error: &io::Error) {
+        super::status::failed();
         *self.error.lock().unwrap() = Some(error.raw_os_error().unwrap_or(libc::EIO));
         eprintln!("socket token owner: {error}");
     }

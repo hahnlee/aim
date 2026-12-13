@@ -11,6 +11,8 @@
 //! | [`IOCTL`] | thread port | [`Ioctl`] | [`IoctlReply`] |
 //! | [`FILES`] | service port | index of the first file | status, the number of files, then each file's device, inode and size from that index on; their memory entries |
 //! | [`INHERIT`] | service port | inherited readiness socket as a fileport | status; the original file port |
+//! | [`SOCKET_SCM_CHANNEL`] | service port | empty or byte 1 to request a registry view | status, authenticated endpoint, optional read-only memory entry |
+//! | [`DRAIN_SOCKET_SCM`] | service port | empty | status, byte 1 if drained or 0 to retry on the Unix channel |
 //! | [`FILE_CLASS`] | service port | actual descriptor as a fileport | status, explicitly registered capability class |
 
 use aim_binder_driver::Errno;

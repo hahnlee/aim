@@ -61,6 +61,7 @@ unsafe extern "C" {
         timeout: u32,
         notify: Port,
     ) -> Kern;
+    fn mach_port_type(task: Port, name: Port, kind: *mut u32) -> Kern;
     fn mach_port_allocate(task: Port, right: u32, name: *mut Port) -> Kern;
     fn mach_port_insert_right(task: Port, name: Port, right: Port, kind: u32) -> Kern;
     fn mach_port_deallocate(task: Port, name: Port) -> Kern;
@@ -199,6 +200,7 @@ const VM_PROT_READ: i32 = 1;
 const VM_PROT_WRITE: i32 = 2;
 const MAP_MEM_NAMED_CREATE: i32 = 0x2_0000;
 const MAP_MEM_VM_SHARE: i32 = 0x40_0000;
+const VM_INHERIT_SHARE: u32 = 0;
 const VM_INHERIT_NONE: u32 = 2;
 
 /// Fresh shared memory of `len` bytes, mapped read-write here. Returns the
@@ -280,6 +282,34 @@ pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
 pub fn unmap(addr: u64, len: u64) {
     // SAFETY: the caller owns the range.
     unsafe { mach_vm_deallocate(task(), addr, len) };
+}
+
+pub(crate) fn live_send(port: Port) -> bool {
+    let mut kind = 0;
+    // SAFETY: the kernel writes the right types for this task's name.
+    unsafe { mach_port_type(task(), port, &mut kind) == 0 && kind & (1 << (16 + RIGHT_SEND)) != 0 }
+}
+
+/// Keep the view mapped across fork until the child replaces its client.
+pub(crate) fn map_shared_reader(entry: Port, len: u64) -> Result<u64, Kern> {
+    let mut addr = 0;
+    // SAFETY: the kernel chooses an unused range, with no write permission.
+    check(unsafe {
+        mach_vm_map(
+            task(),
+            &mut addr,
+            len,
+            0,
+            VM_FLAGS_ANYWHERE,
+            entry,
+            0,
+            0,
+            VM_PROT_READ,
+            VM_PROT_READ,
+            VM_INHERIT_SHARE,
+        )
+    })?;
+    Ok(addr)
 }
 
 /// A message of the transport's format.

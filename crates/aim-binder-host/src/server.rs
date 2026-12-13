@@ -599,10 +599,15 @@ impl Server {
                         .map_err(socket_scm_errno)
                 }
             } else if req.local == self.service && req.id == wire::SOCKET_SCM_CHANNEL {
-                if !req.ports.is_empty() || !req.data.is_empty() {
+                if !req.ports.is_empty() || !matches!(req.data.as_slice(), [] | [1]) {
                     Err(wire::EPROTO)
                 } else {
-                    Ok((Vec::new(), self.socket_service.endpoint().encode()))
+                    let ports = if req.data.is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::socket_scm::status::rights()
+                    };
+                    Ok((ports, self.socket_service.endpoint().encode()))
                 }
             } else if req.local == self.service && req.id == wire::CREATE_PATH {
                 if req.ports.len() != 1 || req.data.len() < 4 {
@@ -1474,11 +1479,12 @@ mod path_carrier_tests {
             let request = mach::receive(&mut buffer, service).unwrap();
             assert_eq!(request.id, wire::SOCKET_SCM_CHANNEL);
             assert!(request.ports.is_empty());
+            assert_eq!(request.data, [1]);
             let mut data = 0i32.to_le_bytes().to_vec();
             data.extend(descriptor.encode());
             let message = Msg {
                 id: wire::REPLY,
-                ports: vec![],
+                ports: crate::socket_scm::status::rights(),
                 data,
             };
             mach::reply_bounded(&mut buffer, request.reply, &message, 1000).unwrap();
@@ -1497,12 +1503,18 @@ mod path_carrier_tests {
             aim_storage::socket_queue_root::SocketQueueRoot::new(channel.as_fd()).unwrap();
         crate::socket_scm::authenticate(channel.as_raw_fd(), &endpoint).unwrap();
         worker.join();
-        drop(worker);
+        // No worker is receiving now. Only a live, empty view can answer.
+        let mut buf = Buffer::default();
+        assert!(client.try_drain_sockets(&mut buf).unwrap());
+        let port = crate::socket_scm::status::rights()[0].0;
+        let view = crate::socket_scm::status::View::map(port).unwrap();
+        assert!(view.empty());
         crate::socket_scm::request_create(channel.as_raw_fd(), backing.as_raw_fd(), receipt)
             .unwrap();
         let reply = crate::socket_scm::tests::receive_ready(channel.as_raw_fd()).unwrap();
         let carrier = reply.descriptor.unwrap();
         assert_eq!(reply.receipt, Some(receipt));
+        assert!(!view.empty());
         drop(backing);
         for _ in 0..2 {
             crate::socket_scm::request_resolve(channel.as_raw_fd(), carrier.as_raw_fd()).unwrap();
@@ -1518,6 +1530,9 @@ mod path_carrier_tests {
         assert_eq!(drained.class, 0);
         assert!(drained.descriptor.is_none());
         assert!(drained.receipt.is_none());
+        assert!(view.empty());
+        drop(worker);
+        assert!(client.try_drain_sockets(&mut buf).is_err());
         _channel_root.prepare_last_close(channel.as_fd()).unwrap();
         drop(channel);
         drop(_channel_root);

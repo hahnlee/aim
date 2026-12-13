@@ -266,17 +266,25 @@ fn status(r: &mach::Received) -> Result<Reader<'_>, Errno> {
 
 /// The daemon's service, looked up by its bootstrap name.
 pub struct Client {
+    sockets: std::sync::OnceLock<crate::socket_scm::status::View>,
     service: Port,
 }
 
 impl Client {
     #[cfg(test)]
     pub(crate) fn from_service_port(service: Port) -> Self {
-        Self { service }
+        Self {
+            service,
+            sockets: Default::default(),
+        }
     }
     /// A retirement barrier carries no rights. Use a private reply port
     /// so a timeout cannot deliver a late reply to a later Binder call.
     pub fn try_drain_sockets(&self, buf: &mut Buffer) -> Result<bool, Errno> {
+        // A mapped page outlives a dead daemon. Check its send right too.
+        if self.sockets.get().is_some_and(|view| view.empty()) && mach::live_send(self.service) {
+            return Ok(true);
+        }
         let request = Msg {
             id: wire::DRAIN_SOCKET_SCM,
             ports: vec![],
@@ -304,14 +312,19 @@ impl Client {
         let request = Msg {
             id: wire::SOCKET_SCM_CHANNEL,
             ports: vec![],
-            data: vec![],
+            data: vec![1],
         };
         let reply = with_thread(|thread| call(thread, self.service, &request))??;
         let result = (|| {
             let mut reader = status(&reply)?;
             let endpoint = crate::socket_scm::Endpoint::decode(&mut reader)?;
-            if reader.remaining() != 0 || !reply.ports.is_empty() {
+            if reader.remaining() != 0 || reply.ports.len() > 1 {
                 return Err(wire::EPROTO);
+            }
+            if let [port] = reply.ports.as_slice()
+                && let Some(view) = crate::socket_scm::status::View::map(*port)
+            {
+                let _ = self.sockets.set(view);
             }
             Ok(endpoint)
         })();
@@ -510,7 +523,10 @@ impl Client {
     }
 
     pub fn connect(name: &str) -> Option<Self> {
-        mach::look_up(name).ok().map(|service| Self { service })
+        mach::look_up(name).ok().map(|service| Self {
+            service,
+            sockets: Default::default(),
+        })
     }
 
     /// The files whose pages the daemon's process shares; each entry is a
