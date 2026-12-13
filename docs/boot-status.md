@@ -8,11 +8,11 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 With the default [Runtime APEX libc](boot-status/files.md#canonical-paths)
-and [native directory search changes](boot-status/files.md#directory-search),
-median headless repeat boot from the same stopped image took 2.293 s
-vs 2.322 s on c246c902b. Three of four pairs were faster. All eight
-boots passed BPF, odsign and native SystemServer fork checks. One
-candidate boot recorded a secondary spawn fallback.
+and [sysfs changes](boot-status/files.md#kernel-file-lookups), repeat boot
+took a median 2.258 s vs 2.310 s on 5b0b1b8a1. Six of eight pairs were
+faster. One candidate took 2.620 s. All 16 headless boots used clones of
+one stopped guest, passed BPF and odsign, and used native fork without
+fallback. Startup variation limits attribution to the file changes.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

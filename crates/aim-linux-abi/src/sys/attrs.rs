@@ -1133,7 +1133,7 @@ pub(super) fn search(
     known: Option<&libc::stat>,
 ) -> Result<(), crate::errno::Errno> {
     search_with(guest, id, kind, || {
-        if let Some(stat) = super::procfs::stat(guest, true) {
+        if let Some(stat) = super::procfs::stat_known(guest, true, known) {
             return stat;
         }
         // Either capability permits directory search regardless of owner

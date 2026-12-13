@@ -48,6 +48,22 @@ The separate [repeat boots](../boot-status.md) had no profiling. Median
 Zygote start also shifted from 947 to 931 ms, so the boot difference
 cannot be attributed to installd alone.
 
+### Kernel file lookups
+
+Directory checks reuse the current walk's kernfs stat and omit sysfs
+listings. Opening a proc file canonicalizes its name once. Kernel file
+writes gather the caller's buffers directly into the request.
+
+In ten alternating pairs of standalone guests (five batches after warm-up),
+median CPU per 500 open/write/read/close cycles on `/sys/fs/selinux/access`
+fell from 9.11 to 8.50 ms. Reading `/proc/self/status` took 10.50 vs 10.20 ms
+and stat of `/sys/devices/system/cpu/online` took 2.67 vs 1.85 ms.
+
+Between system_run and enable_screen, servicemanager opened the access
+file 288–299 times. In two diagnostic boots per build its open CPU ranges
+overlapped (8.76–9.09 vs 8.24–9.52 ms). In each boot idmap2d spent more
+CPU opening 61 idmap files than 81 APKs.
+
 ### Property file opens
 
 On a writable mount, a read-only regular file created by a host service

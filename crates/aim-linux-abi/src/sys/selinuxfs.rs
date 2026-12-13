@@ -221,9 +221,10 @@ fn names<'a>(list: impl Iterator<Item = &'a str>, ty: u8) -> Vec<Entry> {
 }
 
 /// The node at `rest`, the path below `/sys/fs/selinux` ("" for the mount).
-pub fn node(rest: &str) -> Option<Node> {
+pub fn node(rest: &str, listed: bool) -> Option<Node> {
     let rest = rest.trim_start_matches('/');
     Some(match rest {
+        "" | "class" if !listed => Node::Dir(Vec::new()),
         "" => Node::Dir(
             [
                 ("access", dir::DT_REG),
@@ -249,6 +250,7 @@ pub fn node(rest: &str) -> Option<Node> {
             let (name, tail) = c.split_once('/').unwrap_or((c, ""));
             let (i, c) = classes().iter().enumerate().find(|(_, c)| c.name == name)?;
             match tail {
+                "" | "perms" if !listed => Node::Dir(Vec::new()),
                 "" => Node::Dir(vec![
                     Entry::new(1, dir::DT_REG, "index"),
                     Entry::new(1, dir::DT_DIR, "perms"),
@@ -293,12 +295,12 @@ mod tests {
     /// newer from the Android 16 framework matrix.
     #[test]
     fn policyvers_is_a_current_kernels() {
-        let Some(Node::File(v)) = node("policyvers") else {
+        let Some(Node::File(v)) = node("policyvers", true) else {
             panic!("no policyvers");
         };
         let v: u32 = std::str::from_utf8(&v).unwrap().parse().unwrap();
         assert!(v >= 30, "{v}");
-        let Some(Node::Dir(root)) = node("") else {
+        let Some(Node::Dir(root)) = node("", true) else {
             panic!("no root");
         };
         assert!(root.iter().any(|e| e.name == b"policyvers"));
