@@ -274,6 +274,7 @@ impl Native {
             controller.start_microseconds,
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
+        let endpoint = Endpoint::register(&name)?;
         let mut child = Command::new(&config.holder)
             .args([
                 "--service-name",
@@ -293,37 +294,33 @@ impl Native {
             })?;
             let deadline = Instant::now() + config.startup_timeout;
             let client = loop {
-                match Client::lookup(&name) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(admission_failure(
+                        "holder-ready-timeout",
+                        owner.process,
+                        error(libc::ETIMEDOUT),
+                    ));
+                }
+                // A ready message wakes us immediately. Bound the wait to notice early exit.
+                match endpoint.accept_holder(process, left.min(Duration::from_millis(25))) {
                     Ok(client) => break client,
-                    Err(failure) if failure.raw_os_error() == Some(libc::ENOENT) => {
-                        if child
-                            .try_wait()
-                            .map_err(|failure| {
-                                admission_failure("holder-try-wait", owner.process, failure)
-                            })?
-                            .is_some()
-                        {
+                    Err(failure)
+                        if matches!(
+                            failure.raw_os_error(),
+                            Some(libc::ETIMEDOUT) | Some(libc::EINTR)
+                        ) =>
+                    {
+                        if child.try_wait()?.is_some() {
                             return Err(admission_failure(
-                                "holder-exited-before-lookup",
+                                "holder-exited-before-ready",
                                 owner.process,
                                 error(libc::ECHILD),
                             ));
                         }
-                        if Instant::now() >= deadline {
-                            return Err(admission_failure(
-                                "holder-lookup-timeout",
-                                owner.process,
-                                error(libc::ETIMEDOUT),
-                            ));
-                        }
-                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(failure) => {
-                        return Err(admission_failure(
-                            "holder-client-lookup",
-                            owner.process,
-                            failure,
-                        ));
+                        return Err(admission_failure("holder-ready", owner.process, failure));
                     }
                 }
             };
