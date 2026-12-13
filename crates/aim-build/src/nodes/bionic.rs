@@ -1,4 +1,4 @@
-//! Standalone arm64 libc builds. The stock image remains the ABI reference.
+//! Runtime APEX arm64 libc and its control build. The stock image remains the ABI reference.
 use super::{files, repo};
 use crate::fetch::Source;
 use crate::graph::{Action, Dep, Node};
@@ -21,7 +21,7 @@ pub fn node() -> Node {
         tools: vec![Tool::Ndk, Tool::Python],
         recipe: 1,
         action: Action::Bionic,
-        boot: false,
+        boot: true,
     }
 }
 

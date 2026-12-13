@@ -233,9 +233,9 @@ accounted for 50 path opens. During APEX scanning,
 `PackageManagerService.getSystemPackageScanFlags` checks partitions in
 reverse order. Each `containsFile` canonicalizes the same candidate again.
 
-The [standalone bionic node](../build.md#experimental-arm64-bionic)
-builds both variants from the same inputs. In disposable images only
-Runtime APEX libc changed. Bootstrap libc and libopenjdk stayed original.
+The [bionic node](../build.md#arm64-bionic) builds both variants from
+the same inputs. In the initial disposable image trials only Runtime
+APEX libc changed. Bootstrap libc and libopenjdk stayed original.
 After a warm-up per variant, four alternating pairs of stopped clones
 measured median system scan at 148 vs 88.5 ms, PackageManager at 225 vs
 165.5 ms and boot at 2.652 vs 2.443 s. All four scans and boots were
@@ -244,6 +244,14 @@ attributed to realpath. An older runtime without the image query booted
 the candidate with a 142 ms scan. All eleven boots verified BPF and
 odsign. The [compatibility investigation](https://github.com/hahnlee/aim/issues/3197)
 remains open.
+
+The default overlay now installs the build with the query. On a stopped
+clone, system scan took 88 ms and PackageManager took 163 ms. With a
+ten-minute screen timeout on that disposable guest, five rounds a minute
+apart force-stopped and launched each app. Every launch had a fresh PID
+and rendered Skia frames. Zygote recorded 108 native forks without fallback
+or restoration errors after the [memfd fix](https://github.com/hahnlee/aim/issues/3198).
+Zygote, SystemServer and SurfaceFlinger kept their PIDs for 310 seconds.
 
 [Path-only descriptors](https://github.com/hahnlee/aim/issues/3193)
 keep the original inode and skip both translation hooks. The

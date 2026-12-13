@@ -50,7 +50,7 @@ svc #0                           -> x0 = result >= 0, or -errno (Linux values)
 
 ## Image query
 
-The experimental bionic build calls module 12, version 1, function 1
+The Runtime APEX libc calls module 12, version 1, function 1
 with one 64-bit guest address of a NUL-terminated path. Zero confirms
 the path can be returned unchanged. The VFS checks directory search
 permission, rejects links and non-image mounts, and verifies the host

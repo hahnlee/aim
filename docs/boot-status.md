@@ -7,13 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-13
 
-New data reached boot completion in 2.96 and 2.87 s with a
-[matching template](first-boot.md#image-changes-and-existing-data).
-With only a stale template, the empty fallback took 6.87 and 7.46 s.
-
-The [experimental bionic build](boot-status/timeline.md#path-lookup)
-reached 2.443 s median repeat boot over four stopped clones, with three
-under 2.5 s. The default image still uses the original libc.
+The default [Runtime APEX libc](boot-status/timeline.md#path-lookup)
+is built on macOS. One boot from a [matching template](first-boot.md#image-changes-and-existing-data)
+took 3.185 s and its stopped clone took 2.589 s. Settings, Clock, Contacts,
+Files and Calendar rendered on all 25 launches during the five-minute
+check after reboot. The known [Dialer crash](https://github.com/hahnlee/aim/issues/1919)
+recurred on the first boot.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`
@@ -42,7 +41,6 @@ fork. A missing peer acknowledgement still triggers spawn.
 readiness without periodic requests. [Inotify](boot-status/runtime.md)
 propagates O_ASYNC enabled after fork. An idle O_ASYNC watcher and
 CLONE_UNTRACED no longer force spawn.
-Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
 
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles
 client-side multi-draw indices and transfers over 64 MiB. Its build checks

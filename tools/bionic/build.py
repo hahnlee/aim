@@ -11,8 +11,9 @@ from pathlib import Path
 def abi(readelf, library):
     """Include private and undefined symbols. Function sizes may change."""
     text = subprocess.check_output(
-        [readelf, "-W", "-h", "--dyn-syms", "-d", "-l", library], text=True)
+        [readelf, "-W", "-h", "--dyn-syms", "-d", "-l", "-n", library], text=True)
     entries = []
+    note = None
     for line in text.splitlines():
         fields = line.split()
         if re.match(r"^\s*\d+:\s+[0-9a-f]+\s+\d+\s+", line) and len(fields) >= 8:
@@ -22,12 +23,21 @@ def abi(readelf, library):
             entries.append(entry + (" " + size if kind in ("OBJECT", "TLS") else ""))
         elif fields and fields[0] in ("Machine:", "Class:", "Data:", "Type:"):
             entries.append(" ".join(fields))
-        elif "(NEEDED)" in line or "(SONAME)" in line:
+        elif line.startswith("Displaying notes found in:"):
+            note = fields[-1]
+        elif note in (".note.android.ident", ".note.android.pad_segment") and "description data:" in line:
+            entries.append(note + " " + line.strip())
+        elif "Build ID:" in line:
+            entries.append("build-id")
+        elif any(tag in line for tag in ("(NEEDED)", "(SONAME)", "(FLAGS)", "(FLAGS_1)")):
             entries.append(line.split("(", 1)[1])
         elif fields and fields[0] == "TLS":
             entries.append("TLS " + " ".join(fields[4:]))
-        elif fields and fields[0] == "LOAD":
-            entries.append("LOAD " + " ".join(fields[6:]))
+        elif fields and fields[0] in ("LOAD", "GNU_RELRO", "GNU_STACK", "GNU_EH_FRAME"):
+            entries.append(fields[0] + " " + " ".join(fields[6:]))
+    for prefix in ("build-id", ".note.android.ident ", ".note.android.pad_segment "):
+        if not any(e.startswith(prefix) for e in entries):
+            raise ValueError(f"missing {prefix.strip()} in {library}")
     if not any(e.startswith("export realpath@@LIBC ") for e in entries):
         raise ValueError(f"missing versioned realpath in {library}")
     return sorted(entries)
@@ -65,12 +75,16 @@ def build(out, ndk, image, generator, unwind, work):
         cpp = []
         if source.suffix == ".cpp":
             cpp = ["-nostdinc++", "-std=gnu++20", "-fno-exceptions", "-fno-rtti"]
+        if source.stem == "crtbrand":
+            cpp.append("-DPLATFORM_SDK_VERSION=36")
         if source.stem == "libc_init_dynamic":
             cpp.append("-fno-stack-protector")
         run([cc, *flags, *cpp, "-c", source, "-o", obj])
         return obj
 
-    objects = [compile_one(libc / "arch-common/bionic/crtbegin_so.c"),
+    crt = libc / "arch-common/bionic"
+    objects = [compile_one(crt / "crtbegin_so.c"), compile_one(crt / "crtbrand.S"),
+               compile_one(crt / "crt_pad_segment.S"),
                compile_one(libc / "arch-arm64/dynamic_function_dispatch.cpp"),
                compile_one(src / "libdl/libdl_android.cpp")]
     for name in ("libc_init_dynamic", "malloc_common_dynamic", "android_profiling_dynamic",
@@ -78,6 +92,7 @@ def build(out, ndk, image, generator, unwind, work):
                  "heap_tagging", "gwp_asan_wrappers"):
         objects.append(compile_one(libc / "bionic" / (name + ".cpp")))
 
+    end = compile_one(crt / "crtend_so.S")
     realpath = work / "realpath.cpp"
     shutil.copyfile(libc / "bionic/realpath.cpp", realpath)
     builtins = ndk / "lib/clang/19/lib/linux/libclang_rt.builtins-aarch64-android.a"
@@ -87,9 +102,10 @@ def build(out, ndk, image, generator, unwind, work):
         run([ar, "rcs", archive, compile_one(realpath)])
         lib = work / (variant + ".so")
         run([cc, "-shared", "-nostdlib", "-Wl,-soname,libc.so,--gc-sections,-z,defs",
+             "-Wl,--build-id=sha1,-z,separate-loadable-segments",
              "-Wl,--version-script=" + str(version), "-Wl,--whole-archive", *objects,
              archive, unwind, "-Wl,--no-whole-archive", builtins,
-             image / "system/lib64/ld-android.so", runtime / "libdl.so", "-o", lib])
+             image / "system/lib64/ld-android.so", runtime / "libdl.so", end, "-o", lib])
         run([tools / "llvm-strip", "--strip-debug", lib])
         actual = abi(readelf, lib)
         if actual != reference:
