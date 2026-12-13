@@ -127,6 +127,7 @@ struct ExceptionEntry {
 }
 unsafe extern "C" {
     fn aim_user_copy(source: u64, destination: u64, length: usize) -> CopyResult;
+    fn aim_user_copy_pairs(source: u64, destination: u64, length: usize) -> CopyResult;
     fn aim_user_atomic(
         address: u64,
         operation: u32,
@@ -236,6 +237,16 @@ extern "C" fn aim_resolve_user_fault() -> i32 {
 }
 
 fn transfer(source: u64, destination: u64, length: usize) -> Result<(), Errno> {
+    transfer_with(source, destination, length, aim_user_copy)
+}
+
+#[inline]
+fn transfer_with(
+    source: u64,
+    destination: u64,
+    length: usize,
+    copy: unsafe extern "C" fn(u64, u64, usize) -> CopyResult,
+) -> Result<(), Errno> {
     range(source, length)?;
     range(destination, length)?;
     initialize_fault_slot();
@@ -243,7 +254,7 @@ fn transfer(source: u64, destination: u64, length: usize) -> Result<(), Errno> {
     before_copy();
     // SAFETY: no user references are formed; each user load/store is listed in
     // the exception table and returns its remaining count on a terminal fault.
-    let copied = unsafe { aim_user_copy(source, destination, length) };
+    let copied = unsafe { copy(source, destination, length) };
     if copied.remaining == 0 {
         Ok(())
     } else {
@@ -385,6 +396,17 @@ pub fn read_exact(address: u64, length: usize) -> Result<Vec<u8>, Errno> {
     bytes.resize(length, 0);
     transfer(address, bytes.as_mut_ptr() as u64, length)?;
     Ok(bytes)
+}
+
+/// # Safety
+/// The source mapping must remain live for the entire copy.
+pub(super) unsafe fn write_mapped(address: u64, source: u64, length: usize) -> Result<(), Errno> {
+    let within_page = |p: u64| length as u64 <= PAGE - p % PAGE;
+    if length >= 16 && within_page(source) && within_page(address) {
+        transfer_with(source, address, length, aim_user_copy_pairs)
+    } else {
+        transfer(source, address, length)
+    }
 }
 
 pub fn write_exact(address: u64, bytes: &[u8]) -> Result<(), Errno> {
@@ -729,6 +751,26 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_pairs_preserve_bytes_around_both_ranges() {
+        let source: [u8; 64] = std::array::from_fn(|i| i as u8);
+        for start in 0..16 {
+            let mut out = [0xffu8; 64];
+            let at = 15 - start;
+            // SAFETY: the source array outlives the copy.
+            unsafe {
+                write_mapped(
+                    out[at..].as_mut_ptr() as u64,
+                    source[start..].as_ptr() as u64,
+                    33,
+                )
+            }
+            .unwrap();
+            assert_eq!(out[at..at + 33], source[start..start + 33]);
+            assert!(out[..at].iter().chain(&out[at + 33..]).all(|&b| b == 0xff));
+        }
+    }
+
+    #[test]
     fn fixups_return_remaining_bytes_for_both_copy_endpoints() {
         if isolated("fixups_return_remaining_bytes_for_both_copy_endpoints") {
             return;
@@ -742,7 +784,15 @@ mod tests {
         );
         #[repr(align(16))]
         struct Aligned([u8; 64]);
-        for (prefix, count) in [(16, 32), (32, 64), (8, 32), (3, 7)] {
+        let mut target = Aligned([0; 64]);
+        // SAFETY: the protected page remains mapped throughout both copies.
+        unsafe {
+            let inaccessible = address + PAGE + 1;
+            let at = target.0.as_mut_ptr() as u64;
+            assert_eq!(write_mapped(at, inaccessible, 33), Err(errno::EFAULT));
+            assert_eq!(write_mapped(inaccessible, at, 33), Err(errno::EFAULT));
+        }
+        for (prefix, count) in [(16, 32), (32, 64), (8, 32), (24, 48), (3, 7)] {
             let mut aligned = Aligned([0xa5; 64]);
             let bytes = &mut aligned.0;
             initialize_fault_slot();

@@ -152,25 +152,26 @@ instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
 
 The original BPF loaders run in sequence. In one diagnostic boot,
 `netbpfload` made 100,140 held 4 KiB reads at just 356 distinct
-(inode, offset) pairs. Replaying the trace against the eight-entry FIFO
-gave 818 misses. Bionic stdio discards buffered input on each successful
-seek, even for nearby offsets.
+(inode, offset) pairs. Bionic stdio discards buffered input on each
+successful seek, even for nearby offsets.
 
 While a process has one thread and a read-only file description is
-unshared, the layer holds its offset (#3033). Valid held `SEEK_SET` and
-`SEEK_CUR` operations and scalar 4 KiB cache hits need no host fd pin.
-Only the immutable image can supply cached bytes, keyed by inode and exact
-offset, including short reads at EOF. Guest memory is still checked.
-Misses and copy faults use the pinned path. Writable volumes use `pread`
-and multiple buffers use `preadv`. Other syscalls and host calls first
-return the offset to the host.
+unshared, the layer holds its offset (#3033). For immutable image files
+up to 1 MiB, a 4 KiB read behind the previous read end can establish a
+private Darwin mapping. Sequential scans avoid the setup. Scalar reads
+up to 4 KiB can then copy from the mapping without a host fd pin. Guest
+memory checks still apply. Mapping and copy failures fall back to pinned
+I/O. Returning the offset before descriptor sharing, fork or close also
+drops the mapping.
 
 Replaying the 49,129 `netd.o` offsets with two seeks and one read each
-on the M6 reduced median guest process CPU from 7.65 to 7.13 ms across
-eight alternating pairs. All eight improved. In eight separate stopped-clone
-pairs against 3de6b0d17, median [bpfloader](https://github.com/hahnlee/aim/issues/561)
-wait fell from 122.2 to 120.7 ms (five faster), while median Zygote start
-moved from 940 to 948 ms. Boot completion improved in only three pairs.
+on the M6 took 5.93 ms of median guest CPU vs 6.32 ms with the eight-block
+FIFO on 5ba30945b. A separate 12,000-read sweep (stride 8,191 modulo
+79,100, checking results against mapped bytes) took 2.22 vs 6.44 ms.
+Both workloads improved in all eight alternating pairs. Only mapped
+reads use unaligned arm64 pair copies, and only when each range fits
+within a single page. With the aligned-only loop, mapping took 7.73 ms
+vs 6.29 ms on the replay.
 
 The five [`vdc` commands](https://github.com/hahnlee/aim/issues/3067)
 reached vold threads within 8 µs in a Binder trace. Keystore2 maintenance
