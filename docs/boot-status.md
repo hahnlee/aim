@@ -28,6 +28,8 @@ input monitoring or standalone PTYs. Standard boots and template creation
 use the [GPU daemon](../tools/gpu-study/README.md). Direct Metal still
 needs spawn. [Pidfd waits](https://github.com/hahnlee/aim/issues/3166)
 no longer force artd to spawn during first-boot dexopt.
+[Zygote retains shared mappings](https://github.com/hahnlee/aim/issues/3198)
+across fork after memfd cleanup removes their backing names.
 Two isolated template builds and three boots from their output recorded
 522 native forks without fallback. After [reusing writer leases](boot-status/timeline.md#early-service-waits),
 four stopped clones reached `sys.boot_completed` in 2.551–2.666 s

@@ -1094,15 +1094,11 @@ fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
             )
         };
     }
-    let path = with(|m| m.get(&k).and_then(|f| f.viewer.clone()));
-    if !set_attr(
-        fd,
-        path.as_deref(),
-        &format!("{VIEW_ATTR}{}", std::process::id()),
-        &format!("{base:x}:{size:x}"),
-    ) {
-        return Err(-(errno::last() as i64));
-    }
+    with(|m| {
+        let f = m.get(&k).ok_or(errno::ENOENT)?;
+        publish_viewer(f, fd, &format!("{base:x}:{size:x}"))
+    })
+    .map_err(|error| -(error as i64))?;
     with(|m| {
         if let Some(f) = m.get_mut(&k) {
             f.anon = Some((base, size));
@@ -1310,6 +1306,27 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
     Some(n as i64)
 }
 
+fn publish_viewer(f: &Memfd, fd: Option<i32>, value: &str) -> Result<(), errno::Errno> {
+    let path = f.viewer.as_deref();
+    if fd.is_none() && path.is_none_or(|p| p.as_os_str().is_empty()) {
+        return Err(errno::ENOENT);
+    }
+    if set_attr(
+        fd,
+        path,
+        &format!("{VIEW_ATTR}{}", std::process::id()),
+        value,
+    ) {
+        return Ok(());
+    }
+    // After the last fd closes, the sweep can unlink the backing name.
+    // Mappings survive, but no sealer can look up their viewer records.
+    match errno::last() {
+        errno::ENOENT if fd.is_none() && f.orphaned => Ok(()),
+        error => Err(error),
+    }
+}
+
 fn retire_viewer(f: &Memfd) -> Result<(), errno::Errno> {
     if set_attr(
         None,
@@ -1401,10 +1418,11 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
 /// The child has its parent's shared views, so it puts its own
 /// [`VIEW_ATTR`] on the files the parent had put its on.
 pub(super) fn after_fork_child() -> Result<(), errno::Errno> {
-    let me = std::process::id();
     with(|m| {
         for f in m.values_mut() {
-            let Some(path) = &f.viewer else { continue };
+            if f.viewer.is_none() {
+                continue;
+            }
             if f.views.is_empty() && f.anon.is_none() {
                 f.viewer = None;
                 continue;
@@ -1413,9 +1431,7 @@ pub(super) fn after_fork_child() -> Result<(), errno::Errno> {
                 .anon
                 .map(|(base, size)| format!("{base:x}:{size:x}"))
                 .unwrap_or_default();
-            if !set_attr(None, Some(path), &format!("{VIEW_ATTR}{me}"), &value) {
-                return Err(errno::last());
-            }
+            publish_viewer(f, None, &value)?;
         }
         Ok(())
     })
@@ -1439,6 +1455,36 @@ mod tests {
     fn unmap(start: u64, len: u64) {
         let ctx = unsafe { std::mem::zeroed() };
         assert_eq!(super::super::mem::munmap(&ctx, [start, len, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn fork_inherits_a_mapping_after_its_backing_name_is_swept() {
+        if fdtab::isolated_kernel_test(
+            "sys::memfd::tests::fork_inherits_a_mapping_after_its_backing_name_is_swept",
+        ) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let fd = create("mapping-only", MFD_CLOEXEC);
+        assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
+        let k = key(fd).unwrap();
+        let at = super::super::mem::mmap([0, PAGE, 3, 1, fd as u64, 0]);
+        assert!(at > 0);
+        let path = with(|m| m[&k].viewer.clone().unwrap());
+        // SAFETY: the writable mapping outlives its last descriptor.
+        unsafe { (at as *mut u8).write(42) };
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(after_fork_child(), Err(errno::ENOENT));
+        close(fd);
+        after_fork_child().unwrap();
+        assert_eq!(
+            super::super::mem::mprotect([at as u64, PAGE, 5, 0, 0, 0]),
+            0
+        );
+        after_fork_child().unwrap();
+        assert_eq!(unsafe { (at as *const u8).read() }, 42);
+        unmap(at as u64, PAGE);
+        assert!(!with(|m| m.contains_key(&k)));
     }
 
     /// mmap(2): MAP_FIXED replaces only its pages; failed requests replace none.
