@@ -4033,6 +4033,89 @@ static int cmp(const void* a, const void* b) {
   return x < y ? -1 : x > y;
 }
 
+// A peer closing its notification stream only invalidates that subscription.
+// It must neither report an event nor restart the guest's timeout.
+static void fork_epoll_peer_exit(void) {
+  int ep = epoll_create1(0), sync[2], ack[2];
+  CHECK(ep >= 0 && !pipe(sync) && !pipe(ack), "sync");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  struct epoll_event e = {.events = EPOLLIN, .data.u64 = 86};
+  char byte;
+  if (!child) {
+    close(sync[0]);
+    close(ack[1]);
+    int a[2];
+    CHECK(!pipe(a) && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "private add");
+    CHECK(write(sync[1], "r", 1) == 1 && read(ack[0], &byte, 1) == 1, "armed");
+    usleep(30000);
+    _exit(0);
+  }
+  close(sync[1]);
+  close(ack[0]);
+  CHECK(read(sync[0], &byte, 1) == 1, "registered");
+  for (int i = 0; i < 4; ++i)
+    CHECK(!epoll_wait(ep, &e, 1, 3), "cancel remote wait");
+  CHECK(write(ack[1], "g", 1) == 1, "exit");
+  double start = now_us();
+  CHECK(!epoll_wait(ep, &e, 1, 100), "peer exit while waiting");
+  CHECK(now_us() - start >= 95000, "early timeout");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "peer exit");
+  puts("ok fork_epoll_peer_exit");
+}
+
+// The target exists only in the writer. Timestamp each write after the
+// waiter has gone idle, then measure through epoll_wait returning.
+static void bench_epoll_remote(void) {
+  enum { N = 40 };
+  int ep = epoll_create1(0), sync[2], ack[2], a[2];
+  CHECK(ep >= 0 && !pipe(sync) && !pipe(ack), "sync");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 85};
+  char byte;
+  if (!child) {
+    close(sync[1]);
+    close(ack[0]);
+    CHECK(read(sync[0], &byte, 1) == 1, "registered");
+    double t[N];
+    for (int i = 0; i < N; ++i) {
+      CHECK(write(ack[1], "r", 1) == 1, "waiting");
+      CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 85, "delayed edge");
+      double end = now_us(), start;
+      CHECK(read(sync[0], &start, sizeof(start)) == sizeof(start), "timestamp");
+      t[i] = end - start;
+    }
+    CHECK(write(ack[1], "r", 1) == 1, "last edge");
+    qsort(t, N, sizeof(double), cmp);
+    dprintf(1, "bench remote epoll p50 %.0f us p90 %.0f us\n", t[N / 2], t[N * 9 / 10]);
+    CHECK(read(sync[0], &byte, 1) == 1, "deleted");
+    dprintf(2, "idle begin\n");
+    double start = now_us();
+    CHECK(!epoll_wait(ep, &e, 1, 500), "idle after delete");
+    dprintf(2, "idle end %.0f us\n", now_us() - start);
+    _exit(0);
+  }
+  close(sync[0]);
+  close(ack[1]);
+  CHECK(!pipe(a) && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  CHECK(write(sync[1], "g", 1) == 1, "start");
+  for (int i = 0; i < N; ++i) {
+    CHECK(read(ack[0], &byte, 1) == 1, "ready");
+    if (i) CHECK(read(a[0], &byte, 1) == 1, "drain");
+    usleep(5000 + (i * 7919) % 28000);
+    double start = now_us();
+    CHECK(write(a[1], "x", 1) == 1, "write");
+    CHECK(write(sync[1], &start, sizeof(start)) == sizeof(start), "send timestamp");
+  }
+  CHECK(read(ack[0], &byte, 1) == 1, "last delivery");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_DEL, a[0], NULL), "delete");
+  CHECK(write(sync[1], "g", 1) == 1, "idle");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "remote benchmark");
+}
+
 // fork+exit+wait and fork+exec+wait latency (p50 and p90 over N runs).
 static void bench(void) {
   enum { N = 50 };
@@ -4294,6 +4377,10 @@ int main(int argc, char** argv) {
     pid_namespace(atoi(argv[2]));
     return 0;
   }
+  if (strcmp(which, "bench_epoll_remote") == 0) {
+    bench_epoll_remote();
+    return 0;
+  }
   if (strcmp(which, "bench_mappings") == 0 && argc == 4) {
     bench_mappings(atoi(argv[2]), atoi(argv[3]));
     return 0;
@@ -4316,6 +4403,7 @@ int main(int argc, char** argv) {
       {"untraced_edges", untraced_edges},
       {"fork_edges", fork_edges},
       {"fork_epoll_last_alias", fork_epoll_last_alias},
+      {"fork_epoll_peer_exit", fork_epoll_peer_exit},
       {"fork_epoll_remote", fork_epoll_remote},
       {"fork_epoll_control", fork_epoll_control},
       {"clone_watches", clone_watches},

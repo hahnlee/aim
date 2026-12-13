@@ -52,6 +52,7 @@ pub(super) const CONSUMED: u32 = 31;
 pub(super) const PIDFD: u32 = 32;
 pub(super) const EPOLL_EDGES: u32 = 33;
 pub(super) const EPOLL_TAKE: u32 = 34;
+pub(super) const EPOLL_ARM: u32 = 35;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -366,27 +367,29 @@ fn change_idle(delta: i32) {
     }
 }
 
+fn idle_poll<const N: usize>(slots: [i32; N]) -> Result<(), i32> {
+    let mut fds = slots.map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    change_idle(1);
+    let result = loop {
+        // SAFETY: the local array has N initialized poll slots.
+        if unsafe { libc::poll(fds.as_mut_ptr(), N as u32, -1) } >= 0 {
+            break Ok(());
+        }
+        let error = crate::errno::last();
+        if error != crate::errno::EINTR {
+            break Err(error);
+        }
+    };
+    change_idle(-1);
+    result
+}
+
 fn readable(fd: i32) -> bool {
-    if crate::sys::fork::native::enabled() {
-        let mut p = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        change_idle(1);
-        let ok = loop {
-            // SAFETY: one local descriptor, owned by this worker.
-            if unsafe { libc::poll(&mut p, 1, -1) } >= 0 {
-                break true;
-            }
-            if crate::errno::last() != crate::errno::EINTR {
-                break false;
-            }
-        };
-        change_idle(-1);
-        return ok;
-    }
-    true
+    !crate::sys::fork::native::enabled() || idle_poll([fd]).is_ok()
 }
 
 pub(in crate::sys) struct IdleAgents(pub i32);
@@ -497,6 +500,31 @@ fn connection(fd: i32) {
                 break;
             }
             continue;
+        }
+        if op == EPOLL_ARM {
+            let group = r.u64();
+            let slot = if r.ok() && group != 0 {
+                crate::sys::epoll::peer_slot(peer, group, -1)
+            } else {
+                Err(crate::errno::EINVAL)
+            };
+            drop(req);
+            match slot {
+                Ok(epfd) => {
+                    // Closing this stream wakes the waiter. Closure at the
+                    // other end cancels our poll. Neither consumes a knote.
+                    if send(fd, &reply(0, |_| {}))
+                        && let Err(error) = idle_poll([fd, epfd])
+                    {
+                        crate::diag!("epoll subscription poll: errno {error}");
+                    }
+                }
+                Err(e) => {
+                    send(fd, &err(e));
+                }
+            }
+            close(fd);
+            return;
         }
         if op == NOTIFY {
             let tid = r.i32();

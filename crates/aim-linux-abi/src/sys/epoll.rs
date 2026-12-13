@@ -1409,15 +1409,17 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         tv_sec: 0,
         tv_nsec: 0,
     };
-    let mut probe = true;
-    let out = loop {
-        let left = deadline.map(|d| {
+    let remaining = || {
+        deadline.map(|d| {
             let ns = (d - now_ns()).max(0);
             libc::timespec {
                 tv_sec: ns / 1_000_000_000,
                 tv_nsec: ns % 1_000_000_000,
             }
-        });
+        })
+    };
+    let out = loop {
+        let left = remaining();
         // The signalfd interests as of now, as another thread may have
         // changed them, or reported or disabled one, since the last wait.
         let signals = signal_interests(&ep);
@@ -1451,18 +1453,21 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
                 wait.map_or(std::ptr::null(), |t| t as *const _),
             )
         };
-        // A private peer can register a file after fork that has no
-        // knote here. Probe immediately, then bound the local sleep while
-        // another member exists. Never hold the transaction while asleep.
+        // Authorize subscriptions under the group lock, then release it
+        // before sleeping. Zero-time queries take ready events directly.
         let peers = ep.remote.load(Ordering::Acquire)
             && user_try!(ep.group.get().map(|q| q.has_peers()).transpose()).unwrap_or(false);
+        let mut wakes = Vec::new();
         let mut ms = poll_ms(wait);
-        if peers {
-            let slice = if probe { 0 } else { 16 };
-            if ms < 0 || ms > slice {
-                ms = slice;
-            }
-            probe = false;
+        if peers
+            && ms != 0
+            && let Some(txn) = user_try!(transaction(&ep))
+        {
+            user_try!(txn.each(|pid| {
+                wakes.push(super::ptrace::EpollWake::arm(pid, txn.queue_id())?);
+                Ok(())
+            }));
+            ms = poll_ms(remaining());
         }
         let old_mask = user_try!(super::poll::swap_sigmask(mask));
         // With signalfds the wait is on the kqueue and the wake token, then
@@ -1501,8 +1506,21 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
                 polling.sync();
                 fds[1].fd = polling.fd();
             }
-            // SAFETY: the second pollfd is used only with a wake token.
-            match unsafe { libc::poll(fds.as_mut_ptr(), 1 + polling.is_some() as u32, ms) } {
+            let count = 1 + polling.is_some() as usize;
+            let mut extended;
+            let fds = if wakes.is_empty() {
+                &mut fds[..count]
+            } else {
+                extended = fds[..count].to_vec();
+                extended.extend(wakes.iter().map(|wake| libc::pollfd {
+                    fd: wake.fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }));
+                &mut extended[..]
+            };
+            // SAFETY: the slice owns all poll slots for this call.
+            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, ms) } {
                 woke if woke <= 0 => (woke, woke != 0),
                 _ if shared => (0, true),
                 _ => (fetch_events(Some(&zero)), true),
@@ -1510,6 +1528,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         };
         let err = errno::last();
         super::poll::restore_sigmask(old_mask);
+        drop(wakes);
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -1527,6 +1546,11 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         }
         if n < 0 {
             return -(err as i64);
+        }
+        // A subscription timeout needs no final RPC. A zero-time query
+        // still has to inspect the peer even if no local knote fired.
+        if !woke && ms > 0 && peers {
+            break Vec::new();
         }
         let txn = user_try!(transaction(&ep));
         // Alternate the first queue examined so a continuously readable
@@ -1598,7 +1622,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         // unconnected socket another waiter reported or a change removed
         // since it was found: wait on.
         if !found.is_empty()
-            || !peers && !woke && kept.is_empty() && maps.is_empty()
+            || !woke && kept.is_empty() && maps.is_empty()
             || left.is_some_and(|t| t.tv_sec == 0 && t.tv_nsec == 0)
         {
             break found;

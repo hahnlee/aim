@@ -240,6 +240,40 @@ pub(super) fn send_change(
     call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
 }
 
+// Keep readiness out of the cached request stream. A timeout, signal or
+// local event cancels the peer's wait by dropping this connection.
+pub(super) struct EpollWake(i32);
+
+impl EpollWake {
+    pub(super) fn arm(pid: i32, group: u64) -> Result<Self, i32> {
+        let wake = Self(agent::connect(pid).map_err(|e| -e as i32)?);
+        let req = request(agent::EPOLL_ARM, |w| w.u64(group));
+        if agent::peer_pid(wake.0) != pid || !agent::send(wake.0, &req) {
+            return Err(ESRCH);
+        }
+        let bytes = agent::recv(wake.0).ok_or(ESRCH)?;
+        let mut r = Reader::new(&bytes);
+        let result = r.i64();
+        if !r.ok() {
+            return Err(EIO);
+        }
+        if result < 0 {
+            return Err(-result as i32);
+        }
+        Ok(wake)
+    }
+
+    pub(super) fn fd(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for EpollWake {
+    fn drop(&mut self) {
+        agent::close(self.0);
+    }
+}
+
 pub(super) fn epoll_take(
     pid: i32,
     group: u64,
