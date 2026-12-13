@@ -20,8 +20,9 @@ for [log drops](https://github.com/hahnlee/aim/issues/3108) and
 [launch variation](https://github.com/hahnlee/aim/issues/3109).
 
 All builds use [native fork](fork.md#android-zygote-study) for eligible
-headless and GPU daemon processes. Standard boots use the
-[GPU daemon](../tools/gpu-study/README.md). Direct Metal still needs spawn.
+headless and GPU proxy clients, including standalone PTY users. Standard
+boots use the [GPU daemon](../tools/gpu-study/README.md). Direct Metal
+still needs spawn.
 Five repeat boots reached `sys.boot_completed` in 2.641–2.890 s
 (median 2.804 s). Three [post-OTA boots](https://github.com/hahnlee/aim/issues/3158)
 from an older data clone took 3.645–3.746 s. All eight used the same build.

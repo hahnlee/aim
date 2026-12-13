@@ -325,6 +325,10 @@ fn pseudo_terminals() {
             ok && output.contains("PASS"),
             "PTY owner process lifecycle failed: {output}"
         );
+        if args.len() == 1 {
+            assert!(output.contains("[native-fork] ready pid="), "{output}");
+            assert!(!output.contains("reason=pty "), "{output}");
+        }
     }
 }
 

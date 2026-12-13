@@ -182,7 +182,8 @@ host on exec. If the only active module is the daemon GPU client, both
 library names resolve to the same proxy and it exports `aim_gpu_child_v1`,
 the child discards all copied worker channels, queued commands, readback
 mappings, contexts and the session socket. It recreates displays on demand.
-Direct Metal calls and other active modules still require spawn.
+Direct Metal calls and [other active modules](https://github.com/hahnlee/aim/issues/3163)
+still require spawn.
 The [GPU test](../crates/aim-host-gpu/tests/fork.rs) checks a pixel before
 fork, in the child and again in the parent.
 
@@ -190,7 +191,8 @@ The child recovers the Binder file port by presenting its inherited
 readiness socket to the daemon. The daemon checks both kernel socket
 identities against the live open file. The PTY client reconnects to
 the namespace owner and imports each inherited description through its
-carrier. Duplicates share the restored description. The process test
+carrier. Standalone holders publish the same locator before returning to
+the guest. Duplicates share the restored description. The process test
 `native_fork_binder_pty` exercises both devices across repeated forks,
 including a worker forking while the leader waits for Binder work.
 
@@ -314,8 +316,9 @@ before attempting spawn. A completed spawn records the child PID.
 Fork errors record the path and errno. A missing completion by itself
 does not prove native execution (see [#3139](https://github.com/hahnlee/aim/issues/3139)).
 
-Eligibility depends on live state. Unacknowledged guest peers, a locally
-launched PTY holder, unsupported trace states and unexpected host workers
+Eligibility depends on live state. Unacknowledged guest peers, an unavailable
+PTY owner, unsupported trace states and
+[unexpected host workers](https://github.com/hahnlee/aim/issues/3162)
 keep the spawn path. The native path joins the signal and verity workers
 and checks the host thread count against the caller, paused peers, the
 paused timer and network workers and idle process agents. Agents pause in poll between
