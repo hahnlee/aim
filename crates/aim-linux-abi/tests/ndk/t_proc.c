@@ -214,7 +214,14 @@ static void fds_and_links(void) {
   snprintf(path, sizeof path, "/proc/self/fd/%d", p[0]);
   n = readlink(path, link, sizeof link - 1);
   CHECK(n > 5 && strncmp(link, "pipe:[", 6) == 0);
+  // Reusing the descriptor must immediately change the same proc link.
+  CHECK(dup2(fd, p[0]) == p[0]);
+  n = readlink(path, link, sizeof link - 1);
+  CHECK(n > 0);
+  link[n] = 0;
+  CHECK(strcmp(link, "/system/build.prop") == 0);
   close(p[0]);
+  CHECK(readlink(path, link, sizeof link) == -1 && errno == ENOENT);
   close(p[1]);
   close(fd);
   CHECK(access("/proc/self/maps", R_OK) == 0);

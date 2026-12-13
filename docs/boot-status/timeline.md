@@ -274,6 +274,31 @@ unstable crashes ([pthread aborts](https://github.com/hahnlee/aim/issues/3200)
 and a [SIGSEGV](https://github.com/hahnlee/aim/issues/659)), versus none
 of ten controls. Causality is unknown.
 
+## Descriptor links
+
+In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`
+calls through boot completion queried `/proc/self/fd/N`. They accounted
+for 152.5 ms of the syscall's 152.8 ms of cumulative thread CPU. Sharing
+the descriptor stat with the translation lookup brought the total to
+151.4 ms. Reusing each procfs mount lookup and checking process lifetime
+only for existing recorded entries brought it to 142.6 ms for 6,390 calls.
+These are single instrumented boots with overlapping work.
+
+Without instrumentation, 12 alternating pairs of standalone guests read
+each descriptor link 3,000 times per batch and verified the target each
+time. After one warm-up batch and five measured batches, median process
+CPU fell from 14.70 to 12.84 ms for `platform.xml`, 14.40 to 12.47 ms
+for the executable in `/data/local/tmp` and 12.64 to 10.68 ms for
+`/system/lib64/liblog.so`. All three improved in every pair.
+
+Six pairs alternated the uninstrumented binaries on clones of the same
+stopped guest after one warm-up per binary. Median boot completion was
+2.476 vs 2.410 s, faster in five pairs. Time to Zygote start also varied
+(1.045 vs 1.013 s), so the full difference cannot be attributed to
+descriptor links. All twelve boots verified BPF, odsign and native
+SystemServer fork. A separate candidate boot rendered all five apps
+with 82 native forks and no fallback.
+
 ## Path lookup
 
 A path walk now returns the final host path directly. On writable mounts

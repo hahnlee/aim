@@ -446,7 +446,11 @@ pub fn is_shared_source(host: &Path) -> bool {
 /// Guest path of the original behind a substituted fd.
 pub fn original_guest_path(fd: i32) -> Option<String> {
     let (st, _) = FileStat::of_fd(fd).ok()?;
-    match state(&st)? {
+    original_guest_path_for(&st)
+}
+
+pub(crate) fn original_guest_path_for(st: &FileStat) -> Option<String> {
+    match state(st)? {
         FileState::Translated { guest } => Some(guest),
         _ => None,
     }

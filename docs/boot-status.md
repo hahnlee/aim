@@ -8,11 +8,11 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
-is built on macOS. Reusing [path metadata](boot-status/timeline.md#path-lookup)
-cut standalone CPU time by 5–33% for stat and access. Median boot time
-was 2.432 s before and 2.458 s after in six pairs. Settings, Clock,
-Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
-still crashed. A control warm-up logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+is built on macOS. Reading [descriptor links](boot-status/timeline.md#descriptor-links)
+used 13–15% less CPU in standalone tests. Six repeat boot pairs measured
+2.476 vs 2.410 s at the median. Settings, Clock, Contacts, Files and
+Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
+still crashed.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`
