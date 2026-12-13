@@ -1,5 +1,5 @@
 //! Round-trip latency of a small call and reply through the daemon, and
-//! what each call costs the calling thread, between two binder files on
+//! what each call costs the caller and the worker pool, between two binder files on
 //! two threads of this process, driven the way IPCThreadState drives the
 //! driver:
 //!
@@ -46,6 +46,37 @@ fn thread_times() -> (Duration, Duration) {
     }
     let t = |s: i32, us: i32| Duration::new(s as u64, 0) + Duration::from_micros(us as u64);
     (t(info[0], info[1]), t(info[2], info[3]))
+}
+
+/// Sample the pool only at the batch boundaries, outside the timed calls.
+/// Darwin reports proc_threadinfo CPU times in nanoseconds.
+fn worker_cpu() -> Duration {
+    const PROC_PIDLISTTHREADS: i32 = 6;
+    let pid = std::process::id() as i32;
+    let mut ids = [0u64; 256];
+    let mut nanos = 0;
+    // SAFETY: proc_pidinfo writes into local buffers of the supplied sizes.
+    unsafe {
+        let size = size_of_val(&ids) as i32;
+        let n = libc::proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, ids.as_mut_ptr().cast(), size);
+        assert!(n > 0 && n < size);
+        for &id in &ids[..n as usize / size_of::<u64>()] {
+            let mut info: libc::proc_threadinfo = std::mem::zeroed();
+            let len = size_of_val(&info) as i32;
+            if libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTHREADINFO,
+                id,
+                (&raw mut info).cast(),
+                len,
+            ) == len
+                && std::ffi::CStr::from_ptr(info.pth_name.as_ptr()).to_bytes() == b"binder-worker"
+            {
+                nanos += info.pth_user_time + info.pth_system_time;
+            }
+        }
+    }
+    Duration::from_nanos(nanos)
 }
 
 fn transaction(code: u32, data: &[u8]) -> TransactionData {
@@ -118,8 +149,10 @@ fn small_call_round_trip_latency() {
     let mut ioctls = 0;
     let mut previous: Option<u64> = None;
     let mut cpu = (Duration::ZERO, Duration::ZERO);
+    let mut workers = Duration::ZERO;
     for i in 0..warmup + iterations + 1 {
         if i == warmup {
+            workers = worker_cpu();
             cpu = thread_times();
         }
         let mut write = Vec::new();
@@ -146,6 +179,7 @@ fn small_call_round_trip_latency() {
         previous = Some(reply.buffer);
         if i == warmup + iterations - 1 {
             let now = thread_times();
+            workers = worker_cpu() - workers;
             cpu = (now.0 - cpu.0, now.1 - cpu.1);
         }
         if i >= warmup && i < warmup + iterations {
@@ -164,7 +198,7 @@ fn small_call_round_trip_latency() {
     eprintln!(
         "binder round trip through the daemon ({iterations} calls, {} build): \
          p50 {:.2} µs, p90 {:.2} µs, p99 {:.2} µs; caller CPU per call: \
-         user {:.2} µs, system {:.2} µs; {:.2} ioctls per call",
+         user {:.2} µs, system {:.2} µs; worker CPU {:.3} µs; {:.2} ioctls per call",
         if cfg!(debug_assertions) {
             "debug"
         } else {
@@ -175,6 +209,7 @@ fn small_call_round_trip_latency() {
         pct(0.99),
         per_call(cpu.0),
         per_call(cpu.1),
+        per_call(workers),
         ioctls as f64 / (warmup + iterations + 1) as f64,
     );
 }

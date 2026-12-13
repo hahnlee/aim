@@ -24,6 +24,27 @@ Times cover a whole batch. Both seek workloads improved in every pair.
 The mapping includes map and unmap per batch. It tests an alternative
 access pattern, not an Android loader change.
 
+## Binder worker CPU
+
+One diagnostic boot sampled 55,296 completed receive iterations in the
+first 3.3 s of worker activity. Mach exchange and message decoding
+accounted for about 49% of worker CPU, request preparation 8% and driver
+execution including resumed calls 34%. These include timer overhead.
+99.3% of requests carried only inline bytes. Using simple Mach messages
+for those left median p50 at 11.21 µs in 12 alternating pairs, so the
+transport format stayed unchanged.
+
+With reply queue reuse alone, 20 alternating pairs of 20,000 small calls
+against 3b1dcf0b1 measured the same p50 (11.21 µs). Median p90 fell from
+15.42 to 15.29 µs (15 pairs faster). Worker CPU per call went from 7.889
+to 7.856 µs, lower in only nine pairs.
+
+Across eight boot pairs, median worker CPU to estimated boot completion
+was 127 vs 125 ms (baseline vs candidate), then 244 vs 239 ms in the
+following 900 ms. Over the first 3.45 s it was 452 vs 470 ms and total
+guest-init CPU was 1,552 vs 1,597 ms. The fixed window includes varying
+amounts of post-boot work.
+
 ## File mappings
 
 Within one `mmap`, device checks, private file mapping, diagnostics and

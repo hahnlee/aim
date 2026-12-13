@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [runtime cleanup](boot-status/timeline.md#runtime-cleanup), guest-init
-CPU over the first 3.45 s fell from 1.777 to 1.581 s vs 7b6b9c60b in
-eight alternating pairs. Median repeat boot was 2.284 vs 2.305 s, faster
-in four pairs. All 16 stopped-image clones passed BPF and odsign, forked
-SystemServer natively and detached normally. One other child per build
-fell back to spawn for `host-threads`.
+With [Binder reply queue reuse](binder-driver.md#driverprocess-path),
+median repeat boot was 2.267 s vs 2.272 s on 3b1dcf0b1, faster in five
+of eight pairs. All 16 stopped-image clones passed BPF and odsign,
+forked SystemServer natively and detached normally without spawn fallback.
+The [CPU samples](boot-status/performance.md#binder-worker-cpu) show no
+consistent saving.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

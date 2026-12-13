@@ -137,7 +137,10 @@ runs it alone. The `client` module is what the syscall layer calls
   its next request, so the thread it wakes can take this CPU as this one
   blocks, as Linux wakes the target of a binder call synchronously. A
   resumed answer, whose thread waits for a transaction or a reply, goes
-  there before the daemon thread's own.
+  there before the daemon thread's own. Each worker swaps its thread-local
+  queue with an empty one and drains the replies outside the borrow,
+  keeping capacity for later calls. The latency test samples Darwin CPU
+  time across the worker pool at the boundaries of each timed batch.
 - **Guest memory.** The daemon never reads guest memory. The shim sends the
   argument structure and gathers what the driver will read from the write
   stream: each `BC_TRANSACTION`/`BC_REPLY`'s data and offsets, and for

@@ -942,6 +942,9 @@ impl Worker {
         let mut buf = Buffer::default();
         // Replies without retained files combine send and receive.
         let mut answer: Option<Answer> = None;
+        // Keep both queues across requests. Sending a reply can itself
+        // deliver work, so release the thread-local borrow before sending.
+        let mut resumed = Vec::new();
         loop {
             let next = match answer.take() {
                 Some(a) if !a.files.is_empty() => {
@@ -960,15 +963,15 @@ impl Worker {
                 Ok(call) => call.run(),
                 Err(a) => Some(a),
             };
-            let mut resumed = OUTBOX.with(|o| std::mem::take(o.borrow_mut().as_mut().unwrap()));
+            OUTBOX.with(|o| std::mem::swap(&mut resumed, o.borrow_mut().as_mut().unwrap()));
             if own.as_ref().is_some_and(|a| a.exit) {
-                resumed.into_iter().chain(own).for_each(Answer::send);
+                resumed.drain(..).chain(own).for_each(Answer::send);
                 self.0.forget(port);
                 continue;
             }
             answer = match resumed.pop() {
                 Some(last) => {
-                    resumed.into_iter().chain(own).for_each(Answer::send);
+                    resumed.drain(..).chain(own).for_each(Answer::send);
                     Some(last)
                 }
                 None => own,
