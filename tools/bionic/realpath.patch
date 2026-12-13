@@ -1,0 +1,20 @@
+--- a/realpath.cpp
++++ b/realpath.cpp
+@@ -50,6 +50,16 @@
+     return nullptr;
+   }
+-
++
++  // AIM image module v1. Only an already canonical, immutable path
++  // can skip the fd walk. Keep allocation and errno handling in bionic.
++  if (path[0] == '/') {
++    int saved = errno;
++    const char* input = path;
++    long rc = syscall(0x48430000, 12, 1, &input, sizeof(input));
++    errno = saved;
++    if (rc == 0) return result ? strcpy(result, path) : strdup(path);
++  }
++
+   // Get an O_PATH fd, and...
+   ScopedFd fd(open(path, O_PATH | O_CLOEXEC));
+   if (fd.get() == -1) return nullptr;

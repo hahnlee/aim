@@ -55,6 +55,23 @@ itself.
   toolchain; see "ANGLE"), the system `ninja`, and the macOS SDK of
   `upstream/angle.lock` in Xcode or the Command Line Tools.
 
+## Experimental arm64 bionic
+
+`cargo aim build bionic` builds two Android shared libraries on macOS.
+`target/aim/bionic/control/libc.so` uses Android 16's original realpath
+source. `target/aim/bionic/libc.so` adds the [image query](host-call.md#image-query).
+Both use the pinned NDK arm64 archive with shared-library startup, dispatch,
+allocator integration, profiling and network objects built from AOSP.
+The source and archive hashes are in `tools/bionic/sources.lock`.
+The build compares versioned imports and exports, data sizes, TLS,
+load permissions and alignment, SONAME and dependencies with the original
+Runtime APEX before publishing either file.
+
+The default boot keeps the image's libc. The `bionic_runtime` NDK test
+maps each library into an isolated guest and checks the loaded ELF,
+thread-local storage, allocation and path behavior. The full build and
+test command is `cargo aim test --integration`.
+
 ## Local signing for macOS permissions
 
 A developer with an Apple Development identity can keep the code identity

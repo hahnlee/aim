@@ -1,7 +1,7 @@
 # Host-call and vendor HALs (ADR 0012, boundary 2)
 
 Guest code reaches host implementations through host-call, the way a Wine
-`.drv` reaches its Unix side. The users are our vendor HALs: Rust services
+`.drv` reaches its Unix side. Users include our vendor HALs, Rust services
 for `aarch64-linux-android` that run from `/vendor/bin/hw` like any vendor
 HAL. They speak AIDL over the original `libbinder_ndk.so` and call a host
 module (Rust, linked into the syscall layer) for CoreAudio, IOKit, Metal and
@@ -47,6 +47,16 @@ svc #0                           -> x0 = result >= 0, or -errno (Linux values)
   19.6 ns for a syscall on the full path. `--trace` runs and `brk` fallback
   sites go through the full path and the ordinary dispatcher, with the same
   result.
+
+## Image query
+
+The experimental bionic build calls module 12, version 1, function 1
+with one 64-bit guest address of a NUL-terminated path. Zero confirms
+the path can be returned unchanged. The VFS checks directory search
+permission, rejects links and non-image mounts, and verifies the host
+path maps back to the input. No guest output buffer or host resource
+is retained. Any error, including an unknown module on older runtimes,
+leaves the complete operation to bionic's original fd-based realpath.
 
 ## Versioning
 

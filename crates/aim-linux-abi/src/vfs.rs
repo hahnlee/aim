@@ -2953,6 +2953,59 @@ impl Resolved {
     }
 }
 
+/// Prove a path needs no canonicalization without following aliases, magic
+/// links or mutable mounts. A read-only final inode alone is insufficient.
+pub(crate) fn canonical_image_path(
+    path: &str,
+    search: impl FnMut(&str, Option<&libc::stat>) -> bool,
+) -> bool {
+    vfs().mapped
+        && vfs()
+            .read_only_dev
+            .is_some_and(|dev| image_walk(path, dev, search))
+}
+
+fn image_walk(
+    path: &str,
+    dev: i32,
+    mut search: impl FnMut(&str, Option<&libc::stat>) -> bool,
+) -> bool {
+    if !path.starts_with('/') || !path.is_ascii() {
+        return false;
+    }
+    let mut parent = "/";
+    let mut known = None;
+    for part in path[1..].split('/') {
+        if matches!(part, "" | "." | "..") || !search(parent, known.as_ref()) {
+            return false;
+        }
+        let end = parent.len().max(1) + usize::from(parent != "/") + part.len();
+        let prefix = &path[..end];
+        let (host, area) = lookup(prefix);
+        if area != Area::Image || host != root().join(&prefix[1..]) || fuse_route(prefix).is_some()
+        {
+            return false;
+        }
+        let (_, Some(stat)) = link_target(host.clone(), area) else {
+            return false;
+        };
+        if stat.st_dev != dev {
+            return false;
+        }
+        let kind = stat.st_mode & libc::S_IFMT;
+        if end == path.len() {
+            return matches!(kind, libc::S_IFREG | libc::S_IFDIR)
+                && guest_path_of_host(&host).as_deref() == Some(path);
+        }
+        if kind != libc::S_IFDIR {
+            return false;
+        }
+        known = Some(stat);
+        parent = prefix;
+    }
+    false
+}
+
 /// [`link_target`]'s answers for the read-only image (a symlink's target,
 /// else the lstat of what is there), which never change: resolving walks
 /// every component, and the image's paths are the most walked.
@@ -3477,6 +3530,36 @@ mod tests {
                 ]
                 .map(|(directory, known)| (directory.to_string(), known))
             );
+        }
+    }
+
+    #[test]
+    fn canonical_walk_excludes_aliases_and_checks_search_at_each_level() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let (_view, _) = super::test_view();
+        let dir = super::root().join("canonical");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"contents").unwrap();
+        symlink("file", dir.join("link")).unwrap();
+        let dev = dir.metadata().unwrap().dev() as i32;
+        let allow = |_: &str, _: Option<&libc::stat>| true;
+        assert!(super::image_walk("/canonical/file", dev, allow));
+        assert!(!super::canonical_image_path("/canonical/file", allow));
+        assert!(!super::image_walk("/canonical/file", dev, |p, _| p != "/canonical"));
+        for path in [
+            "",
+            "/",
+            "canonical",
+            "/canonical/link",
+            "/canonical/.",
+            "/canonical/../canonical",
+            "/canonical//file",
+            "/canonical/file/",
+            "/canonical/file/child",
+            "/canonical/missing",
+            "/data",
+        ] {
+            assert!(!super::image_walk(path, dev, allow), "{path}");
         }
     }
 

@@ -174,6 +174,17 @@ userspace. A gap is closed in the syscall layer, the binder driver, a HAL or
 the graphics libraries. The goal is running Android apps with the least code
 of our own.
 
+### Experimental bionic build
+
+[The Mac build](../build.md#experimental-arm64-bionic) investigates
+[a shared arm64 libc](https://github.com/hahnlee/aim/issues/3197)
+for native and Java callers. Only the experimental Runtime APEX libc
+uses [the realpath query](https://github.com/hahnlee/aim/issues/3196).
+The linker, bootstrap libc and libopenjdk remain original. The default
+overlay has no libc replacement. The NDK archive shares private interfaces
+with the Android 16 dynamic startup code, so matching the public ABI and
+booting alone cannot establish compatibility.
+
 ## Consequences
 
 - The old stack is retired once the new runtime matches today's app coverage

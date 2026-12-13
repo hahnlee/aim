@@ -233,6 +233,18 @@ accounted for 50 path opens. During APEX scanning,
 `PackageManagerService.getSystemPackageScanFlags` checks partitions in
 reverse order. Each `containsFile` canonicalizes the same candidate again.
 
+The [standalone bionic node](../build.md#experimental-arm64-bionic)
+builds both variants from the same inputs. In disposable images only
+Runtime APEX libc changed. Bootstrap libc and libopenjdk stayed original.
+After a warm-up per variant, four alternating pairs of stopped clones
+measured median system scan at 148 vs 88.5 ms, PackageManager at 225 vs
+165.5 ms and boot at 2.652 vs 2.443 s. All four scans and boots were
+faster. Other phases varied too, so the full difference cannot be
+attributed to realpath. An older runtime without the image query booted
+the candidate with a 142 ms scan. All eleven boots verified BPF and
+odsign. The [compatibility investigation](https://github.com/hahnlee/aim/issues/3197)
+remains open.
+
 [Path-only descriptors](https://github.com/hahnlee/aim/issues/3193)
 keep the original inode and skip both translation hooks. The
 `/proc/self/fd/N` walk checks directory metadata without building the

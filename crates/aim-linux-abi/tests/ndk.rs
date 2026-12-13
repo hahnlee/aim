@@ -211,6 +211,27 @@ fn check_output(name: &str, args: &[&str], verify: impl FnOnce(&str)) {
 }
 
 #[test]
+fn bionic_runtime() {
+    let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
+        aim_paths::skip("the pinned NDK or the extracted image is missing");
+        return;
+    };
+    for variant in [None, Some("control/libc.so"), Some("libc.so")] {
+        let guest = Guest::new(&image, "t_bionic");
+        if let Some(name) = variant {
+            let file = aim_paths::out().join("bionic").join(name);
+            let Some(lib) = aim_paths::input(file, "bionic") else {
+                return;
+            };
+            guest.map("/apex/com.android.runtime/lib64/bionic/libc.so", &lib);
+        }
+        let program = guest.build(&clang, "t_bionic");
+        let (ok, out) = guest.run(&[&program]);
+        assert!(ok && out.contains("PASS"), "{variant:?}: {out}");
+    }
+}
+
+#[test]
 fn user_memory_faults() {
     check("t_user_memory", &[]);
 }

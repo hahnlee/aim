@@ -58,6 +58,7 @@ mod fork;
 pub use fork::native::enable_native_fork;
 mod fown;
 mod fs;
+pub(crate) use fs::IMAGE;
 pub(crate) mod fscrypt;
 mod fsops;
 mod fsverity_ioctl;

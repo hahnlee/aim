@@ -13,6 +13,39 @@ use crate::errno::{self, EACCES, EBADF, EINVAL, ENOENT, ENOTTY, ERANGE};
 use crate::sys::{guest_cstr, procfs};
 use crate::vfs;
 
+pub(crate) static IMAGE: aim_hostcall::HostModule = aim_hostcall::HostModule {
+    id: aim_hostcall::module::IMAGE,
+    name: "image",
+    version: aim_hostcall::image::VERSION,
+    call: image_call,
+};
+
+unsafe fn image_call(func: u32, args: u64, len: u64) -> i64 {
+    use aim_hostcall::image::{CheckPath, FN_CHECK_PATH};
+    if func != FN_CHECK_PATH {
+        return -(errno::ENOSYS as i64);
+    }
+    if len != size_of::<CheckPath>() as u64 {
+        return -(EINVAL as i64);
+    }
+    let query = user_read!(args, CheckPath);
+    let path = user_try!(guest_cstr(query.path));
+    let id = super::cred::current();
+    let Ok(path) = std::str::from_utf8(&path) else {
+        return -(errno::ENOSYS as i64);
+    };
+    // Preserve O_PATH failure when the guest has exhausted its fd table.
+    if fdtab::check_capacity().is_ok()
+        && vfs::canonical_image_path(path, |dir, stat| {
+            attrs::search(dir, &id, attrs::FS, stat).is_ok()
+        })
+    {
+        0
+    } else {
+        -(errno::ENOSYS as i64)
+    }
+}
+
 // Linux arm64 open flags.
 pub(super) const O_ACCMODE: u64 = 0o3;
 pub(super) const O_CREAT: u64 = 0o100;

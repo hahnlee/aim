@@ -42,6 +42,7 @@ static MODULES: &[Option<&HostModule>] = &[
     Some(&aim_host_camera::MODULE),
     Some(&aim_host_memory::MODULE),
     Some(&aim_host_vulkan::MODULE),
+    Some(&crate::sys::IMAGE),
 ];
 
 const _: () = {
@@ -92,7 +93,7 @@ pub fn call(module: u64, func: u64, args: u64, len: u64) -> i64 {
     }
     if m.id == module::GPU {
         GPU.store(true, Ordering::Relaxed);
-    } else if m.id != module::CORE
+    } else if !matches!(m.id, module::CORE | module::IMAGE)
         // Reading counters retains no host objects. FN_WATCH owns a worker and pipes.
         && (m.id, func) != (module::MEMORY, aim_hostcall::memory::FN_READ)
     {
@@ -132,6 +133,15 @@ extern "C" fn linux_abi_hostcall(module: u64, func: u64, args: u64, len: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_query_checks_its_block_before_reading_paths() {
+        let id = module::IMAGE as u64;
+        assert_eq!(call(id, 0, 0, 0), 1);
+        assert_eq!(call(id, 2, 0, 8), -(errno::ENOSYS as i64));
+        assert_eq!(call(id, 1, 0, 7), -(errno::EINVAL as i64));
+        assert_eq!(call(id, 1, 0, 8), -(crate::errno::EFAULT as i64));
+    }
 
     #[test]
     fn versions_and_unknown_calls() {
