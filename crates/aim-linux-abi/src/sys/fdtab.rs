@@ -819,6 +819,7 @@ pub(crate) fn install_storage_registrar() -> Result<(), String> {
 /// A stable host open description and retained Linux owner, captured together
 /// under lifecycle admission. Blocking I/O never holds the lifecycle lock.
 pub struct Pinned {
+    source: i32,
     descriptor: Option<aim_storage::private_fd::PrivateFd>,
     kind: Option<Kind>,
     socket_allowed: bool,
@@ -858,9 +859,12 @@ impl Drop for Pinned {
             let mut table = TABLE.write();
             let previous = table.remove(&fd);
             let last = match &self.kind {
-                Some(Kind::Sock(socket)) => !table
-                    .values()
-                    .any(|kind| matches!(kind,Kind::Sock(other) if Arc::ptr_eq(socket,other))),
+                Some(Kind::Sock(socket)) => {
+                    let same = |kind: &Kind| matches!(kind, Kind::Sock(other) if Arc::ptr_eq(socket, other));
+                    // The source normally survives the call. A concurrent close or
+                    // replacement still requires checking every remaining alias.
+                    !table.get(&self.source).is_some_and(same) && !table.values().any(same)
+                }
                 _ => false,
             };
             (previous, last)
@@ -878,7 +882,7 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     use std::os::fd::FromRawFd;
     install_storage_registrar().map_err(|_| crate::errno::EIO)?;
     let mut kind = None;
-    let mut is_socket = false;
+    let mut inherited_file = false;
     let mut socket_allowed = false;
     let mut fuse = None;
     let descriptor = aim_storage::private_fd::PrivateFd::allocate(|| {
@@ -890,7 +894,7 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
             return Err(std::io::Error::last_os_error());
         }
         let ty = stat.st_mode & libc::S_IFMT;
-        is_socket = ty == libc::S_IFSOCK;
+        let is_socket = ty == libc::S_IFSOCK;
         match ty {
             libc::S_IFSOCK => super::net::adopt(fd),
             libc::S_IFDIR => {
@@ -900,9 +904,16 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         }
         kind = get(fd);
         fuse = super::fuse_client::get(fd);
+        // The private duplicate shares this socket's FUSE marker.
+        let marker = if is_socket && fuse.is_none() {
+            super::fuse::marker(fd)
+        } else {
+            None
+        };
+        inherited_file = marker == Some(super::fuse::FILE_MARKER);
         socket_allowed = is_socket
             && matches!(kind, None | Some(Kind::Sock(_)))
-            && !super::fuse_device::is_device(fd)
+            && marker != Some(super::fuse::DEVICE_MARKER)
             && fuse.is_none();
         // Straight into the hidden range, so that hiding moves nothing.
         let held = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, hidden_base()) };
@@ -916,8 +927,7 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         use std::os::fd::AsRawFd;
         if let Some(file) = &fuse {
             super::fuse_client::install_private_alias(descriptor.as_raw_fd(), file.clone())?;
-        } else if is_socket {
-            // Only a socket can carry an inherited FUSE marker (SO_LINGER).
+        } else if inherited_file {
             if let Some(error) = super::fuse_client::inherited_error(descriptor.as_raw_fd()) {
                 return Err(error);
             }
@@ -931,6 +941,7 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         }
     }
     Ok(Pinned {
+        source: fd,
         descriptor: Some(descriptor),
         kind,
         socket_allowed,
@@ -1035,6 +1046,7 @@ pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         }
     };
     Ok(Pinned {
+        source: fd,
         descriptor: None,
         kind,
         socket_allowed: false,
@@ -2505,6 +2517,34 @@ mod tests {
             unsafe { libc::close(fd) };
         }
     }
+    #[test]
+    fn socket_pin_checks_the_owner_after_source_reuse() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        if isolated_kernel_test("sys::fdtab::tests::socket_pin_checks_the_owner_after_source_reuse")
+        {
+            return;
+        }
+        let (source, replacement) = UnixStream::pair().unwrap();
+        let fd = source.as_raw_fd();
+        publish_guest(fd).unwrap();
+        let first = pin_guest(fd).unwrap();
+        assert!(matches!(first.kind(), Some(Kind::Sock(_))));
+        let second = pin_guest(fd).unwrap();
+        on_close(fd);
+        assert_eq!(unsafe { libc::dup2(replacement.as_raw_fd(), fd) }, fd);
+        super::super::net::adopt(fd);
+        assert!(matches!(get(fd), Some(Kind::Sock(_))));
+        let checkpoint = super::super::close_effects::release_checkpoint;
+        let before = checkpoint();
+        drop(first);
+        assert_eq!(checkpoint(), before);
+        drop(second);
+        assert_eq!(checkpoint(), before + 1);
+        on_close(fd);
+        withdraw_guest(fd).unwrap();
+    }
+
     #[test]
     fn capability_refresh_pins_snapshot_and_rejects_fd_number_replacement() {
         use std::os::fd::{AsRawFd, IntoRawFd};

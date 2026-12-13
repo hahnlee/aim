@@ -23,11 +23,16 @@ All six boots verified odsign and BPF and presented frames on all 24
 launches. One [secondary fork](https://github.com/hahnlee/aim/issues/3175)
 used spawn on the third new boot.
 
-After zygote the median was 1.637 s. The event log measured 284 ms for
-preload, 148 ms from system to data package scan, 361 ms from package
-readiness to ActivityManager readiness and 244 ms from there to screen
-enablement. Use differences between event timestamps because
-[the clock origin](https://github.com/hahnlee/aim/issues/3173) is the Mac's boot.
+Two stopped-clone event logs on 7da143dda measured 250 and 260 ms for
+Zygote preload, including 218 and 224 ms for 18,367 classes. A syscall
+trace measured 73 ms in three child waits during preload. Two exec traces
+identified three sequential [idmap2 runs](https://github.com/hahnlee/aim/issues/3184)
+for vendor, product and system_ext. The product group logged a creation
+failure. In two more boots, executable memfds forced all six children
+to re-exec the host runner. From package readiness to ActivityManager readiness took 353
+and 356 ms. One system log captured 1,914 [SettingsState errors](https://github.com/hahnlee/aim/issues/3185)
+during provider installation. Use event differences because the
+[clock origin](https://github.com/hahnlee/aim/issues/3173) is the Mac's boot.
 
 In a separate diagnostic boot, the SystemServer main thread logged
 234 ms between `StartPackageManagerService` and `DexUseManagerLocal`.
@@ -247,6 +252,16 @@ Local datagram sends read just the effective IDs. Receives reserve the frame
 and payload vectors together and check O_NONBLOCK only for receive-shut
 datagram sockets. The Linux credentials record fits in a 32-byte stack
 buffer and is copied directly to guest memory.
+
+A socket pin checks its original slot before scanning for other aliases
+and shares one FUSE marker lookup across device and file checks. Vectored
+payloads are gathered directly into the owned buffer. Four alternating
+pairs of standalone AF_UNIX datagram tests (16 batches of 5,000 verified
+128-byte writev/read round trips per build and load) measured 3.77 to
+3.33 µs per trip, or 4.18 to 3.36 µs with 512 additional socket fds.
+Boot results varied. Six pairs without log collection measured 2.608
+and 2.598 s at the median, faster in three pairs. Two four-pair runs
+with log collection measured 2.623 vs 2.625 s and 2.582 vs 2.622 s.
 
 On a guest AF_UNIX datagram socket pair with SO_PASSCRED, draining batches
 of 512 queued 128-byte records took 1.52 µs of receiver CPU per record
