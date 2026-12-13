@@ -7,6 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-13
 
+New data reached boot completion in 2.96 and 2.87 s with a
+[matching template](first-boot.md#image-changes-and-existing-data).
+With only a stale template, the empty fallback took 6.87 and 7.46 s.
+
 Eight earlier repeat boots verified odsign, loaded BPF and launched Settings.
 With [shared mount invalidation](boot-status/timeline.md#path-lookup),
 median aimctl start to boot completion fell from 2.618 to 2.579 s.

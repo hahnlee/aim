@@ -37,8 +37,14 @@ pairs of stopped clones reduced median preload from 270 to 240 ms
 faster). The full boot delta includes variation outside preload.
 
 From package readiness to ActivityManager readiness took 353
-and 356 ms. One system log captured 1,914 [SettingsState errors](https://github.com/hahnlee/aim/issues/3185)
-during provider installation. Use event differences because the
+and 356 ms. On an immediate reboot of fresh data, provider installation
+to `StartDropBoxManager` took 22 ms with no [SettingsState errors](https://github.com/hahnlee/aim/issues/3185).
+After Google Play services populated DeviceConfig, the next boot took
+49 ms in that interval. The original SettingsProvider checked undotted
+keys as aconfig overrides and logged the same 1,914 names as an older
+stopped clone. Three sampled DeviceConfig values survived reboot. The
+interval includes parsing and other provider work, so it cannot isolate
+logging cost. Use event differences because the
 [clock origin](https://github.com/hahnlee/aim/issues/3173) is the Mac's boot.
 
 In a separate diagnostic boot, the SystemServer main thread logged

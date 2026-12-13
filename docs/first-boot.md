@@ -413,8 +413,12 @@ remain separate runtime gates.
 
 ## Image changes and existing data
 
-- **New data directories** take the template of the image they boot, so
-  they always match it.
+- **New data directories** select a template by image identity and SKU,
+  falling back to `empty.asif` if none matches. For a first-boot benchmark,
+  pass the template directory with `--userdata` and leave the data image
+  absent. Manually copying an [old template](https://github.com/hahnlee/aim/issues/3188)
+  as existing data triggered an SSAID migration crash in SettingsProvider
+  in four trials. That template lacked a completed first boot.
 - **Existing data directories** never take a template: `DataImage::attach`
   clones only when there is no image. Users' data is not touched.
 - **When the image changes under existing data**, native init publishes
