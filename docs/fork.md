@@ -357,8 +357,14 @@ Darwin discards kqueues on host exec even after clearing FD_CLOEXEC.
 [`kqueue_host_exec`](https://github.com/hahnlee/aim/issues/3147) checks
 that close-on-exec epoll, inotify and pidfd aliases survive failed exec
 and close on successful exec. They stay out of the inherited descriptor
-inventory and the delayed close receipt. [Queues without FD_CLOEXEC](https://github.com/hahnlee/aim/issues/3150)
-still need restoration across a host relaunch.
+inventory and the delayed close receipt.
+For [surviving queues](https://github.com/hahnlee/aim/issues/3150), the
+new runner reserves the missing slots before runtime setup. The exec
+receipt carries alias groups, status flags, inotify watches and queued
+records, pidfd identities and epoll interests. The runner restores pidfds
+and inotify before registering epoll interests, then suppresses edges
+consumed before exec. `queue_survivors` checks these across a forced host
+relaunch, including a standard stream and a child awaiting reap.
 
 Runtime reader/writer locks use pthreads.
 A [system_server sample](https://github.com/hahnlee/aim/issues/3127)

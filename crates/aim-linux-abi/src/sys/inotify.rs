@@ -817,6 +817,19 @@ pub(super) fn read_with(
     })
 }
 
+/// Drain vnode notes before Darwin discards the original kqueue.
+pub(super) fn collect_for_exec(fd: i32, ino: &Inotify) -> Result<(), errno::Errno> {
+    let mut s = ino.state.lock().unwrap();
+    let result = collect(fd, &mut s, false);
+    let ready = s.queue.is_empty() || signal_pending(fd, true);
+    let error = (!ready).then(errno::last);
+    ino.unlock(s);
+    if result < 0 {
+        return Err(-result as i32);
+    }
+    error.map_or(Ok(()), Err)
+}
+
 /// FIONREAD: bytes of decoded events ready.
 pub fn pending_bytes(fd: i32) -> Option<i64> {
     let Kind::Inotify(ino) = fdtab::get(fd)? else {

@@ -1617,7 +1617,13 @@ pub fn reserve_fds(list: &str) -> Result<(), crate::errno::Errno> {
         }
         let null = unsafe { OwnedFd::from_raw_fd(raw) };
         for fd in &queues {
-            if *fd == raw {
+            // Rust may have filled a missing standard stream before main.
+            // Only accept the same null device as our placeholder.
+            if *fd == raw
+                || (*fd < 3
+                    && crate::xrt::fd_path(*fd).as_deref()
+                        == Some(std::path::Path::new("/dev/null")))
+            {
                 continue;
             }
             if unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0 {
@@ -1673,7 +1679,7 @@ pub fn reserve_fds(list: &str) -> Result<(), crate::errno::Errno> {
 
 /// Give fd `fd` its close-on-exec flag and, for a kqueue made again here,
 /// its status flags (O_NONBLOCK and O_ASYNC, host bits).
-pub(super) fn restore_descriptor_flags(
+pub(in crate::sys) fn restore_descriptor_flags(
     fd: i32,
     cloexec: bool,
     status: i32,

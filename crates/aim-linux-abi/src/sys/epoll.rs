@@ -536,7 +536,14 @@ pub(super) type ClearedEdges = Vec<(i32, Vec<(i32, i16)>)>;
 // Snapshot under the spawn descriptor guard or after native peers pause.
 // A private descriptor table still inherits the same epoll ready list.
 pub(super) fn save_edges(w: &mut super::fork_state::Writer) -> Result<(), i32> {
-    let cleared = cleared_edges()?;
+    save_edges_for(w, |_| true)
+}
+
+pub(super) fn save_edges_for(
+    w: &mut super::fork_state::Writer,
+    include: impl Fn(i32) -> bool,
+) -> Result<(), i32> {
+    let cleared = cleared_edges(include)?;
     w.seq(cleared.iter(), |w, (epfd, edges)| {
         w.i32(*epfd);
         w.seq(edges.iter(), |w, &(slot, filter)| {
@@ -555,14 +562,14 @@ pub(super) fn load_edges(r: &mut super::fork_state::Reader) -> ClearedEdges {
 // every ready descriptor. A level that is ready but absent from the
 // parent's pending list has already been consumed. Suppress only those
 // initial notifications, keeping newly ready filters armed.
-fn cleared_edges() -> Result<ClearedEdges, i32> {
+fn cleared_edges(include: impl Fn(i32) -> bool) -> Result<ClearedEdges, i32> {
     let mut cleared = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (epfd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Epoll(_))) {
         let Kind::Epoll(ep) = kind else {
             unreachable!()
         };
-        if !fdtab::visible(epfd) || !seen.insert(Arc::as_ptr(&ep)) {
+        if !include(epfd) || !fdtab::visible(epfd) || !seen.insert(Arc::as_ptr(&ep)) {
             continue;
         }
         let interests = ep.interest.lock().unwrap();
@@ -1723,7 +1730,7 @@ fn rebuild(epolls: Vec<(i32, Arc<Epoll>)>) -> Result<(), errno::Errno> {
     for (fd, ep) in made {
         let mut interest = ep.interest.lock().unwrap_or_else(|e| e.into_inner());
         let mut reaps = ep.reaps.lock().unwrap_or_else(|e| e.into_inner());
-        interest.retain(|&fd, i| i.current(fd));
+        interest.retain(|&fd, i| fdtab::visible(fd) && i.current(fd));
         for &t in interest.keys() {
             if let Some(alias) = ReapAlias::new(t).transpose()? {
                 reaps.insert(t, alias);

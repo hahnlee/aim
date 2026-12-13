@@ -368,6 +368,11 @@ fn pidfd_nonblock_is_a_status_flag() {
 }
 
 #[test]
+fn host_exec_preserves_kqueue_aliases_and_pending_events() {
+    check("queue_survivors");
+}
+
+#[test]
 fn host_exec_closes_kqueues_without_republishing_them() {
     check("kqueue_host_exec");
 }

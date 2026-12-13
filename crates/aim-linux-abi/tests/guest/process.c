@@ -1860,6 +1860,73 @@ static void vfork_wait(void) {
   puts("ok vfork_wait");
 }
 
+static void queue_survivors(void) {
+  struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+  timer_t timer;
+  CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec timer");
+  int p[2];
+  CHECK(!pipe(p) && dup2(p[0], 510) == 510 && dup2(p[1], 511) == 511, "exec pipe");
+  close(p[0]);
+  close(p[1]);
+  int ep = epoll_create1(EPOLL_CLOEXEC), ino = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  pid_t child = fork();
+  CHECK(child >= 0, "queue child");
+  if (!child) _exit(37);
+  int pid = pidfd_open(child, 0);
+  int queues[] = {ep, ino, pid};
+  for (int i = 0; i < 3; i++) {
+    CHECK(dup2(queues[i], 520 + i) == 520 + i && dup2(queues[i], 530 + i) == 530 + i,
+          "survivors %d", i);
+  }
+  CHECK(dup2(ep, 0) == 0, "queue on stdin");
+  struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.u64 = 77};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, 510, &event) && write(511, "a", 1) == 1, "edge");
+  CHECK(epoll_wait(ep, &event, 1, 1000) == 1 && event.data.u64 == 77, "consume edge");
+  event = (struct epoll_event){.events = EPOLLIN | EPOLLET, .data.u64 = 88};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, 522, &event), "watch pidfd");
+  siginfo_t info = {0};
+  CHECK(!waitid(P_PID, child, &info, WEXITED | WNOWAIT) && info.si_status == 37, "zombie");
+  int file = open("/data/local/tmp/queue-file", O_CREAT | O_TRUNC | O_RDWR, 0600);
+  CHECK(file >= 0 && dup2(file, 512) == 512, "watch file");
+  close(file);
+  CHECK(inotify_add_watch(ino, "/data/local/tmp/queue-file", IN_MODIFY) > 0, "watch");
+  CHECK(write(512, "b", 1) == 1, "modify");
+  struct pollfd ready = {.fd = ino, .events = POLLIN};
+  CHECK(poll(&ready, 1, 1000) == 1, "pending modification");
+  execl(self_path, "queue-restored", NULL);
+  CHECK(0, "exec survivors");
+}
+
+static void queue_restored(void) {
+  for (int i = 0; i < 3; i++) {
+    CHECK(fcntl(520 + i, F_GETFD) == 0 && fcntl(530 + i, F_GETFD) == 0, "open %d", i);
+  }
+  struct epoll_event event;
+  CHECK(epoll_wait(530, &event, 1, 1000) == 1 && event.data.u64 == 88 &&
+            (event.events & EPOLLIN), "pending pidfd edge");
+  CHECK(!epoll_wait(0, &event, 1, 0), "consumed edge replayed");
+  char byte;
+  CHECK(read(510, &byte, 1) == 1 && write(511, "c", 1) == 1, "new edge");
+  CHECK(epoll_wait(530, &event, 1, 1000) == 1 && event.data.u64 == 77, "missing edge");
+  CHECK(!epoll_wait(520, &event, 1, 0), "duplicate edge");
+  struct inotify_event note;
+  CHECK((fcntl(521, F_GETFL) & O_NONBLOCK) && read(521, &note, sizeof(note)) == sizeof(note)
+            && note.mask == IN_MODIFY, "pending note");
+  CHECK(read(531, &note, sizeof(note)) == -1 && errno == EAGAIN, "duplicate note");
+  CHECK(write(512, "d", 1) == 1, "modify after exec");
+  struct pollfd ready = {.fd = 531, .events = POLLIN};
+  CHECK(poll(&ready, 1, 1000) == 1 && read(531, &note, sizeof(note)) == sizeof(note)
+            && note.mask == IN_MODIFY, "new note");
+  siginfo_t info = {0};
+  CHECK(!waitid(P_PIDFD, 532, &info, WEXITED) && info.si_status == 37, "reap via alias");
+  ready = (struct pollfd){.fd = 522};
+  CHECK(poll(&ready, 1, 1000) == 1 && ready.revents == POLLHUP, "pidfd reap");
+  CHECK(epoll_wait(520, &event, 1, 1000) == 1 && event.data.u64 == 88 &&
+            (event.events & EPOLLHUP), "epoll reap");
+  unlink("/data/local/tmp/queue-file");
+  puts("ok queue_survivors");
+}
+
 static void kqueue_host_exec(void) {
   // A live POSIX timer requires a host exec. Darwin drops every
   // kqueue even if the runtime clears its descriptor flags.
@@ -4014,6 +4081,10 @@ int main(int argc, char** argv) {
   // An empty argv arrives as one empty argv[0].
   if (argc == 1 && argv[0][0] == 0) return 3;
   if (strcmp(argv[0], "exit") == 0) return 0;
+  if (!strcmp(argv[0], "queue-restored")) {
+    queue_restored();
+    return 0;
+  }
   if (!strcmp(argv[0], "queue-exec")) {
     for (int i = 0; i < 3; i++) CHECK(fcntl(512 + i, F_GETFD) == -1 && errno == EBADF, "closed");
     puts("ok kqueue_host_exec");
@@ -4087,6 +4158,7 @@ int main(int argc, char** argv) {
       {"oom_score_adj", oom_score_adj}, {"fork_wait", fork_wait},     {"fork_new_code", fork_new_code},
       {"pipe_echo", pipe_echo},     {"mount_ns", mount_ns},
       {"vfork_wait", vfork_wait},
+      {"queue_survivors", queue_survivors},
       {"kqueue_host_exec", kqueue_host_exec},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},
       {"exec_script", exec_script}, {"exec_state", exec_state},
