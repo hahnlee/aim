@@ -346,7 +346,11 @@ PTY owner, unsupported trace states and
 unexpected host workers
 keep the spawn path. The native path joins the signal and verity workers
 and checks the host thread count against the caller, paused peers, the
-paused timer and network workers and idle process agents. Agents pause in poll between
+paused timer, network and O_ASYNC workers and idle process agents.
+An [O_ASYNC watcher](https://github.com/hahnlee/aim/issues/3171) may
+pause only in kevent. The child forgets vanished kqueue numbers before
+rebuilding the registrations. [CLONE_UNTRACED](https://github.com/hahnlee/aim/issues/3172)
+suppresses automatic attachment while the parent stays traced. Agents pause in poll between
 requests or in a lock-free wait for a trace status change. The child closes inherited control sockets
 and starts listening on demand under its own PID. Verity pauses between transactions. The parent retains its
 authenticated channel and hands the mapping lease to

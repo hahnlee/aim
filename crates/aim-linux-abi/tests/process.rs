@@ -1034,7 +1034,7 @@ fn native_fork_debugger() {
         .unwrap();
     assert!(status.success());
     for (args, events, forks) in [
-        (&[program, "--fork-events"][..], 1, 4),
+        (&[program, "--fork-events"][..], 1, 6),
         (&[program, "--trace-clone-events", "16"][..], 16, 32),
     ] {
         let out = linux_run(root, args, |_| {});
@@ -1149,6 +1149,9 @@ fn native_fork_default() {
         ("clone_files", 7),
         ("clone_edges", 1),
         ("fork_edges", 1),
+        ("untraced_edges", 1),
+        ("fasync_fork_once", 2),
+        ("inotify_late_async", 1),
         ("fork_epoll_control", 1),
         ("fork_epoll_remote", 1),
         ("fork_epoll_peer_exit", 1),

@@ -859,6 +859,14 @@ pub fn readable(fd: i32) -> Option<bool> {
 }
 
 impl Inotify {
+    pub(super) fn discard_watcher(&self) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(armed) = s.fasync.as_mut().and_then(|f| f.armed.take()) {
+            fdtab::unhide(armed.kq);
+            fdtab::unhide(armed.mirror);
+        }
+    }
+
     pub(super) fn share_owner(&self) -> Result<(), errno::Errno> {
         self.state.lock().unwrap().owner.share()
     }

@@ -35,7 +35,8 @@ No fatal signal was logged in these three boots.
 fork. A missing peer acknowledgement still triggers spawn.
 [Inherited epolls](fork.md#shared-file-tables) wake on peer pipe
 readiness without periodic requests. [Inotify](boot-status/runtime.md)
-propagates O_ASYNC enabled after fork.
+propagates O_ASYNC enabled after fork. An idle O_ASYNC watcher and
+CLONE_UNTRACED no longer force spawn.
 Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
 
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles

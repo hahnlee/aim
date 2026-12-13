@@ -61,7 +61,7 @@ static TRACER: AtomicBool = AtomicBool::new(false);
 
 pub(super) use agent::IdleAgents;
 
-pub(super) fn can_fork(event: Option<(i32, u64)>) -> bool {
+pub(super) fn can_fork(event: Option<(i32, u64)>, untraced: bool) -> bool {
     // All agents are between requests. Check the event again in case
     // the tracer detached or changed options while peers were stopping.
     let state = tracee::lock();
@@ -75,7 +75,15 @@ pub(super) fn can_fork(event: Option<(i32, u64)>) -> bool {
         && state
             .traced
             .get(&(thread::gettid() as i32))
-            .is_some_and(|t| !t.trap && t.stopped.is_none() && Some((t.tracer, t.options)) == event)
+            .is_some_and(|t| {
+                !t.trap
+                    && t.stopped.is_none()
+                    && if untraced {
+                        event.is_none()
+                    } else {
+                        Some((t.tracer, t.options)) == event
+                    }
+            })
 }
 
 fn request(op: u32, f: impl FnOnce(&mut Writer)) -> Vec<u8> {
