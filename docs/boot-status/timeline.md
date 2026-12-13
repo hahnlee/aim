@@ -52,6 +52,13 @@ In a separate diagnostic boot, the SystemServer main thread logged
 PackageManager reported 151 ms for the [system scan](https://github.com/hahnlee/aim/issues/3176)
 (283 packages, cached counter 286) and 1 ms for three data packages.
 
+Three diagnostic stopped-clone boots sampled Darwin thread CPU against
+Android event timestamps. During the 152–157 ms system scan, the main
+thread used about 124–131 ms of CPU and four package parsers used about
+80 ms combined, overlapping the main thread. During 238–326 ms of Zygote
+preload, its main thread used about 148–164 ms. These samples include
+profiling overhead.
+
 ## Boot timeline (2026-09-30)
 
 One disposable data directory, first and second boot, host load about 9
@@ -219,6 +226,17 @@ in all four pairs (median paired difference −44 ms). Attachment and
 post-zygote timing also varied. The cache alone cannot explain the gap.
 
 ## Path lookup
+
+On 2026-12-13, directory search began reusing inode attributes from the
+read-only root when device, inode and ctime match. Four alternating pairs
+measured guest process CPU for 3,000 stat calls after boot (median of
+five timed batches per boot, then median across boots). For
+`/system/etc/permissions/platform.xml` it fell from 5.24 to 4.51 ms,
+for a missing sibling from 10.89 to 10.02 ms and with an extra
+`permissions/../` from 13.88 to 13.02 ms. Each improved in all four pairs.
+Across eight pairs including these four, the median system scan moved
+from 149 to 148.5 ms. The slowest candidate boot (3.040 s) was already
+232 ms behind its control at Zygote start. No consistent boot gain.
 
 On 2026-12-12, four pairs compared aca599939 with a build that groups
 visible mounts by first component and keeps the path prefix during a walk.
