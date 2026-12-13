@@ -144,12 +144,17 @@ instead of 2.628 s. All four pairs improved both BPF and boot completion.
 Two earlier pairs also reduced BPF time, with one slower overall boot.
 All twelve boots loaded BPF and verified odsign.
 
-In a separate Binder trace, the five
-[`vdc` commands](https://github.com/hahnlee/aim/issues/3067) blocked init
-for 131 ms. Their vold calls took 49 ms in total and each reached a
-server thread within 8 µs. Of 17.6 ms in `earlyBootEnded`, 17.4 ms
-was spent in keystore2 maintenance. Both checkpoint calls took under
-0.1 ms each. In a syscall trace of
+The five [`vdc` commands](https://github.com/hahnlee/aim/issues/3067)
+reached vold threads within 8 µs in a Binder trace. Keystore2 maintenance
+took 17.4 of 17.6 ms inside `earlyBootEnded`. Its first POSIX lock took
+6.5 ms in a separate trace. The holder now sends its Mach command port to
+the controller on startup, with both processes authenticated, replacing
+5 ms lookup polling. In eight alternating pairs of stopped clones, median
+init wait for `earlyBootEnded` fell from 26.3 to 20.9 ms. Overall boot
+was effectively flat (2.597 vs 2.593 s). The [`init_user0` helper](https://github.com/hahnlee/aim/issues/3182)
+accounted for 10.6 ms in `wait4` in the syscall trace.
+
+In a syscall trace of
 [mainline aconfigd](https://github.com/hahnlee/aim/issues/3065), 67 opens
 over 150 µs accounted for 15 ms and 22 `copy_file_range` calls over
 that threshold for 5 ms. Reducing the inode lease shards from 256 to
