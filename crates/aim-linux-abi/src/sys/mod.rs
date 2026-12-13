@@ -99,6 +99,7 @@ mod private_offset;
 mod proc_mem;
 mod process;
 mod procfs;
+pub(crate) use procfs::CPU;
 mod procrec;
 mod proxy_file;
 mod pstate;

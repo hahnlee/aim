@@ -228,6 +228,12 @@ fn bionic_runtime() {
         let program = guest.build(&clang, "t_bionic");
         let (ok, out) = guest.run(&[&program]);
         assert!(ok && out.contains("PASS"), "{variant:?}: {out}");
+
+        let cpus = guest.runtime.join("possible");
+        std::fs::write(&cpus, "0,2-4,6\n").unwrap();
+        guest.map("/sys/devices/system/cpu/possible", &cpus);
+        let (ok, out) = guest.run(&[&program, "redirected"]);
+        assert!(ok && out.contains("PASS"), "{variant:?}: {out}");
     }
 }
 

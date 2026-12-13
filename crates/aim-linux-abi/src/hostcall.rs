@@ -43,6 +43,7 @@ static MODULES: &[Option<&HostModule>] = &[
     Some(&aim_host_memory::MODULE),
     Some(&aim_host_vulkan::MODULE),
     Some(&crate::sys::IMAGE),
+    Some(&crate::sys::CPU),
 ];
 
 const _: () = {
@@ -93,7 +94,7 @@ pub fn call(module: u64, func: u64, args: u64, len: u64) -> i64 {
     }
     if m.id == module::GPU {
         GPU.store(true, Ordering::Relaxed);
-    } else if !matches!(m.id, module::CORE | module::IMAGE)
+    } else if !matches!(m.id, module::CORE | module::IMAGE | module::CPU)
         // Reading counters retains no host objects. FN_WATCH owns a worker and pipes.
         && (m.id, func) != (module::MEMORY, aim_hostcall::memory::FN_READ)
     {

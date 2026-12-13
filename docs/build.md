@@ -58,8 +58,10 @@ itself.
 ## Arm64 bionic
 
 `cargo aim build bionic` builds two Android shared libraries on macOS.
-`target/aim/bionic/control/libc.so` uses Android 16's original realpath
-source. `target/aim/bionic/libc.so` adds the [image query](host-call.md#image-query).
+`target/aim/bionic/control/libc.so` uses Android 16's original `realpath`
+and `sysinfo` sources. `target/aim/bionic/libc.so` adds the
+[image query](host-call.md#image-query) and
+[CPU topology query](host-call.md#cpu-topology).
 Both use the pinned NDK arm64 archive with shared-library startup, dispatch,
 allocator integration, profiling and network objects built from AOSP.
 The source and archive hashes are in `tools/bionic/sources.lock`.

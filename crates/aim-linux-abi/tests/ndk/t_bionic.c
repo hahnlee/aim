@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <unwind.h>
@@ -90,6 +91,22 @@ static void canonical(void) {
   CHECK(!realpath(link, buf) && errno == ELOOP);
 }
 
+static long possible(void) {
+  return syscall(0x48430000, 13, 1, 0UL, 0UL);
+}
+
+static void topology(void) {
+  long n = possible();
+  CHECK(n > 0 && get_nprocs_conf() == n && sysconf(_SC_NPROCESSORS_CONF) == n);
+  CHECK(syscall(0x48430000, 13, 1, 0UL, 8UL) == -1 && errno == EINVAL);
+  CHECK(syscall(0x48430000, 13, 2, 0UL, 0UL) == -1 && errno == ENOSYS);
+}
+
+static void redirected(void) {
+  CHECK(possible() == -1 && errno == ENOSYS);
+  CHECK(get_nprocs_conf() == 5 && sysconf(_SC_NPROCESSORS_CONF) == 5);
+}
+
 static void exhausted(void) {
   struct rlimit limit;
   CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0);
@@ -99,11 +116,18 @@ static void exhausted(void) {
   while (n < 32 && (fds[n] = open(file, O_RDONLY)) >= 0) n++;
   CHECK(n < 32 && errno == EMFILE && query(file) == -1);
   CHECK(!realpath(file, NULL) && errno == EMFILE);
+  CHECK(possible() == -1);
+  CHECK(get_nprocs_conf() == 1 && errno == EMFILE);
   while (n) close(fds[--n]);
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "redirected")) {
+    RUN(redirected);
+    DONE();
+  }
   RUN(startup);
+  RUN(topology);
   RUN(canonical);
   RUN(unwind_and_fork);
   RUN(exhausted);

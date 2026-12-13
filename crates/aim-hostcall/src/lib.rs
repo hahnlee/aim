@@ -94,6 +94,15 @@ pub mod module {
     pub const VULKAN: u32 = 11;
     /// Read-only system image queries.
     pub const IMAGE: u32 = 12;
+    /// Guest CPU topology as exposed by sysfs.
+    pub const CPU: u32 = 13;
+}
+
+/// Module [`module::CPU`]. No arguments or retained state.
+pub mod cpu {
+    pub const VERSION: u32 = 1;
+    /// Number of possible CPUs, independent of the caller's affinity.
+    pub const FN_POSSIBLE: u32 = 1;
 }
 
 /// Module [`module::IMAGE`]. No state is retained across calls.

@@ -8,10 +8,10 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 The default [Runtime APEX libc](boot-status/timeline.md#path-lookup)
-is built on macOS. One boot from a [matching template](first-boot.md#image-changes-and-existing-data)
-took 3.185 s and its stopped clone took 2.589 s. Settings, Clock, Contacts,
-Files and Calendar rendered on all 25 launches during the five-minute
-check after reboot. The known [Dialer crash](https://github.com/hahnlee/aim/issues/1919)
+is built on macOS. Its [CPU count query](boot-status/timeline.md#cpu-count)
+reduced process CPU per 1,000 calls by 79% in four pairs.
+One boot from a [matching template](first-boot.md#image-changes-and-existing-data)
+took 2.884 s. Settings, Clock, Contacts, Files and Calendar all rendered. The known [Dialer crash](https://github.com/hahnlee/aim/issues/1919)
 recurred on the first boot.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).

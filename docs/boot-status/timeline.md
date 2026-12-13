@@ -225,6 +225,21 @@ Guest-init trace start to completion fell from 2.740 to 2.614 s, faster
 in all four pairs (median paired difference −44 ms). Attachment and
 post-zygote timing also varied. The cache alone cannot explain the gap.
 
+## CPU count
+
+Bionic's `get_nprocs_conf` uses the [CPU topology query](../host-call.md#cpu-topology).
+A diagnostic repeat boot recorded 149 opens of the possible CPU list
+and six of the online list in the first six seconds. These counts include
+direct readers. Four alternating pairs measured guest process CPU for
+1,000 calls at 57.80 vs 12.16 ms (median of five batches per boot, then
+median across boots). The default mount vs a cloned candidate measured
+2.396 vs 2.431 s to boot completion.
+
+With both images on separate cloned mounts and no microbenchmark, six
+alternating pairs measured 2.450 vs 2.423 s. Four pairs favored the
+candidate. Median time to Zygote start also moved from 988 to 964 ms.
+The CPU saving is reproducible, but boot timing varied across runs.
+
 ## Path lookup
 
 Three diagnostic system scans recorded 2,799–2,811 main-thread `O_PATH`

@@ -58,6 +58,14 @@ path maps back to the input. No guest output buffer or host resource
 is retained. Any error, including an unknown module on older runtimes,
 leaves the complete operation to bionic's original fd-based realpath.
 
+## CPU topology
+
+Module 13, version 1, function 1 takes no argument block. It returns
+the possible CPU count from the same source as the synthesized sysfs
+range. The query checks the guest path and descriptor capacity on each
+call. If unavailable, bionic's `get_nprocs_conf` reads the file as usual.
+The query retains no objects and does not change fork eligibility.
+
 ## Versioning
 
 - `ABI_VERSION` (module 0, `core`) versions the calling convention itself.
@@ -116,6 +124,8 @@ first.
 | 9 | camera | 1 | `FN_DEVICES`, `FN_OPEN` (a capture session), `FN_FRAME` (the next frame into the guest's buffers), `FN_CLOSE` ([camera.md](camera.md)) |
 | 10 | memory | 1 | `FN_READ`: fill `memory::Memory` (the Mac's pressure level, free and file-backed memory); `FN_WATCH` (returns a pipe that gets a byte on each level change). lmkd's pressure source (`daemons/lmkd`) |
 | 11 | vulkan | 1 | `FN_INIT`, `FN_ATTACH` (a mapped graphics buffer as an image's storage), and the generated Vulkan entry points from `FN_TABLE_BASE` ([vulkan-driver.md](vulkan-driver.md)) |
+| 12 | image | 1 | `FN_CHECK_PATH` ([image query](#image-query)) |
+| 13 | cpu | 1 | `FN_POSSIBLE` ([CPU topology](#cpu-topology)) |
 
 ## Vendor HAL build pipeline
 

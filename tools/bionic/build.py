@@ -93,13 +93,16 @@ def build(out, ndk, image, generator, unwind, work):
         objects.append(compile_one(libc / "bionic" / (name + ".cpp")))
 
     end = compile_one(crt / "crtend_so.S")
-    realpath = work / "realpath.cpp"
-    shutil.copyfile(libc / "bionic/realpath.cpp", realpath)
+    sources = [work / name for name in ("realpath.cpp", "sysinfo.cpp")]
+    for source in sources:
+        shutil.copyfile(libc / "bionic" / source.name, source)
     builtins = ndk / "lib/clang/19/lib/linux/libclang_rt.builtins-aarch64-android.a"
     for variant in ("control", "candidate"):
-        if variant == "candidate":
-            run(["patch", "-F0", realpath, Path(__file__).with_name("realpath.patch")])
-        run([ar, "rcs", archive, compile_one(realpath)])
+        for source in sources:
+            if variant == "candidate":
+                patch = Path(__file__).with_name(source.stem + ".patch")
+                run(["patch", "-F0", source, patch])
+            run([ar, "rcs", archive, compile_one(source)])
         lib = work / (variant + ".so")
         run([cc, "-shared", "-nostdlib", "-Wl,-soname,libc.so,--gc-sections,-z,defs",
              "-Wl,--build-id=sha1,-z,separate-loadable-segments",

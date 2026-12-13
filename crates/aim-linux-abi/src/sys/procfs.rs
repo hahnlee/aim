@@ -353,6 +353,37 @@ fn now() -> f64 {
     tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6
 }
 
+pub(crate) static CPU: aim_hostcall::HostModule = aim_hostcall::HostModule {
+    id: aim_hostcall::module::CPU,
+    name: "cpu",
+    version: aim_hostcall::cpu::VERSION,
+    call: cpu_call,
+};
+
+unsafe fn cpu_call(func: u32, args: u64, len: u64) -> i64 {
+    if func != aim_hostcall::cpu::FN_POSSIBLE {
+        return -(errno::ENOSYS as i64);
+    }
+    if args != 0 || len != 0 {
+        return -(errno::EINVAL as i64);
+    }
+    // Only replace the synthesized cpu_range() file. Keep bionic's
+    // fopen fallback for redirected mounts and exhausted fd tables.
+    const PATH: &str = "/sys/devices/system/cpu/possible";
+    let id = super::cred::current();
+    let path = vfs::resolve_checked(vfs::LINUX_AT_FDCWD, PATH.as_bytes(), true, |dir, stat| {
+        super::attrs::search(dir, &id, super::attrs::FS, stat)
+    });
+    if path.is_ok_and(|r| r.area == Area::Kernfs && r.guest == PATH)
+        && vfs::fuse_route(PATH).is_none()
+        && fdtab::check_capacity().is_ok()
+    {
+        ncpu() as i64
+    } else {
+        -(errno::ENOSYS as i64)
+    }
+}
+
 fn ncpu() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
