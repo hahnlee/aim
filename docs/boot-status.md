@@ -11,11 +11,10 @@ The default [Runtime APEX libc](boot-status/timeline.md#path-lookup)
 is built on macOS. The [CPU count queries](boot-status/timeline.md#cpu-count)
 reduced process CPU per 1,000 calls by 79% for `get_nprocs_conf` and
 75% for `get_nprocs`. Boot times varied.
-One boot from a [matching template](first-boot.md#image-changes-and-existing-data)
-took 2.890 s. Settings, Clock, Contacts, Files and Calendar all rendered.
-The known [Dialer crash](https://github.com/hahnlee/aim/issues/1919)
-recurred. A [GMS unstable abort](https://github.com/hahnlee/aim/issues/3199)
-did not recur in four further fresh-data boots.
+[Read-only image opens](boot-status/timeline.md#file-opens) reuse the
+walk's host stat. Settings, Clock, Contacts, Files and Calendar rendered.
+[Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
+One repeat boot logged [GMS pthread aborts](https://github.com/hahnlee/aim/issues/3200).
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`

@@ -248,6 +248,32 @@ sysfs range. Median boot took 2.454 vs 2.461 s, faster in two pairs.
 The previous runtime returned ENOSYS for the new function and the new
 libc obtained the same count by reading sysfs.
 
+## File opens
+
+Two diagnostic repeat boots of 3dcc9b08f measured the calling thread's
+CPU time inside file syscall dispatch through approximately boot completion.
+Across processes, `openat` used 910–932 ms for about 16,270 calls.
+`newfstatat` used 201–204 ms, `faccessat` 175–182 ms and `readlinkat`
+160–163 ms. These totals include timer overhead and overlapping work.
+Successful opens under /system and /apex together accounted for 323–328 ms.
+
+On the read-only image, regular-file admission and the translation check
+reuse the path walk's original host stat. Writable paths still stat the
+opened fd. In 12 alternating pairs of standalone guests, median process
+CPU per 1,000 open/close cycles on `/system/etc/permissions/platform.xml`
+fell from 9.26 to 8.83 ms, lower in every pair. Each guest ran one
+warm-up and five measured batches. Files under /dev and /data showed
+no consistent improvement.
+
+Four alternating pairs with separate runtime directories and post-boot
+probes measured median boot completion at 2.454 vs 2.490 s. Six more
+pairs alternating the binaries in one directory without probes measured
+2.535 vs 2.494 s, faster in four pairs. The standalone saving does not
+establish a boot speedup. Two of ten measured candidate boots logged GMS
+unstable crashes ([pthread aborts](https://github.com/hahnlee/aim/issues/3200)
+and a [SIGSEGV](https://github.com/hahnlee/aim/issues/659)), versus none
+of ten controls. Causality is unknown.
+
 ## Path lookup
 
 Three diagnostic system scans recorded 2,799–2,811 main-thread `O_PATH`

@@ -155,6 +155,28 @@ fn open_published(path: &Path, guest: &str, cloexec: i32) -> Option<i32> {
     Some(fd)
 }
 
+/// Reuse the host stat only on the immutable image.
+fn translation_stat(
+    known: Option<&libc::stat>,
+    query: impl FnOnce(&mut libc::stat) -> i32,
+) -> Option<FileStat> {
+    let mut buf;
+    let raw = if let Some(st) = known {
+        st
+    } else {
+        // SAFETY: a zeroed stat is a valid output buffer.
+        buf = unsafe { std::mem::zeroed() };
+        if query(&mut buf) != 0 {
+            return None;
+        }
+        &buf
+    };
+    if raw.st_mode & libc::S_IFMT != libc::S_IFREG || raw.st_size < 64 {
+        return None;
+    }
+    Some(FileStat::from_libc(raw))
+}
+
 /// Before the guest opens `host` with Darwin flags `host_flags`: an
 /// original the caches have a translation of, known from its stat and the
 /// index, is opened as the translated file right away. That is one host
@@ -172,21 +194,8 @@ pub(crate) fn open_translated(
     if host_flags & libc::O_ACCMODE != libc::O_RDONLY || host_flags & other != 0 {
         return None;
     }
-    let mut buf;
-    let raw = if let Some(st) = known {
-        st
-    } else {
-        // SAFETY: stat into a local buffer.
-        buf = unsafe { std::mem::zeroed() };
-        if unsafe { libc::stat(host.as_ptr(), &mut buf) } != 0 {
-            return None;
-        }
-        &buf
-    };
-    if raw.st_mode & libc::S_IFMT != libc::S_IFREG || raw.st_size < 64 {
-        return None;
-    }
-    let st = FileStat::from_libc(raw);
+    // SAFETY: host is NUL-terminated and the output buffer is local.
+    let st = translation_stat(known, |buf| unsafe { libc::stat(host.as_ptr(), buf) })?;
     let s = match state(&st) {
         Some(s) => s,
         None => {
@@ -211,15 +220,24 @@ pub(crate) fn open_translated(
 /// Called after the guest opened `host` as `fd` with Darwin flags
 /// `host_flags`. Substitutes the translated file when there is one.
 pub fn on_open(fd: i32, host: &CStr, guest: &str, host_flags: i32) {
+    on_open_known(fd, host, guest, host_flags, None);
+}
+
+/// `known` has the same immutable host identity as in [`open_translated`].
+pub(crate) fn on_open_known(
+    fd: i32,
+    host: &CStr,
+    guest: &str,
+    host_flags: i32,
+    known: Option<&libc::stat>,
+) {
     if host_flags & libc::O_ACCMODE != libc::O_RDONLY || host_flags & libc::O_DIRECTORY != 0 {
         return;
     }
-    let Ok((st, raw)) = FileStat::of_fd(fd) else {
+    // SAFETY: fd is the opened file and the output buffer is local.
+    let Some(st) = translation_stat(known, |buf| unsafe { libc::fstat(fd, buf) }) else {
         return;
     };
-    if raw.st_mode & libc::S_IFMT != libc::S_IFREG || st.size < 64 {
-        return;
-    }
     let s = match state(&st) {
         Some(s) => s,
         None => {
@@ -525,4 +543,31 @@ pub(crate) fn fork_restore(r: &mut crate::sys::fork_state::Reader) {
         (st, s)
     });
     rt().files.lock().unwrap().extend(known);
+}
+
+#[test]
+fn translation_stat_uses_image_identity_or_queries_the_open_file() {
+    // SAFETY: a zeroed stat is a valid output buffer.
+    let mut image: libc::stat = unsafe { std::mem::zeroed() };
+    image.st_mode = libc::S_IFREG | 0o444;
+    image.st_size = 4096;
+    image.st_ino = 123;
+    let key = FileStat::from_libc(&image);
+    assert_eq!(
+        translation_stat(Some(&image), |_| panic!("redundant stat")),
+        Some(key)
+    );
+    assert_eq!(
+        translation_stat(None, |out| {
+            *out = image;
+            0
+        }),
+        Some(key)
+    );
+    assert_eq!(translation_stat(None, |_| -1), None);
+    image.st_size = 63;
+    assert_eq!(translation_stat(Some(&image), |_| unreachable!()), None);
+    image.st_size = 4096;
+    image.st_mode = libc::S_IFDIR;
+    assert_eq!(translation_stat(Some(&image), |_| unreachable!()), None);
 }

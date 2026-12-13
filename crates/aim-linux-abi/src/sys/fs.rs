@@ -516,7 +516,13 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     if flags & O_PATH != 0 {
         fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
     } else {
-        let description = match super::regular_file::adopt(fd, flags) {
+        // Only the immutable image can supply the opened inode's stat from
+        // the walk. Writable mounts must inspect the actual descriptor.
+        let admission = match &image_stat {
+            Some(stat) => super::regular_file::adopt_stat(fd, flags, stat),
+            None => super::regular_file::adopt(fd, flags),
+        };
+        let description = match admission {
             Ok(description) => description,
             Err(error) => {
                 unsafe {
@@ -592,7 +598,7 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         if let Some(description) = description {
             fdtab::insert(fd, Kind::Regular(description));
         }
-        crate::xrt::on_open(fd, &r.host, &r.guest, hflags);
+        crate::xrt::on_open_known(fd, &r.host, &r.guest, hflags, image_stat.as_ref());
     }
     if matches!(r.guest.as_str(), "/dev/random" | "/dev/urandom") {
         super::random::adopt(fd);
