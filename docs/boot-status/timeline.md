@@ -276,6 +276,31 @@ of ten controls. Causality is unknown.
 
 ## Path lookup
 
+A path walk now returns the final host path directly. On writable mounts
+`stat` and `access` can use the last non-link stat from that same walk.
+Nothing about a writable inode is kept for the next call. On the read-only
+image, `access` uses the same volume-checked metadata as `stat`.
+
+In 12 alternating pairs of standalone guests against 918cca2f9, process
+CPU fell in every pair for each operation. Medians in ms per 3,000 calls
+after one warm-up batch and five measured batches per guest were:
+
+| File | stat before | stat after | access(R_OK) before | access(R_OK) after |
+| --- | ---: | ---: | ---: | ---: |
+| `/system/etc/permissions/platform.xml` | 3.26 | 3.08 | 4.48 | 3.01 |
+| Test file under `/dev` | 10.52 | 8.64 | 10.34 | 8.41 |
+| Test executable under `/data/local/tmp` | 19.36 | 17.20 | 19.19 | 17.08 |
+
+Six pairs of repeat boots alternated the host binaries in one directory
+on fresh clones of the same stopped guest after one warm-up per binary.
+Median boot completion was 2.432 vs 2.458 s. Three pairs were faster.
+All twelve verified BPF, odsign and native SystemServer fork. The control
+warm-up logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+A separate candidate boot rendered all five apps with 82 native forks
+and no fallback.
+
+### Canonical paths
+
 Three diagnostic system scans recorded 2,799–2,811 main-thread `O_PATH`
 host opens (17.4 ms in Darwin open per scan). Each of 42 APEX files
 accounted for 50 path opens. During APEX scanning,
