@@ -227,6 +227,20 @@ post-zygote timing also varied. The cache alone cannot explain the gap.
 
 ## Path lookup
 
+Three diagnostic system scans recorded 2,799–2,811 main-thread `O_PATH`
+host opens (17.4 ms in Darwin open per scan). Each of 42 APEX files
+accounted for 50 path opens. During APEX scanning,
+`PackageManagerService.getSystemPackageScanFlags` checks partitions in
+reverse order. Each `containsFile` canonicalizes the same candidate again.
+
+[Path-only descriptors](https://github.com/hahnlee/aim/issues/3193) now
+keep the original inode and skip both translation hooks. Four alternating
+pairs of stopped clones measured median system scan at 149.5 vs 143.5 ms
+and boot completion at 2.581 vs 2.524 s. The control included a 3.353 s
+boot. All four candidates also started Zygote earlier. Median process
+CPU for 1,000 path opens, fd readlinks and closes of a compressed APEX
+fell from 35.99 to 33.78 ms. Android still requests each path.
+
 Kernfs has no fscrypt policy. Directory walks now skip policy probes on
 that mount type. A nested data mount still uses its own policy. In three
 diagnostic boots per build, SystemServer main-thread samples during the
