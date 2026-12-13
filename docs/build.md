@@ -116,7 +116,7 @@ non-cargo stages are declared in code:
 | `derived-image` | `image` and the producer of every built overlay source | `image/overlay.toml` and its checked-in sources | `target/aim/derived.shadow`, attached at `target/aim/derived` |
 | `translation-cache` | `derived-image`, `host/linux-translate` | | the derived image's `translated/` |
 | `userdata/empty` | | | `target/aim/userdata/empty.asif`: the empty data image a new data directory starts as a clone of (`guest-init --userdata`, docs/first-boot.md) |
-| `userdata/template` | `derived-image`; `userdata/empty`, `translation-cache`, `host/guest-init`, `host/linux-run`, `host/aim-display`, `host/aim-binderd` (order only) | | `target/aim/userdata/userdata-<image>-<sku>.asif` and `.sha256`: what a build-time first boot of the derived image writes that a new data directory starts from (docs/first-boot.md) |
+| `userdata/template` | `derived-image`; `userdata/empty`, `translation-cache`, `host/guest-init`, `host/linux-run`, `host/aim-display`, `host/aim-binderd`, `gpu-daemon` (order only) | | `target/aim/userdata/userdata-<image>-<sku>.asif` and `.sha256`: what a build-time first boot of the derived image writes that a new data directory starts from (docs/first-boot.md) |
 
 The default `cargo aim build` builds every node except the HALs' test
 clients (`[package.metadata.vendor-hal] test = ...`), which `cargo aim test
@@ -342,8 +342,10 @@ their keys include the lockfile, with no locally installed JDK probe.
 ## ANGLE
 
 `cargo aim build gpu-daemon` builds the boot renderer and client under
-`target/aim/gpu-daemon` from the pinned ANGLE build. Standard boots use
-that bundle. To run with direct ANGLE and spawned children, use
+`target/aim/gpu-daemon` from the pinned ANGLE build. Standard boots and
+`userdata/template` use that bundle. The isolated `cargo aim template`
+command requires the existing bundle and checks its hash before and after
+first boot. To run with direct ANGLE and spawned children, use
 `cargo aim boot -- --gpu _build/angle-source/out/AimRelease`.
 
 The `angle` node checks that `_build/angle-source` is the pin of

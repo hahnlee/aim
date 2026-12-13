@@ -1674,6 +1674,12 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Epoll> {
     })
 }
 
+pub(super) fn discard_reap_aliases(ep: &Epoll) {
+    for (_, alias) in ep.reaps.lock().unwrap().drain() {
+        alias.discard();
+    }
+}
+
 /// Fork child: kqueues are not inherited. Make each epoll again on its fd
 /// numbers, then re-register the interests (after all kqueues exist, since
 /// an epoll may watch another).

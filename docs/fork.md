@@ -98,8 +98,8 @@ Binder, a Unix socket and the proxy library layout. The daemon owns Metal
 and exits when guest-init closes its control pipe after service teardown.
 
 Direct ANGLE still requires snapshot spawn for XPC. Guest-init selects
-it with `--gpu DIR` instead of `--gpu-daemon DIR`. The userdata template
-uses direct ANGLE. All builds include native fork.
+it with `--gpu DIR` instead of `--gpu-daemon DIR`. Both template builders use the
+GPU daemon. All builds include native fork.
 
 Five repeat boots from a stopped, updated data clone took 2.641, 2.890,
 2.822, 2.804 and 2.720 s to `sys.boot_completed`. Three interleaved boots
@@ -281,6 +281,13 @@ a private-table clone, a second child wakes all four parent threads.
 and sigsuspend across a private-table clone and nine native forks, including
 one with a disarmed POSIX timer. The waiters keep their priority and only
 the final directed signals may interrupt the sleepers.
+
+[Pidfd polling](https://github.com/hahnlee/aim/issues/3166) can pause during
+fork while another thread waits for process exit. Darwin discards kqueues
+at fork. The child releases each copied reap watch reservation before
+its number can be reused, then rebuilds the watch and its epoll aliases.
+`fork_pidfd_poll` distinguishes the parent's exit notification from the
+child's poll and epoll hangups after reap.
 
 A [spawn-only artd run](https://github.com/hahnlee/aim/issues/3137)
 failed while publishing FD 27 with EBADF. A subprocess regression test

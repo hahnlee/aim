@@ -116,7 +116,7 @@ pub fn guest_init(ctx: &Ctx, data: &Path, display: &Path) -> Command {
     command
 }
 
-pub fn guest_init_base(ctx: &Ctx, data: &Path, display: &Path) -> Command {
+fn guest_init_base(ctx: &Ctx, data: &Path, display: &Path) -> Command {
     let mut command = Command::new(ctx.workspace.host_bin("guest-init"));
     command
         .arg("--image")

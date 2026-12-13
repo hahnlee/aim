@@ -1230,6 +1230,48 @@ static void fork_queue_poll(void) {
   puts("ok fork_queue_poll");
 }
 
+// A peer waits for exit while the new child inherits both the pidfd and
+// an epoll interest that must wake only after the parent reaps the target.
+static void fork_pidfd_poll(void) {
+  int go[2];
+  CHECK(!pipe(go), "pidfd barrier");
+  pid_t target = fork();
+  CHECK(target >= 0, "fork target");
+  if (!target) {
+    char c;
+    close(go[1]);
+    _exit(read(go[0], &c, 1) == 1 ? 0 : 1);
+  }
+  close(go[0]);
+  int fd = pidfd_open(target, 0), ep = epoll_create1(0);
+  struct epoll_event ev = {.events = 0, .data.fd = fd};
+  CHECK(fd >= 0 && ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev), "watch reap");
+  pthread_t peer;
+  CHECK(!pthread_create(&peer, NULL, poll_readable, &fd), "pidfd poller");
+  while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+  usleep(20000);
+  pid_t child = fork();
+  CHECK(child >= 0, "fork observer");
+  if (!child) {
+    struct pollfd p = {.fd = fd};
+    CHECK(!poll(&p, 1, 0) && !epoll_wait(ep, &ev, 1, 0), "early reap");
+    CHECK(write(go[1], "x", 1) == 1, "release target");
+    CHECK(poll(&p, 1, 5000) == 1 && p.revents == POLLHUP, "child reap %#x", p.revents);
+    CHECK(epoll_wait(ep, &ev, 1, 5000) == 1 && ev.data.fd == fd &&
+          ev.events == EPOLLHUP, "child epoll reap %#x", ev.events);
+    _exit(0);
+  }
+  close(go[1]);
+  void* result;
+  CHECK(!pthread_join(peer, &result) && !result, "pidfd exit");
+  int status;
+  CHECK(waitpid(target, &status, 0) == target && !status, "reap target");
+  CHECK(waitpid(child, &status, 0) == child && !status, "reap observer");
+  close(fd);
+  close(ep);
+  puts("ok fork_pidfd_poll");
+}
+
 static void fork_pipe_poll(void) {
   int fds[2];
   CHECK(!pipe(fds), "pipe");
@@ -3977,6 +4019,7 @@ int main(int argc, char** argv) {
       {"fork_posix_timer", fork_posix_timer},
       {"fork_socket_poll", fork_socket_poll},
       {"fork_queue_poll", fork_queue_poll},
+      {"fork_pidfd_poll", fork_pidfd_poll},
       {"fork_masked_poll", fork_masked_poll},
       {"fork_pipe_poll", fork_pipe_poll},
       {"fork_inotify_read", fork_inotify_read},

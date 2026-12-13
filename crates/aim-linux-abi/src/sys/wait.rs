@@ -19,7 +19,7 @@
 use super::fdtab::{self, Kind};
 use aim_storage::process_namespace::ProcessIdentity;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::errno::{self, EAGAIN, EBADF, EINVAL, ESRCH};
 
@@ -424,15 +424,19 @@ pub struct PidFd {
     pid: i32,
     process: ProcessIdentity,
     /// Unset only in a fork child until [`after_fork_child`] makes it again.
-    reap: OnceLock<ReapWatch>,
+    reap: Mutex<Option<ReapWatch>>,
 }
 
 impl PidFd {
     // Darwin kqueues are process-local. Reopen by the original identity
     // so a recycled PID cannot silently redirect a shared pidfd.
     pub(super) fn reopen(&self) -> Result<i32, errno::Errno> {
-        let watch = ReapWatch::new(self.pid).map_err(|error| -error as errno::Errno)?;
-        self.reap.get_or_init(|| watch);
+        {
+            let mut reap = self.reap.lock().unwrap();
+            if reap.is_none() {
+                *reap = Some(ReapWatch::new(self.pid).map_err(|error| -error as errno::Errno)?);
+            }
+        }
         self.notice_reap();
         new_pidfd_kqueue(self.pid, !self.reaped()).map_err(|error| -error as errno::Errno)
     }
@@ -444,7 +448,7 @@ impl PidFd {
 
     /// Make the reap watch readable if the process was reaped.
     fn notice_reap(&self) {
-        if let Some(reap) = self.reap.get().filter(|_| self.reaped()) {
+        if let Some(reap) = self.reap.lock().unwrap().as_ref().filter(|_| self.reaped()) {
             apply(
                 reap.0,
                 &[kev(REAPED, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER)],
@@ -468,7 +472,7 @@ impl PidFd {
                 start_seconds: r.u64(),
                 start_microseconds: r.u64(),
             },
-            reap: OnceLock::new(),
+            reap: Mutex::new(None),
         })
     }
 }
@@ -482,6 +486,14 @@ impl PidFd {
 struct ReapWatch(i32);
 
 impl ReapWatch {
+    // Darwin already discarded the kqueue. Release only its reservation,
+    // before the child can reuse the number for another private descriptor.
+    fn discard(self) {
+        fdtab::unhide(self.0);
+        super::fd_visibility::private_closed(self.0);
+        std::mem::forget(self);
+    }
+
     fn new(pid: i32) -> Result<Self, i64> {
         // SAFETY: plain kqueue creation.
         let kq = unsafe { libc::kqueue() };
@@ -609,7 +621,7 @@ pub(super) fn open_pidfd(pid: i32, nonblock: bool) -> i64 {
     let pidfd = Arc::new(PidFd {
         pid,
         process,
-        reap: OnceLock::from(reap),
+        reap: Mutex::new(Some(reap)),
     });
     // A reap since the watch was made, by this process or another.
     pidfd.notice_reap();
@@ -656,7 +668,7 @@ pub(super) fn pidfd_reaped(fd: i32) -> bool {
 /// Pidfd `fd`'s open file, which keeps its reap watch, and the watch's fd.
 pub(super) fn reap_watch(fd: i32) -> Option<(Arc<PidFd>, i32)> {
     let pidfd = pidfd_of(fd)?;
-    let watch = pidfd.reap.get()?.0;
+    let watch = pidfd.reap.lock().unwrap().as_ref()?.0;
     Some((pidfd, watch))
 }
 
@@ -670,6 +682,10 @@ pub(super) struct ReapAlias {
 }
 
 impl ReapAlias {
+    pub(super) fn discard(self) {
+        self.watch.discard();
+    }
+
     /// One for pidfd `fd`; None if `fd` is no pidfd.
     pub(super) fn new(fd: i32) -> Option<Result<Self, errno::Errno>> {
         let (pidfd, watch) = reap_watch(fd)?;
@@ -693,6 +709,20 @@ impl ReapAlias {
     /// Whether `fd` still refers to the pidfd this alias watches.
     pub(super) fn current(&self, fd: i32) -> bool {
         pidfd_of(fd).is_some_and(|p| std::ptr::eq(Arc::as_ptr(&p), self.pidfd.as_ptr()))
+    }
+}
+
+pub(super) fn discard_reap_watches(queues: &[(i32, bool, i32)]) {
+    for &(fd, _, _) in queues {
+        match fdtab::get(fd) {
+            Some(Kind::PidFd(p)) => {
+                if let Some(watch) = p.reap.lock().unwrap().take() {
+                    watch.discard();
+                }
+            }
+            Some(Kind::Epoll(ep)) => super::epoll::discard_reap_aliases(&ep),
+            _ => {}
+        }
     }
 }
 

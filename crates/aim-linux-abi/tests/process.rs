@@ -1139,6 +1139,7 @@ fn native_fork_default() {
         ("fork_posix_timer", 4),
         ("fork_socket_poll", 2),
         ("fork_queue_poll", 2),
+        ("fork_pidfd_poll", 2),
         ("fork_masked_poll", 2),
         ("fork_pipe_poll", 2),
         ("fork_inotify_read", 2),
@@ -1153,6 +1154,7 @@ fn native_fork_default() {
                 && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {case}"))
                 && log.matches("[native-fork] ready pid=").count() == forks
                 && !log.contains("[native-fork] fallback")
+                && !log.contains("pidfd reap watch close:")
                 && !log.contains("[native-fork] failed"),
             "{case}: {log}"
         );
