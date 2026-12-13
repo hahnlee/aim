@@ -351,16 +351,17 @@ impl Driver {
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
     ) -> Result<(), Errno> {
-        self.ioctl_parking(proc, tid, cmd, arg, guest, &mut None)
+        self.ioctl_parking(proc, tid, cmd, arg, guest, &mut None::<fn() -> Resume>)
     }
 
     /// [`Driver::ioctl`] for a caller that must not block in it: a read
-    /// that would wait for work returns `None` instead. `resume` then runs
-    /// once, outside the driver lock and on whichever thread brings the
-    /// work (or an interrupt, or the release), and the caller issues the
-    /// ioctl again with `arg` as it now is: its writes are consumed, as for
-    /// a read restarted after a signal. Reads by parked threads wait
-    /// nowhere, so a host needs no thread per waiting guest thread.
+    /// that would wait calls `make_resume` under the driver lock and returns
+    /// `None`. The factory must not block or reenter the driver.
+    ///
+    /// The callback runs once outside the lock, on the thread that brings
+    /// work, an interrupt or a release. The caller retries with the current
+    /// `arg`, whose writes have already been consumed. The host needs no
+    /// thread per waiting guest thread.
     pub fn ioctl_or_park(
         &self,
         proc: ProcHandle,
@@ -368,15 +369,14 @@ impl Driver {
         cmd: u32,
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
-        resume: Resume,
+        make_resume: impl FnOnce() -> Resume,
     ) -> Option<Result<(), Errno>> {
-        let mut park = Some(resume);
+        let mut park = Some(make_resume);
         let result = self.ioctl_parking(proc, tid, cmd, arg, guest, &mut park);
         park.map(|_| result)
     }
 
-    /// An ioctl that parks its read instead of waiting when `park` holds a
-    /// resume (and takes it).
+    /// A parked read consumes its callback factory instead of waiting.
     fn ioctl_parking(
         &self,
         proc: ProcHandle,
@@ -384,7 +384,7 @@ impl Driver {
         cmd: u32,
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
-        park: &mut Option<Resume>,
+        park: &mut Option<impl FnOnce() -> Resume>,
     ) -> Result<(), Errno> {
         if arg.len() != ioc_size(cmd) {
             return Err(errno::EINVAL);
@@ -495,7 +495,7 @@ impl Driver {
         tid: Tid,
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
-        park: &mut Option<Resume>,
+        park: &mut Option<impl FnOnce() -> Resume>,
     ) -> (MutexGuard<'a, State>, Result<(), Errno>) {
         let mut bwr = WriteRead::decode(arg);
         let mut result = Ok(());
@@ -542,7 +542,7 @@ impl Driver {
         tid: Tid,
         bwr: &mut WriteRead,
         guest: &mut dyn GuestProcess,
-        park: &mut Option<Resume>,
+        park: &mut Option<impl FnOnce() -> Resume>,
     ) -> (MutexGuard<'a, State>, Result<(), Errno>) {
         let start = bwr.read_consumed as usize;
         let capacity = bwr.read_size as usize;
@@ -588,11 +588,11 @@ impl Driver {
                         .waiting_threads
                         .push_back(tid);
                 }
-                if let Some(resume) = park.take() {
+                if let Some(make_resume) = park.take() {
                     // Nothing was read: the retry starts this read over.
                     let t = st.thread(proc, tid).unwrap();
                     t.looper &= !LOOPER_WAITING;
-                    t.parked = Some(resume);
+                    t.parked = Some(make_resume());
                     return (st, Ok(()));
                 }
                 st = wait.wait(st).unwrap_or_else(|e| e.into_inner());

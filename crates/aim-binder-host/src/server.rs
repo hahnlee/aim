@@ -1116,16 +1116,7 @@ impl Call {
     /// case the thread that resumes it sends the answer.
     fn run(mut self) -> Option<Answer> {
         loop {
-            let slot = Arc::new(Mutex::new(Slot::Running));
-            let waker = slot.clone();
-            let resume = Box::new(move || {
-                let parked = std::mem::replace(&mut *waker.lock().unwrap(), Slot::Woken);
-                if let Slot::Parked(call) = parked
-                    && let Some(answer) = call.run()
-                {
-                    answer.deliver();
-                }
-            });
+            let mut slot = None;
             let handle = self.file.handle;
             let outcome = self.driver.ioctl_or_park(
                 handle,
@@ -1133,11 +1124,23 @@ impl Call {
                 self.cmd,
                 &mut self.arg,
                 &mut self.guest,
-                resume,
+                || {
+                    let waker = Arc::new(Mutex::new(Slot::Running));
+                    slot = Some(waker.clone());
+                    Box::new(move || {
+                        let parked = std::mem::replace(&mut *waker.lock().unwrap(), Slot::Woken);
+                        if let Slot::Parked(call) = parked
+                            && let Some(answer) = call.run()
+                        {
+                            answer.deliver();
+                        }
+                    })
+                },
             );
             match outcome {
                 Some(result) => return Some(self.finish(result)),
                 None => {
+                    let slot = slot.unwrap();
                     let mut slot = slot.lock().unwrap();
                     if !matches!(*slot, Slot::Woken) {
                         *slot = Slot::Parked(Box::new(self));
@@ -2166,7 +2169,7 @@ mod close_flush_tests {
                 BINDER_WRITE_READ,
                 &mut arg,
                 &mut Memory,
-                Box::new(move || {
+                || Box::new(move || {
                     sent.send(()).unwrap();
                 })
             ),

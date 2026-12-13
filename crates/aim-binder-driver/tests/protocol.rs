@@ -323,7 +323,7 @@ fn parked_reads_resume_on_work_interrupts_and_release() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         None
     );
     assert_eq!(resumed.load(Ordering::SeqCst), 0);
@@ -334,7 +334,12 @@ fn parked_reads_resume_on_work_interrupts_and_release() {
         Commands::new().transaction(0, 5, TF_ONE_WAY, &Parcel::new()),
     );
     assert_eq!(resumed.load(Ordering::SeqCst), 1);
-    q.ioctl(Q_PID, BINDER_WRITE_READ, &mut arg).unwrap();
+    assert_eq!(
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, || panic!(
+            "ready read parked"
+        )),
+        Some(Ok(()))
+    );
     let bwr = WriteRead::decode(&arg);
     let returns = parse_returns(&read[..bwr.read_consumed as usize]);
     assert_eq!(names(&returns), ["BR_NOOP", "BR_TRANSACTION"]);
@@ -352,20 +357,20 @@ fn parked_reads_resume_on_work_interrupts_and_release() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         None
     );
     assert_eq!(WriteRead::decode(&arg).write_consumed, free.len() as u64);
     driver.interrupt(q.handle, Q_PID);
     assert_eq!(resumed.load(Ordering::SeqCst), 2);
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         Some(Err(errno::EINTR))
     );
 
     // Release resumes it, and the retry finds the file gone.
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         None
     );
     q.release();
@@ -1058,7 +1063,7 @@ fn flush_returns_parked_loopers_without_releasing_or_dropping_commands() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback),
         None
     );
     assert_eq!(resumed.load(Ordering::SeqCst), 0);
@@ -1079,7 +1084,7 @@ fn flush_returns_parked_loopers_without_releasing_or_dropping_commands() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback),
         None
     );
     let mut payload = Parcel::new();

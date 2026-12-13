@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [shared socket retirement state](boot-status/logging.md#socket-retirement-and-systemserver),
-median repeat boot was 2.217 s vs 2.266 s on abb5dc650, faster in seven
-of eight pairs. All 16 stopped-image clones passed BPF and odsign,
-forked SystemServer natively and detached normally. Other zygote children
-used [spawn fallback](https://github.com/hahnlee/aim/issues/3175) twice
-on the new build and once on the baseline.
+With [lazy Binder resume allocation](binder-driver.md), median repeat
+boot was 2.247 s vs 2.278 s on 1e098e308. Only four of eight pairs were
+faster. All 16 clones passed BPF and odsign, forked SystemServer natively
+and detached normally. Other zygote children used [spawn
+fallback](https://github.com/hahnlee/aim/issues/3175) twice on the
+baseline. One candidate logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

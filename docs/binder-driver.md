@@ -134,10 +134,19 @@ runs it alone. The `client` module is what the syscall layer calls
   pairs, decoding a two-segment request with eight reserved descriptors
   and a one-write reply took a median 140 ns per pair of messages, down
   from 162.5 ns. This excludes Mach transport and driver execution.
-  Parked reads defer buffer allocation until work arrives. The server
-  moves the completed buffer into its reply. In 12 alternating pairs of
-  20,000 calls through the daemon (`tests/latency.rs`), the median p50
-  fell from 11.40 to 11.17 µs and p90 from 16.00 to 15.29 µs.
+  The driver requests a resume callback only when a read parks. The
+  host then allocates the slot that handles a wake racing with the
+  return from the driver. The read buffer is allocated when work arrives
+  and moved into the reply. In 12 alternating pairs of 20,000 calls
+  through the daemon (`tests/latency.rs`) against 1e098e308, median p50
+  fell from 11.25 to 11.10 µs and worker CPU per call from 7.88 to
+  7.74 µs. Latency improved in nine pairs and CPU in seven.
+  In four separate diagnostic boot pairs, the first 24,000 worker
+  requests took a median 177.8 vs 179.1 ms of worker CPU (lower in
+  three pairs). About 31% of attempts including retries parked. In
+  eight uninstrumented pairs, median worker CPU over the first 3.45 s
+  rose from 442.6 to 451.3 ms, with four pairs lower. This window
+  includes a variable amount of post-boot work.
 - **Hand-offs.** A daemon thread sends the answers it produced when it is
   done with a request, one of them in the same `mach_msg` that waits for
   its next request, so the thread it wakes can take this CPU as this one
