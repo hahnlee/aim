@@ -8,10 +8,11 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-13
 
 The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
-is built on macOS. Reusing [mapped file identity](boot-status/timeline.md#mapped-file-identity)
-cut standalone maps CPU by 21.5% with 1,024 file mappings. Median repeat
-boot time was 2.480 vs 2.488 s, with three of six pairs faster.
-Settings, Clock, Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
+is built on macOS. With [Mach socket retirement](boot-status/timeline.md#socket-retirement-and-systemserver)
+and the memory and synchronization changes, median repeat boot took
+2.378 vs 2.399 s. The PM-to-AMS interval fell in all four pairs.
+In an earlier app check, Settings, Clock, Contacts, Files and Calendar
+rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).

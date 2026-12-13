@@ -584,7 +584,15 @@ impl Server {
                 serve_regular_control(&req, &mut buf);
                 continue;
             }
-            let result = if req.local == self.service && req.id == wire::SOCKET_SCM_CHANNEL {
+            let result = if req.local == self.service && req.id == wire::DRAIN_SOCKET_SCM {
+                if !req.ports.is_empty() || !req.data.is_empty() {
+                    Err(wire::EPROTO)
+                } else {
+                    crate::socket_scm::try_drain()
+                        .map(|done| (Vec::new(), vec![u8::from(done)]))
+                        .map_err(socket_scm_errno)
+                }
+            } else if req.local == self.service && req.id == wire::SOCKET_SCM_CHANNEL {
                 if !req.ports.is_empty() || !req.data.is_empty() {
                     Err(wire::EPROTO)
                 } else {

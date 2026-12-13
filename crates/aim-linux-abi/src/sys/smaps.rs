@@ -162,7 +162,6 @@ type PageBuffer = [libc::c_char; CHUNK_PAGES];
 /// The resident pages of `[start, end)` of this process that `mincore`
 /// finds referenced (by this process or another).
 fn referenced(mut start: u64, end: u64, resident: u64, scratch: &mut PageBuffer) -> u64 {
-    let flags = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
     let mut count = 0;
     // account caps Referenced at the resident count from the VM walk.
     // Sparse reservations often reach that bound in the first chunk.
@@ -172,10 +171,7 @@ fn referenced(mut start: u64, end: u64, resident: u64, scratch: &mut PageBuffer)
         if unsafe { libc::mincore(start as *const _, len as usize, scratch.as_mut_ptr()) } != 0 {
             return 0;
         }
-        count += scratch[..(len / PAGE) as usize]
-            .iter()
-            .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & flags != 0)
-            .count() as u64;
+        count += count_referenced(&scratch[..(len / PAGE) as usize]);
         start += len;
     }
     count
@@ -191,9 +187,74 @@ fn kind(v: &Vma) -> Kind {
     }
 }
 
-fn stats(v: &Vma, scratch: &mut PageBuffer) -> Stats {
+fn count_referenced(pages: &[libc::c_char]) -> u64 {
+    let flags = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
+    pages
+        .iter()
+        .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & flags != 0)
+        .count() as u64
+}
+
+/// Query adjacent small resident mappings together. Split the page flags
+/// at the original VMA boundaries before applying each resident limit.
+fn mapping_stats(mut vmas: &[Vma]) -> Vec<Stats> {
+    let mut scratch = [0; CHUNK_PAGES];
+    let mut all = Vec::with_capacity(vmas.len());
+    while let Some((v, rest)) = vmas.split_first() {
+        let r = &v.region;
+        let mut end = r.end;
+        let mut n = 1;
+        if r.usage.resident != 0 {
+            for next in rest {
+                let next = &next.region;
+                if next.start != end
+                    || next.usage.resident == 0
+                    || next.end - r.start > CHUNK_PAGES as u64 * PAGE
+                {
+                    break;
+                }
+                end = next.end;
+                n += 1;
+            }
+        }
+        // A mapping may have disappeared since the walk. On failure
+        // retry individually so its neighbours still get their counts.
+        // SAFETY: the contiguous group fits in scratch, one byte per page.
+        if n > 1
+            && unsafe {
+                libc::mincore(
+                    r.start as *const _,
+                    (end - r.start) as usize,
+                    scratch.as_mut_ptr(),
+                )
+            } == 0
+        {
+            for part in &vmas[..n] {
+                let lo = ((part.region.start - r.start) / PAGE) as usize;
+                let hi = ((part.region.end - r.start) / PAGE) as usize;
+                all.push(stats(part, count_referenced(&scratch[lo..hi])));
+            }
+        } else {
+            for part in &vmas[..n] {
+                let region = &part.region;
+                all.push(stats(
+                    part,
+                    referenced(
+                        region.start,
+                        region.end,
+                        region.usage.resident,
+                        &mut scratch,
+                    ),
+                ));
+            }
+        }
+        vmas = &vmas[n..];
+    }
+    all
+}
+
+fn stats(v: &Vma, referenced: u64) -> Stats {
     let u = &v.region.usage;
-    let referenced = referenced(v.region.start, v.region.end, u.resident, scratch);
     account(
         u,
         kind(v),
@@ -275,8 +336,7 @@ fn put_vm_flags(out: &mut String, v: &Vma) {
 /// This process's `smaps`, or with `rollup` its `smaps_rollup`.
 pub(super) fn smaps(rollup: bool) -> String {
     let vmas = procfs::vmas();
-    let mut scratch = [0; CHUNK_PAGES];
-    let all: Vec<Stats> = vmas.iter().map(|v| stats(v, &mut scratch)).collect();
+    let all = mapping_stats(&vmas);
     if rollup {
         let lo = vmas.first().map_or(0, |v| v.region.start);
         let hi = vmas.last().map_or(0, |v| v.region.end);
@@ -608,6 +668,16 @@ mod tests {
             .iter()
             .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & flags != 0)
             .count() as u64;
+        // Split a live range into two adjacent mappings with different
+        // reference counts. Compare the batch with independent queries.
+        let pair = [
+            vma(end - 4 * PAGE, 2, 3, false, "", usage(SM_PRIVATE, 1, 1, 0)),
+            vma(end - 2 * PAGE, 2, 3, false, "", usage(SM_PRIVATE, 1, 1, 0)),
+        ];
+        let batch = mapping_stats(&pair);
+        for (v, actual) in pair.iter().zip(batch) {
+            assert_eq!(actual, mapping_stats(std::slice::from_ref(v))[0]);
+        }
         for resident in [1, 32, 33, pages as u64] {
             assert_eq!(
                 referenced(start, end, resident, &mut scratch).min(resident),

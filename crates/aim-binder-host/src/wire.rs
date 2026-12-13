@@ -27,6 +27,7 @@ pub const REJECT_DELIVERY: i32 = 0x6264_000b;
 pub const INTERRUPT: i32 = 0x6264_0006;
 pub const FILES: i32 = 0x6264_0007;
 pub const FILE_CLASS: i32 = 0x6264_0009;
+pub const DRAIN_SOCKET_SCM: i32 = 0x6264_0014;
 pub const SOCKET_SCM_CHANNEL: i32 = 0x6264_0011;
 pub const CREATE_REGULAR_SCM: i32 = 0x6264_000c;
 pub const RESOLVE_REGULAR_SCM: i32 = 0x6264_000d;

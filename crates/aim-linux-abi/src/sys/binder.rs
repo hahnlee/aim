@@ -103,6 +103,13 @@ pub(super) fn reconnect_child() -> Result<(), i32> {
     Ok(())
 }
 
+pub(super) fn try_drain_sockets(buf: &mut aim_binder_host::mach::Buffer) -> Result<bool, i32> {
+    let Ok(client) = CLIENT.try_lock() else {
+        return Ok(false);
+    };
+    client.as_ref().ok_or(ENODEV)?.try_drain_sockets(buf)
+}
+
 pub(super) fn socket_carriers_configured() -> bool {
     CLIENT.lock().unwrap().is_some()
 }
