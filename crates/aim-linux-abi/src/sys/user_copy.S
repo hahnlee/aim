@@ -4,6 +4,21 @@
 .p2align 2
 .globl _aim_user_copy
 _aim_user_copy:
+    // Naturally aligned pairs never straddle a page. On fault retry
+    // the failing instruction with the remaining byte count intact.
+    cmp x2, #16
+    b.lo Lcopy_tail
+    orr x3, x0, x1
+    tst x3, #15
+    b.ne Lcopy_tail
+Lcopy_load16:
+    ldp x3, x4, [x0], #16
+Lcopy_store16:
+    stp x3, x4, [x1], #16
+    sub x2, x2, #16
+    cmp x2, #16
+    b.hs Lcopy_load16
+Lcopy_tail:
     cbz x2, Lcopy_done
     cmp x2, #8
     b.lo Lcopy_byte
@@ -14,7 +29,7 @@ Lcopy_store8:
     add x0, x0, #8
     add x1, x1, #8
     sub x2, x2, #8
-    b _aim_user_copy
+    b Lcopy_tail
 Lcopy_byte:
 Lcopy_load1:
     ldrb w3, [x0]
@@ -23,7 +38,7 @@ Lcopy_store1:
     add x0, x0, #1
     add x1, x1, #1
     sub x2, x2, #1
-    b _aim_user_copy
+    b Lcopy_tail
 Lcopy_done:
     mov x0, #0
     mov x1, #0
@@ -62,6 +77,8 @@ Luser_fault:
 .p2align 3
 .globl _aim_user_copy_ex_table
 _aim_user_copy_ex_table:
+    .quad Lcopy_load16, Lcopy_load16, Lcopy_fault
+    .quad Lcopy_store16, Lcopy_store16, Lcopy_fault
     .quad Lcopy_load8, _aim_user_copy, Lcopy_fault
     .quad Lcopy_store8, _aim_user_copy, Lcopy_fault
     .quad Lcopy_load1, _aim_user_copy, Lcopy_fault
