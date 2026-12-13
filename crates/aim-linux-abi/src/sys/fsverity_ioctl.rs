@@ -261,18 +261,27 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         super::super::binder::init(&service).unwrap();
-        let fd = super::super::fs::openat([
-            crate::vfs::LINUX_AT_FDCWD as u64,
-            name.as_ptr() as u64,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        assert!(fd >= 0);
-        let store = super::super::regular_file::configured_store()
-            .unwrap()
-            .unwrap();
+        let pending = root.join("run/data-pending");
+        std::fs::write(&pending, []).unwrap();
+        crate::start_verity_runtime().unwrap();
+        assert!(crate::verity_client().is_none());
+        assert!(
+            super::super::regular_file::configured_store()
+                .unwrap()
+                .is_none()
+        );
+        assert!(!super::super::fscrypt::locking().unwrap());
+        assert_eq!(
+            crate::vfs::lookup("/data/native-enable-issuer").1,
+            crate::vfs::Area::Image
+        );
+        let store = std::sync::Arc::new(
+            aim_storage::fsverity::Store::new(
+                &root.join("fs-verity").canonicalize().unwrap(),
+                &root.join("run/fs-verity-leases"),
+            )
+            .unwrap(),
+        );
         let running = aim_storage::verity_control::RunningServer::start_with_store(
             &root.join("run/verity-control"),
             std::time::Duration::from_secs(2),
@@ -285,7 +294,21 @@ mod tests {
         }
         .write(&root.join("run/verity-control-owner"))
         .unwrap();
-        crate::start_verity_runtime().unwrap();
+        std::fs::remove_file(pending).unwrap();
+        assert!(
+            super::super::regular_file::configured_store()
+                .unwrap()
+                .is_some()
+        );
+        let fd = super::super::fs::openat([
+            crate::vfs::LINUX_AT_FDCWD as u64,
+            name.as_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        assert!(fd >= 0);
         let ioctl_only = super::super::fs::openat([
             crate::vfs::LINUX_AT_FDCWD as u64,
             name.as_ptr() as u64,
@@ -427,6 +450,15 @@ mod tests {
         let runtime = crate::VERITY_RUNTIME.lock().unwrap().take().unwrap();
         runtime.shutdown().unwrap();
         running.shutdown().unwrap();
+        let owner = aim_storage::fscrypt::Owner::locate(&root.join("run"))
+            .unwrap()
+            .unwrap();
+        let dir = root.join("data/encrypted");
+        std::fs::create_dir(&dir).unwrap();
+        owner
+            .set_policy(&dir, &[0, 1, 4, 0, 1, 1, 1, 1, 1, 1, 1, 1])
+            .unwrap();
+        assert!(super::super::fscrypt::locking().unwrap());
         println!("NATIVE_ENABLE_ISSUER_EXECUTED");
     }
     #[test]

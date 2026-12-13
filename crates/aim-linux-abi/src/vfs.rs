@@ -1598,6 +1598,23 @@ pub fn runtime_dir() -> Option<&'static Path> {
     VFS.get()?.runtime.as_deref()
 }
 
+/// One-way publication by guest-init. A process started before mount_all
+/// must not cache missing storage owners or expose the host mount point.
+pub(crate) fn data_pending() -> bool {
+    static READY: OnceLock<()> = OnceLock::new();
+    if READY.get().is_some() {
+        return false;
+    }
+    let Some(runtime) = runtime_dir() else {
+        return false;
+    };
+    if runtime.join("data-pending").try_exists().unwrap_or(true) {
+        return true;
+    }
+    let _ = READY.set(());
+    false
+}
+
 /// A new file of the layer's own with no name, its descriptor: made as
 /// `<prefix>.XXXXXX` and removed at once, in `<runtime>/scratch` (which
 /// nothing else fills, so a name is found and removed quickly), or in
@@ -2063,7 +2080,11 @@ fn holder<'a, 'p>(mounts: &'a MountsRead<'_>, guest: &'p str) -> Option<(&'a Mou
         }
         groups
     });
-    groups.get(top(guest))?.iter().find_map(|&index| {
+    let component = top(guest);
+    if matches!(component, "data" | "metadata" | "cache") && data_pending() {
+        return None;
+    }
+    groups.get(component)?.iter().find_map(|&index| {
         let mount = &mounts[index];
         Some((mount, below(&mount.guest, guest)?))
     })

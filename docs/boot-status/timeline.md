@@ -8,25 +8,31 @@ The `prepare` lane of [boot-trace](https://github.com/hahnlee/aim/issues/3081)
 records consecutive intervals from guest-init entry through runtime layout,
 properties, APEX and script loading, and owner startup. The renderer
 handshake needs only its own bundle and socket. It runs during data attach.
-The verity store and package boot still require the mount.
+Early init runs alongside the attach through the first `mount_all`.
+The [mount](../storage.md) publishes fscrypt and verity before the
+persistent paths become visible.
 
-Three pairs of headless boots from clones of one stopped image alternated
-the old and new guest-init on the same signed runner (2026-12-13).
-The renderer was ready before attach finished in all three new boots.
-The median interval from attach completion to logd readiness fell from
-32.5 to 17.8 ms. The handshake took 9.9 ms. Median boot completion fell
-from 2.861 to 2.783 s, with two faster pairs and one slower. Attach and
-post-zygote variation account for much of the difference. All six boots
-verified odsign and BPF, used native fork for all 529 children and
-presented frames on all 24 launches.
+Three alternating pairs of GPU boots from clones of one stopped image
+(2026-12-13, one warmup per runtime) compared the previous build with
+[overlapping early init](https://github.com/hahnlee/aim/issues/3066).
+Median attach completion moved from 337 to 361 ms, but init waited
+50 ms instead of 180 ms. Early mount finished at 377 instead of 489 ms
+and zygote started at 1.057 instead of 1.123 s. Boot completion moved
+from 2.810, 2.732 and 2.763 s to 2.700, 2.698 and 2.694 s respectively.
+All six boots verified odsign and BPF and presented frames on all 24
+launches. One [secondary fork](https://github.com/hahnlee/aim/issues/3175)
+used spawn on the third new boot.
 
-Median new-build times were 334 ms for attach completion, 1.116 s for
-zygote service start and another 1.668 s to boot completion. Within the
-last interval the event log measured 265 ms for preload, 228 ms for
-PackageManager, 361 ms from package readiness to ActivityManager readiness
-and 242 ms from there to screen enablement. Use differences between event
-timestamps because [the clock origin](https://github.com/hahnlee/aim/issues/3173)
-is the Mac's boot.
+After zygote the median was 1.637 s. The event log measured 284 ms for
+preload, 148 ms from system to data package scan, 361 ms from package
+readiness to ActivityManager readiness and 244 ms from there to screen
+enablement. Use differences between event timestamps because
+[the clock origin](https://github.com/hahnlee/aim/issues/3173) is the Mac's boot.
+
+In a separate diagnostic boot, the SystemServer main thread logged
+234 ms between `StartPackageManagerService` and `DexUseManagerLocal`.
+PackageManager reported 151 ms for the [system scan](https://github.com/hahnlee/aim/issues/3176)
+(283 packages, cached counter 286) and 1 ms for three data packages.
 
 ## Boot timeline (2026-09-30)
 
@@ -46,8 +52,7 @@ image's attach and mount, every wait of init's queue with its length,
 and every property a service sets, since guest-init started (also
 `ro.boottime.*`'s epoch). The data image attaches on a thread while the
 boot prepares its runtime directory, property areas, APEX list and init's
-scripts; the verity store and the native services wait for it before
-init's first action (docs/storage.md). Six alternating disposable
+scripts and starts early services. Six alternating disposable
 app-host boots (host load 17-45, 2026-11-11): the attach ends at
 0.31-0.52 s and the boot is prepared at 0.35-0.57 s, against 0.55-0.73 s
 when the preparation waited for the attach first; second boots reached

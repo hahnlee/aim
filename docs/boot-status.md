@@ -26,9 +26,10 @@ use the [GPU daemon](../tools/gpu-study/README.md). Direct Metal still
 needs spawn. [Pidfd waits](https://github.com/hahnlee/aim/issues/3166)
 no longer force artd to spawn during first-boot dexopt.
 Two isolated template builds and three boots from their output recorded
-522 native forks without fallback. With [GPU startup during data attach](boot-status/timeline.md#renderer-startup),
-three boots from stopped clones reached `sys.boot_completed` in 2.757–2.814 s
-(median 2.783 s). All 265 forks were native and 12 launches presented frames.
+522 native forks without fallback. With [early init during DATA attach](boot-status/timeline.md#renderer-startup),
+three stopped clones reached `sys.boot_completed` in 2.694–2.700 s
+(median 2.698 s). All 12 launches presented frames. Of 264 children,
+263 used native fork and [one used spawn](https://github.com/hahnlee/aim/issues/3175).
 [Post-OTA data](https://github.com/hahnlee/aim/issues/3158) can trigger additional dexopt work.
 [Child waits](https://github.com/hahnlee/aim/issues/3167) can pause for
 fork. A missing peer acknowledgement still triggers spawn.
