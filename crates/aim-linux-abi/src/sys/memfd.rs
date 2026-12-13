@@ -189,14 +189,8 @@ pub(super) fn reclaim() {
             if let Some((base, size)) = f.anon {
                 // Seal checks in another process must not identify a later
                 // allocation at this address as an alias of this memfd.
-                if !set_attr(
-                    None,
-                    f.viewer.as_deref(),
-                    &format!("{VIEW_ATTR}{}", std::process::id()),
-                    "",
-                ) && errno::last() != errno::ENOENT
-                {
-                    crate::diag!("memfd viewer retirement failed: errno={}", errno::last());
+                if let Err(error) = retire_viewer(f) {
+                    crate::diag!("memfd viewer retirement failed: errno={error}");
                     return true;
                 }
                 // Each other process's mappings retain their own VM reference.
@@ -1316,10 +1310,53 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
     Some(n as i64)
 }
 
-/// Whether a memfd's contents moved to this process's memory (mapped
-/// executable), which an exec in place would lose.
-pub fn has_exec_copies() -> bool {
-    with(|m| m.values().any(|f| f.anon.is_some()))
+fn retire_viewer(f: &Memfd) -> Result<(), errno::Errno> {
+    if set_attr(
+        None,
+        f.viewer.as_deref(),
+        &format!("{VIEW_ATTR}{}", std::process::id()),
+        "",
+    ) {
+        return Ok(());
+    }
+    match errno::last() {
+        errno::ENOENT => Ok(()),
+        error => Err(error),
+    }
+}
+
+/// A converted memfd with only mappings dies with the old image. A live
+/// descriptor (including a private pin), or a shared table that can gain
+/// one before exec, still requires a fresh host process.
+pub fn needs_host_exec() -> bool {
+    with(|m| {
+        m.values().any(|f| {
+            f.anon.is_some()
+                && (!f.orphaned
+                    || super::shared_files::active()
+                    || f.viewer
+                        .as_ref()
+                        .is_none_or(|path| path.as_os_str().is_empty()))
+        })
+    })
+}
+
+/// The arena teardown already unmapped every view and anonymous backing.
+/// Retire their identities before the loader can reuse any address.
+pub(super) fn exec_reset() -> Result<(), errno::Errno> {
+    with(|m| {
+        for f in m.values_mut() {
+            if f.anon.is_some() {
+                if !f.orphaned {
+                    return Err(errno::EBUSY);
+                }
+                retire_viewer(f)?;
+            }
+            f.views.clear();
+        }
+        m.retain(|_, f| !f.orphaned);
+        Ok(())
+    })
 }
 
 /// Fork: the memfds this process knows, with their executable-mode
@@ -1597,8 +1634,10 @@ mod tests {
         let foreign = unsafe { libc::dup(fd) };
         assert!(foreign >= 0);
         close(fd);
+        assert!(!needs_host_exec());
         unsafe { (view as *mut u8).write(91) };
         adopt(foreign);
+        assert!(needs_host_exec());
         assert!(!with(|m| m[&k].orphaned));
         // A received descriptor is adopted and published by its owner. A raw
         // host dup must not depend on visibility left by another test's fd.
@@ -1607,6 +1646,7 @@ mod tests {
         fdtab::publish_guest(foreign).unwrap();
         let pin = fdtab::pin_guest(foreign).unwrap();
         close(foreign);
+        assert!(needs_host_exec());
         unmap(view as u64, PAGE);
         assert!(with(|m| m.contains_key(&k)));
         let mut byte = 0u8;
@@ -1622,6 +1662,7 @@ mod tests {
         );
         assert_eq!(byte, 91);
         drop(pin);
+        assert!(!needs_host_exec());
         assert!(!with(|m| m.contains_key(&k)));
     }
 

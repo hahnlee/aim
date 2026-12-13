@@ -625,6 +625,26 @@ fn memfd() {
     check("t_memfd", &[]);
 }
 
+#[test]
+fn memfd_exec_with_and_without_a_live_descriptor() {
+    let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
+        aim_paths::skip("the pinned NDK or the extracted image is missing");
+        return;
+    };
+    let guest = Guest::new(&image, "memfd_exec");
+    let program = guest.build(&clang, "t_memfd");
+    for (mode, stage) in [
+        ("--closed", "stage=in-place.close-on-exec"),
+        ("--open", "stage=relaunch.host-exec"),
+    ] {
+        let (ok, out) = guest.run(&["--trace", &program, mode]);
+        assert!(
+            ok && out.contains("PASS") && out.contains(stage),
+            "{mode}: {out}"
+        );
+    }
+}
+
 /// vm.memfd_noexec at each scope, as init would write it.
 #[test]
 fn memfd_noexec() {

@@ -381,7 +381,7 @@ fn in_place(
     if !context::is_live(ctx)
         || !super::thread::alone()
         || crate::hostcall::used()
-        || super::memfd::has_exec_copies()
+        || super::memfd::needs_host_exec()
         || super::ptimer::any()
     {
         return None;
@@ -414,7 +414,10 @@ fn in_place(
     super::fdtab::adopt_plain();
     super::binder::exec_reset();
     let mem_epoch = super::proc_mem::exec_reset();
-    super::mem::exec_reset();
+    if let Err(error) = super::mem::exec_reset() {
+        crate::diag!("[linux-abi] exec memory reset: errno {error}");
+        super::signal::die(SIGSEGV)
+    }
     crate::diag::exec_reset();
     crate::patch::exec_reset();
     super::signal::exec_reset();

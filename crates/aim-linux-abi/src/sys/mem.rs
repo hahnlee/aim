@@ -776,7 +776,7 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
 
 /// execve in place: the old image's memory goes, the whole guest range,
 /// with what is recorded about it; the heap window is reserved again.
-pub fn exec_reset() {
+pub fn exec_reset() -> Result<(), crate::errno::Errno> {
     let _epoch = super::verity_pager::mutation();
     let _mapping = super::memfd::mapping_change();
     super::vma_names::exec_reset();
@@ -792,11 +792,11 @@ pub fn exec_reset() {
     super::fuse_cache::forget(arena::LO, arena::HI - arena::LO);
     // SAFETY: nothing of the old image is used from here on.
     unsafe { mach_vm_deallocate(task(), arena::LO, arena::HI - arena::LO) };
-    // Executable memfds force a fresh process at exec; only file views remain.
-    super::memfd::unmapped(arena::LO, arena::HI - arena::LO);
+    super::memfd::exec_reset()?;
     window::init();
     copies::forget(arena::LO, arena::HI);
     DEFERRED_UNMAPS.with(|d| d.borrow_mut().clear());
+    Ok(())
 }
 
 /// Record that `[base, base+len)` maps (or holds a copy of) `fd` from
