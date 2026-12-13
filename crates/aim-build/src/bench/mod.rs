@@ -92,7 +92,7 @@ pub fn run(ctx: &Ctx, options: &Options) -> Result<ExitCode, String> {
     meta.insert(
         "method".into(),
         json!({
-            "boot": "guest-init --run --gpu ANGLE --display aim-display (1080x1920), debug.sf.nobootanimation, fresh data image per run",
+            "boot": "guest-init --run --gpu-daemon ANGLE --display aim-display (1080x1920), debug.sf.nobootanimation, fresh data image per run",
             "repeat": REPEAT,
             "settle_s": SETTLE.as_secs_f64(),
         }),

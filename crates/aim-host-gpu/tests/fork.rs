@@ -1,14 +1,7 @@
-//! Zygote's pattern on the host: load the driver and get the display, then
-//! fork, and compile and draw in the child (`docs/gles-driver.md`,
-//! "Displays and fork"). A guest fork is a freshly spawned process that
-//! takes over the module's state ([`fork_state`]), as the syscall layer's
-//! fork does; this test spawns itself the same way. The child compiles a
-//! shader unique to the run, so Metal's shader cache cannot stand in for
-//! the compiler service. Skipped when the ANGLE build is absent.
-//!
-//! (A Darwin `fork()` child cannot do this: launchd refuses its lookup of
-//! `MTLCompilerService`, and linking fails with "Unable to reach
-//! MTLCompilerService".)
+//! Compile a unique shader and check a rendered pixel after guest fork.
+//! The daemon proxy supports Darwin fork. With direct ANGLE the test
+//! spawns a new process with the parent's display recipes, since a Darwin
+//! fork child cannot reach MTLCompilerService directly.
 
 use std::ffi::CStr;
 
@@ -42,6 +35,64 @@ fn initialize(dpy: u64) -> bool {
             &mut minor as *mut _ as u64,
         ],
     ) == 1
+}
+
+// Queue five 1 MiB stripes without an intervening query. The proxy must
+// finish reading the first four before recycling their upload space.
+fn texture_stripes() {
+    let mut texture = 0u32;
+    let mut framebuffer = 0u32;
+    x(c"glGenTextures", &[1, (&raw mut texture) as u64]);
+    x(c"glBindTexture", &[0xde1, texture as u64]);
+    x(c"glTexStorage2D", &[0xde1, 1, 0x8058, 1024, 1280]);
+    let mut pixels = vec![0u32; 1024 * 256];
+    for stripe in 0..5 {
+        pixels.fill(0xff00_0010 + stripe);
+        x(
+            c"glTexSubImage2D",
+            &[
+                0xde1,
+                0,
+                0,
+                stripe as u64 * 256,
+                1024,
+                256,
+                0x1908,
+                0x1401,
+                pixels.as_ptr() as u64,
+            ],
+        );
+    }
+    pixels.fill(0);
+    x(c"glGenFramebuffers", &[1, (&raw mut framebuffer) as u64]);
+    x(c"glBindFramebuffer", &[0x8d40, framebuffer as u64]);
+    x(
+        c"glFramebufferTexture2D",
+        &[0x8d40, 0x8ce0, 0xde1, texture as u64, 0],
+    );
+    for stripe in 0..5 {
+        let mut pixel = 0u32;
+        x(
+            c"glReadPixels",
+            &[
+                1023,
+                stripe as u64 * 256 + 255,
+                1,
+                1,
+                0x1908,
+                0x1401,
+                (&raw mut pixel) as u64,
+            ],
+        );
+        assert_eq!(pixel, 0xff00_0010 + stripe);
+    }
+    x(c"glBindFramebuffer", &[0x8d40, 0]);
+    x(
+        c"glDeleteFramebuffers",
+        &[1, (&raw const framebuffer) as u64],
+    );
+    x(c"glDeleteTextures", &[1, (&raw const texture) as u64]);
+    assert_eq!(x(c"glGetError", &[]), 0);
 }
 
 /// Draw a green triangle over red with a compiled program (which needs
@@ -142,6 +193,7 @@ fn draw(dpy: u64, initialized: bool) -> Result<(), String> {
         c"glReadPixels",
         &[8, 8, 1, 1, 0x1908, 0x1401, &mut pixel as *mut _ as u64],
     );
+    texture_stripes();
     x(c"eglMakeCurrent", &[dpy, 0, 0, 0]);
     if pixel != 0xff00_ff00 {
         return Err(format!("pixel {pixel:#010x}"));
@@ -159,6 +211,8 @@ fn child(state: &str, dpy: u64, initialized: bool) -> i32 {
         .collect();
     set_library_dir(&aim_paths::angle());
     restore_fork_state(&state);
+    // A nested fork before the first GL call must retain lazy loading.
+    assert_eq!(fork_state(), state);
     match draw(dpy, initialized) {
         Ok(()) => 0,
         Err(e) => {
@@ -178,15 +232,55 @@ fn fork(dpy: u64, initialized: bool) -> i32 {
     status.code().unwrap_or(-1)
 }
 
+fn proxy_fork() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let gpu = aim_paths::gpu_daemon();
+    let Some(daemon) = aim_paths::input(gpu.join("daemon"), "gpu-daemon") else {
+        return;
+    };
+    let Some(client) = aim_paths::input(gpu.join("libEGL.dylib"), "gpu-daemon") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("aim-gpu-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::copy(client, dir.join("libEGL.dylib")).unwrap();
+    std::os::unix::fs::symlink("libEGL.dylib", dir.join("libGLESv2.dylib")).unwrap();
+    let mut server = Command::new(daemon)
+        .arg(dir.join("gpu.sock"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(server.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    let result = Command::new(std::env::current_exe().unwrap())
+        .arg("proxy")
+        .arg(&dir)
+        .status();
+    let stopped = server.wait().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(stopped.success() && result.unwrap().success());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 5 && args[1] == "child" {
         std::process::exit(child(&args[2], args[3].parse().unwrap(), args[4] == "true"));
     }
-    if aim_paths::input(aim_paths::angle().join("libGLESv2.dylib"), "angle").is_none() {
-        return;
+    let proxy = args.len() == 3 && args[1] == "proxy";
+    if proxy {
+        set_library_dir(std::path::Path::new(&args[2]));
+    } else {
+        proxy_fork();
+        if aim_paths::input(aim_paths::angle().join("libGLESv2.dylib"), "angle").is_none() {
+            return;
+        }
+        set_library_dir(&aim_paths::angle());
     }
-    set_library_dir(&aim_paths::angle());
     let (hash, len) = table_identity();
     let mut bits = vec![0u64; (len as usize).div_ceil(64)];
     let mut init = Init {
@@ -208,6 +302,24 @@ fn main() {
     // Zygote: load the driver and get the display, then fork.
     let dpy = metal_display();
     assert_ne!(dpy, 0);
+    assert_eq!(aim_host_gpu::can_reset_child(), proxy);
+    if proxy {
+        draw(dpy, false).expect("parent before fork");
+        // SAFETY: this executable is single-threaded and only the daemon
+        // uses Metal. The child discards the inherited channel before GL.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { aim_host_gpu::reset_child() };
+            let ok = draw(dpy, true).is_ok();
+            unsafe { libc::_exit(i32::from(!ok)) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        draw(dpy, true).expect("parent after fork");
+        return;
+    }
     assert_eq!(
         fork(dpy, false),
         0,

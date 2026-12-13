@@ -3,9 +3,10 @@
 The derived image's GPU driver is `/vendor/lib64/egl/libGLES_aim.so`, a
 guest ELF library that the original `/system/lib64/libEGL.so` loads like any
 device's driver. Every EGL and OpenGL ES entry point in it is a thunk that
-makes one host call; the host calls the same entry point of ANGLE (OpenGL ES
-over Metal). Guest pointers are host pointers, so arguments pass through
-untouched, the way Wine's `opengl32` reaches the host's GL.
+makes one host call. Standard boots forward supported calls through
+the [renderer proxy](../tools/gpu-study/README.md) to ANGLE in a separate
+process so forked children can compile shaders. The direct backend described
+below runs ANGLE in process and can pass guest pointers unchanged.
 
 | Piece | Where |
 | --- | --- |
@@ -130,16 +131,16 @@ creates the Metal device (`angle::IsMetalRendererAvailable` calls
 SkyLight), and no host object of a parent is any use to a child. A child of
 Darwin `fork()` could not even compile shaders ("Unable to reach
 MTLCompilerService"), so app windows stayed black (#233) while
-SurfaceFlinger, started by exec, drew. A guest fork is therefore a freshly
-spawned process that takes over the parent's memory and state
-(`docs/fork.md`), and the host module (`crates/aim-host-gpu`) keeps
-Metal out of zygote:
+SurfaceFlinger, started by exec, drew. Standard boots run Metal in the
+daemon. A [native fork child](fork.md#android-zygote-study) starts a new
+renderer session on demand. Direct ANGLE still requires spawn once loaded.
+The host module (`crates/aim-host-gpu`) keeps Metal out of zygote.
 
 - `eglGetDisplay`, `eglGetPlatformDisplay` and `eglGetPlatformDisplayEXT`
   record the request and return a handle, a small number
   (`src/display.rs`); nothing reaches ANGLE or Metal.
 - The first call that passes the handle (`eglInitialize`) makes the request
-  of ANGLE in the calling process; every EGL call's display argument (always
+  of ANGLE in the renderer; every EGL call's display argument (always
   the first) and `FN_IMPORT_BUFFER`'s display are translated, and
   `eglGetCurrentDisplay` returns the handle. A failed request is retried at
   the next use; the call gets `EGL_NO_DISPLAY` and fails with
@@ -147,7 +148,7 @@ Metal out of zygote:
 - A fork child takes over the handles (`fork_state`), but none of ANGLE's
   displays: each is made again on its first use there, and initialized if
   the guest had initialized it in the parent, since the guest's EGL will
-  not ask again. The child also loads ANGLE on the first forwarded call if
+  not ask again. A spawned child also loads the driver on the first forwarded call if
   the parent had loaded it (`FN_INIT`, which libEGL's loader triggers
   through `eglGetProcAddress`, runs only in zygote).
 - In such a child, a request for a display that reaches the driver starts

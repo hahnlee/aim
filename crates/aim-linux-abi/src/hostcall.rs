@@ -59,14 +59,24 @@ const _: () = {
 /// Whether this process has called a host module other than the core one
 /// (or holds host state a fork parent passed on): host objects an exec in
 /// place could not tear down, so it execs anew.
-static USED: AtomicBool = AtomicBool::new(false);
+static GPU: AtomicBool = AtomicBool::new(false);
+static OTHER: AtomicBool = AtomicBool::new(false);
+static INHERITED: AtomicBool = AtomicBool::new(false);
 
 pub fn used() -> bool {
-    USED.load(Ordering::Relaxed)
+    gpu_called() || other_called() || INHERITED.load(Ordering::Relaxed)
 }
 
-pub fn mark_used() {
-    USED.store(true, Ordering::Relaxed);
+pub fn gpu_called() -> bool {
+    GPU.load(Ordering::Relaxed)
+}
+
+pub fn other_called() -> bool {
+    OTHER.load(Ordering::Relaxed)
+}
+
+pub fn mark_inherited() {
+    INHERITED.store(true, Ordering::Relaxed);
 }
 
 /// Run a host call. Returns a value >= 0 or a negative Linux errno.
@@ -80,8 +90,10 @@ pub fn call(module: u64, func: u64, args: u64, len: u64) -> i64 {
     if func == FN_VERSION {
         return m.version as i64;
     }
-    if m.id != module::CORE {
-        mark_used();
+    if m.id == module::GPU {
+        GPU.store(true, Ordering::Relaxed);
+    } else if m.id != module::CORE {
+        OTHER.store(true, Ordering::Relaxed);
     }
     // SAFETY: the module validates the argument block (HostModule::call).
     unsafe { (m.call)(func, args, len) }

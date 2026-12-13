@@ -20,8 +20,8 @@
 //!   writes to the file, waking every waiter (`wake_up_locked_poll`).
 //! - **timerfd:** the timer kqueue's thread (`park`) sends a token record
 //!   when a timer expires; a read computes the expirations from the
-//!   timer's settings and drains the token. Timer settings are per
-//!   process. A timer keeps its expiry on its own clock, as an hrtimer
+//!   timer's settings and drains the token. Fork shares the settings in a locked
+//!   file watched by each process. A timer keeps its expiry on its own clock, as an hrtimer
 //!   does on its clock's base: a BOOTTIME or REALTIME one counts the time
 //!   the Mac sleeps, an absolute CLOCK_REALTIME one follows a step of the
 //!   Mac's wall clock, and one set with TFD_TIMER_CANCEL_ON_SET is
@@ -202,6 +202,10 @@ impl EventFd {
             file = lock_file()?;
             self.shared.store(file, Ordering::Relaxed);
         }
+        Self::watch_writes(file)
+    }
+
+    fn watch_writes(file: i32) -> Result<ReadWatch, crate::errno::Errno> {
         // SAFETY: plain kqueue creation.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
@@ -238,41 +242,30 @@ impl EventFd {
         }
     }
 
-    fn read(&self, fd: i32, buf: u64, len: usize) -> i64 {
+    fn try_read(&self, fd: i32, buf: u64, len: usize) -> Option<i64> {
         if len < 8 {
-            return -(EINVAL as i64);
+            return Some(-(EINVAL as i64));
         }
-        loop {
-            {
-                let _g = match self.locked() {
-                    Ok(g) => g,
-                    Err(error) => return -(error as i64),
-                };
-                let count = drain(fd);
-                if count > 0 {
-                    let v = if self.semaphore { 1 } else { count };
-                    self.put(fd, count - v, false);
-                    let waiters = self.shared.load(Ordering::Relaxed);
-                    // SAFETY: writing one byte from a local to our file.
-                    if waiters >= 0
-                        && unsafe { libc::pwrite(waiters, [0u8].as_ptr().cast(), 1, 0) } != 1
-                    {
-                        crate::diag!("eventfd read wakeup: errno {}", errno::last());
-                    }
-                    // SAFETY: guest buffer of at least 8 bytes.
-                    user_write!(buf, u64, v);
-                    trace_event(fd, "read", v, self.semaphore);
-                    return 8;
-                }
+
+        let _g = match self.locked() {
+            Ok(g) => g,
+            Err(error) => return Some(-(error as i64)),
+        };
+        let count = drain(fd);
+        if count > 0 {
+            let v = if self.semaphore { 1 } else { count };
+            self.put(fd, count - v, false);
+            let waiters = self.shared.load(Ordering::Relaxed);
+            // SAFETY: writing one byte from a local to our file.
+            if waiters >= 0 && unsafe { libc::pwrite(waiters, [0u8].as_ptr().cast(), 1, 0) } != 1 {
+                crate::diag!("eventfd read wakeup: errno {}", errno::last());
             }
-            if fdtab::nonblocking(fd) {
-                return -(EAGAIN as i64);
-            }
-            let r = fdtab::wait_for(fd, libc::POLLIN);
-            if r < 0 {
-                return r;
-            }
+            // SAFETY: guest buffer of at least 8 bytes.
+            user_write!(buf, u64, v);
+            trace_event(fd, "read", v, self.semaphore);
+            return Some(8);
         }
+        None
     }
 
     fn write(&self, fd: i32, buf: u64, len: usize) -> i64 {
@@ -365,6 +358,8 @@ const CLOCK_TAI: u64 = 11;
 const TFD_TIMER_ABSTIME: u64 = 1;
 const TFD_TIMER_CANCEL_ON_SET: u64 = 2;
 
+mod shared;
+
 struct TimerState {
     /// The next expiration on `clock`; 0 when disarmed.
     next: u64,
@@ -381,6 +376,7 @@ struct TimerState {
 }
 
 pub struct TimerFd {
+    shared: AtomicI32,
     peer: AtomicI32,
     base: Base,
     state: Mutex<TimerState>,
@@ -388,6 +384,7 @@ pub struct TimerFd {
 
 impl Drop for TimerFd {
     fn drop(&mut self) {
+        close_peer(&self.shared);
         close_peer(&self.peer);
     }
 }
@@ -406,8 +403,16 @@ fn rearm() {
     let mut g = TIMERS.lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|w| w.strong_count() > 0);
     let mut earliest: [Option<Deadline>; 2] = [None; 2];
+    let mut follows_clock = false;
     for t in g.iter().filter_map(Weak::upgrade) {
-        let s = &mut *t.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = match t.locked() {
+            Ok(s) => s,
+            Err(e) => {
+                crate::diag!("timerfd rearm: errno {e}");
+                continue;
+            }
+        };
+        follows_clock |= (s.next != 0 && s.clock == Base::Realtime) || s.cancel_on_set;
         if s.next == 0 || s.token {
             continue;
         }
@@ -417,6 +422,11 @@ fn rearm() {
         };
         if d.passed() {
             s.token = send_record(t.peer.load(Ordering::Relaxed), 1);
+            if s.token
+                && let Err(e) = s.commit()
+            {
+                crate::diag!("timerfd expiry: errno {e}");
+            }
             continue;
         }
         let e = &mut earliest[d.base.counts_sleep() as usize];
@@ -430,6 +440,11 @@ fn rearm() {
             super::park::arm_event(*id, super::park::TIMERFD_EXPIRY, d);
         }
     }
+    drop(g);
+    // A different process may have armed an absolute realtime timer.
+    if follows_clock {
+        watch_clock();
+    }
 }
 
 /// The timer kqueue: a timerfd expiry fired.
@@ -440,14 +455,23 @@ pub fn timerfd_expired() {
 /// `clock_was_set`: the Mac's wall clock was set. Each absolute realtime
 /// timer is armed again for its expiration, and each timer that might
 /// cancel is cancelled and made readable.
-fn clock_was_set() {
+pub(super) fn clock_was_set() {
     let g = TIMERS.lock().unwrap_or_else(|e| e.into_inner());
     for t in g.iter().filter_map(Weak::upgrade) {
-        let mut s = t.state.lock().unwrap();
+        let mut s = match t.locked() {
+            Ok(s) => s,
+            Err(e) => {
+                crate::diag!("timerfd clock change: errno {e}");
+                continue;
+            }
+        };
         if s.cancel_on_set && !s.canceled {
             s.canceled = true;
             if !s.token {
                 s.token = send_record(t.peer.load(Ordering::Relaxed), 1);
+            }
+            if let Err(e) = s.commit() {
+                crate::diag!("timerfd cancellation: errno {e}");
             }
         }
     }
@@ -465,6 +489,41 @@ fn watch_clock() {
     if *watching {
         return;
     }
+    #[cfg(feature = "native-fork")]
+    if super::fork::native::enabled()
+        && let Some(dir) = super::cred::by_pid_dir()
+    {
+        let path = dir.join(CLOCK_CHANGE);
+        if path.exists() {
+            match follow_clock(&path) {
+                Ok(()) => *watching = true,
+                Err(e) => crate::diag!("timerfd: clock relay: {e}"),
+            }
+            return;
+        }
+    }
+    let fd = match clock_notifications() {
+        Ok(fd) => fd,
+        Err(status) => {
+            crate::diag!("timerfd: clock_set notification: status {status}");
+            return;
+        }
+    };
+    // The pipe notifyd writes each posted token to, out of the guest's way.
+    let fd = fdtab::hide(fd);
+    *watching = std::thread::Builder::new()
+        .name("linux-abi-clock-set".into())
+        .spawn(move || {
+            let mut posted = [0u8; 4];
+            // SAFETY: reading into a buffer of its size.
+            while unsafe { libc::read(fd, posted.as_mut_ptr().cast(), posted.len()) } == 4 {
+                clock_was_set();
+            }
+        })
+        .is_ok();
+}
+
+fn clock_notifications() -> Result<i32, u32> {
     unsafe extern "C" {
         fn notify_register_file_descriptor(
             name: *const libc::c_char,
@@ -484,26 +543,110 @@ fn watch_clock() {
         )
     };
     if status != 0 {
-        crate::diag!("timerfd: clock_set notification: status {status}");
-        return;
+        return Err(status);
     }
-    // The pipe notifyd writes each posted token to, out of the guest's way.
-    let fd = fdtab::hide(fd);
-    *watching = std::thread::Builder::new()
-        .name("linux-abi-clock-set".into())
+    Ok(fd)
+}
+
+// libnotify can refuse registration in a fork child. The namespace
+// watcher has its own fresh runtime. One write wakes every subscriber,
+// including processes that forked before a timer was armed.
+#[cfg(feature = "native-fork")]
+const CLOCK_CHANGE: &str = "clock-change";
+
+#[cfg(feature = "native-fork")]
+pub(super) fn relay_clock(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let fd = clock_notifications()
+        .map_err(|status| std::io::Error::other(format!("clock_set registration: {status}")))?;
+    let file = std::fs::File::create_new(dir.join(CLOCK_CHANGE))?;
+    std::thread::Builder::new()
+        .name("clock-relay".into())
         .spawn(move || {
-            let mut posted = [0u8; 4];
-            // SAFETY: reading into a buffer of its size.
-            while unsafe { libc::read(fd, posted.as_mut_ptr().cast(), posted.len()) } == 4 {
-                clock_was_set();
+            let mut token = [0u8; 4];
+            // SAFETY: notifyd writes one four-byte token per notification.
+            while errno::retry_host(|| unsafe {
+                libc::read(fd, token.as_mut_ptr().cast(), token.len()) as i32
+            }) == Ok(4)
+            {
+                if let Err(e) = file.write_all_at(&token, 0) {
+                    eprintln!("clock relay: {e}");
+                    return;
+                }
             }
-        })
-        .is_ok();
+            eprintln!("clock relay disconnected");
+        })?;
+    Ok(())
+}
+
+#[cfg(feature = "native-fork")]
+static RELAY: Mutex<Option<aim_storage::private_fd::PrivateFd>> = Mutex::new(None);
+
+// The timer worker already pauses between batches. Subscribe on its
+// kqueue so a fork child only needs to reinstall the vnode filter.
+#[cfg(feature = "native-fork")]
+fn follow_clock(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let file =
+        aim_storage::private_fd::PrivateFd::allocate(|| std::fs::File::open(path).map(Into::into))?;
+    super::park::watch_clock(file.as_raw_fd())
+        .map_err(|e| std::io::Error::other(format!("clock watch errno {e}")))?;
+    *RELAY.lock().unwrap() = Some(file);
+    Ok(())
 }
 
 fn register(t: &Arc<TimerFd>) {
     let mut g = TIMERS.lock().unwrap();
     g.push(Arc::downgrade(t));
+}
+
+// The public end alone looks like a datagram socket. Keep the peer and
+// the lock file private on both sides of a CLONE_FILES transfer.
+const COUNTER: u32 = 1;
+const SEMAPHORE: u32 = 2;
+const TIMER: u32 = 3;
+
+pub(super) fn export(kind: Option<&Kind>, files: &mut Vec<i32>) -> Result<u32, i32> {
+    match kind {
+        Some(Kind::Event(e)) => {
+            files.extend([e.peer.load(Ordering::Relaxed), share_event(e)?]);
+            Ok(if e.semaphore { SEMAPHORE } else { COUNTER })
+        }
+        Some(Kind::Timer(t)) => {
+            files.extend([t.peer.load(Ordering::Relaxed), t.share()?]);
+            Ok(TIMER + t.base.index())
+        }
+        _ => Ok(0),
+    }
+}
+
+pub(super) fn import(tag: u32, files: Vec<std::os::fd::OwnedFd>) -> Result<Kind, i32> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    if !(COUNTER..=TIMER + Base::Boottime.index()).contains(&tag) {
+        return Err(EINVAL);
+    }
+    let [peer, shared]: [_; 2] = files.try_into().map_err(|_| EINVAL)?;
+    for fd in [&peer, &shared] {
+        // SAFETY: both rights are exclusively owned by this transfer.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(errno::last());
+        }
+    }
+    let peer = fdtab::hide(peer.into_raw_fd());
+    let shared = fdtab::hide(shared.into_raw_fd());
+    if tag < TIMER {
+        return Ok(Kind::Event(Arc::new(EventFd {
+            peer: AtomicI32::new(peer),
+            semaphore: tag == SEMAPHORE,
+            lock: Mutex::new(()),
+            shared: AtomicI32::new(shared),
+        })));
+    }
+    let t = Arc::new(TimerFd::new(peer, Base::from_index(tag - TIMER), shared));
+    super::park::watch_timer(shared)?;
+    register(&t);
+    rearm();
+    Ok(Kind::Timer(t))
 }
 
 /// Fork: an eventfd is its hidden peer (inherited), its mode and the lock
@@ -514,21 +657,23 @@ pub(super) fn save_event(e: &EventFd, w: &mut super::fork_state::Writer) {
     w.retain_private(peer);
     w.i32(peer);
     w.bool(e.semaphore);
+    match share_event(e) {
+        Ok(shared) => {
+            w.retain_private(shared);
+            w.i32(shared);
+        }
+        Err(error) => w.error(error),
+    }
+}
+
+pub(super) fn share_event(e: &EventFd) -> Result<i32, crate::errno::Errno> {
     let _g = e.lock.lock().unwrap();
     let mut shared = e.shared.load(Ordering::Relaxed);
     if shared < 0 {
-        match lock_file() {
-            Ok(fd) => {
-                e.shared.store(fd, Ordering::Relaxed);
-                shared = fd;
-            }
-            Err(error) => w.error(error),
-        }
+        shared = lock_file()?;
+        e.shared.store(shared, Ordering::Relaxed);
     }
-    if shared >= 0 {
-        w.retain_private(shared);
-    }
-    w.i32(shared);
+    Ok(shared)
 }
 
 pub(super) fn load_event(r: &mut super::fork_state::Reader) -> Arc<EventFd> {
@@ -541,61 +686,74 @@ pub(super) fn load_event(r: &mut super::fork_state::Reader) -> Arc<EventFd> {
     })
 }
 
-/// Fork: a timerfd is its hidden peer and its settings (Linux children
-/// share the timer with the parent; here each process has a copy).
+/// Keep both the socket peer and the shared deadline across spawn.
 pub(super) fn save_timer(t: &TimerFd, w: &mut super::fork_state::Writer) {
     let peer = t.peer.load(Ordering::Relaxed);
     w.retain_private(peer);
     w.i32(peer);
     w.u32(t.base.index());
-    let s = t.state.lock().unwrap();
-    w.u64(s.next);
-    w.u32(s.clock.index());
-    w.u64(s.interval);
-    w.bool(s.token);
-    w.bool(s.cancel_on_set);
-    w.bool(s.canceled);
+    match t.share() {
+        Ok(shared) => {
+            w.retain_private(shared);
+            w.i32(shared);
+        }
+        Err(e) => w.error(e),
+    }
 }
 
 pub(super) fn load_timer(r: &mut super::fork_state::Reader) -> Arc<TimerFd> {
     let peer = r.i32();
     let base = Base::from_index(r.u32());
-    let state = TimerState {
-        next: r.u64(),
-        clock: Base::from_index(r.u32()),
-        interval: r.u64(),
-        token: r.bool(),
-        cancel_on_set: r.bool(),
-        canceled: r.bool(),
-    };
-    let t = Arc::new(TimerFd {
-        peer: AtomicI32::new(peer),
-        base,
-        state: Mutex::new(state),
-    });
-    TIMERS.lock().unwrap().push(Arc::downgrade(&t));
+    let t = Arc::new(TimerFd::new(peer, base, r.i32()));
+    register(&t);
     t
 }
 
-/// Fork child: the timer kqueue and the clock-set watcher did not survive.
-pub fn after_fork_child() {
-    *WATCHING.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    let follows_clock = TIMERS
+fn restore_timers() -> Result<(), i32> {
+    let timers = TIMERS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap()
         .iter()
         .filter_map(Weak::upgrade)
-        .any(|t| {
-            let s = t.state.lock().unwrap_or_else(|e| e.into_inner());
-            (s.next != 0 && s.clock == Base::Realtime) || s.cancel_on_set
-        });
-    rearm();
-    if follows_clock {
-        watch_clock();
+        .collect::<Vec<_>>();
+    for t in timers {
+        let fd = t.shared.load(Ordering::Relaxed);
+        if fd >= 0 {
+            super::park::watch_timer(fd)?;
+        }
     }
+    rearm();
+    Ok(())
+}
+
+pub fn after_fork_child() -> Result<(), i32> {
+    *WATCHING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    #[cfg(feature = "native-fork")]
+    if let Some(file) = RELAY.lock().unwrap().as_ref() {
+        use std::os::fd::AsRawFd;
+        super::park::watch_clock(file.as_raw_fd())?;
+        *WATCHING.lock().unwrap() = true;
+    }
+    restore_timers()
 }
 
 impl TimerFd {
+    fn new(peer: i32, base: Base, shared: i32) -> Self {
+        Self {
+            shared: AtomicI32::new(shared),
+            peer: AtomicI32::new(peer),
+            base,
+            state: Mutex::new(TimerState {
+                next: 0,
+                clock: base,
+                interval: 0,
+                token: false,
+                cancel_on_set: false,
+                canceled: false,
+            }),
+        }
+    }
+
     /// Expirations by `now` on the timer's clock since the last read,
     /// advancing the deadline.
     fn take_expirations(s: &mut TimerState, now: u64) -> u64 {
@@ -611,44 +769,35 @@ impl TimerFd {
         n
     }
 
-    fn read(&self, fd: i32, buf: u64, len: usize) -> i64 {
+    fn try_read(&self, fd: i32, buf: u64, len: usize) -> Option<i64> {
         if len < 8 {
-            return -(EINVAL as i64);
+            return Some(-(EINVAL as i64));
         }
-        loop {
-            {
-                let mut s = self.state.lock().unwrap();
-                let now = s.clock.now();
-                // `timerfd_canceled`: the cancellation is reported once,
-                // and the expirations so far go with it.
-                if s.canceled {
-                    s.canceled = false;
-                    Self::take_expirations(&mut s, now);
-                    drain(fd);
-                    s.token = false;
-                    drop(s);
-                    rearm();
-                    return -(ECANCELED as i64);
-                }
-                let n = Self::take_expirations(&mut s, now);
-                if n > 0 {
-                    drain(fd);
-                    s.token = false;
-                    drop(s);
-                    rearm();
-                    // SAFETY: guest buffer of at least 8 bytes.
-                    user_write!(buf, u64, n);
-                    return 8;
-                }
-            }
-            if fdtab::nonblocking(fd) {
-                return -(EAGAIN as i64);
-            }
-            let r = fdtab::wait_for(fd, libc::POLLIN);
-            if r < 0 {
-                return r;
-            }
+
+        let mut s = user_try!(self.locked());
+        let now = s.clock.now();
+        // `timerfd_canceled`: the cancellation is reported once,
+        // and the expirations so far go with it.
+        if s.canceled {
+            s.canceled = false;
+            Self::take_expirations(&mut s, now);
+            drain(fd);
+            s.token = false;
+            user_try!(s.commit());
+            rearm();
+            return Some(-(ECANCELED as i64));
         }
+        let n = Self::take_expirations(&mut s, now);
+        if n > 0 {
+            drain(fd);
+            s.token = false;
+            user_try!(s.commit());
+            rearm();
+            // SAFETY: guest buffer of at least 8 bytes.
+            user_write!(buf, u64, n);
+            return Some(8);
+        }
+        None
     }
 }
 
@@ -667,18 +816,7 @@ pub fn timerfd_create(a: [u64; 6]) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let t = Arc::new(TimerFd {
-        peer: AtomicI32::new(peer),
-        base,
-        state: Mutex::new(TimerState {
-            next: 0,
-            clock: base,
-            interval: 0,
-            token: false,
-            cancel_on_set: false,
-            canceled: false,
-        }),
-    });
+    let t = Arc::new(TimerFd::new(peer, base, -1));
     register(&t);
     fdtab::insert(fd, Kind::Timer(t));
     if let Err(error) = fdtab::publish_guest(fd) {
@@ -735,7 +873,7 @@ pub fn timerfd_settime(a: [u64; 6]) -> i64 {
     let (Some(interval), Some(value)) = (ns_of([v[0], v[1]]), ns_of([v[2], v[3]])) else {
         return -(EINVAL as i64);
     };
-    let mut s = t.state.lock().unwrap();
+    let mut s = user_try!(t.locked());
     if old != 0 {
         let now = s.clock.now();
         // SAFETY: guest struct itimerspec.
@@ -757,10 +895,7 @@ pub fn timerfd_settime(a: [u64; 6]) -> i64 {
     };
     drain(fd);
     s.token = false;
-    drop(s);
-    if absolute_realtime {
-        watch_clock();
-    }
+    user_try!(s.commit());
     rearm();
     0
 }
@@ -770,7 +905,7 @@ pub fn timerfd_gettime(a: [u64; 6]) -> i64 {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let s = t.state.lock().unwrap();
+    let s = user_try!(t.locked());
     // SAFETY: guest struct itimerspec.
     user_write!(a[1], [i64; 4], current(&s, s.clock.now()));
     0
@@ -778,10 +913,31 @@ pub fn timerfd_gettime(a: [u64; 6]) -> i64 {
 
 /// read(2) on an eventfd or timerfd; None when `fd` is neither.
 pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
-    match fdtab::get(fd)? {
-        Kind::Event(e) => Some(e.read(fd, buf, len)),
-        Kind::Timer(t) => Some(t.read(fd, buf, len)),
-        _ => None,
+    read_with(fd, buf, len, || fdtab::wait_for(fd, libc::POLLIN))
+}
+
+pub(super) fn read_with(
+    fd: i32,
+    buf: u64,
+    len: usize,
+    mut wait: impl FnMut() -> i64,
+) -> Option<i64> {
+    loop {
+        let ready = match fdtab::get(fd)? {
+            Kind::Event(e) => e.try_read(fd, buf, len),
+            Kind::Timer(t) => t.try_read(fd, buf, len),
+            _ => return None,
+        };
+        if ready.is_some() {
+            return ready;
+        }
+        if fdtab::nonblocking(fd) {
+            return Some(-(EAGAIN as i64));
+        }
+        let r = wait();
+        if r < 0 {
+            return Some(r);
+        }
     }
 }
 
@@ -891,6 +1047,44 @@ mod clock_set_tests {
     fn read_once(fd: i64) -> i64 {
         let mut n = 0u64;
         super::read(fd as i32, &mut n as *mut u64 as u64, 8).unwrap()
+    }
+
+    #[cfg(feature = "native-fork")]
+    #[test]
+    fn relay_write_cancels_realtime_timer() {
+        if fdtab::isolated_kernel_test(
+            "sys::event::clock_set_tests::relay_write_cancels_realtime_timer",
+        ) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let path = std::env::temp_dir().join(format!("aim-clock-test-{}", std::process::id()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        follow_clock(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        *WATCHING.lock().unwrap() = true;
+        let timer = timerfd_create([0, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0]);
+        assert!(timer >= 0);
+        assert_eq!(
+            set(
+                timer,
+                TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
+                Base::Realtime.now() + 3_600_000_000_000
+            ),
+            0
+        );
+        assert_eq!(read_once(timer), -(EAGAIN as i64));
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(&[1; 4], 0).unwrap();
+        let mut poll = libc::pollfd {
+            fd: timer as i32,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the guest timer is an open pollable socket.
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1);
+        assert_eq!(read_once(timer), -(ECANCELED as i64));
+        assert_eq!(read_once(timer), -(EAGAIN as i64));
     }
 
     /// `timerfd_clock_was_set`: only an absolute CLOCK_REALTIME timer set

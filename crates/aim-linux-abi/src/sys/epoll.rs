@@ -16,11 +16,11 @@
 //!   epoll fd, or an epoll watching it, sees only the socket.
 //! - The interest list is kept here too: Darwin does not inherit kqueues
 //!   across fork, so a fork child rebuilds each one on the same fd number.
-//!   The kernel stays authoritative for whether an fd is registered: a
-//!   closed fd drops its knotes, and ADD checks the kernel before EEXIST.
+//!   Closing an fd drops its knotes and invalidates its saved interests.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use super::fdtab::{self, Kind};
 use super::wait::ReapAlias;
@@ -120,6 +120,7 @@ fn exclusive_invalid(op: u64, new: Option<&Interest>, old: Option<&Interest>, ep
 
 #[derive(Clone, Copy)]
 struct Interest {
+    generation: u64,
     events: u32,
     data: u64,
     /// Delivered with EPOLLONESHOT and not re-armed yet.
@@ -137,6 +138,10 @@ struct Interest {
 }
 
 impl Interest {
+    fn current(&self, fd: i32) -> bool {
+        self.generation == generation(fd)
+    }
+
     /// Whether an edge-triggered interest in an unconnected socket was
     /// reported at its `shutdown`s already.
     fn edge_reported(&self, shutdown: u32) -> bool {
@@ -168,7 +173,7 @@ fn pty_ctl(
     epfd: i32,
     fd: i32,
     op: u64,
-    event: u64,
+    event: impl FnOnce() -> Result<[u64; 2], i32>,
     description: &Arc<super::pty_owner::Description>,
 ) -> i64 {
     let watch = match description.watch() {
@@ -185,14 +190,11 @@ fn pty_ctl(
     let new = if op == EPOLL_CTL_DEL {
         None
     } else {
-        let bytes = match super::user_memory::read_exact(event, 16) {
-            Ok(bytes) => bytes,
-            Err(error) => return -(error as i64),
-        };
+        let raw = user_try!(event());
         Some(Interest {
-            // A tty is never EPOLLWRBAND (`n_tty_poll`).
-            events: u32::from_le_bytes(bytes[..4].try_into().unwrap()) & !EPOLLWRBAND,
-            data: u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+            generation: generation(fd),
+            events: raw[0] as u32 & !EPOLLWRBAND,
+            data: raw[1],
             disabled: false,
             seen: 0,
             reported: None,
@@ -452,15 +454,25 @@ fn changes(
     v
 }
 
-/// Whether the kernel still has a knote for `fd` in `kq`. A change with no
-/// action flags only reports whether the knote exists.
-fn registered(kq: i32, fd: i32, i: &Interest) -> bool {
-    let filter = if i.read_knote() {
-        libc::EVFILT_READ
+// Even a kevent change with no action flags can requeue a still-readable
+// EV_CLEAR knote. Detect stale registrations without touching the queue,
+// including when a duplicate ADD must just return EEXIST.
+static SLOTS: [AtomicU64; fdtab::SLOW_FDS] = [const { AtomicU64::new(0) }; fdtab::SLOW_FDS];
+static HIGH: LazyLock<Mutex<HashMap<i32, u64>>> = LazyLock::new(Default::default);
+
+fn generation(fd: i32) -> u64 {
+    if let Some(slot) = SLOTS.get(fd as usize) {
+        return slot.load(Ordering::Relaxed);
+    }
+    HIGH.lock().unwrap().get(&fd).copied().unwrap_or(0)
+}
+
+pub(super) fn on_close(fd: i32) {
+    if let Some(slot) = SLOTS.get(fd as usize) {
+        slot.fetch_add(1, Ordering::Relaxed);
     } else {
-        libc::EVFILT_WRITE
-    };
-    apply(kq, &[kev(fd, filter, 0)]) == 0
+        *HIGH.lock().unwrap().entry(fd).or_default() += 1;
+    }
 }
 
 fn epoll_of(epfd: i32) -> Result<Arc<Epoll>, i64> {
@@ -476,15 +488,13 @@ fn epoll_of(epfd: i32) -> Result<Arc<Epoll>, i64> {
 }
 
 pub fn epoll_create1(a: [u64; 6]) -> i64 {
-    let flags = a[0];
+    create(a[0], None)
+}
+pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
     if flags & !EPOLL_CLOEXEC != 0 {
         return -(EINVAL as i64);
     }
-    // SAFETY: plain kqueue.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return -(errno::last() as i64);
-    }
+    let kq = user_try!(super::shared_files::queue(target));
     fdtab::set_flags(kq, false, flags & EPOLL_CLOEXEC != 0);
     fdtab::insert(
         kq,
@@ -506,6 +516,233 @@ pub fn epoll_create1(a: [u64; 6]) -> i64 {
 
 pub fn epoll_ctl(a: [u64; 6]) -> i64 {
     let (epfd, op, fd, ev) = (a[0] as i32, a[1], a[2] as i32, a[3]);
+    let txn = user_try!(super::shared_files::begin(false));
+    let mut raw = [0; 2];
+    let result = control(epfd, op, fd, || {
+        // SAFETY: arm64 epoll_event has two words, data at offset 8.
+        raw = unsafe { super::user_memory::read_value(ev) }?;
+        Ok(raw)
+    });
+    if result == 0
+        && let Some(txn) = txn
+    {
+        user_try!(txn.each(|peer| super::ptrace::epoll_change(peer, epfd, op, fd, raw)));
+    }
+    result
+}
+
+pub(super) type ClearedEdges = Vec<(i32, Vec<(i32, i16)>)>;
+
+// Snapshot under the spawn descriptor guard or after native peers pause.
+// A private descriptor table still inherits the same epoll ready list.
+pub(super) fn save_edges(w: &mut super::fork_state::Writer) -> Result<(), i32> {
+    let cleared = cleared_edges()?;
+    w.seq(cleared.iter(), |w, (epfd, edges)| {
+        w.i32(*epfd);
+        w.seq(edges.iter(), |w, &(slot, filter)| {
+            w.i32(slot);
+            w.i32(filter as i32);
+        });
+    });
+    Ok(())
+}
+
+pub(super) fn load_edges(r: &mut super::fork_state::Reader) -> ClearedEdges {
+    r.seq(|r| (r.i32(), r.seq(|r| (r.i32(), r.i32() as i16))))
+}
+
+// Re-registering an EV_CLEAR filter in the child queues an event for
+// every ready descriptor. A level that is ready but absent from the
+// parent's pending list has already been consumed. Suppress only those
+// initial notifications, keeping newly ready filters armed.
+fn cleared_edges() -> Result<ClearedEdges, i32> {
+    let mut cleared = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (epfd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Epoll(_))) {
+        let Kind::Epoll(ep) = kind else {
+            unreachable!()
+        };
+        if !fdtab::visible(epfd) || !seen.insert(Arc::as_ptr(&ep)) {
+            continue;
+        }
+        let interests = ep.interest.lock().unwrap();
+        let mut fds = Vec::new();
+        for (&fd, i) in interests.iter() {
+            if i.events & EPOLLET == 0
+                || i.disabled
+                || !i.current(fd)
+                || !fdtab::visible(fd)
+                || matches!(fdtab::get(fd), Some(Kind::Signal(_) | Kind::Bpf))
+            {
+                continue;
+            }
+            let mut events = 0;
+            if i.read_knote() {
+                events |= libc::POLLIN;
+            }
+            if i.wants_write() {
+                events |= libc::POLLOUT;
+            }
+            fds.push(libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            });
+        }
+        if fds.is_empty() {
+            continue;
+        }
+        // SAFETY: a zero-time query of the current interest list.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, 0) };
+        if n < 0 {
+            return Err(errno::last());
+        }
+        if n == 0 {
+            continue;
+        }
+        let mut edges = std::collections::HashSet::new();
+        for p in fds {
+            for (bit, filter) in [
+                (libc::POLLIN, libc::EVFILT_READ),
+                (libc::POLLOUT, libc::EVFILT_WRITE),
+            ] {
+                if p.events & bit != 0 && p.revents & (bit | libc::POLLERR | libc::POLLHUP) != 0 {
+                    edges.insert((p.fd, filter));
+                }
+            }
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        let count = 2 * interests.len() + 3 * ep.ptys.lock().unwrap().len();
+        let result = sweep(epfd, count, |key| {
+            edges.remove(&key);
+            false
+        });
+        if result < 0 {
+            return Err(-result as i32);
+        }
+        if !edges.is_empty() {
+            cleared.push((epfd, edges.into_iter().collect()));
+        }
+    }
+    Ok(cleared)
+}
+
+pub(super) fn restore_edges(cleared: &ClearedEdges) -> Result<(), i32> {
+    for (epfd, edges) in cleared {
+        let result = consume_edges(*epfd, edges);
+        if result < 0 {
+            return Err(-result as i32);
+        }
+    }
+    Ok(())
+}
+
+// The shared table transaction excludes other consumers. EV_CLEAR is
+// local to a kqueue, so drain the matching knotes here too. Only rearm
+// filters actually retrieved: touching a dormant edge could replay it.
+pub(super) fn consume_edges(epfd: i32, edges: &[(i32, i16)]) -> i64 {
+    if !fdtab::visible(epfd) {
+        return -(EBADF as i64);
+    }
+    let ep = match epoll_of(epfd) {
+        Ok(ep) => ep,
+        Err(e) => return e,
+    };
+    let interests = ep.interest.lock().unwrap();
+    if edges.iter().any(|(fd, filter)| {
+        !matches!(*filter, libc::EVFILT_READ | libc::EVFILT_WRITE)
+            || !interests
+                .get(fd)
+                .is_some_and(|i| i.current(*fd) && i.events & EPOLLET != 0 && !i.disabled)
+    }) {
+        return -(EINVAL as i64);
+    }
+    let count = 2 * interests.len() + 3 * ep.ptys.lock().unwrap().len();
+    let consumed: std::collections::HashSet<_> = edges.iter().copied().collect();
+    sweep(epfd, count, |key| consumed.contains(&key))
+}
+
+fn sweep(epfd: i32, count: usize, mut consume: impl FnMut((i32, i16)) -> bool) -> i64 {
+    let mut pending = Vec::with_capacity(count);
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: nonblocking read into space for all registered filters.
+    let n = unsafe {
+        libc::kevent(
+            epfd,
+            std::ptr::null(),
+            0,
+            pending.as_mut_ptr(),
+            count as i32,
+            &zero,
+        )
+    };
+    if n < 0 {
+        return -(errno::last() as i64);
+    }
+    // SAFETY: kevent initialized n entries.
+    unsafe { pending.set_len(n as usize) };
+    let mut rearm = Vec::new();
+    for k in pending {
+        let key = (k.ident as i32, k.filter);
+        if k.udata.is_null() && consume(key) {
+            continue;
+        }
+        if k.flags & (libc::EV_CLEAR | libc::EV_DISPATCH) != 0 {
+            let mut change = kev(key.0, key.1, libc::EV_ENABLE);
+            change.udata = k.udata;
+            rearm.push(change);
+        }
+    }
+    apply(epfd, &rearm)
+}
+
+pub(super) fn remote(epfd: i32, op: u64, fd: i32, raw: [u64; 2]) -> i64 {
+    if !fdtab::visible(epfd) || !fdtab::visible(fd) {
+        return -(EBADF as i64);
+    }
+    if op == 0 {
+        let ep = match epoll_of(epfd) {
+            Ok(ep) => ep,
+            Err(e) => return e,
+        };
+        let mut entries = ep.interest.lock().unwrap();
+        let Some(i) = entries.get_mut(&fd).filter(|i| i.current(fd)) else {
+            return -(ENOENT as i64);
+        };
+        if i.events & EPOLLONESHOT == 0 || i.data != raw[1] {
+            return -(EINVAL as i64);
+        }
+        if i.disabled {
+            return 0;
+        }
+        let reap = ep.reaps.lock().unwrap();
+        let disabled = Interest {
+            disabled: true,
+            ..*i
+        };
+        let r = apply(
+            epfd,
+            &changes(
+                fd,
+                reap.get(&fd).map(ReapAlias::fd),
+                Some(i),
+                Some(&disabled),
+            ),
+        );
+        if r == 0 {
+            *i = disabled;
+        }
+        return r;
+    }
+    control(epfd, op, fd, || Ok(raw))
+}
+
+fn control(epfd: i32, op: u64, fd: i32, ev: impl FnOnce() -> Result<[u64; 2], i32>) -> i64 {
     let ep = match epoll_of(epfd) {
         Ok(e) => e,
         Err(e) => return e,
@@ -531,9 +768,9 @@ pub fn epoll_ctl(a: [u64; 6]) -> i64 {
         return -(EPERM as i64);
     }
     let new = if op != EPOLL_CTL_DEL {
-        // SAFETY: guest struct epoll_event (arm64: u32 events, u64 data at 8).
-        let raw = user_read!(ev, [u64; 2]);
+        let raw = user_try!(ev());
         Some(Interest {
+            generation: generation(fd),
             events: raw[0] as u32,
             data: raw[1],
             disabled: false,
@@ -570,10 +807,7 @@ pub fn epoll_ctl(a: [u64; 6]) -> i64 {
         n
     });
     let mut interest = ep.interest.lock().unwrap();
-    let old = interest
-        .get(&fd)
-        .copied()
-        .filter(|i| registered(epfd, fd, i));
+    let old = interest.get(&fd).copied().filter(|i| i.current(fd));
     if old.is_some() && exclusive_invalid(op, new.as_ref(), old.as_ref(), epoll) {
         return -(EINVAL as i64);
     }
@@ -638,6 +872,14 @@ fn bits(k: &libc::kevent, i: &Interest) -> u32 {
     let mut b = 0;
     if k.flags & libc::EV_ERROR != 0 {
         return EPOLLERR;
+    }
+    // A fence writer closes after signaling. Its socket EOF belongs to
+    // the transport, not the sync_file (#3119).
+    if k.filter == libc::EVFILT_READ
+        && (eof || k.data == 0)
+        && matches!(fdtab::get(k.ident as i32), Some(Kind::SyncFile))
+    {
+        return i.events & EPOLLIN;
     }
     // A pipe end whose other end is gone, which Darwin marks with EOF for
     // either filter: `pipe_poll` reports a read end hung up, readable only
@@ -746,6 +988,7 @@ pub(super) fn observes_sockets(ep: &Epoll, seen: &mut std::collections::HashSet<
         .iter()
         .filter_map(|(fd, interest)| {
             (!interest.disabled
+                && interest.current(*fd)
                 && (interest.wants_read() || interest.wants_write() || interest.hangup_only()))
             .then_some(*fd)
         })
@@ -765,7 +1008,7 @@ fn signal_interests(ep: &Epoll) -> Vec<(i32, Arc<super::signalfd::SignalFd>, u64
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, i)| !i.disabled && i.events & EPOLLIN != 0)
+        .filter(|(fd, i)| !i.disabled && i.current(**fd) && i.events & EPOLLIN != 0)
         .map(|(fd, i)| (*fd, if i.events & EPOLLET != 0 { i.seen } else { 0 }))
         .collect();
     interests
@@ -797,7 +1040,7 @@ fn kept_interests(ep: &Epoll) -> Vec<(i32, super::net::Kept)> {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, i)| !i.disabled)
+        .filter(|(fd, i)| !i.disabled && i.current(**fd))
         .map(|(fd, i)| (*fd, *i))
         .collect();
     interests
@@ -812,12 +1055,12 @@ fn kept_interests(ep: &Epoll) -> Vec<(i32, super::net::Kept)> {
         .collect()
 }
 
-/// The armed interests of `epfd`'s `ep` in a bpf map with events its
+/// The armed interests of `ep` in a bpf map with events its
 /// poll ([`super::bpf::poll`]) reports now, which no knote fires for:
 /// read on each wait, as `ep_send_events` polls a level-triggered item
 /// again, and once for an edge-triggered one after its change, as no
 /// producer runs to wake it again.
-fn polled_maps(ep: &Epoll, epfd: i32) -> Vec<(i32, u32)> {
+fn polled_maps(ep: &Epoll) -> Vec<(i32, u32)> {
     let interests: Vec<(i32, Interest)> = ep
         .interest
         .lock()
@@ -834,7 +1077,7 @@ fn polled_maps(ep: &Epoll, epfd: i32) -> Vec<(i32, u32)> {
             }
             let events = super::bpf::poll(fd)? & (i.events | EPOLLERR | EPOLLHUP);
             // An fd closed since, whose knote is gone, reports nothing.
-            (events != 0 && registered(epfd, fd, &i)).then_some((fd, events))
+            (events != 0 && i.current(fd)).then_some((fd, events))
         })
         .collect()
 }
@@ -850,7 +1093,8 @@ fn poll_ms(timeout: Option<libc::timespec>) -> i32 {
 }
 
 fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>, mask: u64) -> i64 {
-    let ep = match epoll_of(epfd) {
+    #[cfg_attr(not(feature = "native-fork"), allow(unused_mut))]
+    let mut ep = match epoll_of(epfd) {
         Ok(e) => e,
         Err(e) => return e,
     };
@@ -885,7 +1129,7 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         // changed them, or reported or disabled one, since the last wait.
         let signals = signal_interests(&ep);
         let kept = kept_interests(&ep);
-        let maps = polled_maps(&ep, epfd);
+        let maps = polled_maps(&ep);
         let wait = if kept.is_empty() && maps.is_empty() {
             left
         } else {
@@ -917,41 +1161,124 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         let old_mask = user_try!(super::poll::swap_sigmask(mask));
         // With signalfds the wait is on the kqueue and the wake token, then
         // the kqueue is read without waiting.
-        let (n, woke) = match &polling {
-            None => {
-                let n = fetch_events(wait.as_ref());
-                (n, n != 0)
-            }
-            Some(polling) => {
+        #[cfg(feature = "native-fork")]
+        let peer = super::thread::current().filter(|_| {
+            mask == 0
+                && polling.is_none()
+                && kept.is_empty()
+                && maps.is_empty()
+                && wait.is_none_or(|t| t.tv_sec != 0 || t.tv_nsec != 0)
+                && super::fork::native::enabled()
+        });
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
+        // Wait for readability without consuming edges. Competing members
+        // must take the table transaction before reading their local kqueue.
+        let shared = super::shared_files::active();
+        let (n, woke) = if !shared && polling.is_none() {
+            let n = fetch_events(wait.as_ref());
+            (n, n != 0)
+        } else {
+            let mut fds = [
+                libc::pollfd {
+                    fd: epfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: -1,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if let Some(polling) = &polling {
                 polling.sync();
-                let mut fds = [
-                    libc::pollfd {
-                        fd: epfd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: polling.fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                // SAFETY: a pollfd array we own.
-                match unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms(wait)) } {
-                    woke if woke <= 0 => (woke, woke != 0),
-                    _ => (fetch_events(Some(&zero)), true),
-                }
+                fds[1].fd = polling.fd();
+            }
+            // SAFETY: the second pollfd is used only with a wake token.
+            match unsafe {
+                libc::poll(
+                    fds.as_mut_ptr(),
+                    1 + polling.is_some() as u32,
+                    poll_ms(wait),
+                )
+            } {
+                woke if woke <= 0 => (woke, woke != 0),
+                _ if shared => (0, true),
+                _ => (fetch_events(Some(&zero)), true),
             }
         };
         let err = errno::last();
         super::poll::restore_sigmask(old_mask);
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+        {
+            // Never discard a retrieved edge or one-shot event.
+            if n < 0 && err == errno::EINTR {
+                drop((kevs, signals, kept, maps));
+                ep = th.fork_wait.hold_resources(th, ep);
+                if !super::signal::interrupted(th) {
+                    kevs = Vec::with_capacity(fetch);
+                    continue;
+                }
+                return -(err as i64);
+            }
+            th.fork_wait.cancel_poll();
+        }
         if n < 0 {
             return -(err as i64);
         }
+        let txn = user_try!(super::shared_files::begin(false));
+        let n = if shared && woke {
+            let n = fetch_events(Some(&zero));
+            if n < 0 {
+                return -(errno::last() as i64);
+            }
+            n
+        } else {
+            n
+        };
         // SAFETY: the kernel filled n entries.
         unsafe { kevs.set_len(n as usize) };
-        let (found, rearm) = ready(&ep, &kevs, maxevents as usize, &signals, &kept, &maps);
-        apply(epfd, &rearm);
+        let mut edges = Vec::new();
+        let (found, rearm) = ready(
+            &ep,
+            &kevs,
+            maxevents as usize,
+            &signals,
+            &kept,
+            &maps,
+            txn.as_ref().map(|_| &mut edges),
+        );
+        let result = apply(epfd, &rearm);
+        if result < 0 {
+            return result;
+        }
+        if let Some(txn) = txn {
+            if !edges.is_empty() {
+                user_try!(txn.each(|peer| super::ptrace::epoll_edges(peer, epfd, &edges)));
+            }
+            for &(fd, _, data) in &found {
+                if ep
+                    .interest
+                    .lock()
+                    .unwrap()
+                    .get(&fd)
+                    .is_some_and(|i| i.disabled && i.events & EPOLLONESHOT != 0)
+                {
+                    user_try!(txn.each(|peer| super::ptrace::epoll_change(
+                        peer,
+                        epfd,
+                        0,
+                        fd,
+                        [0, data]
+                    )));
+                }
+            }
+        }
         // An inotify fd that woke the wait with nothing to read, or an
         // unconnected socket another waiter reported or a change removed
         // since it was found: wait on.
@@ -991,6 +1318,7 @@ fn ready(
     signals: &[(i32, Arc<super::signalfd::SignalFd>, u64)],
     kept: &[(i32, super::net::Kept)],
     maps: &[(i32, u32)],
+    mut edges: Option<&mut Vec<(i32, i16)>>,
 ) -> (Vec<(i32, u32, u64)>, Vec<libc::kevent>) {
     let mut out: Vec<(i32, u32, u64)> = Vec::with_capacity(kevs.len().min(limit));
     let mut rearm = Vec::new();
@@ -1052,8 +1380,25 @@ fn ready(
             }
             continue;
         }
-        if let Some(e) = out.iter_mut().find(|e| e.0 == fd) {
+        let space = out.len() < limit;
+        let previous = out.iter_mut().find(|e| e.0 == fd);
+        // Only report a filter when this wait actually delivers its bits.
+        // Filters beyond maxevents stay armed in every member.
+        if !reap
+            && !i.disabled
+            && i.events & (EPOLLET | EPOLLONESHOT) == EPOLLET
+            && (previous.is_some() || space)
+            && let Some(edges) = edges.as_mut()
+        {
+            edges.push((fd, k.filter));
+        }
+        // Both filters of a one-shot can fire in this batch. Merge them
+        // before discarding stale events already delivered by a peer.
+        if let Some(e) = previous {
             e.1 |= b;
+            continue;
+        }
+        if i.disabled {
             continue;
         }
         if out.len() == limit {
@@ -1253,7 +1598,8 @@ pub fn epoll_pwait2(a: [u64; 6]) -> i64 {
 /// child, by [`after_fork_child`]).
 pub(super) fn save(ep: &Epoll, w: &mut super::fork_state::Writer) {
     let interest = ep.interest.lock().unwrap();
-    w.seq(interest.iter(), |w, (fd, i)| {
+    let live: Vec<_> = interest.iter().filter(|(fd, i)| i.current(**fd)).collect();
+    w.seq(live.into_iter(), |w, (fd, i)| {
         w.i32(*fd);
         w.u32(i.events);
         w.u64(i.data);
@@ -1274,9 +1620,11 @@ pub(super) fn save(ep: &Epoll, w: &mut super::fork_state::Writer) {
 
 pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Epoll> {
     let interest = r.seq(|r| {
+        let fd = r.i32();
         (
-            r.i32(),
+            fd,
             Interest {
+                generation: generation(fd),
                 events: r.u32(),
                 data: r.u64(),
                 disabled: r.bool(),
@@ -1290,6 +1638,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Epoll> {
         let tag = r.u64();
         let identity = aim_storage::inode_lease::Identity::from_bytes(&r.bytes());
         let interest = Interest {
+            generation: generation(fd),
             events: r.u32(),
             data: r.u64(),
             disabled: r.bool(),
@@ -1372,6 +1721,7 @@ fn rebuild(epolls: Vec<(i32, Arc<Epoll>)>) -> Result<(), errno::Errno> {
     for (fd, ep) in made {
         let mut interest = ep.interest.lock().unwrap_or_else(|e| e.into_inner());
         let mut reaps = ep.reaps.lock().unwrap_or_else(|e| e.into_inner());
+        interest.retain(|&fd, i| i.current(fd));
         for &t in interest.keys() {
             if let Some(alias) = ReapAlias::new(t).transpose()? {
                 reaps.insert(t, alias);

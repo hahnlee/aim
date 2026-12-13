@@ -292,9 +292,8 @@ pub fn prefetch(handle: usize) {
     let _ = std::thread::Builder::new()
         .name("gpu-display".into())
         .spawn(move || {
-            let pool = crate::metal::pool_push();
+            let _pool = crate::egl_pool();
             host(handle);
-            crate::metal::pool_pop(pool);
         });
 }
 

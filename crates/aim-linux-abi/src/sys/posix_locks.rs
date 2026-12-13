@@ -284,6 +284,26 @@ static FORK_LOCATOR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 pub fn set_fork_locator(locator: Option<std::path::PathBuf>) {
     *FORK_LOCATOR.lock().unwrap() = locator;
 }
+/// Once init retires the PID namespace, no new child can attach. The
+/// child still authenticates independently if shutdown races with fork.
+pub(super) fn check_fork_namespace() -> Result<(), Errno> {
+    if FORK_LOCATOR.lock().unwrap().is_none() {
+        return Ok(());
+    }
+    let table = super::cred::by_pid_dir().ok_or(errno::ESRCH)?;
+    let init =
+        aim_storage::process_namespace::InitRegistration::read(table).map_err(|error| match io(
+            error,
+        ) {
+            errno::ENOENT | errno::ESRCH => errno::ENOMEM,
+            error => error,
+        })?;
+    if init.process != current()?.controller {
+        return Err(errno::ENOMEM);
+    }
+    Ok(())
+}
+
 pub fn attach_fork() -> Result<(), Errno> {
     let locator = FORK_LOCATOR.lock().unwrap().clone();
     start(locator.as_deref())
@@ -733,9 +753,14 @@ mod lifecycle_tests {
             )
             .is_err()
         );
+        set_fork_locator(Some(locator));
+        assert_eq!(check_fork_namespace(), Ok(()));
+        registration.remove(&table).unwrap();
+        assert_eq!(check_fork_namespace(), Err(errno::ENOMEM));
+        set_fork_locator(None);
+        assert_eq!(check_fork_namespace(), Ok(()));
         reset_fork();
         controller.shutdown().unwrap();
-        registration.remove(&table).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         println!("POSIX_BOOTSTRAP_OWNER_EXECUTED");
     }

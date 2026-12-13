@@ -53,7 +53,7 @@ const SECBITS_MASK: u32 = 0x3f;
 const NGROUPS_MAX: usize = 65536;
 /// Linux RLIM_NLIMITS.
 const RLIM_NLIMITS: usize = 16;
-/// `RLIMIT_DATA`, `RLIMIT_AS`.
+const RLIMIT_NOFILE: usize = 7;
 const RLIMIT_DATA: usize = 2;
 const RLIMIT_AS: usize = 9;
 
@@ -327,7 +327,24 @@ static BY_PID: OnceLock<PathBuf> = OnceLock::new();
 /// uid, euid, gid and egid, read by the lean syscall path in `trampoline.S`.
 pub static IDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+// Descriptor publication can hold the lifecycle lock. Avoid taking the
+// identity lock in the opposite order to credential publication.
+static NOFILE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+pub(super) fn fd_limit() -> u64 {
+    // A process agent imports slots allocated by another CLONE_FILES
+    // member. Its own soft limit only applies to its guest syscalls.
+    if crate::context::current_ctx().is_null() {
+        return u64::MAX;
+    }
+    NOFILE.load(Ordering::Relaxed)
+}
+
 fn publish(id: &Identity) {
+    NOFILE.store(
+        id.rlimits[RLIMIT_NOFILE].map_or(u64::MAX, |l| l.0),
+        Ordering::Relaxed,
+    );
     for (slot, v) in IDS.iter().zip([id.uid[0], id.uid[1], id.gid[0], id.gid[1]]) {
         slot.store(v as u64, Ordering::Relaxed);
     }
@@ -452,6 +469,16 @@ fn open_entry_checked(
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
     Ok((f, stat.st_size as usize))
+}
+
+#[cfg(feature = "native-fork")]
+pub(super) fn reopen_fork_entry() -> Result<(), i32> {
+    let dir = BY_PID.get().ok_or(crate::errno::ENOENT)?;
+    // SAFETY: the parent published this process's own entry.
+    let file = open_entry_checked(dir, unsafe { libc::getpid() }, &current())
+        .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    *ENTRY.lock().unwrap() = Some(file);
+    Ok(())
 }
 
 /// Publish `id` as this process's `by-pid` entry, in place.
@@ -1308,10 +1335,9 @@ pub fn own_rlimit(res: u32, new: Option<[u64; 2]>, may_raise: bool) -> Result<[u
             return Err(-(EPERM as i64));
         }
         with(|id| id.rlimits[res] = Some((soft, hard)));
-        // Enforce what the host allows; the guest sees what it set. The
-        // The layer enforces memory limits itself: the host would count its
-        // memory too, and has no guest CAP_IPC_LOCK exemption for MEMLOCK.
-        if !matches!(res, RLIMIT_DATA | 8 | RLIMIT_AS) {
+        // Host limits would count runtime memory and descriptors, and
+        // prevent importing shared slots allocated by a different caller.
+        if !matches!(res, RLIMIT_DATA | RLIMIT_NOFILE | 8 | RLIMIT_AS) {
             let l = [soft, hard];
             super::process::prlimit(261, [0, res as u64, l.as_ptr() as u64, 0, 0, 0]);
         }

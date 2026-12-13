@@ -341,6 +341,11 @@ their keys include the lockfile, with no locally installed JDK probe.
 
 ## ANGLE
 
+`cargo aim build gpu-daemon` builds the boot renderer and client under
+`target/aim/gpu-daemon` from the pinned ANGLE build. Standard boots use
+that bundle. To run with direct ANGLE and spawned children, use
+`cargo aim boot -- --gpu _build/angle-source/out/AimRelease`.
+
 The `angle` node checks that `_build/angle-source` is the pin of
 `upstream/angle.lock`, writes `out/AimRelease/args.gn` from
 `upstream/angle-args.gn` and the lock's macOS SDK, linked into

@@ -145,18 +145,7 @@ fn resolve_as(
 }
 
 pub(super) fn openat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
-    let result = openat_owned(a, id);
-    if result >= 0 {
-        let _guard = fdtab::lifecycle();
-        if let Err(error) = fdtab::publish_guest(result as i32) {
-            fdtab::on_close(result as i32);
-            unsafe {
-                libc::close(result as i32);
-            }
-            return -(error as i64);
-        }
-    }
-    result
+    super::shared_files::opened(openat_owned(a, id))
 }
 fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     let (dirfd, mut flags, mode) = (a[0] as i32, a[2], a[3]);
@@ -168,6 +157,11 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Ok(path) => path,
         Err(error) => return -(error as i64),
     };
+    if flags & (O_CREAT | O_TRUNC) != 0
+        && let Err(error) = fdtab::check_capacity()
+    {
+        return -(error as i64);
+    }
     let path = path.as_slice();
     if flags & O_TMPFILE != 0 {
         // open(2): O_TMPFILE comes with O_DIRECTORY, without O_CREAT, and
@@ -841,7 +835,7 @@ pub(super) fn is_path_fd(fd: i32) -> bool {
 }
 
 /// read/readv on an fd with Linux state. None: a plain host fd.
-fn special_read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
+fn special_read(fd: i32, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
     let pin = match fdtab::pin_guest_io(fd) {
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
@@ -856,9 +850,68 @@ fn special_read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     {
         return Some(result);
     }
-    Some(special_read_kernel(&pin, iov).unwrap_or_else(|| {
-        errno::check(unsafe { libc::readv(actual, iov.as_ptr(), iov.len() as i32) } as i64)
-    }))
+    #[cfg(feature = "native-fork")]
+    if _scalar
+        && matches!(
+            pin.kind(),
+            Some(Kind::Inotify(_) | Kind::Event(_) | Kind::Timer(_))
+        )
+        && super::fork::native::enabled()
+        && let Some(th) = super::thread::current()
+    {
+        let (buf, len) = first(iov);
+        let watch = matches!(pin.kind(), Some(Kind::Inotify(_)));
+        let mut held = Some(pin);
+        // Each reader releases its queue lock and references before waiting.
+        let wait = || {
+            th.fork_wait.start_poll();
+            let r = fdtab::wait_for(actual, libc::POLLIN);
+            if th.fork_wait.end_poll() {
+                held = Some(th.fork_wait.hold_resources(th, held.take().unwrap()));
+                if r == -(crate::errno::EINTR as i64) && !super::signal::interrupted(th) {
+                    return 0;
+                }
+            }
+            r
+        };
+        return if watch {
+            inotify::read_with(actual, buf, len, wait)
+        } else {
+            event::read_with(actual, buf, len, wait)
+        };
+    }
+    #[cfg(feature = "native-fork")]
+    if _scalar
+        && pin.regular_access().is_none()
+        && super::fork::native::enabled()
+        && let Some(th) = super::thread::current()
+        && (super::poll::pipe(actual, pin.kind()).is_some() || net::can_pause_read(&pin))
+    {
+        let mut held = pin;
+        loop {
+            th.fork_wait.start_poll();
+            let n = read_once(&held, iov);
+            if th.fork_wait.end_poll() {
+                // The receiver has returned and dropped its local locks.
+                // Preserve the pin even if another thread replaces the slot.
+                held = th.fork_wait.hold_resources(th, held);
+                if n == -(crate::errno::EINTR as i64) && !super::signal::interrupted(th) {
+                    continue;
+                }
+            }
+            return Some(n);
+        }
+    }
+    Some(read_once(&pin, iov))
+}
+
+fn read_once(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> i64 {
+    use std::os::fd::AsRawFd;
+    special_read_kernel(pin, iov).unwrap_or_else(|| {
+        // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
+        let fd = pin.descriptor().as_raw_fd();
+        errno::check(unsafe { libc::readv(fd, iov.as_ptr(), iov.len() as i32) } as i64)
+    })
 }
 fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     let pin = match fdtab::pin_guest_io(fd) {
@@ -1193,7 +1246,7 @@ fn one(buf: u64, len: usize) -> [libc::iovec; 1] {
 
 pub fn read(a: [u64; 6]) -> i64 {
     let (fd, buf, len) = (a[0] as i32, a[1], a[2] as usize);
-    if let Some(r) = special_read(fd, &one(buf, len)) {
+    if let Some(r) = special_read(fd, &one(buf, len), true) {
         return r;
     }
     // SAFETY: guest buffer.
@@ -1323,7 +1376,7 @@ pub fn readv(a: [u64; 6]) -> i64 {
         Err(e) => return e,
     };
     let v = v.as_slice();
-    if let Some(r) = special_read(a[0] as i32, v) {
+    if let Some(r) = special_read(a[0] as i32, v, false) {
         return r;
     }
     // SAFETY: guest iovec array.
@@ -2441,10 +2494,19 @@ pub fn dup(a: [u64; 6]) -> i64 {
 pub fn dup3(a: [u64; 6]) -> i64 {
     super::close_effects::run(|| dup3_inner(a))
 }
+pub(super) fn check_dup3(old: i32, new: i32, flags: u64) -> Result<(), errno::Errno> {
+    if old == new || flags & !O_CLOEXEC != 0 {
+        return Err(errno::EINVAL);
+    }
+    if new < 0 || new as u64 >= super::cred::fd_limit() {
+        return Err(errno::EBADF);
+    }
+    Ok(())
+}
 fn dup3_inner(a: [u64; 6]) -> i64 {
     let (old, new, flags) = (a[0] as i32, a[1] as i32, a[2]);
-    if old == new || flags & !O_CLOEXEC != 0 {
-        return -(EINVAL as i64);
+    if let Err(e) = check_dup3(old, new, flags) {
+        return -(e as i64);
     }
     let guard = match fdtab::close_admission(new) {
         Ok(guard) => guard,
@@ -2475,7 +2537,7 @@ fn dup3_inner(a: [u64; 6]) -> i64 {
     if result < 0 {
         let error = errno::last();
         let restored = if was_visible {
-            fdtab::publish_guest(new)
+            fdtab::publish_existing(new)
         } else {
             Ok(())
         };
@@ -2490,7 +2552,7 @@ fn dup3_inner(a: [u64; 6]) -> i64 {
     {
         -(errno::last() as i64)
     } else {
-        fdtab::publish_guest(new)
+        fdtab::publish_existing(new)
             .map(|_| new as i64)
             .unwrap_or_else(|error| -(error as i64))
     };
@@ -2517,6 +2579,7 @@ pub fn pipe2(a: [u64; 6]) -> i64 {
         return -(error as i64);
     }
     let mut fds = [0i32; 2];
+    let txn = user_try!(super::shared_files::begin(false));
     // SAFETY: pipe into a local array.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
         return -(errno::last() as i64);
@@ -2524,32 +2587,7 @@ pub fn pipe2(a: [u64; 6]) -> i64 {
     for fd in fds {
         fdtab::set_flags(fd, flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
     }
-    let mut bytes = [0; 8];
-    bytes[..4].copy_from_slice(&fds[0].to_le_bytes());
-    bytes[4..].copy_from_slice(&fds[1].to_le_bytes());
-    if let Err(error) = super::user_memory::write_exact(out, &bytes) {
-        for fd in fds {
-            unsafe {
-                libc::close(fd);
-            }
-        }
-        return -(error as i64);
-    }
-    let _guard = fdtab::lifecycle();
-    for fd in fds {
-        if let Err(error) = fdtab::publish_guest(fd) {
-            for fd in fds {
-                if fdtab::visible(fd) {
-                    let _ = fdtab::withdraw_guest(fd);
-                }
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-            return -(error as i64);
-        }
-    }
-    0
+    super::shared_files::pair(txn, fds, out)
 }
 
 // Linux fcntl commands.
@@ -2667,6 +2705,9 @@ fn dup_from(fd: i32, min: i32, cloexec: bool) -> i64 {
     let _guard = fdtab::lifecycle();
     if let Err(error) = fdtab::require_guest_visible(fd) {
         return -(error as i64);
+    }
+    if min < 0 || min as u64 >= super::cred::fd_limit() {
+        return -(EINVAL as i64);
     }
     let cmd = if cloexec {
         libc::F_DUPFD_CLOEXEC
@@ -2934,6 +2975,14 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
         return r;
     }
     if let Some(r) = super::binder::ioctl(fd, req, arg) {
+        #[cfg(feature = "native-fork")]
+        if req as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ
+            && super::fork::native::enabled()
+            && let Some(th) = super::thread::current()
+        {
+            drop(pin);
+            th.fork_wait.finish_wait(th);
+        }
         return r;
     }
     if let Some(r) = super::ashmem::ioctl(fd, req, arg) {
@@ -3051,6 +3100,11 @@ pub fn close_range(a: [u64; 6]) -> i64 {
     }
     if flags & 2 != 0 && !super::thread::alone() {
         return -95;
+    }
+    if flags & 2 != 0
+        && let Err(error) = super::shared_files::unshare()
+    {
+        return -(error as i64);
     }
     for fd in super::fd_visibility::visible() {
         let u = fd as u32;

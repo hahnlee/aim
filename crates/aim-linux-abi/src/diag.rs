@@ -192,12 +192,15 @@ pub unsafe fn report(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_void
         let mc = (*uc).uc_mcontext as *const MContext64;
         let ss = &(*mc).ss;
         crate::diag!(
-            "[linux-abi] fatal signal {} at pc {:#x} ({}), fault addr {:#x}, esr {:#x}",
+            "[linux-abi] fatal signal {} at pc {:#x} ({}), fault addr {:#x}, esr {:#x}, pid {} tid {} group_exiting={}",
             sig,
             ss.pc,
             describe(ss.pc),
             (*info).si_addr as u64,
-            (*mc).es.esr
+            (*mc).es.esr,
+            libc::getpid(),
+            crate::sys::host_tid(),
+            crate::sys::group_exiting()
         );
         crate::diag!(
             "[linux-abi]   lr {:#x} ({}) sp {:#x}",
@@ -273,24 +276,30 @@ const FRAMES: usize = 16;
 /// [fp] is the caller's fp, [fp + 8] the return address), each read
 /// fault-safely; the walk stops at a record that does not lie above the
 /// last one.
-fn frames(mut fp: u64) {
-    for i in 0..FRAMES {
+pub(crate) fn frame_returns(mut fp: u64) -> impl Iterator<Item = u64> {
+    (0..FRAMES).map_while(move |_| {
+        if fp == 0 || fp % 16 != 0 {
+            return None;
+        }
         let mut rec = [0u64; 2];
         let mut got = 0u64;
         // SAFETY: a fault-safe copy from our own task into a local.
         let kr = unsafe {
             mach_vm_read_overwrite(mach_task_self_, fp, 16, rec.as_mut_ptr() as u64, &mut got)
         };
-        if fp == 0 || fp % 16 != 0 || kr != 0 || got != 16 || rec[1] == 0 {
-            return;
+        if kr != 0 || got != 16 || rec[1] == 0 {
+            return None;
         }
         // Return addresses may carry a PAC signature in the top bits.
         let ret = rec[1] & 0x00ff_ffff_ffff_ffff;
+        fp = if rec[0] > fp { rec[0] } else { 0 };
+        Some(ret)
+    })
+}
+
+fn frames(fp: u64) {
+    for (i, ret) in frame_returns(fp).enumerate() {
         crate::diag!("[linux-abi]   #{i:02} {ret:#x} ({})", describe(ret));
-        if rec[0] <= fp {
-            return;
-        }
-        fp = rec[0];
     }
 }
 

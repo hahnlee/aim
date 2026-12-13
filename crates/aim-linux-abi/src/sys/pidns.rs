@@ -179,7 +179,11 @@ pub fn watch(init: ProcessIdentity) -> io::Result<()> {
 /// members along when it dies, even by SIGKILL.
 pub fn watch_init(dir: &Path, init: ProcessIdentity) -> io::Result<()> {
     detach()?;
-    watch_existing_table(dir, init, report_ready)
+    watch_existing_table(dir, init, || {
+        #[cfg(feature = "native-fork")]
+        super::event::relay_clock(dir)?;
+        report_ready()
+    })
 }
 
 /// Leave the starting process: the watcher belongs to launchd, outside

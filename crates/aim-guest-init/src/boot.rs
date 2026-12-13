@@ -126,6 +126,8 @@ pub struct BootOptions {
     pub linux_run: Option<PathBuf>,
     /// `linux-run --gpu`, `--vulkan` and `--display` for every service.
     pub gpu: Option<PathBuf>,
+    /// Renderer bundle for a private GPU daemon for this boot.
+    pub gpu_daemon: Option<PathBuf>,
     pub vulkan: Option<PathBuf>,
     pub display: Option<PathBuf>,
     pub trace: bool,
@@ -174,6 +176,7 @@ impl BootOptions {
             exclude: BTreeSet::new(),
             linux_run: None,
             gpu: None,
+            gpu_daemon: None,
             vulkan: None,
             display: None,
             trace: false,
@@ -347,6 +350,7 @@ pub struct Boot {
     /// registered once servicemanager is ready.
     native_services: Option<Arc<NativeServices>>,
     /// Drops after executor's HostLauncher has killed and reaped its children.
+    gpu_daemon: Option<crate::gpu::Daemon>,
     _verity_control: Option<aim_storage::verity_control::RunningServer>,
     posix_control: Option<Arc<aim_storage::posix_broker::Controller>>,
     _pty_owner: Option<aim_storage::pty_owner::transport::RunningServer>,
@@ -691,6 +695,7 @@ impl Boot {
             &mut options.runtime,
             &mut options.linux_run,
             &mut options.gpu,
+            &mut options.gpu_daemon,
             &mut options.vulkan,
             &mut options.display,
             &mut options.ce_keychain,
@@ -1171,12 +1176,21 @@ impl Boot {
         if let Some(services) = &native_services {
             services.start_app_host_package_boot();
         }
+        let gpu_daemon = match (&options.gpu_daemon, options.mode) {
+            (Some(bundle), RunMode::Run) => {
+                Some(crate::gpu::Daemon::start(bundle).map_err(|e| format!("GPU daemon: {e}"))?)
+            }
+            _ => None,
+        };
         let linux_run = LinuxRun {
             binary: linux_run_binary,
             image: options.image.clone(),
             path_map_file: layout.path_map_file(),
             binder: Some(binder_name),
-            gpu: options.gpu.clone(),
+            gpu: gpu_daemon
+                .as_ref()
+                .map(|d| d.dir.clone())
+                .or_else(|| options.gpu.clone()),
             vulkan: options.vulkan.clone(),
             display: options.display.clone(),
             trace: options.trace,
@@ -1288,6 +1302,7 @@ impl Boot {
             _sockets: sockets,
             binder,
             native_services,
+            gpu_daemon,
             _verity_control: verity_control,
             posix_control,
             _pty_owner: pty_owner,
@@ -1593,6 +1608,12 @@ impl Boot {
         let mut idle_since: Option<Instant> = None;
         let mut steps = 0usize;
         loop {
+            if let Some(renderer) = &mut self.gpu_daemon
+                && let Err(error) = renderer.check()
+            {
+                self.report.fatal = Some(format!("GPU daemon: {error}"));
+                break;
+            }
             steps += 1;
             if steps > 1_000_000 {
                 self.report.log.push("step limit reached".to_string());

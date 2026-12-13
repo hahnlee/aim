@@ -213,6 +213,10 @@ impl Drop for Reservation {
             }
             return;
         };
+        // A native fork child discards the copies of its parent's peers.
+        if self.owner.host_pid != std::process::id() as i32 {
+            return;
+        }
         let release = || -> io::Result<()> {
             let table = Table::open(dir, true)?;
             if table.read(self.tid) == self.owner {

@@ -79,6 +79,31 @@ pub fn init(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "native-fork")]
+pub(super) fn reconnect_child() -> Result<(), i32> {
+    if let Some(name) = NAME.get() {
+        aim_binder_host::client::after_native_fork();
+        init(name).map_err(|e| {
+            crate::diag!("fork Binder reconnect: {e}");
+            crate::errno::EIO
+        })?;
+        let client = CLIENT.lock().unwrap();
+        let client = client.as_ref().ok_or(ENODEV)?;
+        let mut ports = std::collections::HashMap::new();
+        for (fd, kind) in super::fdtab::fds_where(|k| matches!(k, Kind::Binder(_))) {
+            let Kind::Binder(mut file) = kind else {
+                unreachable!()
+            };
+            file.port = match ports.entry(file.port) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => *e.insert(client.inherit(fd)?),
+            };
+            super::fdtab::insert(fd, Kind::Binder(file));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn socket_carriers_configured() -> bool {
     CLIENT.lock().unwrap().is_some()
 }
@@ -324,6 +349,16 @@ pub fn ioctl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
         let _ = file.interrupt(tid);
     };
     let r = super::signal::interruptible(&interrupt, || {
+        #[cfg(feature = "native-fork")]
+        if cmd as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ
+            && super::fork::native::enabled()
+            && let Some(th) = super::thread::current()
+            && !th.fork_wait.start_binder()
+        {
+            // Drop the pin before acknowledging. The syscall dispatcher
+            // retries when there is no guest signal to deliver.
+            return Err(EINTR);
+        }
         file.ioctl(tid, cmd as u32, arg, &mut Guest::default())
     });
     Some(match r {

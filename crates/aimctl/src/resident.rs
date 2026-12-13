@@ -82,7 +82,7 @@ fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
     }
     for (path, what) in [
         (selected.image.clone(), "the selected image"),
-        (aim_paths::angle(), "ANGLE"),
+        (aim_paths::gpu_daemon(), "GPU daemon"),
         (aim_paths::moltenvk(), "MoltenVK"),
     ] {
         if !path.exists() {
@@ -221,8 +221,8 @@ fn guest_init_args(
         "--data".into(),
         files.data.clone().into(),
         "--run".into(),
-        "--gpu".into(),
-        aim_paths::angle().into(),
+        "--gpu-daemon".into(),
+        aim_paths::gpu_daemon().into(),
         "--vulkan".into(),
         aim_paths::moltenvk().into(),
         "--display".into(),
@@ -967,6 +967,8 @@ mod tests {
         let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
         assert_eq!(after("--data"), "/d");
         assert_eq!(after("--display"), "/d.aimctl/display");
+        assert_eq!(Path::new(after("--gpu-daemon")), aim_paths::gpu_daemon());
+        assert!(!args.contains(&"--gpu"));
         assert!(args.contains(&"--run"));
         assert!(!args.contains(&"--binder-trace"));
         assert!(!args.contains(&"--androidboot"));

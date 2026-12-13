@@ -172,17 +172,6 @@ pub fn run(mut opts: RunOptions) -> String {
     if let Err(e) = vfs::init(opts.root, opts.path_map) {
         return e;
     }
-    if let Some(runtime) = vfs::standalone_runtime()
-        && !opts
-            .runtime_args
-            .iter()
-            .any(|arg| arg.as_bytes() == b"--runtime")
-    {
-        opts.runtime_args.extend([
-            CString::new("--runtime").unwrap(),
-            CString::new(std::os::unix::ffi::OsStrExt::as_bytes(runtime.as_os_str())).unwrap(),
-        ]);
-    }
     if let Err(error) = start_verity_runtime() {
         return error;
     }
@@ -241,6 +230,8 @@ pub fn run(mut opts: RunOptions) -> String {
     if let Err(error) = vfs::publish_process_namespace() {
         return format!("process mount namespace: errno {error}");
     }
+    #[cfg(feature = "native-fork")]
+    sys::posix_locks::set_fork_locator(opts.posix_control.clone());
     let posix_admission = if opts.mount_namespace_from_init {
         sys::posix_locks::start_external(opts.posix_control.as_deref())
     } else {

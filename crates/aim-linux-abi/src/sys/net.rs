@@ -1193,6 +1193,7 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
     if let Err(error) = super::user_memory::prepare_write(sv, std::mem::size_of_val(&fds)) {
         return -(error as i64);
     }
+    let txn = user_try!(super::shared_files::begin(false));
     // SAFETY: socketpair into a local array.
     if unsafe { libc::socketpair(libc::AF_UNIX, host_ty, 0, fds.as_mut_ptr()) } < 0 {
         return -(errno::last() as i64);
@@ -1212,42 +1213,7 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
-    let publication = {
-        let _admission = fdtab::lifecycle();
-        let mut result = Ok(());
-        for (index, &fd) in fds.iter().enumerate() {
-            if let Err(error) = fdtab::publish_guest(fd) {
-                for &published in &fds[..index] {
-                    fdtab::withdraw_guest(published)
-                        .expect("socketpair publication owns visibility");
-                }
-                result = Err(error);
-                break;
-            }
-        }
-        if result.is_ok() {
-            // SAFETY: guest int[2], before another thread can close its slots.
-            result = unsafe { super::user_memory::write_value(sv, &fds) };
-            if result.is_err() {
-                for &fd in &fds {
-                    fdtab::withdraw_guest(fd).expect("socketpair owns unpublished result");
-                }
-            }
-        }
-        result
-    };
-    match publication {
-        Ok(()) => 0,
-        Err(error) => {
-            for fd in fds {
-                fdtab::on_close(fd);
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-            -(error as i64)
-        }
-    }
+    super::shared_files::pair(txn, fds, sv)
 }
 
 /// Whether `fd` is a file the layer keeps as a host socket that is no
@@ -1723,19 +1689,49 @@ pub fn accept4(a: [u64; 6]) -> i64 {
     if flags & !(L_SOCK_NONBLOCK | L_SOCK_CLOEXEC) != 0 {
         return -(EINVAL as i64);
     }
+    if let Err(error) = fdtab::check_capacity() {
+        return -(error as i64);
+    }
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
-    // SAFETY: accept into local storage.
-    let nfd = unsafe {
-        libc::accept(
-            fd,
-            (&mut sa as *mut libc::sockaddr_storage).cast(),
-            &mut len,
-        )
+    #[cfg(feature = "native-fork")]
+    let mut input = input;
+    let nfd = loop {
+        #[cfg(feature = "native-fork")]
+        let peer = super::thread::current().filter(|_| super::fork::native::enabled());
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
+        // SAFETY: accept into local storage.
+        let nfd = unsafe {
+            libc::accept(
+                fd,
+                (&mut sa as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        };
+        let err = errno::last();
+        #[cfg(feature = "native-fork")]
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+        {
+            if nfd < 0 && err == errno::EINTR {
+                input = th.fork_wait.hold_resources(th, input);
+                if !super::signal::interrupted(th) {
+                    len = std::mem::size_of_val(&sa) as u32;
+                    continue;
+                }
+            } else {
+                // A new socket must be published before a child can inherit it.
+                th.fork_wait.cancel_poll();
+            }
+        }
+        if nfd < 0 {
+            return -(err as i64);
+        }
+        break nfd;
     };
-    if nfd < 0 {
-        return -(errno::last() as i64);
-    }
     // Darwin accepted sockets inherit O_NONBLOCK; Linux's do not.
     // SAFETY: plain fcntl on the new fd.
     unsafe {
@@ -1804,14 +1800,7 @@ pub fn accept4(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
-    if let Err(error) = fdtab::publish_guest(nfd) {
-        fdtab::on_close(nfd);
-        unsafe {
-            libc::close(nfd);
-        }
-        return -(error as i64);
-    }
-    nfd as i64
+    super::shared_files::opened(nfd as i64)
 }
 
 fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
@@ -2071,9 +2060,6 @@ impl IncomingControl {
             }
         }
     }
-    fn deliver(&mut self, fd: i32) {
-        self.owned.retain(|entry| entry.0 != fd);
-    }
 }
 impl std::ops::Deref for IncomingControl {
     type Target = [u8];
@@ -2198,7 +2184,7 @@ fn control_to_guest(
     msgs.extend(ip);
     let received: Vec<i32> = msgs
         .iter()
-        .filter(|(_, ty, _)| *ty == L_SCM_RIGHTS)
+        .filter(|(level, ty, _)| (*level, *ty) == (L_SOL_SOCKET, L_SCM_RIGHTS))
         .flat_map(|(_, _, data)| {
             data.chunks_exact(4)
                 .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -2217,23 +2203,60 @@ fn control_to_guest(
             return Err(-(errno::last() as i64));
         }
     }
-    let _admission = (!received.is_empty()).then(fdtab::lifecycle);
+    let txn = if received.is_empty() {
+        None
+    } else {
+        user_try!(super::shared_files::begin(false))
+    };
+    let mut admission = (!received.is_empty()).then(fdtab::lifecycle);
     let mut planned = 0;
-    for (_, ty, data) in &msgs {
-        let clen = 16 + data.len();
-        if out != 0 && planned + clen <= cap {
-            if *ty == L_SCM_RIGHTS {
-                for raw in data.chunks_exact(4) {
-                    if let Err(error) = host.publish(i32::from_ne_bytes(raw.try_into().unwrap())) {
-                        host.withdraw_publication();
-                        return Err(error);
-                    }
+    let mut flags = 0;
+    for (level, ty, data) in &mut msgs {
+        if (*level, *ty) == (L_SOL_SOCKET, L_SCM_RIGHTS) {
+            // Linux delivers as many whole descriptors as fit, even when
+            // there is no room for the last record's alignment padding.
+            let room = if out == 0 {
+                0
+            } else {
+                cap.saturating_sub(planned + 16) & !3
+            };
+            if data.len() > room {
+                flags |= L_MSG_CTRUNC;
+                data.truncate(room);
+            }
+            if data.is_empty() {
+                continue;
+            }
+            for raw in data.chunks_exact(4) {
+                if let Err(error) = host.publish(i32::from_ne_bytes(raw.try_into().unwrap())) {
+                    host.withdraw_publication();
+                    return Err(error);
                 }
             }
+        }
+        let clen = 16 + data.len();
+        if out != 0 && planned + clen <= cap {
             planned += ((clen + 7) & !7).min(cap - planned);
         }
     }
-    let (mut w, mut flags) = (0usize, 0);
+    let mut batch = txn.as_ref().map(|txn| txn.batch());
+    if let Some(batch) = &mut batch {
+        // Pinning and moving slots take lifecycle admission internally.
+        // Update the owner even on failure so Drop closes the final slot.
+        drop(admission.take());
+        for (level, ty, data) in &mut msgs {
+            if (*level, *ty) != (L_SOL_SOCKET, L_SCM_RIGHTS) {
+                continue;
+            }
+            for raw in data.chunks_exact_mut(4) {
+                let old = i32::from_ne_bytes(raw[..].try_into().unwrap());
+                let entry = host.owned.iter_mut().find(|e| e.0 == old).unwrap();
+                user_try!(batch.install(&mut entry.0));
+                raw.copy_from_slice(&entry.0.to_ne_bytes());
+            }
+        }
+    }
+    let mut w = 0usize;
     // Credentials come last and carry no descriptors to publish. Keep
     // the common credentials-only receive entirely on the stack here.
     let credentials = cred.map(|c| {
@@ -2253,7 +2276,10 @@ fn control_to_guest(
     ) {
         let clen = 16 + data.len();
         let space = (clen + 7) & !7;
-        if out == 0 || w + clen > cap {
+        if out == 0
+            || w + clen > cap
+            || (level == L_SOL_SOCKET && ty == L_SCM_RIGHTS && data.is_empty())
+        {
             flags |= L_MSG_CTRUNC;
             continue;
         }
@@ -2274,13 +2300,12 @@ fn control_to_guest(
             out.wrapping_add(w as u64),
             rec
         ));
-        if ty == L_SCM_RIGHTS {
-            for raw in data.chunks_exact(4) {
-                host.deliver(i32::from_ne_bytes(raw.try_into().unwrap()));
-            }
-        }
         w += rec.len();
     }
+    if let Some(batch) = batch {
+        batch.commit();
+    }
+    host.owned.retain(|&(_, published)| !published);
     Ok((w, flags))
 }
 
@@ -3686,6 +3711,35 @@ pub(super) fn socket_chowned(fd: i32, uid: u32) {
     {
         owner.uid = uid;
     }
+}
+
+// Stream reads consume no framing bytes before returning EINTR. A
+// timed receive cannot be restarted with a new full timeout.
+#[cfg(feature = "native-fork")]
+pub(super) fn can_pause_read(pin: &fdtab::Pinned) -> bool {
+    use std::os::fd::AsRawFd;
+    if !pin.socket_allowed()
+        || !matches!(pin.kind(), Some(Kind::Sock(s)) if s.ty == SockType::Stream
+            && matches!(s.family, Family::Unix | Family::Inet(_)))
+    {
+        return false;
+    }
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of_val(&tv) as libc::socklen_t;
+    // SAFETY: a pinned socket and a writable timeval.
+    let rc = unsafe {
+        libc::getsockopt(
+            pin.descriptor().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw mut tv).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && tv.tv_sec == 0 && tv.tv_usec == 0
 }
 
 /// read/readv on a socket with Linux state (a plain host read, accounted,

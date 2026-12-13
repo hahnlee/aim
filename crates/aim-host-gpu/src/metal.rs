@@ -7,6 +7,7 @@
 //! texture keeps the buffer, until the image is destroyed.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::os::fd::{AsRawFd, BorrowedFd};
 
 use aim_hostcall::gpu::ImportBuffer;
 
@@ -101,7 +102,57 @@ pub fn device(display: usize) -> Option<Id> {
     }
 }
 
+// Capture-free Objective-C block, as in aim_sync_file::metal. Metal
+// retains the mapping even after the session closes if a blit is pending.
+#[repr(C)]
+struct Deallocator {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*const Deallocator, Id, usize),
+    descriptor: &'static [usize; 2],
+}
+// SAFETY: immutable global block with no captures.
+unsafe impl Sync for Deallocator {}
+unsafe extern "C" {
+    static _NSConcreteGlobalBlock: [*const c_void; 32];
+}
+unsafe extern "C" fn unmap(_: *const Deallocator, address: Id, length: usize) {
+    // SAFETY: the exact range mapped for this MTLBuffer.
+    unsafe { libc::munmap(address, length) };
+}
+static UNMAP: Deallocator = Deallocator {
+    isa: (&raw const _NSConcreteGlobalBlock).cast(),
+    flags: 1 << 28,
+    reserved: 0,
+    invoke: unmap,
+    descriptor: &[0, size_of::<Deallocator>()],
+};
+
+/// Import a shared gralloc file into the renderer's own address space.
+///
+/// # Safety
+/// The display must be initialized and the backing file must stay sized
+/// for the image until Metal releases it.
+#[cfg(feature = "gpu-study")]
+pub unsafe fn import_fd(a: &mut ImportBuffer, fd: BorrowedFd<'_>) -> i64 {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: fstat initializes stat on success.
+    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0
+        || unsafe { stat.assume_init() }.st_size < a.length as i64
+        || a.length > i64::MAX as u64
+    {
+        return EINVAL;
+    }
+    a.address = 0;
+    import(a, Some(fd))
+}
+
 pub fn import_buffer(a: &mut ImportBuffer) -> i64 {
+    import(a, None)
+}
+
+fn import(a: &mut ImportBuffer, fd: Option<BorrowedFd<'_>>) -> i64 {
     let page = 16384;
     let Some((pixel_format, bpp, internal)) = metal_format(a.format) else {
         return EINVAL;
@@ -125,10 +176,34 @@ pub fn import_buffer(a: &mut ImportBuffer) -> i64 {
     let display = crate::display::host(a.display as usize);
     let image = (|| {
         let device = device(display)?;
+        let length = a.length as usize;
+        let (address, deallocator) = if let Some(fd) = fd {
+            // SAFETY: a new shared view of the validated file range.
+            let addr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if addr == libc::MAP_FAILED {
+                return None;
+            }
+            (addr, &raw const UNMAP)
+        } else {
+            (a.address as Id, std::ptr::null())
+        };
         let buffer = send!(device, c"newBufferWithBytesNoCopy:length:options:deallocator:" => Id,
-            *mut c_void = a.address as *mut c_void, usize = a.length as usize,
-            usize = MTL_STORAGE_MODE_SHARED, Id = std::ptr::null_mut());
+            Id = address, usize = length, usize = MTL_STORAGE_MODE_SHARED,
+            *const Deallocator = deallocator);
         if buffer.is_null() {
+            if fd.is_some() {
+                // SAFETY: no buffer took ownership.
+                unsafe { libc::munmap(address, length) };
+            }
             return None;
         }
         // SAFETY: a class name.

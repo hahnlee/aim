@@ -57,6 +57,7 @@ pub enum Action {
     Art,
     BootImage,
     Angle,
+    GpuDaemon,
     MoltenVk,
     SystemServer,
     ProductProperties,

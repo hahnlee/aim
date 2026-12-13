@@ -271,6 +271,22 @@ pub(crate) fn exec_reset() {
     }
 }
 
+#[cfg(feature = "native-fork")]
+pub(crate) fn realias_after_fork() -> Result<(), i32> {
+    // Darwin copies the two views independently. New stubs written in
+    // the child must be visible at their inherited executable addresses.
+    for island in ISLANDS.lock().unwrap().iter() {
+        vm::alias(
+            island.rw,
+            ISLAND_SIZE,
+            Some(island.rx),
+            libc::PROT_READ | libc::PROT_EXEC,
+        )
+        .ok_or(crate::errno::ENOMEM)?;
+    }
+    Ok(())
+}
+
 /// Fork: the islands. The child gets a copy of each executable view with
 /// the guest's memory; its writable view is host memory, which it makes
 /// anew from that copy.

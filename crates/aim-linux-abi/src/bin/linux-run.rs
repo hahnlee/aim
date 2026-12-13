@@ -112,6 +112,17 @@ fn host_environment() -> Vec<Vec<u8>> {
     out
 }
 
+#[cfg(feature = "native-fork")]
+fn renderer_proxy(dir: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::read_link(dir.join("libGLESv2.dylib")).is_ok_and(|p| p == Path::new("libEGL.dylib"))
+        && dir.join("libEGL.dylib").is_file()
+        && dir
+            .join("gpu.sock")
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
+}
+
 fn main() {
     // Before any runtime initialization or threads, own the macOS privacy request.
     let responsibility = aim_process::responsible_pid().and_then(|pid| {
@@ -186,6 +197,12 @@ fn main() {
         return;
     }
     let mut args = std::env::args_os().skip(1);
+    #[cfg(feature = "native-fork")]
+    let mut native_study = false;
+    #[cfg(feature = "native-fork")]
+    let mut native_boot = false;
+    #[cfg(feature = "native-fork")]
+    let mut spawn_only = false;
     let mut root = PathBuf::from("/");
     // Unset: the default, looked up (and migrated) only when used.
     let mut cache = None;
@@ -224,6 +241,12 @@ fn main() {
         match a.to_str().unwrap_or("") {
             // The audio host module's CoreAudio process (docs/audio.md).
             "--audio-io" => aim_host_audio::io::main(),
+            #[cfg(feature = "native-fork")]
+            "--native-fork-study" => native_study = true,
+            #[cfg(feature = "native-fork")]
+            "--native-fork-boot-study" => native_boot = true,
+            #[cfg(feature = "native-fork")]
+            "--spawn-only" => spawn_only = true,
             "--root" => root = PathBuf::from(value()),
             "--cache" => cache = Some(Some(PathBuf::from(value()))),
             "--no-cache" => cache = Some(None),
@@ -309,11 +332,50 @@ fn main() {
             "--exec" => execfn = Some(value().into_vec()),
             "--help" | "-h" => {
                 println!("{USAGE}");
+                #[cfg(feature = "native-fork")]
+                {
+                    println!(
+                        "  --native-fork-study    experimental fork for stand-alone guest tests"
+                    );
+                    println!(
+                        "  --spawn-only           disable automatic native fork with the GPU daemon"
+                    );
+                }
                 std::process::exit(0);
             }
             _ => break Some(a),
         }
     };
+    #[cfg(feature = "native-fork")]
+    {
+        let compatible =
+            path_map.is_some() && binder.is_some() && gpu.as_deref().is_some_and(renderer_proxy);
+        if native_boot && !compatible || spawn_only && (native_boot || native_study) {
+            eprintln!("linux-run: incompatible fork mode or missing GPU proxy");
+            std::process::exit(2);
+        }
+        if spawn_only {
+            runtime_args.push(cstring("--spawn-only"));
+        } else if compatible {
+            aim_linux_abi::sys::enable_native_fork();
+        }
+    }
+    #[cfg(feature = "native-fork")]
+    if native_study {
+        if root.canonicalize().map_or(true, |p| p == Path::new("/"))
+            || path_map.is_some()
+            || binder.is_some()
+            || by_pid.is_some()
+            || gpu.is_some()
+            || vulkan.is_some()
+            || display.is_some()
+            || posix_control.is_some()
+        {
+            eprintln!("linux-run: native fork study requires an isolated standalone root");
+            std::process::exit(2);
+        }
+        aim_linux_abi::sys::enable_native_fork();
+    }
     let cache = cache.unwrap_or_else(aim_linux_abi::cache::Cache::default_dir);
     runtime_args.extend([cstring("--root"), cstring(root.as_os_str().as_bytes())]);
     if let Some(path) = &posix_control {

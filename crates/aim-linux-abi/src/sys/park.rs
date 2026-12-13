@@ -145,11 +145,66 @@ fn new_timer_kq() -> Option<i32> {
     // Out of the guest's way and out of /proc/self/fd. If the guest closes
     // it anyway, arming fails with EBADF and a new one is made.
     let kq = super::fdtab::hide(kq);
-    std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("linux-abi-timers".into())
         .spawn(move || timer_loop(kq))
-        .ok()?;
+        .is_err()
+    {
+        super::fdtab::unhide(kq);
+        // SAFETY: creation failed and the queue was never published.
+        unsafe { libc::close(kq) };
+        return None;
+    }
     Some(kq)
+}
+
+#[cfg(feature = "native-fork")]
+pub(super) fn worker_count() -> i32 {
+    i32::from(*TIMER_KQ.lock().unwrap() >= 0)
+}
+
+// Between batches the worker owns no runtime locks. Even if kevent
+// returns during fork, only the parent processes the returned events.
+#[cfg(feature = "native-fork")]
+static WAITING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(feature = "native-fork")]
+const HELD: i32 = -2;
+
+#[cfg(feature = "native-fork")]
+pub(super) struct PausedTimer(i32);
+
+#[cfg(feature = "native-fork")]
+impl PausedTimer {
+    pub(super) fn hold() -> Result<Self, i32> {
+        let kq = *TIMER_KQ.lock().unwrap();
+        if kq >= 0 {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(10);
+            while WAITING.compare_exchange(kq, HELD, SeqCst, SeqCst).is_err() {
+                if std::time::Instant::now() >= until {
+                    return Err(crate::errno::EAGAIN);
+                }
+                std::thread::yield_now();
+            }
+        }
+        Ok(Self(kq))
+    }
+
+    pub(super) fn discard(mut self) {
+        if self.0 >= 0 {
+            // Darwin did not inherit the kqueue or its worker. Do not
+            // close the number, which is already free in this process.
+            super::fdtab::unhide(self.0);
+            *TIMER_KQ.lock().unwrap() = -1;
+            self.0 = -1;
+        }
+    }
+}
+
+#[cfg(feature = "native-fork")]
+impl Drop for PausedTimer {
+    fn drop(&mut self) {
+        WAITING.store(self.0, SeqCst);
+    }
 }
 
 /// The current timer kqueue; `stale` (one that failed with EBADF) is
@@ -188,6 +243,37 @@ pub const PTIMER_EXPIRY: u64 = 1 << 63;
 
 /// `udata` of a timerfd's expiry, handed to `event`.
 pub const TIMERFD_EXPIRY: u64 = 1 << 62;
+
+/// Changes to the shared open description can advance a deadline even
+/// when the process setting it exits before the timer fires.
+pub(super) fn watch_timer(fd: i32) -> Result<(), i32> {
+    watch_write(fd, TIMERFD_EXPIRY)
+}
+
+#[cfg(feature = "native-fork")]
+const CLOCK_CHANGE: u64 = 1 << 61;
+
+#[cfg(feature = "native-fork")]
+pub(super) fn watch_clock(fd: i32) -> Result<(), i32> {
+    watch_write(fd, CLOCK_CHANGE)
+}
+
+fn watch_write(fd: i32, udata: u64) -> Result<(), i32> {
+    let kq = timer_kq(-1).ok_or(crate::errno::EIO)?;
+    let change = libc::kevent64_s {
+        ident: fd as u64,
+        filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: libc::NOTE_WRITE,
+        data: 0,
+        udata,
+        ext: [0, 0],
+    };
+    if kevent(kq, &change) < 0 {
+        return Err(crate::errno::last());
+    }
+    Ok(())
+}
 
 /// A fresh identifier for [`arm_event`].
 pub fn timer_id() -> u64 {
@@ -247,6 +333,8 @@ fn timer_loop(kq: i32) {
     // SAFETY: an all-zero kevent64_s is valid.
     let mut evs: [libc::kevent64_s; 16] = unsafe { std::mem::zeroed() };
     loop {
+        #[cfg(feature = "native-fork")]
+        WAITING.store(kq, SeqCst);
         // SAFETY: waiting for events into a local buffer.
         let n = unsafe {
             libc::kevent64(
@@ -259,7 +347,12 @@ fn timer_loop(kq: i32) {
                 std::ptr::null(),
             )
         };
-        if n < 0 && crate::errno::last() == EINTR {
+        let interrupted = n < 0 && crate::errno::last() == EINTR;
+        #[cfg(feature = "native-fork")]
+        while WAITING.compare_exchange(kq, -1, SeqCst, SeqCst) == Err(HELD) {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        if interrupted {
             continue;
         }
         if n < 0 {
@@ -267,6 +360,11 @@ fn timer_loop(kq: i32) {
             return;
         }
         for ev in &evs[..n as usize] {
+            #[cfg(feature = "native-fork")]
+            if ev.udata == CLOCK_CHANGE {
+                super::event::clock_was_set();
+                continue;
+            }
             if ev.udata & PTIMER_EXPIRY != 0 {
                 super::ptimer::expired(ev.ident);
             } else if ev.udata == TIMERFD_EXPIRY {
@@ -296,7 +394,7 @@ fn sleep_until(deadline: Deadline) -> Result<(), u64> {
         if super::signal::interrupted(th) {
             return Err(left);
         }
-        th.park.park(th.tid, Some(deadline));
+        th.park_for_fork(Some(deadline));
     }
 }
 
@@ -384,11 +482,10 @@ fn cpu_sleep(cpu: clock::CpuClock, flags: u64, ns: u64, rem: u64) -> i64 {
         }
         if super::signal::interrupted(th) {
             if !absolute && rem != 0 {
-                write_timespec(rem, left);
+                user_try!(write_timespec(rem, left));
             }
             return -(EINTR as i64);
         }
-        th.park
-            .park(th.tid, Some(clock::TimerClock::Cpu(cpu).deadline(end)));
+        th.park_for_fork(Some(clock::TimerClock::Cpu(cpu).deadline(end)));
     }
 }

@@ -24,6 +24,7 @@
 #include <linux/sync_file.h>
 #include <media/NdkImageReader.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,9 +89,9 @@ static GLuint program(void) {
 }
 
 // A triangle covering the centre of the target, clear color elsewhere.
-static void frame(GLuint prog, float r, float g, float b) {
+static void draw_frame(GLuint prog, float r, float g, float b, int w, int h) {
     static const float kTriangle[] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
-    glViewport(0, 0, W, H);
+    glViewport(0, 0, w, h);
     glClearColor(r, g, b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glUseProgram(prog);
@@ -151,12 +152,138 @@ static void packed_readback(EGLDisplay dpy, EGLConfig config, EGLContext ctx, EG
     eglDestroySurface(dpy, surface);
 }
 
+static void frame(GLuint prog, float r, float g, float b) {
+    draw_frame(prog, r, g, b, W, H);
+}
+
+static void wait_frame(GLsync fence) {
+    GLenum result = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 5000000000ull);
+    CHECK(result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED,
+          "client wait %x", result);
+    glDeleteSync(fence);
+}
+
+// Separate rendering completion from copying an entire RGBA frame to the client.
+static void large_frame(EGLDisplay dpy, EGLConfig config, EGLContext ctx, GLuint program, int inited) {
+    enum { WIDTH = 1920, HEIGHT = 1080, N = 12 };
+    const EGLint attrs[] = {EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT, EGL_NONE};
+    EGLSurface surface = eglCreatePbufferSurface(dpy, config, attrs);
+    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "large pbuffer");
+    uint8_t* pixels = malloc(WIDTH * HEIGHT * 4);
+    CHECK(pixels, "readback storage");
+    double draw = 0, copy = 0;
+    for (int i = 0; i <= N; i++) {
+        double start = now_ns();
+        draw_frame(program, i & 1, 0, !(i & 1), WIDTH, HEIGHT);
+        glFinish();
+        double done = now_ns();
+        glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (i) {
+            draw += done - start;
+            copy += now_ns() - done;
+        }
+        CHECK(glGetError() == GL_NO_ERROR && pixels[0] == ((i & 1) ? 255 : 0) &&
+              pixels[2] == ((i & 1) ? 0 : 255) &&
+              pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "large frame %d", i);
+    }
+    // Outside the timed region, grow from an odd-width subrectangle to
+    // the full image again. Cross a triangle edge to catch row inversion.
+    enum { X = 701, Y = 517, RW = 67, RH = 45 };
+    uint8_t rect[RW * RH * 4];
+    glReadPixels(X, Y, RW, RH, GL_RGBA, GL_UNSIGNED_BYTE, rect);
+    for (int row = 0; row < RH; row++) {
+        CHECK(memcmp(rect + row * RW * 4, pixels + ((Y + row) * WIDTH + X) * 4, RW * 4) == 0,
+              "readback rectangle row %d", row);
+    }
+    glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR, "readback after resize");
+    char path[64];
+    snprintf(path, sizeof(path), "/data/local/tmp/frame-%d.rgba", inited);
+    FILE* file = fopen(path, "wb");
+    CHECK(file && fwrite(pixels, 4, WIDTH * HEIGHT, file) == WIDTH * HEIGHT && fclose(file) == 0,
+          "save comparison frame");
+    double t = 0;
+    for (int i = 0; i <= 100; i++) {
+        draw_frame(program, i & 1, 0, !(i & 1), WIDTH, HEIGHT);
+        glFinish();
+        if (!i) t = now_ns();
+    }
+    printf("hd_only %d %.2f\n", inited, (now_ns() - t) / 1e5);
+    glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR && pixels[2] == 255 &&
+          pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "draw-only pixels");
+    // No new GPU work between calls. Isolate the synchronous round trip.
+    glFinish();
+    t = now_ns();
+    for (int i = 0; i < 200; i++) glFinish();
+    printf("idle_finish %d %.3f\n", inited, (now_ns() - t) / 2e5);
+    CHECK(!glFenceSync(0, 0) && glGetError() == GL_INVALID_ENUM, "invalid fence condition");
+    CHECK(!glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 1) && glGetError() == GL_INVALID_VALUE,
+          "invalid fence flags");
+    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(fence && glIsSync(fence), "create fence");
+    glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
+    glFlush();
+    GLenum poll = glClientWaitSync(fence, 0, 0);
+    CHECK(poll == GL_TIMEOUT_EXPIRED || poll == GL_CONDITION_SATISFIED ||
+          poll == GL_ALREADY_SIGNALED, "poll %x", poll);
+    GLint value = -1;
+    GLsizei length = -1;
+    glGetSynciv(fence, GL_SYNC_CONDITION, 0, &length, &value);
+    CHECK(length == 0 && value == -1, "zero-length fence query");
+    glGetSynciv(fence, GL_SYNC_CONDITION, -1, &length, &value);
+    CHECK(glGetError() == GL_INVALID_VALUE && length == 0 && value == -1, "invalid fence query");
+    glGetSynciv(fence, GL_OBJECT_TYPE, 1, NULL, &value);
+    CHECK(value == GL_SYNC_FENCE, "fence type");
+    glGetSynciv(fence, GL_SYNC_CONDITION, 1, &length, &value);
+    CHECK(length == 1 && value == GL_SYNC_GPU_COMMANDS_COMPLETE, "fence condition");
+    wait_frame(fence);
+    CHECK(!glIsSync(fence) && glGetError() == GL_NO_ERROR, "delete fence");
+
+    // Bound outstanding work without waiting for the newest frame each time.
+    enum { depth = 3 };
+    GLsync pending[depth] = {0};
+    double wait = 0, issue = 0, create = 0, flush = 0;
+    t = now_ns();
+    for (int i = 0; i < 100; i++) {
+        double start = now_ns();
+        if (i >= depth) wait_frame(pending[i % depth]);
+        double ready = now_ns();
+        draw_frame(program, i & 1, 0, !(i & 1), WIDTH, HEIGHT);
+        double drawn = now_ns();
+        pending[i % depth] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        CHECK(pending[i % depth], "frame fence %d", i);
+        double created = now_ns();
+        glFlush();
+        flush += now_ns() - created;
+        wait += ready - start;
+        issue += drawn - ready;
+        create += created - drawn;
+    }
+    double drain = now_ns();
+    for (int i = 100 - depth; i < 100; i++) wait_frame(pending[i % depth]);
+    double end = now_ns();
+    printf("fenced %d %.2f\n", inited, (end - t) / 1e5);
+    printf("phases %d %.3f %.3f %.3f %.3f %.3f\n", inited, wait / 1e5, issue / 1e5,
+           create / 1e5, flush / 1e5, (end - drain) / 1e5);
+    glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    CHECK(glGetError() == GL_NO_ERROR && pixels[0] == 255 && pixels[2] == 0 &&
+          pixels[(HEIGHT / 2 * WIDTH + WIDTH / 2) * 4 + 1] == 255, "fenced pixels");
+    file = fopen(path, "ab");
+    CHECK(file && fwrite(pixels, 4, WIDTH * HEIGHT, file) == WIDTH * HEIGHT && fclose(file) == 0,
+          "save fenced frame");
+    free(pixels);
+    CHECK(eglDestroySurface(dpy, surface), "destroy current large surface");
+    CHECK(eglGetCurrentSurface(EGL_DRAW) == surface, "destroy lost current surface");
+    printf("hd %d %.1f %.1f\n", inited, draw / N / 1e3, copy / N / 1e3);
+}
+
 // In a fork child: a context on `dpy` (asked for again and initialized
 // here unless `inited`, as an app's RenderThread does, which makes the host
 // start ANGLE's display on a thread of its own), a program whose fragment
 // shader no cache has seen (a uniform named by the time and pid), and a
 // triangle read back. Exits with the result.
-static void child_draws(EGLDisplay dpy, int inited) {
+static void child_draws(EGLDisplay dpy, int inited, double start) {
     EGLint major = 0, minor = 0;
     if (!inited) {
         CHECK(eglGetDisplay(EGL_DEFAULT_DISPLAY) == dpy, "child eglGetDisplay");
@@ -198,13 +325,42 @@ static void child_draws(EGLDisplay dpy, int inited) {
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
     uint32_t centre = pixels[(H / 2 * W + W / 2) * 4 + 1];
     CHECK(centre == 0xff, "child centre green %02x", centre);
+    if (start != 0) {
+        double first = now_ns();
+        CHECK(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 0, "background");
+        for (int i = 0; i < 100; i++) {
+            frame(p, i & 1, 0, !(i & 1));
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            CHECK(pixels[0] == ((i & 1) ? 255 : 0) && pixels[2] == ((i & 1) ? 0 : 255) &&
+                  pixels[(H / 2 * W + W / 2) * 4 + 1] == 255, "frame %d", i);
+        }
+        double sync = now_ns();
+        for (int i = 0; i < 500; i++) frame(p, 0, 0, 1);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        double batch = now_ns();
+        CHECK(glGetError() == GL_NO_ERROR && pixels[2] == 255 &&
+              pixels[(H / 2 * W + W / 2) * 4 + 1] == 255, "batch");
+        printf("gpu %d %.1f %.1f %.2f\n", inited, (first - start) / 1e3,
+               (sync - first) / 1e5, (batch - sync) / 5e5);
+        large_frame(dpy, config, ctx, p, inited);
+        CHECK(eglMakeCurrent(dpy, pbuffer, pbuffer, ctx), "restore small pbuffer");
+        CHECK(eglDestroyContext(dpy, ctx), "destroy current context");
+        CHECK(eglGetCurrentContext() == ctx, "destroy lost current context");
+        frame(p, 1, 0, 0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        CHECK(glGetError() == GL_NO_ERROR && pixels[0] == 255 && pixels[2] == 0,
+              "draw after deferred destroy");
+        CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
+        CHECK(eglDestroySurface(dpy, pbuffer), "destroy unbound pbuffer");
+    }
     exit(0);
 }
 
-static int fork_and_draw(EGLDisplay dpy, int inited) {
+static int fork_and_draw(EGLDisplay dpy, int inited, int measure) {
+    double start = measure ? now_ns() : 0;
     pid_t pid = fork();
     CHECK(pid >= 0, "fork");
-    if (pid == 0) child_draws(dpy, inited);
+    if (pid == 0) child_draws(dpy, inited, start);
     int st = 0;
     CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
@@ -212,14 +368,14 @@ static int fork_and_draw(EGLDisplay dpy, int inited) {
 
 // Zygote preloads the driver (eglGetDisplay) and forks every app without
 // exec; the app then compiles its shaders.
-static int zygote(void) {
+static int zygote(int measure) {
     EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     CHECK(dpy != EGL_NO_DISPLAY, "eglGetDisplay");
-    CHECK(fork_and_draw(dpy, 0), "the child of a preloading parent draws");
+    CHECK(fork_and_draw(dpy, 0, measure), "the child of a preloading parent draws");
     printf("ok fork child compiles and draws\n");
     EGLint major = 0, minor = 0;
     CHECK(eglInitialize(dpy, &major, &minor), "eglInitialize %x", eglGetError());
-    CHECK(fork_and_draw(dpy, 1), "the child of an initialized parent draws");
+    CHECK(fork_and_draw(dpy, 1, measure), "the child of an initialized parent draws");
     printf("ok fork child of an initialized display draws\n");
     return 0;
 }
@@ -315,8 +471,13 @@ static void native_fences(EGLDisplay dpy, GLuint prog) {
     for (int i = 0; i < frames; i++) {
         frame(prog, 0.0f, 0.0f, 1.0f);
         EGLSyncKHR s = eglCreateSyncKHR(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+        CHECK(s != EGL_NO_SYNC_KHR, "frame %d create fence %x", i, eglGetError());
         int f = eglDupNativeFenceFDANDROID(dpy, s);
-        CHECK(fence_signals(f, 5000), "frame fence");
+        CHECK(f >= 0, "frame %d duplicate fence %x", i, eglGetError());
+        struct pollfd event = {.fd = f, .events = POLLIN};
+        int ready = poll(&event, 1, 5000);
+        CHECK(ready == 1 && event.revents == POLLIN,
+              "frame %d fence fd=%d ready=%d events=%x errno=%d", i, f, ready, event.revents, errno);
         close(f);
         eglDestroySyncKHR(dpy, s);
     }
@@ -635,9 +796,499 @@ static void surface_control_buffers(EGLDisplay dpy, EGLConfig config, EGLContext
     printf("ok SurfaceControl-style handoff: 240 frames, 3 buffers, acquire/release fences, all pixels\n");
 }
 
+// Skia uses buffer offsets for vertex and index data and padded texture rows.
+static void buffered_frame(void) {
+    GLuint buffers[2], tex, fbo;
+    const float triangle[] = {-0.5f, -0.5f, 0.5f, -0.5f, 0.0f, 0.5f};
+    const uint16_t elements[] = {0xffff, 0, 1, 2};
+    glGenBuffers(2, buffers);
+    glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+    glBufferData(GL_ARRAY_BUFFER, 8 + sizeof(triangle), NULL, GL_DYNAMIC_DRAW);
+    void* p = glMapBufferRange(GL_ARRAY_BUFFER, 8, sizeof(triangle),
+                               GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+    CHECK(p, "map vertices");
+    void* mapped = NULL;
+    glGetBufferPointerv(GL_ARRAY_BUFFER, GL_BUFFER_MAP_POINTER, &mapped);
+    CHECK(mapped == p, "map pointer belongs to calling process");
+    memcpy(p, triangle, sizeof(triangle));
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER), "unmap vertices");
+    p = glMapBufferRange(GL_ARRAY_BUFFER, 8, sizeof(triangle),
+                         GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
+    CHECK(p, "explicit flush map");
+    memcpy(p, triangle, sizeof(triangle));
+    glFlushMappedBufferRange(GL_ARRAY_BUFFER, 0, sizeof(triangle));
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER), "unmap flushed vertices");
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (const void*)8);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(elements), NULL, GL_STATIC_DRAW);
+    glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(elements), elements);
+    p = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(elements), GL_MAP_READ_BIT);
+    CHECK(p && !memcmp(p, elements, sizeof(elements)), "index readback");
+    CHECK(glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER), "unmap indices");
+
+    uint8_t rows[H][W + 1][4] = {0};
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) rows[y][x][2] = rows[y][x][3] = 255;
+    }
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    GLboolean mask[4] = {0};
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    CHECK(mask[0] && mask[1] && mask[2] && mask[3], "boolean vector query");
+    GLint64 max = 0;
+    glGetInteger64v(GL_MAX_TEXTURE_SIZE, &max);
+    CHECK(max >= W, "64-bit limit query");
+    GLuint query = 0;
+    glGenQueries(1, &query);
+    CHECK(query != 0, "generate query");
+    glDeleteQueries(1, &query);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, W, H, 0, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+    CHECK(glGetError() == GL_NO_ERROR, "flat registry calls");
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, W + 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "texture target");
+    glDrawRangeElements(GL_TRIANGLES, 0, 2, 3, GL_UNSIGNED_SHORT, (const void*)2);
+    uint8_t pixels[W * H * 4];
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0x0000ffff, "buffered draw");
+    // Interleaved client arrays, non-zero first and client-side indices.
+    static const GLfloat interleaved[][4] = {
+        {0, 0, 0, 0}, {-0.5f, -0.5f, 1, 2}, {0.5f, -0.5f, 3, 4}, {0, 0.5f, 5, 6},
+    };
+    const uint16_t order[] = {1, 2, 3};
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(interleaved[0]), interleaved);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(interleaved[0]), &interleaved[0][2]);
+    glEnableVertexAttribArray(1);
+    void* client = NULL;
+    glGetVertexAttribPointerv(1, GL_VERTEX_ATTRIB_ARRAY_POINTER, &client);
+    CHECK(client == &interleaved[0][2], "client pointer round trip");
+    glClearColor(0, 0, 1, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 1, 3);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0x0000ffff, "strided client arrays");
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_SHORT, order);
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0x0000ffff, "indexed client arrays");
+    if (strstr((const char*)glGetString(GL_EXTENSIONS), "GL_ANGLE_multi_draw")) {
+        typedef void (*Multi)(GLenum, const GLsizei*, GLenum, const void* const*, GLsizei);
+        Multi multi = (Multi)eglGetProcAddress("glMultiDrawElementsANGLE");
+        CHECK(multi, "multi-draw entry point");
+        const GLsizei counts[] = {3, 0, 3};
+        const uint16_t indices[] = {1, 2, 3, 1, 1, 1};
+        const void* client_indices[] = {indices, NULL, indices + 3};
+        const void* offsets[] = {NULL, NULL, (const void*)6};
+        for (int bound = 0; bound < 2; ++bound) {
+            if (bound) {
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+                glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+            }
+            glClear(GL_COLOR_BUFFER_BIT);
+            multi(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, bound ? offsets : client_indices, 3);
+            GLenum error = glGetError();
+            CHECK(error == GL_NO_ERROR, "multi-draw bound=%d error=%x", bound, error);
+            glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            check_frame(pixels, W * 4, 0x0000ffff, "multi-draw");
+        }
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        typedef void (*Arrays)(GLenum, const GLint*, const GLsizei*, GLsizei);
+        Arrays arrays = (Arrays)eglGetProcAddress("glMultiDrawArraysANGLE");
+        CHECK(arrays, "multi-draw arrays entry point");
+        const GLint firsts[] = {1, 0};
+        const GLsizei sizes[] = {3, 1};
+        glClear(GL_COLOR_BUFFER_BIT);
+        arrays(GL_TRIANGLES, firsts, sizes, 2);
+        CHECK(glGetError() == GL_NO_ERROR, "multi-draw arrays");
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        check_frame(pixels, W * 4, 0x0000ffff, "multi-draw arrays");
+        printf("ok multi-draw client indices and buffer offsets\n");
+    }
+    glDisableVertexAttribArray(1);
+    CHECK(glGetError() == GL_NO_ERROR, "client arrays");
+    uint8_t padded[24];
+    memset(padded, 0x5a, sizeof(padded));
+    glPixelStorei(GL_PACK_ROW_LENGTH, 2);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 1);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 1);
+    glReadPixels(0, 0, 1, 2, GL_RGBA, GL_UNSIGNED_BYTE, padded);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    for (unsigned i = 0; i < sizeof(padded); ++i) {
+        CHECK(padded[i] == ((i >= 12 && i % 8 >= 4) ? pixels[i % 4] : 0x5a),
+              "pack preserves skipped pixels");
+    }
+    GLuint transfer;
+    glGenBuffers(1, &transfer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, transfer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, 8, NULL, GL_STREAM_READ);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)4);
+    uint8_t* packed = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 4, 4, GL_MAP_READ_BIT);
+    CHECK(packed && !memcmp(packed, pixels, 4), "pack offset");
+    CHECK(glUnmapBuffer(GL_PIXEL_PACK_BUFFER), "unmap packed pixel");
+    CHECK(glGetError() == GL_NO_ERROR, "pack error");
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, transfer);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)4);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    const size_t bytes = (64u << 20) + 16;
+    uint8_t* upload = malloc(bytes);
+    CHECK(upload, "large buffer allocation");
+    memset(upload, 0x57, bytes);
+    upload[0] = 0x11;
+    upload[bytes - 1] = 0x91;
+    glBindBuffer(GL_ARRAY_BUFFER, transfer);
+    glBufferData(GL_ARRAY_BUFFER, bytes, upload, GL_DYNAMIC_DRAW);
+    glBufferSubData(GL_ARRAY_BUFFER, bytes - 2, 1, upload);
+    upload[bytes - 2] = upload[0];
+    void* readback = glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, GL_MAP_READ_BIT);
+    CHECK(readback && !memcmp(upload, readback, bytes), "large buffer round trip");
+    CHECK(glUnmapBuffer(GL_ARRAY_BUFFER), "unmap large buffer");
+    glPixelStorei(GL_PACK_ROW_LENGTH, 4096);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 4096);
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, upload);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    CHECK(glGetError() == GL_NO_ERROR && !memcmp(upload + (64u << 20), pixels, 4)
+          && upload[(64u << 20) - 1] == 0x57 && upload[(64u << 20) + 4] == 0x57,
+          "large pixel pack span");
+    free(upload);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    printf("ok buffer upload and readback beyond 64 MiB\n");
+    glDeleteBuffers(1, &transfer);
+    GLenum transfer_error = glGetError();
+    CHECK(transfer_error == GL_NO_ERROR, "pixel transfers %x", transfer_error);
+    for (int y = 0; y < H; ++y) {
+        CHECK(at(pixels, W * 4, 0, y) == 0x0000ffff, "texture row %d", y);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    glDeleteBuffers(2, buffers);
+    CHECK(glGetError() == GL_NO_ERROR, "buffered GL error");
+    printf("ok mapped vertices, indexed draw and padded texture rows\n");
+}
+
+// A translation may be reused across shader objects. Compile status and
+// the linked uniforms must still follow the latest source on each object.
+static void recompile_shader(void) {
+    const char* tint = "#version 300 es\nprecision mediump float; uniform vec4 tint;"
+                       "out vec4 color; void main() { color = tint; }";
+    const char* invalid = "#version 300 es\nvoid main() { missing(); }";
+    GLuint vs = shader(GL_VERTEX_SHADER, kVertex);
+    GLuint fs = shader(GL_FRAGMENT_SHADER, kFragment);
+    const char* sources[] = {tint, invalid, kFragment, tint};
+    for (int i = 0; i < 4; ++i) {
+        glShaderSource(fs, 1, &sources[i], NULL);
+        glCompileShader(fs);
+        GLint ok = 0;
+        glGetShaderiv(fs, GL_COMPILE_STATUS, &ok);
+        CHECK(ok == (sources[i] != invalid), "recompile status %d", i);
+        if (!ok) continue;
+        GLuint p = glCreateProgram();
+        glAttachShader(p, vs);
+        glAttachShader(p, fs);
+        glBindAttribLocation(p, 0, "pos");
+        glLinkProgram(p);
+        glGetProgramiv(p, GL_LINK_STATUS, &ok);
+        CHECK(ok, "recompile link %d", i);
+        glUseProgram(p);
+        GLint location = glGetUniformLocation(p, "tint");
+        CHECK((location >= 0) == (sources[i] == tint), "recompile uniform %d", i);
+        if (location >= 0) {
+            glUniform4f(location, 1, 0, 0, 1);
+            GLfloat color[5] = {0, 0, 0, 0, 42};
+            glGetUniformfv(p, location, color);
+            CHECK(color[0] == 1 && color[1] == 0 && color[2] == 0 &&
+                  color[3] == 1 && color[4] == 42, "uniform result bounds");
+            char name[32];
+            GLsizei length = 0;
+            GLint size = 0;
+            GLenum type = 0;
+            glGetActiveUniform(p, 0, sizeof(name), &length, &size, &type, name);
+            CHECK(length == 4 && !strcmp(name, "tint") && size == 1 &&
+                  type == GL_FLOAT_VEC4, "uniform metadata");
+        }
+        frame(p, 0, 0, 1);
+        uint8_t pixel[4];
+        glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+        CHECK(at(pixel, 4, 0, 0) == (location >= 0 ? 0xff0000ff : 0x00ff00ff),
+              "recompile pixel %d", i);
+        glDeleteProgram(p);
+    }
+    glDeleteShader(fs);
+    glDeleteShader(vs);
+    CHECK(glGetError() == GL_NO_ERROR, "shader recompile error");
+}
+
+static void window_frames(EGLDisplay, EGLContext, EGLSurface, GLuint, int);
+
+// One display, two concurrent render threads sharing a program. Each has
+// its own surface and error state. Then transfer the first context intact.
+struct thread_case {
+    EGLDisplay dpy;
+    EGLContext first, second;
+    EGLSurface a, b;
+    GLuint prog;
+    pthread_barrier_t barrier;
+    GLsync sync;
+    int fence;
+};
+
+static void threaded_frames(struct thread_case* t, int second) {
+    uint8_t pixels[W * H * 4];
+    // Park one context with an unsubmitted draw. The other context's
+    // readback must not depend on that draw being submitted.
+    if (second) {
+        frame(t->prog, 0, 0, 1);
+        CHECK(glGetError() == GL_NO_ERROR, "parked draw");
+    }
+    pthread_barrier_wait(&t->barrier);
+    if (!second) {
+        frame(t->prog, 1, 0, 0);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        check_frame(pixels, W * 4, 0xff0000ff, "independent read");
+    }
+    pthread_barrier_wait(&t->barrier);
+    if (second) {
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        check_frame(pixels, W * 4, 0x0000ffff, "parked read");
+    }
+    for (int i = 0; i < 128; i++) {
+        // Changing the clear color catches stale reads within one context.
+        int green = !(i & 1);
+        frame(t->prog, !second, green, second);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        uint32_t color = (second ? 0x0000ffff : 0xff0000ff) | (green ? 0x00ff0000 : 0);
+        check_frame(pixels, W * 4, color, "thread");
+        CHECK(glGetError() == GL_NO_ERROR, "thread GL %d", second);
+    }
+}
+
+static void* render_thread(void* data) {
+    struct thread_case* t = data;
+    CHECK(eglGetCurrentContext() == EGL_NO_CONTEXT, "new thread already bound");
+    CHECK(eglBindAPI(EGL_OPENGL_ES_API), "bind GLES API %x", eglGetError());
+    CHECK(eglQueryAPI() == EGL_OPENGL_ES_API, "wrong client API");
+    CHECK(!eglBindAPI(0xffffffffu) && eglGetError() == EGL_BAD_PARAMETER, "invalid API");
+    CHECK(eglGetError() == EGL_SUCCESS, "client API error was not cleared");
+    CHECK(!eglBindAPI(0xffffffffu) && eglGetError() == EGL_BAD_PARAMETER, "lost second API error");
+    CHECK(eglQueryAPI() == EGL_OPENGL_ES_API, "failed bind changed client API");
+    CHECK(eglMakeCurrent(t->dpy, t->b, t->b, t->second), "worker bind %x", eglGetError());
+    CHECK(!eglMakeCurrent(t->dpy, t->a, t->a, t->first), "stole current context");
+    CHECK(eglGetError() == EGL_BAD_ACCESS, "expected EGL_BAD_ACCESS");
+    CHECK(eglGetCurrentContext() == t->second && eglGetCurrentSurface(EGL_DRAW) == t->b,
+          "failed bind replaced worker state");
+    glEnable(0xffffffffu);
+    glViewport(0, 0, -1, 1);
+    GLenum a = glGetError(), b = glGetError();
+    CHECK((a == GL_INVALID_ENUM && b == GL_INVALID_VALUE) ||
+          (b == GL_INVALID_ENUM && a == GL_INVALID_VALUE), "worker error flags %x %x", a, b);
+    CHECK(glGetError() == GL_NO_ERROR && eglGetError() == EGL_SUCCESS &&
+          glGetError() == GL_NO_ERROR, "worker errors not drained");
+    glEnable(0xffffffffu);
+    glFinish();
+    pthread_barrier_wait(&t->barrier);
+    pthread_barrier_wait(&t->barrier);
+    CHECK(glGetError() == GL_INVALID_ENUM, "missing worker error");
+    threaded_frames(t, 1);
+    t->sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    CHECK(t->sync, "shared fence creation");
+    pthread_barrier_wait(&t->barrier);
+    pthread_barrier_wait(&t->barrier);
+    glFlush();
+    static const float empty[6] = {0};
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, empty);
+    t->fence = export_fence(t->dpy);
+    pthread_barrier_wait(&t->barrier);
+    pthread_barrier_wait(&t->barrier);
+    CHECK(eglGetCurrentContext() == t->second, "destroy unbound worker");
+    CHECK(glGetError() == GL_NO_ERROR, "worker before migration");
+    CHECK(eglMakeCurrent(t->dpy, t->a, t->a, t->first), "migration %x", eglGetError());
+    CHECK(glGetError() == GL_INVALID_ENUM && glGetError() == GL_NO_ERROR, "migrated error");
+    // Reuse the first context's program, viewport and vertex array.
+    glClearColor(1, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    uint8_t pixels[W * H * 4];
+    glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    check_frame(pixels, W * 4, 0xffff00ff, "migrated context");
+    window_frames(t->dpy, t->first, t->a, t->prog, 1);
+    CHECK(eglReleaseThread(), "worker release");
+    CHECK(eglGetCurrentContext() == EGL_NO_CONTEXT && eglGetCurrentSurface(EGL_DRAW) == EGL_NO_SURFACE,
+          "released thread still bound");
+    return NULL;
+}
+
+static void thread_handoff(EGLDisplay dpy, EGLConfig config, EGLContext ctx, EGLSurface surface,
+                           GLuint prog) {
+    const EGLint attrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    const EGLint size[] = {EGL_WIDTH, W, EGL_HEIGHT, H, EGL_NONE};
+    struct thread_case t = {.dpy = dpy, .first = ctx, .a = surface, .prog = prog};
+    t.second = eglCreateContext(dpy, config, ctx, attrs);
+    t.b = eglCreatePbufferSurface(dpy, config, size);
+    CHECK(t.second && t.b, "shared context setup");
+    CHECK(pthread_barrier_init(&t.barrier, NULL, 2) == 0, "thread barrier");
+    pthread_t worker;
+    CHECK(pthread_create(&worker, NULL, render_thread, &t) == 0, "create render thread");
+    pthread_barrier_wait(&t.barrier);
+    CHECK(glGetError() == GL_NO_ERROR && eglGetError() == EGL_SUCCESS, "worker error leaked");
+    pthread_barrier_wait(&t.barrier);
+    threaded_frames(&t, 0);
+    pthread_barrier_wait(&t.barrier);
+    // The handle is shared before the producer flushes its GPU work.
+    CHECK(glIsSync(t.sync), "invisible shared fence");
+    pthread_barrier_wait(&t.barrier);
+    pthread_barrier_wait(&t.barrier);
+    wait_frame(t.sync);
+    CHECK(!glIsSync(t.sync) && glGetError() == GL_NO_ERROR, "shared fence deletion");
+    import_fence(dpy, t.fence);
+    CHECK(eglDestroySurface(dpy, t.b) && eglDestroyContext(dpy, t.second), "worker cleanup");
+    glEnable(0xffffffffu); // Leave an error on the context for its next owner.
+    CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "main unbind");
+    pthread_barrier_wait(&t.barrier);
+    CHECK(pthread_join(worker, NULL) == 0, "join worker");
+    pthread_barrier_destroy(&t.barrier);
+    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "restore context %x", eglGetError());
+    printf("ok concurrent EGL, isolated errors, shared program and context migration\n");
+}
+
+static void window_frames(EGLDisplay dpy, EGLContext ctx, EGLSurface pbuffer, GLuint prog, int gated) {
+    uint8_t* cpu = NULL;
+    EGLint n = 0;
+    double t0;
+    // A window surface: an ImageReader's ANativeWindow (a BufferQueue
+    // in this process). The frame reaches the queued buffer top row first.
+    AImageReader* reader = NULL;
+    CHECK(AImageReader_newWithUsage(W, H, AIMAGE_FORMAT_RGBA_8888,
+                                    AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                                            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+                                    2, &reader) == AMEDIA_OK, "AImageReader_newWithUsage");
+    ANativeWindow* window = NULL;
+    CHECK(AImageReader_getWindow(reader, &window) == AMEDIA_OK, "AImageReader_getWindow");
+    const EGLint window_config_attribs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                                            EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE,
+                                            EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                                            EGL_NONE};
+    EGLConfig window_config;
+    CHECK(eglChooseConfig(dpy, window_config_attribs, &window_config, 1, &n) && n == 1,
+          "window config");
+    EGLSurface surface = eglCreateWindowSurface(dpy, window_config, window, NULL);
+    CHECK(surface != EGL_NO_SURFACE, "eglCreateWindowSurface %x", eglGetError());
+    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "eglMakeCurrent window %x", eglGetError());
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    // Red, with a blue band at the top (GL's y = H - 8 .. H) and a triangle.
+    frame(prog, 1.0f, 0.0f, 0.0f);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, H - 8, W, 8);
+    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    t0 = now_ns();
+    CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
+    double swap_us = (now_ns() - t0) / 1e3;
+    AImage* frame_image = NULL;
+    CHECK(AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK, "acquire image");
+    AHardwareBuffer* queued = NULL;
+    CHECK(AImage_getHardwareBuffer(frame_image, &queued) == AMEDIA_OK, "image buffer");
+    AHardwareBuffer_Desc queued_desc;
+    AHardwareBuffer_describe(queued, &queued_desc);
+    CHECK(AHardwareBuffer_lock(queued, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL,
+                               (void**)&cpu) == 0, "lock queued buffer");
+    uint32_t top = at(cpu, queued_desc.stride * 4, W / 2, 0);
+    uint32_t bottom = at(cpu, queued_desc.stride * 4, 1, H - 1);
+    uint32_t centre = at(cpu, queued_desc.stride * 4, W / 2, H / 2);
+    AHardwareBuffer_unlock(queued, NULL);
+    CHECK(top == 0x0000ffff, "window top row %08x", top);
+    CHECK(bottom == 0xff0000ff, "window bottom row %08x", bottom);
+    CHECK(centre == 0x00ff00ff, "window centre %08x", centre);
+    AImage_delete(frame_image);
+    printf("ok window surface swap, top row first (swap %.0f us)\n", swap_us);
+    if (gated) {
+        // A pending sync_file gates the GPU, never the submitting thread.
+        // The host cannot signal it until the queued image is observable.
+        import_fence(dpy, 3);
+        glClearColor(1, 1, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(eglSwapBuffers(dpy, surface), "gated swap %x", eglGetError());
+        int acquire = -1;
+        CHECK(AImageReader_acquireNextImageAsync(reader, &frame_image, &acquire) == AMEDIA_OK,
+              "acquire pending image");
+        uint64_t ts = 0;
+        CHECK(acquire >= 0 && !fence_signals(acquire, 10) && fence_info(acquire, &ts) == 0,
+              "image must wait for imported fence");
+        CHECK(write(4, "P", 1) == 1 && close(4) == 0, "release host fence");
+        CHECK(fence_signals(acquire, 5000) && fence_info(acquire, &ts) == 1 && ts > 0,
+              "queued image fence signals");
+        CHECK(close(acquire) == 0, "close acquire fence");
+        // Hold every image until its colour has been checked. Distinct
+        // colours catch stale pixels even if the queue rotates buffers.
+        uint64_t ids[32];
+        int reused = 0;
+        for (int i = 0; i < 32; i++) {
+            if (i) {
+                glClearColor((255 - i) / 255.0f, 1, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                CHECK(eglSwapBuffers(dpy, surface), "reuse swap %d", i);
+                if (i & 1) {
+                    CHECK(AImageReader_acquireNextImage(reader, &frame_image) == AMEDIA_OK,
+                          "reuse acquire %d", i);
+                } else {
+                    // A broken sync_file can poll readable before the GPU is done.
+                    CHECK(AImageReader_acquireNextImageAsync(reader, &frame_image, &acquire) ==
+                                  AMEDIA_OK && acquire >= 0, "reuse async acquire %d", i);
+                    CHECK(fence_signals(acquire, 5000) && fence_info(acquire, &ts) == 1 && ts > 0,
+                          "reuse fence %d", i);
+                    CHECK(close(acquire) == 0, "close reuse fence");
+                }
+            }
+            CHECK(AImage_getHardwareBuffer(frame_image, &queued) == AMEDIA_OK, "queued buffer");
+            CHECK(AHardwareBuffer_getId(queued, &ids[i]) == 0, "buffer id");
+            for (int k = 0; k < i; k++) reused |= ids[i] == ids[k];
+            AHardwareBuffer_describe(queued, &queued_desc);
+            CHECK(AHardwareBuffer_lock(queued, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL,
+                                       (void**)&cpu) == 0, "lock completed image");
+            uint32_t expected = 0xffff00ffu - ((uint32_t)i << 24);
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++) {
+                    uint32_t actual = at(cpu, queued_desc.stride * 4, x, y);
+                    CHECK(actual == expected,
+                          "queued image %d id %llx pixel %d,%d got %08x expected %08x",
+                          i, (unsigned long long)ids[i], x, y, actual, expected);
+                }
+            CHECK(AHardwareBuffer_unlock(queued, NULL) == 0, "unlock completed image");
+            AImage_delete(frame_image);
+        }
+        CHECK(reused, "no window buffer was reused");
+        printf("ok ordered window fence, all pixels, 32 frames with reuse\n");
+    }
+    const int swaps = 200;
+    t0 = now_ns();
+    for (int i = 0; i < swaps; i++) {
+        frame(prog, 0.0f, 0.0f, 1.0f);
+        CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
+        CHECK(AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK,
+              "acquire window frame %d", i);
+        AImage_delete(frame_image);
+    }
+    printf("timing window frame (triangle + eglSwapBuffers + acquire) %.1f us\n",
+           (now_ns() - t0) / swaps / 1e3);
+    CHECK(eglMakeCurrent(dpy, pbuffer, pbuffer, ctx), "restore pbuffer");
+    CHECK(eglDestroySurface(dpy, surface), "destroy window surface");
+    AImageReader_delete(reader);
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc > 1 && strcmp(argv[1], "fork") == 0) return zygote();
+    if (argc > 1 && strcmp(argv[1], "fork") == 0) return zygote(0);
+    if (argc > 1 && strcmp(argv[1], "bench") == 0) return zygote(1);
     if (argc > 1 && strcmp(argv[1], "pending") == 0) return pending_native_fence();
     // 1. A buffer through AHardwareBuffer (libui's Gralloc5: IAllocator
     // over binder, then mapper.aim.so in this process).
@@ -703,6 +1354,25 @@ int main(int argc, char** argv) {
 
     packed_readback(dpy, config, ctx, pbuffer);
 
+    if (argc > 1 && strcmp(argv[1], "threads") == 0) {
+        recompile_shader();
+        glUseProgram(prog);
+        buffered_frame();
+        thread_handoff(dpy, config, ctx, pbuffer, prog);
+        CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
+        CHECK(eglDestroySurface(dpy, pbuffer) && eglDestroyContext(dpy, ctx), "release EGL");
+        AHardwareBuffer_release(ahb);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "window") == 0) {
+        native_fences(dpy, prog);
+        window_frames(dpy, ctx, pbuffer, prog, 1);
+        CHECK(eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT), "unbind");
+        CHECK(eglDestroySurface(dpy, pbuffer) && eglDestroyContext(dpy, ctx), "release EGL");
+        AHardwareBuffer_release(ahb);
+        return 0;
+    }
+
     // 4. The same into the AHardwareBuffer, as an EGLImage-backed texture.
     EGLClientBuffer client = eglGetNativeClientBufferANDROID(ahb);
     const EGLint image_attribs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
@@ -756,66 +1426,7 @@ int main(int argc, char** argv) {
     printf("timing triangle frame, pipelined %.1f us\n", (now_ns() - t0) / frames / 1e3);
     native_fences(dpy, prog);
 
-    // 6. A window surface: an ImageReader's ANativeWindow (a BufferQueue
-    // in this process). The frame reaches the queued buffer top row first.
-    AImageReader* reader = NULL;
-    CHECK(AImageReader_newWithUsage(W, H, AIMAGE_FORMAT_RGBA_8888,
-                                    AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
-                                            AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-                                    2, &reader) == AMEDIA_OK, "AImageReader_newWithUsage");
-    ANativeWindow* window = NULL;
-    CHECK(AImageReader_getWindow(reader, &window) == AMEDIA_OK, "AImageReader_getWindow");
-    const EGLint window_config_attribs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
-                                            EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE,
-                                            EGL_OPENGL_ES3_BIT, EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-                                            EGL_NONE};
-    EGLConfig window_config;
-    CHECK(eglChooseConfig(dpy, window_config_attribs, &window_config, 1, &n) && n == 1,
-          "window config");
-    EGLSurface surface = eglCreateWindowSurface(dpy, window_config, window, NULL);
-    CHECK(surface != EGL_NO_SURFACE, "eglCreateWindowSurface %x", eglGetError());
-    CHECK(eglMakeCurrent(dpy, surface, surface, ctx), "eglMakeCurrent window %x", eglGetError());
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    // Red, with a blue band at the top (GL's y = H - 8 .. H) and a triangle.
-    frame(prog, 1.0f, 0.0f, 0.0f);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(0, H - 8, W, 8);
-    glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glDisable(GL_SCISSOR_TEST);
-    t0 = now_ns();
-    CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
-    double swap_us = (now_ns() - t0) / 1e3;
-    AImage* frame_image = NULL;
-    CHECK(AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK, "acquire image");
-    AHardwareBuffer* queued = NULL;
-    CHECK(AImage_getHardwareBuffer(frame_image, &queued) == AMEDIA_OK, "image buffer");
-    AHardwareBuffer_Desc queued_desc;
-    AHardwareBuffer_describe(queued, &queued_desc);
-    CHECK(AHardwareBuffer_lock(queued, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL,
-                               (void**)&cpu) == 0, "lock queued buffer");
-    uint32_t top = at(cpu, queued_desc.stride * 4, W / 2, 0);
-    uint32_t bottom = at(cpu, queued_desc.stride * 4, 1, H - 1);
-    uint32_t centre = at(cpu, queued_desc.stride * 4, W / 2, H / 2);
-    AHardwareBuffer_unlock(queued, NULL);
-    CHECK(top == 0x0000ffff, "window top row %08x", top);
-    CHECK(bottom == 0xff0000ff, "window bottom row %08x", bottom);
-    CHECK(centre == 0x00ff00ff, "window centre %08x", centre);
-    AImage_delete(frame_image);
-    printf("ok window surface swap, top row first (swap %.0f us)\n", swap_us);
-    const int swaps = 200;
-    t0 = now_ns();
-    for (int i = 0; i < swaps; i++) {
-        frame(prog, 0.0f, 0.0f, 1.0f);
-        CHECK(eglSwapBuffers(dpy, surface), "eglSwapBuffers %x", eglGetError());
-        if (AImageReader_acquireLatestImage(reader, &frame_image) == AMEDIA_OK)
-            AImage_delete(frame_image);
-    }
-    printf("timing window frame (triangle + eglSwapBuffers + acquire) %.1f us\n",
-           (now_ns() - t0) / swaps / 1e3);
-    eglMakeCurrent(dpy, pbuffer, pbuffer, ctx);
-    eglDestroySurface(dpy, surface);
-    AImageReader_delete(reader);
+    window_frames(dpy, ctx, pbuffer, prog, 0);
 
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &tex);

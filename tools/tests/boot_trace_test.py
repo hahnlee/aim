@@ -27,6 +27,24 @@ TRACE = "\n".join("\t".join(map(str, line)) for line in [
 
 
 class CriticalPath(unittest.TestCase):
+    def test_framework_phases_and_upgrade_work_belong_to_the_boot_writer(self):
+        trace = boot_trace.Trace(boot_trace.parse(
+            "1\t2\tpid/42\tset sys.boot_completed=1\t\n"))
+        lines = [
+            "10.001 142 10 I PackageManager: Build fingerprint changed",
+            "10.002 42 10 I boot_progress_pms_start: 10002",
+            "12-13 10:00:00.003  42  10 I boot_progress_pms_ready: 10228",
+        ]
+        summary = boot_trace.framework_summary(trace, lines + lines)
+        self.assertEqual(summary, ["pms_start to pms_ready 226 ms"])
+        lines.extend([
+            "10.004 42 10 I PackageManager: Partitions fingerprint changed from a to b",
+            "10.005 42 10 I PackageManager: Starting boot dexopt for reason boot-after-ota",
+        ])
+        self.assertEqual(boot_trace.framework_summary(trace, lines), [
+            "Exclude from repeat boots (boot-after-ota, fingerprint changed)", *summary])
+        self.assertIn("No matching", boot_trace.framework_summary(trace, [lines[0]])[0])
+
     def test_the_path_follows_property_lane_and_stage_edges(self):
         trace = boot_trace.Trace(boot_trace.parse(TRACE))
         target = trace.latest_set("sys.boot_completed=1", float("inf"))

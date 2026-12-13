@@ -417,13 +417,12 @@ Details in [Java world](../boot-status/early-boot.md#java-world-p3-2026-09-28).
   as path-map entries, cgroup v2 and bpffs as path-map areas, xattrs with
   SELinux labels (from the original inodes and `genfscon`), and threads with
   their own file table (as processes).
-- **Fork on Darwin:** a guest fork is not a Darwin `fork()`, whose child
-  cannot reach XPC services (Metal's shader compiler among them; #233). The
-  parent spawns a fresh `linux-run` and hands it a copy-on-write snapshot
-  of the guest memory as Mach memory entries, plus the layer's state
-  (`docs/fork.md`). This replaced a Darwin fork with the layer's locks held
-  across it and `__objc_fork_ok`. Guest memory therefore lives in a fixed
-  range above the host's allocations.
+- **Fork on Darwin.** Standard Android boots use Darwin `fork()` when
+  guest peers and host workers can pause safely. A separate GPU daemon
+  owns Metal and access to XPC shader compilation (#233). Direct Metal
+  and other [ineligible states](../fork.md#android-zygote-study) still
+  spawn a fresh `linux-run` with the layer's state and a copy-on-write
+  snapshot of guest memory in a fixed range above host allocations.
 - **Measured:** system_server reaches `startOtherServices` 8 s after its
   fork and ActivityManager's ready phase at 15 s; system_server's RSS is
   about 220 MB, and 52 guest processes about 730 MB together.
@@ -566,8 +565,8 @@ and [#3110](https://github.com/hahnlee/aim/issues/3110).
 
 ### Kept original on the syscall layer
 
-servicemanager, installd, zygote/app_process (`fork` spawns a fresh
-`linux-run` that takes over the parent, `docs/fork.md`), SurfaceFlinger,
+servicemanager, installd, zygote/app_process (see [guest fork](../fork.md)),
+SurfaceFlinger,
 inputflinger, audioserver, cameraserver, MediaProvider and DnsResolver.
 
 - **Scoped storage:** the original MediaProvider FUSE daemon serves
@@ -708,7 +707,9 @@ the remaining original daemons use, evdev, and memfd/ashmem.
 - **A thread with its own file table** (bionic's debuggerd pseudothread)
   runs as a process, listed among its parent's tasks; its children's
   parent is the parent's process. `clone(CLONE_FILES)` without CLONE_VM is
-  a fork with a copied file table (#595).
+  a process clone. Process agents propagate descriptor changes across
+  its group on both paths. See [coverage and limits](../fork.md#shared-file-tables)
+  (#595).
 - **A process's agent** (`sys/ptrace/`): Darwin lets no process stop,
   read or write another, so each process serves its peers through a
   socket next to its by-pid entry: ptrace (SEIZE, INTERRUPT, CONT, DETACH,

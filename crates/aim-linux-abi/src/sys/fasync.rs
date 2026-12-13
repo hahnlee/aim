@@ -748,10 +748,13 @@ pub fn on_dup(old: i32, new: i32) {
 /// Fork: each file's guest fds, owner, kind and O_ASYNC registration's fd
 /// (Linux children share the file; here each process has a copy, which
 /// signals the owner too).
-pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
+pub(super) fn fork_save_slots(w: &mut super::fork_state::Writer, slots: &[i32]) {
     let files = lock(&FILES);
     let mut groups: Vec<(Vec<i32>, &Arc<File>)> = Vec::new();
     for (fd, file) in files.iter().flatten() {
+        if !slots.contains(fd) {
+            continue;
+        }
         match groups
             .iter_mut()
             .find(|(_, other)| Arc::ptr_eq(other, file))
@@ -1080,7 +1083,7 @@ mod tests {
         assert!(alias >= 0);
 
         let mut w = Writer::default();
-        fork_save(&mut w);
+        fork_save_slots(&mut w, &crate::sys::fd_visibility::visible());
         let blob = w.into_bytes();
         let saved = lock(&FILES).take();
         let mut r = Reader::new(&blob);
@@ -1352,7 +1355,7 @@ mod tests {
         let [a, b] = socketpair();
         assert_eq!(fcntl(a, F_SETSIG, 40), 0);
         let mut w = Writer::default();
-        fork_save(&mut w);
+        fork_save_slots(&mut w, &crate::sys::fd_visibility::visible());
         let blob = w.into_bytes();
         let parent = lock(&FILES).take();
         let mut r = Reader::new(&blob);

@@ -138,7 +138,7 @@ impl Receipt {
             if flags < 0 {
                 return Err(errno::last());
             }
-            if flags & libc::FD_CLOEXEC == 0 {
+            if flags & libc::FD_CLOEXEC == 0 || super::fdtab::closes_on_host_exec(fd, flags) {
                 continue;
             }
             let identity = Identity::from_fd(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) })

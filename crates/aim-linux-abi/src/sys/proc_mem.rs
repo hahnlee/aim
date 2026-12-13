@@ -3,7 +3,8 @@
 //! The target's agent copies its own memory. An unlinked carrier keeps the
 //! offset and private metadata across dup, fork, exec and descriptor passing.
 
-use std::sync::{LazyLock, RwLock};
+use parking_lot::RwLock;
+use std::sync::LazyLock;
 
 use super::{cred, fdtab, ptrace, user_memory};
 use crate::errno::{self, EACCES, EINVAL, EIO, Errno};
@@ -32,12 +33,12 @@ fn new_epoch() -> [u8; 16] {
     bytes
 }
 pub(super) fn epoch() -> [u8; 16] {
-    *EPOCH.read().unwrap_or_else(|e| e.into_inner())
+    *EPOCH.read()
 }
 /// In-place exec holds this until the new mappings are ready. Transfers
 /// already in flight finish first; an old open can never reach the new mm.
-pub(super) fn exec_reset() -> std::sync::RwLockWriteGuard<'static, [u8; 16]> {
-    let mut epoch = EPOCH.write().unwrap_or_else(|e| e.into_inner());
+pub(super) fn exec_reset() -> parking_lot::RwLockWriteGuard<'static, [u8; 16]> {
+    let mut epoch = EPOCH.write();
     *epoch = new_epoch();
     epoch
 }
@@ -347,7 +348,7 @@ fn transfer_ready(
     data: &[u8],
 ) -> (i64, Vec<u8>) {
     use crate::patch::vm;
-    let epoch = EPOCH.read().unwrap_or_else(|e| e.into_inner());
+    let epoch = EPOCH.read();
     if id != *epoch {
         return (0, Vec::new());
     }

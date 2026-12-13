@@ -428,6 +428,15 @@ pub struct PidFd {
 }
 
 impl PidFd {
+    // Darwin kqueues are process-local. Reopen by the original identity
+    // so a recycled PID cannot silently redirect a shared pidfd.
+    pub(super) fn reopen(&self) -> Result<i32, errno::Errno> {
+        let watch = ReapWatch::new(self.pid).map_err(|error| -error as errno::Errno)?;
+        self.reap.get_or_init(|| watch);
+        self.notice_reap();
+        new_pidfd_kqueue(self.pid, !self.reaped()).map_err(|error| -error as errno::Errno)
+    }
+
     /// Whether the process was reaped: no process has its pid and start.
     fn reaped(&self) -> bool {
         ProcessIdentity::running_strict(self.pid).map_or(true, |p| p != self.process)
@@ -583,6 +592,7 @@ fn new_pidfd_kqueue(pid: i32, watch: bool) -> Result<i32, i64> {
 }
 
 pub(super) fn open_pidfd(pid: i32, nonblock: bool) -> i64 {
+    let txn = user_try!(super::shared_files::begin(false));
     let process = match ProcessIdentity::running_strict(pid) {
         Ok(process) => process,
         Err(e) => return -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64),
@@ -611,7 +621,10 @@ pub(super) fn open_pidfd(pid: i32, nonblock: bool) -> i64 {
         }
         return -(error as i64);
     }
-    kq as i64
+    match txn {
+        Some(txn) => super::shared_files::single(&txn, kq, None),
+        None => kq as i64,
+    }
 }
 
 /// Whether pidfd `fd` polls readable: its process exited. Polling the
@@ -754,6 +767,9 @@ pub fn pidfd_send_signal(a: [u64; 6]) -> i64 {
     let Some(pidfd) = pidfd_of(fd) else {
         return -(EBADF as i64);
     };
+    if pidfd.reaped() {
+        return -(ESRCH as i64);
+    }
     send_signal(pidfd.pid, sig)
 }
 
@@ -770,12 +786,7 @@ pub(super) fn after_fork_child() -> Result<(), errno::Errno> {
         let source = made.iter().find(|(_, m)| Arc::ptr_eq(m, &p)).map(|m| m.0);
         let kq = match source {
             Some(source) => source,
-            None => {
-                let watch = ReapWatch::new(p.pid).map_err(|error| -error as errno::Errno)?;
-                p.reap.get_or_init(|| watch);
-                p.notice_reap();
-                new_pidfd_kqueue(p.pid, !p.reaped()).map_err(|error| -error as errno::Errno)?
-            }
+            None => p.reopen()?,
         };
         let result = fdtab::restore_kqueue(fd, kq);
         if kq != fd && source.is_none() {

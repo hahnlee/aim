@@ -205,13 +205,13 @@ pub(crate) fn register_service(name: &str, port: &SendRight) -> io::Result<()> {
     }
     Ok(())
 }
-pub struct SendRight(u32);
+pub struct SendRight(u32, u32);
 impl SendRight {
     pub fn adopt(port: u32) -> io::Result<Self> {
         if port == 0 {
             return Err(error(libc::EINVAL));
         }
-        Ok(Self(port))
+        Ok(Self(port, std::process::id()))
     }
     pub fn name(&self) -> u32 {
         self.0
@@ -220,7 +220,7 @@ impl SendRight {
         if unsafe { mach_port_mod_refs(task(), self.0, 0, 1) } != 0 {
             return Err(error(libc::EIO));
         }
-        Ok(Self(self.0))
+        Ok(Self(self.0, self.1))
     }
     pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> {
         let mut port = 0;
@@ -279,6 +279,10 @@ impl SendRight {
 }
 impl Drop for SendRight {
     fn drop(&mut self) {
+        // A copied name after Darwin fork may identify an unrelated right.
+        if self.1 != std::process::id() {
+            return;
+        }
         unsafe {
             mach_port_deallocate(task(), self.0);
         }

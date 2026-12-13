@@ -1,6 +1,6 @@
 //! `guest-init --image <derived-root> --data <writable-root> --dry-run|--run
 //! [--only svc1,svc2] [--exclude svc1,svc2] [--runtime DIR] [--linux-run PATH]
-//! [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]
+//! [--gpu DIR | --gpu-daemon DIR] [--vulkan DIR] [--display SOCKET] [--trace]
 //! [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]]
 //! [--binder-shadow SERVICES --binder-shadow-log FILE] [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]
 //! [--ce-keychain FILE] [--image-logd PATH] [--android-logd | --private-logd PATH]`
@@ -32,7 +32,7 @@ use aim_guest_init::{Boot, BootOptions, RunMode, boot};
 fn usage() -> ! {
     eprintln!(
         "usage: guest-init --image DIR --data DIR (--dry-run | --run) [--only a,b] [--exclude a,b] [--runtime DIR]\n\
-         \x20                 [--linux-run PATH] [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]\n\
+         \x20                 [--linux-run PATH] [--gpu DIR | --gpu-daemon DIR] [--vulkan DIR] [--display SOCKET] [--trace]\n\
          \x20                 [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]] [--binder-shadow a,b --binder-shadow-log FILE]\n\
          \x20                 [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]\n\
          \x20                 [--ce-keychain FILE] [--image-logd PATH] [--android-logd | --private-logd PATH]\n\
@@ -84,6 +84,7 @@ fn main() {
     let mut only = None;
     let mut exclude = BTreeSet::new();
     let mut linux_run = None;
+    let mut gpu_daemon = None;
     let (mut gpu, mut vulkan, mut display) = (None, None, None);
     let mut trace = false;
     let mut binder_trace = None;
@@ -127,6 +128,7 @@ fn main() {
             ),
             "--linux-run" => linux_run = Some(PathBuf::from(value())),
             "--gpu" => gpu = Some(PathBuf::from(value())),
+            "--gpu-daemon" => gpu_daemon = Some(PathBuf::from(value())),
             "--vulkan" => vulkan = Some(PathBuf::from(value())),
             "--display" => display = Some(PathBuf::from(value())),
             "--trace" => trace = true,
@@ -182,6 +184,10 @@ fn main() {
     }
     options.exclude = exclude;
     options.linux_run = linux_run;
+    if gpu.is_some() && gpu_daemon.is_some() {
+        usage();
+    }
+    options.gpu_daemon = gpu_daemon;
     options.gpu = gpu;
     options.vulkan = vulkan;
     options.display = display;

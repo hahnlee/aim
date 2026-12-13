@@ -179,20 +179,21 @@ fn check(reexport: bool) {
     fdtab::publish_guest(child_channel.as_raw_fd()).unwrap();
     let mut writer = Writer::default();
     let guard = fdtab::lifecycle();
-    let (fds, guest_owners) = fdtab::fork_guest_snapshot().unwrap();
-    fdtab::fork_save(&mut writer);
+    let files = fdtab::fork_guest_snapshot().unwrap();
+    fdtab::fork_save_slots(&mut writer, &files.slots);
     let private = writer.take_private().unwrap();
     assert!(private.is_empty());
     let stdout =
         fdtab::hold_fork_private(unsafe { std::os::fd::BorrowedFd::borrow_raw(1) }).unwrap();
     let stderr =
         fdtab::hold_fork_private(unsafe { std::os::fd::BorrowedFd::borrow_raw(2) }).unwrap();
-    let transfers = guest_owners
+    let transfers = files
+        .owners
         .iter()
         .chain([&stdout, &stderr])
         .map(|owner| (owner.source().as_raw_fd(), owner.target()))
         .collect::<Vec<_>>();
-    let reservation = reservation_text(&[], &fds, &transfers).unwrap();
+    let reservation = reservation_text(&files.queues, &files.flags, &transfers, None).unwrap();
     drop(guard);
     let blob = directory.join("state");
     std::fs::write(&blob, writer.into_bytes()).unwrap();
@@ -228,7 +229,7 @@ fn check(reexport: bool) {
         }
     }
     let mut child = Child(Some(pid));
-    drop(guest_owners);
+    drop(files.owners);
     drop(stdout);
     drop(stderr);
     fdtab::withdraw_guest(child_channel.as_raw_fd()).unwrap();

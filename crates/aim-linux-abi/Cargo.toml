@@ -17,7 +17,13 @@ path = "src/bin/linux-run.rs"
 name = "linux-translate"
 path = "src/bin/linux-translate.rs"
 
+[features]
+default = ["native-fork"]
+native-fork = []
+native-fork-study = ["native-fork"]
+
 [dependencies]
+parking_lot = "0.12.5"
 aim-android-init = { path = "../aim-android-init" }
 aim-process.workspace = true
 aim-ashmem = { path = "../aim-ashmem" }

@@ -10,7 +10,7 @@ use aim_storage::{
 use std::{
     io,
     os::fd::{AsRawFd, BorrowedFd},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 fn failure(error: io::Error) -> Errno {
@@ -427,14 +427,44 @@ impl Description {
 }
 struct Owner {
     client: Arc<Client>,
-    _child: Option<std::process::Child>,
+    child: Option<std::process::Child>,
 }
-static OWNER: std::sync::OnceLock<Result<Owner, Errno>> = std::sync::OnceLock::new();
+static OWNER: std::sync::OnceLock<Result<Mutex<Owner>, Errno>> = std::sync::OnceLock::new();
+#[cfg(feature = "native-fork")]
+pub(super) fn blocks_fork() -> bool {
+    OWNER.get().is_some_and(|owner| match owner {
+        Err(_) => true,
+        Ok(owner) => owner.lock().unwrap().child.is_some(),
+    })
+}
+
+#[cfg(feature = "native-fork")]
+pub(super) fn reconnect_child() -> Result<(), Errno> {
+    let Some(owner) = OWNER.get() else {
+        return Ok(());
+    };
+    let fresh = existing_owner()?.ok_or(errno::ENODEV)?;
+    *owner.as_ref().map_err(|e| *e)?.lock().unwrap() = fresh;
+    // Import each open description once, preserving dup aliases.
+    use super::fdtab::{self, Kind};
+    let mut restored = std::collections::HashMap::new();
+    for (fd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Pty(_))) {
+        let Kind::Pty(old) = kind else { unreachable!() };
+        let entry = restored.entry(Arc::as_ptr(&old));
+        let new = match entry {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(restore(old.carrier()?)?),
+        };
+        fdtab::insert(fd, Kind::Pty(new.clone()));
+    }
+    Ok(())
+}
+
 fn configured_client() -> Result<Option<Arc<Client>>, Errno> {
     OWNER
-        .get_or_init(start_owner)
+        .get_or_init(|| start_owner().map(Mutex::new))
         .as_ref()
-        .map(|owner| Some(owner.client.clone()))
+        .map(|owner| Some(owner.lock().unwrap().client.clone()))
         .map_err(|error| *error)
 }
 /// The owner of the guest's devpts instance if there is one already: a
@@ -443,13 +473,13 @@ fn existing_client() -> Result<Option<Arc<Client>>, Errno> {
     if let Some(owner) = OWNER.get() {
         return owner
             .as_ref()
-            .map(|owner| Some(owner.client.clone()))
+            .map(|owner| Some(owner.lock().unwrap().client.clone()))
             .map_err(|error| *error);
     }
     let Some(owner) = existing_owner()? else {
         return Ok(None);
     };
-    let _ = OWNER.set(Ok(owner));
+    let _ = OWNER.set(Ok(Mutex::new(owner)));
     configured_client()
 }
 fn existing_owner() -> Result<Option<Owner>, Errno> {
@@ -461,7 +491,7 @@ fn existing_owner() -> Result<Option<Owner>, Errno> {
         let config = OwnerConfig::read(&locator, init.process).map_err(failure)?;
         return Ok(Some(Owner {
             client: Arc::new(Client::lookup(&config.endpoint, config.process).map_err(failure)?),
-            _child: None,
+            child: None,
         }));
     }
     if crate::vfs::guest_path_of_host(&locator).is_some() {
@@ -475,7 +505,7 @@ fn existing_owner() -> Result<Option<Owner>, Errno> {
                 client: Arc::new(
                     Client::lookup(&config.endpoint, config.process).map_err(failure)?,
                 ),
-                _child: None,
+                child: None,
             }))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -567,7 +597,7 @@ fn start_owner() -> Result<Owner, Errno> {
     match result {
         Ok(client) => Ok(Owner {
             client,
-            _child: Some(child),
+            child: Some(child),
         }),
         Err(error) => {
             if child.try_wait().map_err(failure)?.is_none() {
@@ -641,7 +671,8 @@ pub(super) fn inherit_child(pid: i32) -> Result<(), Errno> {
     };
     let owner = owner.as_ref().map_err(|error| *error)?;
     let child = aim_storage::process_namespace::ProcessIdentity::running(pid).map_err(failure)?;
-    owner.client.inherit_child(child).map_err(failure)
+    let client = owner.lock().unwrap().client.clone();
+    client.inherit_child(child).map_err(failure)
 }
 pub(super) fn restore(carrier: BorrowedFd<'_>) -> Result<Arc<Description>, Errno> {
     let client = configured_client()?.ok_or(errno::ENODEV)?;

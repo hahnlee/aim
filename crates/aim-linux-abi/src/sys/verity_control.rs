@@ -9,22 +9,26 @@ fn error(code: i32) -> io::Error {
 }
 /// Runs on one dedicated native thread. Imported proofs keep hidden descriptors
 /// throughout the actual pager prepare/commit/abort lifetime.
-pub fn worker(channel: Channel) -> io::Result<()> {
-    worker_inner(channel, None)
+pub fn worker(mut channel: Channel) -> io::Result<()> {
+    worker_inner(&mut channel, None, || Ok(false))
 }
 pub fn worker_with_store(
-    channel: Channel,
+    mut channel: Channel,
     store: Arc<aim_storage::fsverity::Store>,
 ) -> io::Result<()> {
-    worker_inner(channel, Some(store))
+    worker_inner(&mut channel, Some(store), || Ok(false))
 }
 fn worker_inner(
-    mut channel: Channel,
+    channel: &mut Channel,
     store: Option<Arc<aim_storage::fsverity::Store>>,
+    pause: impl Fn() -> io::Result<bool>,
 ) -> io::Result<()> {
     let mut pending: Option<(u64, [u8; 36], super::verity_pager::PreparedMapsGuard)> = None;
     let mut pending_digest = Vec::new();
     loop {
+        if pending.is_none() && pause()? {
+            return Ok(());
+        }
         let (frame, proof) = match channel.receive() {
             Ok(value) => value,
             Err(failure)
@@ -946,6 +950,31 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "native-fork")]
+    #[test]
+    fn paused_worker_keeps_the_parent_registered() {
+        let root = std::env::temp_dir().join(format!("aim-control-pause-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let endpoint = root.join("control");
+        let timeout = std::time::Duration::from_secs(2);
+        let server = aim_storage::verity_control::RunningServer::start(&endpoint, timeout).unwrap();
+        let store =
+            aim_storage::fsverity::Store::new(&root.join("proof"), &root.join("runtime")).unwrap();
+        let mut runtime =
+            Runtime::start_with_store(&endpoint, server.process, timeout, Arc::new(store)).unwrap();
+        let file = std::fs::File::create_new(root.join("data")).unwrap();
+        let identity = Identity::from_fd(std::os::fd::AsFd::as_fd(&file)).unwrap();
+        for _ in 0..3 {
+            let lease = runtime.client.fork_lease([identity.to_bytes()]).unwrap();
+            let channel = runtime.pause().unwrap();
+            runtime.restart(channel).unwrap();
+            lease.abort().unwrap();
+        }
+        runtime.shutdown().unwrap();
+        server.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn native_instance_start_admission_disconnect_and_joined_shutdown() {
         let root =
@@ -989,7 +1018,12 @@ mod tests {
 pub struct Runtime {
     pub client: Arc<aim_storage::verity_control::Client>,
     shutdown: aim_storage::private_fd::PrivateFd,
-    thread: Option<std::thread::JoinHandle<io::Result<()>>>,
+    thread: Option<std::thread::JoinHandle<io::Result<Option<Channel>>>>,
+    #[cfg(feature = "native-fork")]
+    pause: Option<(
+        aim_storage::private_fd::PrivateFd,
+        Arc<aim_storage::fsverity::Store>,
+    )>,
 }
 impl Runtime {
     pub fn start(
@@ -1001,11 +1035,13 @@ impl Runtime {
         let shutdown = channel.shutdown_handle()?;
         let thread = std::thread::Builder::new()
             .name("verity-control".into())
-            .spawn(move || worker(channel))?;
+            .spawn(move || worker(channel).map(|()| None))?;
         Ok(Self {
             client: Arc::new(client),
             shutdown,
             thread: Some(thread),
+            #[cfg(feature = "native-fork")]
+            pause: None,
         })
     }
     pub fn start_with_store(
@@ -1016,14 +1052,78 @@ impl Runtime {
     ) -> io::Result<Self> {
         let (client, channel) = aim_storage::verity_control::Client::attach(path, init, timeout)?;
         let shutdown = channel.shutdown_handle()?;
-        let thread = std::thread::Builder::new()
-            .name("verity-control".into())
-            .spawn(move || worker_with_store(channel, store))?;
-        Ok(Self {
+        let mut runtime = Self {
             client: Arc::new(client),
             shutdown,
-            thread: Some(thread),
-        })
+            thread: None,
+            #[cfg(feature = "native-fork")]
+            pause: None,
+        };
+        runtime.resume(channel, store)?;
+        Ok(runtime)
+    }
+    fn resume(
+        &mut self,
+        mut channel: Channel,
+        store: Arc<aim_storage::fsverity::Store>,
+    ) -> io::Result<()> {
+        #[cfg(not(feature = "native-fork"))]
+        let pause = || Ok(false);
+        #[cfg(feature = "native-fork")]
+        let pause = {
+            use aim_storage::private_fd::PrivateFd;
+            let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
+            let rx = PrivateFd::adopt(rx.into())?;
+            self.pause = Some((PrivateFd::adopt(tx.into())?, store.clone()));
+            // Runtime keeps this duplicate alive until the worker joins.
+            let control = self.shutdown.as_raw_fd();
+            move || {
+                let mut fds = [control, rx.as_raw_fd()].map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                loop {
+                    // SAFETY: both descriptors live through the poll.
+                    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+                        return Ok(fds[1].revents != 0);
+                    }
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        self.thread = Some(
+            std::thread::Builder::new()
+                .name("verity-control".into())
+                .spawn(move || {
+                    worker_inner(&mut channel, Some(store), pause)?;
+                    Ok(Some(channel))
+                })?,
+        );
+        Ok(())
+    }
+    // Preserve the parent's authenticated channel across the single-thread
+    // window. Never shut down a socket shared with the other process.
+    #[cfg(feature = "native-fork")]
+    pub(crate) fn pause(&mut self) -> io::Result<Channel> {
+        let (wake, _) = self.pause.as_ref().ok_or_else(|| error(libc::EINVAL))?;
+        if unsafe { libc::shutdown(wake.as_raw_fd(), libc::SHUT_WR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.thread
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| error(libc::EIO))??
+            .ok_or_else(|| error(libc::EPIPE))
+    }
+    #[cfg(feature = "native-fork")]
+    pub(crate) fn restart(&mut self, channel: Channel) -> io::Result<()> {
+        let (_, store) = self.pause.take().unwrap();
+        self.resume(channel, store)
     }
     pub fn shutdown(mut self) -> io::Result<()> {
         self.stop()
@@ -1037,7 +1137,7 @@ impl Runtime {
         }
         if let Some(thread) = self.thread.take() {
             match thread.join() {
-                Ok(Ok(())) => Ok(()),
+                Ok(Ok(_)) => Ok(()),
                 Ok(Err(error))
                     if matches!(
                         error.raw_os_error(),

@@ -1,22 +1,21 @@
 //! fork and vfork: `clone` without CLONE_VM, and CLONE_VFORK.
 //!
-//! A guest process is a Darwin process, and a guest fork makes a new one
-//! by spawning a fresh `linux-run` that takes over a copy-on-write snapshot
-//! of the guest memory and the layer's state ([`spawn`], [`state`];
-//! `docs/fork.md`). A Darwin `fork()` is never used: its child cannot reach
-//! XPC services, which Metal's shader compiler is. The child resumes the
-//! forking thread's registers with 0 in x0, as its main thread
+//! With the renderer daemon, eligible callers use Darwin
+//! fork. Otherwise a fresh linux-run takes over a copy-on-write snapshot
+//! of guest memory and runtime state ([`spawn`], [`state`], docs/fork.md).
+//! Direct Metal needs spawn for access to XPC shader compilation.
+//! The child resumes the forking thread's registers with 0 in x0, as its main thread
 //! ([`child_started`] applies the clone flags there).
 //!
 //! `vfork` (CLONE_VM | CLONE_VFORK) is a fork whose parent waits until the
 //! child execs or exits, which is all POSIX lets a vfork child do. The
 //! wait is a close-on-exec pipe the child holds.
 //!
-//! CLONE_FILES without CLONE_VM (debuggerd's snapshot process, a double
-//! clone that execs nothing) is a fork too: Darwin processes cannot share
-//! a file table, so the child's is a copy, and what either side opens or
-//! closes afterwards stays its own (#595).
+//! CLONE_FILES without CLONE_VM uses a process and synchronizes guest
+//! descriptor changes through the process agents (shared_files, #595).
 
+#[cfg(feature = "native-fork")]
+pub(crate) mod native;
 pub(crate) mod spawn;
 pub(crate) mod state;
 
@@ -49,7 +48,7 @@ const CLONE_NEWNET: u64 = 0x4000_0000;
 const CLONE_NEWTIME: u64 = 0x80;
 
 /// Sharing a process cannot do with another Darwin process, and namespaces
-/// (answered unsupported, ADR 0012). CLONE_FILES is copied (see above).
+/// (answered unsupported, ADR 0012).
 const UNSUPPORTED: u64 = CLONE_FS
     | CLONE_SIGHAND
     | CLONE_THREAD
@@ -187,6 +186,22 @@ pub fn clone3(ctx: &mut GuestContext, a: [u64; 6]) -> i64 {
     )
 }
 
+// Darwin closes this private writer on exec or exit. In-place exec
+// commits within the same host process and must release it explicitly.
+static VFORK_WRITER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn hold_vfork(fd: i32) {
+    VFORK_WRITER.store(fd, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn finish_vfork() -> Result<(), errno::Errno> {
+    let fd = VFORK_WRITER.swap(-1, std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        super::fdtab::close_fork_private(fd)?;
+    }
+    Ok(())
+}
+
 fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
     if r.flags & CLONE_NEWNS != 0 {
         if r.flags & CLONE_FS != 0 {
@@ -210,6 +225,14 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
     let Some(runtime) = super::exec::launch_args() else {
         return -(libc::ENOEXEC as i64);
     };
+    if let Err(error) = super::posix_locks::check_fork_namespace() {
+        return -(error as i64);
+    }
+    let share_files = r.flags & CLONE_FILES != 0;
+    let files = match super::shared_files::begin(share_files) {
+        Ok(files) => files,
+        Err(e) => return -(e as i64),
+    };
     let vfork = r.flags & CLONE_VFORK != 0;
     let mut done = [-1i32; 2];
     // SAFETY: plain pipe creation; both ends close on exec.
@@ -222,6 +245,7 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
     }
     let traced = super::ptrace::clone_event(r.flags);
     let setup = spawn::ChildSetup {
+        shared_files: files.as_ref().filter(|_| share_files).map(|f| f.fd()),
         stack: r.stack,
         new_mount_namespace: r.flags & CLONE_NEWNS != 0,
         tls: (r.flags & CLONE_SETTLS != 0).then_some(r.tls),
@@ -240,9 +264,39 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
         // SAFETY: trivial.
         thread_of: own_files_thread.then(|| unsafe { libc::getpid() }),
     };
-    let pid = match spawn::fork(ctx, &setup, runtime) {
+    #[cfg(feature = "native-fork")]
+    let (result, blocker) = match native::prepare(r.flags, &setup) {
+        Ok(prepared) => (native::fork(ctx, &setup, prepared), None),
+        Err(reason) => {
+            // A signal or a failed handover can interrupt spawn before
+            // there is a child PID to report.
+            if native::enabled() {
+                crate::diag!(
+                    "[native-fork] fallback parent={} reason={reason} flags={:#x}",
+                    std::process::id(),
+                    r.flags
+                );
+            }
+            (spawn::fork(ctx, &setup, runtime), Some(reason))
+        }
+    };
+    #[cfg(not(feature = "native-fork"))]
+    let result = spawn::fork(ctx, &setup, runtime);
+    drop(files);
+    let pid = match result {
+        Ok(0) => return 0,
         Ok(pid) => pid,
         Err(e) => {
+            #[cfg(feature = "native-fork")]
+            if native::enabled() {
+                let path = if blocker.is_some() { "spawn" } else { "native" };
+                crate::diag!(
+                    "[native-fork] failed parent={} path={path} flags={:#x} errno={}",
+                    std::process::id(),
+                    r.flags,
+                    -e
+                );
+            }
             for fd in done.into_iter().filter(|&fd| fd >= 0) {
                 // SAFETY: our pipe.
                 unsafe { libc::close(fd) };
@@ -250,6 +304,14 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
             return e;
         }
     };
+    #[cfg(feature = "native-fork")]
+    if let Some(reason) = blocker.filter(|_| native::enabled()) {
+        crate::diag!(
+            "[native-fork] spawn pid={pid} parent={} reason={reason} flags={:#x}",
+            std::process::id(),
+            r.flags
+        );
+    }
     if own_files_thread {
         own_files_thread_started(pid, &r);
     }

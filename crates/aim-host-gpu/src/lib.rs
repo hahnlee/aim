@@ -10,9 +10,9 @@
 //!
 //! The guest's `EGLDisplay`s are handles of [`display`]: ANGLE's display,
 //! and with it the process's Metal device, is created on first use in the
-//! process that uses it. A guest fork child is a fresh process that takes
-//! the handles over ([`fork_state`]) and loads ANGLE again when the guest
-//! first calls it.
+//! renderer. A spawned child loads the driver on demand ([`fork_state`]).
+//! A native fork child keeps the proxy code and starts a new session
+//! on first use ([`reset_child`]).
 //!
 //! Platform functions are not plain forwards: [`FN_INIT`] loads ANGLE,
 //! [`FN_IMPORT_BUFFER`] turns a mapped graphics buffer into an `EGLImage`
@@ -36,8 +36,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use aim_hostcall::gpu::{
-    FN_FENCE, FN_IMPORT_BUFFER, FN_INIT, FN_PRESENT, FN_TABLE_BASE, FN_WAIT, Fence, ImportBuffer,
-    Init, Present, VERSION, Wait,
+    FN_FENCE, FN_IMPORT_BUFFER, FN_IMPORT_FD, FN_INIT, FN_PRESENT, FN_TABLE_BASE, FN_WAIT, Fence,
+    ImportBuffer, ImportFd, Init, Present, VERSION, Wait,
 };
 use aim_hostcall::{HostModule, args_mut, errno, module};
 
@@ -47,6 +47,42 @@ pub static MODULE: HostModule = HostModule {
     version: VERSION,
     call,
 };
+
+// A renderer proxy may own platform operations as well as GL entry points.
+// Fences cross this boundary as owned host fds, before guest adoption.
+type Platform = unsafe extern "C" fn(u32, *mut c_void) -> i64;
+type ChildReset = unsafe extern "C" fn();
+static CHILD_RESET: OnceLock<ChildReset> = OnceLock::new();
+static LOCAL_PLATFORM: AtomicBool = AtomicBool::new(false);
+static PLATFORM: OnceLock<Platform> = OnceLock::new();
+
+// A platform proxy owns the EGL autorelease pool in its renderer. Even
+// resolving the pool functions here would load Metal into the guest.
+struct EglPool(*mut c_void);
+
+impl Drop for EglPool {
+    fn drop(&mut self) {
+        metal::pool_pop(self.0);
+    }
+}
+
+fn egl_pool() -> Option<EglPool> {
+    PLATFORM
+        .get()
+        .is_none()
+        .then(|| EglPool(metal::pool_push()))
+}
+
+/// Native renderer entry points used by the separate-process study.
+#[cfg(feature = "gpu-study")]
+pub mod renderer {
+    pub use crate::fence::{fence, wait};
+    pub use crate::metal::import_fd;
+    pub use crate::present::{context_destroyed, image_destroyed};
+    pub fn initialize() -> Result<(), i64> {
+        super::load()
+    }
+}
 
 /// The ANGLE library that exports an entry point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,9 +203,7 @@ unsafe fn forward(i: usize, args: u64, len: u64) -> i64 {
                 }
                 return handle as i64;
             }
-            // EGL creates Metal objects; guest threads have no
-            // autorelease pool of their own.
-            let pool = metal::pool_push();
+            let _pool = egl_pool();
             // A display is always the first argument.
             let handle = regs[0] as usize;
             if nx > 0 {
@@ -187,7 +221,6 @@ unsafe fn forward(i: usize, args: u64, len: u64) -> i64 {
             } else if e.name == c"eglDestroyContext" && r as u32 == 1 {
                 present::context_destroyed(regs[1] as usize);
             }
-            metal::pool_pop(pool);
             r as i64
         } else {
             darwin_gpu_forward(f, regs.as_ptr(), stack, ns as u64) as i64
@@ -238,10 +271,31 @@ fn dlopen(dir: &Path, name: &str) -> *mut c_void {
 /// is initialized, so the first forwarded call loads it here.
 static RELOAD: AtomicBool = AtomicBool::new(false);
 
-/// The state a guest fork child takes over: whether ANGLE is loaded, and
+/// Resolved functions belong to this process. An inherited display recipe
+/// alone does not load a host driver.
+fn driver_loaded() -> bool {
+    RESOLVED.iter().any(|f| f.load(Ordering::Relaxed) != 0)
+}
+
+/// Only the daemon client can discard all inherited renderer endpoints.
+pub fn can_reset_child() -> bool {
+    CHILD_RESET.get().is_some() && !LOCAL_PLATFORM.load(Ordering::Relaxed)
+}
+
+/// # Safety
+/// Call only in a fork child whose parent quiesced every GPU user.
+pub unsafe fn reset_child() {
+    if let Some(reset) = CHILD_RESET.get() {
+        // SAFETY: the proxy has no concurrent producers in the child.
+        unsafe { reset() };
+        display::restore_fork_state(&display::fork_state());
+    }
+}
+
+/// The state a guest fork child takes over: whether ANGLE is needed, and
 /// the display handles.
 pub fn fork_state() -> Vec<u8> {
-    let loaded = RESOLVED.iter().any(|f| f.load(Ordering::Relaxed) != 0);
+    let loaded = RELOAD.load(Ordering::Relaxed) || driver_loaded();
     let mut v = vec![loaded as u8];
     v.extend(display::fork_state());
     v
@@ -264,6 +318,19 @@ fn load() -> Result<(), i64> {
         let (egl, gles) = (dlopen(dir, "libEGL.dylib"), dlopen(dir, "libGLESv2.dylib"));
         if egl.is_null() || gles.is_null() {
             return Err(ENODEV);
+        }
+        // SAFETY: optional C entry point of the selected host library.
+        let platform = unsafe { libc::dlsym(egl, c"aim_gpu_platform_v1".as_ptr()) };
+        if !platform.is_null() {
+            let _ = PLATFORM.set(unsafe { std::mem::transmute::<*mut c_void, Platform>(platform) });
+        }
+        if !platform.is_null() && egl == gles {
+            // SAFETY: optional proxy ABI, both sonames use this library.
+            let reset = unsafe { libc::dlsym(egl, c"aim_gpu_child_v1".as_ptr()) };
+            if !reset.is_null() {
+                let _ = CHILD_RESET
+                    .set(unsafe { std::mem::transmute::<*mut c_void, ChildReset>(reset) });
+            }
         }
         for (e, slot) in table::ENTRIES.iter().zip(&RESOLVED) {
             let lib = if e.lib == Lib::Egl { egl } else { gles };
@@ -303,15 +370,88 @@ fn init(a: &Init) -> i64 {
     0
 }
 
+unsafe fn platform_call(platform: Platform, func: u32, args: u64, len: u64) -> Result<i64, i64> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: same block contract as call. Only a successful present or
+    // fence transfers a descriptor from the provider.
+    unsafe {
+        match func {
+            FN_IMPORT_FD => {
+                let a = args_mut::<ImportFd>(args, len)?;
+                if a.fd < 0 {
+                    return Err(EINVAL);
+                }
+                let mut request = *a;
+                request.buffer.display = display::host(a.buffer.display as usize) as u64;
+                request.buffer.address = 0;
+                let status = platform(func, (&raw mut request).cast());
+                if status == 0 {
+                    a.buffer.image = request.buffer.image;
+                }
+                Ok(status)
+            }
+            FN_WAIT => {
+                let mut a = *args_mut::<Wait>(args, len)?;
+                if a.fd < 0 {
+                    return Err(EINVAL);
+                }
+                a.display = display::host(a.display as usize) as u64;
+                Ok(platform(func, (&raw mut a).cast()))
+            }
+            FN_FENCE => {
+                let mut a = *args_mut::<Fence>(args, len)?;
+                a.display = display::host(a.display as usize) as u64;
+                let fd = platform(func, (&raw mut a).cast());
+                if fd < 0 {
+                    return Err(fd);
+                }
+                aim_sync_file::give_to_guest(OwnedFd::from_raw_fd(fd as i32))
+                    .map(i64::from)
+                    .map_err(|e| -(e as i64))
+            }
+            FN_PRESENT => {
+                let a = args_mut::<Present>(args, len)?;
+                let fd = platform(func, std::ptr::from_mut(a).cast());
+                if fd < 0 {
+                    return Err(fd);
+                }
+                a.fence = aim_sync_file::give_to_guest(OwnedFd::from_raw_fd(fd as i32))
+                    .map_err(|e| -(e as i64))?;
+                Ok(0)
+            }
+            _ => Err(ENOSYS),
+        }
+    }
+}
+
 unsafe fn call(func: u32, args: u64, len: u64) -> i64 {
     if func >= FN_TABLE_BASE {
         // SAFETY: the guest's argument block for this entry point.
         return unsafe { forward((func - FN_TABLE_BASE) as usize, args, len) };
     }
+    if matches!(func, FN_IMPORT_FD | FN_PRESENT | FN_FENCE | FN_WAIT) {
+        if RELOAD.load(Ordering::Relaxed) && load().is_err() {
+            return ENODEV;
+        }
+        if let Some(platform) = PLATFORM.get() {
+            // SAFETY: validate each block before passing it to the provider.
+            return unsafe { platform_call(*platform, func, args, len) }.unwrap_or_else(|e| e);
+        }
+    }
+    if matches!(
+        func,
+        FN_IMPORT_FD | FN_IMPORT_BUFFER | FN_PRESENT | FN_FENCE | FN_WAIT
+    ) {
+        LOCAL_PLATFORM.store(true, Ordering::Relaxed);
+    }
     // SAFETY (all arms): the registry passes the guest's argument block.
     match func {
         FN_INIT => match unsafe { args_mut::<Init>(args, len) } {
             Ok(a) => init(a),
+            Err(e) => e,
+        },
+        FN_IMPORT_FD => match unsafe { args_mut::<ImportFd>(args, len) } {
+            Ok(a) => metal::import_buffer(&mut a.buffer),
             Err(e) => e,
         },
         FN_IMPORT_BUFFER => match unsafe { args_mut::<ImportBuffer>(args, len) } {

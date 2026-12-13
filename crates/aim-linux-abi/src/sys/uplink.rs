@@ -19,7 +19,7 @@
 //! servers.
 
 use std::net::Ipv6Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 pub use aim_uplink::{Lease, Uplink, Uplink6, host_index};
 use aim_uplink::{dns_servers, dns6_servers, simulate, uplink, uplink6};
@@ -154,15 +154,71 @@ fn simulate6(text: &str, up: Option<Uplink6>, dns: Vec<Ipv6Addr>, v4: &Uplink) -
     a
 }
 
+// Outside refresh the watcher only polls its own routing socket (-1
+// for periodic refresh). Claim this idle state before copying the task.
+const OFF: i32 = -2;
+const BUSY: i32 = -3;
+#[cfg(feature = "native-fork")]
+const HELD: i32 = -4;
+static WATCHER: AtomicI32 = AtomicI32::new(OFF);
+
+#[cfg(feature = "native-fork")]
+pub(super) struct Paused(i32);
+
+#[cfg(feature = "native-fork")]
+impl Paused {
+    pub(super) fn hold() -> Option<Self> {
+        let fd = WATCHER.load(SeqCst);
+        if fd == OFF {
+            return Some(Self(OFF));
+        }
+        if fd >= -1 && WATCHER.compare_exchange(fd, HELD, SeqCst, SeqCst).is_ok() {
+            return Some(Self(fd));
+        }
+        None
+    }
+
+    pub(super) fn count(&self) -> i32 {
+        i32::from(self.0 != OFF)
+    }
+
+    pub(super) fn reset_child(mut self) -> Result<(), i32> {
+        if self.0 == OFF {
+            return Ok(());
+        }
+        if self.0 >= 0 {
+            super::fdtab::close_fork_private(self.0)?;
+        }
+        self.0 = OFF;
+        WATCHER.store(OFF, SeqCst);
+        start(super::netif::refresh)
+            .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))
+    }
+}
+
+#[cfg(feature = "native-fork")]
+impl Drop for Paused {
+    fn drop(&mut self) {
+        if self.0 != OFF {
+            WATCHER.store(self.0, SeqCst);
+        }
+    }
+}
+
 /// Watch the Mac's network from a thread of this process, calling
 /// `changed` on each routing change and every `aim_uplink::WATCH_PERIOD`
 /// (the test hook changes without a routing message). Every process
 /// listening to link changes runs one; the shared device state makes sure
 /// each change is announced once (`netif`).
 pub fn watch(changed: fn()) {
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.swap(true, Ordering::Relaxed) {
-        return;
+    if let Err(error) = start(changed) {
+        crate::diag!("uplink watcher: {error}");
+    }
+}
+
+fn start(changed: fn()) -> std::io::Result<()> {
+    if WATCHER.compare_exchange(OFF, BUSY, SeqCst, SeqCst).is_err() {
+        return Ok(());
     }
     let spawned = std::thread::Builder::new()
         .name("linux-abi-uplink".into())
@@ -177,11 +233,20 @@ pub fn watch(changed: fn()) {
             // A routing socket of our own, kept for the process.
             let s = aim_uplink::routing_socket();
             let s = if s >= 0 { super::fdtab::hide(s) } else { s };
-            aim_uplink::watch(s, changed)
+            WATCHER.store(s, SeqCst);
+            aim_uplink::watch(s, || {
+                while WATCHER.compare_exchange(s, BUSY, SeqCst, SeqCst).is_err() {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+                changed();
+                WATCHER.store(s, SeqCst);
+            })
         });
-    if spawned.is_err() {
-        STARTED.store(false, Ordering::Relaxed);
+    if let Err(e) = spawned {
+        WATCHER.store(OFF, SeqCst);
+        return Err(e);
     }
+    Ok(())
 }
 
 #[cfg(test)]

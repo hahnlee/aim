@@ -332,7 +332,8 @@ static int pseudothread(void* arg) {
   struct pseudo* p = arg;
   pid_t c = syscall(__NR_clone, SIGCHLD, 0, 0, 0, 0);
   if (c == 0) {
-    char ok = syscall(__NR_getppid) == p->main ? 'y' : 'n';
+    char ok = syscall(__NR_getppid) == p->main &&
+              syscall(__NR_getpid) == syscall(__NR_gettid) ? 'y' : 'n';
     write(p->result, &ok, 1);
     _exit(0);
   }
@@ -419,6 +420,11 @@ static void signals_to_another_process(void) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && strcmp(argv[1], "--fork-events") == 0) {
+    RUN(own_files_thread);
+    RUN(trace_clone_events);
+    DONE();
+  }
   if (argc >= 3 && strcmp(argv[1], "--trace-clone-events") == 0) {
     int iterations = atoi(argv[2]);
     if (iterations <= 0) return 1;

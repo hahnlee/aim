@@ -21,6 +21,7 @@
 //!   directory does (zygote's tmpfs over `/data/user` hides the path map's
 //!   `/data/user/0`).
 
+use parking_lot::RwLock;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
@@ -28,7 +29,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::errno::{self, Errno};
 use crate::sys::fscrypt::Lock;
@@ -420,7 +421,7 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
             && {
                 // The same generation is the same table; another one may
                 // still hold the same mounts.
-                let mounts = vfs().mounts.read().unwrap();
+                let mounts = vfs().mounts.read();
                 let same = last.generation == Some(mounts.generation()) || *mounts == last.mounts;
                 if same {
                     last.generation = Some(mounts.generation());
@@ -434,7 +435,7 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
     let _lock = fuse_table_lock()?;
     let table = vfs().journal.current();
     let lines = fuse_table_lines()?;
-    let mut mounts = vfs().mounts.write().unwrap();
+    let mut mounts = vfs().mounts.write();
     let old = mounts
         .iter()
         .filter(|mount| mount.shared_fuse)
@@ -703,7 +704,7 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
     let mut base = base;
     base.extend(input_mount());
     base.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
-    *vfs().mounts.write().unwrap() = base;
+    *vfs().mounts.write() = base;
     for event in state.events {
         if let Some(guest) = event.strip_prefix("remove\t") {
             remove_mount(guest)?;
@@ -720,7 +721,7 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
             if fields.len() != 7 {
                 return Err(errno::EINVAL);
             }
-            let mut mounts = vfs().mounts.write().unwrap();
+            let mut mounts = vfs().mounts.write();
             let mount = mounts
                 .iter_mut()
                 .find(|mount| mount.guest == fields[0] && mount.own)
@@ -753,7 +754,7 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
     }
     // Propagation replay can already have lost a detached parent from the
     // live table. The owner records still determine its surviving attachments.
-    vfs().mounts.write().unwrap().retain(|mount| {
+    vfs().mounts.write().retain(|mount| {
         !mount.own
             || mount.origin.is_some()
             || mount.projected_fuse
@@ -771,7 +772,6 @@ fn publish_mount_policy(guest: &str) -> Result<(), Errno> {
     let mount = vfs()
         .mounts
         .read()
-        .unwrap()
         .iter()
         .find(|mount| mount.guest == guest && mount.own)
         .cloned()
@@ -818,7 +818,7 @@ fn refresh_namespace() -> Result<(), Errno> {
         let state = owner.read().map_err(namespace_error)?;
         if state.generation != generation {
             let next = state.generation;
-            let mounts = vfs().mounts.read().unwrap().clone();
+            let mounts = vfs().mounts.read().clone();
             let rules = PROPAGATION_RULES.lock().unwrap().clone();
             let private = PRIVATE_MOUNTS.load(Ordering::Acquire);
             let previous = {
@@ -829,7 +829,7 @@ fn refresh_namespace() -> Result<(), Errno> {
             // Replay can import shared routes while applying propagation flags.
             // Authenticate them against this same complete owner generation.
             if let Err(error) = apply_namespace_state(state) {
-                *vfs().mounts.write().unwrap() = mounts;
+                *vfs().mounts.write() = mounts;
                 *PROPAGATION_RULES.lock().unwrap() = rules;
                 PRIVATE_MOUNTS.store(private, Ordering::Release);
                 if let Some(view) = NAMESPACE_VIEW.lock().unwrap().as_mut() {
@@ -879,7 +879,7 @@ pub struct FuseRoute {
 /// The cgroup filesystem owning `guest`: a v1 controller or the unified
 /// hierarchy. Select the holding mount, so nested ordinary mounts stay out.
 pub fn cgroup(guest: &str) -> Option<(Option<aim_storage::cgroup_v1::Controller>, PathBuf)> {
-    let mounts = VFS.get()?.mounts.read().unwrap();
+    let mounts = VFS.get()?.mounts.read();
     let (mount, _) = holder(&mounts, guest)?;
     let fstype = mount.fstype.as_deref()?;
     if fstype == "cgroup2" {
@@ -894,7 +894,7 @@ pub fn cgroup(guest: &str) -> Option<(Option<aim_storage::cgroup_v1::Controller>
 /// The host directory of the root of the mounted kernel filesystem
 /// `fstype` (`cgroup2`, `bpf`).
 pub fn kernel_fs_root(fstype: &str) -> Option<PathBuf> {
-    let mounts = VFS.get()?.mounts.read().unwrap();
+    let mounts = VFS.get()?.mounts.read();
     mounts
         .iter()
         .enumerate()
@@ -908,7 +908,7 @@ pub fn cgroup_v1_hierarchies() -> Vec<(aim_storage::cgroup_v1::Controller, PathB
     let Some(v) = VFS.get() else {
         return Vec::new();
     };
-    let mounts = v.mounts.read().unwrap();
+    let mounts = v.mounts.read();
     let mut out: Vec<_> = mounts
         .iter()
         .enumerate()
@@ -924,7 +924,7 @@ pub fn cgroup_v1_hierarchies() -> Vec<(aim_storage::cgroup_v1::Controller, PathB
 }
 
 pub fn fuse_route(guest: &str) -> Option<FuseRoute> {
-    let mounts = vfs().mounts.read().unwrap();
+    let mounts = vfs().mounts.read();
     let (mount, rest) = holder(&mounts, guest)?;
     let mut route = mount.fuse.clone()?;
     route.relative = if rest.is_empty() {
@@ -964,7 +964,7 @@ pub fn add_fuse_mount(
     )
 }
 pub fn fuse_route_for_session(session: &Path) -> Option<(String, FuseRoute)> {
-    let mounts = vfs().mounts.read().unwrap();
+    let mounts = vfs().mounts.read();
     mounts
         .iter()
         .filter(|mount| !hidden(&mounts, mount))
@@ -1015,7 +1015,7 @@ pub fn bind_mount_recursive(
 ) -> Result<(), Errno> {
     refresh_fuse_mounts()?;
     let children = if recursive {
-        let mounts = vfs().mounts.read().unwrap();
+        let mounts = vfs().mounts.read();
         let mut children = mounts
             .iter()
             .filter(|mount| {
@@ -1032,7 +1032,7 @@ pub fn bind_mount_recursive(
     };
     bind_mount(source_guest, target_guest, host, area, source_guest, "bind")?;
     {
-        let mut mounts = vfs().mounts.write().unwrap();
+        let mut mounts = vfs().mounts.write();
         if let Some(mount) = mounts
             .iter_mut()
             .find(|mount| mount.guest == target_guest && mount.own)
@@ -1101,17 +1101,11 @@ impl MountTable {
             generation: 0,
         }))
     }
-    fn read(&self) -> std::sync::LockResult<MountsRead<'_>> {
-        self.0
-            .read()
-            .map(MountsRead)
-            .map_err(|error| std::sync::PoisonError::new(MountsRead(error.into_inner())))
+    fn read(&self) -> MountsRead<'_> {
+        MountsRead(self.0.read())
     }
-    fn write(&self) -> std::sync::LockResult<MountsWrite<'_>> {
-        self.0
-            .write()
-            .map(MountsWrite)
-            .map_err(|error| std::sync::PoisonError::new(MountsWrite(error.into_inner())))
+    fn write(&self) -> MountsWrite<'_> {
+        MountsWrite(self.0.write())
     }
 }
 impl Table {
@@ -1123,7 +1117,7 @@ impl Table {
         self.generation += 1;
     }
 }
-struct MountsRead<'a>(std::sync::RwLockReadGuard<'a, Table>);
+struct MountsRead<'a>(parking_lot::RwLockReadGuard<'a, Table>);
 impl MountsRead<'_> {
     /// Whether no later mount hides the `index`th.
     fn visible(&self, index: usize) -> bool {
@@ -1146,7 +1140,7 @@ impl std::ops::Deref for MountsRead<'_> {
         &self.0.mounts
     }
 }
-struct MountsWrite<'a>(std::sync::RwLockWriteGuard<'a, Table>);
+struct MountsWrite<'a>(parking_lot::RwLockWriteGuard<'a, Table>);
 impl std::ops::Deref for MountsWrite<'_> {
     type Target = Vec<Mount>;
     fn deref(&self) -> &Vec<Mount> {
@@ -1997,7 +1991,7 @@ fn namespace_backend_points(id: &str) -> Result<Vec<MountPoint>, Errno> {
 
 /// Active guest mount roots, including file binds and mapped directory roots.
 pub fn is_mountpoint(guest: &str) -> bool {
-    let mounts = vfs().mounts.read().unwrap();
+    let mounts = vfs().mounts.read();
     mounts.iter().any(|mount| {
         mount.guest == guest && !hidden(&mounts, mount) && (mount.own || mount.host.is_dir())
     })
@@ -2010,7 +2004,7 @@ pub fn writable_hosts() -> Option<Vec<PathBuf>> {
     if !v.mapped {
         return Some(vec![v.root.clone()]);
     }
-    let mounts = v.mounts.read().unwrap();
+    let mounts = v.mounts.read();
     Some(
         mounts
             .iter()
@@ -2085,7 +2079,7 @@ pub fn lookup(guest: &str) -> (PathBuf, Area) {
         return (PathBuf::from(host), Area::HostDevice);
     }
     let v = vfs();
-    if let Some((m, rest)) = holder(&v.mounts.read().unwrap(), guest) {
+    if let Some((m, rest)) = holder(&v.mounts.read(), guest) {
         let host = if rest.is_empty() {
             m.host.clone()
         } else {
@@ -2123,7 +2117,7 @@ pub fn attr_key(guest: &str) -> String {
     }
     let (host, _) = lookup(guest);
     let v = vfs();
-    let mounts = v.mounts.read().unwrap();
+    let mounts = v.mounts.read();
     let area = mounts
         .iter()
         .filter(|m| !m.own)
@@ -2204,7 +2198,7 @@ fn install_mount(
     } else {
         guest.trim_end_matches('/')
     };
-    let mut mounts = vfs().mounts.write().unwrap();
+    let mut mounts = vfs().mounts.write();
     let seq = mounts.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
     let at = mounts
         .iter()
@@ -2234,7 +2228,6 @@ fn install_mount(
             let mount = vfs()
                 .mounts
                 .read()
-                .unwrap()
                 .iter()
                 .find(|mount| mount.guest == guest && mount.own)
                 .cloned()
@@ -2244,7 +2237,6 @@ fn install_mount(
             let mount = vfs()
                 .mounts
                 .read()
-                .unwrap()
                 .iter()
                 .find(|mount| mount.guest == guest && mount.own)
                 .cloned()
@@ -2264,14 +2256,14 @@ fn install_mount(
 
 /// The filesystem type of the mount that holds the normalized guest path.
 pub fn fstype(guest: &str) -> Option<String> {
-    let mounts = VFS.get()?.mounts.read().unwrap();
+    let mounts = VFS.get()?.mounts.read();
     holder(&mounts, guest).and_then(|(m, _)| m.fstype.clone())
 }
 
 /// The kernel filesystem `guest` is on, and the path below its root, for
 /// the mounts that name one (bpffs, cgroup2).
 pub fn fs_path(guest: &str) -> Option<(String, String)> {
-    let mounts = vfs().mounts.read().unwrap();
+    let mounts = vfs().mounts.read();
     mounts
         .iter()
         .filter(|m| m.fstype.is_some())
@@ -2296,7 +2288,7 @@ pub fn fs_path(guest: &str) -> Option<(String, String)> {
 pub fn remount_fuse(guest: &str, read_only: bool) -> Result<bool, Errno> {
     refresh_fuse_mounts()?;
     let mount = {
-        let mounts = vfs().mounts.read().unwrap();
+        let mounts = vfs().mounts.read();
         mounts
             .iter()
             .find(|mount| mount.guest == guest && mount.fuse.is_some())
@@ -2312,7 +2304,7 @@ pub fn remount_fuse(guest: &str, read_only: bool) -> Result<bool, Errno> {
         mount.source.as_deref().unwrap_or("fuse"),
         Some(&route),
     )?;
-    let mut mounts = vfs().mounts.write().unwrap();
+    let mut mounts = vfs().mounts.write();
     if let Some(mount) = mounts
         .iter_mut()
         .find(|mount| mount.guest == guest && mount.seq == seq)
@@ -2331,7 +2323,6 @@ pub fn remove_mount(guest: &str) -> Result<bool, Errno> {
         if !vfs()
             .mounts
             .read()
-            .unwrap()
             .iter()
             .any(|mount| mount.guest == guest && mount.own)
         {
@@ -2345,13 +2336,12 @@ pub fn remove_mount(guest: &str) -> Result<bool, Errno> {
         && vfs()
             .mounts
             .read()
-            .unwrap()
             .iter()
             .any(|mount| mount.guest == guest && mount.shared_fuse)
     {
         publish_fuse_route(guest, Path::new(""), "", None)?;
     }
-    let mut mounts = vfs().mounts.write().unwrap();
+    let mut mounts = vfs().mounts.write();
     match mounts.iter().position(|m| m.guest == guest && m.own) {
         Some(i) => {
             mounts.remove(i);
@@ -2364,7 +2354,7 @@ pub fn remove_mount(guest: &str) -> Result<bool, Errno> {
 /// Whether the latest visible mount at `guest` has mounts attached below it.
 pub fn mount_has_children(guest: &str) -> Result<bool, Errno> {
     refresh_namespace()?;
-    let mounts = vfs().mounts.read().unwrap();
+    let mounts = vfs().mounts.read();
     let Some(target) = mounts
         .iter()
         .find(|mount| mount.guest == guest && mount.own)
@@ -2382,7 +2372,7 @@ pub fn mount_has_children(guest: &str) -> Result<bool, Errno> {
 pub fn detach_mount(guest: &str) -> Result<bool, Errno> {
     refresh_namespace()?;
     let detached = {
-        let mounts = vfs().mounts.read().unwrap();
+        let mounts = vfs().mounts.read();
         let Some(target) = mounts
             .iter()
             .find(|mount| mount.guest == guest && mount.own)
@@ -2415,7 +2405,7 @@ pub fn detach_mount(guest: &str) -> Result<bool, Errno> {
         .iter()
         .map(|mount| (mount.guest.as_str(), mount.seq))
         .collect::<Vec<_>>();
-    vfs().mounts.write().unwrap().retain(|mount| {
+    vfs().mounts.write().retain(|mount| {
         !identities
             .iter()
             .any(|(guest, seq)| mount.guest == *guest && mount.seq == *seq)
@@ -2431,7 +2421,6 @@ pub fn move_mount(from: &str, to: &str) -> Result<bool, Errno> {
         let moved = vfs()
             .mounts
             .read()
-            .unwrap()
             .iter()
             .filter(|mount| {
                 mount.own && (mount.guest == from || below(from, &mount.guest).is_some())
@@ -2467,7 +2456,7 @@ pub fn move_mount(from: &str, to: &str) -> Result<bool, Errno> {
         }
         return Ok(true);
     }
-    let mut mounts = vfs().mounts.write().unwrap();
+    let mut mounts = vfs().mounts.write();
     let Some(i) = mounts.iter().position(|m| m.guest == from && m.own) else {
         return Ok(false);
     };
@@ -2494,7 +2483,7 @@ pub fn move_mount(from: &str, to: &str) -> Result<bool, Errno> {
             m.fuse,
             m.bind_source,
         )?;
-        let mut mounts = vfs().mounts.write().unwrap();
+        let mut mounts = vfs().mounts.write();
         if let Some(mount) = mounts
             .iter_mut()
             .find(|mount| mount.guest == guest && mount.own)
@@ -2547,7 +2536,7 @@ pub(crate) fn publish_fork_mounts(pid: i32, text: &str) -> Result<(), Errno> {
 }
 
 pub fn own_mounts_text() -> String {
-    let mounts = vfs().mounts.read().unwrap();
+    let mounts = vfs().mounts.read();
     let namespace = mount_namespace_id();
     let mut out = if PRIVATE_MOUNTS.load(Ordering::Acquire) {
         "namespace\tprivate\n".to_owned()
@@ -2659,7 +2648,7 @@ pub fn load_own_mounts(text: &str) -> Result<(), Errno> {
             continue;
         }
         if let ["mount-shared", guest] = f.as_slice() {
-            let mut mounts = vfs().mounts.write().unwrap();
+            let mut mounts = vfs().mounts.write();
             if let Some(mount) = mounts
                 .iter_mut()
                 .find(|mount| mount.guest == *guest && mount.own)
@@ -2669,7 +2658,7 @@ pub fn load_own_mounts(text: &str) -> Result<(), Errno> {
             continue;
         }
         if let ["mount-projected", guest] = f.as_slice() {
-            let mut mounts = vfs().mounts.write().unwrap();
+            let mut mounts = vfs().mounts.write();
             if let Some(mount) = mounts
                 .iter_mut()
                 .find(|mount| mount.guest == *guest && mount.own)
@@ -2679,7 +2668,7 @@ pub fn load_own_mounts(text: &str) -> Result<(), Errno> {
             continue;
         }
         if let ["bind-source", guest, source] = f.as_slice() {
-            let mut mounts = vfs().mounts.write().unwrap();
+            let mut mounts = vfs().mounts.write();
             if let Some(mount) = mounts
                 .iter_mut()
                 .find(|mount| mount.guest == *guest && mount.own)
@@ -2708,7 +2697,7 @@ pub fn load_own_mounts(text: &str) -> Result<(), Errno> {
                 if policy.len() != 5 || policy[2..].iter().any(|value| *value > 1) {
                     return Err(errno::EINVAL);
                 }
-                let mut mounts = vfs().mounts.write().unwrap();
+                let mut mounts = vfs().mounts.write();
                 if let Some(mount) = mounts
                     .iter_mut()
                     .find(|mount| mount.guest == guest && mount.own)
@@ -2753,7 +2742,7 @@ impl HostPathView {
         /// generation: the table changes far less often than a stat asks.
         static VISIBLE: Mutex<Option<(u64, Arc<Visible>)>> = Mutex::new(None);
         let v = VFS.get()?;
-        let mounts = v.mounts.read().unwrap();
+        let mounts = v.mounts.read();
         let mut visible = VISIBLE.lock().unwrap();
         let current = match visible.as_ref() {
             Some((generation, current)) if *generation == mounts.generation() => current.clone(),
@@ -3408,7 +3397,7 @@ mod tests {
         let (first, second) = (dir.join("visibility-first"), dir.join("visibility-second"));
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
-        let before = super::vfs().mounts.read().unwrap().generation();
+        let before = super::vfs().mounts.read().generation();
         assert_eq!(super::lookup("/visibility/file").1, super::Area::Image);
         for host in [&first, &second] {
             super::add_mount(
@@ -3425,7 +3414,7 @@ mod tests {
                 super::Area::Image
             );
         }
-        let mounts = super::vfs().mounts.read().unwrap();
+        let mounts = super::vfs().mounts.read();
         assert!(mounts.generation() >= before + 2);
         for (index, mount) in mounts.iter().enumerate() {
             assert_eq!(mounts.visible(index), !super::hidden(&mounts, mount));
@@ -3859,7 +3848,7 @@ mod tests {
         PRIVATE_MOUNTS.store(old_private, Ordering::Release);
         let (_, base) =
             parse_map(&std::fs::read_to_string(runtime.join("path-map")).unwrap()).unwrap();
-        *vfs().mounts.write().unwrap() = base;
+        *vfs().mounts.write() = base;
         if let Some(bytes) = old_table {
             std::fs::write(table, bytes).unwrap();
         } else {
@@ -3936,7 +3925,7 @@ mod tests {
         PRIVATE_MOUNTS.store(old_private, Ordering::Release);
         let (_, base) =
             parse_map(&std::fs::read_to_string(runtime.join("path-map")).unwrap()).unwrap();
-        *vfs().mounts.write().unwrap() = base;
+        *vfs().mounts.write() = base;
         std::fs::remove_dir_all(host).unwrap();
     }
 
@@ -4733,7 +4722,6 @@ mod fuse_route_tests {
             vfs()
                 .mounts
                 .read()
-                .unwrap()
                 .iter()
                 .filter(|mount| mount.guest == "/mnt/aim-init-user/emulated" && mount.shared_fuse)
                 .count(),
@@ -4765,7 +4753,6 @@ mod fuse_route_tests {
             vfs()
                 .mounts
                 .read()
-                .unwrap()
                 .iter()
                 .filter(|mount| mount.guest == "/storage/aim-init-alias/emulated"
                     && mount.projected_fuse)
@@ -5095,7 +5082,6 @@ mod fuse_route_tests {
             vfs()
                 .mounts
                 .read()
-                .unwrap()
                 .iter()
                 .find(|mount| mount.guest == "/mnt/fresh-replay")
                 .unwrap()

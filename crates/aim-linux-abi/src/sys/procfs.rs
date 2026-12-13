@@ -12,9 +12,10 @@
 //!   the process's record (`procrec`: threads, names, tracers, command
 //!   line) and its agent (`ptrace`: memory maps and fds).
 
+use parking_lot::RwLock;
 use std::ffi::CString;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use super::dir::{self, DirStream, Entry};
 use super::fdtab::{self, Kind};
@@ -55,12 +56,12 @@ static STACK: RwLock<Option<StackInfo>> = RwLock::new(None);
 /// Note the program's stack and make the process's record of it
 /// (`procrec`).
 pub fn note_stack(s: StackInfo) {
-    *STACK.write().unwrap_or_else(|e| e.into_inner()) = Some(s);
+    *STACK.write() = Some(s);
     super::procrec::init(&s);
 }
 
 fn stack() -> Option<StackInfo> {
-    *STACK.read().unwrap_or_else(|e| e.into_inner())
+    *STACK.read()
 }
 
 /// Fork: the main thread's stack areas (the child's memory has them at
@@ -361,17 +362,7 @@ const TICKS: u64 = 100;
 /// `PROC_PIDTHREADID64INFO` (sys/proc_info.h): a thread by its host id.
 const PROC_PIDTHREADID64INFO: i32 = 15;
 
-/// User and system CPU time of thread `tid` of process `p`, in
-/// nanoseconds, and its state, from its host thread.
-fn thread_times(p: i32, tid: i32) -> Option<(u64, u64, char)> {
-    let host = if p == pid() {
-        super::thread::host_thread_id(tid)?
-    } else {
-        super::procrec::threads(p)?
-            .into_iter()
-            .find(|t| t.tid == tid)?
-            .host
-    };
+pub(super) fn host_thread_info(p: i32, host: u64) -> Option<libc::proc_threadinfo> {
     let mut ti: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<libc::proc_threadinfo>() as i32;
     // SAFETY: proc_pidinfo writes at most `size` bytes.
@@ -384,9 +375,23 @@ fn thread_times(p: i32, tid: i32) -> Option<(u64, u64, char)> {
             size,
         )
     };
-    if n != size {
+    (n == size).then_some(ti)
+}
+
+/// User and system CPU time of thread `tid` of process `p`, in
+/// nanoseconds, and its state, from its host thread.
+fn thread_times(p: i32, tid: i32) -> Option<(u64, u64, char)> {
+    let host = if p == pid() {
+        super::thread::host_thread_id(tid)?
+    } else {
+        super::procrec::threads(p)?
+            .into_iter()
+            .find(|t| t.tid == tid)?
+            .host
+    };
+    let Some(ti) = host_thread_info(p, host) else {
         return Some((0, 0, 'S'));
-    }
+    };
     // TH_STATE_* (mach/thread_info.h).
     let state = match ti.pth_run_state {
         1 => 'R',

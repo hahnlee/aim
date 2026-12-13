@@ -61,7 +61,7 @@ pub(super) fn emit_locked(
     action: &str,
     dev: &Device,
     extra: &[String],
-    _own: &std::sync::RwLockReadGuard<'_, ()>,
+    _own: &parking_lot::RwLockReadGuard<'_, ()>,
 ) {
     super::netlink::uevent(&message(action, dev, extra, advance_seqnum()));
 }

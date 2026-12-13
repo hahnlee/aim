@@ -35,6 +35,25 @@ fn wait_readable(fd: i32) {
 static NAME: AtomicU32 = AtomicU32::new(0);
 
 #[test]
+fn inherit_requires_the_live_guest_endpoint() {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    let name = format!("dev.aim.test.inherit.{}", std::process::id());
+    let _server = Server::start(&name).unwrap();
+    let client = Client::connect(&name).unwrap();
+    let file = open(&client, 1000, "u:r:system_server:s0");
+    let (other, _peer) = UnixStream::pair().unwrap();
+    assert_eq!(
+        client.inherit(other.as_raw_fd()),
+        Err(aim_binder_driver::errno::EBADF)
+    );
+    let port = client.inherit(file.fd).unwrap();
+    assert_eq!(port, file.port);
+    aim_binder_host::mach::release_send(port);
+    // SAFETY: the test owns the guest endpoint.
+    unsafe { libc::close(file.fd) };
+}
+
+#[test]
 fn transaction_with_fd_readiness_reply_and_release() {
     let name = format!(
         "dev.aim.test.binder-host.{}.{}",

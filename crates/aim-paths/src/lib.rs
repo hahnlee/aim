@@ -144,6 +144,11 @@ pub fn angle() -> PathBuf {
     angle_source().join("out/AimRelease")
 }
 
+/// The boot renderer, with its own Metal backend and client library.
+pub fn gpu_daemon() -> PathBuf {
+    out().join("gpu-daemon")
+}
+
 /// The MoltenVK release (`moltenvk` node): `libMoltenVK.dylib`, its
 /// `LICENSE`, and the Khronos registry `vk.xml` it is built with.
 pub fn moltenvk() -> PathBuf {
