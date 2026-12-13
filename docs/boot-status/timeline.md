@@ -300,6 +300,34 @@ of directory search. All twelve verified BPF, odsign and native
 SystemServer fork. A separate boot rendered all five apps with 84 native
 forks and no fallback.
 
+### Property file opens
+
+On a writable mount, a read-only regular file created by a host service
+often has neither Android inode attribute. A bounded list of attribute
+names can then replace two unsuccessful reads. The guest mode table
+still applies. Longer lists, errors and either owner attribute retain
+the individual reads.
+
+One instrumented boot per binary against 3e58668a0 measured 2,264 vs
+2,263 opens below `/dev/__properties__` through boot completion. Cumulative
+thread CPU for those calls was 206.8 vs 177.9 ms, including 50.1 vs
+17.6 ms in the final permission check and adjacent setup. Timing includes
+probe overhead and overlapping work.
+
+In 12 alternating pairs of uninstrumented guests, each batch opened and
+closed 150 distinct 128 KiB files with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
+After a warm-up batch, each guest ran five measured batches on fresh
+inodes. Median process CPU for mode 0444 without an Android owner
+attribute fell from 4.65 to 3.10 ms (12 pairs faster). With a guest
+owner, mode 0444 cost 3.83 vs 3.86 ms (three faster). Mode 0644 stays
+on the previous path and measured 3.76 vs 3.70 ms (five faster).
+
+After a warm-up per binary, six alternating pairs of uninstrumented
+boots on clones of one stopped guest measured median boot completion
+at 2,460.6 vs 2,439.5 ms. Three pairs were faster. All twelve verified
+BPF, odsign and native SystemServer fork. A separate boot rendered all
+five apps with 82 native forks and no fallback.
+
 ## Descriptor links
 
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`

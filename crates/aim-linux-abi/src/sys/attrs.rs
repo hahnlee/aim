@@ -462,6 +462,27 @@ fn cached_inode(st: &libc::stat) -> Option<(Option<Attr>, Option<Attr>)> {
     (k.ctime == (st.st_ctime, st.st_ctime_nsec)).then_some((k.guest, k.original))
 }
 
+/// Read-only files created by a host service often have neither owner
+/// attribute. One bounded list can spare two failed reads. Fall back to
+/// the individual queries if the list is too long or unavailable.
+fn lacks_owner_attrs(path: &CStr) -> bool {
+    let mut names = [0u8; 128];
+    // SAFETY: NUL-terminated host path, local buffer, same link policy as get.
+    let n = unsafe {
+        libc::listxattr(
+            path.as_ptr(),
+            names.as_mut_ptr().cast(),
+            names.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    n >= 0
+        && (n as usize) < names.len()
+        && names[..n as usize]
+            .split(|&b| b == 0)
+            .all(|name| name != GUEST.to_bytes() && name != INODE.to_bytes())
+}
+
 /// The guest and original attributes of `host`, whose stat is `st`.
 fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     if let Some(attrs) = cached_inode(st) {
@@ -469,16 +490,17 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     }
     let key = (st.st_dev, st.st_ino);
     let ctime = (st.st_ctime, st.st_ctime_nsec);
-    // The image's volume is read-only: no guest attribute to read there.
-    let guest = if vfs::on_read_only_root(st.st_dev) {
-        None
+    let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
+        (None, original(host))
+    } else if let Host::Path(path) = host
+        && st.st_mode & (libc::S_IFMT | 0o222) == libc::S_IFREG
+        && lacks_owner_attrs(path)
+    {
+        (None, None)
+    } else if let Some(guest) = guest_attr(host) {
+        (Some(guest), None)
     } else {
-        guest_attr(host)
-    };
-    let original = if guest.is_none() {
-        original(host)
-    } else {
-        None
+        (None, original(host))
     };
     let mut inodes = INODES.lock().unwrap();
     let map = inodes.get_or_insert_with(HashMap::new);
@@ -1676,6 +1698,41 @@ mod tests {
             );
         }
         *INODES.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn read_only_files_keep_inode_owners_and_table_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_guard, root) = vfs::test_view();
+        let guest = "/data/owner-list";
+        let path = root.join("data/owner-list");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let host = Host::Path(&name);
+        assert!(!lacks_owner_attrs(&name));
+        std::fs::write(&path, b"data").unwrap();
+        assert!(set(host, c"dev.aim.unrelated", b"x").unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let owner = |uid| Attr {
+            uid: Some(uid),
+            ..Default::default()
+        };
+        table_record_key(guest, owner(1234)).unwrap();
+        assert_eq!(lookup(host, || guest.into()).uid, Some(1234));
+
+        let original = b"DARI\x01\0\0\0\x05\x04\0\0\xe8\x03\0\0\xe8\x41\0\0";
+        assert!(set(host, INODE, original).unwrap());
+        assert!(!lacks_owner_attrs(&name));
+        assert_eq!(lookup(host, || guest.into()).gid, Some(1000));
+        assert!(set(host, GUEST, &encode(owner(4321))).unwrap());
+        assert_eq!(lookup(host, || guest.into()), owner(4321));
+
+        for i in 0..8 {
+            let key = std::ffi::CString::new(format!("dev.aim.unrelated.{i}")).unwrap();
+            assert!(set(host, &key, b"x").unwrap());
+        }
+        assert!(!lacks_owner_attrs(&name));
+        assert_eq!(lookup(host, || guest.into()), owner(4321));
     }
 
     #[test]
