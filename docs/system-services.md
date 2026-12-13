@@ -1,9 +1,11 @@
 # System services
 
-The living record of ADR 0013's migration: which of Android's system
-services run as native implementations on the Mac, how they are replaced,
-what apps use, and how each replacement conforms. Keep it current with
-every step: replace superseded facts instead of appending a log.
+See [ADR 0013](adr/0013-native-system-services.md) for the migration policy.
+For a new service, start with [replacement steps](#how-a-service-is-replaced),
+[mirrored state](#mirrored-state) and [conformance](#conformance).
+For existing implementations, see [clipboard](#the-clipboard-m1-pilot),
+[vibrator](#the-vibrator), [location](#the-location-service),
+[thermal](#the-thermal-service) and [UI mode](#the-uimode-service).
 
 ## Status
 

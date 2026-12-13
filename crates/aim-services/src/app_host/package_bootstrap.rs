@@ -301,8 +301,7 @@ impl PackageBootstrap {
             .ok_or_else(|| Exception::new(EX_ILLEGAL_STATE, "permission owner is unavailable"))
     }
 
-    /// The image's permission and GID declarations, as [`Self::config`]
-    /// has them.
+    /// The image's permission and GID declarations.
     fn declarations(&self) -> Result<&SystemConfig, Exception> {
         Ok(self
             .host
@@ -310,6 +309,7 @@ impl PackageBootstrap {
             .declarations(&|name| self.host.property(name)))
     }
 
+    #[cfg(test)]
     fn config(&self) -> Result<SystemConfig, Exception> {
         Ok(self
             .host

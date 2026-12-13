@@ -60,6 +60,7 @@ pub fn daemon() -> Node {
         inputs.extend(
             super::files(dir)
                 .into_iter()
+                .filter(|p| p.extension().is_none_or(|ext| ext != "md"))
                 .filter(|p| !p.components().any(|c| c.as_os_str() == "__pycache__")),
         );
     }
