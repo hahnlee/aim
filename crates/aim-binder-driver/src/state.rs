@@ -155,6 +155,8 @@ pub(crate) struct Proc {
     /// Nodes this process owns, by user pointer.
     pub nodes: BTreeMap<u64, NodeId>,
     pub refs_by_desc: BTreeMap<u32, Ref>,
+    /// All positive descriptors below this bound are in use.
+    first_possible_desc: u32,
     pub refs_by_node: IdMap<NodeId, u32>,
     pub todo: VecDeque<Work>,
     pub waiting_threads: VecDeque<Tid>,
@@ -346,6 +348,7 @@ impl State {
                 threads: IdMap::default(),
                 nodes: BTreeMap::new(),
                 refs_by_desc: BTreeMap::new(),
+                first_possible_desc: 1,
                 refs_by_node: IdMap::default(),
                 todo: VecDeque::new(),
                 waiting_threads: VecDeque::new(),
@@ -697,14 +700,18 @@ impl State {
         let (desc, created) = match existing {
             Some(desc) => (desc, false),
             None => {
-                let first = if self.is_context_manager(node) { 0 } else { 1 };
+                let manager = self.is_context_manager(node);
                 let p = self.procs.get_mut(&proc).unwrap();
+                let first = if manager { 0 } else { p.first_possible_desc };
                 let mut desc = first;
                 for &used in p.refs_by_desc.range(first..).map(|(d, _)| d) {
                     if used > desc {
                         break;
                     }
-                    desc = used + 1;
+                    desc = used.checked_add(1).ok_or(errno::ENOSPC)?;
+                }
+                if desc != 0 {
+                    p.first_possible_desc = desc.saturating_add(1);
                 }
                 p.refs_by_desc.insert(
                     desc,
@@ -817,6 +824,9 @@ impl State {
         let Some(r) = p.refs_by_desc.remove(&desc) else {
             return;
         };
+        if desc != 0 {
+            p.first_possible_desc = p.first_possible_desc.min(desc);
+        }
         p.refs_by_node.remove(&r.node);
         if r.strong != 0 {
             self.dec_node(r.node, true, true);

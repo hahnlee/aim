@@ -282,7 +282,19 @@ that dominate, the copies cost nanoseconds and the wakes cost microseconds.
   target. A new node's `BR_INCREFS` and `BR_ACQUIRE` are queued, deferred, on
   the sending thread. `HANDLE`/`WEAK_HANDLE` become the node's own
   `ptr`/`cookie` when they reach the owner, and a handle in the target
-  otherwise.
+  otherwise. Each process skips the occupied prefix of positive handles
+  when looking for the lowest free number. Releasing a lower handle moves
+  the search back to it. Only the context manager can take handle zero.
+  The driver attaches translated references to the buffer once, including
+  the successful prefix on error so that freeing the buffer rolls it back.
+
+  Across four paired boots against 99e667755, the median number of table
+  entries visited by the allocation loop for the first 8,000 new handles
+  fell from 2.28 million to 8,080. This excludes internal tree comparisons.
+  Through screen enable, median driver lock time for `bindApplication` fell
+  from 16.01 to 13.48 µs and for `addService` from 1.77 to 1.54 µs.
+  Both fell in all four pairs.
+
 - **Buffers.** `PTR` payloads are copied and their parent pointers are
   fixed up. Fixup order is validated as `binder_validate_fixup` does.
 - **Fds.** `FD` and `FDA` require `ACCEPTS_FDS` on the node, or

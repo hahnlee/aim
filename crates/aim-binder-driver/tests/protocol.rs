@@ -188,6 +188,50 @@ fn handle_zero_references_and_context_manager_rules() {
 }
 
 #[test]
+fn translated_handles_reuse_gaps_and_roll_back_a_failed_batch() {
+    let driver = Driver::new();
+    let q = context_manager(&driver, 0);
+    let p = Process::open(&driver, Device::Binder, P_PID, 10_001, 0);
+    let batch = |start: u64| {
+        let mut data = Parcel::new();
+        for i in start..start + 4 {
+            data.write_local_binder(i * 16, i * 16 + 8);
+        }
+        data
+    };
+    let send =
+        |data: &Parcel| p.transact(P_PID, Commands::new().transaction(0, 1, TF_ONE_WAY, data));
+    let receive = || {
+        let (tr, _) = find_transaction(&q.transact(Q_PID, &Commands::new()));
+        let handles: [u32; 4] = std::array::from_fn(|i| object_of(&tr, i).handle());
+        (tr.buffer, handles)
+    };
+    send(&batch(1));
+    let (buffer, handles) = receive();
+    assert_eq!(handles, [1, 2, 3, 4]);
+    q.flush(
+        Q_PID,
+        Commands::new().increfs(1).acquire(3).free_buffer(buffer),
+    );
+
+    // A bad final object must return all four descriptors to the receiver.
+    let mut bad = batch(5);
+    bad.write_handle(999);
+    assert!(names(&send(&bad)).contains(&"BR_FAILED_REPLY"));
+    send(&batch(9));
+    let (buffer, handles) = receive();
+    assert_eq!(handles, [2, 4, 5, 6]);
+    q.flush(
+        Q_PID,
+        Commands::new().free_buffer(buffer).release(3).decrefs(1),
+    );
+    send(&batch(13));
+    let (buffer, handles) = receive();
+    assert_eq!(handles, [1, 2, 3, 4]);
+    q.flush(Q_PID, Commands::new().free_buffer(buffer));
+}
+
+#[test]
 fn invalid_handles_and_errors_stop_the_write_stream() {
     let driver = Driver::new();
     let _q = context_manager(&driver, 0);

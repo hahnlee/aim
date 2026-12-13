@@ -7,12 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With the [first Binder receive page prefaulted](binder-driver.md#first-delivery),
-median repeat boot was 2.208 s vs 2.240 s on bccf2dc41. Four of eight
-pairs were faster. Median Zygote start was already 28 ms earlier.
+With [Binder handle allocation and object translation](binder-driver.md#object-translation)
+updated, median repeat boot was 2.261 s vs 2.227 s on 99e667755.
+Five of eight pairs were faster (median paired change −26 ms).
+Median guest-init CPU through boot was 890 vs 885 ms.
 All 16 clones passed BPF and odsign, forked SystemServer natively and
 detached normally. One other zygote child used [spawn fallback](https://github.com/hahnlee/aim/issues/3175)
-on the baseline.
+on the baseline. [GMS libdroidguard](https://github.com/hahnlee/aim/issues/659)
+crashed once on each build.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
