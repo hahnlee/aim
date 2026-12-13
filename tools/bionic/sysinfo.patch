@@ -4,11 +4,23 @@
  #include <dirent.h>
 +#include <errno.h>
  #include <stdio.h>
-@@ -55,2 +56,7 @@
- int get_nprocs_conf() {
-+  // AIM CPU module v1. Older runtimes use the sysfs walk below.
+@@ -55,1 +56,9 @@
++// AIM CPU module. Older runtimes return ENOSYS for unknown functions.
++static int aim_cpu_count(int function, const char* path) {
 +  int saved = errno;
-+  long count = syscall(0x48430000, 13, 1, 0UL, 0UL);
++  long count = syscall(0x48430000, 13, function, 0UL, 0UL);
 +  errno = saved;
-+  if (count > 0) return static_cast<int>(count);
-   // It's unclear to me whether this is intended to be "possible" or "present",
++  return count > 0 ? static_cast<int>(count) : __get_cpu_count(path);
++}
++
+ int get_nprocs_conf() {
+@@ -57,3 +66,3 @@
+   // but on mobile they're unlikely to differ.
+-  return __get_cpu_count("/sys/devices/system/cpu/possible");
++  return aim_cpu_count(1, "/sys/devices/system/cpu/possible");
+ }
+@@ -61,3 +70,3 @@
+ int get_nprocs() {
+-  return __get_cpu_count("/sys/devices/system/cpu/online");
++  return aim_cpu_count(2, "/sys/devices/system/cpu/online");
+ }

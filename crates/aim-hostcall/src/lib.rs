@@ -100,9 +100,11 @@ pub mod module {
 
 /// Module [`module::CPU`]. No arguments or retained state.
 pub mod cpu {
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
     /// Number of possible CPUs, independent of the caller's affinity.
     pub const FN_POSSIBLE: u32 = 1;
+    /// Online CPUs, independent of the caller's affinity (version 2).
+    pub const FN_ONLINE: u32 = 2;
 }
 
 /// Module [`module::IMAGE`]. No state is retained across calls.

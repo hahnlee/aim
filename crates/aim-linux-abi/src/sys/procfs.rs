@@ -361,21 +361,22 @@ pub(crate) static CPU: aim_hostcall::HostModule = aim_hostcall::HostModule {
 };
 
 unsafe fn cpu_call(func: u32, args: u64, len: u64) -> i64 {
-    if func != aim_hostcall::cpu::FN_POSSIBLE {
-        return -(errno::ENOSYS as i64);
-    }
+    let name = match func {
+        aim_hostcall::cpu::FN_POSSIBLE => "/sys/devices/system/cpu/possible",
+        aim_hostcall::cpu::FN_ONLINE => "/sys/devices/system/cpu/online",
+        _ => return -(errno::ENOSYS as i64),
+    };
     if args != 0 || len != 0 {
         return -(errno::EINVAL as i64);
     }
     // Only replace the synthesized cpu_range() file. Keep bionic's
     // fopen fallback for redirected mounts and exhausted fd tables.
-    const PATH: &str = "/sys/devices/system/cpu/possible";
     let id = super::cred::current();
-    let path = vfs::resolve_checked(vfs::LINUX_AT_FDCWD, PATH.as_bytes(), true, |dir, stat| {
+    let path = vfs::resolve_checked(vfs::LINUX_AT_FDCWD, name.as_bytes(), true, |dir, stat| {
         super::attrs::search(dir, &id, super::attrs::FS, stat)
     });
-    if path.is_ok_and(|r| r.area == Area::Kernfs && r.guest == PATH)
-        && vfs::fuse_route(PATH).is_none()
+    if path.is_ok_and(|r| r.area == Area::Kernfs && r.guest == name)
+        && vfs::fuse_route(name).is_none()
         && fdtab::check_capacity().is_ok()
     {
         ncpu() as i64

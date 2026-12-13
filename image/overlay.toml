@@ -824,7 +824,7 @@ reason = "declares the vibrator control service, which only a vibrator HAL's ven
 [[replace]]
 path = "/apex/com.android.runtime/lib64/bionic/libc.so"
 source = "target/aim/bionic/libc.so"
-reason = "bionic queries canonical image paths and possible CPU count in one host call each, retaining the original file operations as fallback"
+reason = "bionic queries canonical image paths and the possible and online CPU counts in one host call each, retaining the original file operations as fallback"
 
 # The ART exception (ADR 0012 decision 4, docs/art-exception-patches.md):
 # macOS maps nothing below 4 GiB, so ART is rebuilt from the pinned sources

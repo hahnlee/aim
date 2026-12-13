@@ -63,9 +63,9 @@ programs, and implement only what lies below it.
      [Mac build](../build.md#arm64-bionic) produces an arm64 Android ELF.
      The VFS can confirm an already canonical path on the immutable image
      in one host call. For every other result, including an unavailable
-     module, bionic runs its original descriptor walk. `get_nprocs_conf` can
-     [query the sysfs CPU count](../host-call.md#cpu-topology) directly,
-     falling back to the original file parser. The linker,
+     module, bionic runs its original descriptor walk. `get_nprocs_conf` and
+     `get_nprocs` can [query their sysfs CPU counts](../host-call.md#cpu-topology)
+     directly, falling back to the original file parser. The linker,
      bootstrap libc and libopenjdk stay original. The NDK archive shares
      private interfaces with Android 16 dynamic startup code, so matching
      the public ABI and booting alone cannot establish

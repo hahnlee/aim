@@ -95,16 +95,26 @@ static long possible(void) {
   return syscall(0x48430000, 13, 1, 0UL, 0UL);
 }
 
+static long online(void) {
+  return syscall(0x48430000, 13, 2, 0UL, 0UL);
+}
+
 static void topology(void) {
+  CHECK(syscall(0x48430000, 13, 0, 0UL, 0UL) >= 2);
   long n = possible();
   CHECK(n > 0 && get_nprocs_conf() == n && sysconf(_SC_NPROCESSORS_CONF) == n);
   CHECK(syscall(0x48430000, 13, 1, 0UL, 8UL) == -1 && errno == EINVAL);
-  CHECK(syscall(0x48430000, 13, 2, 0UL, 0UL) == -1 && errno == ENOSYS);
+  long active = online();
+  CHECK(active > 0 && get_nprocs() == active && sysconf(_SC_NPROCESSORS_ONLN) == active);
+  CHECK(syscall(0x48430000, 13, 2, 0UL, 8UL) == -1 && errno == EINVAL);
+  CHECK(syscall(0x48430000, 13, 3, 0UL, 0UL) == -1 && errno == ENOSYS);
 }
 
 static void redirected(void) {
   CHECK(possible() == -1 && errno == ENOSYS);
   CHECK(get_nprocs_conf() == 5 && sysconf(_SC_NPROCESSORS_CONF) == 5);
+  CHECK(online() == -1 && errno == ENOSYS);
+  CHECK(get_nprocs() == 3 && sysconf(_SC_NPROCESSORS_ONLN) == 3);
 }
 
 static void exhausted(void) {
@@ -118,6 +128,8 @@ static void exhausted(void) {
   CHECK(!realpath(file, NULL) && errno == EMFILE);
   CHECK(possible() == -1);
   CHECK(get_nprocs_conf() == 1 && errno == EMFILE);
+  CHECK(online() == -1);
+  CHECK(get_nprocs() == 1 && errno == EMFILE);
   while (n) close(fds[--n]);
 }
 

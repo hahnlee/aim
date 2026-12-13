@@ -240,6 +240,14 @@ alternating pairs measured 2.450 vs 2.423 s. Four pairs favored the
 candidate. Median time to Zygote start also moved from 988 to 964 ms.
 The CPU saving is reproducible, but boot timing varied across runs.
 
+For `get_nprocs`, four further alternating pairs used cloned mounts
+and the same stopped data snapshot. After one warm-up boot per image,
+median guest process CPU per 1,000 calls fell from 55.01 to 13.51 ms,
+lower in every pair. Each probe checked the count against the online
+sysfs range. Median boot took 2.454 vs 2.461 s, faster in two pairs.
+The previous runtime returned ENOSYS for the new function and the new
+libc obtained the same count by reading sysfs.
+
 ## Path lookup
 
 Three diagnostic system scans recorded 2,799–2,811 main-thread `O_PATH`

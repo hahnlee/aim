@@ -60,11 +60,13 @@ leaves the complete operation to bionic's original fd-based realpath.
 
 ## CPU topology
 
-Module 13, version 1, function 1 takes no argument block. It returns
-the possible CPU count from the same source as the synthesized sysfs
-range. The query checks the guest path and descriptor capacity on each
-call. If unavailable, bionic's `get_nprocs_conf` reads the file as usual.
-The query retains no objects and does not change fork eligibility.
+Module 13 returns the possible CPU count (function 1, version 1) and
+the online count (function 2, version 2). Neither takes an argument block.
+Each uses the same source as its synthesized sysfs range and rechecks
+the guest path and descriptor capacity on every call. On failure, including
+an unknown function on an older runtime, bionic's `get_nprocs_conf` or
+`get_nprocs` reads the corresponding file. Neither query retains objects
+or changes fork eligibility.
 
 ## Versioning
 
@@ -125,7 +127,7 @@ first.
 | 10 | memory | 1 | `FN_READ`: fill `memory::Memory` (the Mac's pressure level, free and file-backed memory); `FN_WATCH` (returns a pipe that gets a byte on each level change). lmkd's pressure source (`daemons/lmkd`) |
 | 11 | vulkan | 1 | `FN_INIT`, `FN_ATTACH` (a mapped graphics buffer as an image's storage), and the generated Vulkan entry points from `FN_TABLE_BASE` ([vulkan-driver.md](vulkan-driver.md)) |
 | 12 | image | 1 | `FN_CHECK_PATH` ([image query](#image-query)) |
-| 13 | cpu | 1 | `FN_POSSIBLE` ([CPU topology](#cpu-topology)) |
+| 13 | cpu | 2 | `FN_POSSIBLE`, `FN_ONLINE` ([CPU topology](#cpu-topology)) |
 
 ## Vendor HAL build pipeline
 

@@ -232,6 +232,9 @@ fn bionic_runtime() {
         let cpus = guest.runtime.join("possible");
         std::fs::write(&cpus, "0,2-4,6\n").unwrap();
         guest.map("/sys/devices/system/cpu/possible", &cpus);
+        let online = guest.runtime.join("online");
+        std::fs::write(&online, "0,2-3\n").unwrap();
+        guest.map("/sys/devices/system/cpu/online", &online);
         let (ok, out) = guest.run(&[&program, "redirected"]);
         assert!(ok && out.contains("PASS"), "{variant:?}: {out}");
     }
