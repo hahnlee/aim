@@ -87,9 +87,13 @@ pub unsafe fn copy_bytes(
 pub(super) fn gather(vectors: &[libc::iovec]) -> Result<Vec<u8>, Errno> {
     let mut bytes = Vec::new();
     for vector in vectors {
-        let part = read_exact(vector.iov_base as u64, vector.iov_len)?;
-        bytes.try_reserve(part.len()).map_err(|_| errno::ENOMEM)?;
-        bytes.extend_from_slice(&part);
+        let source = vector.iov_base as u64;
+        let length = vector.iov_len;
+        range(source, length)?;
+        let start = bytes.len();
+        bytes.try_reserve(length).map_err(|_| errno::ENOMEM)?;
+        bytes.resize(start + length, 0);
+        transfer(source, bytes[start..].as_mut_ptr() as u64, length)?;
     }
     Ok(bytes)
 }
@@ -503,6 +507,22 @@ mod tests {
         );
         assert_eq!(prepare_read(1, 1), Err(errno::EFAULT));
         assert_eq!(prepare_write(0, 0), Ok(()));
+    }
+
+    #[test]
+    fn gather_preserves_vector_order_and_rejects_a_late_fault() {
+        if isolated("gather_preserves_vector_order_and_rejects_a_late_fault") {
+            return;
+        }
+        let vector = |data: &[u8]| libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: data.len(),
+        };
+        let mut parts = [vector(b"first"), vector(b""), vector(b"last")];
+        parts[1].iov_base = std::ptr::null_mut();
+        assert_eq!(gather(&parts).unwrap(), b"firstlast");
+        parts[2].iov_base = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(gather(&parts), Err(errno::EFAULT));
     }
 
     #[test]
