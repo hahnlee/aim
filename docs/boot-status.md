@@ -7,16 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-13
 
-After [Binder read buffer changes](binder-driver.md#driverprocess-path),
-two repeat boots on disposable clones completed in 2.219 and 2.320 s
-without fork fallback. These were smoke checks without a paired control.
-
 With the default [Runtime APEX libc](boot-status/files.md#canonical-paths)
-and [Mach socket retirement](boot-status/logging.md#socket-retirement-and-systemserver),
-four headless repeat-boot pairs from the same stopped image reached
-`sys.boot_completed` in a median 2.354 s before and 2.336 s after
-[Binder decoding changes](binder-driver.md#driverprocess-path).
-Each build won two pairs. All eight boots used native fork without fallback.
+and [native directory search changes](boot-status/files.md#directory-search),
+median headless repeat boot from the same stopped image took 2.293 s
+vs 2.322 s on c246c902b. Three of four pairs were faster. All eight
+boots passed BPF, odsign and native SystemServer fork checks. One
+candidate boot recorded a secondary spawn fallback.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

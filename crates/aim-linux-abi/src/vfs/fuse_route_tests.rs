@@ -745,6 +745,7 @@ fn fuse_bind_view_preserves_session_and_relative_tree_without_raw_path_resolutio
     }
     let (_guard, root) = test_view();
     let target = "/mnt/aim-fuse-test";
+    assert!(fuse_route(target).is_none());
     let options =
         crate::sys::fuse_mount::parse(b"fd=17,rootmode=40000,user_id=0,group_id=0,allow_other")
             .unwrap();

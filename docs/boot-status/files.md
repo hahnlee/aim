@@ -30,29 +30,23 @@ of ten controls. Causality is unknown.
 
 ### Directory search
 
-A diagnostic boot of bd3de96a5 measured 899 ms of cumulative thread CPU
-in 16,380 `openat` calls through boot completion, including 231 ms in
-path resolution and 124 ms in final permission checks. One instrumented
-candidate boot measured 908, 231 and 118 ms respectively. These totals
-include instrumentation and overlapping work.
+A path walk uses the directory type it just checked when either
+`CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH` permits traversal regardless of
+owner and mode. Other callers still check guest permissions. Mount tables
+without FUSE skip route lookup until the next mount change.
 
-Directory search now checks the FUSE route once per component and uses
-the walk's directory stat on inode cache hits. Writable paths still
-consult the guest mode table when the inode lacks guest attributes.
-In two series of 12 alternating pairs of standalone guests, median
-process CPU per 1,000 read-only open/close cycles fell from 8.73 to
-8.69 ms for `/system/etc/permissions/platform.xml`, 13.35 to 13.23 ms
-for a test file under `/dev` and 16.84 to 16.56 ms for the executable
-under `/data/local/tmp`. Each guest ran one warm-up and five measured
-batches. The candidate used less CPU in 17, 19 and 20 of 24 pairs.
+In ten alternating pairs of standalone guests, median process CPU per
+1,000 `fstatat` calls on a directory six components below root fell from
+8.35 to 4.91 ms. For `/system/etc/permissions/platform.xml`, stat took
+1.00 vs 0.90 ms and open/close took 8.62 vs 8.53 ms. Each guest ran one
+warm-up and five measured batches.
 
-After one warm-up per binary, six alternating pairs of uninstrumented
-boots from clones of the same stopped guest measured 2.508 vs 2.454 s
-at the median, faster in five pairs. Median time to Zygote start also
-shifted from 1.037 to 0.994 s. These runs do not isolate the contribution
-of directory search. All twelve verified BPF, odsign and native
-SystemServer fork. A separate boot rendered all five apps with 84 native
-forks and no fallback.
+Between SystemServer's system_run and enable_screen, installd made 4,269
+`newfstatat` calls per diagnostic boot. Their cumulative thread CPU was
+77.4 and 84.4 ms on c246c902b, then 73.0 and 79.4 ms with the change.
+The separate [repeat boots](../boot-status.md) had no profiling. Median
+Zygote start also shifted from 947 to 931 ms, so the boot difference
+cannot be attributed to installd alone.
 
 ### Property file opens
 

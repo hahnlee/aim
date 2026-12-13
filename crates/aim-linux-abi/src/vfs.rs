@@ -925,6 +925,13 @@ pub fn cgroup_v1_hierarchies() -> Vec<(aim_storage::cgroup_v1::Controller, PathB
 
 pub fn fuse_route(guest: &str) -> Option<FuseRoute> {
     let mounts = vfs().mounts.read();
+    if !*mounts
+        .0
+        .has_fuse
+        .get_or_init(|| mounts.iter().any(|m| m.fuse.is_some()))
+    {
+        return None;
+    }
     let (mount, rest) = holder(&mounts, guest)?;
     let mut route = mount.fuse.clone()?;
     route.relative = if rest.is_empty() {
@@ -1089,6 +1096,7 @@ struct MountTable(RwLock<Table>);
 struct Table {
     mounts: Vec<Mount>,
     visible: OnceLock<Vec<bool>>,
+    has_fuse: OnceLock<bool>,
     by_top: OnceLock<HashMap<String, Vec<usize>>>,
     generation: u64,
 }
@@ -1097,6 +1105,7 @@ impl MountTable {
         Self(RwLock::new(Table {
             mounts,
             visible: OnceLock::new(),
+            has_fuse: OnceLock::new(),
             by_top: OnceLock::new(),
             generation: 0,
         }))
@@ -1113,6 +1122,7 @@ impl Table {
     /// next asked, so a write that changed nothing costs nothing more.
     fn changed(&mut self) {
         self.visible = OnceLock::new();
+        self.has_fuse = OnceLock::new();
         self.by_top = OnceLock::new();
         self.generation += 1;
     }
