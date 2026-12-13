@@ -275,10 +275,12 @@ fn page_up(n: u64) -> u64 {
 
 /// mmap of an ashmem fd: Linux's checks, and the region counts as mapped
 /// (its name and size are fixed from then on). None: not ashmem or fine.
-pub fn before_mmap(fd: i32, len: u64, prot: u64) -> Option<i64> {
-    let st = stat_of(fd)?;
+pub fn before_mmap(fd: i32, st: &libc::stat, len: u64, prot: u64) -> Option<i64> {
+    if !marked(st) {
+        return None;
+    }
     let mut name = Vec::new();
-    let r = update(fd, &st, |s| {
+    let r = update(fd, st, |s| {
         if st.st_size == 0 {
             return -(EINVAL as i64);
         }
@@ -430,6 +432,10 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
 mod tests {
     use super::*;
 
+    fn check_mmap(fd: i32, len: u64, prot: u64) -> Option<i64> {
+        before_mmap(fd, &stat_of(fd).unwrap(), len, prot)
+    }
+
     fn region() -> i32 {
         open("/dev/ashmem", O_CLOEXEC).unwrap() as i32
     }
@@ -448,11 +454,8 @@ mod tests {
         assert_eq!(ioctl(fd, GET_SIZE, 0), Some(bytes.len() as i64));
         assert_eq!(ioctl(fd, GET_PROT_MASK, 0), Some(1));
         assert_eq!(ioctl(fd, SET_PROT_MASK, 3), Some(-(EINVAL as i64)));
-        assert_eq!(
-            before_mmap(fd, bytes.len() as u64, 3),
-            Some(-(EPERM as i64))
-        );
-        assert_eq!(before_mmap(fd, bytes.len() as u64, 1), None);
+        assert_eq!(check_mmap(fd, bytes.len() as u64, 3), Some(-(EPERM as i64)));
+        assert_eq!(check_mmap(fd, bytes.len() as u64, 1), None);
         assert_eq!(ioctl(fd, SET_SIZE, 1), Some(-(EINVAL as i64)));
         let mut read = vec![0; bytes.len()];
         file.read_exact_at(&mut read, 0).unwrap();
@@ -471,8 +474,8 @@ mod tests {
         let mut st = stat_of(fd).unwrap();
         assert!(as_device(&mut st));
         assert_eq!(ioctl(fd, GET_SIZE, 0), Some(4096));
-        assert_eq!(before_mmap(fd, 4096, 3), Some(-(EPERM as i64)));
-        assert_eq!(before_mmap(fd, 4096, 1), None);
+        assert_eq!(check_mmap(fd, 4096, 3), Some(-(EPERM as i64)));
+        assert_eq!(check_mmap(fd, 4096, 1), None);
         // SAFETY: a read-only shared mapping of the region, unmapped below.
         let base = unsafe {
             libc::mmap(
@@ -547,9 +550,9 @@ mod tests {
             ioctl(fd, UNPIN, pin_arg.as_ptr() as u64),
             Some(-(EINVAL as i64))
         );
-        assert_eq!(before_mmap(fd, 4 * PAGE, 3), Some(-(EINVAL as i64)));
-        assert_eq!(before_mmap(fd, PAGE, 7), Some(-(EPERM as i64)));
-        assert_eq!(before_mmap(fd, 3 * PAGE, 3), None);
+        assert_eq!(check_mmap(fd, 4 * PAGE, 3), Some(-(EINVAL as i64)));
+        assert_eq!(check_mmap(fd, PAGE, 7), Some(-(EPERM as i64)));
+        assert_eq!(check_mmap(fd, 3 * PAGE, 3), None);
         assert_eq!(ioctl(fd, SET_SIZE, PAGE), Some(-(EINVAL as i64)));
         assert_eq!(ioctl(fd, UNPIN, pin_arg.as_ptr() as u64), Some(0));
         assert_eq!(
@@ -571,7 +574,7 @@ mod tests {
     fn another_holders_change_is_seen() {
         let fd = region();
         assert_eq!(ioctl(fd, SET_SIZE, 2 * PAGE), Some(0));
-        assert_eq!(before_mmap(fd, 2 * PAGE, 3), None);
+        assert_eq!(check_mmap(fd, 2 * PAGE, 3), None);
         let all = [0u32, 0];
         assert_eq!(ioctl(fd, UNPIN, all.as_ptr() as u64), Some(0));
         // Another process pins the first page: it writes the attribute.

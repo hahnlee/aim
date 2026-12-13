@@ -225,14 +225,17 @@ pub fn mmap(a: [u64; 6]) -> i64 {
         stack: a[3] & MAP_GROWSDOWN != 0,
     };
     if len != 0 {
-        let (limits, heap) = (super::cred::memory_limits(), brk_heap());
-        let replaced = if a[3] & MAP_FIXED != 0 {
-            a[0]
-        } else {
-            u64::MAX
-        };
-        if !vm_account::with(|s| s.may_map(limits, heap, replaced, len, kind)) {
-            return -(ENOMEM as i64);
+        let limits = super::cred::memory_limits();
+        if limits.address_space != u64::MAX || (kind.data() && limits.data.0 != u64::MAX) {
+            let heap = brk_heap();
+            let replaced = if a[3] & MAP_FIXED != 0 {
+                a[0]
+            } else {
+                u64::MAX
+            };
+            if !vm_account::with(|s| s.may_map(limits, heap, replaced, len, kind)) {
+                return -(ENOMEM as i64);
+            }
         }
     }
     mmap_guest(a, |lo| {
@@ -556,16 +559,23 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
         }
         return r;
     }
-    if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
+    // The pinned backing file is the same for both device checks and
+    // the private mapping decision. Query it once per mmap.
+    let file = if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
         super::procfs::on_mmap(fd);
-    }
-    if flags & MAP_ANONYMOUS == 0
-        && fd >= 0
-        && let Some(e) = super::ashmem::before_mmap(fd, len, prot)
-            .or_else(|| super::dma_heap::before_mmap(fd, len, off))
-    {
-        return e;
-    }
+        let st = match super::attrs::host_stat(super::attrs::Host::Fd(fd)) {
+            Ok(st) => st,
+            Err(error) => return -(error as i64),
+        };
+        if let Some(e) = super::ashmem::before_mmap(fd, &st, len, prot)
+            .or_else(|| super::dma_heap::before_mmap(&st, len, off))
+        {
+            return e;
+        }
+        Some(st)
+    } else {
+        None
+    };
     let len = page_up(len);
     let mut addr = addr;
     let mut fixed = flags & MAP_FIXED != 0;
@@ -672,7 +682,7 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
             };
             crate::diag::register_fd_module(b, len, fd, off);
             (b, Finish::Protect)
-        } else if !anon && !exec && maps_file(fd) {
+        } else if !exec && file.as_ref().is_some_and(maps_file) {
             // The file itself, copy-on-write.
             noted = true;
             match host_mmap(
@@ -890,15 +900,11 @@ pub fn run_deferred_unmaps() -> usize {
     })
 }
 
-/// Whether private mappings of `fd` can map the file itself: a regular
+/// Whether private mappings of this inode can map the file itself: a regular
 /// file, but not a memfd whose pages moved to anonymous memory for an
 /// executable view (`memfd`). Copying a 16 MiB memfd cost 1.6 ms (#501).
-fn maps_file(fd: i32) -> bool {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    let regular =
-        unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG;
-    regular && !super::memfd::converted(&st)
+fn maps_file(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFREG && !super::memfd::converted(st)
 }
 
 /// Whether the region at `addr` maps a file whose pages are never
@@ -943,8 +949,12 @@ pub fn mprotect(a: [u64; 6]) -> i64 {
     // `mprotect_fixup`: a private mapping turning into data must fit
     // RLIMIT_DATA.
     let writable = a[2] & PROT_WRITE != 0;
-    if writable && addr & (PAGE - 1) == 0 {
-        let (limits, heap) = (super::cred::memory_limits(), brk_heap());
+    if writable
+        && addr & (PAGE - 1) == 0
+        && let limits = super::cred::memory_limits()
+        && limits.data.0 != u64::MAX
+    {
+        let heap = brk_heap();
         if !vm_account::with(|s| s.may_protect(limits, heap, addr, addr + len)) {
             return -(ENOMEM as i64);
         }

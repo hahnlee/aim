@@ -159,9 +159,8 @@ pub fn link_name(fd: i32, st: &libc::stat) -> Option<String> {
 
 /// mmap of a buffer: past its end is `EINVAL` (`dma_buf_mmap_internal`).
 /// None: not a buffer, or fine.
-pub fn before_mmap(fd: i32, len: u64, off: u64) -> Option<i64> {
-    let st = stat_of(fd)?;
-    match kind_of(&st)? {
+pub fn before_mmap(st: &libc::stat, len: u64, off: u64) -> Option<i64> {
+    match kind_of(st)? {
         Kind::Buffer if off.div_ceil(PAGE) + len.div_ceil(PAGE) > st.st_size as u64 / PAGE => {
             Some(-(EINVAL as i64))
         }
@@ -270,9 +269,12 @@ mod tests {
             (Some(Kind::Buffer), PAGE)
         );
         // The heap has no mmap; a buffer maps up to its end.
-        assert_eq!(before_mmap(heap, PAGE, 0), Some(-(libc::ENODEV as i64)));
-        assert_eq!(before_mmap(buf, PAGE, 0), None);
-        assert_eq!(before_mmap(buf, 2 * PAGE, 0), Some(-(EINVAL as i64)));
+        assert_eq!(
+            before_mmap(&stat_of(heap).unwrap(), PAGE, 0),
+            Some(-(libc::ENODEV as i64))
+        );
+        assert_eq!(before_mmap(&st, PAGE, 0), None);
+        assert_eq!(before_mmap(&st, 2 * PAGE, 0), Some(-(EINVAL as i64)));
         // CPU access brackets: read, write or both, start or end.
         assert_eq!(ioctl(buf, BUF_SYNC, [SYNC_RW].as_ptr() as u64), Some(0));
         assert_eq!(

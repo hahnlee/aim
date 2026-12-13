@@ -7,14 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [regular-file stat](boot-status/files.md#descriptor-stat), median
-init wait across five vdc commands was 125 vs 126 ms on d7ff7085f.
-Zygote launch was 932 vs 952 ms (both faster in all eight pairs).
-Boot completion was 2.247 vs 2.271 s (six pairs faster). BPF loader
-wait also varied by 17 ms, so the full difference cannot be attributed
-to stat. All 16 stopped-image clones passed BPF and odsign, forked
-SystemServer natively and detached normally. One other baseline child
-fell back to spawn for `host-threads`.
+With [file mapping changes](boot-status/performance.md#file-mappings),
+median repeat boot was 2.245 s vs 2.283 s on 9d335514f (seven of eight
+pairs faster). Zygote launch was 937 vs 948 ms. The five vdc waits
+totaled 127 ms on both builds. All 16 stopped-image clones passed BPF
+and odsign, forked SystemServer natively and detached normally. One
+other child on each build fell back to spawn for `host-threads`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

@@ -24,6 +24,27 @@ Times cover a whole batch. Both seek workloads improved in every pair.
 The mapping includes map and unmap per batch. It tests an alternative
 access pattern, not an Android loader change.
 
+## File mappings
+
+Within one `mmap`, ashmem, DMA heap and private file checks share a
+Darwin stat of the pinned descriptor. Translation still checks the
+executable source separately. When no applicable limit is finite, `mmap`
+and `mprotect` skip the limit calculation but still account for changes
+so a later finite limit sees the current mappings.
+
+Median guest process CPU per 1,000 iterations on the first page of the
+translated `/system/lib64/libc++.so`, eight alternating pairs against
+9d335514f, five batches per guest after warm-up:
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Private read-only map and unmap | 3.797 ms | 3.305 ms |
+| Private read-execute map and unmap | 3.553 ms | 3.326 ms |
+| Change read-only to read-write and back | 1.005 ms | 0.988 ms |
+
+All three used less CPU in every pair. The mapping loops did not touch
+the newly mapped pages.
+
 ## Discarding private pages
 
 In a diagnostic boot, Darwin reported 28,591 of 29,517 private
