@@ -2953,6 +2953,59 @@ impl Resolved {
     }
 }
 
+/// Prove a path needs no canonicalization without following aliases, magic
+/// links or mutable mounts. A read-only final inode alone is insufficient.
+pub(crate) fn canonical_image_path(
+    path: &str,
+    search: impl FnMut(&str, Option<&libc::stat>) -> bool,
+) -> bool {
+    vfs().mapped
+        && vfs()
+            .read_only_dev
+            .is_some_and(|dev| image_walk(path, dev, search))
+}
+
+fn image_walk(
+    path: &str,
+    dev: i32,
+    mut search: impl FnMut(&str, Option<&libc::stat>) -> bool,
+) -> bool {
+    if !path.starts_with('/') || !path.is_ascii() {
+        return false;
+    }
+    let mut parent = "/";
+    let mut known = None;
+    for part in path[1..].split('/') {
+        if matches!(part, "" | "." | "..") || !search(parent, known.as_ref()) {
+            return false;
+        }
+        let end = parent.len().max(1) + usize::from(parent != "/") + part.len();
+        let prefix = &path[..end];
+        let (host, area) = lookup(prefix);
+        if area != Area::Image || host != root().join(&prefix[1..]) || fuse_route(prefix).is_some()
+        {
+            return false;
+        }
+        let (_, Some(stat)) = link_target(&host, area) else {
+            return false;
+        };
+        if stat.st_dev != dev {
+            return false;
+        }
+        let kind = stat.st_mode & libc::S_IFMT;
+        if end == path.len() {
+            return matches!(kind, libc::S_IFREG | libc::S_IFDIR)
+                && guest_path_of_host(&host).as_deref() == Some(path);
+        }
+        if kind != libc::S_IFDIR {
+            return false;
+        }
+        known = Some(stat);
+        parent = prefix;
+    }
+    false
+}
+
 /// [`link_target`]'s answers for the read-only image (a symlink's target,
 /// else the lstat of what is there), which never change: resolving walks
 /// every component, and the image's paths are the most walked.
@@ -2967,9 +3020,9 @@ fn image_node(host: &OsStr) -> Option<ImageNode> {
 /// The target of `host` if it is a symlink, else (where an lstat found it)
 /// its stat: a walk's check of the directory it is then needs no stat of
 /// its own.
-fn link_target(host: PathBuf, area: Area) -> ImageNode {
-    let node = |host: &PathBuf| {
-        let Ok(name) = host_cstring(host.clone()) else {
+fn link_target(host: &Path, area: Area) -> ImageNode {
+    let node = |host: &Path| {
+        let Ok(name) = CString::new(host.as_os_str().as_bytes()) else {
             return (None, None);
         };
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -2982,29 +3035,29 @@ fn link_target(host: PathBuf, area: Area) -> ImageNode {
         (std::fs::read_link(host).ok(), None)
     };
     if area != Area::Image || !vfs().mapped {
-        return node(&host);
+        return node(host);
     }
     if let Some(known) = image_node(host.as_os_str()) {
         return known;
     }
-    let known = node(&host);
+    let known = node(host);
     let mut links = IMAGE_LINKS.lock().unwrap();
     let map = links.get_or_insert_with(HashMap::new);
     if map.len() >= IMAGE_LINKS_MAX {
         map.clear();
     }
-    map.insert(host.into_os_string(), known.clone());
+    map.insert(host.as_os_str().to_owned(), known.clone());
     known
 }
 
 /// Resolve a guest path relative to a Linux dirfd into a host path.
 pub fn resolve(dirfd: i32, path: &[u8], follow_last: bool) -> Result<Resolved, Errno> {
-    resolve_inner(dirfd, path, follow_last, false, false, |_, _| Ok(()))
+    resolve_inner(dirfd, path, follow_last, false, false, None, |_, _| Ok(()))
 }
 /// [`resolve`] of a path whose last component is to be created: in a
 /// locked directory (fscrypt) that is ENOKEY, unless it names an entry.
 pub fn resolve_new(dirfd: i32, path: &[u8]) -> Result<Resolved, Errno> {
-    resolve_inner(dirfd, path, false, false, true, |_, _| Ok(()))
+    resolve_inner(dirfd, path, false, false, true, None, |_, _| Ok(()))
 }
 /// Resolve from the actual cwd/dirfd and check each searched directory, including
 /// directories visited before a symlink or dot-dot changes the resolved path.
@@ -3016,8 +3069,29 @@ pub fn resolve_checked(
     follow_last: bool,
     check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<Resolved, Errno> {
-    resolve_inner(dirfd, path, follow_last, true, false, check)
+    resolve_inner(dirfd, path, follow_last, true, false, None, check)
 }
+/// The last non-link lstat on a writable mount, for an immediate metadata
+/// query only. Image paths have their own volume checks in `image_stat`.
+pub(crate) fn resolve_for_stat(
+    dirfd: i32,
+    path: &[u8],
+    follow_last: bool,
+    check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
+) -> Result<(Resolved, Option<libc::stat>), Errno> {
+    let mut stat = None;
+    let resolved = resolve_inner(
+        dirfd,
+        path,
+        follow_last,
+        true,
+        false,
+        Some(&mut stat),
+        check,
+    )?;
+    Ok((resolved, stat))
+}
+
 /// [`resolve_checked`] of a path whose last component may be created, as
 /// [`resolve_new`].
 pub fn resolve_checked_new(
@@ -3026,7 +3100,7 @@ pub fn resolve_checked_new(
     follow_last: bool,
     check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<Resolved, Errno> {
-    resolve_inner(dirfd, path, follow_last, true, true, check)
+    resolve_inner(dirfd, path, follow_last, true, true, None, check)
 }
 
 /// The lock (fscrypt) of the directory with the guest path `dir` (by its
@@ -3148,6 +3222,18 @@ impl Walk {
         self.guest.truncate(1);
         self.host = None;
     }
+    fn finish(self, host: PathBuf, area: Area) -> Result<Resolved, Errno> {
+        Ok(Resolved {
+            unlocked: self
+                .unlocked
+                .as_ref()
+                .is_some_and(|root| host.starts_with(root)),
+            host: host_cstring(host)?,
+            guest: self.guest,
+            area,
+        })
+    }
+
     fn host_path(&self) -> &str {
         self.host.as_deref().unwrap_or(&self.guest)
     }
@@ -3163,6 +3249,7 @@ fn resolve_inner(
     follow_last: bool,
     relative_base: bool,
     new: bool,
+    last: Option<&mut Option<libc::stat>>,
     mut check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<Resolved, Errno> {
     refresh_fuse_mounts()?;
@@ -3205,7 +3292,7 @@ fn resolve_inner(
     // for a checked walk's start, its directory's (on the image, kept).
     let mut known = if relative_base {
         let (host, area) = lookup(done.host_path());
-        link_target(host, area).1
+        link_target(&host, area).1
     } else {
         None
     };
@@ -3272,8 +3359,16 @@ fn resolve_inner(
             && !crate::sys::fscrypt::off_data(&host, area)?)
         .then(|| host_cstring(host.clone()))
         .transpose()?;
-        let (target, stat) = link_target(host, area);
+        let (target, stat) = link_target(&host, area);
         let Some(mut target) = target else {
+            if is_last {
+                if area == Area::Writable
+                    && let Some(out) = last
+                {
+                    *out = stat;
+                }
+                return done.finish(host, area);
+            }
             known = stat;
             continue;
         };
@@ -3294,16 +3389,7 @@ fn resolve_inner(
         pending.extend(parts(t).map(|part| Cow::Owned(part.to_vec())));
     }
     let (host, area) = lookup(done.host_path());
-    let guest = done.guest;
-    Ok(Resolved {
-        unlocked: done
-            .unlocked
-            .as_ref()
-            .is_some_and(|root| host.starts_with(root)),
-        host: CString::new(host.as_os_str().as_bytes()).map_err(|_| errno::EINVAL)?,
-        guest,
-        area,
-    })
+    done.finish(host, area)
 }
 
 #[cfg(test)]
@@ -3478,6 +3564,64 @@ mod tests {
                 .map(|(directory, known)| (directory.to_string(), known))
             );
         }
+    }
+
+    #[test]
+    fn canonical_walk_excludes_aliases_and_checks_search_at_each_level() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let (_view, _) = super::test_view();
+        let dir = super::root().join("canonical");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"contents").unwrap();
+        symlink("file", dir.join("link")).unwrap();
+        let dev = dir.metadata().unwrap().dev() as i32;
+        let allow = |_: &str, _: Option<&libc::stat>| true;
+        assert!(super::image_walk("/canonical/file", dev, allow));
+        assert!(!super::canonical_image_path("/canonical/file", allow));
+        assert!(!super::image_walk("/canonical/file", dev, |p, _| p != "/canonical"));
+        for path in [
+            "",
+            "/",
+            "canonical",
+            "/canonical/link",
+            "/canonical/.",
+            "/canonical/../canonical",
+            "/canonical//file",
+            "/canonical/file/",
+            "/canonical/file/child",
+            "/canonical/missing",
+            "/data",
+        ] {
+            assert!(!super::image_walk(path, dev, allow), "{path}");
+        }
+    }
+
+    #[test]
+    fn writable_stat_belongs_only_to_the_final_component_of_this_walk() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let (_view, _) = super::test_view();
+        let root = super::lookup("/data/walk-stat").0;
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"one").unwrap();
+        symlink("file", root.join("link")).unwrap();
+
+        let query = |path: &[u8], follow| {
+            super::resolve_for_stat(super::LINUX_AT_FDCWD, path, follow, |_, _| Ok(()))
+                .unwrap()
+                .1
+        };
+        let link = b"/data/walk-stat/link";
+        let st = query(link, true).unwrap();
+        assert_eq!(st.st_ino, file.metadata().unwrap().ino());
+        assert_eq!(st.st_size, 3);
+        assert!(query(link, false).is_none());
+        assert!(query(b"/data/walk-stat/sub/..", true).is_none());
+
+        std::fs::write(&file, b"longer").unwrap();
+        assert_eq!(query(link, true).unwrap().st_size, 6);
+        std::fs::remove_file(file).unwrap();
+        assert!(query(link, true).is_none());
     }
 
     #[test]

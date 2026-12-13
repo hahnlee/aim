@@ -55,6 +55,7 @@ pub enum Action {
     CtsHostTools,
     Cts { tradefed: bool },
     Art,
+    Bionic,
     BootImage,
     Angle,
     GpuDaemon,

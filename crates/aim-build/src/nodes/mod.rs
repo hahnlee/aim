@@ -5,6 +5,7 @@
 mod aidl;
 mod angle;
 mod art;
+mod bionic;
 mod boot_image;
 mod cts;
 mod cts_host_tools;
@@ -36,6 +37,7 @@ pub fn declare(mut built: Vec<Node>) -> Result<Vec<Node>, String> {
         xsdc::node(),
         cts_host_tools::node(),
         art::node(),
+        bionic::node(),
         boot_image::node(),
         angle::node(),
         angle::daemon(),
@@ -62,6 +64,7 @@ pub fn run(node: &Node, ctx: &Ctx, log: &mut Log) -> Result<Vec<PathBuf>, String
         Action::Xsdc => xsdc::run(log)?,
         Action::CtsHostTools => cts_host_tools::run(log)?,
         Action::Cts { tradefed } => cts::run(log, tradefed)?,
+        Action::Bionic => bionic::run(log)?,
         Action::Art => {
             art::run(log)?;
             return crate::n2db::repository_deps(&aim_paths::art());
@@ -126,6 +129,7 @@ pub fn clean(node: &Node) -> Result<(), String> {
         Action::Xsdc => vec![xsdc::out()],
         Action::CtsHostTools => vec![cts_host_tools::out()],
         Action::Cts { .. } => Vec::new(),
+        Action::Bionic => vec![bionic::out()],
         Action::Art => vec![aim_paths::art()],
         Action::BootImage => vec![aim_paths::boot_image()],
         // The build tree of a checkout other checkouts may share.

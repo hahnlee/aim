@@ -1,7 +1,7 @@
 # Host-call and vendor HALs (ADR 0012, boundary 2)
 
 Guest code reaches host implementations through host-call, the way a Wine
-`.drv` reaches its Unix side. The users are our vendor HALs: Rust services
+`.drv` reaches its Unix side. Users include our vendor HALs, Rust services
 for `aarch64-linux-android` that run from `/vendor/bin/hw` like any vendor
 HAL. They speak AIDL over the original `libbinder_ndk.so` and call a host
 module (Rust, linked into the syscall layer) for CoreAudio, IOKit, Metal and
@@ -47,6 +47,26 @@ svc #0                           -> x0 = result >= 0, or -errno (Linux values)
   19.6 ns for a syscall on the full path. `--trace` runs and `brk` fallback
   sites go through the full path and the ordinary dispatcher, with the same
   result.
+
+## Image query
+
+The Runtime APEX libc calls module 12, version 1, function 1
+with one 64-bit guest address of a NUL-terminated path. Zero confirms
+the path can be returned unchanged. The VFS checks directory search
+permission, rejects links and non-image mounts, and verifies the host
+path maps back to the input. No guest output buffer or host resource
+is retained. Any error, including an unknown module on older runtimes,
+leaves the complete operation to bionic's original fd-based realpath.
+
+## CPU topology
+
+Module 13 returns the possible CPU count (function 1, version 1) and
+the online count (function 2, version 2). Neither takes an argument block.
+Each uses the same source as its synthesized sysfs range and rechecks
+the guest path and descriptor capacity on every call. On failure, including
+an unknown function on an older runtime, bionic's `get_nprocs_conf` or
+`get_nprocs` reads the corresponding file. Neither query retains objects
+or changes fork eligibility.
 
 ## Versioning
 
@@ -106,6 +126,8 @@ first.
 | 9 | camera | 1 | `FN_DEVICES`, `FN_OPEN` (a capture session), `FN_FRAME` (the next frame into the guest's buffers), `FN_CLOSE` ([camera.md](camera.md)) |
 | 10 | memory | 1 | `FN_READ`: fill `memory::Memory` (the Mac's pressure level, free and file-backed memory); `FN_WATCH` (returns a pipe that gets a byte on each level change). lmkd's pressure source (`daemons/lmkd`) |
 | 11 | vulkan | 1 | `FN_INIT`, `FN_ATTACH` (a mapped graphics buffer as an image's storage), and the generated Vulkan entry points from `FN_TABLE_BASE` ([vulkan-driver.md](vulkan-driver.md)) |
+| 12 | image | 1 | `FN_CHECK_PATH` ([image query](#image-query)) |
+| 13 | cpu | 2 | `FN_POSSIBLE`, `FN_ONLINE` ([CPU topology](#cpu-topology)) |
 
 ## Vendor HAL build pipeline
 

@@ -148,10 +148,15 @@ impl Description {
     }
 }
 pub fn adopt(fd: i32, flags: u64) -> Result<Option<Arc<Description>>, Errno> {
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut stat) } < 0 {
-        return Err(errno::last());
-    }
+    let stat = super::attrs::host_stat(super::attrs::Host::Fd(fd))?;
+    adopt_stat(fd, flags, &stat)
+}
+
+pub(super) fn adopt_stat(
+    fd: i32,
+    flags: u64,
+    stat: &libc::stat,
+) -> Result<Option<Arc<Description>>, Errno> {
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Ok(None);
     }

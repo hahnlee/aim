@@ -92,6 +92,34 @@ pub mod module {
     pub const MEMORY: u32 = 10;
     /// Vulkan over the host's MoltenVK (the Vulkan driver's host side).
     pub const VULKAN: u32 = 11;
+    /// Read-only system image queries.
+    pub const IMAGE: u32 = 12;
+    /// Guest CPU topology as exposed by sysfs.
+    pub const CPU: u32 = 13;
+}
+
+/// Module [`module::CPU`]. No arguments or retained state.
+pub mod cpu {
+    pub const VERSION: u32 = 2;
+    /// Number of possible CPUs, independent of the caller's affinity.
+    pub const FN_POSSIBLE: u32 = 1;
+    /// Online CPUs, independent of the caller's affinity (version 2).
+    pub const FN_ONLINE: u32 = 2;
+}
+
+/// Module [`module::IMAGE`]. No state is retained across calls.
+pub mod image {
+    pub const VERSION: u32 = 1;
+    /// Zero only if the supplied absolute path is already canonical.
+    /// A negative result delegates the entire operation to bionic.
+    pub const FN_CHECK_PATH: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CheckPath {
+        /// Address of a NUL-terminated guest path.
+        pub path: u64,
+    }
 }
 
 /// Module [`module::HEALTH`]: the host's battery, for

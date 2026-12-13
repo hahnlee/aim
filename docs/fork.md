@@ -67,7 +67,11 @@ A host thread count mismatch at this stage causes EAGAIN.
 
 The parent publishes the child's mount and identity records and waits for
 acknowledgement. The child [registers inherited memfd views](https://github.com/hahnlee/aim/issues/3160)
-before the parent can release its mappings. It inherits the [calling thread's
+before the parent can release its mappings. After the last descriptor closes,
+[backing file cleanup](https://github.com/hahnlee/aim/issues/3198) can
+remove the name. Those mappings still survive fork and conversion to
+executable memory. A missing name with an open descriptor remains an error.
+The child inherits the [calling thread's
 nice value](https://github.com/hahnlee/aim/issues/3161) and uses an explicit
 pthread policy if Darwin refuses QoS changes. The child re-establishes executable aliases, its own
 process record, main thread and signal state, rebuilds the guest kqueues

@@ -115,10 +115,14 @@ pub fn fd_guest_path(fd: i32) -> Result<String, Errno> {
             .map_err(|error| errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
         return Ok(reference.guest);
     }
+    backing_path(fd, || crate::xrt::original_guest_path(fd))
+}
+
+fn backing_path(fd: i32, translated: impl FnOnce() -> Option<String>) -> Result<String, Errno> {
     if let Some(Kind::ProcMem(open)) = fdtab::get(fd) {
         return Ok(format!("/proc/{}/mem", open.guest_pid));
     }
-    if let Some(p) = crate::xrt::original_guest_path(fd) {
+    if let Some(p) = translated() {
         return Ok(p);
     }
     let mut buf = [0u8; libc::PATH_MAX as usize];
@@ -152,11 +156,8 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
     if let Some(p) = super::dir::synthesized_path(fd) {
         return Some(p);
     }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    if unsafe { libc::fstat(fd, &mut st) } < 0 {
-        return None;
-    }
+    // The translation lookup and the special inode checks share one fstat.
+    let (key, st) = crate::cache::FileStat::of_fd(fd).ok()?;
     if let Some(n) = super::memfd::fd_link(fd, &st) {
         return Some(n);
     }
@@ -171,7 +172,7 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
         libc::S_IFIFO => return Some(format!("pipe:[{}]", st.st_ino)),
         _ => {}
     }
-    let path = fd_guest_path(fd).ok()?;
+    let path = backing_path(fd, || crate::xrt::original_guest_path_for(&key)).ok()?;
     super::tmpfile::fd_link(&path, &st).or(Some(path))
 }
 
@@ -351,6 +352,38 @@ fn now() -> f64 {
     // SAFETY: local timeval.
     unsafe { libc::gettimeofday(&mut tv, std::ptr::null_mut()) };
     tv.tv_sec as f64 + tv.tv_usec as f64 / 1e6
+}
+
+pub(crate) static CPU: aim_hostcall::HostModule = aim_hostcall::HostModule {
+    id: aim_hostcall::module::CPU,
+    name: "cpu",
+    version: aim_hostcall::cpu::VERSION,
+    call: cpu_call,
+};
+
+unsafe fn cpu_call(func: u32, args: u64, len: u64) -> i64 {
+    let name = match func {
+        aim_hostcall::cpu::FN_POSSIBLE => "/sys/devices/system/cpu/possible",
+        aim_hostcall::cpu::FN_ONLINE => "/sys/devices/system/cpu/online",
+        _ => return -(errno::ENOSYS as i64),
+    };
+    if args != 0 || len != 0 {
+        return -(errno::EINVAL as i64);
+    }
+    // Only replace the synthesized cpu_range() file. Keep bionic's
+    // fopen fallback for redirected mounts and exhausted fd tables.
+    let id = super::cred::current();
+    let path = vfs::resolve_checked(vfs::LINUX_AT_FDCWD, name.as_bytes(), true, |dir, stat| {
+        super::attrs::search(dir, &id, super::attrs::FS, stat)
+    });
+    if path.is_ok_and(|r| r.area == Area::Kernfs && r.guest == name)
+        && vfs::fuse_route(name).is_none()
+        && fdtab::check_capacity().is_ok()
+    {
+        ncpu() as i64
+    } else {
+        -(errno::ENOSYS as i64)
+    }
 }
 
 fn ncpu() -> usize {
@@ -595,15 +628,16 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
         // A host file outside the guest's view (linux-run, dyld, host
         // libraries, the process record) reads as anonymous memory: its
         // path is the Mac's, not a file of the guest.
-        let shmem_file = r.file.as_ref().and_then(|(path, d, i)| {
-            super::memfd::link_name(path, *d, *i).or_else(|| super::ashmem::map_name(*d, *i))
+        let shmem_file = r.file.as_ref().and_then(|(path, st)| {
+            super::memfd::link_name(path, st.dev, st.ino)
+                .or_else(|| super::ashmem::map_name(st.dev, st.ino))
         });
         let mut shmem = shmem_file.is_some();
-        let guest_file = r.file.as_ref().and_then(|(path, d, i)| {
+        let guest_file = r.file.as_ref().and_then(|(path, st)| {
             shmem_file
-                .or_else(|| crate::xrt::original_guest_path_of_host(path))
+                .or_else(|| crate::xrt::original_guest_path_for(st))
                 .or_else(|| paths.as_ref().and_then(|view| view.guest_path(path)))
-                .map(|n| (n, *d, *i))
+                .map(|n| (n, st.dev, st.ino))
         });
         if let Some((n, d, i)) = guest_file {
             // A fork child's copy of a private file mapping reports
@@ -1510,18 +1544,24 @@ fn sys_node(tail: &str) -> Option<Node> {
 
 /// Under /proc or /sys, and not in a writable area mapped there (the cgroup
 /// v2 hierarchy).
-fn is_kernfs(guest: &str) -> bool {
+fn kernfs_path(guest: &str) -> Option<(PathBuf, Area)> {
     (guest == "/proc"
         || guest.starts_with("/proc/")
         || guest == "/sys"
         || guest.starts_with("/sys/"))
-        && vfs::lookup(guest).1 != Area::Writable
+    .then(|| vfs::lookup(guest))
+    .filter(|(_, area)| *area != Area::Writable)
 }
 
 /// The host path init recorded a value at, if it exists.
-fn recorded(guest: &str) -> Option<(PathBuf, libc::stat)> {
-    let (host, area) = vfs::lookup(guest);
+fn recorded(guest: &str, (host, area): (PathBuf, Area)) -> Option<(PathBuf, libc::stat)> {
     if area != Area::Kernfs || device_tree(guest) {
+        return None;
+    }
+    let c = CString::new(host.as_os_str().as_encoded_bytes()).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: host path, local buffer.
+    if unsafe { libc::stat(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
     // A value written for a process or thread lasts as long as it does.
@@ -1530,10 +1570,7 @@ fn recorded(guest: &str) -> Option<(PathBuf, libc::stat)> {
     {
         return None;
     }
-    let c = CString::new(host.as_os_str().as_encoded_bytes()).ok()?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: host path, local buffer.
-    (unsafe { libc::stat(c.as_ptr(), &mut st) } == 0).then_some((host, st))
+    Some((host, st))
 }
 
 /// The pid or tid of the `/proc/<n>` directory a canonical path is in.
@@ -1714,7 +1751,7 @@ fn shared(fd: i32) -> bool {
 fn dir_fd(guest: &str, list: Vec<Entry>, cloexec: bool) -> i64 {
     let mut list = list;
     if !guest.starts_with("/sys/fs/fuse")
-        && let Some((host, _)) = recorded(guest)
+        && let Some((host, _)) = recorded(guest, vfs::lookup(guest))
         && let Ok(rd) = std::fs::read_dir(&host)
     {
         for e in rd.flatten() {
@@ -1858,9 +1895,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     if let Some(result) = super::fuse_sysfs::open(guest, flags) {
         return Some(result);
     }
-    if !is_kernfs(guest) {
-        return None;
-    }
+    let kernfs = kernfs_path(guest)?;
     if let Some(node) = super::fuse_sysfs::node(guest) {
         return Some(match node {
             Ok(Node::Dir(entries)) => dir_fd(guest, entries, flags & O_CLOEXEC != 0),
@@ -1900,7 +1935,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             super::knob::Knob::OomScoreAdj(p),
         ));
     }
-    if let Some((host, st)) = recorded(guest)
+    if let Some((host, st)) = recorded(guest, kernfs)
         && st.st_mode & libc::S_IFMT != libc::S_IFDIR
     {
         let c = CString::new(host.as_os_str().as_encoded_bytes()).ok()?;
@@ -2151,9 +2186,7 @@ fn record_write(guest: &str, host_flags: i32) -> i64 {
 /// stat of a guest path under /proc or /sys (links followed when
 /// `follow`). None: not ours.
 pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
-    if !is_kernfs(guest) {
-        return None;
-    }
+    let kernfs = kernfs_path(guest)?;
     let canon = canonical(guest);
     // A process's files belong to its effective ids, the rest to root.
     let owner = match proc_entry(&canon).map(super::thread::owner) {
@@ -2188,10 +2221,9 @@ pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
         .strip_prefix("/proc/sys/net/ipv6/conf/")
         .and_then(super::ipv6conf::file_mode);
     if conf6.is_none()
-        && let Some((_, mut st)) = recorded(guest)
+        && let Some((host, mut st)) = recorded(guest, kernfs)
     {
         if super::tracefs::tail(guest).is_some() {
-            let (host, _) = vfs::lookup(guest);
             super::attrs::apply(
                 super::attrs::Host::Path(&CString::new(host.as_os_str().as_encoded_bytes()).ok()?),
                 || guest.to_string(),

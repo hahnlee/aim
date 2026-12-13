@@ -462,6 +462,27 @@ fn cached_inode(st: &libc::stat) -> Option<(Option<Attr>, Option<Attr>)> {
     (k.ctime == (st.st_ctime, st.st_ctime_nsec)).then_some((k.guest, k.original))
 }
 
+/// Read-only files created by a host service often have neither owner
+/// attribute. One bounded list can spare two failed reads. Fall back to
+/// the individual queries if the list is too long or unavailable.
+fn lacks_owner_attrs(path: &CStr) -> bool {
+    let mut names = [0u8; 128];
+    // SAFETY: NUL-terminated host path, local buffer, same link policy as get.
+    let n = unsafe {
+        libc::listxattr(
+            path.as_ptr(),
+            names.as_mut_ptr().cast(),
+            names.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    n >= 0
+        && (n as usize) < names.len()
+        && names[..n as usize]
+            .split(|&b| b == 0)
+            .all(|name| name != GUEST.to_bytes() && name != INODE.to_bytes())
+}
+
 /// The guest and original attributes of `host`, whose stat is `st`.
 fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     if let Some(attrs) = cached_inode(st) {
@@ -469,16 +490,17 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     }
     let key = (st.st_dev, st.st_ino);
     let ctime = (st.st_ctime, st.st_ctime_nsec);
-    // The image's volume is read-only: no guest attribute to read there.
-    let guest = if vfs::on_read_only_root(st.st_dev) {
-        None
+    let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
+        (None, original(host))
+    } else if let Host::Path(path) = host
+        && st.st_mode & (libc::S_IFMT | 0o222) == libc::S_IFREG
+        && lacks_owner_attrs(path)
+    {
+        (None, None)
+    } else if let Some(guest) = guest_attr(host) {
+        (Some(guest), None)
     } else {
-        guest_attr(host)
-    };
-    let original = if guest.is_none() {
-        original(host)
-    } else {
-        None
+        (None, original(host))
     };
     let mut inodes = INODES.lock().unwrap();
     let map = inodes.get_or_insert_with(HashMap::new);
@@ -508,7 +530,14 @@ fn lookup_stat(host: Host, guest: impl FnOnce() -> String, st: &libc::stat) -> A
             return device;
         }
     }
-    let (inode, original) = inode_attrs(host, st);
+    effective_attr(st, inode_attrs(host, st), guest)
+}
+
+fn effective_attr(
+    st: &libc::stat,
+    (inode, original): (Option<Attr>, Option<Attr>),
+    guest: impl FnOnce() -> String,
+) -> Attr {
     if let Some(a) = inode {
         return a;
     }
@@ -1035,29 +1064,29 @@ pub fn permits(st: &libc::stat, want: u32, id: &super::cred::Identity, kind: usi
 
 /// A resolved prefix has no remaining symlinks. Do not recurse through stat_at.
 pub(super) fn path_stat(guest: &str) -> Result<libc::stat, crate::errno::Errno> {
-    path_stat_known(guest, None)
+    if let Some(route) = vfs::fuse_route(guest) {
+        return super::fuse_client::stat(&route, None, None);
+    }
+    non_fuse_stat(guest, None)
 }
 
 /// [`path_stat`], given the host stat of `guest`'s host path where the
 /// caller has one (a walk's lstat of a component that is no symlink).
-fn path_stat_known(
+fn non_fuse_stat(
     guest: &str,
     known: Option<&libc::stat>,
 ) -> Result<libc::stat, crate::errno::Errno> {
-    if let Some(route) = vfs::fuse_route(guest) {
-        return super::fuse_client::stat(&route, None, None);
-    }
     if let Some(stat) = super::procfs::stat(guest, true) {
         return stat;
     }
-    // A checked walk already has the directory's lstat. On the immutable
-    // root the inode cache alone supplies its attributes (see lookup_stat).
+    // The walk already checked this directory's inode and ctime. On a
+    // cache hit only the guest mode table may still need a fresh lookup.
     if let Some(mut stat) = known.copied()
         && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
-        && vfs::on_read_only_root(stat.st_dev)
-        && let Some((None, original)) = cached_inode(&stat)
+        && let Some(attrs) = cached_inode(&stat)
     {
-        apply_attr(original.unwrap_or_default(), &mut stat);
+        let attr = effective_attr(&stat, attrs, || guest.to_owned());
+        apply_attr(attr, &mut stat);
         return Ok(stat);
     }
     let (host, area) = vfs::lookup(guest);
@@ -1099,7 +1128,7 @@ pub(super) fn search(
     kind: usize,
     known: Option<&libc::stat>,
 ) -> Result<(), crate::errno::Errno> {
-    search_with(guest, id, kind, || path_stat_known(guest, known))
+    search_with(guest, id, kind, || non_fuse_stat(guest, known))
 }
 
 /// [`search`] of a resolved directory, stat'ed by its host path: a locked
@@ -1124,10 +1153,11 @@ fn search_with(
         return Ok(());
     }
     // Without default_permissions the original FUSE daemon owns access checks.
-    if vfs::fuse_route(guest).is_some_and(|route| !route.default_permissions) {
-        return Ok(());
-    }
-    let stat = stat()?;
+    let stat = match vfs::fuse_route(guest) {
+        Some(route) if !route.default_permissions => return Ok(()),
+        Some(route) => super::fuse_client::stat(&route, None, None)?,
+        None => stat()?,
+    };
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(crate::errno::ENOTDIR);
     }
@@ -1361,6 +1391,41 @@ mod tests {
         assert_eq!(cached & 0o7777, 0o6777);
         std::fs::remove_file(alias).unwrap();
         std::fs::remove_file(first).unwrap();
+    }
+
+    #[test]
+    fn cached_directory_search_observes_mode_table_changes() {
+        let (_guard, root) = vfs::test_view();
+        let guest = "/data/search-mode";
+        std::fs::create_dir(root.join("data/search-mode")).unwrap();
+        let id = super::super::cred::Identity {
+            uid: [10101; 4],
+            gid: [10101; 4],
+            cap_eff: 0,
+            cap_perm: 0,
+            ..Default::default()
+        };
+        let set_mode = |mode| {
+            table_record_key(
+                guest,
+                Attr {
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        set_mode(0o711);
+        let host =
+            std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
+        let stat = host_stat(Host::Path(&host)).unwrap();
+        let check = || search(guest, &id, FS, Some(&stat));
+        assert_eq!(check(), Ok(()));
+        assert!(cached_inode(&stat).is_some());
+        set_mode(0o700);
+        assert_eq!(check(), Err(crate::errno::EACCES));
+        set_mode(0o711);
+        assert_eq!(check(), Ok(()));
     }
 
     #[test]
@@ -1633,6 +1698,41 @@ mod tests {
             );
         }
         *INODES.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn read_only_files_keep_inode_owners_and_table_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_guard, root) = vfs::test_view();
+        let guest = "/data/owner-list";
+        let path = root.join("data/owner-list");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let host = Host::Path(&name);
+        assert!(!lacks_owner_attrs(&name));
+        std::fs::write(&path, b"data").unwrap();
+        assert!(set(host, c"dev.aim.unrelated", b"x").unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let owner = |uid| Attr {
+            uid: Some(uid),
+            ..Default::default()
+        };
+        table_record_key(guest, owner(1234)).unwrap();
+        assert_eq!(lookup(host, || guest.into()).uid, Some(1234));
+
+        let original = b"DARI\x01\0\0\0\x05\x04\0\0\xe8\x03\0\0\xe8\x41\0\0";
+        assert!(set(host, INODE, original).unwrap());
+        assert!(!lacks_owner_attrs(&name));
+        assert_eq!(lookup(host, || guest.into()).gid, Some(1000));
+        assert!(set(host, GUEST, &encode(owner(4321))).unwrap());
+        assert_eq!(lookup(host, || guest.into()), owner(4321));
+
+        for i in 0..8 {
+            let key = std::ffi::CString::new(format!("dev.aim.unrelated.{i}")).unwrap();
+            assert!(set(host, &key, b"x").unwrap());
+        }
+        assert!(!lacks_owner_attrs(&name));
+        assert_eq!(lookup(host, || guest.into()), owner(4321));
     }
 
     #[test]

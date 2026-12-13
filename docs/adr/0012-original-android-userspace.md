@@ -29,7 +29,7 @@ Run the pinned Android userspace **unmodified**, the way Wine runs Windows
 programs, and implement only what lies below it.
 
 1. **Guest world, all arm64 ELF.**
-   - The original binaries of the pinned image: `linker64`, bionic, ART
+   - The pinned image with the exceptions below, including `linker64`, bionic, ART
      (libart and the image's own boot image), framework and services,
      SurfaceFlinger, inputflinger, audioserver, servicemanager, logd, and apps.
    - They are loaded by the original Android dynamic linker, with the image's
@@ -58,6 +58,18 @@ programs, and implement only what lies below it.
    as-is, we patch or rebuild it from AOSP source with the smallest
    maintainable change, and list it as a `replace` in the overlay manifest.
    Reflection-style bypasses are never an option.
+   - **Runtime APEX libc:** Native and Java callers share bionic's
+     [realpath query](https://github.com/hahnlee/aim/issues/3196). The
+     [Mac build](../build.md#arm64-bionic) produces an arm64 Android ELF.
+     The VFS can confirm an already canonical path on the immutable image
+     in one host call. For every other result, including an unavailable
+     module, bionic runs its original descriptor walk. `get_nprocs_conf` and
+     `get_nprocs` can [query their sysfs CPU counts](../host-call.md#cpu-topology)
+     directly, falling back to the original file parser. The linker,
+     bootstrap libc and libopenjdk stay original. The NDK archive shares
+     private interfaces with Android 16 dynamic startup code, so matching
+     the public ABI and booting alone cannot establish
+     [compatibility](https://github.com/hahnlee/aim/issues/3197).
    - **ART:** macOS arm64 cannot map anything below 4 GiB (a fixed
      `__PAGEZERO`), but ART stores managed references as absolute 32-bit
      addresses. `libart` (with its compiler and dex2oat) is therefore built
@@ -169,10 +181,9 @@ programs, and implement only what lies below it.
      takes 7.8 ms against 12.2 ms with load-time patching. Text pages are
      shared across processes (same vnode and VM object).
 
-Performance is handled as explicit exceptions, never by patching the original
-userspace. A gap is closed in the syscall layer, the binder driver, a HAL or
-the graphics libraries. The goal is running Android apps with the least code
-of our own.
+Performance changes to guest code require an explicit overlay exception.
+A gap is closed in the syscall layer, the binder driver, a HAL or the graphics
+libraries. The goal is running Android apps with the least code of our own.
 
 ## Consequences
 

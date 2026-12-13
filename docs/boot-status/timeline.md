@@ -225,13 +225,258 @@ Guest-init trace start to completion fell from 2.740 to 2.614 s, faster
 in all four pairs (median paired difference −44 ms). Attachment and
 post-zygote timing also varied. The cache alone cannot explain the gap.
 
+## CPU count
+
+Bionic's `get_nprocs_conf` uses the [CPU topology query](../host-call.md#cpu-topology).
+A diagnostic repeat boot recorded 149 opens of the possible CPU list
+and six of the online list in the first six seconds. These counts include
+direct readers. Four alternating pairs measured guest process CPU for
+1,000 calls at 57.80 vs 12.16 ms (median of five batches per boot, then
+median across boots). The default mount vs a cloned candidate measured
+2.396 vs 2.431 s to boot completion.
+
+With both images on separate cloned mounts and no microbenchmark, six
+alternating pairs measured 2.450 vs 2.423 s. Four pairs favored the
+candidate. Median time to Zygote start also moved from 988 to 964 ms.
+The CPU saving is reproducible, but boot timing varied across runs.
+
+For `get_nprocs`, four further alternating pairs used cloned mounts
+and the same stopped data snapshot. After one warm-up boot per image,
+median guest process CPU per 1,000 calls fell from 55.01 to 13.51 ms,
+lower in every pair. Each probe checked the count against the online
+sysfs range. Median boot took 2.454 vs 2.461 s, faster in two pairs.
+The previous runtime returned ENOSYS for the new function and the new
+libc obtained the same count by reading sysfs.
+
+## File opens
+
+Two diagnostic repeat boots of 3dcc9b08f measured the calling thread's
+CPU time inside file syscall dispatch through approximately boot completion.
+Across processes, `openat` used 910–932 ms for about 16,270 calls.
+`newfstatat` used 201–204 ms, `faccessat` 175–182 ms and `readlinkat`
+160–163 ms. These totals include timer overhead and overlapping work.
+Successful opens under /system and /apex together accounted for 323–328 ms.
+
+On the read-only image, regular-file admission and the translation check
+reuse the path walk's original host stat. Writable paths still stat the
+opened fd. In 12 alternating pairs of standalone guests, median process
+CPU per 1,000 open/close cycles on `/system/etc/permissions/platform.xml`
+fell from 9.26 to 8.83 ms, lower in every pair. Each guest ran one
+warm-up and five measured batches. Files under /dev and /data showed
+no consistent improvement.
+
+Four alternating pairs with separate runtime directories and post-boot
+probes measured median boot completion at 2.454 vs 2.490 s. Six more
+pairs alternating the binaries in one directory without probes measured
+2.535 vs 2.494 s, faster in four pairs. The standalone saving does not
+establish a boot speedup. Two of ten measured candidate boots logged GMS
+unstable crashes ([pthread aborts](https://github.com/hahnlee/aim/issues/3200)
+and a [SIGSEGV](https://github.com/hahnlee/aim/issues/659)), versus none
+of ten controls. Causality is unknown.
+
+### Directory search
+
+A diagnostic boot of bd3de96a5 measured 899 ms of cumulative thread CPU
+in 16,380 `openat` calls through boot completion, including 231 ms in
+path resolution and 124 ms in final permission checks. One instrumented
+candidate boot measured 908, 231 and 118 ms respectively. These totals
+include instrumentation and overlapping work.
+
+Directory search now checks the FUSE route once per component and uses
+the walk's directory stat on inode cache hits. Writable paths still
+consult the guest mode table when the inode lacks guest attributes.
+In two series of 12 alternating pairs of standalone guests, median
+process CPU per 1,000 read-only open/close cycles fell from 8.73 to
+8.69 ms for `/system/etc/permissions/platform.xml`, 13.35 to 13.23 ms
+for a test file under `/dev` and 16.84 to 16.56 ms for the executable
+under `/data/local/tmp`. Each guest ran one warm-up and five measured
+batches. The candidate used less CPU in 17, 19 and 20 of 24 pairs.
+
+After one warm-up per binary, six alternating pairs of uninstrumented
+boots from clones of the same stopped guest measured 2.508 vs 2.454 s
+at the median, faster in five pairs. Median time to Zygote start also
+shifted from 1.037 to 0.994 s. These runs do not isolate the contribution
+of directory search. All twelve verified BPF, odsign and native
+SystemServer fork. A separate boot rendered all five apps with 84 native
+forks and no fallback.
+
+### Property file opens
+
+On a writable mount, a read-only regular file created by a host service
+often has neither Android inode attribute. A bounded list of attribute
+names can then replace two unsuccessful reads. The guest mode table
+still applies. Longer lists, errors and either owner attribute retain
+the individual reads.
+
+One instrumented boot per binary against 3e58668a0 measured 2,264 vs
+2,263 opens below `/dev/__properties__` through boot completion. Cumulative
+thread CPU for those calls was 206.8 vs 177.9 ms, including 50.1 vs
+17.6 ms in the final permission check and adjacent setup. Timing includes
+probe overhead and overlapping work.
+
+In 12 alternating pairs of uninstrumented guests, each batch opened and
+closed 150 distinct 128 KiB files with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
+After a warm-up batch, each guest ran five measured batches on fresh
+inodes. Median process CPU for mode 0444 without an Android owner
+attribute fell from 4.65 to 3.10 ms (12 pairs faster). With a guest
+owner, mode 0444 cost 3.83 vs 3.86 ms (three faster). Mode 0644 stays
+on the previous path and measured 3.76 vs 3.70 ms (five faster).
+
+After a warm-up per binary, six alternating pairs of uninstrumented
+boots on clones of one stopped guest measured median boot completion
+at 2,460.6 vs 2,439.5 ms. Three pairs were faster. All twelve verified
+BPF, odsign and native SystemServer fork. A separate boot rendered all
+five apps with 82 native forks and no fallback.
+
+## Memory reports
+
+One diagnostic boot per binary against 5cbe90286 recorded one
+`/proc/<pid>/smaps` open before boot completion. It used 52.25 vs
+46.10 ms of thread CPU. Walking the mappings took 14.21 vs 14.05 ms,
+accounting for pages 30.19 vs 29.90 ms, and formatting 7.40 vs 1.66 ms.
+Each report now reuses a buffer for `mincore` results and writes each
+mapping directly into the output string. Counts are recomputed per read
+of a newly opened file.
+
+Standalone guests split 1,024 pages into alternating read-only and
+read-write mappings, touching every other page. After a warm-up per
+guest and five measured reads per file, median process CPU across 12
+alternating pairs fell from 11.14 to 10.25 ms for a full `smaps` read,
+lower in every pair. The rollup took 10.00 vs 10.02 ms and `maps`
+1.55 vs 1.56 ms, each lower in five pairs.
+
+After one warm-up per binary, six alternating pairs of uninstrumented
+boots from clones of the same stopped guest measured median completion
+at 2.435 vs 2.420 s. Five pairs were faster. This difference exceeds the
+single measured CPU saving and cannot be attributed entirely to smaps.
+All twelve verified BPF, odsign and native SystemServer fork. One
+candidate and no controls logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+A separate candidate boot rendered all five apps with 82 native forks
+and no fallback.
+
+### Referenced pages
+
+In a diagnostic boot of 48bb56678, 30 of 2,762 `mincore` calls covered
+more than 1,024 pages each and used 20.7 of 30.0 ms. The report caps
+Referenced at the resident count from the VM walk. Scanning 256 pages
+at a time lets it stop once that cap is reached. One boot per binary
+with only phase timers measured 30.01 vs 22.02 ms for page accounting
+and 46.46 vs 38.50 ms for the full `smaps` open.
+
+Twelve alternating pairs of standalone guests each ran one warm-up and
+five measured full reads per layout. Median process CPU fell from 10.68
+to 8.24 ms with only the first two of 7,937 pages touched, 10.73 to
+9.85 ms with the last page also touched and 9.50 to 8.66 ms with all
+2,049 pages touched. Each layout was faster in every pair. The reads
+include the rest of the process. Both binaries reported identical Rss
+and Referenced for the test mappings (32, 48 and 32,784 kB).
+
+Six alternating boot pairs after a warm-up per binary used clones of
+one stopped guest without instrumentation. Median boot completion was
+2.461 vs 2.402 s, faster in four pairs. Median time to Zygote also
+shifted from 1.033 to 0.993 s. The full boot difference cannot be
+attributed to page accounting. All twelve verified BPF, odsign and
+native SystemServer fork. A separate boot rendered all five apps with
+82 native forks and no fallback.
+
+### Mapped file identity
+
+Darwin's VM region query supplies the device, inode, size and modification
+time of the mapped file. The maps walk now uses those fields directly to
+find the original guest name of a translated file. One diagnostic boot
+per binary against 80d338f6a measured 13.60 vs 11.86 ms of thread CPU
+for the VM walk and 37.06 vs 35.22 ms for the full smaps open.
+
+Standalone guests mapped the first page of `platform.xml` 1,024 times.
+Each full maps and smaps read showed the guest path 1,024 times.
+After one warm-up and five measured reads per guest, median process CPU
+across 12 alternating pairs fell from 2.91 to 2.28 ms for `maps`, 10.93
+to 10.29 ms for `smaps`, and 10.70 to 10.06 ms for `smaps_rollup`.
+Every pair improved for all three files.
+
+Six alternating pairs after one warm-up per binary booted clones of
+the same stopped guest without instrumentation. Median completion was
+2.480 vs 2.488 s. Three pairs were faster. All twelve verified BPF,
+odsign and native SystemServer fork. A separate boot rendered all five
+apps with 83 native forks and no fallback.
+
+## Descriptor links
+
+In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`
+calls through boot completion queried `/proc/self/fd/N`. They accounted
+for 152.5 ms of the syscall's 152.8 ms of cumulative thread CPU. Sharing
+the descriptor stat with the translation lookup brought the total to
+151.4 ms. Reusing each procfs mount lookup and checking process lifetime
+only for existing recorded entries brought it to 142.6 ms for 6,390 calls.
+These are single instrumented boots with overlapping work.
+
+Without instrumentation, 12 alternating pairs of standalone guests read
+each descriptor link 3,000 times per batch and verified the target each
+time. After one warm-up batch and five measured batches, median process
+CPU fell from 14.70 to 12.84 ms for `platform.xml`, 14.40 to 12.47 ms
+for the executable in `/data/local/tmp` and 12.64 to 10.68 ms for
+`/system/lib64/liblog.so`. All three improved in every pair.
+
+Six pairs alternated the uninstrumented binaries on clones of the same
+stopped guest after one warm-up per binary. Median boot completion was
+2.476 vs 2.410 s, faster in five pairs. Time to Zygote start also varied
+(1.045 vs 1.013 s), so the full difference cannot be attributed to
+descriptor links. All twelve boots verified BPF, odsign and native
+SystemServer fork. A separate candidate boot rendered all five apps
+with 82 native forks and no fallback.
+
 ## Path lookup
+
+A path walk now returns the final host path directly. On writable mounts
+`stat` and `access` can use the last non-link stat from that same walk.
+Nothing about a writable inode is kept for the next call. On the read-only
+image, `access` uses the same volume-checked metadata as `stat`.
+
+In 12 alternating pairs of standalone guests against 918cca2f9, process
+CPU fell in every pair for each operation. Medians in ms per 3,000 calls
+after one warm-up batch and five measured batches per guest were:
+
+| File | stat before | stat after | access(R_OK) before | access(R_OK) after |
+| --- | ---: | ---: | ---: | ---: |
+| `/system/etc/permissions/platform.xml` | 3.26 | 3.08 | 4.48 | 3.01 |
+| Test file under `/dev` | 10.52 | 8.64 | 10.34 | 8.41 |
+| Test executable under `/data/local/tmp` | 19.36 | 17.20 | 19.19 | 17.08 |
+
+Six pairs of repeat boots alternated the host binaries in one directory
+on fresh clones of the same stopped guest after one warm-up per binary.
+Median boot completion was 2.432 vs 2.458 s. Three pairs were faster.
+All twelve verified BPF, odsign and native SystemServer fork. The control
+warm-up logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+A separate candidate boot rendered all five apps with 82 native forks
+and no fallback.
+
+### Canonical paths
 
 Three diagnostic system scans recorded 2,799–2,811 main-thread `O_PATH`
 host opens (17.4 ms in Darwin open per scan). Each of 42 APEX files
 accounted for 50 path opens. During APEX scanning,
 `PackageManagerService.getSystemPackageScanFlags` checks partitions in
 reverse order. Each `containsFile` canonicalizes the same candidate again.
+
+The [bionic node](../build.md#arm64-bionic) builds both variants from
+the same inputs. In the initial disposable image trials only Runtime
+APEX libc changed. Bootstrap libc and libopenjdk stayed original.
+After a warm-up per variant, four alternating pairs of stopped clones
+measured median system scan at 148 vs 88.5 ms, PackageManager at 225 vs
+165.5 ms and boot at 2.652 vs 2.443 s. All four scans and boots were
+faster. Other phases varied too, so the full difference cannot be
+attributed to realpath. An older runtime without the image query booted
+the candidate with a 142 ms scan. All eleven boots verified BPF and
+odsign. The [compatibility investigation](https://github.com/hahnlee/aim/issues/3197)
+remains open.
+
+The default overlay now installs the build with the query. On a stopped
+clone, system scan took 88 ms and PackageManager took 163 ms. With a
+ten-minute screen timeout on that disposable guest, five rounds a minute
+apart force-stopped and launched each app. Every launch had a fresh PID
+and rendered Skia frames. Zygote recorded 108 native forks without fallback
+or restoration errors after the [memfd fix](https://github.com/hahnlee/aim/issues/3198).
+Zygote, SystemServer and SurfaceFlinger kept their PIDs for 310 seconds.
 
 [Path-only descriptors](https://github.com/hahnlee/aim/issues/3193)
 keep the original inode and skip both translation hooks. The

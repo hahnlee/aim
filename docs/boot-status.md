@@ -7,15 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-13
 
-New data reached boot completion in 2.96 and 2.87 s with a
-[matching template](first-boot.md#image-changes-and-existing-data).
-With only a stale template, the empty fallback took 6.87 and 7.46 s.
-
-Skipping [procfs directory listings during stat](boot-status/timeline.md#path-lookup)
-reduced CPU for repeated path lookups. Four alternating pairs measured
-median repeat boot at 2.567 vs 2.514 s. Four separate CPU-sampled pairs
-measured 2.565 vs 2.614 s. Only one of eight new boots finished under
-2.5 s. All 16 verified odsign and BPF.
+The default [Runtime APEX libc](boot-status/timeline.md#canonical-paths)
+is built on macOS. Reusing [mapped file identity](boot-status/timeline.md#mapped-file-identity)
+cut standalone maps CPU by 21.5% with 1,024 file mappings. Median repeat
+boot time was 2.480 vs 2.488 s, with three of six pairs faster.
+Settings, Clock, Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
+still crashed.
 
 A signed rebuild retained [Bluetooth permission](bluetooth.md#permission).
 Full AIM boots use native aim-logd. Use `aimctl start --android-logd`
@@ -30,6 +27,8 @@ input monitoring or standalone PTYs. Standard boots and template creation
 use the [GPU daemon](../tools/gpu-study/README.md). Direct Metal still
 needs spawn. [Pidfd waits](https://github.com/hahnlee/aim/issues/3166)
 no longer force artd to spawn during first-boot dexopt.
+[Zygote retains shared mappings](https://github.com/hahnlee/aim/issues/3198)
+across fork after memfd cleanup removes their backing names.
 Two isolated template builds and three boots from their output recorded
 522 native forks without fallback. After [reusing writer leases](boot-status/timeline.md#early-service-waits),
 four stopped clones reached `sys.boot_completed` in 2.551–2.666 s
@@ -42,7 +41,6 @@ fork. A missing peer acknowledgement still triggers spawn.
 readiness without periodic requests. [Inotify](boot-status/runtime.md)
 propagates O_ASYNC enabled after fork. An idle O_ASYNC watcher and
 CLONE_UNTRACED no longer force spawn.
-Contacts also triggered the known [Dialer crash](https://github.com/hahnlee/aim/issues/1919).
 
 The [renderer](../tools/gpu-study/README.md#renderer-coverage) handles
 client-side multi-draw indices and transfers over 64 MiB. Its build checks

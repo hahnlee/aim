@@ -216,13 +216,13 @@ pub(super) fn adopt(fd: i32) {
 /// Whether `region` maps an object file.
 pub(super) fn maps_object(region: &super::vmmap::Region) -> bool {
     use std::os::{darwin::fs::MetadataExt as _, unix::fs::MetadataExt};
-    let Some((path, dev, ino)) = &region.file else {
+    let Some((path, st)) = &region.file else {
         return false;
     };
     std::fs::metadata(path).is_ok_and(|m| {
         m.is_file()
-            && m.dev() == *dev
-            && m.ino() == *ino
+            && m.dev() == st.dev
+            && m.ino() == st.ino
             && m.st_flags() & (MARK | libc::UF_NODUMP) == MARK
     })
 }

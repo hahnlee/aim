@@ -13,6 +13,39 @@ use crate::errno::{self, EACCES, EBADF, EINVAL, ENOENT, ENOTTY, ERANGE};
 use crate::sys::{guest_cstr, procfs};
 use crate::vfs;
 
+pub(crate) static IMAGE: aim_hostcall::HostModule = aim_hostcall::HostModule {
+    id: aim_hostcall::module::IMAGE,
+    name: "image",
+    version: aim_hostcall::image::VERSION,
+    call: image_call,
+};
+
+unsafe fn image_call(func: u32, args: u64, len: u64) -> i64 {
+    use aim_hostcall::image::{CheckPath, FN_CHECK_PATH};
+    if func != FN_CHECK_PATH {
+        return -(errno::ENOSYS as i64);
+    }
+    if len != size_of::<CheckPath>() as u64 {
+        return -(EINVAL as i64);
+    }
+    let query = user_read!(args, CheckPath);
+    let path = user_try!(guest_cstr(query.path));
+    let id = super::cred::current();
+    let Ok(path) = std::str::from_utf8(&path) else {
+        return -(errno::ENOSYS as i64);
+    };
+    // Preserve O_PATH failure when the guest has exhausted its fd table.
+    if fdtab::check_capacity().is_ok()
+        && vfs::canonical_image_path(path, |dir, stat| {
+            attrs::search(dir, &id, attrs::FS, stat).is_ok()
+        })
+    {
+        0
+    } else {
+        -(errno::ENOSYS as i64)
+    }
+}
+
 // Linux arm64 open flags.
 pub(super) const O_ACCMODE: u64 = 0o3;
 pub(super) const O_CREAT: u64 = 0o100;
@@ -483,7 +516,13 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     if flags & O_PATH != 0 {
         fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
     } else {
-        let description = match super::regular_file::adopt(fd, flags) {
+        // Only the immutable image can supply the opened inode's stat from
+        // the walk. Writable mounts must inspect the actual descriptor.
+        let admission = match &image_stat {
+            Some(stat) => super::regular_file::adopt_stat(fd, flags, stat),
+            None => super::regular_file::adopt(fd, flags),
+        };
+        let description = match admission {
             Ok(description) => description,
             Err(error) => {
                 unsafe {
@@ -559,7 +598,7 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         if let Some(description) = description {
             fdtab::insert(fd, Kind::Regular(description));
         }
-        crate::xrt::on_open(fd, &r.host, &r.guest, hflags);
+        crate::xrt::on_open_known(fd, &r.host, &r.guest, hflags, image_stat.as_ref());
     }
     if matches!(r.guest.as_str(), "/dev/random" | "/dev/urandom") {
         super::random::adopt(fd);
@@ -1911,8 +1950,11 @@ fn stat_at_as(
         );
         return Ok(st);
     }
-    let r = resolve_as(dirfd, path, follow, id, attrs::FS).map_err(|e| -(e as i64))?;
-    stat_resolved(&r, follow)
+    let (r, known) = vfs::resolve_for_stat(dirfd, path, follow, |dir, stat| {
+        attrs::search(dir, id, attrs::FS, stat)
+    })
+    .map_err(|e| -(e as i64))?;
+    stat_resolved_known(&r, follow, known)
 }
 
 /// stat of the directory a resolved path is in, with the guest's
@@ -1943,6 +1985,14 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
 /// stat of a resolved path (`follow` as it was resolved), with the
 /// guest's ownership view.
 pub(super) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::stat, i64> {
+    stat_resolved_known(r, follow, None)
+}
+
+fn stat_resolved_known(
+    r: &vfs::Resolved,
+    follow: bool,
+    known: Option<libc::stat>,
+) -> Result<libc::stat, i64> {
     if r.guest == "/dev/fuse" {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         st.st_mode = libc::S_IFCHR | 0o666;
@@ -1960,7 +2010,7 @@ pub(super) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::sta
     if let Some(s) = super::ashmem::stat(&r.guest).or_else(|| super::dma_heap::stat(&r.guest)) {
         return Ok(s);
     }
-    let mut st = match r.image_stat() {
+    let mut st = match known.or_else(|| r.image_stat()) {
         Some(stat) => stat,
         None => attrs::host_stat(attrs_host(r)).map_err(|error| -(error as i64))?,
     };
@@ -2319,7 +2369,9 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
     } else {
         attrs::REAL
     };
-    let r = match resolve_as(dirfd as i32, p, follow, &id, kind) {
+    let (r, known) = match vfs::resolve_for_stat(dirfd as i32, p, follow, |dir, stat| {
+        attrs::search(dir, &id, kind, stat)
+    }) {
         Ok(r) => r,
         Err(e) => return -(e as i64),
     };
@@ -2358,18 +2410,23 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
     // The file exists, and the guest identity passes the recorded owner
     // and mode. A host access(2) would only add the host user's view, and
     // costs a security check a stat does not (#446).
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: host path, local buffer.
-    let got = unsafe {
-        if follow {
-            libc::stat(r.host.as_ptr(), &mut st)
-        } else {
-            libc::lstat(r.host.as_ptr(), &mut st)
+    let mut st = if let Some(stat) = known.or_else(|| r.image_stat()) {
+        stat
+    } else {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: host path, local buffer.
+        let got = unsafe {
+            if follow {
+                libc::stat(r.host.as_ptr(), &mut st)
+            } else {
+                libc::lstat(r.host.as_ptr(), &mut st)
+            }
+        };
+        if got < 0 {
+            return -(errno::last() as i64);
         }
+        st
     };
-    if got < 0 {
-        return -(errno::last() as i64);
-    }
     if mode & (R_OK | W_OK | 1) != 0 {
         attrs::apply(attrs_host(&r), || r.guest.clone(), &mut st);
         if !attrs::permits(&st, mode as u32, &id, kind) {

@@ -137,6 +137,10 @@ static void at_calls(void) {
   CHECK(fchmodat(dfd, "at/f", 0640, 0) == 0);
   struct stat st;
   CHECK(fstatat(dfd, "at/f", &st, 0) == 0 && (st.st_mode & 0777) == 0640);
+  CHECK(symlinkat("f", dfd, "at/ref") == 0);
+  CHECK(faccessat(dfd, "at/ref", R_OK, 0) == 0);
+  CHECK(write(fd, "abc", 3) == 3);
+  CHECK(fstatat(dfd, "at/ref", &st, 0) == 0 && st.st_size == 3);
   CHECK(linkat(dfd, "at/f", dfd, "at/g", 0) == 0);
   CHECK(fstatat(dfd, "at/f", &st, 0) == 0 && st.st_nlink == 2);
   struct timespec ts[2] = {{1000000000, 0}, {1000000000, 500}};
@@ -149,7 +153,12 @@ static void at_calls(void) {
   CHECK(unlinkat(dfd, "at/f", 1) == -1 && errno == EINVAL);
   CHECK(unlinkat(dfd, "at/g", 0) == 0);
   CHECK(unlinkat(dfd, "at", AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
-  CHECK(unlinkat(dfd, "at/f", 0) == 0 && unlinkat(dfd, "at", AT_REMOVEDIR) == 0);
+  CHECK(unlinkat(dfd, "at/f", 0) == 0);
+  CHECK(faccessat(dfd, "at/ref", F_OK, 0) == -1 && errno == ENOENT);
+  CHECK(syscall(SYS_faccessat2, dfd, "at/ref", F_OK, AT_SYMLINK_NOFOLLOW) == 0);
+  CHECK(fstatat(dfd, "at/ref", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode));
+  CHECK(unlinkat(dfd, "at/ref", 0) == 0);
+  CHECK(unlinkat(dfd, "at", AT_REMOVEDIR) == 0);
   CHECK(unlinkat(dfd, "at", 0) == -1 && errno == ENOENT);
   CHECK(mkdirat(dfd, "at", 0700) == 0);
   CHECK(remove(p("at")) == 0);

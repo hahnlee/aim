@@ -55,6 +55,27 @@ itself.
   toolchain; see "ANGLE"), the system `ninja`, and the macOS SDK of
   `upstream/angle.lock` in Xcode or the Command Line Tools.
 
+## Arm64 bionic
+
+`cargo aim build bionic` builds two Android shared libraries on macOS.
+`target/aim/bionic/control/libc.so` uses Android 16's original `realpath`
+and `sysinfo` sources. `target/aim/bionic/libc.so` adds the
+[image query](host-call.md#image-query) and
+[CPU topology query](host-call.md#cpu-topology).
+Both use the pinned NDK arm64 archive with shared-library startup, dispatch,
+allocator integration, profiling and network objects built from AOSP.
+The source and archive hashes are in `tools/bionic/sources.lock`.
+The build compares versioned imports and exports, data sizes, TLS,
+Android notes, load permissions and alignment, dynamic flags, SONAME
+and dependencies with the original Runtime APEX before publishing
+either file.
+
+The default overlay installs the second library in the Runtime APEX.
+Bootstrap libc and the dynamic linker stay original. The `bionic_runtime`
+NDK test maps each library into an isolated guest and checks the loaded ELF,
+thread-local storage, allocation and path behavior. The full build and
+test command is `cargo aim test --integration`.
+
 ## Local signing for macOS permissions
 
 A developer with an Apple Development identity can keep the code identity
@@ -106,6 +127,7 @@ non-cargo stages are declared in code:
 | `aidl-gen` | `image` (order only) | `hal/sources.lock`, `daemons/sources.lock`, `crates/aim-services/sources.lock`, `image/original.lock`, `tools/lib/*.py`, AIDL crate manifests | `target/aim/gen/{hal,daemon,service}-aidl` |
 | `hal/<package>`, `daemon/<package>` | `image`; `aidl-gen` when a dependency's sources are generated or fetched | as `host/*` | `target/aim/{hal,daemons}/...` |
 | `xsdc` | | `upstream/android16-xsdc.lock`, `upstream/java-toolchain.lock` | `target/aim/xsdc` |
+| `bionic` | `image` | `tools/bionic/*` | `target/aim/bionic/libc.so` and `control/libc.so` |
 | `art` | `xsdc`, `image` | `patches/art-android/*`, `tools/art-android/*`, `upstream/java-toolchain.lock`; found: n2's deps log | `target/aim/art/stripped` |
 | `boot-image` | `art`, `image`, `host/linux-run` (order only) | | `target/aim/boot-image/framework` |
 | `angle` | | `upstream/angle.lock`, `upstream/angle-args.gn`, `upstream/angle-cc.sh`, `patches/angle/readback.patch` | `_build/angle-source/out/AimRelease` |
