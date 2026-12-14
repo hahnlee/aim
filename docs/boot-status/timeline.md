@@ -201,9 +201,8 @@ pairs, 128 admission, publication and unmap cycles took 6.59 vs 9.43 ms
 and 6.30 vs 9.49 ms of process CPU on c57eb053a (seven pairs faster).
 In eight repeat boot pairs, Zygote preload stayed near 229 ms and the
 median paired change from Zygote start to boot completion was −3 ms.
-In two separate diagnostics before the change, SystemServer spent
-[30–33 ms opening smaps](https://github.com/hahnlee/aim/issues/3217)
-before PackageManager started.
+Before PackageManager starts, SystemServer also reads
+[smaps](files.md#referenced-pages) on its main thread.
 
 The derived init script starts the BPF loader after user 0 DE setup,
 restorecon and APEX readiness. In eight alternating pairs vs 420e737de

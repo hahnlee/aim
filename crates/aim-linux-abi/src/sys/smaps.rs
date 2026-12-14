@@ -195,9 +195,55 @@ fn count_referenced(pages: &[libc::c_char]) -> u64 {
         .count() as u64
 }
 
+/// Split large page scans at a VMA boundary. Only mappings with resident
+/// pages need mincore. Keep the worker local to this read so no idle host
+/// thread survives into a later guest fork.
+fn mapping_stats(vmas: &[Vma]) -> Vec<Stats> {
+    let pages = |v: &Vma| {
+        let r = &v.region;
+        if r.usage.resident == 0 {
+            0
+        } else {
+            (r.end - r.start) / PAGE
+        }
+    };
+    let total = vmas.iter().map(pages).sum::<u64>();
+    // Leave at least 16 chunks on each side to amortize pthread startup.
+    let minimum = 16 * CHUNK_PAGES as u64;
+    if total >= 2 * minimum {
+        let mut left = 0;
+        for (i, v) in vmas.iter().enumerate() {
+            let n = pages(v);
+            if left + n >= total / 2 {
+                let after = left + n;
+                let split = if left > total - after { i } else { i + 1 };
+                if left.max(total - after) >= minimum {
+                    return split_stats(vmas, split);
+                }
+                break;
+            }
+            left += n;
+        }
+    }
+    scan_stats(vmas)
+}
+
+fn split_stats(vmas: &[Vma], split: usize) -> Vec<Stats> {
+    let (left, right) = vmas.split_at(split);
+    std::thread::scope(|scope| {
+        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || scan_stats(right))
+        else {
+            return scan_stats(vmas);
+        };
+        let mut all = scan_stats(left);
+        all.extend(worker.join().expect("smaps page scan"));
+        all
+    })
+}
+
 /// Query adjacent small resident mappings together. Split the page flags
 /// at the original VMA boundaries before applying each resident limit.
-fn mapping_stats(mut vmas: &[Vma]) -> Vec<Stats> {
+fn scan_stats(mut vmas: &[Vma]) -> Vec<Stats> {
     let mut scratch = [0; CHUNK_PAGES];
     let mut all = Vec::with_capacity(vmas.len());
     while let Some((v, rest)) = vmas.split_first() {
@@ -675,6 +721,7 @@ mod tests {
             vma(end - 2 * PAGE, 2, 3, false, "", usage(SM_PRIVATE, 1, 1, 0)),
         ];
         let batch = mapping_stats(&pair);
+        assert_eq!(split_stats(&pair, 1), batch);
         for (v, actual) in pair.iter().zip(batch) {
             assert_eq!(actual, mapping_stats(std::slice::from_ref(v))[0]);
         }

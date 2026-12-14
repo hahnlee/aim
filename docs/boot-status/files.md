@@ -196,6 +196,17 @@ standalone pairs measured median process CPU of 9.92 vs 10.07 ms for
 smaps (9 faster) and 9.68 vs 9.82 ms for smaps_rollup (10 faster).
 Each process ran a warm-up and five measured reads per report.
 
+Large reports split the scan near the halfway point by page count,
+at a mapping boundary with at least 4,096 candidate pages on each
+side. One scoped worker scans the second slice while the caller scans
+the first. The caller joins it before returning results in mapping order.
+If thread creation fails, the caller scans both slices serially.
+
+In three alternating diagnostic pairs against 47509c649, median
+SystemServer time checking referenced pages fell from 21.02 to
+11.86 ms. Full `smaps` generation fell from 32.35 to 22.81 ms.
+These are elapsed times inside open, excluding the subsequent reads.
+
 ### Mapped file identity
 
 Darwin's VM region query supplies the device, inode, size and modification
