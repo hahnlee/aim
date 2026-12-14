@@ -143,12 +143,15 @@ template; host load 9-18, 2026-10-01). Those times had the parser cache
 in the template; it depends on the device's locale and is no longer
 shipped (#722), so the scan parses every package: 0.63-1.03 s against
 0.42-0.48 s on a repeat boot, `pms_start` to `pms_ready` 0.85-1.35 s
-(host load 8-14, 2026-10-02). Across 32 uninstrumented repeat boots on
-bcc16e672 and ae025136b, median time to zygote-start was 933 ms. Data
-attach took 319 ms in parallel, leaving 17 ms of init wait. From the
-end of the early mount to zygote-start took 590 ms, including waits
-for three aconfigd commands (124 ms), five vdc commands (113 ms),
-bpfloader (98 ms) and odsign.key.done (56 ms).
+(host load 8-14, 2026-10-02).
+
+On 2026-12-14, guest-init started Mac sensor and camera discovery
+during runtime setup and read display density on the main thread before
+joining the worker. Across eight pairs vs fd917e93b, median property
+setup fell from 90 to 49 ms. Data attachment ran concurrently (337 vs
+306 ms), leaving 34 vs 42 ms of init wait. Zygote started at 901 vs
+884 ms, faster in four pairs. Guest-init CPU rose from 823 to 841 ms
+through boot and fell from 1485 to 1475 ms over the first 3.45 s.
 
 In five diagnostic repeats on ae025136b, 18 synchronous programs took
 a combined 72 ms from linux-run main to their first guest syscall.
