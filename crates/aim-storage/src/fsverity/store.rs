@@ -222,7 +222,7 @@ impl Store {
         Ok(Inode::open(&self.runtime, data.as_fd())?)
     }
     fn path(&self, identity: Identity) -> PathBuf {
-        self.directory.join(hex(&binding(identity)))
+        proof_path(&self.directory, &binding(identity))
     }
     pub fn lookup(&self, identity: Identity) -> Result<Option<Metadata>> {
         lookup_in(&self.directory, identity)
@@ -279,7 +279,8 @@ fn nonce() -> Result<String> {
 /// The proof of `identity` in the store `directory`, read only: what a
 /// store there finds (`Store::lookup`), for a reader that takes no leases.
 pub fn lookup_in(directory: &Path, identity: Identity) -> Result<Option<Metadata>> {
-    let path = directory.join(hex(&binding(identity)));
+    let key = binding(identity);
+    let path = proof_path(directory, &key);
     // Most files have no proof: an lstat says so without allocating a private
     // descriptor, whose registration serializes with every other one. A
     // proof published after it is one this lookup preceded.
@@ -288,14 +289,21 @@ pub fn lookup_in(directory: &Path, identity: Identity) -> Result<Option<Metadata
         Err(error) => return Err(error.into()),
         Ok(_) => {}
     }
-    match Metadata::open(&path, &binding(identity)) {
+    match Metadata::open(&path, &key) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn proof_path(directory: &Path, key: &[u8; 36]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = [0; 72];
+    for (&byte, pair) in key.iter().zip(name.chunks_exact_mut(2)) {
+        pair[0] = HEX[(byte >> 4) as usize];
+        pair[1] = HEX[(byte & 15) as usize];
+    }
+    directory.join(std::ffi::OsStr::from_bytes(&name))
 }
 fn binding(identity: Identity) -> [u8; 36] {
     identity.to_bytes()
@@ -510,6 +518,16 @@ impl EnableGuard {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+    #[test]
+    fn proof_paths_match_existing_lowercase_names() {
+        let directory = Path::new("fs-verity");
+        for start in 0..=u8::MAX {
+            let key = std::array::from_fn(|i| start.wrapping_add(i as u8));
+            let old: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(proof_path(directory, &key), directory.join(old));
+        }
+    }
+
     struct Data(PathBuf);
     impl Data {
         fn new() -> Self {

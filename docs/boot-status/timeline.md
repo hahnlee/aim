@@ -228,9 +228,15 @@ Read-only `O_TRUNC` takes a temporary lease. Reducing lease shards from
 256 to 32 previously saved under 2 ms of median aconfigd wait and
 slowed all three boots, so the count remains 256.
 
-In one boot, aconfigd requested 1 GiB per `copy_file_range` call.
-The 56 transfers totaled 7,274 bytes, followed by 56 EOF probes.
-Implicit-offset reads into the runtime's own buffer skip guest memory
+The fs-verity store encodes the 36-byte inode binding as 72 lowercase
+hex digits in a fixed buffer for both lookup and publication. In 12
+alternating pairs on the M6, constructing 50,000 proof paths took
+3.71 vs 46.21 ms on d72f0bd4f. Including `symlink_metadata` on missing
+proofs took 27.73 vs 71.48 ms. Both improved in every pair. In two
+diagnostic boots per build, the 96 mainline aconfigd copy reads spent
+0.25–0.31 vs 0.36–0.56 ms looking up proofs, including EOF probes.
+
+Implicit-offset copies into the runtime's own buffer skip guest memory
 validation while retaining descriptor and fs-verity checks. A
 [read-only destination](https://github.com/hahnlee/aim/issues/3209)
 can still advance the input offset on failure.

@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[Darwin read-ahead for small DATA files](boot-status/timeline.md#early-service-waits)
-reduced median aconfigd wait from 135.3 to 116.0 ms vs b0641bb2f (seven
-of eight pairs faster). Median repeat boot fell from 2.267 to 2.235 s
-(six of eight). Excluding the pair with a 2.594 s baseline, medians were
-2.258 and 2.250 s. Median guest-init CPU fell from 871 to 850 ms through
-boot and was nearly flat through boot plus 650 ms (1,129 vs 1,128 ms).
-All 16 clones passed BPF and odsign, forked SystemServer natively and
-detached with no spawn fallback or recorded crash.
+With [direct hex encoding of fs-verity proof names](boot-status/timeline.md#early-service-waits),
+median aconfigd wait fell from 122.7 to 116.9 ms vs d72f0bd4f (six of
+eight pairs faster). Median guest-init CPU through boot fell from 867
+to 859 ms. Repeat boot was mixed at 2.212 vs 2.219 s, four pairs faster
+and four slower. All 16 clones passed BPF and odsign, forked SystemServer
+natively without spawn fallback and detached normally. The baseline
+recorded one SIGABRT in `com.google.android.gms.unstable`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
