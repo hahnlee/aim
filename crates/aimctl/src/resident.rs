@@ -526,10 +526,15 @@ fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
         }
         match stopping {
             None if STOP.load(Ordering::Relaxed) => {
+                stopping = Some(Instant::now());
+                if let Some(running) = crate::guest::Guest::of(files, state)
+                    && let Err(error) = running.flush_package_restrictions()
+                {
+                    eprintln!("aimctl: could not flush user 0 package restrictions: {error}");
+                }
                 // SAFETY: signals the child we started; guest-init stops its
                 // services and detaches the data image.
                 unsafe { libc::kill(guest.id() as i32, libc::SIGTERM) };
-                stopping = Some(Instant::now());
             }
             Some(since) if since.elapsed() > STOP_PATIENCE => {
                 eprintln!("aimctl: guest-init did not stop within {STOP_PATIENCE:?}; killing it");

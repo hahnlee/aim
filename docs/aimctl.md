@@ -66,6 +66,14 @@ the display server and the shims' keeper get SIGTERM (ten seconds, then
 SIGKILL; an app-modal alert of the display server is ended first). The
 shims quit with the display server.
 
+On a stop request the keeper first checks `sys.boot_completed` (one
+second). If set to 1, it asks PackageManager to flush user 0's pending
+package restrictions through `IPackageManager.flushPackageRestrictionsAsUser`
+(two seconds). Both commands run inside the stop deadline. A missing
+service, timeout or Binder error is logged and teardown continues.
+This saves package settings independently of the permission module's
+role updates.
+
 `aimctl start` runs `aimctl run` in a session of its own, with its output
 in the log, and returns once guest-init has laid out the guest (the first
 start creates the data image). `aimctl status` then says `booting`, and

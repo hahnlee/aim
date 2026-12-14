@@ -87,6 +87,10 @@ the other half is unwired. The guest limit check still covers the whole
 request. In separate diagnostic runs, median time inside the pin fell
 from 15.4 ms (six boots) to 7.7 ms (four boots).
 
+In eight alternating pairs against ec793fb82, median time from AMS
+readiness to Home creation fell from 107 to 102 ms (five pairs faster).
+Repeat boot medians were 2.174 and 2.155 s. Other intervals also varied.
+
 During user 0 startup, Android 16 compares the stored role package hash
 with current package state before granting default roles. In six
 [diagnostic boots](https://github.com/hahnlee/aim/issues/3221) where
@@ -101,13 +105,12 @@ reproduced both. Only the Google app's `EnterOpaActivityFromDeeplink`
 changed between enabled and disabled. Both states gave a 0–1 ms
 RoleService interval in four repeat boots each.
 
-A later role write reflected changes to `BackupOptInActivity` and
-`BatterySettingsContentProvider` before user 0's package restrictions
-on disk did. After [stopping in that window](https://github.com/hahnlee/aim/issues/3226),
-four repeat boots took 19–23 ms in the same interval. Waiting 24 s
-instead of 10 s also caught a Play Store update and left mismatched
-state (20–24 ms on four boots). Compare the interval on clones of one
-stopped guest. Missing markers leave the interval unknown.
+PackageManager can defer a restrictions write past the permission
+module's role update. [Resident stop](../aimctl.md#the-resident-guest)
+now asks PackageManager to flush user 0 before stopping guest-init.
+A role update can also lag the package change, so the next boot can
+still grant roles. Compare the interval on clones of one stopped guest.
+Missing markers leave the interval unknown.
 
 ## Boot timeline (2026-09-30)
 
