@@ -28,31 +28,86 @@ unstable crashes ([pthread aborts](https://github.com/hahnlee/aim/issues/3200)
 and a [SIGSEGV](https://github.com/hahnlee/aim/issues/659)), versus none
 of ten controls. Causality is unknown.
 
+### Descriptor stat
+
+A diagnostic boot recorded 255 `fstat` and 295 `openat` calls across
+the five original `vdc` processes. A plain regular fd borrowed for I/O
+already excludes typed and FUSE owners. Its stat skips their probes,
+still reads fresh Darwin metadata and handles ashmem and DMA markers.
+Socket metadata is looked up only for host sockets.
+
+In eight alternating standalone pairs, median guest CPU per 1,000
+`fstat` calls on the translated `/system/lib64/libc++.so` fell from
+0.760 to 0.293 ms. Opening, querying and closing it 1,000 times took
+9.89 vs 10.40 ms. Both improved in every pair. The translated inode,
+size, mode and ownership matched between builds (ADR 0012). This saving
+alone accounts for only a fraction of a millisecond across five clients.
+
 ### Directory search
 
-A diagnostic boot of bd3de96a5 measured 899 ms of cumulative thread CPU
-in 16,380 `openat` calls through boot completion, including 231 ms in
-path resolution and 124 ms in final permission checks. One instrumented
-candidate boot measured 908, 231 and 118 ms respectively. These totals
-include instrumentation and overlapping work.
+A path walk uses the directory type it just checked when either
+`CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH` permits traversal regardless of
+owner and mode. Other callers still check guest permissions. Mount tables
+without FUSE skip route lookup until the next mount change.
 
-Directory search now checks the FUSE route once per component and uses
-the walk's directory stat on inode cache hits. Writable paths still
-consult the guest mode table when the inode lacks guest attributes.
-In two series of 12 alternating pairs of standalone guests, median
-process CPU per 1,000 read-only open/close cycles fell from 8.73 to
-8.69 ms for `/system/etc/permissions/platform.xml`, 13.35 to 13.23 ms
-for a test file under `/dev` and 16.84 to 16.56 ms for the executable
-under `/data/local/tmp`. Each guest ran one warm-up and five measured
-batches. The candidate used less CPU in 17, 19 and 20 of 24 pairs.
+In ten alternating pairs of standalone guests, median process CPU per
+1,000 `fstatat` calls on a directory six components below root fell from
+8.35 to 4.91 ms. For `/system/etc/permissions/platform.xml`, stat took
+1.00 vs 0.90 ms and open/close took 8.62 vs 8.53 ms. Each guest ran one
+warm-up and five measured batches.
 
-After one warm-up per binary, six alternating pairs of uninstrumented
-boots from clones of the same stopped guest measured 2.508 vs 2.454 s
-at the median, faster in five pairs. Median time to Zygote start also
-shifted from 1.037 to 0.994 s. These runs do not isolate the contribution
-of directory search. All twelve verified BPF, odsign and native
-SystemServer fork. A separate boot rendered all five apps with 84 native
-forks and no fallback.
+Between SystemServer's system_run and enable_screen, installd made 4,269
+`newfstatat` calls per diagnostic boot. Their cumulative thread CPU was
+77.4 and 84.4 ms on c246c902b, then 73.0 and 79.4 ms with the change.
+The separate [repeat boots](../boot-status.md) had no profiling. Median
+Zygote start also shifted from 947 to 931 ms, so the boot difference
+cannot be attributed to installd alone.
+
+### ELF path walks
+
+The resolver reads the input one component at a time, stacking directory
+bases and symlink targets ahead of the remaining input. It reuses one
+host path buffer per walk and checks mounts and search permissions at
+each component. Only actual links need fscrypt target handling.
+
+Median guest CPU per 1,000 open/stat/close cycles against ecd8d7b57,
+eight alternating pairs with five timed batches after warm-up:
+
+| Path | Before | After |
+| --- | ---: | ---: |
+| `/system/lib64/libc++.so` | 9.852 ms | 9.619 ms |
+| `/system/lib64/libc.so` symlink | 11.235 ms | 10.953 ms |
+| `/apex/com.android.runtime/lib64/bionic/libc.so` | 10.143 ms | 9.816 ms |
+| Missing library under `/system/lib64` (open only) | 1.219 ms | 1.076 ms |
+
+All four improved in every pair. Including [four fixed mappings](performance.md#file-mappings)
+of libc++ per open took 21.44 vs 21.58 ms (six pairs faster).
+
+### Shared translation index
+
+The [mapped index](../storage.md#lookup-order-in-linux-run) matched all
+1,739 path links on the derived image and occupied 389,760 bytes.
+In 16 alternating pairs against 680902095, each fresh guest opened,
+statted and closed 320 distinct libraries in `/system/lib64` twice.
+Median process CPU on the first pass fell from 10.426 to 9.778 ms
+(14 pairs faster). The second pass was even at 3.189 vs 3.175 ms
+(eight pairs faster). The host filesystem cache stayed warm.
+
+### Kernel file lookups
+
+Directory checks reuse the current walk's kernfs stat and omit sysfs
+listings. Opening a proc file canonicalizes its name once. Kernel file
+writes gather the caller's buffers directly into the request.
+
+In ten alternating pairs of standalone guests (five batches after warm-up),
+median CPU per 500 open/write/read/close cycles on `/sys/fs/selinux/access`
+fell from 9.11 to 8.50 ms. Reading `/proc/self/status` took 10.50 vs 10.20 ms
+and stat of `/sys/devices/system/cpu/online` took 2.67 vs 1.85 ms.
+
+Between system_run and enable_screen, servicemanager opened the access
+file 288–299 times. In two diagnostic boots per build its open CPU ranges
+overlapped (8.76–9.09 vs 8.24–9.52 ms). In each boot idmap2d spent more
+CPU opening 61 idmap files than 81 APKs.
 
 ### Property file opens
 

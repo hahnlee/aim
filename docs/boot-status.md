@@ -5,18 +5,17 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-13
+## Latest check · 2026-12-14
 
-After [Binder read buffer changes](binder-driver.md#driverprocess-path),
-two repeat boots on disposable clones completed in 2.219 and 2.320 s
-without fork fallback. These were smoke checks without a paired control.
-
-With the default [Runtime APEX libc](boot-status/files.md#canonical-paths)
-and [Mach socket retirement](boot-status/logging.md#socket-retirement-and-systemserver),
-four headless repeat-boot pairs from the same stopped image reached
-`sys.boot_completed` in a median 2.354 s before and 2.336 s after
-[Binder decoding changes](binder-driver.md#driverprocess-path).
-Each build won two pairs. All eight boots used native fork without fallback.
+Reading [ELF program headers](boot-status/timeline.md#boot-timeline-2026-09-30)
+at their file offset brought median Zygote start to 922 ms from 932 ms
+on 347843f2c. Overall repeat boot was mixed at 2.202 vs 2.196 s
+(five of eight pairs faster, median paired change −17 ms). Guest-init
+CPU through boot was 860 ms on both builds. [Binder control CPU](https://github.com/hahnlee/aim/issues/3212)
+rose over the first 3.45 s. All 16 clones passed BPF and odsign,
+forked SystemServer natively without fallback, unlocked user 0 with
+the same SystemServer PID and detached normally. Each build logged
+one [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

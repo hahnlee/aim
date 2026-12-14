@@ -167,6 +167,18 @@ pub(super) fn adopt_stat(
     if stat.st_dev != configuration.dev {
         return Ok(None);
     }
+    // Let Darwin page in a small DATA file while the open description
+    // is built. Advice is optional. The actual read still checks verity.
+    if flags & (super::fs::O_ACCMODE | super::fs::O_TRUNC | super::fs::O_PATH) == 0
+        && (1..=super::mem::PAGE as i64).contains(&stat.st_size)
+    {
+        let advice = libc::radvisory {
+            ra_offset: 0,
+            ra_count: stat.st_size as i32,
+        };
+        // SAFETY: fd is live and Darwin copies the range during fcntl.
+        unsafe { libc::fcntl(fd, libc::F_RDADVISE, &advice) };
+    }
     Description::new(
         unsafe { BorrowedFd::borrow_raw(fd) },
         flags,

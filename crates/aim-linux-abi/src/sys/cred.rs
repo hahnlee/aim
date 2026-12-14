@@ -39,6 +39,7 @@ pub(super) const CAP_IPC_LOCK: u32 = 14;
 const CAP_SYS_NICE: u32 = 23;
 const RLIMIT_NICE: usize = 13;
 pub(super) const CAP_DAC_OVERRIDE: u32 = 1;
+pub(super) const CAP_DAC_READ_SEARCH: u32 = 2;
 const CAP_SYS_RESOURCE: u32 = 24;
 /// Capabilities that follow the fsuid (CAP_FS_MASK).
 const CAP_FS_MASK: u64 =

@@ -139,14 +139,7 @@ pub fn open(contents: &[u8], cloexec: bool, owner: Knob) -> i64 {
 
 /// write/writev on a knob: the whole write is one request.
 pub fn write(fd: i32, k: &Knob, iov: &[libc::iovec]) -> i64 {
-    let mut req = Vec::new();
-    for v in iov {
-        // SAFETY: guest buffers.
-        req.extend_from_slice(&user_try!(super::user_memory::read_exact(
-            v.iov_base as u64,
-            v.iov_len
-        )));
-    }
+    let req = user_try!(super::user_memory::gather(iov));
     let reply = match k.request(&req) {
         Ok(reply) => reply,
         Err(e) => return -(e as i64),

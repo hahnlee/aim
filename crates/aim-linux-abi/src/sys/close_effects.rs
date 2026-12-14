@@ -1,36 +1,32 @@
 //! Socket carrier retirement runs after actual descriptor destruction and locks.
 use crate::errno::Errno;
-#[derive(Default)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Every syscall samples this twice. A close publishes work without taking
+// the drain lock. Only a generation sampled before a drain can be acknowledged.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 struct Retirement {
-    generation: u64,
     acknowledged: u64,
     error: Option<Errno>,
 }
-static BARRIER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static OWNER: std::sync::Mutex<Retirement> = std::sync::Mutex::new(Retirement {
-    generation: 0,
     acknowledged: 0,
     error: None,
 });
 pub(crate) fn note_socket_close() {
-    let mut owner = OWNER.lock().unwrap();
-    owner.generation += 1;
+    GENERATION.fetch_add(1, Ordering::Release);
 }
-fn barrier(force: bool) -> Result<(), Errno> {
-    let _barrier = BARRIER.lock().unwrap();
-    let generation = {
-        let owner = OWNER.lock().unwrap();
-        if !force && owner.generation == owner.acknowledged && owner.error.is_none() {
-            return Ok(());
-        }
-        owner.generation
-    };
-    let result = super::net::drain_socket_carriers();
+fn drain(force: bool, operation: impl FnOnce() -> Result<(), Errno>) -> Result<(), Errno> {
     let mut owner = OWNER.lock().unwrap();
-    match result {
+    let generation = release_checkpoint();
+    if !force && generation == owner.acknowledged && owner.error.is_none() {
+        return Ok(());
+    }
+    match operation() {
         Ok(()) => {
-            owner.acknowledged = owner.acknowledged.max(generation);
-            if owner.acknowledged == owner.generation {
+            owner.acknowledged = generation;
+            if owner.acknowledged == release_checkpoint() {
                 owner.error = None;
             }
             Ok(())
@@ -45,10 +41,10 @@ fn barrier(force: bool) -> Result<(), Errno> {
     }
 }
 pub(crate) fn flush() -> Result<(), Errno> {
-    barrier(false)
+    drain(false, super::net::drain_socket_carriers)
 }
 pub(crate) fn release_checkpoint() -> u64 {
-    OWNER.lock().unwrap().generation
+    GENERATION.load(Ordering::Acquire)
 }
 pub(crate) fn after_release(checkpoint: u64, result: i64) -> i64 {
     // A concurrent release belongs to the same shared carrier service owner.
@@ -65,11 +61,11 @@ pub(crate) fn after_release(checkpoint: u64, result: i64) -> i64 {
 #[cfg(test)]
 pub(crate) fn pending() -> bool {
     let owner = OWNER.lock().unwrap();
-    owner.generation != owner.acknowledged || owner.error.is_some()
+    release_checkpoint() != owner.acknowledged || owner.error.is_some()
 }
 /// Called before socket I/O/readiness, never after consuming guest data.
 pub(crate) fn observe_socket() -> Result<(), Errno> {
-    barrier(true)
+    drain(true, super::net::drain_socket_carriers)
 }
 pub(crate) fn observes(pin: &super::fdtab::Pinned) -> bool {
     match pin.kind() {
@@ -117,6 +113,26 @@ mod tests {
         io::{BufRead, Write},
         process::{Command, Stdio},
     };
+    #[test]
+    fn close_during_drain_stays_pending() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::close_effects::tests::close_during_drain_stays_pending",
+        ) {
+            return;
+        }
+        note_socket_close();
+        let before = release_checkpoint();
+        drain(false, || {
+            std::thread::spawn(note_socket_close).join().unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(release_checkpoint(), before);
+        assert!(pending());
+        drain(false, || Ok(())).unwrap();
+        assert!(!pending());
+    }
+
     const SERVER: &str = "sys::close_effects::tests::real_carrier_service_child";
     #[test]
     #[ignore = "actual owned native service child of full_dispatch_close_reports_real_pending_retirement_failure"]
@@ -212,7 +228,7 @@ mod tests {
         assert!(
             {
                 let owner = OWNER.lock().unwrap();
-                owner.generation > owner.acknowledged
+                release_checkpoint() > owner.acknowledged
             },
             "actual socket close must queue retirement"
         );
@@ -238,7 +254,7 @@ mod tests {
         assert!(
             {
                 let owner = OWNER.lock().unwrap();
-                owner.generation > owner.acknowledged
+                release_checkpoint() > owner.acknowledged
             },
             "failure stays pending rather than silently discarded"
         );
@@ -409,7 +425,10 @@ mod tests {
         ] {
             fdtab::close_owned_guest(fd, false).unwrap();
         }
-        *OWNER.lock().unwrap() = Retirement::default();
+        *OWNER.lock().unwrap() = Retirement {
+            acknowledged: release_checkpoint(),
+            error: None,
+        };
         println!("CLOSE_OWNER_REAL_NONINTERFERENCE_EXECUTED");
     }
 }

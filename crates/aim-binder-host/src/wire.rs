@@ -11,6 +11,8 @@
 //! | [`IOCTL`] | thread port | [`Ioctl`] | [`IoctlReply`] |
 //! | [`FILES`] | service port | index of the first file | status, the number of files, then each file's device, inode and size from that index on; their memory entries |
 //! | [`INHERIT`] | service port | inherited readiness socket as a fileport | status; the original file port |
+//! | [`SOCKET_SCM_CHANNEL`] | service port | empty or byte 1 to request a registry view | status, authenticated endpoint, optional read-only memory entry |
+//! | [`DRAIN_SOCKET_SCM`] | service port | empty | status, byte 1 if drained or 0 to retry on the Unix channel |
 //! | [`FILE_CLASS`] | service port | actual descriptor as a fileport | status, explicitly registered capability class |
 
 use aim_binder_driver::Errno;
@@ -241,7 +243,7 @@ impl<'a> Reader<'a> {
             .collect())
     }
 
-    fn segments(&mut self) -> Result<Vec<(u64, Vec<u8>)>, Errno> {
+    fn segments<S: From<&'a [u8]>>(&mut self) -> Result<Vec<(u64, S)>, Errno> {
         let count = self.u32()? as usize;
         // Each entry needs at least an address and a length before its bytes.
         if count > self.remaining() / 12 {
@@ -249,7 +251,7 @@ impl<'a> Reader<'a> {
         }
         let mut segments = Vec::with_capacity(count);
         for _ in 0..count {
-            segments.push((self.u64()?, self.bytes()?.to_vec()));
+            segments.push((self.u64()?, self.bytes()?.into()));
         }
         Ok(segments)
     }
@@ -264,11 +266,11 @@ impl<'a> Reader<'a> {
 /// gathered the guest memory the driver will read: the write stream, and
 /// each transaction's data, offsets and scatter-gather buffers.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Ioctl {
+pub struct Ioctl<S = Vec<u8>> {
     pub cmd: u32,
     pub arg: Vec<u8>,
     /// (guest address, bytes).
-    pub segments: Vec<(u64, Vec<u8>)>,
+    pub segments: Vec<(u64, S)>,
     /// Guest fds of FD and FDA objects; their fileports ride along as the
     /// message's ports, in the same order.
     pub fds: Vec<u32>,
@@ -283,7 +285,7 @@ pub struct Ioctl {
     pub grow: bool,
 }
 
-impl Ioctl {
+impl<S> Ioctl<S> {
     pub fn validate(&self) -> Result<(), Errno> {
         validate_metadata(
             &self.file_classes,
@@ -292,6 +294,9 @@ impl Ioctl {
             self.fds.len(),
         )
     }
+}
+
+impl Ioctl {
     pub fn encode(&self) -> Vec<u8> {
         let segments: usize = self.segments.iter().map(|(_, b)| 12 + b.len()).sum();
         let fds = 8 * self.fds.len() + 4 * self.reserved.len();
@@ -311,6 +316,15 @@ impl Ioctl {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, Errno> {
+        Self::decode_segments(b)
+    }
+}
+
+impl<S: Default> Ioctl<S> {
+    pub(crate) fn decode_segments<'a>(b: &'a [u8]) -> Result<Self, Errno>
+    where
+        S: From<&'a [u8]>,
+    {
         let mut r = Reader::new(b);
         if r.u32()? != IOCTL_VERSION {
             return Err(EPROTO);
@@ -541,12 +555,12 @@ mod tests {
         for count in [1u32, u32::MAX] {
             let bytes = count.to_le_bytes();
             assert_eq!(Reader::new(&bytes).descriptors(), Err(EPROTO));
-            assert_eq!(Reader::new(&bytes).segments(), Err(EPROTO));
+            assert_eq!(Reader::new(&bytes).segments::<Vec<u8>>(), Err(EPROTO));
         }
         let mut w = Writer::default();
         w.u32(1).u64(123).u32(4).u32(17);
         for end in 0..w.0.len() {
-            assert_eq!(Reader::new(&w.0[..end]).segments(), Err(EPROTO));
+            assert_eq!(Reader::new(&w.0[..end]).segments::<Vec<u8>>(), Err(EPROTO));
         }
     }
 

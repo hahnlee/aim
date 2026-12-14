@@ -925,6 +925,13 @@ pub fn cgroup_v1_hierarchies() -> Vec<(aim_storage::cgroup_v1::Controller, PathB
 
 pub fn fuse_route(guest: &str) -> Option<FuseRoute> {
     let mounts = vfs().mounts.read();
+    if !*mounts
+        .0
+        .has_fuse
+        .get_or_init(|| mounts.iter().any(|m| m.fuse.is_some()))
+    {
+        return None;
+    }
     let (mount, rest) = holder(&mounts, guest)?;
     let mut route = mount.fuse.clone()?;
     route.relative = if rest.is_empty() {
@@ -1089,6 +1096,7 @@ struct MountTable(RwLock<Table>);
 struct Table {
     mounts: Vec<Mount>,
     visible: OnceLock<Vec<bool>>,
+    has_fuse: OnceLock<bool>,
     by_top: OnceLock<HashMap<String, Vec<usize>>>,
     generation: u64,
 }
@@ -1097,6 +1105,7 @@ impl MountTable {
         Self(RwLock::new(Table {
             mounts,
             visible: OnceLock::new(),
+            has_fuse: OnceLock::new(),
             by_top: OnceLock::new(),
             generation: 0,
         }))
@@ -1113,6 +1122,7 @@ impl Table {
     /// next asked, so a write that changed nothing costs nothing more.
     fn changed(&mut self) {
         self.visible = OnceLock::new();
+        self.has_fuse = OnceLock::new();
         self.by_top = OnceLock::new();
         self.generation += 1;
     }
@@ -2093,22 +2103,33 @@ fn holder<'a, 'p>(mounts: &'a MountsRead<'_>, guest: &'p str) -> Option<(&'a Mou
 /// Host path and area of a normalized absolute guest path, without
 /// following symlinks.
 pub fn lookup(guest: &str) -> (PathBuf, Area) {
+    let mut host = PathBuf::new();
+    let area = lookup_into(guest, &mut host);
+    (host, area)
+}
+
+// Reuse the walk's storage, but select the mount anew at each component.
+fn lookup_into(guest: &str, host: &mut PathBuf) -> Area {
+    host.clear();
     if HOST_DEVICES.contains(&guest) {
-        return (PathBuf::from(guest), Area::HostDevice);
+        host.push(guest);
+        return Area::HostDevice;
     }
-    if let Some(host) = crate::sys::tty::pts_host(guest) {
-        return (PathBuf::from(host), Area::HostDevice);
+    if let Some(pts) = crate::sys::tty::pts_host(guest) {
+        host.push(pts);
+        return Area::HostDevice;
     }
     let v = vfs();
     if let Some((m, rest)) = holder(&v.mounts.read(), guest) {
-        let host = if rest.is_empty() {
-            m.host.clone()
-        } else {
-            m.host.join(rest)
-        };
-        return (host, m.area);
+        host.push(&m.host);
+        if !rest.is_empty() {
+            host.push(rest);
+        }
+        return m.area;
     }
-    (v.root.join(guest.trim_start_matches('/')), Area::Image)
+    host.push(&v.root);
+    host.push(guest.trim_start_matches('/'));
+    Area::Image
 }
 
 /// The path fs-attrs knows a normalized guest path by, so that a file has
@@ -2848,6 +2869,46 @@ impl HostPathView {
     }
 }
 
+/// Darwin can confirm an already canonical mount in one lookup. Only
+/// accept an exact match. Aliases and incomplete replies still use realpath.
+fn host_path_is_canonical(path: &Path) -> bool {
+    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FULLPATH,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    #[repr(C)]
+    struct Reply {
+        size: u32,
+        path: libc::attrreference_t,
+        bytes: [u8; libc::PATH_MAX as usize],
+    }
+    // SAFETY: plain integer fields, a NUL-terminated name and a sized local buffer.
+    let mut reply: Reply = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        libc::getattrlist(
+            name.as_ptr(),
+            (&raw mut attrs).cast(),
+            (&raw mut reply).cast(),
+            size_of::<Reply>(),
+            libc::FSOPT_REPORT_FULLSIZE,
+        )
+    };
+    let len = reply.path.attr_length as usize;
+    status == 0
+        && (reply.size as usize) <= size_of::<Reply>()
+        && reply.path.attr_dataoffset as usize == size_of::<libc::attrreference_t>()
+        && (reply.size as usize) >= std::mem::offset_of!(Reply, bytes) + len
+        && reply.bytes.get(..len) == Some(name.as_bytes_with_nul())
+}
+
 /// The canonical form of a mount's host path. A path that was already
 /// canonical stays so and is resolved once per process; one through a
 /// symlink is resolved again each time, so a retargeted alias is seen.
@@ -2858,7 +2919,11 @@ fn canonical_host(path: &Path) -> Option<PathBuf> {
     if CANONICAL.lock().unwrap().contains(path.as_os_str()) {
         return Some(path.to_path_buf());
     }
-    let canonical = path.canonicalize().ok()?;
+    let canonical = if host_path_is_canonical(path) {
+        path.to_path_buf()
+    } else {
+        path.canonicalize().ok()?
+    };
     if canonical == path {
         CANONICAL
             .lock()
@@ -3260,12 +3325,15 @@ fn resolve_inner(
     // A checked walk relative to a directory fd starts where that
     // directory's path, by host names, leaves it: it is walked once.
     let mut done = Walk::root();
-    fn parts(path: &[u8]) -> impl Iterator<Item = &[u8]> {
-        path.split(|&b| b == b'/')
-            .rev()
-            .filter(|part| !part.is_empty())
+    done.guest.reserve(path.len());
+    let mut host = PathBuf::with_capacity(root().as_os_str().len() + path.len() + 2);
+    fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
+        path.split(|&b| b == b'/').filter(|part| !part.is_empty())
     }
-    let mut pending: Vec<_> = parts(path).map(Cow::Borrowed).collect();
+    // Consume the caller's components in place. Only directory bases and
+    // symlink expansions need a stack ahead of the remaining input.
+    let mut input = parts(path).peekable();
+    let mut pending = Vec::new();
     let base;
     if path[0] != b'/' {
         let (dir, host_names) = if dirfd == LINUX_AT_FDCWD {
@@ -3283,7 +3351,7 @@ fn resolve_inner(
             }
         } else {
             base = if host_names { visible(dir)? } else { dir };
-            pending.extend(parts(base.as_bytes()).map(Cow::Borrowed));
+            pending.extend(parts(base.as_bytes()).rev().map(Cow::Borrowed));
         }
     }
     let mut links = 0;
@@ -3291,12 +3359,12 @@ fn resolve_inner(
     // The host lstat of the walk's last component, where one was taken;
     // for a checked walk's start, its directory's (on the image, kept).
     let mut known = if relative_base {
-        let (host, area) = lookup(done.host_path());
+        let area = lookup_into(done.host_path(), &mut host);
         link_target(&host, area).1
     } else {
         None
     };
-    while let Some(c) = pending.pop() {
+    while let Some(c) = pending.pop().or_else(|| input.next().map(Cow::Borrowed)) {
         // The checks stat the directory by its host names.
         check(done.host_path(), known.as_ref())?;
         match c.as_ref() {
@@ -3310,7 +3378,7 @@ fn resolve_inner(
             _ => {}
         }
         let directory = known.take();
-        let is_last = pending.is_empty();
+        let is_last = pending.is_empty() && input.peek().is_none();
         done.push(&c, locking, new && is_last, directory.as_ref())?;
         if is_last && !follow_last {
             break;
@@ -3344,21 +3412,11 @@ fn resolve_inner(
             if target.first() == Some(&b'/') {
                 done.clear();
             }
-            pending.extend(parts(&target).map(|part| Cow::Owned(part.to_vec())));
+            pending.extend(parts(&target).rev().map(|part| Cow::Owned(part.to_vec())));
             continue;
         }
         fuse_walk = None;
-        let (host, area) = lookup(done.host_path());
-        // A symlink off the data filesystem or below an encrypted directory
-        // whose key is present is not locked ([`dir_lock`]).
-        let link = (locking
-            && !done
-                .unlocked
-                .as_ref()
-                .is_some_and(|root| host.starts_with(root))
-            && !crate::sys::fscrypt::off_data(&host, area)?)
-        .then(|| host_cstring(host.clone()))
-        .transpose()?;
+        let area = lookup_into(done.host_path(), &mut host);
         let (target, stat) = link_target(&host, area);
         let Some(mut target) = target else {
             if is_last {
@@ -3372,7 +3430,16 @@ fn resolve_inner(
             known = stat;
             continue;
         };
-        if let Some(link) = link {
+        // A symlink off the data filesystem or below an encrypted directory
+        // whose key is present is not locked ([`dir_lock`]).
+        if locking
+            && !done
+                .unlocked
+                .as_ref()
+                .is_some_and(|root| host.starts_with(root))
+            && !crate::sys::fscrypt::off_data(&host, area)?
+        {
+            let link = host_cstring(host.clone())?;
             let bytes =
                 crate::sys::fscrypt::link_target(&link, target.into_os_string().into_vec())?;
             target = PathBuf::from(OsStr::from_bytes(&bytes));
@@ -3386,9 +3453,9 @@ fn resolve_inner(
         if t.first() == Some(&b'/') {
             done.clear();
         }
-        pending.extend(parts(t).map(|part| Cow::Owned(part.to_vec())));
+        pending.extend(parts(t).rev().map(|part| Cow::Owned(part.to_vec())));
     }
-    let (host, area) = lookup(done.host_path());
+    let area = lookup_into(done.host_path(), &mut host);
     done.finish(host, area)
 }
 

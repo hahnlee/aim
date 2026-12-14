@@ -28,13 +28,9 @@ static HELD: AtomicBool = AtomicBool::new(false);
 struct Held {
     fd: i32,
     offset: i64,
-    image: Option<ImageFile>,
-}
-
-#[derive(Clone, Copy)]
-struct ImageFile {
-    inode: u64,
-    size: i64,
+    image_size: Option<usize>,
+    mapping: Option<Mapping>,
+    last_end: i64,
 }
 
 static OFFSETS: Mutex<Vec<Held>> = Mutex::new(Vec::new());
@@ -137,7 +133,7 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
     let mut offsets = OFFSETS.lock().unwrap();
     let position = offsets.iter().position(|entry| entry.fd == fd);
     let (current, image) = match position {
-        Some(i) => (offsets[i].offset, offsets[i].image),
+        Some(i) => (offsets[i].offset, offsets[i].image_size),
         None => match unshared_offset(fd) {
             Some(current) => current,
             None => {
@@ -157,7 +153,9 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
         offsets.push(Held {
             fd,
             offset: target,
-            image,
+            image_size: image,
+            mapping: None,
+            last_end: 0,
         });
         HELD.store(true, Ordering::Relaxed);
     }
@@ -177,6 +175,46 @@ fn host_seek(offsets: &mut Vec<Held>, fd: i32, current: i64, offset: i64, whence
     }
 }
 
+/// Like `seek_held`, a cache hit uses no host descriptor. Prepare guest
+/// memory outside the offset lock, then use only the current entry. Misses
+/// and faults before the first byte go through the usual pinned read.
+pub fn read_cached(fd: i32, address: u64, len: usize) -> Option<i64> {
+    if !(1..=BLOCK).contains(&len) || !held() {
+        return None;
+    }
+    super::fdtab::require_guest_visible(fd).ok()?;
+    {
+        let offsets = OFFSETS.lock().unwrap();
+        offsets
+            .iter()
+            .find(|entry| entry.fd == fd)?
+            .mapping
+            .as_ref()?;
+    }
+    // Only this thread can move the held offset. Commit each page
+    // separately so a fault in the next page leaves a short read.
+    const PAGE: u64 = super::mem::PAGE;
+    const { assert!(BLOCK as u64 <= PAGE) };
+    let first = (PAGE - address % PAGE) as usize;
+    if len <= first {
+        return read_page(fd, address, len);
+    }
+    let n = read_page(fd, address, first)?;
+    if n < first as i64 {
+        return Some(n);
+    }
+    Some(n + read_page(fd, address + first as u64, len - first).unwrap_or(0))
+}
+
+fn read_page(fd: i32, address: u64, len: usize) -> Option<i64> {
+    super::user_memory::prepare_file_write(address, len, false).ok()?;
+    let mut offsets = OFFSETS.lock().unwrap();
+    let entry = offsets.iter_mut().find(|entry| entry.fd == fd)?;
+    let n = entry.mapping.as_ref()?.copy(entry.offset, address, len)?;
+    entry.offset += n;
+    Some(n)
+}
+
 /// `read` or `readv` of `fd` at its held offset; None when the layer holds
 /// none for it.
 pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
@@ -186,12 +224,22 @@ pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     let mut offsets = OFFSETS.lock().unwrap();
     let entry = offsets.iter_mut().find(|entry| entry.fd == fd)?;
     let offset = &mut entry.offset;
-    if let ([one], Some(image)) = (iov, entry.image)
+    if let [one] = iov
         && one.iov_len == BLOCK
-        && let Some(n) = image_read(fd, image, *offset, one.iov_base as u64)
     {
-        *offset += n.max(0);
-        return Some(n);
+        // Do not pay for a mapping on sequential reads. Try once when
+        // stdio seeks back into a range it has already passed.
+        if *offset < entry.last_end
+            && let Some(size) = entry.image_size.take()
+        {
+            entry.mapping = Mapping::new(fd, size);
+        }
+        if let Some(mapping) = &entry.mapping
+            && let Some(n) = mapping.copy(*offset, one.iov_base as u64, BLOCK)
+        {
+            *offset += n;
+            return Some(n);
+        }
     }
     // SAFETY: guest buffers, as the host read would take them.
     let n = unsafe {
@@ -204,62 +252,72 @@ pub fn read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
         return Some(-(crate::errno::last() as i64));
     }
     *offset += n as i64;
+    entry.last_end = *offset;
     Some(n as i64)
 }
 
-// Stdio can seek back to an arbitrary byte, including EOF. Retain a
-// bounded number of such reads only on the immutable root device. The
-// inode, not the transient descriptor, identifies the content.
+// Let Darwin page in unaligned stdio reads from small immutable files.
+// The mapping belongs to the held description and dies with it.
 const BLOCK: usize = 4096;
-struct Block {
-    inode: u64,
-    offset: i64,
-    bytes: Box<[u8; BLOCK]>,
-    len: usize,
+struct Mapping {
+    base: usize,
+    size: usize,
 }
-fn image_read(fd: i32, image: ImageFile, offset: i64, address: u64) -> Option<i64> {
-    use std::collections::VecDeque;
-    static CACHE: Mutex<VecDeque<Block>> = Mutex::new(VecDeque::new());
-    let mut cache = CACHE.lock().unwrap();
-    let block = if let Some(b) = cache
-        .iter()
-        .find(|b| b.inode == image.inode && b.offset == offset)
-    {
-        b
-    } else {
-        let mut bytes = if cache.len() == 8 {
-            cache.pop_front()?.bytes
-        } else {
-            Box::new([0; BLOCK])
+
+impl Mapping {
+    fn new(fd: i32, size: usize) -> Option<Self> {
+        if !(1..=1024 * 1024).contains(&size) {
+            return None;
+        }
+        // SAFETY: Darwin chooses the address. The pinned descriptor refers
+        // to an immutable regular file on the read-only image.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
         };
-        // SAFETY: the pinned regular file and owned buffer outlive pread.
-        let n = unsafe { libc::pread(fd, bytes.as_mut_ptr().cast(), BLOCK, offset) };
-        if n < 0 {
-            return Some(-(crate::errno::last() as i64));
+        if ptr == libc::MAP_FAILED {
+            return None;
         }
-        // A short transfer before EOF can be transient.
-        if n < BLOCK as isize && offset < image.size - n as i64 {
-            super::user_memory::write_exact(address, &bytes[..n as usize]).ok()?;
-            return Some(n as i64);
-        }
-        cache.push_back(Block {
-            inode: image.inode,
-            offset,
-            bytes,
-            len: n as usize,
-        });
-        cache.back()?
-    };
-    // Darwin handles partial transfers when the destination faults.
-    if block.len != 0 {
-        super::user_memory::write_exact(address, &block.bytes[..block.len]).ok()?;
+        Some(Self {
+            base: ptr as usize,
+            size,
+        })
     }
-    Some(block.len as i64)
+
+    fn copy(&self, offset: i64, address: u64, len: usize) -> Option<i64> {
+        let start = usize::try_from(offset).ok()?;
+        let n = len.min(self.size.saturating_sub(start));
+        if n != 0 {
+            // SAFETY: the mapping remains live and immutable under OFFSETS.
+            // Use fault-contained loads so I/O faults fall back to pread.
+            unsafe { super::user_memory::write_mapped(address, (self.base + start) as u64, n) }
+                .ok()?;
+        }
+        Some(n as i64)
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: this is exactly the private region returned by mmap.
+        if unsafe { libc::munmap(self.base as *mut _, self.size) } != 0 {
+            crate::diag!(
+                "[linux-abi] unmapping image read: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 }
 
 /// The host offset of `fd` when no other descriptor refers to its open
 /// description (`PROC_FP_SHARED`: its fileglob has one reference).
-fn unshared_offset(fd: i32) -> Option<(i64, Option<ImageFile>)> {
+fn unshared_offset(fd: i32) -> Option<(i64, Option<usize>)> {
     const PROC_PIDFDVNODEINFO: i32 = 1;
     const PROC_FP_SHARED: u32 = 1;
     // Darwin vnode_fdinfo starts with a proc_fileinfo.
@@ -293,10 +351,8 @@ fn unshared_offset(fd: i32) -> Option<(i64, Option<ImageFile>)> {
         return None;
     }
     let stat = info.vnode.vi_stat;
-    let image = crate::vfs::on_read_only_root(stat.vst_dev as i32).then_some(ImageFile {
-        inode: stat.vst_ino,
-        size: stat.vst_size,
-    });
+    let image =
+        crate::vfs::on_read_only_root(stat.vst_dev as i32).then_some(stat.vst_size as usize);
     Some((info.offset, image))
 }
 
@@ -304,7 +360,50 @@ fn unshared_offset(fd: i32) -> Option<(i64, Option<ImageFile>)> {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::MetadataExt;
+
+    fn check_page_boundary(fd: i32, content: &[u8]) {
+        let page = super::super::mem::PAGE as usize;
+        // SAFETY: this test owns both pages and reads only the writable prefix
+        // while the second page is protected.
+        unsafe {
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let second = base.add(page);
+            let addr = second.sub(13) as u64;
+            assert_eq!(seek_held(fd, 3, libc::SEEK_SET), Some(3));
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(BLOCK as i64));
+            assert_eq!(
+                std::slice::from_raw_parts(addr as *const u8, BLOCK),
+                &content[3..3 + BLOCK]
+            );
+            assert_eq!(
+                seek_held(fd, BLOCK as i64, libc::SEEK_SET),
+                Some(BLOCK as i64)
+            );
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(9));
+            for prot in [libc::PROT_READ, libc::PROT_NONE] {
+                assert_eq!(libc::mprotect(second, page, prot), 0);
+                std::ptr::write_bytes(addr as *mut u8, 0, 13);
+                assert_eq!(seek_held(fd, 3, libc::SEEK_SET), Some(3));
+                assert_eq!(read_cached(fd, addr, BLOCK), Some(13));
+                assert_eq!(
+                    std::slice::from_raw_parts(addr as *const u8, 13),
+                    &content[3..16]
+                );
+                assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(16));
+                assert_eq!(read_cached(fd, second as u64, BLOCK), None);
+                assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(16));
+            }
+            assert_eq!(libc::munmap(base, page * 2), 0);
+        }
+    }
 
     #[test]
     fn image_reads_distinguish_inodes_and_handle_short_reads_and_faults() {
@@ -318,26 +417,67 @@ mod tests {
         let addr = buf.as_mut_ptr() as u64;
         for byte in [1u8, 2] {
             let path = root.join(byte.to_string());
-            std::fs::write(&path, [byte; BLOCK + 9]).unwrap();
+            let mut content = [byte; BLOCK + 9];
+            content[3] = byte + 1;
+            std::fs::write(&path, content).unwrap();
             let file = std::fs::File::open(path).unwrap();
             let fd = file.as_raw_fd();
             let meta = file.metadata().unwrap();
             assert!(unshared_offset(fd).unwrap().1.is_none());
-            let image = ImageFile {
-                inode: meta.ino(),
-                size: meta.len() as i64,
-            };
-            for _ in 0..2 {
+            super::super::fd_visibility::publish(fd, false).unwrap();
+            OFFSETS.lock().unwrap().push(Held {
+                fd,
+                offset: 3,
+                image_size: Some(meta.len() as usize),
+                mapping: None,
+                last_end: 0,
+            });
+            HELD.store(true, Ordering::Relaxed);
+            let iov = [libc::iovec {
+                iov_base: addr as *mut _,
+                iov_len: BLOCK,
+            }];
+            assert!(Mapping::new(fd, 0).is_none());
+            assert!(Mapping::new(fd, 1024 * 1024 + 1).is_none());
+            assert!(Mapping::new(-1, BLOCK).is_none());
+            for pass in 0..2 {
+                assert_eq!(read_cached(fd, addr, BLOCK), None);
                 buf.fill(0);
-                assert_eq!(image_read(fd, image, 3, addr), Some(BLOCK as i64));
-                assert_eq!(buf, [byte; BLOCK]);
-                buf.fill(0);
-                assert_eq!(image_read(fd, image, BLOCK as i64, addr), Some(9));
-                assert_eq!(&buf[..9], &[byte; 9]);
-                assert_eq!(buf[9], 0);
-                assert_eq!(image_read(fd, image, image.size, addr), Some(0));
-                assert_eq!(image_read(fd, image, 3, 1), None);
+                assert_eq!(read(fd, &iov), Some(BLOCK as i64));
+                assert_eq!(buf, content[3..3 + BLOCK]);
+                if pass == 0 {
+                    assert_eq!(read(fd, &iov), Some(6));
+                    assert_eq!(read_cached(fd, addr, BLOCK), None);
+                }
+                assert_eq!(seek_held(fd, 3, libc::SEEK_SET), Some(3));
             }
+            check_page_boundary(fd, &content);
+            assert_eq!(
+                seek_held(fd, BLOCK as i64, libc::SEEK_SET),
+                Some(BLOCK as i64)
+            );
+            buf.fill(0);
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(9));
+            assert_eq!(&buf[..9], &[byte; 9]);
+            assert_eq!(buf[9], 0);
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(0));
+            assert_eq!(seek_held(fd, 3, libc::SEEK_SET), Some(3));
+            assert_eq!(read_cached(fd, 1, BLOCK), None);
+            assert_eq!(read_cached(fd, addr, BLOCK + 1), None);
+            assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(3));
+            buf.fill(0);
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(BLOCK as i64));
+            assert_eq!(buf, content[3..3 + BLOCK]);
+            assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(3 + BLOCK as i64));
+            assert_eq!(read_cached(fd, addr, 2), Some(2));
+            assert_eq!(&buf[..2], &[byte; 2]);
+            super::super::fdtab::withdraw_guest(fd).unwrap();
+            assert_eq!(
+                std::io::Seek::stream_position(&mut &file).unwrap(),
+                5 + BLOCK as u64
+            );
+            assert_eq!(read_cached(fd, addr, BLOCK), None);
+            assert!(!held());
         }
         std::fs::remove_dir_all(root).unwrap();
     }

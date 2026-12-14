@@ -161,7 +161,7 @@ impl Process {
         tid: i32,
         cmd: u32,
         arg: &mut [u8],
-        resume: Resume,
+        resume: impl FnOnce() -> Resume,
     ) -> Option<Result<(), Errno>> {
         let mut guest = Guest { files: &self.files };
         self.driver

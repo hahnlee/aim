@@ -603,7 +603,7 @@ fn image_stat_preserves_guest_open_permissions() {
     // The fixture is backed by writable storage. Exercise both paths
     // with the same host stat and guest metadata.
     for known in [None, Some(&stat)] {
-        let check = |flags, id| open_permissions(&r, flags, false, id, known);
+        let check = |flags, id| open_permissions(&r, flags, id, known);
         assert_eq!(check(0, &owner), Ok(()));
         assert_eq!(check(0, &outsider), Err(errno::EACCES));
         assert_eq!(check(O_DIRECTORY, &outsider), Err(errno::ENOTDIR));
@@ -692,6 +692,14 @@ fn guest_dac_enforces_search_file_access_and_create_flags() {
     let created = format!("{base}/owner/new");
     closed(open(&created, O_CREAT | O_EXCL | 2, 0, &owner));
     assert_eq!(open(&created, 0, 0, &owner), -13);
+    // An existing O_CREAT target must pass its own permissions even when
+    // the caller may create in the directory. Recheck after a mode change.
+    assert_eq!(open(&created, O_CREAT | 1, 0o600, &owner), -13);
+    record(&created, 10101, 10101, 0o600);
+    closed(open(&created, O_CREAT | 1, 0, &owner));
+    record(&created, 10101, 10101, 0o400);
+    assert_eq!(open(&created, O_CREAT | 1 | O_TRUNC, 0o600, &owner), -13);
+    closed(open(&created, O_CREAT, 0, &owner));
     let mut group = outsider.clone();
     group.groups.push(10222);
     closed(open(&format!("{base}/owner/group"), 0, 0, &group));

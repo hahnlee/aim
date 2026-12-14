@@ -21,6 +21,7 @@
 //! android-image-extract writes), then root:root with the host permission
 //! bits. Without a path map nothing is recorded.
 
+use super::cred::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io::Write;
@@ -998,7 +999,6 @@ pub fn created(
         return Ok(());
     }
     let guest = guest();
-    let (uid, mut gid) = ids(FS);
     let parent_name = guest
         .rsplit_once('/')
         .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
@@ -1013,7 +1013,19 @@ pub fn created(
         || parent.guest.clone(),
         &mut parent_stat,
     );
-    super::fscrypt::inherit(Host::Path(&parent.host), parent_stat.st_dev, host)?;
+    created_in(host, guest, mode, &parent.host, &parent_stat)
+}
+
+/// Record a new inode using the directory checked for creation.
+pub(super) fn created_in(
+    host: Host,
+    guest: String,
+    mode: Option<u32>,
+    parent: &CStr,
+    parent_stat: &libc::stat,
+) -> Result<(), crate::errno::Errno> {
+    let (uid, mut gid) = ids(FS);
+    super::fscrypt::inherit(Host::Path(parent), parent_stat.st_dev, host)?;
     let mut mode = mode;
     if parent_stat.st_mode & libc::S_ISGID != 0 {
         gid = parent_stat.st_gid;
@@ -1050,16 +1062,22 @@ pub fn permits(st: &libc::stat, want: u32, id: &super::cred::Identity, kind: usi
     if bits & want == want {
         return true;
     }
-    let capabilities = if kind == REAL {
-        if uid == 0 { id.cap_perm } else { 0 }
-    } else {
-        id.cap_eff
-    };
+    let capabilities = dac_capabilities(id, kind);
     let directory = mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32;
-    if capabilities & (1 << 1) != 0 && (want & 1 == 0 || directory || mode & 0o111 != 0) {
+    if capabilities & (1 << CAP_DAC_OVERRIDE) != 0
+        && (want & 1 == 0 || directory || mode & 0o111 != 0)
+    {
         return true;
     }
-    capabilities & (1 << 2) != 0 && want & 2 == 0 && (want & 1 == 0 || directory)
+    capabilities & (1 << CAP_DAC_READ_SEARCH) != 0 && want & 2 == 0 && (want & 1 == 0 || directory)
+}
+
+fn dac_capabilities(id: &super::cred::Identity, kind: usize) -> u64 {
+    if kind == REAL {
+        if id.uid[REAL] == 0 { id.cap_perm } else { 0 }
+    } else {
+        id.cap_eff
+    }
 }
 
 /// A resolved prefix has no remaining symlinks. Do not recurse through stat_at.
@@ -1067,18 +1085,15 @@ pub(super) fn path_stat(guest: &str) -> Result<libc::stat, crate::errno::Errno> 
     if let Some(route) = vfs::fuse_route(guest) {
         return super::fuse_client::stat(&route, None, None);
     }
-    non_fuse_stat(guest, None)
+    super::procfs::stat(guest, true).unwrap_or_else(|| host_path_stat(guest, None))
 }
 
 /// [`path_stat`], given the host stat of `guest`'s host path where the
 /// caller has one (a walk's lstat of a component that is no symlink).
-fn non_fuse_stat(
+fn host_path_stat(
     guest: &str,
     known: Option<&libc::stat>,
 ) -> Result<libc::stat, crate::errno::Errno> {
-    if let Some(stat) = super::procfs::stat(guest, true) {
-        return stat;
-    }
     // The walk already checked this directory's inode and ctime. On a
     // cache hit only the guest mode table may still need a fresh lookup.
     if let Some(mut stat) = known.copied()
@@ -1128,7 +1143,21 @@ pub(super) fn search(
     kind: usize,
     known: Option<&libc::stat>,
 ) -> Result<(), crate::errno::Errno> {
-    search_with(guest, id, kind, || non_fuse_stat(guest, known))
+    search_with(guest, id, kind, || {
+        if let Some(stat) = super::procfs::stat_known(guest, true, known) {
+            return stat;
+        }
+        // Either capability permits directory search regardless of owner
+        // and mode. The walk already established the inode type.
+        const SEARCH: u64 = (1 << CAP_DAC_OVERRIDE) | (1 << CAP_DAC_READ_SEARCH);
+        if let Some(st) = known
+            && st.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && dac_capabilities(id, kind) & SEARCH != 0
+        {
+            return Ok(*st);
+        }
+        host_path_stat(guest, known)
+    })
 }
 
 /// [`search`] of a resolved directory, stat'ed by its host path: a locked
@@ -1391,6 +1420,49 @@ mod tests {
         assert_eq!(cached & 0o7777, 0o6777);
         std::fs::remove_file(alias).unwrap();
         std::fs::remove_file(first).unwrap();
+    }
+
+    #[test]
+    fn directory_search_uses_the_selected_credentials_and_still_checks_type() {
+        let (_guard, root) = vfs::test_view();
+        let guest = "/data/privileged-search";
+        std::fs::create_dir(root.join("data/privileged-search")).unwrap();
+        table_record_key(
+            guest,
+            Attr {
+                mode: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let host =
+            std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
+        let mut stat = host_stat(Host::Path(&host)).unwrap();
+        let mut id = super::super::cred::Identity {
+            uid: [10101; 4],
+            gid: [10101; 4],
+            ..Default::default()
+        };
+        for cap in [1 << CAP_DAC_OVERRIDE, 1 << CAP_DAC_READ_SEARCH] {
+            id.cap_eff = cap;
+            assert_eq!(search(guest, &id, FS, Some(&stat)), Ok(()));
+        }
+        assert_eq!(
+            search(guest, &id, REAL, Some(&stat)),
+            Err(crate::errno::EACCES)
+        );
+        id.cap_eff = 0;
+        assert_eq!(
+            search(guest, &id, FS, Some(&stat)),
+            Err(crate::errno::EACCES)
+        );
+        id.uid[REAL] = 0;
+        assert_eq!(search(guest, &id, REAL, Some(&stat)), Ok(()));
+        stat.st_mode = libc::S_IFREG;
+        assert_eq!(
+            search(guest, &id, REAL, Some(&stat)),
+            Err(crate::errno::ENOTDIR)
+        );
     }
 
     #[test]

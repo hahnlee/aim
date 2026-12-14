@@ -18,8 +18,12 @@ impl State {
             return 0;
         };
         p.waiting_threads.retain(|t| *t != tid);
-        thread.wait.notify_all();
-        self.resumes.extend(thread.parked);
+        if let Some(wait) = thread.wait {
+            wait.notify_all();
+        }
+        if let Some(resume) = thread.parked {
+            self.queue_resume(resume);
+        }
 
         let mut active = 0;
         let mut send_reply = None;

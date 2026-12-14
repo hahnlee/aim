@@ -287,6 +287,7 @@ impl State {
             Some(original) => s.identify_reply(original),
             None => s.identify(target_node),
         });
+        let mut records = Vec::new();
         let copied = self.copy_transaction(
             proc,
             tid,
@@ -299,7 +300,13 @@ impl State {
             *in_reply_to_out,
             identify,
             guest,
+            &mut records,
         );
+        // A later object can fail. Publish the translated prefix before
+        // abort_transaction frees the buffer and drops its references.
+        if !records.is_empty() {
+            self.buffer_mut(target_proc, buffer_offset).unwrap().objects = records;
+        }
         let shadowed = match copied {
             Ok(shadowed) => shadowed,
             Err(failure) => {
@@ -499,12 +506,6 @@ impl State {
             .get_mut(&offset)
     }
 
-    fn record(&mut self, proc: ProcId, offset: usize, record: BufferRecord) {
-        if let Some(b) = self.buffer_mut(proc, offset) {
-            b.objects.push(record);
-        }
-    }
-
     /// Build the target buffer: data, offsets, scatter-gather payloads and
     /// the security context, with every object translated, then write it
     /// into the target's mapping in one copy. With `identify`, also the
@@ -524,6 +525,7 @@ impl State {
         in_reply_to: Option<TxnId>,
         identify: Option<fn(&File) -> Option<FileId>>,
         guest: &mut dyn GuestProcess,
+        records: &mut Vec<BufferRecord>,
     ) -> Result<Option<(ShadowParcel, Vec<NodeId>)>, Failure> {
         let data_size = tr.data_size as usize;
         let offsets_size = tr.offsets_size as usize;
@@ -537,6 +539,20 @@ impl State {
                 alloc.user_address(buffer_offset),
             )
         };
+        // A full buffer of plain data needs no translation or zero padding.
+        if data_size == buffer_size
+            && identify.is_none()
+            && secctx.is_none()
+            && let Some(data) = guest.gathered_bytes(tr.buffer, data_size)
+            && data.len() == data_size
+        {
+            self.procs[&target_proc]
+                .receive
+                .as_ref()
+                .unwrap()
+                .write(buffer_offset, data);
+            return Ok(None);
+        }
         let off_start = align8(data_size as u64).unwrap() as usize;
         let sg_start = align8((off_start + offsets_size) as u64).unwrap() as usize;
         let sg_end = sg_start + extra_buffers_size as usize;
@@ -610,11 +626,7 @@ impl State {
                     let desc = self
                         .inc_ref_for_node(target_proc, node, strong, Some((proc, tid)))
                         .map_err(|e| fail(BR_FAILED_REPLY, e))?;
-                    self.record(
-                        target_proc,
-                        buffer_offset,
-                        BufferRecord::Handle { desc, strong },
-                    );
+                    records.push(BufferRecord::Handle { desc, strong });
                     fp.kind = if strong {
                         BINDER_TYPE_HANDLE
                     } else {
@@ -646,20 +658,12 @@ impl State {
                         fp.cookie = n.cookie;
                         self.inc_node(node, strong, false, None)
                             .map_err(|e| fail(BR_FAILED_REPLY, e))?;
-                        self.record(
-                            target_proc,
-                            buffer_offset,
-                            BufferRecord::Binder { node, strong },
-                        );
+                        records.push(BufferRecord::Binder { node, strong });
                     } else {
                         let desc = self
                             .inc_ref_for_node(target_proc, node, strong, None)
                             .map_err(|e| fail(BR_FAILED_REPLY, e))?;
-                        self.record(
-                            target_proc,
-                            buffer_offset,
-                            BufferRecord::Handle { desc, strong },
-                        );
+                        records.push(BufferRecord::Handle { desc, strong });
                         fp.binder = desc as u64;
                         fp.cookie = 0;
                     }
@@ -798,7 +802,7 @@ impl State {
             }
         }
 
-        let memory = self.procs[&target_proc].receive.clone().unwrap();
+        let memory = self.procs[&target_proc].receive.as_ref().unwrap();
         memory.write(buffer_offset, &image);
         self.txns.get_mut(&id).unwrap().fd_fixups = fixups;
         Ok(shadow)

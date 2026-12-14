@@ -51,6 +51,11 @@ pub struct Credentials {
 pub trait GuestProcess {
     /// `copy_from_user`: fails with `EFAULT` for an unmapped range.
     fn copy_from_user(&mut self, address: u64, out: &mut [u8]) -> Result<(), Errno>;
+    /// An immutable snapshot of exactly this range, if already gathered
+    /// by the transport. Live guest memory must use `copy_from_user`.
+    fn gathered_bytes(&self, _address: u64, _len: usize) -> Option<&[u8]> {
+        None
+    }
     /// `copy_to_user`.
     fn copy_to_user(&mut self, address: u64, data: &[u8]) -> Result<(), Errno>;
     /// A hosted caller can move the read buffer directly into its reply.

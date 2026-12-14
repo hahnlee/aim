@@ -14,6 +14,8 @@ use std::{
 };
 #[path = "socket_scm_pipe_token.rs"]
 mod pipe_token;
+#[path = "socket_scm_status.rs"]
+pub(crate) mod status;
 pub const CLASS: u32 = 5;
 struct Entry {
     reader: pipe_token::Reader,
@@ -50,6 +52,7 @@ fn create_native(backing: OwnedFd, receipt: Receipt) -> io::Result<NativeReply> 
     if registry.contains_key(&identity) {
         return Err(error(libc::EPROTO));
     }
+    status::active();
     registry.insert(
         identity,
         Entry {
@@ -125,7 +128,7 @@ fn drain_native() -> io::Result<NativeReply> {
         _registry: registry,
     })
 }
-/// Mach discovery carries address/authentication bytes only; actual socket
+/// Mach discovery may include a read-only registry view. Actual socket
 /// descriptors travel exclusively through the authenticated Unix channel.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
@@ -783,9 +786,15 @@ fn prune(registry: &mut HashMap<(u64, u64), Entry>) -> io::Result<()> {
         }
     }
     for key in dead {
-        registry.remove(&key);
+        retire(registry, key);
     }
     Ok(())
+}
+fn retire(registry: &mut HashMap<(u64, u64), Entry>, key: (u64, u64)) {
+    registry.remove(&key);
+    if registry.is_empty() {
+        status::empty();
+    }
 }
 fn token_event(fd: i32, tag: usize, eof: bool) -> io::Result<()> {
     let mut registry = REGISTRY.lock().unwrap();
@@ -798,7 +807,7 @@ fn token_event(fd: i32, tag: usize, eof: bool) -> io::Result<()> {
             if !eof {
                 return Err(error(libc::EPROTO));
             }
-            registry.remove(&key);
+            retire(&mut registry, key);
         }
     }
     Ok(())

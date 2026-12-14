@@ -225,14 +225,17 @@ pub fn mmap(a: [u64; 6]) -> i64 {
         stack: a[3] & MAP_GROWSDOWN != 0,
     };
     if len != 0 {
-        let (limits, heap) = (super::cred::memory_limits(), brk_heap());
-        let replaced = if a[3] & MAP_FIXED != 0 {
-            a[0]
-        } else {
-            u64::MAX
-        };
-        if !vm_account::with(|s| s.may_map(limits, heap, replaced, len, kind)) {
-            return -(ENOMEM as i64);
+        let limits = super::cred::memory_limits();
+        if limits.address_space != u64::MAX || (kind.data() && limits.data.0 != u64::MAX) {
+            let heap = brk_heap();
+            let replaced = if a[3] & MAP_FIXED != 0 {
+                a[0]
+            } else {
+                u64::MAX
+            };
+            if !vm_account::with(|s| s.may_map(limits, heap, replaced, len, kind)) {
+                return -(ENOMEM as i64);
+            }
         }
     }
     mmap_guest(a, |lo| {
@@ -259,7 +262,12 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
     }
     use std::os::fd::AsRawFd;
     let guest_fd = a[4] as i32;
-    let held = match super::fdtab::pin_guest(guest_fd) {
+    let pin = if a[3] & MAP_TYPE == MAP_PRIVATE {
+        super::fdtab::pin_private_mapping(guest_fd)
+    } else {
+        super::fdtab::pin_guest(guest_fd)
+    };
+    let held = match pin {
         Ok(held) => held,
         Err(error) => return -(error as i64),
     };
@@ -556,16 +564,23 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
         }
         return r;
     }
-    if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
+    // The pinned backing file is the same for both device checks and
+    // the private mapping decision. Query it once per mmap.
+    let file = if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
         super::procfs::on_mmap(fd);
-    }
-    if flags & MAP_ANONYMOUS == 0
-        && fd >= 0
-        && let Some(e) = super::ashmem::before_mmap(fd, len, prot)
-            .or_else(|| super::dma_heap::before_mmap(fd, len, off))
-    {
-        return e;
-    }
+        let st = match super::attrs::host_stat(super::attrs::Host::Fd(fd)) {
+            Ok(st) => st,
+            Err(error) => return -(error as i64),
+        };
+        if let Some(e) = super::ashmem::before_mmap(fd, &st, len, prot)
+            .or_else(|| super::dma_heap::before_mmap(&st, len, off))
+        {
+            return e;
+        }
+        Some(st)
+    } else {
+        None
+    };
     let len = page_up(len);
     let mut addr = addr;
     let mut fixed = flags & MAP_FIXED != 0;
@@ -670,9 +685,11 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
                 Ok(b) => b,
                 Err(e) => return e,
             };
-            crate::diag::register_fd_module(b, len, fd, off);
+            if let Some(st) = &file {
+                crate::diag::register_fd_module(b, len, fd, off, st);
+            }
             (b, Finish::Protect)
-        } else if !anon && !exec && maps_file(fd) {
+        } else if !exec && file.as_ref().is_some_and(maps_file) {
             // The file itself, copy-on-write.
             noted = true;
             match host_mmap(
@@ -714,7 +731,9 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
                     return e;
                 }
                 if exec {
-                    crate::diag::register_fd_module(b, len, fd, off);
+                    if let Some(st) = &file {
+                        crate::diag::register_fd_module(b, len, fd, off, st);
+                    }
                     let source = source.unwrap_or_else(|| xrt::exec_source(fd, off));
                     if let Err(error) = rewrite_file_copy(b, len, fd, off, &source) {
                         window::unmap(b, len);
@@ -768,8 +787,8 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     }
     copies::forget(base, base + len);
     super::fuse_cache::forget(base, len);
-    if noted {
-        note_file_copy(base, len, fd, off);
+    if noted && let Some(st) = &file {
+        note_file_copy(base, len, fd, off, st);
     }
     base as i64
 }
@@ -801,21 +820,11 @@ pub fn exec_reset() -> Result<(), crate::errno::Errno> {
 
 /// Record that `[base, base+len)` maps (or holds a copy of) `fd` from
 /// `off`.
-fn note_file_copy(base: u64, len: u64, fd: i32, off: u64) {
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes; fstat into a local
-    // buffer.
-    let st = unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        if libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) < 0 || libc::fstat(fd, &mut st) < 0 {
-            return;
-        }
-        st
-    };
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    let host = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..n]));
-    let guest = super::procfs::fd_guest_path(fd).unwrap_or_default();
-    let id = (st.st_dev as u32 as u64, st.st_ino);
+fn note_file_copy(base: u64, len: u64, fd: i32, off: u64, st: &libc::stat) {
+    let Some(host) = xrt::fd_path(fd) else { return };
+    let key = crate::cache::FileStat::from_libc(st);
+    let guest = super::procfs::fd_guest_path_known(fd, Some((&key, &host))).unwrap_or_default();
+    let id = (key.dev, key.ino);
     copies::note_file(base, len, &host, &guest, off, id);
 }
 
@@ -890,15 +899,11 @@ pub fn run_deferred_unmaps() -> usize {
     })
 }
 
-/// Whether private mappings of `fd` can map the file itself: a regular
+/// Whether private mappings of this inode can map the file itself: a regular
 /// file, but not a memfd whose pages moved to anonymous memory for an
 /// executable view (`memfd`). Copying a 16 MiB memfd cost 1.6 ms (#501).
-fn maps_file(fd: i32) -> bool {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    let regular =
-        unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_mode & libc::S_IFMT == libc::S_IFREG;
-    regular && !super::memfd::converted(&st)
+fn maps_file(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFREG && !super::memfd::converted(st)
 }
 
 /// Whether the region at `addr` maps a file whose pages are never
@@ -943,8 +948,12 @@ pub fn mprotect(a: [u64; 6]) -> i64 {
     // `mprotect_fixup`: a private mapping turning into data must fit
     // RLIMIT_DATA.
     let writable = a[2] & PROT_WRITE != 0;
-    if writable && addr & (PAGE - 1) == 0 {
-        let (limits, heap) = (super::cred::memory_limits(), brk_heap());
+    if writable
+        && addr & (PAGE - 1) == 0
+        && let limits = super::cred::memory_limits()
+        && limits.data.0 != u64::MAX
+    {
+        let heap = brk_heap();
         if !vm_account::with(|s| s.may_protect(limits, heap, addr, addr + len)) {
             return -(ENOMEM as i64);
         }
@@ -967,8 +976,8 @@ fn mprotect_owned(a: [u64; 6]) -> i64 {
     // Check VM_MAYWRITE before executable/JIT replacement can raise the
     // host maximum protection of a read-only shared mapping.
     if prot & PROT_WRITE != 0
-        && vmmap::regions(addr, addr + len)
-            .any(|r| r.shared && r.usage.max_prot & libc::PROT_WRITE as u32 == 0)
+        && vmmap::infos(addr, addr + len)
+            .any(|r| r.shared && r.max_prot & libc::PROT_WRITE as u32 == 0)
     {
         return -(errno::EACCES as i64);
     }
@@ -977,14 +986,9 @@ fn mprotect_owned(a: [u64; 6]) -> i64 {
         if let Err(error) = super::verity_pager::validate_protection(addr, len, host_prot(prot)) {
             return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
         }
-        let mut previous = Vec::new();
-        for region in vmmap::regions(addr, addr + len) {
-            previous.push((
-                region.start.max(addr),
-                region.end.min(addr + len),
-                region.prot,
-            ));
-        }
+        let previous: Vec<_> = vmmap::infos(addr, addr + len)
+            .map(|region| (region.start, region.end, region.prot))
+            .collect();
         let mut cursor = addr;
         for &(lo, hi) in &ranges {
             if cursor < lo {
@@ -1103,7 +1107,7 @@ pub(super) fn remap_shared(dst: u64, src: u64, len: u64) -> Result<(), i64> {
         return Err(-(ENOMEM as i64));
     }
     // mach_vm_remap sets the inheritance given; keep the source's sharing.
-    for r in vmmap::regions(src, src + len) {
+    for r in vmmap::infos(src, src + len) {
         if r.shared {
             inherit_shared(dst + (r.start - src), r.end - r.start);
         }
@@ -1402,8 +1406,8 @@ pub(super) fn allocate(len: u64) -> Result<u64, i64> {
 
 /// Linux MADV_DONTNEED on private memory must read back zeros (anonymous)
 /// or the file's contents (file-backed); Darwin's does not guarantee it.
-/// Replace each private, non-executable piece with fresh memory of the
-/// same protection. Shared mappings keep their contents, as on Linux.
+/// Replace populated private, non-executable pieces with fresh memory of
+/// the same protection. Shared mappings keep their contents, as on Linux.
 fn discard_private(addr: u64, len: u64) -> i64 {
     for r in vmmap::regions(addr, addr + len) {
         let prot = r.prot as i32 & (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
@@ -1435,6 +1439,19 @@ fn discard_private(addr: u64, len: u64) -> i64 {
                 unsafe { libc::close(fd) };
                 m
             }
+            // MADV_ZERO leaves resident pages allocated. Only ask Darwin
+            // to zero an empty, writable private region. The kernel also
+            // checks for submaps and copy-on-write objects. A failed
+            // advisory request falls back to replacing the mapping.
+            None if prot & libc::PROT_WRITE != 0
+                && r.usage.share_mode == vmmap::SM_EMPTY
+                && r.usage.resident == 0
+                && r.usage.swapped_out == 0
+                // SAFETY: the mapped, page-aligned portion of the guest range.
+                && unsafe { libc::madvise(lo as *mut _, n as usize, libc::MADV_ZERO) } == 0 =>
+            {
+                Ok(lo)
+            }
             None => host_mmap(
                 lo,
                 n,
@@ -1458,20 +1475,15 @@ fn discard_private(addr: u64, len: u64) -> i64 {
 
 /// Reload the file contents of copied pages in fresh `[lo, lo+n)`.
 fn refill_copy(lo: u64, n: u64, prot: i32) -> Result<(), i64> {
-    let mut cur = lo;
-    while cur < lo + n {
-        let Some((copy, offset)) = copies::find(cur) else {
-            cur += PAGE;
-            continue;
-        };
-        let end = copy.end.min(lo + n);
+    for (cur, copy) in copies::pieces(lo, lo + n) {
+        let end = copy.end;
         let path = std::ffi::CString::new(copy.host.as_os_str().as_bytes())
             .map_err(|_| -(errno::EINVAL as i64))?;
         let source = super::verified_source::VerifiedSource::open(&path, false)
             .map_err(|error| -(error as i64))?;
         let mut bytes = vec![0; (end - cur) as usize];
         source
-            .read_exact_at(&mut bytes, offset)
+            .read_exact_at(&mut bytes, copy.offset)
             .map_err(|error| -(error as i64))?;
         if prot & libc::PROT_WRITE == 0
             && host_mprotect(cur, end - cur, prot | libc::PROT_WRITE) < 0
@@ -1484,7 +1496,6 @@ fn refill_copy(lo: u64, n: u64, prot: i32) -> Result<(), i64> {
         if prot & libc::PROT_WRITE == 0 && host_mprotect(cur, end - cur, prot) < 0 {
             return Err(-(errno::last() as i64));
         }
-        cur = end;
     }
     Ok(())
 }
@@ -1905,7 +1916,7 @@ pub fn mincore(a: [u64; 6]) -> i64 {
     if addr & (PAGE - 1) != 0 {
         return -(EINVAL as i64);
     }
-    if vmmap::regions(addr, addr + len)
+    if vmmap::infos(addr, addr + len)
         .map(|r| r.end - r.start)
         .sum::<u64>()
         != len
@@ -2385,6 +2396,83 @@ mod tests {
         unsafe {
             libc::munmap(ptr, bytes);
         }
+    }
+
+    #[test]
+    fn discard_keeps_empty_pages_cold_and_releases_written_pages() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::mem::tests::discard_keeps_empty_pages_cold_and_releases_written_pages",
+        ) {
+            return;
+        }
+        let base = host_mmap(
+            0,
+            3 * PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+        .unwrap();
+        let middle = base + PAGE;
+        let discard = || {
+            assert_eq!(madvise([middle, PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
+            let mut resident = 0i8;
+            // SAFETY: the middle page is mapped and the vector holds one byte.
+            assert_eq!(
+                unsafe { libc::mincore(middle as *const _, PAGE as usize, &mut resident) },
+                0
+            );
+            assert_eq!(resident & 1, 0);
+        };
+        discard();
+        discard();
+        // SAFETY: all three pages belong to this test and are writable.
+        unsafe { std::ptr::write_bytes(base as *mut u8, 7, (3 * PAGE) as usize) };
+        discard();
+        // SAFETY: the discard preserves the mapping and its permissions.
+        unsafe {
+            assert_eq!((base as *const u8).read_volatile(), 7);
+            assert_eq!((middle as *const u8).read_volatile(), 0);
+            assert_eq!(((middle + PAGE) as *const u8).read_volatile(), 7);
+            (middle as *mut u8).write_volatile(9);
+            assert_eq!(libc::munmap(base as *mut _, (3 * PAGE) as usize), 0);
+        }
+    }
+
+    #[test]
+    fn discard_restores_clipped_file_copies_and_zeroes_the_gap() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::mem::tests::discard_restores_clipped_file_copies_and_zeroes_the_gap",
+        ) {
+            return;
+        }
+        let (_guard, dir) = crate::vfs::test_view();
+        let path = dir.join("data/pages");
+        let page = PAGE as usize;
+        std::fs::write(&path, [vec![1u8; page], vec![2; page]].concat()).unwrap();
+        let base = host_mmap(
+            0,
+            5 * PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+        .unwrap();
+        // SAFETY: this isolated test owns all five writable pages.
+        unsafe { std::ptr::write_bytes(base as *mut u8, 9, 5 * page) };
+        copies::note(base, 2 * PAGE, &path, "/data/pages", 0);
+        copies::note(base + 3 * PAGE, 2 * PAGE, &path, "/data/pages", 0);
+        assert_eq!(madvise([base + PAGE, 3 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
+        // SAFETY: discard leaves the entire mapping readable.
+        let pages = unsafe { std::slice::from_raw_parts(base as *const u8, 5 * page) };
+        for (bytes, expected) in pages.chunks_exact(page).zip([9, 2, 0, 1, 9]) {
+            assert!(bytes.iter().all(|&b| b == expected));
+        }
+        copies::forget(base, base + 5 * PAGE);
+        // SAFETY: release the test mapping, including the replaced pages.
+        assert_eq!(unsafe { libc::munmap(base as *mut _, 5 * page) }, 0);
     }
 
     #[test]

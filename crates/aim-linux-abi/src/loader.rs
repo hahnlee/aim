@@ -79,16 +79,22 @@ struct Headers {
     align: u64,
 }
 
+// Translated images can place the table in a new segment after the original ELF.
+fn read_phdrs(
+    file: &dyn KernelRead,
+    hdr: &elf::Header,
+) -> Result<Vec<elf::Phdr>, crate::errno::Errno> {
+    let mut table = vec![0; hdr.e_phnum as usize * 56];
+    file.read_exact_at(&mut table, hdr.e_phoff)?;
+    Ok(elf::parse_phdr_table(&table))
+}
+
 fn read_headers(file: &dyn KernelRead, name: &str) -> Result<Headers, String> {
-    let mut head = vec![0u8; 64];
+    let mut head = [0u8; 64];
     file.read_exact_at(&mut head, 0)
         .map_err(|e| format!("{name}: {e}"))?;
     let hdr = elf::parse_header(&head).map_err(|e| format!("{name}: {e}"))?;
-    let ph_end = hdr.e_phoff as usize + hdr.e_phnum as usize * 56;
-    let mut buf = vec![0u8; ph_end];
-    file.read_exact_at(&mut buf, 0)
-        .map_err(|e| format!("{name}: {e}"))?;
-    let phdrs = elf::parse_phdrs(&buf, &hdr)?;
+    let phdrs = read_phdrs(file, &hdr).map_err(|e| format!("{name}: {e}"))?;
     validate_kernel_loads(&phdrs).map_err(|error| format!("{name}: Linux errno {error}"))?;
     let loads: Vec<_> = phdrs
         .iter()
@@ -627,9 +633,7 @@ pub(crate) fn interpreter_errno(host: &CStr) -> Result<Option<String>, crate::er
     if end > source.len()? {
         return Err(crate::errno::ENOEXEC);
     }
-    let mut bytes = vec![0; usize::try_from(end).map_err(|_| crate::errno::ENOEXEC)?];
-    source.read_exact_at(&mut bytes, 0)?;
-    let phdrs = elf::parse_phdrs(&bytes, &parsed).map_err(|_| crate::errno::ENOEXEC)?;
+    let phdrs = read_phdrs(&source, &parsed)?;
     validate_kernel_loads(&phdrs)?;
     let Some(interp) = phdrs.iter().find(|p| p.p_type == PT_INTERP) else {
         return Ok(None);
@@ -829,4 +833,44 @@ pub fn build_stack(inp: &StackInputs) -> Result<u64, String> {
         env: span(&envs, inp.envp),
     });
     Ok(start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_relocated_program_headers_without_the_gap() {
+        struct SparseElf;
+        const TABLE: u64 = 1 << 30;
+        impl KernelRead for SparseElf {
+            fn read_exact_at(
+                &self,
+                bytes: &mut [u8],
+                offset: u64,
+            ) -> Result<(), crate::errno::Errno> {
+                match (offset, bytes.len()) {
+                    (0, 64) => {
+                        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+                        bytes[16..18].copy_from_slice(&elf::ET_DYN.to_le_bytes());
+                        bytes[18..20].copy_from_slice(&elf::EM_AARCH64.to_le_bytes());
+                        bytes[32..40].copy_from_slice(&TABLE.to_le_bytes());
+                        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+                        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
+                    }
+                    (TABLE, 112) => {
+                        bytes[..4].copy_from_slice(&PT_PHDR.to_le_bytes());
+                        bytes[56..60].copy_from_slice(&PT_LOAD.to_le_bytes());
+                        bytes[96..104].copy_from_slice(&PAGE.to_le_bytes());
+                    }
+                    _ => return Err(crate::errno::EIO),
+                }
+                Ok(())
+            }
+        }
+        let h = read_headers(&SparseElf, "sparse").unwrap();
+        assert_eq!(h.hdr.e_phoff, TABLE);
+        assert_eq!(h.phdrs[0].p_type, PT_PHDR);
+        assert_eq!(h.hi, PAGE);
+    }
 }

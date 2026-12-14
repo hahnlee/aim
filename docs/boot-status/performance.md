@@ -2,6 +2,154 @@
 
 [Boot status](../boot-status.md)
 
+## Syscall dispatch
+
+The Rust dispatcher samples an atomic socket-close generation on entry
+and return. Drains still serialize and acknowledge only the generation
+seen before the drain. A concurrent close stays pending (#1229).
+
+On the M6, an arm64 guest replayed the 49,129 offsets recorded for
+`netd.o` during [BPF loading](timeline.md#early-service-waits). Median
+process CPU in eight alternating pairs against b68a5ea30, with five
+timed batches per guest after warm-up:
+
+| Operation per offset | Before | After |
+| --- | ---: | ---: |
+| Held `lseek(SEEK_CUR)` | 1.473 ms | 1.232 ms |
+| `SEEK_SET`, `SEEK_CUR`, 4 KiB read | 7.047 ms | 6.327 ms |
+| Copy the same ranges from one private file mapping | 1.345 ms | 1.341 ms |
+| Assembly-only `getpid` control | 0.076 ms | 0.076 ms |
+
+Times cover a whole batch. Both seek workloads improved in every pair.
+The mapping includes map and unmap per batch. It tests an alternative
+access pattern, not an Android loader change.
+
+## Binder worker CPU
+
+One diagnostic boot sampled 55,296 completed receive iterations in the
+first 3.3 s of worker activity. Mach exchange and message decoding
+accounted for about 49% of worker CPU, request preparation 8% and driver
+execution including resumed calls 34%. These include timer overhead.
+99.3% of requests carried only inline bytes. Using simple Mach messages
+for those left median p50 at 11.21 µs in 12 alternating pairs, so the
+transport format stayed unchanged.
+
+With reply queue reuse alone, 20 alternating pairs of 20,000 small calls
+against 3b1dcf0b1 measured the same p50 (11.21 µs). Median p90 fell from
+15.42 to 15.29 µs (15 pairs faster). Worker CPU per call went from 7.889
+to 7.856 µs, lower in only nine pairs.
+
+Across eight boot pairs, median worker CPU to estimated boot completion
+was 127 vs 125 ms (baseline vs candidate), then 244 vs 239 ms in the
+following 900 ms. Over the first 3.45 s it was 452 vs 470 ms and total
+guest-init CPU was 1,552 vs 1,597 ms. The fixed window includes varying
+amounts of post-boot work.
+
+### Mach receive costs
+
+Two diagnostic boots timed the first 4,608 successful receives on each
+of 12 workers. Subtracting the mean cost of adjacent thread CPU clock
+reads (144 and 147 ns), decoding the Mach envelope fell from about 266
+to 38 ns per receive when borrowing inline bytes. These estimates exclude
+Binder ioctl parsing. The Mach trap, including a combined reply when
+present, took 4.02 vs 4.07 µs of CPU. Skipping unused audit trailers on
+thread ports did not produce a measurable kernel saving.
+
+In 20 alternating pairs against 95d8ec2c4, 20,000 small calls per run
+measured median p50 at 11.23 vs 11.10 µs and worker CPU per call at
+7.881 vs 7.825 µs. Each metric improved in 12 pairs.
+
+Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
+463 ms (11 pairs lower). Through estimated boot completion it was 126 vs
+125 ms, then 253 vs 248 ms in the following 900 ms. Boot time showed
+no clear improvement. The median paired difference was +5 ms.
+
+## File mappings
+
+Within one `mmap`, device checks, private file mapping, diagnostics and
+mapping records share a Darwin stat of the pinned descriptor. Mapping
+records use one `F_GETPATH` for both host and guest names. Later fd
+queries still follow renames. Translation checks the executable source
+separately. When no applicable limit is finite, `mmap`
+and `mprotect` skip the limit calculation but still account for changes
+so a later finite limit sees the current mappings.
+
+A private mapping can borrow a plain read-only descriptor classified by
+earlier I/O when the main thread is the only guest thread and the fd
+table is unshared. Other mappings keep a duplicate across VM operations.
+
+Median guest CPU per 1,000 iterations on translated `/system/lib64/libc++.so`
+in eight alternating pairs, five timed batches per guest after warm-up.
+The single-page loops called `fstat` before timing and left new pages
+untouched. The four-page loop opened and statted the file, reserved
+space, mapped R, RX, R and RW pages at fixed addresses, closed the fd,
+checked the ELF magic and unmapped the range.
+
+| Operation | 0af00f210 | Reuse mapping metadata |
+| --- | ---: | ---: |
+| Private read-only map and unmap | 2.701 ms | 2.223 ms |
+| Private read-execute map and unmap | 2.691 ms | 2.431 ms |
+| Four-page loop | 21.291 ms | 19.682 ms |
+| Change read-only to read-write and back | 1.008 ms | 1.000 ms |
+
+All three mapping loops used less CPU in every pair. Guest-init CPU
+over the first 3.45 s rose in seven of eight boot pairs with the same
+guest-init binary. In eight more pairs with Darwin thread sampling it
+rose in four. Faster boots left more time for Binder and POSIX work in
+the fixed window. The median paired CPU difference was −1.2 ms up to
+estimated boot completion and −1.2 ms in the following 900 ms. The
+estimate adds the boot trace timestamp to guest-init process start.
+The samples do not establish a CPU regression.
+
+## Discarding private pages
+
+In a diagnostic boot, Darwin reported 28,591 of 29,517 private
+non-executable regions discarded by Zygote as empty before boot
+completion. Of those, 28,025 were 256 KiB. Only 12 of 208 regions in
+SystemServer were empty. Counts are per region, not per syscall.
+
+For a writable anonymous region marked `SM_EMPTY` with no resident or
+compressed pages, the runtime tries Darwin `MADV_ZERO` instead of replacing
+the mapping. Refusal falls back to remapping. In a native test on macOS
+27.0.1, zeroing 16 MiB of written memory left all 1,024 pages resident,
+so populated private regions still use replacement to release the pages.
+Copied file ranges are restored in address order after either operation.
+
+Median guest CPU per 1,000 iterations on the M6 in eight alternating
+pairs against 745dc39d6:
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Discard untouched 256 KiB | 0.580 ms | 0.393 ms |
+| Discard untouched 1 MiB | 0.580 ms | 0.393 ms |
+| Write each page, discard 256 KiB, check zeros | 8.584 ms | 8.564 ms |
+
+Both untouched sizes improved in all eight pairs. Writing one byte per
+16 KiB page in a new 16 MiB mapping took 447 vs 446 µs before. After
+discarding in 256 KiB chunks, writing again took 496 vs 498 µs before.
+Neither first-touch measurement showed a consistent gain.
+
+## VM protections
+
+Protection checks use Darwin region information without vnode paths.
+The guest accounting tree splits at protection boundaries and changes
+writability in place. Removing a range subtracts the clipped pieces
+directly. The host still applies every requested protection.
+
+Median guest process CPU for 1,000 iterations on the M6, eight
+alternating pairs against c4f88f14b, five timed batches after warm-up:
+
+| One page per iteration | Before | After |
+| --- | ---: | ---: |
+| Private file, read-only to writable and back | 1.664 ms | 1.189 ms |
+| Anonymous, read-only to writable and back | 1.115 ms | 0.918 ms |
+| Anonymous, repeat read-only | 0.448 ms | 0.369 ms |
+| Anonymous map and unmap | 0.976 ms | 0.926 ms |
+| Private file map and unmap | 3.856 ms | 3.783 ms |
+
+The guest also checked that adding write permission to a shared mapping
+of a read-only descriptor returned `EACCES`.
+
 ## Compiled oat files (2026-09-30)
 
 The boot image extension holds all 31 mainline BCP jars, as the original's,

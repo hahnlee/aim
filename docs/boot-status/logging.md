@@ -50,12 +50,27 @@ and the frame alone cannot authenticate a writer. Full boots authenticate writer
 
 ### Socket retirement and SystemServer
 
-Before socket I/O, the syscall layer asks the Binder daemon to release
-socket backings whose last carrier closed. This synchronous check now
-uses a bounded Mach call with a separate reply port. If the client or
-registry is busy the authenticated Unix channel handles the check.
-Descriptor transfers still use that channel. The log writer continues
-to sign the same payload it sends and the daemon checks the signature.
+Before socket I/O, the syscall layer checks whether the Binder daemon
+can release a backing whose last carrier closed. In a diagnostic boot,
+82 of 85 samples taken every 1,000 Mach checks found an empty registry.
+The daemon now shares a read-only Mach memory entry. It marks the registry
+active before publishing a carrier and clears that bit only after dropping
+the last backing. A reactor failure permanently disables the shortcut.
+Clients also check that the service port still has a send right. Otherwise
+they use the bounded Mach request with its private reply port and the
+authenticated Unix fallback on contention.
+
+In 20 alternating pairs against abb5dc650, the in-process
+`socket_retirement_barrier` test ran 20,000 checks per build after
+2,000 warm-ups. With an empty registry, median time per check fell from
+2.675 to 0.103 µs and caller CPU from 1.566 to 0.103 µs, lower in all pairs.
+
+Across eight alternating pairs of serial boots after a warm-up per build,
+median Binder control thread CPU through estimated boot completion fell
+from 46.3 to 11.4 ms. In the first 3.45 s including post-boot work,
+control CPU fell from 128.3 to 27.3 ms while Binder worker CPU rose from
+454.7 to 474.1 ms. Total guest-init CPU fell from 1,556 to 1,493 ms,
+lower in all eight pairs. The median paired boot saving was 65 ms.
 
 In one diagnostic boot per build, between system_run and enable_screen,
 the SystemServer main thread issued 3,168 `writev` calls on its log socket.

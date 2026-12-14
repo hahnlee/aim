@@ -4,6 +4,22 @@
 
 Related measurements cover [files and memory](files.md) and [logging](logging.md).
 
+## Runtime cleanup
+
+Guest-init moves the previous runtime aside and removes it in the
+background. It now attempts removal directly. On permission denial it
+restores owner access on restricted directories and retries. This avoids
+changing the mode of files with other hard links ([#3207](https://github.com/hahnlee/aim/issues/3207)).
+
+In eight alternating pairs against 7b6b9c60b, only guest-init changed.
+The last observed CPU time of the short-lived `runtime-sweep` thread
+fell from 521 to 334 ms (median, sampled about every 10–13 ms).
+Guest-init CPU over the first 3.45 s fell in every pair, including its
+native services and excluding child processes. CPU in the first 900 ms
+after estimated boot completion was similar (496 vs 486 ms).
+Cleanup overlaps boot, so its CPU saving does not translate directly
+into elapsed time.
+
 ## Renderer startup
 
 The `prepare` lane of [boot-trace](https://github.com/hahnlee/aim/issues/3081)
@@ -127,16 +143,30 @@ template; host load 9-18, 2026-10-01). Those times had the parser cache
 in the template; it depends on the device's locale and is no longer
 shipped (#722), so the scan parses every package: 0.63-1.03 s against
 0.42-0.48 s on a repeat boot, `pms_start` to `pms_ready` 0.85-1.35 s
-(host load 8-14, 2026-10-02). Between the mount and zygote-start, init runs its exec
-programs one after another (about 25-120 ms each, mostly starting
-`linux-run`). A short-lived program such as `vdc` or `service` spends
-about 4 ms before `linux-run`'s `main` (spawn and dyld; `linux-run`
-links only libSystem and libiconv again, 1.2 ms less per start, #3008),
-about 4.5 ms from `main` to its first guest instruction, and 6-15 ms in
-syscalls, the largest share in the linker's 40-120 opens of its
-libraries and properties and its `readlink` of `/proc/self/fd/N` after
-each (8-11 us from 34 us since a path walk no longer lists `/proc` and
-the fds, 2026-11-11). A process's POSIX lock holder (`aim-lock-holder`) starts
+(host load 8-14, 2026-10-02). Across 32 uninstrumented repeat boots on
+bcc16e672 and ae025136b, median time to zygote-start was 933 ms. Data
+attach took 319 ms in parallel, leaving 17 ms of init wait. From the
+end of the early mount to zygote-start took 590 ms, including waits
+for three aconfigd commands (124 ms), five vdc commands (113 ms),
+bpfloader (98 ms) and odsign.key.done (56 ms).
+
+In five diagnostic repeats on ae025136b, 18 synchronous programs took
+a combined 72 ms from linux-run main to their first guest syscall.
+The five vdc processes spent 38 ms in ioctl. The first host-to-guest lookup builds a view of the
+visible mounts. Darwin's `getattrlist` now confirms an exact full path
+in one call. Aliases and incomplete replies still use `realpath`.
+Across four diagnostic boots per build, checking 1,017 mount paths
+in those 18 processes took 1.98 vs 15.89 ms on 2c458509e (median
+summed wall time, included in the waits above).
+
+The loader reads the program header table at `e_phoff`. Translation
+can move it past the original image. For the translated `linker64`
+this cuts header reads from 2,261,672 to 680 bytes per load. Across
+18 pre-Zygote programs, median total header time fell from 6.40 to
+0.15 ms and loading including stack setup from 17.31 to 10.50 ms
+(four instrumented repeat boots per build, 2026-12-14).
+
+A process's POSIX lock holder (`aim-lock-holder`) starts
 at its first lock, for a process init launches as for a fork child;
 init's launches had each waited about 8 ms for one, so zygote-start
 came 0.25-0.35 s later on a warm boot (2026-11-11). The app host image
@@ -150,26 +180,40 @@ instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
 
 ## Early service waits
 
-The original BPF loaders run in sequence. `netbpfload` re-reads its ELF objects through
-stdio with 189,000 `lseek`
-and 95,000 4 KiB `read` calls. While a process has one thread and no other
-descriptor refers to a read-only file's description, the layer holds its
-offset. Repeated `SEEK_SET` and `SEEK_CUR` calls
-that yield a valid held position update it under the offset lock without
-pinning the host descriptor again. Reads still pin the descriptor. The layer
-keeps up to eight
-4 KiB reads by inode and exact offset on the read-only image device,
-including short reads at EOF. Stdio repeatedly seeks to unaligned offsets.
-Writable volumes use `pread`, and multiple buffers use `preadv`. Other
-syscalls and host calls first give the offset back (#3033).
+Guest-init's kqueue watcher flags SIGCHLD before waking the boot loop.
+The loop checks restart deadlines on every step, but scans child PIDs
+only on notification or at the 100 ms safety poll. The synchronous
+linkerconfig wait still polls every millisecond and preserves all
+[other exits in the same batch](https://github.com/hahnlee/aim/issues/3206).
+A separate trial with a 10 ms interruptible helper wait and a wake
+channel measured 2.341 s vs 2.281 s across eight alternating pairs.
+With only the atomic wake hint, guest-init CPU over the first 3.45 s
+fell from 1758 to 1750 ms vs ee69e47d4 (seven of eight pairs faster).
+This includes native services in guest-init and excludes child processes.
 
-Four alternating pairs of stopped clones on the M6 (2026-12-13) measured
-median [bpfloader](https://github.com/hahnlee/aim/issues/561) wait at
-109 ms with read reuse and aligned arm64 pair copies, down from 135 ms.
-Zygote started at 949 instead of 995 ms and boot completed at 2.595
-instead of 2.628 s. All four pairs improved both BPF and boot completion.
-Two earlier pairs also reduced BPF time, with one slower overall boot.
-All twelve boots loaded BPF and verified odsign.
+The original BPF loaders run in sequence. In one diagnostic boot,
+`netbpfload` made 100,140 held 4 KiB reads at just 356 distinct
+(inode, offset) pairs. Bionic stdio discards buffered input on each
+successful seek, even for nearby offsets.
+
+While a process has one thread and a read-only file description is
+unshared, the layer holds its offset (#3033). For immutable image files
+up to 1 MiB, a 4 KiB read behind the previous read end can establish a
+private Darwin mapping. Sequential scans avoid the setup. Scalar reads
+up to 4 KiB can then copy from the mapping without a host fd pin. Guest
+memory checks still apply. A cached read splits at the destination's
+16 KiB page boundary. Each part uses a fault-contained copy, avoiding
+a Darwin VM region walk. A fault on the second page advances the offset
+only by the bytes copied. A miss or initial fault falls back to pinned
+I/O. Sharing the descriptor, fork or close drops the mapping.
+
+In a diagnostic boot on a2d293485, 94,881 `netbpfload` 4 KiB reads took 6.3 ms
+inside the syscall handlers when each fit in one page. When 49,130
+crossed a page boundary in a second boot, those alone took 24.3 ms.
+Replaying the 49,129 `netd.o` offsets with two seeks and one read each
+on the M6 took 6.2–6.6 ms of median guest CPU vs 26.9–28.1 ms across
+three crossing buffer positions (12 alternating pairs each). Page-aligned
+buffers took 5.97 ms in both builds.
 
 The five [`vdc` commands](https://github.com/hahnlee/aim/issues/3067)
 reached vold threads within 8 µs in a Binder trace. Keystore2 maintenance
@@ -181,21 +225,61 @@ init wait for `earlyBootEnded` fell from 26.3 to 20.9 ms. Overall boot
 was effectively flat (2.597 vs 2.593 s). The [`init_user0` helper](https://github.com/hahnlee/aim/issues/3182)
 accounted for 10.6 ms in `wait4` in the syscall trace.
 
-In a syscall trace of
-[mainline aconfigd](https://github.com/hahnlee/aim/issues/3065), 67 opens
-over 150 µs accounted for 15 ms and 22 `copy_file_range` calls over
-that threshold for 5 ms. Reducing the inode lease shards from 256 to
-32 saved under 2 ms of median aconfigd wait across three pairs and
-slowed all three boots. The shard count stays at 256.
+In two diagnostic boots on 600f487d4,
+[mainline aconfigd](https://github.com/hahnlee/aim/issues/3065) spent
+24–32 ms in 332 opens. Path walks took 1.7–2.5 ms and applying guest
+attributes for access checks took 0.8–1.1 ms. Two separate traces
+attributed 8.7–10.0 ms to regular file admission and 2.5 ms to
+translation checks after open.
 
-Writable DATA descriptions keep their writer lease through truncation
-and allocation. Read-only `O_TRUNC` still takes a temporary lease.
-Four alternating pairs of stopped clones reduced median aconfigd waits
-from 120 to 113 ms. The five vdc calls totaled 121 and 120 ms respectively.
-Median boot completion moved from 2.621 to 2.596 s, faster in three
-pairs. One baseline took 3.389 s, with delays across multiple stages.
-In a separate pair, five batches of 1,500 shell truncations of one file
-took 238 and 170 ms per batch at the median, including shell startup.
+For regular files, `O_CREAT` uses the permission check's lookup under
+the directory lock to distinguish existing files from missing ones.
+A new file inherits its group and encryption policy from the checked
+parent. Writable DATA descriptions retain their writer lease through
+truncation and allocation. Read-only `O_TRUNC` takes a temporary lease.
+The fs-verity store reuses the type check's stat on the same borrowed
+descriptor to identify the inode. Writer admission rechecks identity.
+
+Locks use absolute byte ranges across 256 shards. Only a transferable
+writer seeks to its slot so the receiver can validate it. Darwin opens
+each private lock file write-only for an exclusive lock and read-only
+for a shared lock. Guest file access is unchanged. Against bcc16e672,
+5,000 inode opens with an offset lock file took 35.37 vs 54.33 ms of
+median CPU. Adding writer admission took 33.65 vs 51.91 ms for 1,250
+opens. Both improved in all 32 pairs without sharing descriptors.
+With a fresh lease directory per open, creating the lock files for 180
+opens gave little change (8.40 vs 8.38 ms including the offset file,
+21.16 vs 21.11 ms with writer admission across 16 pairs).
+
+With verity enabled, 180 guest open/close cycles took 16.35 vs 19.23 ms
+for creation, 11.03 vs 13.83 ms for `O_CREAT | O_TRUNC` on existing
+files and 6.13 vs 6.73 ms for reads. The first two improved in all 36
+pairs and the last in 35. An earlier 32-shard trial slowed all three boots.
+
+The fs-verity store encodes the 36-byte inode binding as 72 lowercase
+hex digits in a fixed buffer for both lookup and publication. In 12
+alternating pairs on the M6, constructing 50,000 proof paths took
+3.71 vs 46.21 ms on d72f0bd4f. Including `symlink_metadata` on missing
+proofs took 27.73 vs 71.48 ms. Both improved in every pair. In two
+diagnostic boots per build, the 96 mainline aconfigd copy reads spent
+0.25–0.31 vs 0.36–0.56 ms looking up proofs, including EOF probes.
+
+Implicit-offset copies into the runtime's own buffer skip guest memory
+validation while retaining descriptor and fs-verity checks. A
+[read-only destination](https://github.com/hahnlee/aim/issues/3209)
+can still advance the input offset on failure.
+
+For a nonempty DATA file of at most one Darwin page (16 KiB) opened
+read-only without truncation, `F_RDADVISE` requests asynchronous
+read-ahead during open. It does not move the file offset or supply
+bytes to the guest. In two diagnostic boots per build, the 48 mainline
+aconfigd copies spent 0.58–0.65 ms in host `readv` vs 5.32–5.70 ms
+on b0641bb2f, excluding EOF probes. In four further alternating pairs,
+median `copy_file_range` time fell from 6.22 to 2.33 ms but `openat`
+rose from 23.54 to 27.30 ms. Their sum improved in only two pairs
+(30.16 vs 29.63 ms). One instrumented clone hit the
+[normal detach deadline](https://github.com/hahnlee/aim/issues/3210)
+after capture.
 
 The 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own

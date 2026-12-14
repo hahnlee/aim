@@ -984,6 +984,21 @@ impl Drop for Borrow {
         BORROWS[self.0 as usize].fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
+/// A private mapping can borrow an already classified read-only file
+/// while this thread alone owns the fd table. Otherwise keep a duplicate:
+/// a concurrent close must not wait on VM or pager work.
+pub(super) fn pin_private_mapping(fd: i32) -> Result<Pinned, crate::errno::Errno> {
+    if REGULAR_ACCESS
+        .get(fd as usize)
+        .is_some_and(|a| a.load(Ordering::Relaxed) == libc::O_RDONLY as u8 + 1)
+        && !super::shared_files::active()
+        && super::thread::alone()
+    {
+        return pin_guest_io(fd);
+    }
+    pin_guest(fd)
+}
+
 /// Pin `fd` for one non-blocking I/O call (read, write, seek, stat). A regular
 /// file's fd is borrowed in place, without the duplicate and close a pin costs;
 /// a closer waits for the borrow (regular file I/O always finishes). Other fds,

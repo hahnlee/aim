@@ -11,6 +11,7 @@
 //! - **Release** is the last close of the guest's binder fd, which includes
 //!   process death: the daemon's end of the readiness socket reads EOF.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -571,8 +572,14 @@ impl Server {
 
     fn control_loop(self: Arc<Self>) {
         let mut buf = Buffer::default();
+        let mut drain: Option<(Port, Msg)> = None;
         loop {
-            let Ok(req) = mach::receive(&mut buf, self.set) else {
+            let reply = drain.take();
+            let Ok(req) = mach::receive_control(
+                &mut buf,
+                self.set,
+                reply.as_ref().map(|(to, msg)| (*to, msg)),
+            ) else {
                 continue;
             };
             if req.local == self.service
@@ -593,10 +600,15 @@ impl Server {
                         .map_err(socket_scm_errno)
                 }
             } else if req.local == self.service && req.id == wire::SOCKET_SCM_CHANNEL {
-                if !req.ports.is_empty() || !req.data.is_empty() {
+                if !req.ports.is_empty() || !matches!(req.data.as_slice(), [] | [1]) {
                     Err(wire::EPROTO)
                 } else {
-                    Ok((Vec::new(), self.socket_service.endpoint().encode()))
+                    let ports = if req.data.is_empty() {
+                        Vec::new()
+                    } else {
+                        crate::socket_scm::status::rights()
+                    };
+                    Ok((ports, self.socket_service.endpoint().encode()))
                 }
             } else if req.local == self.service && req.id == wire::CREATE_PATH {
                 if req.ports.len() != 1 || req.data.len() < 4 {
@@ -658,7 +670,12 @@ impl Server {
                 ports,
                 data: w.0,
             };
-            mach::reply(&mut buf, req.reply, &msg);
+            if req.local == self.service && req.id == wire::DRAIN_SOCKET_SCM {
+                // No file rights or registry guards survive this reply.
+                drain = Some((req.reply, msg));
+            } else {
+                mach::reply(&mut buf, req.reply, &msg);
+            }
         }
     }
 
@@ -807,6 +824,12 @@ impl Server {
                 let (vm_start, len) = (r.u64()?, r.u64()?);
                 let len = len.min(aim_binder_driver::MAX_MAPPING as u64);
                 let (entry, addr) = mach::new_shared_memory(len).map_err(|_| errno::ENOMEM)?;
+                // Fault in the first receive page before the driver publishes
+                // the buffer. First delivery holds the global Binder lock.
+                if len != 0 {
+                    // SAFETY: this fresh, writable mapping is still private.
+                    unsafe { (addr as *mut u8).write_volatile(0) };
+                }
                 let memory = Arc::new(SharedReceive {
                     addr,
                     len: len as usize,
@@ -871,7 +894,7 @@ impl Server {
     }
 }
 
-fn valid_exported_files(io: &Ioctl, ports: &[Port]) -> bool {
+fn valid_exported_files<S>(io: &Ioctl<S>, ports: &[Port]) -> bool {
     if io.validate().is_err() {
         return false;
     }
@@ -927,13 +950,9 @@ fn valid_exported_files(io: &Ioctl, ports: &[Port]) -> bool {
 /// ([`Driver::ioctl_or_park`]), and the thread that brings its work
 /// answers it.
 ///
-/// A worker sends the answers of the calls it resumed, and its own, when it
-/// is done with the request. One goes out in the `mach_msg` that waits for
-/// the next request, so the thread it wakes can take this CPU as the worker
-/// blocks, as Linux wakes the target of a binder call synchronously: a
-/// resumed one, whose thread waits for a transaction or a reply, before the
-/// worker's own.
-
+/// Send resumed answers first so a caller can start handling its reply
+/// while the worker acknowledges the server. Combine that acknowledgement
+/// with the next receive, or the last resumed answer if this request parked.
 struct Worker(Arc<Pool>);
 
 impl Worker {
@@ -942,6 +961,9 @@ impl Worker {
         let mut buf = Buffer::default();
         // Replies without retained files combine send and receive.
         let mut answer: Option<Answer> = None;
+        // Keep both queues across requests. Sending a reply can itself
+        // deliver work, so release the thread-local borrow before sending.
+        let mut resumed = Vec::new();
         loop {
             let next = match answer.take() {
                 Some(a) if !a.files.is_empty() => {
@@ -949,34 +971,29 @@ impl Worker {
                     // the owner before waiting for an unrelated next request.
                     mach::reply(&mut buf, a.to, &a.msg);
                     drop(a);
-                    mach::receive(&mut buf, self.0.set)
+                    mach::receive_thread(&mut buf, self.0.set, None)
                 }
-                Some(a) => mach::reply_and_receive(&mut buf, a.to, &a.msg, self.0.set),
-                None => mach::receive(&mut buf, self.0.set),
+                Some(a) => mach::receive_thread(&mut buf, self.0.set, Some((a.to, &a.msg))),
+                None => mach::receive_thread(&mut buf, self.0.set, None),
             };
             let Ok(req) = next else { continue };
             let port = req.local;
-            let own = match self.call(req) {
+            let own = match self.call(&req) {
                 Ok(call) => call.run(),
                 Err(a) => Some(a),
             };
-            let mut resumed = OUTBOX.with(|o| std::mem::take(o.borrow_mut().as_mut().unwrap()));
+            OUTBOX.with(|o| std::mem::swap(&mut resumed, o.borrow_mut().as_mut().unwrap()));
             if own.as_ref().is_some_and(|a| a.exit) {
-                resumed.into_iter().chain(own).for_each(Answer::send);
+                resumed.drain(..).chain(own).for_each(Answer::send);
                 self.0.forget(port);
                 continue;
             }
-            answer = match resumed.pop() {
-                Some(last) => {
-                    resumed.into_iter().chain(own).for_each(Answer::send);
-                    Some(last)
-                }
-                None => own,
-            };
+            answer = own.or_else(|| resumed.pop());
+            resumed.drain(..).for_each(Answer::send);
         }
     }
 
-    fn call(&self, req: Received) -> Result<Call, Answer> {
+    fn call<'a>(&self, req: &'a mach::ThreadMessage<'_>) -> Result<Call<'a>, Answer> {
         let thread = self.0.threads.read().unwrap().get(&req.local).cloned();
         if req.id == wire::REJECT_DELIVERY {
             let result = (|| {
@@ -1009,7 +1026,7 @@ impl Worker {
         } else {
             errno::EBADF
         };
-        let io = Ioctl::decode(&req.data)
+        let io = Ioctl::decode_segments(&req.data)
             .ok()
             .filter(|io| valid_exported_files(io, &req.ports));
         let (Some(io), Some((file, tid))) = (io, thread) else {
@@ -1051,8 +1068,7 @@ impl Worker {
             files,
             reserved: io.reserved,
             grow: io.grow,
-            reply: IoctlReply::default(),
-            installed: Vec::new(),
+            ..Default::default()
         };
         Ok(Call {
             driver: self.0.driver.clone(),
@@ -1073,7 +1089,7 @@ thread_local! {
 }
 
 /// One guest ioctl, from its request until its answer.
-struct Call {
+struct Call<'a> {
     driver: Arc<Driver>,
     file: Arc<OpenFile>,
     tid: Tid,
@@ -1081,7 +1097,7 @@ struct Call {
     to: Port,
     cmd: u32,
     arg: Vec<u8>,
-    guest: Gathered,
+    guest: Gathered<'a>,
 }
 
 /// Where a parked call waits for its resume.
@@ -1089,24 +1105,15 @@ enum Slot {
     Running,
     /// Resumed before the call was stored: it retries at once.
     Woken,
-    Parked(Box<Call>),
+    Parked(Box<Call<'static>>),
 }
 
-impl Call {
+impl Call<'_> {
     /// Issue the ioctl: its answer, or `None` if its read parked, in which
     /// case the thread that resumes it sends the answer.
     fn run(mut self) -> Option<Answer> {
         loop {
-            let slot = Arc::new(Mutex::new(Slot::Running));
-            let waker = slot.clone();
-            let resume = Box::new(move || {
-                let parked = std::mem::replace(&mut *waker.lock().unwrap(), Slot::Woken);
-                if let Slot::Parked(call) = parked
-                    && let Some(answer) = call.run()
-                {
-                    answer.deliver();
-                }
-            });
+            let mut slot = None;
             let handle = self.file.handle;
             let outcome = self.driver.ioctl_or_park(
                 handle,
@@ -1114,14 +1121,29 @@ impl Call {
                 self.cmd,
                 &mut self.arg,
                 &mut self.guest,
-                resume,
+                || {
+                    let waker = Arc::new(Mutex::new(Slot::Running));
+                    slot = Some(waker.clone());
+                    Box::new(move || {
+                        let parked = std::mem::replace(&mut *waker.lock().unwrap(), Slot::Woken);
+                        if let Slot::Parked(call) = parked
+                            && let Some(answer) = call.run()
+                        {
+                            answer.deliver();
+                        }
+                    })
+                },
             );
             match outcome {
                 Some(result) => return Some(self.finish(result)),
                 None => {
+                    let slot = slot.unwrap();
                     let mut slot = slot.lock().unwrap();
                     if !matches!(*slot, Slot::Woken) {
-                        *slot = Slot::Parked(Box::new(self));
+                        *slot = Slot::Parked(Box::new(Call {
+                            guest: self.guest.into_parked(&self.arg),
+                            ..self
+                        }));
                         return None;
                     }
                 }
@@ -1199,8 +1221,9 @@ impl Answer {
 
 /// The calling guest process as the driver sees it during one ioctl: the
 /// memory the syscall layer gathered, and the fds it passed.
-struct Gathered {
-    segments: Vec<(u64, Vec<u8>)>,
+#[derive(Default)]
+struct Gathered<'a> {
+    segments: Vec<(u64, Cow<'a, [u8]>)>,
     /// The files the caller passed, by its fd (a few at most).
     files: Vec<(u32, File)>,
     reserved: Vec<u32>,
@@ -1209,7 +1232,24 @@ struct Gathered {
     installed: Vec<File>,
 }
 
-impl GuestProcess for Gathered {
+impl Gathered<'_> {
+    // Only BINDER_WRITE_READ parks. Once the driver consumed the write
+    // stream, retries need none of the borrowed request bytes.
+    fn into_parked(self, arg: &[u8]) -> Gathered<'static> {
+        let bwr = aim_binder_driver::uapi::WriteRead::decode(arg);
+        let segments = if bwr.write_consumed == bwr.write_size {
+            Vec::new()
+        } else {
+            self.segments
+                .into_iter()
+                .map(|(addr, bytes)| (addr, Cow::Owned(bytes.into_owned())))
+                .collect()
+        };
+        Gathered { segments, ..self }
+    }
+}
+
+impl GuestProcess for Gathered<'_> {
     fn copy_from_user(&mut self, address: u64, out: &mut [u8]) -> Result<(), Errno> {
         // Copying nothing succeeds, as copy_from_user does: a
         // BINDER_WRITE_READ restarted after a signal has all of its write
@@ -1217,15 +1257,19 @@ impl GuestProcess for Gathered {
         if out.is_empty() {
             return Ok(());
         }
-        let end = address.checked_add(out.len() as u64).ok_or(errno::EFAULT)?;
-        for (base, bytes) in &self.segments {
-            if address >= *base && end <= base + bytes.len() as u64 {
-                let at = (address - base) as usize;
-                out.copy_from_slice(&bytes[at..at + out.len()]);
-                return Ok(());
-            }
-        }
-        Err(errno::EFAULT)
+        let bytes = self
+            .gathered_bytes(address, out.len())
+            .ok_or(errno::EFAULT)?;
+        out.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn gathered_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        address.checked_add(len as u64)?;
+        self.segments.iter().find_map(|(base, bytes)| {
+            let at = address.checked_sub(*base)? as usize;
+            bytes.get(at..at.checked_add(len)?)
+        })
     }
 
     fn copy_to_user(&mut self, address: u64, data: &[u8]) -> Result<(), Errno> {
@@ -1316,6 +1360,45 @@ impl GuestProcess for Gathered {
     }
 }
 
+#[test]
+fn parked_reads_retain_only_unconsumed_requests() {
+    use aim_binder_driver::uapi::WriteRead;
+    let mut message = Ioctl {
+        segments: vec![(0x1000, vec![1, 2, 3, 4]), (0x2000, vec![5, 6])],
+        ..Default::default()
+    }
+    .encode();
+    let park = |consumed| {
+        let io = Ioctl::decode_segments(&message).unwrap();
+        let guest = Gathered {
+            segments: io.segments,
+            ..Default::default()
+        };
+        assert!(
+            guest
+                .segments
+                .iter()
+                .all(|(_, bytes)| matches!(bytes, Cow::Borrowed(_)))
+        );
+        guest.into_parked(
+            &WriteRead {
+                write_size: 4,
+                write_consumed: consumed,
+                ..Default::default()
+            }
+            .encode(),
+        )
+    };
+    assert!(park(4).segments.is_empty());
+    let mut pending = park(2);
+    message.fill(0);
+    let mut bytes = [0; 2];
+    pending.copy_from_user(0x1002, &mut bytes).unwrap();
+    assert_eq!(bytes, [3, 4]);
+    pending.copy_from_user(0x2000, &mut bytes).unwrap();
+    assert_eq!(bytes, [5, 6]);
+}
+
 #[cfg(test)]
 mod path_carrier_tests {
     use super::*;
@@ -1369,7 +1452,7 @@ mod path_carrier_tests {
             .descriptor
             .unwrap();
         let port = mach::fd_to_port(backing.as_raw_fd()).unwrap();
-        let mut io = Ioctl {
+        let mut io: Ioctl = Ioctl {
             fds: vec![8],
             file_classes: vec![crate::socket_scm::CLASS],
             regular: vec![None],
@@ -1460,11 +1543,12 @@ mod path_carrier_tests {
             let request = mach::receive(&mut buffer, service).unwrap();
             assert_eq!(request.id, wire::SOCKET_SCM_CHANNEL);
             assert!(request.ports.is_empty());
+            assert_eq!(request.data, [1]);
             let mut data = 0i32.to_le_bytes().to_vec();
             data.extend(descriptor.encode());
             let message = Msg {
                 id: wire::REPLY,
-                ports: vec![],
+                ports: crate::socket_scm::status::rights(),
                 data,
             };
             mach::reply_bounded(&mut buffer, request.reply, &message, 1000).unwrap();
@@ -1483,12 +1567,18 @@ mod path_carrier_tests {
             aim_storage::socket_queue_root::SocketQueueRoot::new(channel.as_fd()).unwrap();
         crate::socket_scm::authenticate(channel.as_raw_fd(), &endpoint).unwrap();
         worker.join();
-        drop(worker);
+        // No worker is receiving now. Only a live, empty view can answer.
+        let mut buf = Buffer::default();
+        assert!(client.try_drain_sockets(&mut buf).unwrap());
+        let port = crate::socket_scm::status::rights()[0].0;
+        let view = crate::socket_scm::status::View::map(port).unwrap();
+        assert!(view.empty());
         crate::socket_scm::request_create(channel.as_raw_fd(), backing.as_raw_fd(), receipt)
             .unwrap();
         let reply = crate::socket_scm::tests::receive_ready(channel.as_raw_fd()).unwrap();
         let carrier = reply.descriptor.unwrap();
         assert_eq!(reply.receipt, Some(receipt));
+        assert!(!view.empty());
         drop(backing);
         for _ in 0..2 {
             crate::socket_scm::request_resolve(channel.as_raw_fd(), carrier.as_raw_fd()).unwrap();
@@ -1504,6 +1594,9 @@ mod path_carrier_tests {
         assert_eq!(drained.class, 0);
         assert!(drained.descriptor.is_none());
         assert!(drained.receipt.is_none());
+        assert!(view.empty());
+        drop(worker);
+        assert!(client.try_drain_sockets(&mut buf).is_err());
         _channel_root.prepare_last_close(channel.as_fd()).unwrap();
         drop(channel);
         drop(_channel_root);
@@ -1645,7 +1738,7 @@ mod path_carrier_tests {
             identity: crate::regular_file::identity(source.as_fd()).unwrap(),
             writer: true,
         };
-        let mut io = Ioctl {
+        let mut io: Ioctl = Ioctl {
             fds: vec![9],
             file_classes: vec![crate::regular_file::CLASS],
             regular: vec![Some(metadata)],
@@ -1746,14 +1839,7 @@ mod path_carrier_tests {
             cookie: ptr,
         }
         .encode();
-        let mut control = Gathered {
-            segments: vec![],
-            files: vec![],
-            reserved: vec![],
-            grow: false,
-            reply: Default::default(),
-            installed: vec![],
-        };
+        let mut control = Gathered::default();
         driver
             .ioctl(
                 owner.proc_handle(),
@@ -2137,7 +2223,7 @@ mod close_flush_tests {
                 BINDER_WRITE_READ,
                 &mut arg,
                 &mut Memory,
-                Box::new(move || {
+                || Box::new(move || {
                     sent.send(()).unwrap();
                 })
             ),

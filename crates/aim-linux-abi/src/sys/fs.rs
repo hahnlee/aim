@@ -397,7 +397,6 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     let hflags = open_flags_to_host(flags);
     let cgroup = vfs::cgroup(&r.guest);
     let pts = super::tty::pts_index(&r.guest);
-    let creating = flags & O_CREAT != 0 && attrs::absent(&r.host);
     if flags & (O_CREAT | O_TRUNC) != 0 || flags & O_ACCMODE != 0 {
         // Opening an existing file in the image for reading only is fine;
         // anything that could modify it is not.
@@ -406,10 +405,27 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         }
     }
     let image_stat = r.image_stat();
-    if attrs::recording() {
-        if let Err(error) = open_permissions(r, flags, creating, id, image_stat.as_ref()) {
-            return -(error as i64);
+    // On a writable mount the permission check looks up the target after
+    // taking the creation lock. Only a missing target needs parent access.
+    let creating = if attrs::recording() {
+        match open_permissions(r, flags, id, image_stat.as_ref()) {
+            Ok(()) => false,
+            Err(errno::ENOENT) if flags & O_CREAT != 0 => true,
+            Err(error) => return -(error as i64),
         }
+    } else {
+        false
+    };
+    let mut creation_parent = None;
+    if creating {
+        let (host, stat) = match resolved_parent(r) {
+            Ok(parent) => parent,
+            Err(error) => return -(error as i64),
+        };
+        if !attrs::permits(&stat, 3, id, attrs::FS) {
+            return -(errno::EACCES as i64);
+        }
+        creation_parent = host.map(|path| (path, stat));
     }
     // O_PATH pins the original inode even when a translated ELF exists.
     if flags & O_PATH == 0
@@ -487,9 +503,10 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     }
     if creating {
         let host = attrs::Host::Fd(fd);
-        if let Err(error) = created_mode(host, mode as u32)
-            .and_then(|mode| attrs::created(host, || r.guest.clone(), mode))
-        {
+        if let Err(error) = created_mode(host, mode as u32).and_then(|mode| match creation_parent {
+            Some((parent, stat)) => attrs::created_in(host, r.guest.clone(), mode, &parent, &stat),
+            None => attrs::created(host, || r.guest.clone(), mode),
+        }) {
             unsafe {
                 libc::close(fd);
             }
@@ -632,18 +649,9 @@ pub(super) fn created_mode(host: attrs::Host, want: u32) -> Result<Option<u32>, 
 fn open_permissions(
     r: &vfs::Resolved,
     flags: u64,
-    creating: bool,
     id: &super::cred::Identity,
     image_stat: Option<&libc::stat>,
 ) -> Result<(), errno::Errno> {
-    if creating {
-        let stat = stat_resolved_parent(r)?;
-        return if attrs::permits(&stat, 3, id, attrs::FS) {
-            Ok(())
-        } else {
-            Err(errno::EACCES)
-        };
-    }
     // Guest attributes apply to a copy. Translation uses the host identity.
     let mut stat = match image_stat {
         Some(stat) => *stat,
@@ -846,8 +854,25 @@ pub(super) fn is_path_fd(fd: i32) -> bool {
         || super::fuse_client::get(fd).is_some_and(|file| file.flags as u64 & O_PATH != 0)
 }
 
+/// A syscall's own scratch buffer needs the same descriptor checks as a
+/// guest read, but no guest VM walk. Only the returned prefix is used.
+pub(super) fn read_for_copy(fd: i32, buf: &mut [u8]) -> i64 {
+    let pin = match fdtab::pin_guest_io(fd) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    if let Err(error) = check_io_access(&pin, false) {
+        return -(error as i64);
+    }
+    let addr = buf.as_mut_ptr() as u64;
+    read_pinned(pin, &one(addr, buf.len()), true).unwrap_or_else(|| {
+        // SAFETY: buf is writable for its entire length.
+        errno::check(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } as i64)
+    })
+}
+
 /// read/readv on an fd with Linux state. None: a plain host fd.
-fn special_read(fd: i32, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
+fn special_read(fd: i32, iov: &[libc::iovec], scalar: bool) -> Option<i64> {
     let pin = match fdtab::pin_guest_io(fd) {
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
@@ -855,6 +880,10 @@ fn special_read(fd: i32, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
     if let Err(error) = prepare_iov(&pin, iov, false, false) {
         return Some(-(error as i64));
     }
+    read_pinned(pin, iov, scalar)
+}
+
+fn read_pinned(pin: fdtab::Pinned, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if pin.regular_access().is_some()
@@ -1256,6 +1285,9 @@ fn one(buf: u64, len: usize) -> [libc::iovec; 1] {
 
 pub fn read(a: [u64; 6]) -> i64 {
     let (fd, buf, len) = (a[0] as i32, a[1], a[2] as usize);
+    if let Some(r) = super::private_offset::read_cached(fd, buf, len) {
+        return r;
+    }
     if let Some(r) = special_read(fd, &one(buf, len), true) {
         return r;
     }
@@ -1317,13 +1349,7 @@ fn iovs(ptr: u64, n: u64) -> Result<Vec<libc::iovec>, i64> {
         })
         .collect())
 }
-/// `positioned`: the transfer is at a given offset, not the file's.
-fn prepare_iov(
-    pin: &fdtab::Pinned,
-    iov: &[libc::iovec],
-    write: bool,
-    positioned: bool,
-) -> Result<(), errno::Errno> {
+fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno> {
     if matches!(pin.kind(), Some(Kind::Path(_))) {
         return Err(EBADF);
     }
@@ -1355,6 +1381,17 @@ fn prepare_iov(
             return Err(EBADF);
         }
     }
+    Ok(())
+}
+
+/// `positioned`: the transfer is at a given offset, not the file's.
+fn prepare_iov(
+    pin: &fdtab::Pinned,
+    iov: &[libc::iovec],
+    write: bool,
+    positioned: bool,
+) -> Result<(), errno::Errno> {
+    check_io_access(pin, write)?;
     let length = iov
         .iter()
         .try_fold(0usize, |sum, vector| sum.checked_add(vector.iov_len))
@@ -1807,7 +1844,13 @@ fn attrs_host(r: &vfs::Resolved) -> attrs::Host<'_> {
 fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     let pin = fdtab::pin_guest_io(fd).map_err(|error| -(error as i64))?;
     use std::os::fd::AsRawFd;
-    stat_fd_kernel(pin.descriptor().as_raw_fd())
+    let fd = pin.descriptor().as_raw_fd();
+    // A borrowed plain regular file has no typed or FUSE owner. Its
+    // backing inode can still carry an ashmem or DMA heap marker.
+    if pin.regular_access().is_some() {
+        return stat_host_fd(fd);
+    }
+    stat_fd_kernel(fd)
 }
 pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     if let Some(reference) = fdtab::character_reference(fd) {
@@ -1857,6 +1900,10 @@ pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     {
         return s.map_err(|e| -(e as i64));
     }
+    stat_host_fd(fd)
+}
+
+fn stat_host_fd(fd: i32) -> Result<libc::stat, i64> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: stat buffer on our stack.
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
@@ -1868,13 +1915,15 @@ pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     if super::evdev::fstat(fd, &mut st).is_some() {
         return Ok(st);
     }
-    if let Some(result) = super::net::socket_inode_stat(fd) {
-        return result.map_err(|error| -(error as i64));
-    }
-    if let Some((inode, uid)) = super::net::proc_socket_identity(fd) {
-        st.st_ino = inode;
-        st.st_uid = uid;
-        return Ok(st);
+    if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+        if let Some(result) = super::net::socket_inode_stat(fd) {
+            return result.map_err(|error| -(error as i64));
+        }
+        if let Some((inode, uid)) = super::net::proc_socket_identity(fd) {
+            st.st_ino = inode;
+            st.st_uid = uid;
+            return Ok(st);
+        }
     }
     match st.st_mode & libc::S_IFMT {
         libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK => {
@@ -1944,6 +1993,10 @@ fn stat_at_as(
 /// ownership view: by its host path, as a locked directory's guest path
 /// has no-key names, which only a walk maps.
 pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errno::Errno> {
+    resolved_parent(r).map(|(_, stat)| stat)
+}
+
+fn resolved_parent(r: &vfs::Resolved) -> Result<(Option<CString>, libc::stat), errno::Errno> {
     let parent = |path: &[u8]| -> Result<Vec<u8>, errno::Errno> {
         match path.iter().rposition(|&byte| byte == b'/') {
             Some(0) => Ok(b"/".to_vec()),
@@ -1953,7 +2006,7 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
     };
     let guest = String::from_utf8(parent(r.guest.as_bytes())?).map_err(|_| errno::EINVAL)?;
     if vfs::fuse_route(&guest).is_some() || procfs::stat(&guest, true).is_some() {
-        return attrs::path_stat(&guest);
+        return attrs::path_stat(&guest).map(|stat| (None, stat));
     }
     let host = CString::new(parent(r.host.as_bytes())?).map_err(|_| errno::EINVAL)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1962,7 +2015,7 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
         return Err(errno::last());
     }
     attrs::apply(attrs::Host::Path(&host), || guest.clone(), &mut st);
-    Ok(st)
+    Ok((Some(host), st))
 }
 
 /// stat of a resolved path (`follow` as it was resolved), with the

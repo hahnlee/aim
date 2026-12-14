@@ -14,12 +14,13 @@
 
 use parking_lot::RwLock;
 use std::ffi::CString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::dir::{self, DirStream, Entry};
 use super::fdtab::{self, Kind};
 use super::vmmap;
+use crate::cache::FileStat;
 use crate::errno::{self, EACCES, ENOENT, Errno};
 use crate::vfs::{self, Area};
 
@@ -106,6 +107,14 @@ fn pid() -> i32 {
 
 /// Guest path of an open host fd.
 pub fn fd_guest_path(fd: i32) -> Result<String, Errno> {
+    fd_guest_path_known(fd, None)
+}
+
+/// A pinned mapping already has both the file identity and the host path.
+pub(super) fn fd_guest_path_known(
+    fd: i32,
+    known: Option<(&FileStat, &Path)>,
+) -> Result<String, Errno> {
     if let Some(Kind::TracePipe(open)) = fdtab::get(fd) {
         return Ok(open.path.clone());
     }
@@ -115,24 +124,30 @@ pub fn fd_guest_path(fd: i32) -> Result<String, Errno> {
             .map_err(|error| errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
         return Ok(reference.guest);
     }
-    backing_path(fd, || crate::xrt::original_guest_path(fd))
+    backing_path(fd, known.map(|(key, _)| key), known.map(|(_, path)| path))
 }
 
-fn backing_path(fd: i32, translated: impl FnOnce() -> Option<String>) -> Result<String, Errno> {
+fn backing_path(fd: i32, key: Option<&FileStat>, known: Option<&Path>) -> Result<String, Errno> {
     if let Some(Kind::ProcMem(open)) = fdtab::get(fd) {
         return Ok(format!("/proc/{}/mem", open.guest_pid));
     }
-    if let Some(p) = translated() {
+    let translated = match key {
+        Some(key) => crate::xrt::original_guest_path_for(key),
+        None => crate::xrt::original_guest_path(fd),
+    };
+    if let Some(p) = translated {
         return Ok(p);
     }
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
-        return Err(errno::last());
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    let host = PathBuf::from(String::from_utf8_lossy(&buf[..len]).into_owned());
-    Ok(vfs::guest_path_of_host(&host).unwrap_or_else(|| host.display().to_string()))
+    let path;
+    let host = match known {
+        Some(host) => host,
+        None => {
+            path = crate::xrt::fd_path(fd).ok_or_else(errno::last)?;
+            &path
+        }
+    };
+    let text = host.to_string_lossy();
+    Ok(vfs::guest_path_of_host(Path::new(text.as_ref())).unwrap_or_else(|| text.into_owned()))
 }
 
 /// Target of `/proc/self/fd/N`.
@@ -172,7 +187,7 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
         libc::S_IFIFO => return Some(format!("pipe:[{}]", st.st_ino)),
         _ => {}
     }
-    let path = backing_path(fd, || crate::xrt::original_guest_path_for(&key)).ok()?;
+    let path = backing_path(fd, Some(&key), None).ok()?;
     super::tmpfile::fd_link(&path, &st).or(Some(path))
 }
 
@@ -1421,7 +1436,7 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
     if let Some(t) = rest.strip_prefix("fs/selinux")
         && (t.is_empty() || t.starts_with('/'))
     {
-        return super::selinuxfs::node(t);
+        return super::selinuxfs::node(t, listed);
     }
     if guest == "/sys/kernel/debug/tracing" {
         return Some(Node::Link("/sys/kernel/tracing".to_string()));
@@ -1429,28 +1444,28 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
     if let Some(tail) = super::tracefs::tail(guest) {
         return super::tracefs::node(tail);
     }
+    let directory =
+        |names: &[(&str, u8)]| Node::Dir(if listed { entries(names) } else { Vec::new() });
     Some(match rest {
-        "" => Node::Dir(entries(&[
+        "" => directory(&[
             ("class", dir::DT_DIR),
             ("dev", dir::DT_DIR),
             ("devices", dir::DT_DIR),
             ("fs", dir::DT_DIR),
             ("kernel", dir::DT_DIR),
-        ])),
-        "fs" => Node::Dir(entries(&[("selinux", dir::DT_DIR)])),
-        "kernel" => Node::Dir(entries(&[
+        ]),
+        "fs" => directory(&[("selinux", dir::DT_DIR)]),
+        "kernel" => directory(&[
             ("debug", dir::DT_DIR),
             ("tracing", dir::DT_DIR),
             ("uevent_seqnum", dir::DT_REG),
-        ])),
+        ]),
         // `uevent_seqnum_show`.
         "kernel/uevent_seqnum" => Node::File(format!("{}\n", super::uevent::seqnum()).into_bytes()),
-        "kernel/debug" => Node::Dir(entries(&[("tracing", dir::DT_DIR)])),
-        "devices" => Node::Dir(entries(&[
-            ("system", dir::DT_DIR),
-            ("virtual", dir::DT_DIR),
-        ])),
-        "devices/system" => Node::Dir(entries(&[("cpu", dir::DT_DIR)])),
+        "kernel/debug" => directory(&[("tracing", dir::DT_DIR)]),
+        "devices" => directory(&[("system", dir::DT_DIR), ("virtual", dir::DT_DIR)]),
+        "devices/system" => directory(&[("cpu", dir::DT_DIR)]),
+        "devices/system/cpu" if !listed => Node::Dir(Vec::new()),
         "devices/system/cpu" => {
             let mut e = entries(&[
                 ("kernel_max", dir::DT_REG),
@@ -1474,7 +1489,7 @@ fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                 return None;
             }
             match tail {
-                "" => Node::Dir(entries(&[("online", dir::DT_REG)])),
+                "" => directory(&[("online", dir::DT_REG)]),
                 "online" => Node::File(b"1\n".to_vec()),
                 _ => return None,
             }
@@ -1554,18 +1569,29 @@ fn kernfs_path(guest: &str) -> Option<(PathBuf, Area)> {
 }
 
 /// The host path init recorded a value at, if it exists.
-fn recorded(guest: &str, (host, area): (PathBuf, Area)) -> Option<(PathBuf, libc::stat)> {
+fn recorded(
+    guest: &str,
+    (host, area): (PathBuf, Area),
+    known: Option<&libc::stat>,
+) -> Option<(PathBuf, libc::stat)> {
     if area != Area::Kernfs || device_tree(guest) {
         return None;
     }
-    let c = CString::new(host.as_os_str().as_encoded_bytes()).ok()?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: host path, local buffer.
-    if unsafe { libc::stat(c.as_ptr(), &mut st) } != 0 {
-        return None;
-    }
+    // Only the current walk can supply a non-symlink directory stat.
+    let st = if let Some(st) = known {
+        *st
+    } else {
+        let c = CString::new(host.as_os_str().as_encoded_bytes()).ok()?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: host path, local buffer.
+        if unsafe { libc::stat(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        st
+    };
     // A value written for a process or thread lasts as long as it does.
-    if let Some(n) = proc_entry(&canonical(guest))
+    if guest.starts_with("/proc/")
+        && let Some(n) = proc_entry(&canonical(guest))
         && node_listed(&format!("/proc/{n}"), false).is_none()
     {
         return None;
@@ -1751,7 +1777,7 @@ fn shared(fd: i32) -> bool {
 fn dir_fd(guest: &str, list: Vec<Entry>, cloexec: bool) -> i64 {
     let mut list = list;
     if !guest.starts_with("/sys/fs/fuse")
-        && let Some((host, _)) = recorded(guest, vfs::lookup(guest))
+        && let Some((host, _)) = recorded(guest, vfs::lookup(guest), None)
         && let Ok(rd) = std::fs::read_dir(&host)
     {
         for e in rd.flatten() {
@@ -1912,19 +1938,20 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     }
     let cloexec = flags & O_CLOEXEC != 0;
     let write = flags & O_ACCMODE != 0;
-    if canonical(guest) == super::memfd::NOEXEC_SYSCTL {
+    let canon = canonical(guest);
+    if canon == super::memfd::NOEXEC_SYSCTL {
         return Some(super::memfd::open_noexec(write, cloexec));
     }
-    if canonical(guest) == "/proc/kmsg" {
+    if canon == "/proc/kmsg" {
         return Some(super::kmsg::open_proc(flags, host_flags));
     }
-    if let Some(rest) = canonical(guest).strip_prefix("/proc/sys/net/ipv6/conf/")
+    if let Some(rest) = canon.strip_prefix("/proc/sys/net/ipv6/conf/")
         && let Some(r) = super::ipv6conf::open(rest, flags & O_ACCMODE != 1, write, cloexec)
     {
         return Some(r);
     }
     // A process's oom_score_adj is its own value, not a recorded file.
-    if write && let Some(p) = oom_score_adj_pid(&canonical(guest)) {
+    if write && let Some(p) = oom_score_adj_pid(&canon) {
         if !super::cred::may_write_owned_by(p) {
             return Some(-(EACCES as i64));
         }
@@ -1935,7 +1962,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             super::knob::Knob::OomScoreAdj(p),
         ));
     }
-    if let Some((host, st)) = recorded(guest, kernfs)
+    if let Some((host, st)) = recorded(guest, kernfs, None)
         && st.st_mode & libc::S_IFMT != libc::S_IFDIR
     {
         let c = CString::new(host.as_os_str().as_encoded_bytes()).ok()?;
@@ -1944,7 +1971,6 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             libc::open(c.as_ptr(), host_flags, 0o644)
         }));
     }
-    let canon = canonical(guest);
 
     if canon.ends_with("/tracing/trace_marker") && node(&canon).is_some() {
         // Trace events are not collected: writes are discarded.
@@ -2186,6 +2212,14 @@ fn record_write(guest: &str, host_flags: i32) -> i64 {
 /// stat of a guest path under /proc or /sys (links followed when
 /// `follow`). None: not ours.
 pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
+    stat_known(guest, follow, None)
+}
+
+pub(super) fn stat_known(
+    guest: &str,
+    follow: bool,
+    known: Option<&libc::stat>,
+) -> Option<Result<libc::stat, Errno>> {
     let kernfs = kernfs_path(guest)?;
     let canon = canonical(guest);
     // A process's files belong to its effective ids, the rest to root.
@@ -2221,7 +2255,7 @@ pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
         .strip_prefix("/proc/sys/net/ipv6/conf/")
         .and_then(super::ipv6conf::file_mode);
     if conf6.is_none()
-        && let Some((host, mut st)) = recorded(guest, kernfs)
+        && let Some((host, mut st)) = recorded(guest, kernfs, known)
     {
         if super::tracefs::tail(guest).is_some() {
             super::attrs::apply(
@@ -2343,6 +2377,30 @@ pub fn is_self_exe(path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapping_uses_the_captured_path_while_fd_links_follow_renames() {
+        use std::os::fd::AsRawFd;
+        let (_view, dir) = crate::vfs::test_view();
+        let old = dir.join("data/mapping-original");
+        let new = dir.join("data/mapping-renamed");
+        let file = std::fs::File::create(&old).unwrap();
+        let fd = file.as_raw_fd();
+        let (key, _) = super::FileStat::of_fd(fd).unwrap();
+        let host = crate::xrt::fd_path(fd).unwrap();
+        let original = super::fd_guest_path(fd).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        assert_eq!(
+            super::fd_guest_path_known(fd, Some((&key, &host))).unwrap(),
+            original
+        );
+        assert!(
+            super::fd_guest_path(fd)
+                .unwrap()
+                .ends_with("/mapping-renamed")
+        );
+        std::fs::remove_file(new).unwrap();
+    }
+
     /// /proc/sys/fs/inotify/max_queued_events is the limit the queue keeps.
     #[test]
     fn inotify_max_queued_events_is_the_queue_limit() {
@@ -2559,6 +2617,39 @@ mod tests {
         crate::vfs::remove_mount("/mnt/proc-link-test").unwrap();
         assert_eq!(read("/proc/mounts"), before);
         std::fs::remove_dir(host).unwrap();
+    }
+
+    #[test]
+    fn recorded_directory_stat_is_local_to_one_walk() {
+        let (_guard, root) = crate::vfs::test_view();
+        let host = root.join("recorded-directory");
+        std::fs::create_dir(&host).unwrap();
+        let lookup = |known| super::recorded("/sys/fs", (host.clone(), super::Area::Kernfs), known);
+        let (_, stat) = lookup(None).unwrap();
+        std::fs::remove_dir(&host).unwrap();
+        assert_eq!(lookup(Some(&stat)).unwrap().1.st_ino, stat.st_ino);
+        assert!(lookup(None).is_none());
+        assert!(super::recorded("/sys/fs", (host, super::Area::Writable), Some(&stat)).is_none());
+    }
+
+    #[test]
+    fn sysfs_metadata_skips_listings_but_directory_reads_keep_them() {
+        for path in [
+            "/sys",
+            "/sys/fs",
+            "/sys/fs/selinux",
+            "/sys/devices/system/cpu",
+        ] {
+            assert!(
+                matches!(super::node_listed(path, false), Some(super::Node::Dir(entries)) if entries.is_empty()),
+                "{path}"
+            );
+            assert!(
+                matches!(super::node(path), Some(super::Node::Dir(entries)) if !entries.is_empty()),
+                "{path}"
+            );
+        }
+        assert!(super::node_listed("/sys/devices/system/cpu/cpu999999", false).is_none());
     }
 
     #[test]
