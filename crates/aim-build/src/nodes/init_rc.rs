@@ -22,7 +22,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 1,
+        recipe: 3,
         action: Action::InitRc,
         boot: true,
     }
@@ -45,7 +45,18 @@ fn generate(original: &str) -> Result<String, String> {
             .ok_or("missing snapshot command")?
         + SNAPSHOT.len();
     let block = &original[start..end];
+    // SDK extensions come from the flattened image, independent of
+    // user storage. Keep classpath generation alongside BPF loading.
     Ok(original
+        .replacen(
+            "    exec_start derive_sdk\n\n    init_user0\n",
+            concat!(
+                "    start derive_sdk\n",
+                "    init_user0\n",
+                "    wait_for_prop init.svc.derive_sdk stopped\n",
+            ),
+            1,
+        )
         .replacen(block, "", 1)
         .replacen(
             RESTORED,
@@ -61,7 +72,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let output = aim_paths::out().join("init-rc/init.rc");
     fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
-    log.line("init: overlap BPF loading with ART preparation");
+    log.line("init: overlap SDK derivation with user storage and BPF loading with ART");
     Ok(())
 }
 
@@ -70,17 +81,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinned_boot_waits_for_bpf_before_network_and_slot_verification() {
+    fn pinned_boot_joins_sdk_and_bpf_before_their_consumers() {
         let original = fs::read_to_string(aim_paths::original_image().join(INPUT)).unwrap();
         let generated = generate(&original).unwrap();
         let mut rest = generated.as_str();
         for step in [
             "\n    perform_apex_config\n",
+            "    exec_start mainline_aconfigd_init\n",
+            "    start derive_sdk\n",
             "    init_user0\n",
+            "    wait_for_prop init.svc.derive_sdk stopped\n",
             RESTORED,
             SNAPSHOT,
             "    start bpfloader\n",
             "    exec_start derive_classpath\n",
+            "    load_exports /data/system/environ/classpath\n",
+            "    exec_start art_boot\n",
             "    start odsign\n",
             "on load-bpf-programs\n",
             WAIT,
@@ -95,6 +111,7 @@ mod tests {
         }
         assert_eq!(generated.matches(SNAPSHOT).count(), 1);
         assert_eq!(generated.matches("    start bpfloader\n").count(), 1);
+        assert!(!generated.contains("exec_start derive_sdk"));
         assert!(!generated.contains(LOAD));
         assert!(generate(&original.replace(LOAD, "")).is_err());
     }

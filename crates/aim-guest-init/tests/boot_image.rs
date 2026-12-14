@@ -209,8 +209,10 @@ fn real_image_dry_run_boot() {
         );
     }
     let expected = [
+        "derive_sdk",
         "bpfloader",
         "derive_classpath",
+        "art_boot",
         "odsign",
         "netd",
         "update_verifier",

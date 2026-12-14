@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[ConnectivityService](boot-status/timeline.md#from-ams-readiness-to-home-creation)
-now spends less time in BPF map calls. In eight alternating pairs
-against c9d773dcf, median repeat boot was 2.191 s before and 2.172 s
-after, with four pairs faster. AMS readiness to Home creation stayed
-at 94.5 ms. All 16 boots unlocked user 0, reached Home and completed
-with the original SystemServer PID. All detached with empty crash buffers.
+[SDK extension discovery](boot-status/timeline.md#early-service-waits)
+now overlaps user 0 storage setup. In ten repeat pairs against bd40921c5,
+median SDK start to Zygote fell from 258 to 248 ms. Whole boot took
+2.386 vs 2.411 s, including [attachment variation](https://github.com/hahnlee/aim/issues/3232).
+All 20 repeat boots reached Home, unlocked user 0 and completed with
+the original SystemServer PID. All detached with empty crash buffers.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
