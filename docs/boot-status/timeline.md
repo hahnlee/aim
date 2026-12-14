@@ -87,9 +87,19 @@ the other half is unwired. The guest limit check still covers the whole
 request. In separate diagnostic runs, median time inside the pin fell
 from 15.4 ms (six boots) to 7.7 ms (four boots).
 
-A later [RoleService wait](https://github.com/hahnlee/aim/issues/3221)
-lasted 15–17 ms in three diagnostic boots. The foreground thread woke
-the main thread just after returning from `epoll_pwait`.
+During user 0 startup, Android 16 compares the stored role package hash
+with current package state before granting default roles. In six
+[diagnostic boots](https://github.com/hahnlee/aim/issues/3221) where
+the main thread waited, the role controller thread used 16–18 ms of
+CPU by the time it signalled the foreground thread. The latter read
+the event within 0.08 ms of the write and woke the main thread.
+
+On a8c6da30a, the interval from RoleService to the next user-start
+callback was 0–1 ms on three independent repeat boots and 19–25 ms
+on eight clones from two other snapshots. Even clones of the same
+snapshot saved [different package hashes](https://github.com/hahnlee/aim/issues/3224).
+Compare the interval across runs before attributing a boot change to
+native code. Missing log markers leave the interval unknown.
 
 ## Boot timeline (2026-09-30)
 

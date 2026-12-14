@@ -45,6 +45,22 @@ class CriticalPath(unittest.TestCase):
             "Exclude from repeat boots (boot-after-ota, fingerprint changed)", *summary])
         self.assertIn("No matching", boot_trace.framework_summary(trace, [lines[0]])[0])
 
+    def test_role_interval_requires_adjacent_user_zero_callbacks_on_one_thread(self):
+        trace = boot_trace.Trace(boot_trace.parse(
+            "1\t2\tpid/42\tset sys.boot_completed=1\t\n"))
+        prefix = "42 10 D SystemServerTimingAsync: ssm.onStartUser-0_"
+        start = "10.993 " + prefix + "com.android.role.RoleService"
+        end = "11.012 " + prefix + "com.android.server.supervision.SupervisionService$Lifecycle"
+        summary = boot_trace.framework_summary
+        self.assertEqual(summary(trace, [start, end] * 2),
+                         ["user 0 RoleService to SupervisionService 19 ms"])
+        for lines in ([start], [start, end.replace("42 10", "142 10")],
+                      [start, end.replace("42 10", "42 11")],
+                      [start, end.replace("User-0", "User-1")],
+                      [start, end.replace("11.012", "10.992")],
+                      [start, "10.999 " + prefix + "AnotherService", end]):
+            self.assertIn("No matching", summary(trace, lines)[0])
+
     def test_the_path_follows_property_lane_and_stage_edges(self):
         trace = boot_trace.Trace(boot_trace.parse(TRACE))
         target = trace.latest_set("sys.boot_completed=1", float("inf"))
