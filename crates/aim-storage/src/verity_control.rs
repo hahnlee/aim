@@ -1866,6 +1866,10 @@ mod tests {
         };
         let path = root.join("owner");
         config.write(&path).unwrap();
+        assert_eq!(
+            config.write(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         let loaded = OwnerConfig::read(&path).unwrap();
         assert_eq!(loaded.process, owner.process);
         assert_eq!(loaded.endpoint, config.endpoint);
@@ -2383,8 +2387,8 @@ impl OwnerConfig {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
+        // This locator is valid only while the owning process is live.
+        file.write_all(text.as_bytes())
     }
     pub fn read(path: &std::path::Path) -> io::Result<Self> {
         use std::os::unix::{ffi::OsStringExt, fs::MetadataExt};

@@ -133,8 +133,10 @@ impl DataMount {
             return Ok(Duration::ZERO);
         }
         self.finish_attach(start)?;
+        let prepare = Instant::now();
         self.sweep = Some(self.layout.prepare_data().map_err(|e| e.to_string())?);
         if self.image.is_some() {
+            boot_trace::span("init", "data directories and fscrypt prepared", "", prepare);
             let layout = &self.layout;
             let started = Instant::now();
             let store = Arc::new(
