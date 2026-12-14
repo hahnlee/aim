@@ -7,13 +7,15 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [mapped reads split at page boundaries](boot-status/timeline.md#early-service-waits),
-median BPF wait fell from 116.5 to 97.9 ms vs a2d293485 (seven of eight
-pairs faster). Median repeat boot fell from 2.269 to 2.231 s (six of eight).
-Time before BPF also varied. Median guest-init CPU through boot fell from
-887 to 871 ms. All 16 clones passed BPF and odsign, forked SystemServer
-natively and detached without a recorded crash. One other child used
-[spawn fallback](https://github.com/hahnlee/aim/issues/3175) on the new build.
+[Reusing the parent at file creation](boot-status/timeline.md#early-service-waits)
+cut CPU for new opens by 18% vs b9d249038. Median aconfigd wait was
+122.4 vs 123.7 ms (nine of 16 pairs faster). Repeat boot medians were
+2.213 vs 2.233 s, but only seven pairs improved and the median paired
+change was 16 ms slower. Median guest-init CPU through boot was 865 vs
+844 ms. All 32 clones passed BPF and odsign, forked SystemServer natively
+and detached without a recorded crash. Other children used
+[spawn fallback](https://github.com/hahnlee/aim/issues/3175) twice on
+the new build and once on the baseline.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

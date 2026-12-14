@@ -603,7 +603,7 @@ fn image_stat_preserves_guest_open_permissions() {
     // The fixture is backed by writable storage. Exercise both paths
     // with the same host stat and guest metadata.
     for known in [None, Some(&stat)] {
-        let check = |flags, id| open_permissions(&r, flags, false, id, known);
+        let check = |flags, id| open_permissions(&r, flags, id, known);
         assert_eq!(check(0, &owner), Ok(()));
         assert_eq!(check(0, &outsider), Err(errno::EACCES));
         assert_eq!(check(O_DIRECTORY, &outsider), Err(errno::ENOTDIR));

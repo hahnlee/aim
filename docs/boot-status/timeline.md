@@ -211,21 +211,22 @@ init wait for `earlyBootEnded` fell from 26.3 to 20.9 ms. Overall boot
 was effectively flat (2.597 vs 2.593 s). The [`init_user0` helper](https://github.com/hahnlee/aim/issues/3182)
 accounted for 10.6 ms in `wait4` in the syscall trace.
 
-In a syscall trace of
-[mainline aconfigd](https://github.com/hahnlee/aim/issues/3065), 67 opens
-over 150 µs accounted for 15 ms and 22 `copy_file_range` calls over
-that threshold for 5 ms. Reducing the inode lease shards from 256 to
-32 saved under 2 ms of median aconfigd wait across three pairs and
-slowed all three boots. The shard count stays at 256.
+In two diagnostic boots on b9d249038,
+[mainline aconfigd](https://github.com/hahnlee/aim/issues/3065) spent
+23–28 ms in 332 opens, 6–8 ms in 497 file status queries and 7–8 ms in
+96 `copy_file_range` calls. Across the three aconfigd initializers,
+15–22 ms of init wait fell outside the first syscall through the exit
+call, including startup and teardown.
 
-Writable DATA descriptions keep their writer lease through truncation
-and allocation. Read-only `O_TRUNC` still takes a temporary lease.
-Four alternating pairs of stopped clones reduced median aconfigd waits
-from 120 to 113 ms. The five vdc calls totaled 121 and 120 ms respectively.
-Median boot completion moved from 2.621 to 2.596 s, faster in three
-pairs. One baseline took 3.389 s, with delays across multiple stages.
-In a separate pair, five batches of 1,500 shell truncations of one file
-took 238 and 170 ms per batch at the median, including shell startup.
+A new file inherits its group and encryption policy using the parent
+checked for creation in the same `openat`. In eight alternating pairs
+on the M6, opening and closing 180 new files took 9.47 ms of median
+guest CPU vs 11.50 ms on b9d249038, faster in all eight. Reopening
+existing files with truncation took 5.19 vs 5.21 ms. Writable DATA
+descriptions retain their writer lease through truncation and allocation.
+Read-only `O_TRUNC` takes a temporary lease. Reducing lease shards from
+256 to 32 previously saved under 2 ms of median aconfigd wait and
+slowed all three boots, so the count remains 256.
 
 The 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own

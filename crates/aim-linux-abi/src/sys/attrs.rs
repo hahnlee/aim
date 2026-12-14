@@ -999,7 +999,6 @@ pub fn created(
         return Ok(());
     }
     let guest = guest();
-    let (uid, mut gid) = ids(FS);
     let parent_name = guest
         .rsplit_once('/')
         .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
@@ -1014,7 +1013,19 @@ pub fn created(
         || parent.guest.clone(),
         &mut parent_stat,
     );
-    super::fscrypt::inherit(Host::Path(&parent.host), parent_stat.st_dev, host)?;
+    created_in(host, guest, mode, &parent.host, &parent_stat)
+}
+
+/// Record a new inode using the directory checked for creation.
+pub(super) fn created_in(
+    host: Host,
+    guest: String,
+    mode: Option<u32>,
+    parent: &CStr,
+    parent_stat: &libc::stat,
+) -> Result<(), crate::errno::Errno> {
+    let (uid, mut gid) = ids(FS);
+    super::fscrypt::inherit(Host::Path(parent), parent_stat.st_dev, host)?;
     let mut mode = mode;
     if parent_stat.st_mode & libc::S_ISGID != 0 {
         gid = parent_stat.st_gid;

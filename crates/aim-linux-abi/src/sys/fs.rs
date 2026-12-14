@@ -406,10 +406,20 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         }
     }
     let image_stat = r.image_stat();
-    if attrs::recording() {
-        if let Err(error) = open_permissions(r, flags, creating, id, image_stat.as_ref()) {
-            return -(error as i64);
+    let mut creation_parent = None;
+    if creating {
+        let (host, stat) = match resolved_parent(r) {
+            Ok(parent) => parent,
+            Err(error) => return -(error as i64),
+        };
+        if !attrs::permits(&stat, 3, id, attrs::FS) {
+            return -(errno::EACCES as i64);
         }
+        creation_parent = host.map(|path| (path, stat));
+    } else if attrs::recording()
+        && let Err(error) = open_permissions(r, flags, id, image_stat.as_ref())
+    {
+        return -(error as i64);
     }
     // O_PATH pins the original inode even when a translated ELF exists.
     if flags & O_PATH == 0
@@ -487,9 +497,10 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     }
     if creating {
         let host = attrs::Host::Fd(fd);
-        if let Err(error) = created_mode(host, mode as u32)
-            .and_then(|mode| attrs::created(host, || r.guest.clone(), mode))
-        {
+        if let Err(error) = created_mode(host, mode as u32).and_then(|mode| match creation_parent {
+            Some((parent, stat)) => attrs::created_in(host, r.guest.clone(), mode, &parent, &stat),
+            None => attrs::created(host, || r.guest.clone(), mode),
+        }) {
             unsafe {
                 libc::close(fd);
             }
@@ -632,18 +643,9 @@ pub(super) fn created_mode(host: attrs::Host, want: u32) -> Result<Option<u32>, 
 fn open_permissions(
     r: &vfs::Resolved,
     flags: u64,
-    creating: bool,
     id: &super::cred::Identity,
     image_stat: Option<&libc::stat>,
 ) -> Result<(), errno::Errno> {
-    if creating {
-        let stat = stat_resolved_parent(r)?;
-        return if attrs::permits(&stat, 3, id, attrs::FS) {
-            Ok(())
-        } else {
-            Err(errno::EACCES)
-        };
-    }
     // Guest attributes apply to a copy. Translation uses the host identity.
     let mut stat = match image_stat {
         Some(stat) => *stat,
@@ -1959,6 +1961,10 @@ fn stat_at_as(
 /// ownership view: by its host path, as a locked directory's guest path
 /// has no-key names, which only a walk maps.
 pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errno::Errno> {
+    resolved_parent(r).map(|(_, stat)| stat)
+}
+
+fn resolved_parent(r: &vfs::Resolved) -> Result<(Option<CString>, libc::stat), errno::Errno> {
     let parent = |path: &[u8]| -> Result<Vec<u8>, errno::Errno> {
         match path.iter().rposition(|&byte| byte == b'/') {
             Some(0) => Ok(b"/".to_vec()),
@@ -1968,7 +1974,7 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
     };
     let guest = String::from_utf8(parent(r.guest.as_bytes())?).map_err(|_| errno::EINVAL)?;
     if vfs::fuse_route(&guest).is_some() || procfs::stat(&guest, true).is_some() {
-        return attrs::path_stat(&guest);
+        return attrs::path_stat(&guest).map(|stat| (None, stat));
     }
     let host = CString::new(parent(r.host.as_bytes())?).map_err(|_| errno::EINVAL)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1977,7 +1983,7 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
         return Err(errno::last());
     }
     attrs::apply(attrs::Host::Path(&host), || guest.clone(), &mut st);
-    Ok(st)
+    Ok((Some(host), st))
 }
 
 /// stat of a resolved path (`follow` as it was resolved), with the
