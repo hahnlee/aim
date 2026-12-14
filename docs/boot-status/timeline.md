@@ -231,14 +231,21 @@ slowed all three boots, so the count remains 256.
 In one boot, aconfigd requested 1 GiB per `copy_file_range` call.
 The 56 transfers totaled 7,274 bytes, followed by 56 EOF probes.
 Implicit-offset reads into the runtime's own buffer skip guest memory
-validation while retaining descriptor and fs-verity checks. In eight
-alternating pairs against 3f85fc4a9, median CPU for 280 copies with
-rewinds and EOF probes fell from 1.11 to 0.86 ms at 70 bytes and from
-1.14 to 0.89 ms at 1,763 bytes. All four sizes through 128 KiB + 17
-bytes improved in every pair. In two instrumented boots, mainline
-aconfigd spent 0.10–0.11 ms preparing buffers, 5.1–7.7 ms reading
-and 1.0–1.4 ms writing. A [read-only destination](https://github.com/hahnlee/aim/issues/3209)
+validation while retaining descriptor and fs-verity checks. A
+[read-only destination](https://github.com/hahnlee/aim/issues/3209)
 can still advance the input offset on failure.
+
+For a nonempty DATA file of at most one Darwin page (16 KiB) opened
+read-only without truncation, `F_RDADVISE` requests asynchronous
+read-ahead during open. It does not move the file offset or supply
+bytes to the guest. In two diagnostic boots per build, the 48 mainline
+aconfigd copies spent 0.58–0.65 ms in host `readv` vs 5.32–5.70 ms
+on b0641bb2f, excluding EOF probes. In four further alternating pairs,
+median `copy_file_range` time fell from 6.22 to 2.33 ms but `openat`
+rose from 23.54 to 27.30 ms. Their sum improved in only two pairs
+(30.16 vs 29.63 ms). One instrumented clone hit the
+[normal detach deadline](https://github.com/hahnlee/aim/issues/3210)
+after capture.
 
 The 144 `chmod`/`chown` operations on pins take about 0.017 s (#3007).
 A pin is an empty file of its own, as bpffs gives each pin its own

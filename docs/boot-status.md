@@ -7,13 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[Reading into the runtime copy buffer](boot-status/timeline.md#early-service-waits)
-reduced CPU for small file copies by 22% vs 3f85fc4a9. Median aconfigd
-wait was 123.2 vs 123.6 ms. Repeat boot took 2.220 vs 2.210 s (six of
-16 pairs faster). Median guest-init CPU through boot rose from 847 to
-855 ms. All 32 clones passed BPF and odsign, forked SystemServer natively
-and detached without a recorded crash. One other child per build used
-[spawn fallback](https://github.com/hahnlee/aim/issues/3175).
+[Darwin read-ahead for small DATA files](boot-status/timeline.md#early-service-waits)
+reduced median aconfigd wait from 135.3 to 116.0 ms vs b0641bb2f (seven
+of eight pairs faster). Median repeat boot fell from 2.267 to 2.235 s
+(six of eight). Excluding the pair with a 2.594 s baseline, medians were
+2.258 and 2.250 s. Median guest-init CPU fell from 871 to 850 ms through
+boot and was nearly flat through boot plus 650 ms (1,129 vs 1,128 ms).
+All 16 clones passed BPF and odsign, forked SystemServer natively and
+detached with no spawn fallback or recorded crash.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
