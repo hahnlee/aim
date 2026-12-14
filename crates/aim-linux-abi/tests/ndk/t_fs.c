@@ -332,6 +332,20 @@ static void copies(void) {
   char b[8] = {0};
   CHECK(pread(dst, b, 4, 0) == 4 && !memcmp(b, "me p", 4));
   CHECK(pread(dst, b, 4, 100) == 4 && !memcmp(b, "copy", 4));
+  // A large request on a short file advances both implicit offsets only
+  // by the bytes copied. An EOF probe leaves them and the suffix alone.
+  CHECK(lseek(src, 5, SEEK_SET) == 5 && lseek(dst, 8, SEEK_SET) == 8);
+  CHECK(copy_file_range(src, NULL, dst, NULL, 1 << 30, 0) == 9);
+  CHECK(copy_file_range(src, NULL, dst, NULL, 1 << 30, 0) == 0);
+  CHECK(lseek(src, 0, SEEK_CUR) == 14 && lseek(dst, 0, SEEK_CUR) == 17);
+  char tail[9];
+  CHECK(pread(dst, tail, 9, 8) == 9 && !memcmp(tail, "me please", 9));
+  CHECK(pread(dst, b, 4, 100) == 4 && !memcmp(b, "copy", 4));
+  int wo = open(p("src"), O_WRONLY);
+  CHECK(wo >= 0);
+  CHECK(copy_file_range(wo, NULL, dst, NULL, 1 << 30, 0) == -1 && errno == EBADF);
+  CHECK(lseek(dst, 0, SEEK_CUR) == 17);
+  close(wo);
   int pp[2];
   pipe(pp);
   loff_t s0 = 0;

@@ -7,15 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[Reusing the parent at file creation](boot-status/timeline.md#early-service-waits)
-cut CPU for new opens by 18% vs b9d249038. Median aconfigd wait was
-122.4 vs 123.7 ms (nine of 16 pairs faster). Repeat boot medians were
-2.213 vs 2.233 s, but only seven pairs improved and the median paired
-change was 16 ms slower. Median guest-init CPU through boot was 865 vs
-844 ms. All 32 clones passed BPF and odsign, forked SystemServer natively
-and detached without a recorded crash. Other children used
-[spawn fallback](https://github.com/hahnlee/aim/issues/3175) twice on
-the new build and once on the baseline.
+[Reading into the runtime copy buffer](boot-status/timeline.md#early-service-waits)
+reduced CPU for small file copies by 22% vs 3f85fc4a9. Median aconfigd
+wait was 123.2 vs 123.6 ms. Repeat boot took 2.220 vs 2.210 s (six of
+16 pairs faster). Median guest-init CPU through boot rose from 847 to
+855 ms. All 32 clones passed BPF and odsign, forked SystemServer natively
+and detached without a recorded crash. One other child per build used
+[spawn fallback](https://github.com/hahnlee/aim/issues/3175).
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

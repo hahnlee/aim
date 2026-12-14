@@ -848,8 +848,25 @@ pub(super) fn is_path_fd(fd: i32) -> bool {
         || super::fuse_client::get(fd).is_some_and(|file| file.flags as u64 & O_PATH != 0)
 }
 
+/// A syscall's own scratch buffer needs the same descriptor checks as a
+/// guest read, but no guest VM walk. Only the returned prefix is used.
+pub(super) fn read_for_copy(fd: i32, buf: &mut [u8]) -> i64 {
+    let pin = match fdtab::pin_guest_io(fd) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    if let Err(error) = check_io_access(&pin, false) {
+        return -(error as i64);
+    }
+    let addr = buf.as_mut_ptr() as u64;
+    read_pinned(pin, &one(addr, buf.len()), true).unwrap_or_else(|| {
+        // SAFETY: buf is writable for its entire length.
+        errno::check(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } as i64)
+    })
+}
+
 /// read/readv on an fd with Linux state. None: a plain host fd.
-fn special_read(fd: i32, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
+fn special_read(fd: i32, iov: &[libc::iovec], scalar: bool) -> Option<i64> {
     let pin = match fdtab::pin_guest_io(fd) {
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
@@ -857,6 +874,10 @@ fn special_read(fd: i32, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
     if let Err(error) = prepare_iov(&pin, iov, false, false) {
         return Some(-(error as i64));
     }
+    read_pinned(pin, iov, scalar)
+}
+
+fn read_pinned(pin: fdtab::Pinned, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if pin.regular_access().is_some()
@@ -1322,13 +1343,7 @@ fn iovs(ptr: u64, n: u64) -> Result<Vec<libc::iovec>, i64> {
         })
         .collect())
 }
-/// `positioned`: the transfer is at a given offset, not the file's.
-fn prepare_iov(
-    pin: &fdtab::Pinned,
-    iov: &[libc::iovec],
-    write: bool,
-    positioned: bool,
-) -> Result<(), errno::Errno> {
+fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno> {
     if matches!(pin.kind(), Some(Kind::Path(_))) {
         return Err(EBADF);
     }
@@ -1360,6 +1375,17 @@ fn prepare_iov(
             return Err(EBADF);
         }
     }
+    Ok(())
+}
+
+/// `positioned`: the transfer is at a given offset, not the file's.
+fn prepare_iov(
+    pin: &fdtab::Pinned,
+    iov: &[libc::iovec],
+    write: bool,
+    positioned: bool,
+) -> Result<(), errno::Errno> {
+    check_io_access(pin, write)?;
     let length = iov
         .iter()
         .try_fold(0usize, |sum, vector| sum.checked_add(vector.iov_len))
