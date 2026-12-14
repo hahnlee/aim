@@ -77,6 +77,20 @@ thread used about 124–131 ms of CPU and four package parsers used about
 preload, its main thread used about 148–164 ms. These samples include
 profiling overhead.
 
+## From AMS readiness to Home creation
+
+SystemServer waits for WebView preparation before phase 600. A worker
+maps the Trichrome APK and pins 20 MiB. For unwired ranges of at least
+16 MiB, the caller and one scoped worker now run Darwin `mlock` on
+disjoint page ranges. Both must finish before returning. If one fails,
+the other half is unwired. The guest limit check still covers the whole
+request. In separate diagnostic runs, median time inside the pin fell
+from 15.4 ms (six boots) to 7.7 ms (four boots).
+
+A later [RoleService wait](https://github.com/hahnlee/aim/issues/3221)
+lasted 15–17 ms in three diagnostic boots. The foreground thread woke
+the main thread just after returning from `epoll_pwait`.
+
 ## Boot timeline (2026-09-30)
 
 One disposable data directory, first and second boot, host load about 9

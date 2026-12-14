@@ -2035,8 +2035,7 @@ pub fn mlock(nr: u64, a: [u64; 6]) -> i64 {
     }
     // Darwin's user wiring nests; Linux mlock does not. Wire only new pages.
     for (i, &(start, len)) in unwired.iter().enumerate() {
-        if unsafe { libc::mlock(start as *const _, len as usize) } < 0 {
-            let error = errno::last();
+        if let Err(error) = wire(start, len) {
             for &(start, len) in &unwired[..i] {
                 unsafe {
                     libc::munlock(start as *const _, len as usize);
@@ -2046,6 +2045,42 @@ pub fn mlock(nr: u64, a: [u64; 6]) -> i64 {
         }
     }
     0
+}
+
+// Darwin faults pages in synchronously while wiring. For large entries
+// overlap two disjoint ranges, keeping the caller's mlock lock throughout.
+fn wire(start: u64, len: u64) -> Result<(), i32> {
+    let pin = |addr: u64, size: u64| {
+        // SAFETY: Darwin validates the range and reports unmapped pages.
+        if unsafe { libc::mlock(addr as *const _, size as usize) } < 0 {
+            Err(errno::last())
+        } else {
+            Ok(())
+        }
+    };
+    if len < 16 * 1024 * 1024 {
+        return pin(start, len);
+    }
+    let left = (len / 2) & !(PAGE - 1);
+    let mid = start + left;
+    std::thread::scope(|scope| {
+        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || pin(mid, len - left))
+        else {
+            return pin(start, len);
+        };
+        let first = pin(start, left);
+        let second = worker.join().expect("mlock worker");
+        // Roll back only the half that this call successfully wired.
+        let (addr, size, error) = match (first, second) {
+            (Ok(()), Ok(())) => return Ok(()),
+            (Err(e), Err(_)) => return Err(e),
+            (Ok(()), Err(e)) => (start, left, e),
+            (Err(e), Ok(())) => (mid, len - left, e),
+        };
+        // SAFETY: this half was previously unwired and pin succeeded.
+        unsafe { libc::munlock(addr as *const _, size as usize) };
+        Err(error)
+    })
 }
 
 const MEMBARRIER_CMD_QUERY: u64 = 0;
@@ -2391,10 +2426,26 @@ mod tests {
             0
         );
         assert_eq!(lock(ptr as u64, bytes as u64), 0);
-        assert!(vmmap::region_at(ptr as u64).unwrap().usage.wired);
-        assert_eq!(unlock(ptr as u64, bytes as u64), 0);
+        let base = ptr as u64;
+        let len = bytes as u64;
+        assert!(vmmap::region_at(base).unwrap().usage.wired);
+        assert!(vmmap::region_at(base + len - PAGE).unwrap().usage.wired);
+        assert_eq!(unlock(base, len), 0);
+
+        // Bypass the guest's hole check to exercise host failure on either
+        // side of the split. The other half must not retain a wire.
+        let hole = base + len / 2;
+        // SAFETY: remove one page from the middle of our mapping.
+        assert_eq!(unsafe { libc::munmap(hole as *mut _, PAGE as usize) }, 0);
+        for start in [base, base + len / 3] {
+            assert!(wire(start, 2 * len / 3).is_err());
+            assert!(!vmmap::region_at(base).unwrap().usage.wired);
+            assert!(!vmmap::region_at(base + len - PAGE).unwrap().usage.wired);
+        }
+        // SAFETY: release the two remaining parts of the mapping.
         unsafe {
-            libc::munmap(ptr, bytes);
+            libc::munmap(ptr, bytes / 2);
+            libc::munmap((hole + PAGE) as *mut _, bytes / 2 - PAGE as usize);
         }
     }
 
