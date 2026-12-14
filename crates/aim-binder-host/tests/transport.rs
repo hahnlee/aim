@@ -446,9 +446,11 @@ fn more_waiting_threads_than_workers() {
         &mut Own,
     )
     .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
     let all_delivered = std::sync::Arc::new(std::sync::Barrier::new(n));
     for i in 0..n {
         let all_delivered = all_delivered.clone();
+        let done = done.clone();
         std::thread::spawn(move || {
             let tid = 1000 + i as i32;
             let mut enter = Vec::new();
@@ -467,11 +469,21 @@ fn more_waiting_threads_than_workers() {
             let mut reply = Vec::new();
             cmd(&mut reply, BC_FREE_BUFFER, &call.buffer.to_le_bytes());
             cmd(&mut reply, BC_REPLY, &TransactionData::default().encode());
-            write_read(&mgr, tid, &reply, false).unwrap();
+            // Half the loopers also read their completion. Neither group
+            // submits a further request to drive the worker's queued reply.
+            let read = i % 2 == 0;
+            let ack = write_read(&mgr, tid, &reply, read).unwrap();
+            if read {
+                assert!(
+                    returns(&ack)
+                        .iter()
+                        .any(|(c, _)| *c == BR_TRANSACTION_COMPLETE)
+                );
+            }
+            done.send(()).unwrap();
         });
     }
     let caller = open(&client, 10_001, "u:r:shell:s0");
-    let (done, finished) = std::sync::mpsc::channel();
     for i in 0..n {
         let done = done.clone();
         std::thread::spawn(move || {
@@ -489,10 +501,11 @@ fn more_waiting_threads_than_workers() {
             done.send(()).unwrap();
         });
     }
-    for _ in 0..n {
+    drop(done);
+    for _ in 0..2 * n {
         finished
             .recv_timeout(Duration::from_secs(20))
-            .expect("a call never completed");
+            .expect("a caller or looper never completed");
     }
 }
 

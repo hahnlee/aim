@@ -178,15 +178,23 @@ runs it alone. The `client` module is what the syscall layer calls
   eight uninstrumented pairs, median worker CPU over the first 3.45 s
   rose from 442.6 to 451.3 ms, with four pairs lower. This window
   includes a variable amount of post-boot work.
-- **Hand-offs.** A daemon thread sends the answers it produced when it is
-  done with a request, one of them in the same `mach_msg` that waits for
-  its next request, so the thread it wakes can take this CPU as this one
-  blocks, as Linux wakes the target of a binder call synchronously. A
-  resumed answer, whose thread waits for a transaction or a reply, goes
-  there before the daemon thread's own. Each worker swaps its thread-local
-  queue with an empty one and drains the replies outside the borrow,
-  keeping capacity for later calls. The latency test samples Darwin CPU
-  time across the worker pool at the boundaries of each timed batch.
+- **Hand-offs.** A worker sends resumed answers before acknowledging its
+  own request. A caller can then start processing the reply while the
+  worker sends the server's completion in the same `mach_msg` that waits
+  for its next request. If the request parked, the last resumed answer
+  takes that slot. An answer retaining files always sends separately so
+  it can release them promptly. The server still receives
+  `BR_TRANSACTION_COMPLETE` without having to issue another read.
+  The worker drains replies outside the thread-local borrow and reuses
+  both queues.
+
+  In 24 alternating pairs of 20,000 small calls against 353c01b9a,
+  median p99 fell from 21.77 to 19.36 µs and p90 from 15.79 to 14.53 µs.
+  Both fell in every pair. Median p50 rose from 11.21 to 11.52 µs.
+  The last 12 pairs also measured CPU across the entire test process,
+  including the server looper. Median CPU per call fell from 14.74 to
+  14.11 µs, lower in nine pairs. Each call still used six messages
+  and seven Mach syscalls.
 - **Guest memory.** The daemon never reads guest memory. The shim sends the
   argument structure and gathers what the driver will read from the write
   stream: each `BC_TRANSACTION`/`BC_REPLY`'s data and offsets, and for

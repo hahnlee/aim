@@ -80,6 +80,18 @@ fn worker_cpu() -> Duration {
     Duration::from_nanos(nanos)
 }
 
+/// Include the server looper so moving work between peers counts once.
+fn process_cpu() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes a single timespec to the local buffer.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    assert_eq!(rc, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 /// Darwin TASK_EVENTS_INFO counts the caller, looper and daemon together.
 /// Sample only at batch boundaries and run this test in isolation.
 fn task_events() -> [u32; 3] {
@@ -172,11 +184,13 @@ fn small_call_round_trip_latency() {
     let mut previous: Option<u64> = None;
     let mut cpu = (Duration::ZERO, Duration::ZERO);
     let mut workers = Duration::ZERO;
+    let mut total = Duration::ZERO;
     let mut events = [0; 3];
     for i in 0..warmup + iterations + 1 {
         if i == warmup {
             events = task_events();
             workers = worker_cpu();
+            total = process_cpu();
             cpu = thread_times();
         }
         let mut write = Vec::new();
@@ -203,6 +217,7 @@ fn small_call_round_trip_latency() {
         previous = Some(reply.buffer);
         if i == warmup + iterations - 1 {
             let now = thread_times();
+            total = process_cpu() - total;
             workers = worker_cpu() - workers;
             cpu = (now.0 - cpu.0, now.1 - cpu.1);
             for (value, end) in events.iter_mut().zip(task_events()) {
@@ -241,7 +256,9 @@ fn small_call_round_trip_latency() {
     );
     let [sent, mach, switches] = events.map(|n| n as f64 / iterations as f64);
     eprintln!(
-        "task per call: {sent:.2} messages sent, {mach:.2} Mach syscalls, {switches:.2} context switches"
+        "task per call: {sent:.2} messages sent, {mach:.2} Mach syscalls, \
+         {switches:.2} context switches, {:.3} µs CPU",
+        per_call(total),
     );
 }
 

@@ -949,13 +949,9 @@ fn valid_exported_files(io: &Ioctl, ports: &[Port]) -> bool {
 /// ([`Driver::ioctl_or_park`]), and the thread that brings its work
 /// answers it.
 ///
-/// A worker sends the answers of the calls it resumed, and its own, when it
-/// is done with the request. One goes out in the `mach_msg` that waits for
-/// the next request, so the thread it wakes can take this CPU as the worker
-/// blocks, as Linux wakes the target of a binder call synchronously: a
-/// resumed one, whose thread waits for a transaction or a reply, before the
-/// worker's own.
-
+/// Send resumed answers first so a caller can start handling its reply
+/// while the worker acknowledges the server. Combine that acknowledgement
+/// with the next receive, or the last resumed answer if this request parked.
 struct Worker(Arc<Pool>);
 
 impl Worker {
@@ -991,13 +987,8 @@ impl Worker {
                 self.0.forget(port);
                 continue;
             }
-            answer = match resumed.pop() {
-                Some(last) => {
-                    resumed.drain(..).chain(own).for_each(Answer::send);
-                    Some(last)
-                }
-                None => own,
-            };
+            answer = own.or_else(|| resumed.pop());
+            resumed.drain(..).for_each(Answer::send);
         }
     }
 
