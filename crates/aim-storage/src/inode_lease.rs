@@ -8,8 +8,8 @@
 //! another inode) of the file of its shard (the slot's top byte), held as
 //! an open-file-description lock: each lease opens the file for itself,
 //! its lock goes with that open file (aliases, fork, SCM_RIGHTS) and ends
-//! at its final close, as a flock would. The open file's position is the
-//! slot, which tells what it holds. The kernel scans a file's locks on
+//! at its final close, as a flock would. Only a transferable writer carries
+//! its slot in the file position. The kernel scans a file's locks on
 //! every lock operation, so the 256 shards keep each list to a share of
 //! the device's held leases. Exclusion is by slot, so two inodes whose
 //! 62-bit slots collide (a chance of 2^-62 a pair) share their locks: a
@@ -285,7 +285,7 @@ impl Inode {
         &self.0.directory.path
     }
     /// An open file of the `kind` lock file of this inode's device and
-    /// shard, at its slot.
+    /// shard. Lock ranges are absolute, independent of file position.
     fn lock_file(&self, kind: &str) -> io::Result<PrivateFd> {
         let identity = self.identity();
         let name = std::ffi::CString::new(format!(
@@ -325,9 +325,6 @@ impl Inode {
         }
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
-        }
-        if unsafe { libc::lseek(fd.as_raw_fd(), self.slot(), libc::SEEK_SET) } < 0 {
-            return Err(io::Error::last_os_error());
         }
         Ok(fd)
     }
@@ -419,6 +416,10 @@ impl Admission {
             libc::LOCK_EX | libc::LOCK_NB,
         )?;
         let descriptor = self.inode.lock_file("writers")?;
+        // The receiver checks this slot in adopt_private_writer.
+        if unsafe { libc::lseek(descriptor.as_raw_fd(), self.inode.slot(), libc::SEEK_SET) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         locked(
             descriptor.as_fd(),
             self.inode.slot(),
@@ -955,6 +956,33 @@ pub(crate) mod tests {
         drop(lease);
         assert!(fixture.inode.admission().unwrap().exclusive().is_ok());
         println!("{MARKER}");
+    }
+    #[test]
+    fn only_the_writer_carrier_needs_a_slot_in_its_position() {
+        let fixture = Fixture::new();
+        let inode = &fixture.inode;
+        let _lock = inode.offset_lock().unwrap();
+        let offset = inode.offset_file().unwrap();
+        assert_eq!(
+            unsafe { libc::lseek(offset.as_raw_fd(), 0, libc::SEEK_CUR) },
+            0
+        );
+
+        let writer = inode
+            .admission()
+            .unwrap()
+            .writer()
+            .unwrap()
+            .into_fd()
+            .unwrap();
+        let fd = writer.as_raw_fd();
+        assert_eq!(unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }, inode.slot());
+        let wrong = inode.slot() ^ 1;
+        assert_eq!(unsafe { libc::lseek(fd, wrong, libc::SEEK_SET) }, wrong);
+        assert_eq!(
+            inode.adopt_writer(writer).err().unwrap().raw_os_error(),
+            Some(libc::EINVAL)
+        );
     }
     #[test]
     fn offset_lock_parallel_readers_open_same_node_and_preserve_shared_position() {

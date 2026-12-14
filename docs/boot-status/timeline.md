@@ -221,21 +221,18 @@ translation checks after open.
 For regular files, `O_CREAT` uses the permission check's lookup under
 the directory lock to distinguish existing files from missing ones.
 A new file inherits its group and encryption policy from the checked
-parent. Reopening and closing 180 existing files with `O_CREAT | O_TRUNC`
-took 4.90 vs 5.02 ms of median guest CPU on 600f487d4 (11 of 12 pairs
-faster). Creating 180 files took 9.18 vs 9.20 ms. Writable DATA
-descriptions retain their writer lease through truncation and allocation.
-Read-only `O_TRUNC` takes a temporary lease. Reducing lease shards from
-256 to 32 previously saved under 2 ms of median aconfigd wait and
-slowed all three boots, so the count remains 256.
-
+parent. Writable DATA descriptions retain their writer lease through
+truncation and allocation. Read-only `O_TRUNC` takes a temporary lease.
 The fs-verity store reuses the type check's stat on the same borrowed
-descriptor to identify the inode. Writer admission still rechecks
-identity. In 32 alternating in-process pairs, 5,000 handle opens took
-5.61 vs 7.37 ms of median CPU, or 55.77 vs 57.46 ms including the
-offset lock file (27 pairs faster). With verity enabled, 180 guest
-read-only opens and closes took 7.00 vs 7.16 ms on 77bb27faf across
-36 pairs (24 faster). The first 12 pairs had a slower median.
+descriptor to identify the inode. Writer admission rechecks identity.
+
+Locks use absolute byte ranges across 256 shards. Only a transferable
+writer seeks to its slot so the receiver can validate it. Against
+e4fc8f71a, 5,000 inode opens including the offset lock file took 53.80
+vs 55.01 ms of median CPU (29 of 32 pairs faster). With verity enabled,
+180 guest open/close cycles took 6.72 vs 6.79 ms for reads and 13.78
+vs 13.88 ms for `O_CREAT | O_TRUNC` on existing files (25 and 26 of
+36 pairs faster). An earlier 32-shard trial slowed all three boots.
 
 The fs-verity store encodes the 36-byte inode binding as 72 lowercase
 hex digits in a fixed buffer for both lookup and publication. In 12

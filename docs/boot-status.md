@@ -7,13 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [one fewer fstat per fs-verity open](boot-status/timeline.md#early-service-waits),
-median repeat boot was 2.182 s vs 2.204 s on 77bb27faf (six of eight
-pairs faster). Guest-init CPU through boot was 847 vs 855 ms (four
-pairs faster), and 1467 vs 1464 ms over the first 3.45 s. Aconfigd
-waits totaled 120.4 vs 123.5 ms (five pairs faster). All 16 clones
+With [seeks limited to transferable writer leases](boot-status/timeline.md#early-service-waits),
+median repeat boot was 2.200 s vs 2.192 s on e4fc8f71a (eight of 16
+pairs faster). The first eight pairs were 52 ms slower by median,
+the next eight 11 ms faster with order and runtime paths reversed.
+Guest-init CPU through boot rose from 846 to 874 ms (five pairs
+faster). Aconfigd waits totaled 120.6 vs 121.6 ms. All 32 clones
 passed BPF and odsign, forked SystemServer natively without spawn
-fallback and detached normally. No crash buffer entries were recorded.
+fallback and detached normally. Crash buffers were empty.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
