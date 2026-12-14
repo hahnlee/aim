@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [seeks limited to transferable writer leases](boot-status/timeline.md#early-service-waits),
-median repeat boot was 2.200 s vs 2.192 s on e4fc8f71a (eight of 16
-pairs faster). The first eight pairs were 52 ms slower by median,
-the next eight 11 ms faster with order and runtime paths reversed.
-Guest-init CPU through boot rose from 846 to 874 ms (five pairs
-faster). Aconfigd waits totaled 120.6 vs 121.6 ms. All 32 clones
-passed BPF and odsign, forked SystemServer natively without spawn
-fallback and detached normally. Crash buffers were empty.
+With [lock files opened for one access mode](boot-status/timeline.md#early-service-waits),
+median repeat boot was 2.224 s vs 2.213 s on bcc16e672 (eight of 16
+pairs faster). Guest-init CPU through boot was 865 vs 869 ms (ten pairs
+faster). All 32 clones passed BPF and odsign, forked SystemServer
+natively without spawn fallback and detached normally. One candidate
+logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+The separate baseline data setup logged one host-threads fallback.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

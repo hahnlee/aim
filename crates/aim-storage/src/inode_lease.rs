@@ -286,7 +286,7 @@ impl Inode {
     }
     /// An open file of the `kind` lock file of this inode's device and
     /// shard. Lock ranges are absolute, independent of file position.
-    fn lock_file(&self, kind: &str) -> io::Result<PrivateFd> {
+    fn lock_file(&self, kind: &str, access: i32) -> io::Result<PrivateFd> {
         let identity = self.identity();
         let name = std::ffi::CString::new(format!(
             "{:x}.{kind}.{:02x}",
@@ -298,7 +298,8 @@ impl Inode {
             // Opens racing an O_CREAT of the same new name can fail with
             // ENOENT on Darwin: only one creates it, the others open it.
             let directory = self.0.directory.descriptor.as_raw_fd();
-            let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // Opening a FIFO in one direction must not block before fstat.
+            let flags = access | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             let mut fd = unsafe { libc::openat(directory, name.as_ptr(), flags) };
             if fd < 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
                 fd = unsafe {
@@ -328,6 +329,17 @@ impl Inode {
         }
         Ok(fd)
     }
+    fn locked_file(&self, kind: &str, operation: i32) -> io::Result<PrivateFd> {
+        // Darwin needs only read access for F_RDLCK and write access for F_WRLCK.
+        let access = if operation & libc::LOCK_SH != 0 {
+            libc::O_RDONLY
+        } else {
+            libc::O_WRONLY
+        };
+        let fd = self.lock_file(kind, access)?;
+        locked(fd.as_fd(), self.slot(), operation)?;
+        Ok(fd)
+    }
     fn slot(&self) -> i64 {
         self.0.slot
     }
@@ -335,8 +347,7 @@ impl Inode {
         if Identity::from_fd(self.source())? != self.identity() {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        let metadata = self.lock_file("admission")?;
-        locked(metadata.as_fd(), self.slot(), libc::LOCK_EX)?;
+        let metadata = self.locked_file("admission", libc::LOCK_EX)?;
         Ok(Admission {
             inode: self.clone(),
             _metadata: metadata,
@@ -352,7 +363,7 @@ impl Inode {
         if let Some(descriptor) = self.0.offset.descriptor.get() {
             return Ok(descriptor);
         }
-        let opened = self.lock_file("offset")?;
+        let opened = self.lock_file("offset", libc::O_WRONLY)?;
         Ok(self.0.offset.descriptor.get_or_init(|| opened))
     }
     pub fn offset_lock(&self) -> io::Result<OffsetLock> {
@@ -386,14 +397,15 @@ impl Inode {
     }
     pub fn adopt_private_writer(&self, carrier: PrivateFd) -> io::Result<WriterLease> {
         let admission = self.admission()?;
-        let expected = self.lock_file("writers")?;
+        let expected = self.lock_file("writers", libc::O_RDONLY)?;
         if Identity::from_fd(carrier.as_fd())? != Identity::from_fd(expected.as_fd())?
             || unsafe { libc::lseek(carrier.as_raw_fd(), 0, libc::SEEK_CUR) } != self.slot()
         {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let denial = admission.inode.lock_file("denials")?;
-        locked(denial.as_fd(), self.slot(), libc::LOCK_EX | libc::LOCK_NB)?;
+        let _denial = admission
+            .inode
+            .locked_file("denials", libc::LOCK_EX | libc::LOCK_NB)?;
         locked(carrier.as_fd(), self.slot(), libc::LOCK_SH | libc::LOCK_NB)?;
         Ok(WriterLease {
             inode: admission.inode.clone(),
@@ -409,22 +421,16 @@ impl Admission {
         self.inode.source()
     }
     pub fn writer(&self) -> io::Result<WriterLease> {
-        let denial = self.inode.lock_file("denials")?;
-        locked(
-            denial.as_fd(),
-            self.inode.slot(),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )?;
-        let descriptor = self.inode.lock_file("writers")?;
+        let _denial = self
+            .inode
+            .locked_file("denials", libc::LOCK_EX | libc::LOCK_NB)?;
+        let descriptor = self
+            .inode
+            .locked_file("writers", libc::LOCK_SH | libc::LOCK_NB)?;
         // The receiver checks this slot in adopt_private_writer.
         if unsafe { libc::lseek(descriptor.as_raw_fd(), self.inode.slot(), libc::SEEK_SET) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        locked(
-            descriptor.as_fd(),
-            self.inode.slot(),
-            libc::LOCK_SH | libc::LOCK_NB,
-        )?;
         Ok(WriterLease {
             inode: self.inode.clone(),
             descriptor,
@@ -433,42 +439,30 @@ impl Admission {
     /// Linux deny_write_access permits concurrent readers while denying writers.
     /// Admission serializes the probe and retained denial with writer admission.
     pub fn deny_writers(&self) -> io::Result<ExclusiveLease> {
-        let writers = self.inode.lock_file("writers")?;
-        locked(
-            writers.as_fd(),
-            self.inode.slot(),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )?;
-        let descriptor = self.inode.lock_file("denials")?;
-        locked(
-            descriptor.as_fd(),
-            self.inode.slot(),
-            libc::LOCK_SH | libc::LOCK_NB,
-        )?;
+        let _writers = self
+            .inode
+            .locked_file("writers", libc::LOCK_EX | libc::LOCK_NB)?;
+        let descriptor = self
+            .inode
+            .locked_file("denials", libc::LOCK_SH | libc::LOCK_NB)?;
         Ok(ExclusiveLease {
             inode: self.inode.clone(),
             descriptor,
         })
     }
     pub fn enable_slot(&self) -> io::Result<EnableSlot> {
-        let descriptor = self.inode.lock_file("enable")?;
-        locked(
-            descriptor.as_fd(),
-            self.inode.slot(),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )?;
+        let descriptor = self
+            .inode
+            .locked_file("enable", libc::LOCK_EX | libc::LOCK_NB)?;
         Ok(ExclusiveLease {
             inode: self.inode.clone(),
             descriptor,
         })
     }
     pub fn exclusive(&self) -> io::Result<ExclusiveLease> {
-        let descriptor = self.inode.lock_file("writers")?;
-        locked(
-            descriptor.as_fd(),
-            self.inode.slot(),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )?;
+        let descriptor = self
+            .inode
+            .locked_file("writers", libc::LOCK_EX | libc::LOCK_NB)?;
         Ok(ExclusiveLease {
             inode: self.inode.clone(),
             descriptor,
@@ -956,6 +950,34 @@ pub(crate) mod tests {
         drop(lease);
         assert!(fixture.inode.admission().unwrap().exclusive().is_ok());
         println!("{MARKER}");
+    }
+    #[test]
+    fn lease_access_matches_the_lock_type() {
+        fn access(fd: &PrivateFd) -> i32 {
+            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            flags & libc::O_ACCMODE
+        }
+        let fixture = Fixture::new();
+        let inode = &fixture.inode;
+        assert_eq!(access(inode.offset_file().unwrap()), libc::O_WRONLY);
+        let admission = inode.admission().unwrap();
+        assert_eq!(access(&admission._metadata), libc::O_WRONLY);
+        let writer = admission.writer().unwrap();
+        assert_eq!(access(&writer.descriptor), libc::O_RDONLY);
+        busy(admission.deny_writers());
+        drop(writer);
+        let denial = admission.deny_writers().unwrap();
+        assert_eq!(access(&denial.descriptor), libc::O_RDONLY);
+        assert_eq!(
+            admission.writer().err().unwrap().raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        drop(denial);
+        assert_eq!(
+            access(&admission.exclusive().unwrap().descriptor),
+            libc::O_WRONLY
+        );
     }
     #[test]
     fn only_the_writer_carrier_needs_a_slot_in_its_position() {

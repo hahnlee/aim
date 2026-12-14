@@ -227,12 +227,20 @@ The fs-verity store reuses the type check's stat on the same borrowed
 descriptor to identify the inode. Writer admission rechecks identity.
 
 Locks use absolute byte ranges across 256 shards. Only a transferable
-writer seeks to its slot so the receiver can validate it. Against
-e4fc8f71a, 5,000 inode opens including the offset lock file took 53.80
-vs 55.01 ms of median CPU (29 of 32 pairs faster). With verity enabled,
-180 guest open/close cycles took 6.72 vs 6.79 ms for reads and 13.78
-vs 13.88 ms for `O_CREAT | O_TRUNC` on existing files (25 and 26 of
-36 pairs faster). An earlier 32-shard trial slowed all three boots.
+writer seeks to its slot so the receiver can validate it. Darwin opens
+each private lock file write-only for an exclusive lock and read-only
+for a shared lock. Guest file access is unchanged. Against bcc16e672,
+5,000 inode opens with an offset lock file took 35.37 vs 54.33 ms of
+median CPU. Adding writer admission took 33.65 vs 51.91 ms for 1,250
+opens. Both improved in all 32 pairs without sharing descriptors.
+With a fresh lease directory per open, creating the lock files for 180
+opens gave little change (8.40 vs 8.38 ms including the offset file,
+21.16 vs 21.11 ms with writer admission across 16 pairs).
+
+With verity enabled, 180 guest open/close cycles took 16.35 vs 19.23 ms
+for creation, 11.03 vs 13.83 ms for `O_CREAT | O_TRUNC` on existing
+files and 6.13 vs 6.73 ms for reads. The first two improved in all 36
+pairs and the last in 35. An earlier 32-shard trial slowed all three boots.
 
 The fs-verity store encodes the 36-byte inode binding as 72 lowercase
 hex digits in a fixed buffer for both lookup and publication. In 12
