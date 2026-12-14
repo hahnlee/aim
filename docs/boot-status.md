@@ -7,13 +7,15 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-Reusing [fs-verity admission workers](boot-status/timeline.md#early-service-waits)
-reduced median guest-init CPU over 3.45 s to 1.400 s vs 1.460 s on
-c57eb053a (seven of eight pairs). Median repeat boot was 2.181 vs
-2.214 s. Six pairs were faster, but one was 349 ms slower and the
-post-Zygote interval split evenly. All 16 measured boots passed BPF
-and odsign, forked SystemServer natively without fallback, unlocked
-user 0 with the same SystemServer PID and detached with empty crash buffers.
+[Concurrent smaps page scans](boot-status/files.md#referenced-pages)
+reduced median time from SystemServer start to PackageManager entry
+from 104 to 97 ms vs 47509c649 (seven of eight pairs). The
+[wait from AMS readiness to Home creation](https://github.com/hahnlee/aim/issues/3219)
+grew from 97 to 105 ms. Repeat boot medians were 2.141 and 2.130 s,
+with four pairs faster and a paired median change of +0.3 ms.
+All 16 measured boots passed BPF and odsign, forked SystemServer
+natively without fallback, unlocked user 0 with the same SystemServer
+PID and detached with empty crash buffers.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
