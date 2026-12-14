@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[SDK extension discovery](boot-status/timeline.md#early-service-waits)
-now overlaps user 0 storage setup. In ten repeat pairs against bd40921c5,
-median SDK start to Zygote fell from 258 to 248 ms. Whole boot took
-2.386 vs 2.411 s, including [attachment variation](https://github.com/hahnlee/aim/issues/3232).
-All 20 repeat boots reached Home, unlocked user 0 and completed with
-the original SystemServer PID. All detached with empty crash buffers.
+[Mount preparation](boot-status/timeline.md#data-image-attachment)
+after the attach wait fell from 15.0 to 5.6 ms in ten repeat pairs
+against 1fa7741d7. Median boot went from 2.131 to 2.114 s, faster in
+seven pairs. All 20 reached Home, unlocked user 0, retained SystemServer
+and detached. [GMS unstable](https://github.com/hahnlee/aim/issues/659)
+crashed once per build.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

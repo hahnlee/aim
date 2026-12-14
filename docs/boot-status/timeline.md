@@ -20,6 +20,30 @@ after estimated boot completion was similar (496 vs 486 ms).
 Cleanup overlaps boot, so its CPU saving does not translate directly
 into elapsed time.
 
+## Data image attachment
+
+In [12 serial attachments](https://github.com/hahnlee/aim/issues/3232)
+of clones of one stopped ASIF, the first disk node appeared at 104 ms,
+the APFS volume at 113 ms and the mount at 246 ms (medians, sampled
+about every 2 ms). Mount visibility was within 1 ms across the two
+paths at the median, but command exit was at 342 vs 314 ms. The
+[remaining wait](https://github.com/hahnlee/aim/issues/3234) from
+mount visibility to command exit was 73 ms across all runs. Init
+still requires successful attachment before using the volume.
+
+The boot trace records the attach worker, init's blocked time, data
+directories and fscrypt setup, and verity startup separately. The
+POSIX, PTY and verity endpoint files identify live processes. Their
+writes no longer wait for disk sync. PTY still publishes by hard link
+and init still waits for verity before exposing the persistent paths.
+
+In ten alternating repeat pairs on two paths using one stopped seed
+(1fa7741d7 vs this change), median POSIX startup went from 13.2 to
+1.1 ms and verity from 8.3 to 0.34 ms. Both improved in every pair.
+Attachment finished at 318 vs 330 ms. Init reached its wait earlier
+and blocked for 43 vs 76 ms. Zygote started at 831 vs 821 ms.
+Guest-init CPU over 3.45 s rose from 1456 to 1476 ms.
+
 ## Renderer startup
 
 The `prepare` lane of [boot-trace](https://github.com/hahnlee/aim/issues/3081)

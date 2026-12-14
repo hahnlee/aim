@@ -730,6 +730,7 @@ pub struct OwnerConfig {
 impl OwnerConfig {
     /// Publish the locator whole: readers poll for it while its owner
     /// starts, so it is written under a private name and linked into place.
+    /// It has no use after the owner exits.
     pub fn write(&self, path: &std::path::Path) -> io::Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         if !self.process.is_live()
@@ -764,7 +765,6 @@ impl OwnerConfig {
                 )
                 .as_bytes(),
             )
-            .and_then(|()| file.sync_all())
             .and_then(|()| std::fs::hard_link(&staged, path));
         let removed = std::fs::remove_file(&staged);
         published.and(removed)

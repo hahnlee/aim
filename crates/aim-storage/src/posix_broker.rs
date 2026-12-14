@@ -196,8 +196,8 @@ impl OwnerConfig {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
+        // This locator is valid only while the owning process is live.
+        file.write_all(text.as_bytes())
     }
     pub fn read(path: &std::path::Path, init: ProcessIdentity) -> io::Result<Self> {
         let config = Self::read_standalone(path)?;
