@@ -272,6 +272,39 @@ fn copy_template(template: &Path, image: &Path) -> Result<(), String> {
     fs::rename(&part, image).map_err(|e| format!("{}: {e}", image.display()))
 }
 
+/// Disk Arbitration can mount DATA as soon as diskutil has attached
+/// the device. Keep the combined command for recovery and older layouts.
+fn attach_volume(image: &Path, dir: &Path) -> Result<String, String> {
+    let how = Attach {
+        mount: Some(dir),
+        ..Default::default()
+    };
+    let attempt = match disk::attach(image, Attach::default()) {
+        Ok(device) => {
+            if let Err(error) = disk::mount_data(image, &device, dir) {
+                // Never eject a reused device number or a foreign mount.
+                let current = disk::attachments_of(image)?;
+                if !current.iter().any(|a| {
+                    a.device == device && a.shadow.is_none() && a.mounts.iter().all(|m| m == dir)
+                }) {
+                    return Err(format!("{error}; cannot confirm ownership of {device}"));
+                }
+                disk::detach(&device, PATIENCE).map_err(|e| format!("{error}; detach: {e}"))?;
+                eprintln!("aim-storage: {error}; retrying with diskutil");
+                disk::attach(image, how)
+            } else {
+                Ok(device)
+            }
+        }
+        Err(error) => Err(error),
+    };
+    attempt.or_else(|first| {
+        // A volume a crash left inconsistent: repair it, then retry.
+        repair(image).map_err(|e| format!("{first}; repair: {e}"))?;
+        disk::attach(image, how)
+    })
+}
+
 impl DataImage {
     /// Attaches the image of `dir` at `dir`, making it first if needed: a
     /// copy of `template` where there is one, or an empty image.
@@ -297,18 +330,7 @@ impl DataImage {
         }
         detach_image(&dir, Leftover::Stale)?;
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let how = Attach {
-            mount: Some(&dir),
-            ..Default::default()
-        };
-        let device = match disk::attach(&image, how) {
-            Ok(device) => device,
-            Err(first) => {
-                // A volume a crash left inconsistent: repair it, then retry.
-                repair(&image).map_err(|e| format!("{first}; repair: {e}"))?;
-                disk::attach(&image, how)?
-            }
-        };
+        let device = attach_volume(&image, &dir)?;
         // Own the attachment before any further fallible operation.
         let mut attached = Self {
             dir,

@@ -4,7 +4,7 @@ use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-type CFTypeRef = *const c_void;
+pub(super) type CFTypeRef = *const c_void;
 
 aim_hostcall::dylib! {
     static IO_KIT = c"/System/Library/Frameworks/IOKit.framework/IOKit" {
@@ -55,14 +55,14 @@ const UTF8: u32 = 0x0800_0100;
 const SINT64: isize = 4;
 
 /// An owned (+1) CoreFoundation reference.
-struct Cf(CFTypeRef);
+pub(super) struct Cf(pub(super) CFTypeRef);
 
 impl Cf {
-    fn new(r: CFTypeRef) -> Option<Self> {
+    pub(super) fn new(r: CFTypeRef) -> Option<Self> {
         (!r.is_null()).then(|| Self(r))
     }
 
-    fn string(s: &CStr) -> Option<Self> {
+    pub(super) fn string(s: &CStr) -> Option<Self> {
         // SAFETY: a NUL-terminated UTF-8 string.
         Self::new(unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), UTF8) })
     }
@@ -242,6 +242,18 @@ impl Object {
             child.media(out);
         }
     }
+}
+
+pub(super) fn is_apfs_volume(device: &str) -> bool {
+    let Some(entry) = device
+        .strip_prefix("/dev/")
+        .and_then(|name| std::ffi::CString::new(name).ok())
+        .and_then(|name| Object::bsd_media(&name))
+    else {
+        return false;
+    };
+    // SAFETY: a live registry entry and a NUL-terminated class name.
+    unsafe { IOObjectConformsTo(entry.0, c"AppleAPFSVolume".as_ptr()) != 0 }
 }
 
 #[cfg(test)]
