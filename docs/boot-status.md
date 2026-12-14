@@ -7,13 +7,16 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [Darwin mount path checks](boot-status/timeline.md#early-service-waits),
-median repeat boot was 2.192 s vs 2.237 s on 2c458509e (seven of eight
-pairs faster). Zygote started at 914 vs 950 ms. All 16 measured clones
-passed BPF and odsign and retained SystemServer. The candidate logged
-one [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659) and one
-host-threads fallback. A candidate warm-up lost SystemServer during
-[CE unlock](https://github.com/hahnlee/aim/issues/3211) after boot completion.
+With [Darwin mount path checks](boot-status/timeline.md#early-service-waits)
+and the fscrypt keyring lock held through publication, median repeat
+boot was 2.231 s vs 2.274 s on 2c458509e (six of eight pairs faster).
+Zygote started at 951 vs 953 ms. All 16 clones passed BPF and odsign,
+forked SystemServer natively without fallback, unlocked user 0 with
+the same SystemServer PID and detached normally. Crash buffers were
+empty. A pre-fix warm-up lost SystemServer during
+[CE unlock](https://github.com/hahnlee/aim/issues/3211). A regression
+test reproduced early lock release, but the exact failing operation
+in that boot is unknown.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

@@ -528,7 +528,7 @@ impl Owner {
     /// ends between making the first encrypted directory and recording its
     /// policy is not taken for one from before file-based encryption.
     pub fn encrypt(&self) -> io::Result<()> {
-        let _lock = Lock::exclusive(&open(&self.runtime.join(KEYRING_LOCK), false)?)?;
+        let _lock = Lock::exclusive(open(&self.runtime.join(KEYRING_LOCK), false)?)?;
         if self.has_policies()? {
             return Ok(());
         }
@@ -798,7 +798,7 @@ impl Owner {
         &self,
         apply: impl FnOnce(&mut Vec<Entry>, &mut Vec<Root>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let _lock = Lock::exclusive(&open(&self.runtime.join(KEYRING_LOCK), false)?)?;
+        let _lock = Lock::exclusive(open(&self.runtime.join(KEYRING_LOCK), false)?)?;
         let mut entries = read(&mut open(&self.keyring, false)?)?;
         let keys = entries.clone();
         let before = self.roots()?;
@@ -974,16 +974,14 @@ fn open(path: &Path, create: bool) -> io::Result<PrivateFile> {
     })
 }
 
-struct Lock(i32);
+// Keep the open description alive through the final rename and state update.
+struct Lock(PrivateFile);
 
 impl Lock {
-    fn exclusive(file: &PrivateFile) -> io::Result<Self> {
-        Self::take(file, libc::LOCK_EX)
-    }
-    fn take(file: &PrivateFile, kind: i32) -> io::Result<Self> {
+    fn exclusive(file: PrivateFile) -> io::Result<Self> {
         loop {
-            if unsafe { libc::flock(file.as_raw_fd(), kind) } == 0 {
-                return Ok(Self(file.as_raw_fd()));
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(Self(file));
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
@@ -995,7 +993,7 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        unsafe { libc::flock(self.0, libc::LOCK_UN) };
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -1040,6 +1038,30 @@ mod tests {
                 0x13, 0x2e
             ]
         );
+    }
+
+    #[test]
+    fn keyring_lock_covers_the_whole_change() {
+        let dir = crate::scratch_dir("fscrypt-keyring-lock");
+        let (runtime, data) = (dir.join("run"), dir.join("data"));
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        Owner::prepare(&runtime, &data).unwrap();
+        let owner = Owner::locate(&runtime).unwrap().unwrap();
+        let probe = open(&runtime.join(KEYRING_LOCK), false).unwrap();
+        let try_lock = || {
+            // SAFETY: the probe is a separate live open description.
+            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error().kind())
+            }
+        };
+        let during = owner.change(|_, _| Ok(try_lock())).unwrap();
+        let after = try_lock();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(during, Err(io::ErrorKind::WouldBlock));
+        assert_eq!(after, Ok(()));
     }
 
     /// The users of keys are the syscall layer's tests (`sys/fscrypt.rs`).
