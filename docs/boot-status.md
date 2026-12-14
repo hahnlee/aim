@@ -7,15 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[Concurrent smaps page scans](boot-status/files.md#referenced-pages)
-reduced median time from SystemServer start to PackageManager entry
-from 104 to 97 ms vs 47509c649 (seven of eight pairs). The
-[wait from AMS readiness to Home creation](https://github.com/hahnlee/aim/issues/3219)
-grew from 97 to 105 ms. Repeat boot medians were 2.141 and 2.130 s,
-with four pairs faster and a paired median change of +0.3 ms.
-All 16 measured boots passed BPF and odsign, forked SystemServer
-natively without fallback, unlocked user 0 with the same SystemServer
-PID and detached with empty crash buffers.
+[Parallel page locking](boot-status/timeline.md#from-ams-readiness-to-home-creation)
+reduced median time from AMS readiness to Home creation from 107 to
+102 ms vs ec793fb82 (five of eight pairs). Repeat boot medians were
+2.174 and 2.155 s. Seven pairs finished sooner, with a median paired
+change of −19.6 ms. Other intervals also varied. All 16 measured
+boots passed BPF and odsign, forked SystemServer natively without
+fallback, unlocked user 0 with the same SystemServer PID and detached
+with empty crash buffers.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
