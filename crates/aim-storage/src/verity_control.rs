@@ -1753,6 +1753,24 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn nested_admissions_do_not_wait_behind_held_requests() {
+        let dir = EndpointDirectory::new().unwrap();
+        let timeout = Duration::from_secs(2);
+        let owner = RunningServer::start(&dir.path.join("ctl"), timeout).unwrap();
+        let (client, _control) = Client::attach(owner.endpoint(), owner.process, timeout).unwrap();
+        for _ in 0..3 {
+            let mut held = Vec::new();
+            for n in 1..=8 {
+                held.push(client.admission([n; 36]).unwrap());
+            }
+            for admission in held {
+                admission.abort().unwrap();
+            }
+        }
+        owner.shutdown().unwrap();
+    }
+
+    #[test]
     fn repeated_live_membership_is_one_actual_owner_until_final_unmap() {
         let owner = Arc::new(Coordinator::default());
         let process = ProcessIdentity::running(std::process::id() as i32).unwrap();
@@ -2029,6 +2047,39 @@ pub struct RunningServer {
     stop: Arc<std::sync::atomic::AtomicBool>,
     threads: Vec<std::thread::JoinHandle<io::Result<()>>>,
 }
+
+// A fork or mapping can hold an admission while the same client opens
+// another. Hand off only to a worker already waiting, never queue behind it.
+struct RequestWorker {
+    ready: Option<std::sync::mpsc::SyncSender<UnixStream>>,
+    thread: std::thread::JoinHandle<io::Result<()>>,
+}
+
+impl RequestWorker {
+    fn start(
+        stream: UnixStream,
+        reuse: bool,
+        handle: impl Fn(UnixStream) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        let (ready, incoming) = reuse.then(|| std::sync::mpsc::sync_channel(0)).unzip();
+        let thread = std::thread::spawn(move || {
+            handle(stream)?;
+            if let Some(incoming) = incoming {
+                for stream in incoming {
+                    handle(stream)?;
+                }
+            }
+            Ok(())
+        });
+        Self { ready, thread }
+    }
+
+    fn join(self) -> std::thread::Result<io::Result<()>> {
+        drop(self.ready);
+        self.thread.join()
+    }
+}
+
 impl RunningServer {
     pub fn start(path: &std::path::Path, timeout: Duration) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
@@ -2068,10 +2119,10 @@ impl RunningServer {
                         .into(),
                     )
                     .spawn(move || {
-                        let mut workers: Vec<std::thread::JoinHandle<io::Result<()>>> = Vec::new();
-                        while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                        let mut workers: Vec<RequestWorker> = Vec::new();
+                        'accept: while !stopped.load(std::sync::atomic::Ordering::Acquire) {
                             for index in (0..workers.len()).rev() {
-                                if workers[index].is_finished() {
+                                if workers[index].thread.is_finished() {
                                     match workers.swap_remove(index).join() {
                                         Ok(Ok(())) => {}
                                         Ok(Err(failure))
@@ -2092,20 +2143,31 @@ impl RunningServer {
                                 &owner.listener
                             };
                             match listener.accept() {
-                                Ok((stream, _)) => {
+                                Ok((mut stream, _)) => {
+                                    use std::sync::mpsc::TrySendError::{Disconnected, Full};
+                                    for sender in workers.iter().filter_map(|w| w.ready.as_ref()) {
+                                        match sender.try_send(stream) {
+                                            Ok(()) => continue 'accept,
+                                            Err(Full(s) | Disconnected(s)) => stream = s,
+                                        }
+                                    }
                                     if workers.len() >= 256 {
-                                        drop(stream);
                                         continue;
                                     }
+                                    // Keep only a small hot set between bursts of file mappings.
+                                    let reuse = admission && workers.len() < 4;
                                     let current = owner.clone();
-                                    workers.push(std::thread::spawn(move || {
-                                        let channel = Channel::new(stream, None, current.timeout)?;
-                                        if admission {
-                                            current.admission_request(channel)
-                                        } else {
-                                            let process = channel.peer;
-                                            let member = current.coordinator.register(process)?;
-                                            let mut channel = channel;
+                                    workers.push(RequestWorker::start(
+                                        stream,
+                                        reuse,
+                                        move |stream| {
+                                            let mut channel =
+                                                Channel::new(stream, None, current.timeout)?;
+                                            if admission {
+                                                return current.admission_request(channel);
+                                            }
+                                            let member =
+                                                current.coordinator.register(channel.peer)?;
                                             channel.send(
                                                 &Frame {
                                                     operation: Operation::Register,
@@ -2122,8 +2184,8 @@ impl RunningServer {
                                                 .unwrap()
                                                 .insert(member, Arc::new(Mutex::new(channel)));
                                             Ok(())
-                                        }
-                                    }));
+                                        },
+                                    ));
                                 }
                                 Err(failure) if failure.kind() == io::ErrorKind::WouldBlock => {
                                     await_connection(listener, Duration::from_millis(5))
