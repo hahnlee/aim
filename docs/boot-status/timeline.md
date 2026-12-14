@@ -159,6 +159,13 @@ Across four diagnostic boots per build, checking 1,017 mount paths
 in those 18 processes took 1.98 vs 15.89 ms on 2c458509e (median
 summed wall time, included in the waits above).
 
+The loader reads the program header table at `e_phoff`. Translation
+can move it past the original image. For the translated `linker64`
+this cuts header reads from 2,261,672 to 680 bytes per load. Across
+18 pre-Zygote programs, median total header time fell from 6.40 to
+0.15 ms and loading including stack setup from 17.31 to 10.50 ms
+(four instrumented repeat boots per build, 2026-12-14).
+
 A process's POSIX lock holder (`aim-lock-holder`) starts
 at its first lock, for a process init launches as for a fork child;
 init's launches had each waited about 8 ms for one, so zygote-start

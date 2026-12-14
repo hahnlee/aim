@@ -68,22 +68,24 @@ pub fn parse_header(b: &[u8]) -> Result<Header, String> {
 
 pub fn parse_phdrs(b: &[u8], h: &Header) -> Result<Vec<Phdr>, String> {
     let start = h.e_phoff as usize;
-    let end = start + h.e_phnum as usize * 56;
-    if end > b.len() {
-        return Err("program headers out of bounds".into());
-    }
-    Ok((0..h.e_phnum as usize)
-        .map(|i| {
-            let o = start + i * 56;
-            Phdr {
-                p_type: u32_at(b, o),
-                p_flags: u32_at(b, o + 4),
-                p_offset: u64_at(b, o + 8),
-                p_vaddr: u64_at(b, o + 16),
-                p_filesz: u64_at(b, o + 32),
-                p_memsz: u64_at(b, o + 40),
-                p_align: u64_at(b, o + 48),
-            }
+    let table = b
+        .get(start..)
+        .and_then(|tail| tail.get(..h.e_phnum as usize * 56))
+        .ok_or("program headers out of bounds")?;
+    Ok(parse_phdr_table(table))
+}
+
+pub(crate) fn parse_phdr_table(table: &[u8]) -> Vec<Phdr> {
+    table
+        .chunks_exact(56)
+        .map(|b| Phdr {
+            p_type: u32_at(b, 0),
+            p_flags: u32_at(b, 4),
+            p_offset: u64_at(b, 8),
+            p_vaddr: u64_at(b, 16),
+            p_filesz: u64_at(b, 32),
+            p_memsz: u64_at(b, 40),
+            p_align: u64_at(b, 48),
         })
-        .collect())
+        .collect()
 }
