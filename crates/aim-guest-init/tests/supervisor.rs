@@ -28,6 +28,11 @@ service one /system/bin/testsvc
     oneshot
     disabled
 
+service guard /system/bin/testsvc
+    oneshot
+    disabled
+    reboot_on_failure reboot,guard-failed
+
 service crit /system/bin/testsvc
     critical window=1
 
@@ -317,6 +322,34 @@ fn oneshot_services_stay_down_and_restart_revives_them() {
         .supervisor
         .process_actions(&mut f.launcher, f.now + Duration::from_secs(6));
     assert_eq!(due, ["one"]);
+}
+
+#[test]
+fn asynchronous_oneshot_requests_shutdown_before_reporting_a_failed_stop() {
+    for exit in [Exit::Code(0), Exit::Code(1), Exit::Signal(libc::SIGKILL)] {
+        let mut f = fixture("sv-guard");
+        f.start("guard").unwrap();
+        f.events();
+        assert_eq!(f.props["init.svc.guard"], "running");
+        let success = exit.is_success();
+        f.reap(f.pid("guard"), exit);
+        let events = f.events();
+        let shutdown = events.iter().position(|event| {
+            matches!(event, SupervisorEvent::Shutdown(target) if target == "reboot,guard-failed")
+        });
+        let stopped = events
+            .iter()
+            .position(|event| {
+                matches!(event, SupervisorEvent::SetProperty { name, value }
+                if name == "init.svc.guard" && value == "stopped")
+            })
+            .unwrap();
+        if success {
+            assert!(shutdown.is_none());
+        } else {
+            assert!(shutdown.unwrap() < stopped);
+        }
+    }
 }
 
 #[test]

@@ -208,6 +208,21 @@ fn real_image_dry_run_boot() {
             "{service} not launched: {launched:?}"
         );
     }
+    let expected = [
+        "bpfloader",
+        "derive_classpath",
+        "odsign",
+        "netd",
+        "update_verifier",
+    ];
+    let order = boot
+        .executor
+        .launches
+        .iter()
+        .map(|launch| launch.spec.service.as_str())
+        .filter(|s| expected.contains(s))
+        .collect::<Vec<_>>();
+    assert_eq!(order, expected);
     // Roles: no ueventd process; apexd only serves apexservice.
     assert!(!launched.contains("ueventd"));
     assert!(!launched.contains("apexd-bootstrap"));

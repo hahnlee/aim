@@ -49,6 +49,11 @@ schema = 1
 # emulator's device files and helpers go: they set up QEMU's virtual
 # hardware, which a Mac does not have.
 
+[[replace]]
+path = "/system/etc/init/hw/init.rc"
+source = "target/aim/init-rc/init.rc"
+reason = "start the original BPF loader after device-encrypted APEX readiness, alongside ART setup, and wait for publication and exit before netd and slot verification (ADR 0012, #3215)"
+
 [[add]]
 path = "/vendor/etc/init/hw/init.aim.rc"
 source = "image/vendor/etc/init/hw/init.aim.rc"

@@ -61,6 +61,7 @@ pub enum Action {
     GpuDaemon,
     MoltenVk,
     SystemServer,
+    InitRc,
     ProductProperties,
     DeviceServices,
     Oat,
