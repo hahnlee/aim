@@ -52,7 +52,7 @@ schema = 1
 [[replace]]
 path = "/system/etc/init/hw/init.rc"
 source = "target/aim/init-rc/init.rc"
-reason = "start the original BPF loader after device-encrypted APEX readiness, alongside ART setup, and wait for publication and exit before netd and slot verification (ADR 0012, #3215)"
+reason = "overlap SDK extension derivation with user 0 storage and BPF loading with ART setup after DE readiness, joining each before its consumers (ADR 0012, #3231, #3215)"
 
 [[add]]
 path = "/vendor/etc/init/hw/init.aim.rc"
