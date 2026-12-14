@@ -378,7 +378,23 @@ to handles it keeps (`BC_INCREFS`/`BC_ACQUIRE` before the buffer that
 carried them is freed) and gets death notices. Parcels are libbinder's
 kernel format (`aim_binder_host::parcel`): strings with length and NUL,
 binders followed by their stability, the interface token and Java's
-exception replies. Its nodes do not accept file descriptors (#433).
+exception replies. Services opt into accepting file descriptors, except
+for `DUMP_TRANSACTION`. Calls without files skip the file table on close.
+
+Each thread queues decoded driver returns inline per process. It removes
+one return before dispatch so a nested callback can use the same queue.
+Only the transaction header lives in the queue. Parcel bytes stay in the
+receive buffer until `BC_FREE_BUFFER`. A status reply borrows its four
+bytes from the stack until the driver copies them.
+
+In 12 alternating pairs of 20,000 synchronous native Echo calls against
+fe081edfb, the median allocation count fell from 15 to 13 per call.
+The test counted Rust allocator calls across the process after warmup,
+including both peers and the driver. In 12 more pairs without allocation
+counting, median process CPU per call fell from 4.60 to 4.42 µs, lower
+in every pair. Over the first 3.45 s of eight paired boots, including
+post-boot work, median CPU for the native Binder loopers fell from 4.84
+to 4.76 ms while guest-init overall rose from 1,478 to 1,488 ms.
 
 ## Tracing
 

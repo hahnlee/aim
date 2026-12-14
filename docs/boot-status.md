@@ -7,12 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [resumed Binder callers answered first](binder-driver.md#driverprocess-path),
-median repeat boot was 2.196 s vs 2.203 s on 353c01b9a. Five of eight pairs
-were faster. Median guest-init CPU through boot was 861 vs 853 ms.
+With [native Binder returns decoded inline](binder-driver.md#a-binder-process-on-the-host),
+median repeat boot was 2.206 s vs 2.222 s on fe081edfb. Five of eight
+pairs were faster. Median guest-init CPU through boot was 872 vs 874 ms.
 All 16 clones passed BPF and odsign, forked SystemServer natively and
 detached normally. One other zygote child used
-[spawn fallback](https://github.com/hahnlee/aim/issues/3175) on each build.
+[spawn fallback](https://github.com/hahnlee/aim/issues/3175) on the new build.
+[GMS libdroidguard](https://github.com/hahnlee/aim/issues/659) aborted once
+on the baseline.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
