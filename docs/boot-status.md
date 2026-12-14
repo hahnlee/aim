@@ -7,13 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [plain Binder parcels copied directly](binder-driver.md#receive-buffers),
-median repeat boot was 2.235 s vs 2.230 s on d7537dc14. Five of eight
-pairs were faster. Median worker CPU through boot rose from 119 to
-121 ms. All 16 clones passed BPF and odsign, forked SystemServer natively
-and detached normally with no spawn fallback.
-[GMS libdroidguard](https://github.com/hahnlee/aim/issues/659) crashed once
-on the baseline.
+With [mapped reads split at page boundaries](boot-status/timeline.md#early-service-waits),
+median BPF wait fell from 116.5 to 97.9 ms vs a2d293485 (seven of eight
+pairs faster). Median repeat boot fell from 2.269 to 2.231 s (six of eight).
+Time before BPF also varied. Median guest-init CPU through boot fell from
+887 to 871 ms. All 16 clones passed BPF and odsign, forked SystemServer
+natively and detached without a recorded crash. One other child used
+[spawn fallback](https://github.com/hahnlee/aim/issues/3175) on the new build.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

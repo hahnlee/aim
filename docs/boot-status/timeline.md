@@ -187,18 +187,19 @@ unshared, the layer holds its offset (#3033). For immutable image files
 up to 1 MiB, a 4 KiB read behind the previous read end can establish a
 private Darwin mapping. Sequential scans avoid the setup. Scalar reads
 up to 4 KiB can then copy from the mapping without a host fd pin. Guest
-memory checks still apply. Mapping and copy failures fall back to pinned
-I/O. Returning the offset before descriptor sharing, fork or close also
-drops the mapping.
+memory checks still apply. A cached read splits at the destination's
+16 KiB page boundary. Each part uses a fault-contained copy, avoiding
+a Darwin VM region walk. A fault on the second page advances the offset
+only by the bytes copied. A miss or initial fault falls back to pinned
+I/O. Sharing the descriptor, fork or close drops the mapping.
 
+In a diagnostic boot on a2d293485, 94,881 `netbpfload` 4 KiB reads took 6.3 ms
+inside the syscall handlers when each fit in one page. When 49,130
+crossed a page boundary in a second boot, those alone took 24.3 ms.
 Replaying the 49,129 `netd.o` offsets with two seeks and one read each
-on the M6 took 5.93 ms of median guest CPU vs 6.32 ms with the eight-block
-FIFO on 5ba30945b. A separate 12,000-read sweep (stride 8,191 modulo
-79,100, checking results against mapped bytes) took 2.22 vs 6.44 ms.
-Both workloads improved in all eight alternating pairs. Only mapped
-reads use unaligned arm64 pair copies, and only when each range fits
-within a single page. With the aligned-only loop, mapping took 7.73 ms
-vs 6.29 ms on the replay.
+on the M6 took 6.2–6.6 ms of median guest CPU vs 26.9–28.1 ms across
+three crossing buffer positions (12 alternating pairs each). Page-aligned
+buffers took 5.97 ms in both builds.
 
 The five [`vdc` commands](https://github.com/hahnlee/aim/issues/3067)
 reached vold threads within 8 µs in a Binder trace. Keystore2 maintenance

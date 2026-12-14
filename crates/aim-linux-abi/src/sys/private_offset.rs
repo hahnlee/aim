@@ -177,7 +177,7 @@ fn host_seek(offsets: &mut Vec<Held>, fd: i32, current: i64, offset: i64, whence
 
 /// Like `seek_held`, a cache hit uses no host descriptor. Prepare guest
 /// memory outside the offset lock, then use only the current entry. Misses
-/// and partial copies go through the usual pinned read.
+/// and faults before the first byte go through the usual pinned read.
 pub fn read_cached(fd: i32, address: u64, len: usize) -> Option<i64> {
     if !(1..=BLOCK).contains(&len) || !held() {
         return None;
@@ -191,6 +191,22 @@ pub fn read_cached(fd: i32, address: u64, len: usize) -> Option<i64> {
             .mapping
             .as_ref()?;
     }
+    // Only this thread can move the held offset. Commit each page
+    // separately so a fault in the next page leaves a short read.
+    const PAGE: u64 = super::mem::PAGE;
+    const { assert!(BLOCK as u64 <= PAGE) };
+    let first = (PAGE - address % PAGE) as usize;
+    if len <= first {
+        return read_page(fd, address, len);
+    }
+    let n = read_page(fd, address, first)?;
+    if n < first as i64 {
+        return Some(n);
+    }
+    Some(n + read_page(fd, address + first as u64, len - first).unwrap_or(0))
+}
+
+fn read_page(fd: i32, address: u64, len: usize) -> Option<i64> {
     super::user_memory::prepare_file_write(address, len, false).ok()?;
     let mut offsets = OFFSETS.lock().unwrap();
     let entry = offsets.iter_mut().find(|entry| entry.fd == fd)?;
@@ -345,6 +361,50 @@ mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
 
+    fn check_page_boundary(fd: i32, content: &[u8]) {
+        let page = super::super::mem::PAGE as usize;
+        // SAFETY: this test owns both pages and reads only the writable prefix
+        // while the second page is protected.
+        unsafe {
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let second = base.add(page);
+            let addr = second.sub(13) as u64;
+            assert_eq!(seek_held(fd, 3, libc::SEEK_SET), Some(3));
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(BLOCK as i64));
+            assert_eq!(
+                std::slice::from_raw_parts(addr as *const u8, BLOCK),
+                &content[3..3 + BLOCK]
+            );
+            assert_eq!(
+                seek_held(fd, BLOCK as i64, libc::SEEK_SET),
+                Some(BLOCK as i64)
+            );
+            assert_eq!(read_cached(fd, addr, BLOCK), Some(9));
+            for prot in [libc::PROT_READ, libc::PROT_NONE] {
+                assert_eq!(libc::mprotect(second, page, prot), 0);
+                std::ptr::write_bytes(addr as *mut u8, 0, 13);
+                assert_eq!(seek_held(fd, 3, libc::SEEK_SET), Some(3));
+                assert_eq!(read_cached(fd, addr, BLOCK), Some(13));
+                assert_eq!(
+                    std::slice::from_raw_parts(addr as *const u8, 13),
+                    &content[3..16]
+                );
+                assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(16));
+                assert_eq!(read_cached(fd, second as u64, BLOCK), None);
+                assert_eq!(seek_held(fd, 0, libc::SEEK_CUR), Some(16));
+            }
+            assert_eq!(libc::munmap(base, page * 2), 0);
+        }
+    }
+
     #[test]
     fn image_reads_distinguish_inodes_and_handle_short_reads_and_faults() {
         if super::super::fdtab::isolated_kernel_test(
@@ -391,6 +451,7 @@ mod tests {
                 }
                 assert_eq!(seek_held(fd, 3, libc::SEEK_SET), Some(3));
             }
+            check_page_boundary(fd, &content);
             assert_eq!(
                 seek_held(fd, BLOCK as i64, libc::SEEK_SET),
                 Some(BLOCK as i64)
