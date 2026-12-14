@@ -1,0 +1,101 @@
+//! Device boot order for the pinned, flattened APEX image (ADR 0012).
+use super::repo;
+use crate::graph::{Action, Dep, Node};
+use crate::{hash, log::Log};
+use std::fs;
+
+const INPUT: &str = "system/etc/init/hw/init.rc";
+const SHA256: &str = "133923deca1bb776b83856eba406441849fb1903f8aa2f96940183ae976e205d";
+const SNAPSHOT: &str = "    exec_start apexd-snapshotde\n";
+const RESTORED: &str = "    restorecon --recursive --skip-ce /data\n";
+const LOAD: &str = "    exec_start bpfloader\n";
+const WAIT: &str =
+    "    wait_for_prop bpf.progs_loaded 1\n    wait_for_prop init.svc.bpfloader stopped\n";
+
+pub fn node() -> Node {
+    Node {
+        name: "init-rc".into(),
+        deps: vec![Dep::on("image")],
+        inputs: vec![
+            repo("image/original.lock"),
+            aim_paths::original_image().join(INPUT),
+        ],
+        outputs: vec![aim_paths::out().join("init-rc/init.rc")],
+        tools: Vec::new(),
+        recipe: 1,
+        action: Action::InitRc,
+        boot: true,
+    }
+}
+
+fn generate(original: &str) -> Result<String, String> {
+    if hash::sha256(original.as_bytes()) != SHA256 {
+        return Err(format!(
+            "{INPUT}: pinned original changed (expected {SHA256})"
+        ));
+    }
+    // Move the DE readiness step with its comment. The original oneshot
+    // retains reboot_on_failure, and netd still waits for successful exit.
+    let start = original
+        .find("    # Allow apexd to snapshot")
+        .ok_or("missing DE snapshot")?;
+    let end = start
+        + original[start..]
+            .find(SNAPSHOT)
+            .ok_or("missing snapshot command")?
+        + SNAPSHOT.len();
+    let block = &original[start..end];
+    Ok(original
+        .replacen(block, "", 1)
+        .replacen(
+            RESTORED,
+            &format!("{RESTORED}\n{block}    start bpfloader\n"),
+            1,
+        )
+        .replacen(LOAD, WAIT, 1))
+}
+
+pub fn run(log: &mut Log) -> Result<(), String> {
+    let input = aim_paths::original_image().join(INPUT);
+    let original = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let output = aim_paths::out().join("init-rc/init.rc");
+    fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
+    fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
+    log.line("init: overlap BPF loading with ART preparation");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_boot_waits_for_bpf_before_network_and_slot_verification() {
+        let original = fs::read_to_string(aim_paths::original_image().join(INPUT)).unwrap();
+        let generated = generate(&original).unwrap();
+        let mut rest = generated.as_str();
+        for step in [
+            "\n    perform_apex_config\n",
+            "    init_user0\n",
+            RESTORED,
+            SNAPSHOT,
+            "    start bpfloader\n",
+            "    exec_start derive_classpath\n",
+            "    start odsign\n",
+            "on load-bpf-programs\n",
+            WAIT,
+            "    start netd\n",
+            "    exec_start update_verifier\n",
+            "    start zygote\n",
+        ] {
+            rest = rest
+                .split_once(step)
+                .unwrap_or_else(|| panic!("missing or out of order: {step}"))
+                .1;
+        }
+        assert_eq!(generated.matches(SNAPSHOT).count(), 1);
+        assert_eq!(generated.matches("    start bpfloader\n").count(), 1);
+        assert!(!generated.contains(LOAD));
+        assert!(generate(&original.replace(LOAD, "")).is_err());
+    }
+}

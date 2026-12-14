@@ -194,6 +194,16 @@ With only the atomic wake hint, guest-init CPU over the first 3.45 s
 fell from 1758 to 1750 ms vs ee69e47d4 (seven of eight pairs faster).
 This includes native services in guest-init and excludes child processes.
 
+The derived init script starts the BPF loader after user 0 DE setup,
+restorecon and APEX readiness. In eight alternating pairs vs 420e737de
+(2026-12-14), each image used clones of its own first boot from empty
+data. The loader took 125 vs 102 ms and odsign key waits took 73 vs
+57 ms. Both BPF publication and successful exit preceded the network
+barrier in all candidates, leaving zero blocked time vs 102 ms. From
+`init_user0` exit to netd start took 136 vs 211 ms. Median Zygote
+start was 855 vs 939 ms. Guest-init CPU through boot was 827 vs
+847 ms, with no consistent change over a fixed 3.45 s window.
+
 The original BPF loaders run in sequence. In one diagnostic boot,
 `netbpfload` made 100,140 held 4 KiB reads at just 356 distinct
 (inode, offset) pairs. Bionic stdio discards buffered input on each

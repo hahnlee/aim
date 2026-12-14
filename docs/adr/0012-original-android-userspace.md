@@ -663,7 +663,14 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   name or duplicating Android permission policy. The original tethering
   APEX NetBpfLoad overrides init's `bpfloader` service, loads and pins its
   networking programs, then chains through the remaining loaders before
-  `bpf.progs_loaded=1`; replacement netd waits for that completion and
+  `bpf.progs_loaded=1`. The derived image replaces the pinned system
+  `init.rc` to run the device-encrypted APEX readiness step after
+  `init_user0` and restorecon. AIM uses flattened, immutable APEXes and
+  has no DE rollback snapshot to restore. Init starts the original
+  oneshot then, alongside classpath and ART preparation. The original
+  load trigger waits for both BPF publication and the service to stop
+  before netd and slot verification. The APEX service retains
+  `reboot_on_failure`. Replacement netd
   attaches the pinned socket-create and bind4/bind6 programs to the cgroup2 root.
   Bind returns EPERM on denial, before address validation or host binding;
   raw sockets keep their protocol-specific bind path. Socket cgroup ancestry

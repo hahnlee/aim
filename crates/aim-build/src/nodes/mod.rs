@@ -12,6 +12,7 @@ mod cts_host_tools;
 mod derived_image;
 mod device_services;
 mod image;
+mod init_rc;
 pub(crate) mod java;
 mod moltenvk;
 mod oat;
@@ -32,6 +33,7 @@ use std::path::PathBuf;
 pub fn declare(mut built: Vec<Node>) -> Result<Vec<Node>, String> {
     built.extend([
         image::node(),
+        init_rc::node(),
         product_properties::node(),
         aidl::node()?,
         xsdc::node(),
@@ -78,6 +80,7 @@ pub fn run(node: &Node, ctx: &Ctx, log: &mut Log) -> Result<Vec<PathBuf>, String
         )?,
         Action::MoltenVk => moltenvk::run(log)?,
         Action::SystemServer => system_server::run(log)?,
+        Action::InitRc => init_rc::run(log)?,
         Action::ProductProperties => product_properties::run(log)?,
         Action::DeviceServices => device_services::run(log)?,
         Action::Oat => oat::run(ctx, log)?,
@@ -137,7 +140,7 @@ pub fn clean(node: &Node) -> Result<(), String> {
         Action::GpuDaemon => vec![aim_paths::gpu_daemon()],
         Action::MoltenVk => vec![aim_paths::moltenvk()],
         Action::SystemServer => vec![system_server::out()],
-        Action::ProductProperties => node.outputs.clone(),
+        Action::InitRc | Action::ProductProperties => node.outputs.clone(),
         Action::DeviceServices => vec![device_services::out()],
         Action::Oat => vec![oat::out()],
         Action::EmptyUserdata => vec![userdata::out().join(aim_storage::data::EMPTY_TEMPLATE)],

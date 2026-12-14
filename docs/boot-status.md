@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-Overlapping [Mac SKU discovery](boot-status/timeline.md#boot-timeline-2026-09-30)
-with runtime setup brought properties ready at 67 vs 108 ms on fd917e93b
-in eight repeat boot pairs. Median boot was 2.132 vs 2.142 s (seven pairs
-faster). Data attachment also varied. All 16 clones passed BPF and odsign,
-forked SystemServer natively, unlocked user 0 with the same SystemServer
-PID and detached normally. One control had a secondary
-[fork fallback](https://github.com/hahnlee/aim/issues/3175) and one
-candidate logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+[BPF loading alongside ART setup](boot-status/timeline.md#early-service-waits)
+brought median repeat boot to 2.207 s vs 2.292 s on 420e737de. All
+eight pairs were faster. The 16 boots passed BPF and odsign, registered
+netd after the loader exited, forked SystemServer natively, unlocked
+user 0 with the same SystemServer PID and detached with empty crash
+buffers. One control used a secondary [fork fallback](https://github.com/hahnlee/aim/issues/3175).
+A separate control warm-up logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
