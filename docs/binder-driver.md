@@ -151,8 +151,11 @@ runs it alone. The `client` module is what the syscall layer calls
   send-once replies omit the Mach audit trailer. Control messages still
   request it, including opens that use the sender PID. Both peers borrow
   inline payloads from their receive buffer during decoding. Out-of-line
-  bytes are copied before unmapping, and parked calls own their decoded
-  arguments and segments.
+  bytes are copied before unmapping. The worker borrows the write stream
+  and parcel segments from either payload while running the ioctl.
+  A parked read owns its argument and retains no segments once the driver
+  has consumed the full write stream. A partial write keeps an owned copy
+  of the segments for the retry before the worker reuses its buffer.
   The daemon thread that receives it runs `Driver::ioctl_or_park`. A read
   that would wait for work parks instead of blocking the daemon thread,
   which goes back to waiting for requests, so no daemon thread ever
@@ -161,10 +164,14 @@ runs it alone. The `client` module is what the syscall layer calls
   thread running another guest's transaction or reply, an interrupt, the
   release) runs the parked read and sends its answer.
   The decoder checks descriptor and segment counts against the remaining
-  message before allocating each list. In eight alternating release-build
-  pairs, decoding a two-segment request with eight reserved descriptors
-  and a one-write reply took a median 140 ns per pair of messages, down
-  from 162.5 ns. This excludes Mach transport and driver execution.
+  message before allocating each list. In three instrumented pairs of
+  20,000 calls with a 16 KiB request and an eight-byte reply against
+  c952d5de5, process-wide allocator calls fell from 74 to 69 per call.
+  Across 36 separate timing pairs, median worker CPU fell from 9.41 to
+  9.24 µs per call (30 pairs lower). Median p99 rose from 22.27 to
+  22.77 µs (29 pairs higher). The first 12 pairs showed a larger p99
+  increase, from 22.57 to 35.04 µs. In 12 pairs with 64-byte requests,
+  median worker CPU was essentially unchanged at 7.55 vs 7.56 µs.
   The driver requests a resume callback only when a read parks. The
   host then allocates the slot that handles a wake racing with the
   return from the driver. The read buffer is allocated when work arrives

@@ -11,6 +11,7 @@
 //! - **Release** is the last close of the guest's binder fd, which includes
 //!   process death: the daemon's end of the readiness socket reads EOF.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -893,7 +894,7 @@ impl Server {
     }
 }
 
-fn valid_exported_files(io: &Ioctl, ports: &[Port]) -> bool {
+fn valid_exported_files<S>(io: &Ioctl<S>, ports: &[Port]) -> bool {
     if io.validate().is_err() {
         return false;
     }
@@ -977,7 +978,7 @@ impl Worker {
             };
             let Ok(req) = next else { continue };
             let port = req.local;
-            let own = match self.call(req) {
+            let own = match self.call(&req) {
                 Ok(call) => call.run(),
                 Err(a) => Some(a),
             };
@@ -992,7 +993,7 @@ impl Worker {
         }
     }
 
-    fn call(&self, req: mach::ThreadMessage<'_>) -> Result<Call, Answer> {
+    fn call<'a>(&self, req: &'a mach::ThreadMessage<'_>) -> Result<Call<'a>, Answer> {
         let thread = self.0.threads.read().unwrap().get(&req.local).cloned();
         if req.id == wire::REJECT_DELIVERY {
             let result = (|| {
@@ -1025,7 +1026,7 @@ impl Worker {
         } else {
             errno::EBADF
         };
-        let io = Ioctl::decode(&req.data)
+        let io = Ioctl::decode_segments(&req.data)
             .ok()
             .filter(|io| valid_exported_files(io, &req.ports));
         let (Some(io), Some((file, tid))) = (io, thread) else {
@@ -1067,8 +1068,7 @@ impl Worker {
             files,
             reserved: io.reserved,
             grow: io.grow,
-            reply: IoctlReply::default(),
-            installed: Vec::new(),
+            ..Default::default()
         };
         Ok(Call {
             driver: self.0.driver.clone(),
@@ -1089,7 +1089,7 @@ thread_local! {
 }
 
 /// One guest ioctl, from its request until its answer.
-struct Call {
+struct Call<'a> {
     driver: Arc<Driver>,
     file: Arc<OpenFile>,
     tid: Tid,
@@ -1097,7 +1097,7 @@ struct Call {
     to: Port,
     cmd: u32,
     arg: Vec<u8>,
-    guest: Gathered,
+    guest: Gathered<'a>,
 }
 
 /// Where a parked call waits for its resume.
@@ -1105,10 +1105,10 @@ enum Slot {
     Running,
     /// Resumed before the call was stored: it retries at once.
     Woken,
-    Parked(Box<Call>),
+    Parked(Box<Call<'static>>),
 }
 
-impl Call {
+impl Call<'_> {
     /// Issue the ioctl: its answer, or `None` if its read parked, in which
     /// case the thread that resumes it sends the answer.
     fn run(mut self) -> Option<Answer> {
@@ -1140,7 +1140,10 @@ impl Call {
                     let slot = slot.unwrap();
                     let mut slot = slot.lock().unwrap();
                     if !matches!(*slot, Slot::Woken) {
-                        *slot = Slot::Parked(Box::new(self));
+                        *slot = Slot::Parked(Box::new(Call {
+                            guest: self.guest.into_parked(&self.arg),
+                            ..self
+                        }));
                         return None;
                     }
                 }
@@ -1218,8 +1221,9 @@ impl Answer {
 
 /// The calling guest process as the driver sees it during one ioctl: the
 /// memory the syscall layer gathered, and the fds it passed.
-struct Gathered {
-    segments: Vec<(u64, Vec<u8>)>,
+#[derive(Default)]
+struct Gathered<'a> {
+    segments: Vec<(u64, Cow<'a, [u8]>)>,
     /// The files the caller passed, by its fd (a few at most).
     files: Vec<(u32, File)>,
     reserved: Vec<u32>,
@@ -1228,7 +1232,24 @@ struct Gathered {
     installed: Vec<File>,
 }
 
-impl GuestProcess for Gathered {
+impl Gathered<'_> {
+    // Only BINDER_WRITE_READ parks. Once the driver consumed the write
+    // stream, retries need none of the borrowed request bytes.
+    fn into_parked(self, arg: &[u8]) -> Gathered<'static> {
+        let bwr = aim_binder_driver::uapi::WriteRead::decode(arg);
+        let segments = if bwr.write_consumed == bwr.write_size {
+            Vec::new()
+        } else {
+            self.segments
+                .into_iter()
+                .map(|(addr, bytes)| (addr, Cow::Owned(bytes.into_owned())))
+                .collect()
+        };
+        Gathered { segments, ..self }
+    }
+}
+
+impl GuestProcess for Gathered<'_> {
     fn copy_from_user(&mut self, address: u64, out: &mut [u8]) -> Result<(), Errno> {
         // Copying nothing succeeds, as copy_from_user does: a
         // BINDER_WRITE_READ restarted after a signal has all of its write
@@ -1335,6 +1356,45 @@ impl GuestProcess for Gathered {
     }
 }
 
+#[test]
+fn parked_reads_retain_only_unconsumed_requests() {
+    use aim_binder_driver::uapi::WriteRead;
+    let mut message = Ioctl {
+        segments: vec![(0x1000, vec![1, 2, 3, 4]), (0x2000, vec![5, 6])],
+        ..Default::default()
+    }
+    .encode();
+    let park = |consumed| {
+        let io = Ioctl::decode_segments(&message).unwrap();
+        let guest = Gathered {
+            segments: io.segments,
+            ..Default::default()
+        };
+        assert!(
+            guest
+                .segments
+                .iter()
+                .all(|(_, bytes)| matches!(bytes, Cow::Borrowed(_)))
+        );
+        guest.into_parked(
+            &WriteRead {
+                write_size: 4,
+                write_consumed: consumed,
+                ..Default::default()
+            }
+            .encode(),
+        )
+    };
+    assert!(park(4).segments.is_empty());
+    let mut pending = park(2);
+    message.fill(0);
+    let mut bytes = [0; 2];
+    pending.copy_from_user(0x1002, &mut bytes).unwrap();
+    assert_eq!(bytes, [3, 4]);
+    pending.copy_from_user(0x2000, &mut bytes).unwrap();
+    assert_eq!(bytes, [5, 6]);
+}
+
 #[cfg(test)]
 mod path_carrier_tests {
     use super::*;
@@ -1388,7 +1448,7 @@ mod path_carrier_tests {
             .descriptor
             .unwrap();
         let port = mach::fd_to_port(backing.as_raw_fd()).unwrap();
-        let mut io = Ioctl {
+        let mut io: Ioctl = Ioctl {
             fds: vec![8],
             file_classes: vec![crate::socket_scm::CLASS],
             regular: vec![None],
@@ -1674,7 +1734,7 @@ mod path_carrier_tests {
             identity: crate::regular_file::identity(source.as_fd()).unwrap(),
             writer: true,
         };
-        let mut io = Ioctl {
+        let mut io: Ioctl = Ioctl {
             fds: vec![9],
             file_classes: vec![crate::regular_file::CLASS],
             regular: vec![Some(metadata)],
@@ -1775,14 +1835,7 @@ mod path_carrier_tests {
             cookie: ptr,
         }
         .encode();
-        let mut control = Gathered {
-            segments: vec![],
-            files: vec![],
-            reserved: vec![],
-            grow: false,
-            reply: Default::default(),
-            installed: vec![],
-        };
+        let mut control = Gathered::default();
         driver
             .ioctl(
                 owner.proc_handle(),
