@@ -342,9 +342,12 @@ fn read_header(fd: i32) -> Option<(Header, libc::stat)> {
     Some((h, st))
 }
 
-/// Run `f` on the map behind `fd`.
-fn with_map<R>(fd: i32, f: impl FnOnce(&Map) -> Result<R, i64>) -> Result<R, i64> {
-    f(&mapped(fd)?)
+/// The mapping lives for the process. Release the fd before guest
+/// memory access or waiting for the shared map lock.
+fn with_map<R>(fd: i32, f: impl FnOnce(&Map, i32) -> Result<R, i64>) -> Result<R, i64> {
+    let (map, access) =
+        fdtab::with_bpf_fd(fd, |raw| (mapped(raw), access_of(raw))).map_err(|e| -(e as i64))?;
+    f(&map?, access)
 }
 
 /// The map behind `fd`, mapped into this process once.
@@ -526,8 +529,7 @@ fn map_create(attr: &[u32]) -> i64 {
 fn elem(cmd: u64, a: &[u64]) -> i64 {
     let fd = a[0] as u32 as i32;
     let (key_p, value_p, flags) = (a[1], a[2], a[3]);
-    let access = access_of(fd);
-    let r = with_map(fd, |m| {
+    let r = with_map(fd, |m, access| {
         let h = m.params();
         // `map_get_sys_perms`: a lookup needs a readable fd, a change a
         // writable one, and a frozen map writes through none.
@@ -1000,8 +1002,7 @@ pub fn bpf(a: [u64; 6]) -> i64 {
         .collect();
     let u64_at = |w: usize| u32s[w] as u64 | (u32s[w + 1] as u64) << 32;
     let fd_word = match cmd {
-        MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY
-        | OBJ_GET_INFO_BY_FD | MAP_FREEZE => Some(0),
+        OBJ_GET_INFO_BY_FD | MAP_FREEZE => Some(0),
         OBJ_PIN => Some(2),
         _ => None,
     };
@@ -1018,10 +1019,7 @@ pub fn bpf(a: [u64; 6]) -> i64 {
         MAP_CREATE => map_create(&u32s),
         MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY => {
             // map_fd, pad, key, value/next_key, flags
-            elem(
-                cmd,
-                &[object_fd.unwrap() as u64, u64_at(2), u64_at(4), u64_at(6)],
-            )
+            elem(cmd, &[u32s[0] as u64, u64_at(2), u64_at(4), u64_at(6)])
         }
         PROG_LOAD => prog_load(&u32s),
         // btf, btf_log_buf, btf_size
@@ -1342,6 +1340,20 @@ mod tests {
         info_attr[1] = 96;
         info_attr[2..4].copy_from_slice(&ptr(info.as_mut_ptr()));
         assert_eq!(call(OBJ_GET_INFO_BY_FD, &mut info_attr), 0);
+        // Replacing a borrowed slot must change its access even when
+        // both descriptors refer to the same cached map.
+        assert_eq!(
+            super::super::fs::dup3([write as u64, read as u64, 0, 0, 0, 0]),
+            read
+        );
+        assert_eq!(
+            elem(read, MAP_LOOKUP_ELEM, key.as_ptr(), value.as_mut_ptr(), 0),
+            -(EPERM as i64)
+        );
+        assert_eq!(
+            elem(read, MAP_UPDATE_ELEM, key.as_ptr(), value.as_mut_ptr(), 0),
+            0
+        );
         shut(read);
         shut(write);
         let created = create(F_RDONLY);

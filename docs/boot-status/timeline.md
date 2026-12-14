@@ -110,7 +110,21 @@ module's role update. [Resident stop](../aimctl.md#the-resident-guest)
 now asks PackageManager to flush user 0 before stopping guest-init.
 A role update can also lag the package change, so the next boot can
 still grant roles. Compare the interval on clones of one stopped guest.
-Missing markers leave the interval unknown.
+Missing markers leave the interval unknown. In four pairs, disabling
+Clock survived all four restarts with the flush and none on b6e95510a.
+The role interval still took 23–29 ms in two of the four flush runs.
+
+Android 16 waits for `PermissionMonitor.startMonitoring()` on the
+[ConnectivityService thread](https://github.com/hahnlee/aim/issues/3223).
+In three diagnostic repeat boots per build, its worker used a median
+6.53 ms of CPU on c9d773dcf and 5.69 ms with borrowed BPF descriptors,
+from reading the looper event to signalling SystemServer. During the
+main thread wait, all six runs made 336 successful map updates and 99
+deletes returning `ENOENT`. Median elapsed time in these calls fell
+from 1.54 to 0.36 ms. Five Binder ioctls took 0.12–0.23 ms in total.
+Median main thread wait fell from 6.39 to 4.92 ms. An earlier prototype
+recorded a [GMS unstable crash](https://github.com/hahnlee/aim/issues/3229)
+after screen enable.
 
 ## Boot timeline (2026-09-30)
 

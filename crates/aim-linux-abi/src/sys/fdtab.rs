@@ -999,21 +999,44 @@ pub(super) fn pin_private_mapping(fd: i32) -> Result<Pinned, crate::errno::Errno
     pin_guest(fd)
 }
 
+#[inline(always)]
+fn try_borrow(fd: i32) -> Option<Borrow> {
+    use std::sync::atomic::Ordering;
+    let slot = BORROWS.get(fd as usize)?;
+    if slot.fetch_add(1, Ordering::Acquire) >= CLOSER {
+        slot.fetch_sub(1, Ordering::Release);
+        return None;
+    }
+    OWN_BORROWS.with(|own| own.borrow_mut().push(fd));
+    Some(Borrow(fd))
+}
+
+/// Borrow a known BPF object just long enough to resolve its mapping
+/// and access mode. Unclassified descriptors still need a full pin.
+pub(super) fn with_bpf_fd<T>(
+    fd: i32,
+    resolve: impl FnOnce(i32) -> T,
+) -> Result<T, crate::errno::Errno> {
+    use std::os::fd::AsRawFd;
+    if let Some(_borrow) = try_borrow(fd) {
+        require_guest_visible(fd)?;
+        if matches!(get(fd), Some(Kind::Bpf)) {
+            return Ok(resolve(fd));
+        }
+    }
+    let pin = pin_guest(fd)?;
+    Ok(resolve(pin.descriptor().as_raw_fd()))
+}
+
 /// Pin `fd` for one non-blocking I/O call (read, write, seek, stat). A regular
 /// file's fd is borrowed in place, without the duplicate and close a pin costs;
 /// a closer waits for the borrow (regular file I/O always finishes). Other fds,
 /// which can block indefinitely, get a duplicate.
 pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     use std::sync::atomic::Ordering;
-    let Some(slot) = usize::try_from(fd).ok().and_then(|at| BORROWS.get(at)) else {
+    let Some(borrow) = try_borrow(fd) else {
         return pin_guest(fd);
     };
-    if slot.fetch_add(1, Ordering::Acquire) >= CLOSER {
-        slot.fetch_sub(1, Ordering::Release);
-        return pin_guest(fd);
-    }
-    OWN_BORROWS.with(|own| own.borrow_mut().push(fd));
-    let borrow = Borrow(fd);
     require_guest_visible(fd)?;
     let kind = get(fd);
     let cached = REGULAR_ACCESS[fd as usize].load(Ordering::Relaxed);
