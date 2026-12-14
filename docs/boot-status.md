@@ -59,7 +59,9 @@ and [repeat boot](perf-baseline.md) measure different workloads.
 Run `tools/boot-trace.py "$data"` before the next boot overwrites the trace.
 Use `--timeline` for individual events or `--to init.svc.zygote=running` for
 the early critical path. Pass `--logcat FILE` with `aimctl logs -b all -v monotonic`
-output captured during that boot for framework phases and upgrade warnings.
+output captured during that boot for framework phases, the
+[user 0 role interval](boot-status/timeline.md#from-ams-readiness-to-home-creation)
+and upgrade warnings.
 Logs can roll over, so missing markers do not establish a warm boot.
 See [trace format and examples](boot-status/running.md#boot-trace).
 

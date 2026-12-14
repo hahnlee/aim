@@ -217,9 +217,22 @@ def framework_summary(trace, lines):
     pid = boot.lane[4:]
     record = re.compile(r"^\s*(?:\d+-\d+\s+)?[0-9:.]+\s+" + re.escape(pid)
                         + r"\s+\d+\s+I\s+(\w+)\s*:\s*(.*)")
+    # Android 16 logs the start of each callback, without an end marker.
+    user_start = re.compile(r"^\s*(\d+)\.(\d{3})\s+" + re.escape(pid)
+                            + r"\s+(\d+)\s+D\s+SystemServerTimingAsync\s*:\s*"
+                              r"ssm\.onStartUser-0_(\S+)\s*$")
+    previous = role_ms = None
     times = {}
     reasons = set()
     for line in lines:
+        if role_ms is None and (service := user_start.match(line)):
+            seconds, millis, tid, name = service.groups()
+            at = int(seconds) * 1000 + int(millis)
+            if (name == "com.android.server.supervision.SupervisionService$Lifecycle"
+                    and previous and previous[0] == tid and at >= previous[1]):
+                role_ms = at - previous[1]
+            previous = (tid, at) if name == "com.android.role.RoleService" else None
+            continue
         match = record.match(line)
         if not match:
             continue
@@ -238,6 +251,8 @@ def framework_summary(trace, lines):
                        ("ams_ready", "enable_screen")]:
         if start in times and end in times:
             result.append(f"{start} to {end} {times[end] - times[start]} ms")
+    if role_ms is not None:
+        result.append(f"user 0 RoleService to SupervisionService {role_ms} ms")
     return result or [f"No matching boot markers for system_server PID {pid}"]
 
 
