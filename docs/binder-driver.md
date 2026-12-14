@@ -294,12 +294,19 @@ Linux's `binder_alloc_copy_user_to_buffer` does. The layout is:
 4. the security context at the end.
 
 The sender's shim gathers data, offsets and `BINDER_TYPE_PTR` payloads into
-its message. Payloads are inline when small and out-of-line
-(copy-on-write) when large.
+its message. The driver copies a plain parcel from that snapshot straight
+into the mapping if its data fills the allocation exactly and it needs no
+security context or shadow copy. Padding, object translation and extra
+buffers still use a zeroed temporary image. Command streams up to 128
+bytes use stack storage, enough for `BC_FREE_BUFFER` and a transaction.
 
-We did not map every target's buffer into its senders. Objects must be
-translated by the owner of the handle tables anyway. For the small parcels
-that dominate, the copies cost nanoseconds and the wakes cost microseconds.
+Across 12 alternating release pairs of 20,000 calls against d7537dc14,
+median worker CPU for a 16 KiB request and eight-byte reply fell from
+9.39 to 8.84 µs per call. Median round-trip p50 fell from 12.54 to
+12.02 µs for 16 KiB and rose from 10.50 to 10.67 µs for 64 bytes.
+In separate instrumented pairs, mean request time in `copy_transaction`
+under the lock fell in all 12 pairs at both sizes. The medians of those
+means were 663 vs 187 ns for 16 KiB and 80 vs 29 ns for 64 bytes.
 
 ## Object translation
 

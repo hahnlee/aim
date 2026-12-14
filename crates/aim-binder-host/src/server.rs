@@ -1257,15 +1257,19 @@ impl GuestProcess for Gathered<'_> {
         if out.is_empty() {
             return Ok(());
         }
-        let end = address.checked_add(out.len() as u64).ok_or(errno::EFAULT)?;
-        for (base, bytes) in &self.segments {
-            if address >= *base && end <= base + bytes.len() as u64 {
-                let at = (address - base) as usize;
-                out.copy_from_slice(&bytes[at..at + out.len()]);
-                return Ok(());
-            }
-        }
-        Err(errno::EFAULT)
+        let bytes = self
+            .gathered_bytes(address, out.len())
+            .ok_or(errno::EFAULT)?;
+        out.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn gathered_bytes(&self, address: u64, len: usize) -> Option<&[u8]> {
+        address.checked_add(len as u64)?;
+        self.segments.iter().find_map(|(base, bytes)| {
+            let at = address.checked_sub(*base)? as usize;
+            bytes.get(at..at.checked_add(len)?)
+        })
     }
 
     fn copy_to_user(&mut self, address: u64, data: &[u8]) -> Result<(), Errno> {

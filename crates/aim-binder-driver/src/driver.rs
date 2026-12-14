@@ -505,12 +505,21 @@ impl Driver {
             let outcome = if consumed > size {
                 Err(errno::EFAULT)
             } else {
-                let mut write = vec![0u8; size - consumed];
-                match guest.copy_from_user(bwr.write_buffer + consumed as u64, &mut write) {
+                // A transaction and the preceding BC_FREE_BUFFER fit on the stack.
+                let len = size - consumed;
+                let mut inline = [0u8; 128];
+                let mut heap;
+                let write = if len <= inline.len() {
+                    &mut inline[..len]
+                } else {
+                    heap = vec![0u8; len];
+                    &mut heap[..]
+                };
+                match guest.copy_from_user(bwr.write_buffer + consumed as u64, write) {
                     Err(e) => Err(e),
                     Ok(()) => {
                         let mut done = 0;
-                        let r = st.thread_write(proc, tid, &write, &mut done, guest);
+                        let r = st.thread_write(proc, tid, write, &mut done, guest);
                         bwr.write_consumed = (consumed + done) as u64;
                         r
                     }

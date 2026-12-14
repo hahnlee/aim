@@ -539,6 +539,20 @@ impl State {
                 alloc.user_address(buffer_offset),
             )
         };
+        // A full buffer of plain data needs no translation or zero padding.
+        if data_size == buffer_size
+            && identify.is_none()
+            && secctx.is_none()
+            && let Some(data) = guest.gathered_bytes(tr.buffer, data_size)
+            && data.len() == data_size
+        {
+            self.procs[&target_proc]
+                .receive
+                .as_ref()
+                .unwrap()
+                .write(buffer_offset, data);
+            return Ok(None);
+        }
         let off_start = align8(data_size as u64).unwrap() as usize;
         let sg_start = align8((off_start + offsets_size) as u64).unwrap() as usize;
         let sg_end = sg_start + extra_buffers_size as usize;
@@ -788,7 +802,7 @@ impl State {
             }
         }
 
-        let memory = self.procs[&target_proc].receive.clone().unwrap();
+        let memory = self.procs[&target_proc].receive.as_ref().unwrap();
         memory.write(buffer_offset, &image);
         self.txns.get_mut(&id).unwrap().fd_fixups = fixups;
         Ok(shadow)

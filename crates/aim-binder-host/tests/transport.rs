@@ -263,6 +263,53 @@ fn a_restarted_write_read_with_its_writes_consumed() {
     assert_eq!(WriteRead::decode(&arg).write_consumed, write.len() as u64);
 }
 
+#[test]
+fn plain_transactions_preserve_bytes_and_zero_reused_padding() {
+    let name = format!("dev.aim.test.plain.{}", std::process::id());
+    let _server = Server::start(&name).unwrap();
+    let client = Client::connect(&name).unwrap();
+    let mgr = open(&client, 1000, "u:r:servicemanager:s0");
+    let caller = open(&client, 10_001, "u:r:shell:s0");
+    mgr.ioctl(10, BINDER_SET_CONTEXT_MGR, 0, &mut Own).unwrap();
+    let mut enter = Vec::new();
+    cmd(&mut enter, BC_ENTER_LOOPER, &[]);
+    write_read(&mgr, 10, &enter, false).unwrap();
+
+    let mut previous = None;
+    for len in [16384, 16381, 8, 1, 0] {
+        let data = vec![0xa5; len];
+        let call = TransactionData {
+            flags: TF_ONE_WAY,
+            data_size: len as u64,
+            buffer: data.as_ptr() as u64,
+            ..Default::default()
+        };
+        let mut write = Vec::new();
+        cmd(&mut write, BC_TRANSACTION, &call.encode());
+        write_read(&caller, 11, &write, true).unwrap();
+        let read = write_read(&mgr, 10, &[], true).unwrap();
+        let tr = returns(&read)
+            .into_iter()
+            .find_map(|(cmd, tr)| (cmd == BR_TRANSACTION).then_some(tr).flatten())
+            .unwrap();
+        assert_eq!(tr.data_size, len as u64);
+        if let Some(buffer) = previous {
+            assert_eq!(tr.buffer, buffer);
+        }
+        previous = Some(tr.buffer);
+        // SAFETY: the allocated buffer covers at least one aligned word
+        // and remains live until BC_FREE_BUFFER below.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(tr.buffer as *const u8, len.max(1).next_multiple_of(8))
+        };
+        assert_eq!(&bytes[..len], data);
+        assert!(bytes[len..].iter().all(|&b| b == 0));
+        write.clear();
+        cmd(&mut write, BC_FREE_BUFFER, &tr.buffer.to_le_bytes());
+        write_read(&mgr, 10, &write, false).unwrap();
+    }
+}
+
 /// A one-way call carrying more fds than a thread keeps placeholders for
 /// (Chrome's `IChildProcessService.setupConnection` passes its child a
 /// dozen or more): the reader gets every file, none is dropped (#256).

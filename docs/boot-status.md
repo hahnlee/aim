@@ -7,12 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [Binder workers borrowing request segments](binder-driver.md#driverprocess-path),
-median repeat boot was 2.231 s vs 2.233 s on c952d5de5. Five of eight
-pairs were faster. Median worker CPU through boot fell from 122 to 118 ms
-(six pairs lower). Over the first 3.45 s, including post-boot work, it
-rose from 452 to 456 ms. All 16 clones passed BPF and odsign, forked
-SystemServer natively and detached normally with no spawn fallback.
+With [plain Binder parcels copied directly](binder-driver.md#receive-buffers),
+median repeat boot was 2.235 s vs 2.230 s on d7537dc14. Five of eight
+pairs were faster. Median worker CPU through boot rose from 119 to
+121 ms. All 16 clones passed BPF and odsign, forked SystemServer natively
+and detached normally with no spawn fallback.
+[GMS libdroidguard](https://github.com/hahnlee/aim/issues/659) crashed once
+on the baseline.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
