@@ -10,7 +10,8 @@
 //!   then [BC_REPLY] returning [BR_NOOP, BR_TRANSACTION_COMPLETE].
 //!
 //! Run with `cargo test -p aim-binder-host --release --test latency --
-//! --nocapture` for the numbers; debug builds run a short smoke version.
+//! --nocapture --test-threads=1` for process-wide counters. Debug builds run a
+//! short smoke version.
 
 mod support;
 
@@ -77,6 +78,27 @@ fn worker_cpu() -> Duration {
         }
     }
     Duration::from_nanos(nanos)
+}
+
+/// Darwin TASK_EVENTS_INFO counts the caller, looper and daemon together.
+/// Sample only at batch boundaries and run this test in isolation.
+fn task_events() -> [u32; 3] {
+    const TASK_EVENTS_INFO: u32 = 2;
+    let mut info = [0i32; 8];
+    let mut count = info.len() as u32;
+    // SAFETY: the buffer has TASK_EVENTS_INFO_COUNT integer_t entries.
+    let kr = unsafe {
+        libc::task_info(
+            mach_task_self_,
+            TASK_EVENTS_INFO,
+            info.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    assert_eq!(kr, 0);
+    assert_eq!(count as usize, info.len());
+    let [_, _, _, sent, _, mach_calls, _, switches] = info;
+    [sent as u32, mach_calls as u32, switches as u32]
 }
 
 fn transaction(code: u32, data: &[u8]) -> TransactionData {
@@ -150,8 +172,10 @@ fn small_call_round_trip_latency() {
     let mut previous: Option<u64> = None;
     let mut cpu = (Duration::ZERO, Duration::ZERO);
     let mut workers = Duration::ZERO;
+    let mut events = [0; 3];
     for i in 0..warmup + iterations + 1 {
         if i == warmup {
+            events = task_events();
             workers = worker_cpu();
             cpu = thread_times();
         }
@@ -181,6 +205,9 @@ fn small_call_round_trip_latency() {
             let now = thread_times();
             workers = worker_cpu() - workers;
             cpu = (now.0 - cpu.0, now.1 - cpu.1);
+            for (value, end) in events.iter_mut().zip(task_events()) {
+                *value = end.wrapping_sub(*value);
+            }
         }
         if i >= warmup && i < warmup + iterations {
             samples.push(elapsed);
@@ -211,6 +238,10 @@ fn small_call_round_trip_latency() {
         per_call(cpu.1),
         per_call(workers),
         ioctls as f64 / (warmup + iterations + 1) as f64,
+    );
+    let [sent, mach, switches] = events.map(|n| n as f64 / iterations as f64);
+    eprintln!(
+        "task per call: {sent:.2} messages sent, {mach:.2} Mach syscalls, {switches:.2} context switches"
     );
 }
 

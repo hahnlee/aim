@@ -200,12 +200,22 @@ runs it alone. The `client` module is what the syscall layer calls
   `binder_poll`. The polling thread is registered from `epoll_ctl` and
   `ppoll`, the paths from which Linux calls `binder_poll`.
 
-A call and its reply cross four Mach hops and no other wake: client →
-daemon thread (which runs the call and the server's parked read) →
-server, then server → daemon thread (which runs the reply and the
-client's parked read) → client. Linux crosses two. Until parked reads
-(#451), a daemon thread blocked in the driver for each waiting guest
-thread, and each direction added a wake inside the daemon.
+A small synchronous call has four Mach hops on its critical path.
+The caller sends to a daemon worker, which resumes the server's parked
+read. The server replies through a worker that resumes the caller.
+Two more messages acknowledge the server's reply and submit its next
+read. Linux crosses two hops. Before parked reads (#451), each waiting
+guest thread occupied a daemon thread and each direction added a wake
+inside the daemon.
+
+Run `tests/latency.rs` with `--test-threads=1` to isolate Darwin's
+process-wide `TASK_EVENTS_INFO` counters. Across 12 alternating pairs of
+20,000 calls against f2343473a, both the current format and an experiment
+omitting the empty descriptor count and complex bit on inline messages
+used six sends and seven Mach syscalls per call. Median context switches
+per call were 6.19 and 6.22 respectively. These include all threads in the
+test process. The experiment was dropped after median repeat boot rose
+from 2.189 to 2.234 s across eight pairs.
 
 Wake primitives between two threads, 256-byte messages, 100,000 round
 trips on an M2 Pro with a host load of 9-16 (2026-09-30):
