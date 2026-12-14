@@ -7,13 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[Resident stop](aimctl.md#the-resident-guest) now asks PackageManager
-to save user 0's package restrictions before teardown. In four paired
-tests, disabling Clock survived all four restarts with the flush and none
-on b6e95510a. The [role interval](boot-status/timeline.md#from-ams-readiness-to-home-creation)
-fell to 0–1 ms on two restarts and still took 23–29 ms on the other two.
-All 16 boots reached Home, completed boot and unlocked user 0 with
-the original SystemServer PID. All detached with empty crash buffers.
+[ConnectivityService](boot-status/timeline.md#from-ams-readiness-to-home-creation)
+now spends less time in BPF map calls. In eight alternating pairs
+against c9d773dcf, median repeat boot was 2.191 s before and 2.172 s
+after, with four pairs faster. AMS readiness to Home creation stayed
+at 94.5 ms. All 16 boots unlocked user 0, reached Home and completed
+with the original SystemServer PID. All detached with empty crash buffers.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
