@@ -250,7 +250,18 @@ impl Inode {
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        let identity = Identity::from_stat(&stat);
+        Self::from_regular(directory, source, &stat)
+    }
+    /// The caller has checked the file type on this same borrowed descriptor.
+    pub(crate) fn open_regular(
+        directory: &Path,
+        source: BorrowedFd<'_>,
+        stat: &libc::stat,
+    ) -> io::Result<Self> {
+        Self::from_regular(directory, duplicate(source)?, stat)
+    }
+    fn from_regular(directory: &Path, source: PrivateFd, stat: &libc::stat) -> io::Result<Self> {
+        let identity = Identity::from_stat(stat);
         let directory = lease_directory(directory)?;
         Ok(Self(Arc::new(Inner {
             source,

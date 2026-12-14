@@ -229,6 +229,14 @@ Read-only `O_TRUNC` takes a temporary lease. Reducing lease shards from
 256 to 32 previously saved under 2 ms of median aconfigd wait and
 slowed all three boots, so the count remains 256.
 
+The fs-verity store reuses the type check's stat on the same borrowed
+descriptor to identify the inode. Writer admission still rechecks
+identity. In 32 alternating in-process pairs, 5,000 handle opens took
+5.61 vs 7.37 ms of median CPU, or 55.77 vs 57.46 ms including the
+offset lock file (27 pairs faster). With verity enabled, 180 guest
+read-only opens and closes took 7.00 vs 7.16 ms on 77bb27faf across
+36 pairs (24 faster). The first 12 pairs had a slower median.
+
 The fs-verity store encodes the 36-byte inode binding as 72 lowercase
 hex digits in a fixed buffer for both lookup and publication. In 12
 alternating pairs on the M6, constructing 50,000 proof paths took

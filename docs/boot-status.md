@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [one target lookup for creation and permissions](boot-status/timeline.md#early-service-waits),
-median repeat boot fell from 2.253 to 2.236 s vs 600f487d4 (five of
-eight pairs faster). The median paired saving was 9 ms, or 4 ms without
-the pair with a 2.631 s baseline. Guest-init CPU through boot fell from
-867 to 845 ms. Aconfigd waits were mixed (122.5 vs 119.4 ms, three
-pairs faster). All 16 clones passed BPF and odsign, forked SystemServer
-natively without spawn fallback and detached normally. The new build
-recorded one SIGSEGV in `com.google.android.gms.unstable`.
+With [one fewer fstat per fs-verity open](boot-status/timeline.md#early-service-waits),
+median repeat boot was 2.182 s vs 2.204 s on 77bb27faf (six of eight
+pairs faster). Guest-init CPU through boot was 847 vs 855 ms (four
+pairs faster), and 1467 vs 1464 ms over the first 3.45 s. Aconfigd
+waits totaled 120.4 vs 123.5 ms (five pairs faster). All 16 clones
+passed BPF and odsign, forked SystemServer natively without spawn
+fallback and detached normally. No crash buffer entries were recorded.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

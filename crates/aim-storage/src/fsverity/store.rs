@@ -212,14 +212,15 @@ impl Store {
     /// read-only open needs, as a Linux open for reading waits for no
     /// enable (only one for writing is refused while an enable runs).
     pub fn open_inode(&self, data: &impl AsFd) -> Result<Inode> {
-        let metadata = tree::stat(data)?;
+        let fd = data.as_fd();
+        let metadata = tree::stat(&fd)?;
         if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR {
             return Err(Error::Linux(21));
         }
         if metadata.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(Error::Linux(EINVAL));
         }
-        Ok(Inode::open(&self.runtime, data.as_fd())?)
+        Ok(Inode::open_regular(&self.runtime, fd, &metadata)?)
     }
     fn path(&self, identity: Identity) -> PathBuf {
         proof_path(&self.directory, &binding(identity))
@@ -555,6 +556,30 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn open_inode_checks_type_and_pins_the_original_file() {
+        let root = Data::new();
+        let store = root.store();
+        let dir = File::open(&root.0).unwrap();
+        assert!(matches!(store.open_inode(&dir), Err(Error::Linux(21))));
+        let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        assert!(matches!(
+            store.open_inode(&socket),
+            Err(Error::Linux(EINVAL))
+        ));
+
+        let path = root.0.join("data");
+        let file = File::create(&path).unwrap();
+        let inode = store.open_inode(&file).unwrap();
+        drop(file);
+        fs::remove_file(&path).unwrap();
+        let replacement = File::create(path).unwrap();
+        assert_eq!(inode.identity(), Identity::from_fd(inode.source()).unwrap());
+        assert_ne!(
+            inode.identity(),
+            Identity::from_fd(replacement.as_fd()).unwrap()
+        );
     }
     fn proof(store: &Store, data: &File) -> Metadata {
         let admission = store.lock_inode(data).unwrap();
