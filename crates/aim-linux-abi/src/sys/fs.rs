@@ -397,7 +397,6 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     let hflags = open_flags_to_host(flags);
     let cgroup = vfs::cgroup(&r.guest);
     let pts = super::tty::pts_index(&r.guest);
-    let creating = flags & O_CREAT != 0 && attrs::absent(&r.host);
     if flags & (O_CREAT | O_TRUNC) != 0 || flags & O_ACCMODE != 0 {
         // Opening an existing file in the image for reading only is fine;
         // anything that could modify it is not.
@@ -406,6 +405,17 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         }
     }
     let image_stat = r.image_stat();
+    // On a writable mount the permission check looks up the target after
+    // taking the creation lock. Only a missing target needs parent access.
+    let creating = if attrs::recording() {
+        match open_permissions(r, flags, id, image_stat.as_ref()) {
+            Ok(()) => false,
+            Err(errno::ENOENT) if flags & O_CREAT != 0 => true,
+            Err(error) => return -(error as i64),
+        }
+    } else {
+        false
+    };
     let mut creation_parent = None;
     if creating {
         let (host, stat) = match resolved_parent(r) {
@@ -416,10 +426,6 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
             return -(errno::EACCES as i64);
         }
         creation_parent = host.map(|path| (path, stat));
-    } else if attrs::recording()
-        && let Err(error) = open_permissions(r, flags, id, image_stat.as_ref())
-    {
-        return -(error as i64);
     }
     // O_PATH pins the original inode even when a translated ELF exists.
     if flags & O_PATH == 0

@@ -7,13 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [direct hex encoding of fs-verity proof names](boot-status/timeline.md#early-service-waits),
-median aconfigd wait fell from 122.7 to 116.9 ms vs d72f0bd4f (six of
-eight pairs faster). Median guest-init CPU through boot fell from 867
-to 859 ms. Repeat boot was mixed at 2.212 vs 2.219 s, four pairs faster
-and four slower. All 16 clones passed BPF and odsign, forked SystemServer
-natively without spawn fallback and detached normally. The baseline
-recorded one SIGABRT in `com.google.android.gms.unstable`.
+With [one target lookup for creation and permissions](boot-status/timeline.md#early-service-waits),
+median repeat boot fell from 2.253 to 2.236 s vs 600f487d4 (five of
+eight pairs faster). The median paired saving was 9 ms, or 4 ms without
+the pair with a 2.631 s baseline. Guest-init CPU through boot fell from
+867 to 845 ms. Aconfigd waits were mixed (122.5 vs 119.4 ms, three
+pairs faster). All 16 clones passed BPF and odsign, forked SystemServer
+natively without spawn fallback and detached normally. The new build
+recorded one SIGSEGV in `com.google.android.gms.unstable`.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

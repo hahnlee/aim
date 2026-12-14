@@ -211,18 +211,19 @@ init wait for `earlyBootEnded` fell from 26.3 to 20.9 ms. Overall boot
 was effectively flat (2.597 vs 2.593 s). The [`init_user0` helper](https://github.com/hahnlee/aim/issues/3182)
 accounted for 10.6 ms in `wait4` in the syscall trace.
 
-In two diagnostic boots on b9d249038,
+In two diagnostic boots on 600f487d4,
 [mainline aconfigd](https://github.com/hahnlee/aim/issues/3065) spent
-23–28 ms in 332 opens, 6–8 ms in 497 file status queries and 7–8 ms in
-96 `copy_file_range` calls. Across the three aconfigd initializers,
-15–22 ms of init wait fell outside the first syscall through the exit
-call, including startup and teardown.
+24–32 ms in 332 opens. Path walks took 1.7–2.5 ms and applying guest
+attributes for access checks took 0.8–1.1 ms. Two separate traces
+attributed 8.7–10.0 ms to regular file admission and 2.5 ms to
+translation checks after open.
 
-A new file inherits its group and encryption policy using the parent
-checked for creation in the same `openat`. In eight alternating pairs
-on the M6, opening and closing 180 new files took 9.47 ms of median
-guest CPU vs 11.50 ms on b9d249038, faster in all eight. Reopening
-existing files with truncation took 5.19 vs 5.21 ms. Writable DATA
+For regular files, `O_CREAT` uses the permission check's lookup under
+the directory lock to distinguish existing files from missing ones.
+A new file inherits its group and encryption policy from the checked
+parent. Reopening and closing 180 existing files with `O_CREAT | O_TRUNC`
+took 4.90 vs 5.02 ms of median guest CPU on 600f487d4 (11 of 12 pairs
+faster). Creating 180 files took 9.18 vs 9.20 ms. Writable DATA
 descriptions retain their writer lease through truncation and allocation.
 Read-only `O_TRUNC` takes a temporary lease. Reducing lease shards from
 256 to 32 previously saved under 2 ms of median aconfigd wait and
