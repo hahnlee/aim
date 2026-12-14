@@ -743,17 +743,27 @@ impl Boot {
             RunMode::DryRun => options.data.clone(),
         };
         let layout = Layout::new(options.image.clone(), data, options.runtime.clone());
+        let named = options
+            .androidboot
+            .iter()
+            .find(|(k, _)| k == crate::sku::KEY);
         let data_mount = DataMount::start(
             layout.clone(),
             (options.mode == RunMode::Run).then(|| options.data.clone()),
             options.userdata.clone(),
-            options
-                .androidboot
-                .iter()
-                .find(|(k, _)| k == crate::sku::KEY)
-                .map(|(_, v)| v.clone()),
+            named.map(|(_, value)| value.clone()),
             epoch,
         )?;
+        // Sensor and camera discovery can run while init prepares the runtime
+        // and property areas. An explicit bootloader SKU takes precedence.
+        let host_sku = (options.mode == RunMode::Run && named.is_none())
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("host-sku".into())
+                    .spawn(crate::sku::host)
+            })
+            .transpose()
+            .map_err(|e| format!("host SKU: {e}"))?;
         let data_mount = Rc::new(RefCell::new(data_mount));
         let linux_run_binary = options.linux_run.clone().unwrap_or_else(default_linux_run);
         let linux_run_options = match options.mode {
@@ -850,21 +860,17 @@ impl Boot {
             RunMode::DryRun => heap_properties(info)?,
             RunMode::Run => mapped_properties(&layout.properties_dir(), info)?,
         };
-        // The bootloader's SKU follows the Mac, unless an `androidboot`
-        // option names one.
-        let named = options
-            .androidboot
-            .iter()
-            .any(|(k, _)| k == crate::sku::KEY);
-        let sku = match options.mode {
-            RunMode::Run if !named => {
-                crate::sku::host().map(|s| (crate::sku::KEY.to_string(), s.to_string()))
-            }
-            _ => None,
+        let density = match options.mode {
+            RunMode::Run => aim_host_display::density::main_display(),
+            RunMode::DryRun => None,
         };
+        let build_incremental = aim_android_image::identity::read_derived_identity(image.root())?
+            .map(|identity| format!("aim.{identity}"));
+        let sku = host_sku
+            .and_then(|worker| worker.join().expect("host SKU discovery"))
+            .map(|s| (crate::sku::KEY.to_string(), s.to_string()));
         let init_options = PropertyInitOptions {
-            build_incremental: aim_android_image::identity::read_derived_identity(image.root())?
-                .map(|identity| format!("aim.{identity}")),
+            build_incremental,
             kernel: KernelBootProperties {
                 bootconfig: options
                     .androidboot
@@ -896,7 +902,7 @@ impl Boot {
             for (name, value) in crate::soc::properties() {
                 properties.init_set(name, &value);
             }
-            if let Some(density) = aim_host_display::density::main_display() {
+            if let Some(density) = density {
                 properties.init_set(aim_host_display::density::PROP, &density.to_string());
             }
         }
