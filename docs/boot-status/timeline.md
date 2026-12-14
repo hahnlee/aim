@@ -22,14 +22,22 @@ into elapsed time.
 
 ## Data image attachment
 
-In [12 serial attachments](https://github.com/hahnlee/aim/issues/3232)
-of clones of one stopped ASIF, the first disk node appeared at 104 ms,
-the APFS volume at 113 ms and the mount at 246 ms (medians, sampled
-about every 2 ms). Mount visibility was within 1 ms across the two
-paths at the median, but command exit was at 342 vs 314 ms. The
-[remaining wait](https://github.com/hahnlee/aim/issues/3234) from
-mount visibility to command exit was 73 ms across all runs. Init
-still requires successful attachment before using the volume.
+With the combined diskutil command, [12 serial attachments](https://github.com/hahnlee/aim/issues/3232)
+of clones of one stopped ASIF took a median 73 ms from mount visibility
+to command exit. [DATA startup](../storage.md) now waits for diskutil
+to attach the device without mounting, then uses Disk Arbitration to
+mount its APFS volume. The callback and kernel mount must agree.
+In eight alternating pairs of standalone attachments, the median fell
+from 307 to 266 ms, faster in every pair. A second diskutil command
+to mount the volume did not consistently help.
+
+In [ten alternating repeat pairs](https://github.com/hahnlee/aim/issues/3234)
+against aaf25e7e8 on two DATA paths, each boot used a clone of the same
+stopped image. Attachment finished earlier in every pair. Median init
+wait fell from 84 to 22 ms and Zygote start from 848 to 802 ms.
+Guest-init CPU over 3.45 s rose from 1487 to 1510 ms. One candidate
+logged a [secondary fork fallback](https://github.com/hahnlee/aim/issues/3175).
+No candidate retried the mount with the combined command.
 
 The boot trace records the attach worker, init's blocked time, data
 directories and fscrypt setup, and verity startup separately. The
@@ -38,7 +46,7 @@ writes no longer wait for disk sync. PTY still publishes by hard link
 and init still waits for verity before exposing the persistent paths.
 
 In ten alternating repeat pairs on two paths using one stopped seed
-(1fa7741d7 vs this change), median POSIX startup went from 13.2 to
+(1fa7741d7 vs aaf25e7e8), median POSIX startup went from 13.2 to
 1.1 ms and verity from 8.3 to 0.34 ms. Both improved in every pair.
 Attachment finished at 318 vs 330 ms. Init reached its wait earlier
 and blocked for 43 vs 76 ms. Zygote started at 831 vs 821 ms.

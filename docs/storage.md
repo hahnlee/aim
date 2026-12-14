@@ -36,11 +36,15 @@ bench`) keeps everything of `DATA` in `DATA.asif` beside it:
   64 GB ceiling used before, or moved to a larger disk) is detached, grown
   with `diskutil image resize`, which keeps its data, and attached again;
   that costs about a second once.
-- **Attached at start, detached at stop**: guest-init attaches it at
-  `DATA` (`diskutil image attach --nobrowse --mountPoint DATA`) on another
-  thread from its start, and detaches it (`diskutil eject`) when the boot
-  ends, on its timeout, SIGINT or SIGTERM. The persistent `/data`,
-  `/metadata` and `/cache` are on it. Meanwhile the boot lays out its
+- **Attached at start, detached at stop**. A guest-init worker runs
+  `diskutil image attach --noMount`, finds the image's single APFS volume
+  in the IORegistry and mounts it at `DATA` with Disk Arbitration and
+  `nobrowse`. It waits for the mount callback and checks the kernel's
+  device and mount point. If the native mount fails, it confirms ownership
+  and ejects the device before retrying with the combined diskutil command.
+  Normal teardown uses `diskutil eject` at boot end, timeout, SIGINT or
+  SIGTERM. The volume holds `/data`, `/metadata` and `/cache`.
+  Meanwhile the boot lays out its
   runtime directory (`DATA.run`: `/dev`, sockets, the path map, logs),
   which is not on it, initializes the property areas, writes the APEX
   list and loads init's scripts. With an unconditional `mount_all` in

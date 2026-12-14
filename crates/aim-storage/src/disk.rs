@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+mod arbitration;
 mod info;
 mod registry;
 
@@ -261,6 +262,24 @@ pub fn attachments_of(image: &Path) -> Result<Vec<Attached>, String> {
     inventory(Some(&image))
 }
 
+/// Resolve only the single APFS volume of our own unmounted DATA device.
+pub(crate) fn mount_data(image: &Path, device: &str, dir: &Path) -> Result<(), String> {
+    let attached = attachments_of(image)?;
+    let [disk] = attached.as_slice() else {
+        return Err(format!("{device}: ambiguous DATA attachment"));
+    };
+    if disk.device != device || !disk.writable || disk.shadow.is_some() || !disk.mounts.is_empty() {
+        return Err(format!("{device}: unexpected DATA attachment"));
+    }
+    let [_, _, volume] = disk.devices.as_slice() else {
+        return Err(format!("{device}: expected a single APFS volume"));
+    };
+    if !registry::is_apfs_volume(volume) {
+        return Err(format!("{volume}: not an APFS volume"));
+    }
+    arbitration::mount(volume, dir)
+}
+
 /// How to attach an image.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Attach<'a> {
@@ -365,6 +384,36 @@ fn detach_with_clock(
 #[cfg(test)]
 mod command_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "creates and attaches one disposable APFS volume"]
+    fn native_mount_requires_the_exact_unmounted_data_device() {
+        let root = std::env::temp_dir().join(format!("aim-da-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let dir = root.join("volume");
+        std::fs::create_dir(&dir).unwrap();
+        let image = crate::data::image_of(&dir);
+        crate::data::create(&image).unwrap();
+        let device = attach(&image, Attach::default()).unwrap();
+        let check = std::panic::catch_unwind(|| {
+            assert!(mount_data(&image, "/dev/disk-invalid", &dir).is_err());
+            assert!(!is_mount_point(&dir));
+            let file = root.join("not-a-directory");
+            std::fs::write(&file, b"kept").unwrap();
+            assert!(mount_data(&image, &device, &file).is_err());
+            assert_eq!(std::fs::read(file).unwrap(), b"kept");
+            assert!(attachments_of(&image).unwrap()[0].mounts.is_empty());
+            mount_data(&image, &device, &dir).unwrap();
+            assert!(is_mount_point(&dir));
+            assert!(mount_data(&image, &device, &root.join("other")).is_err());
+            assert_eq!(attachments_of(&image).unwrap()[0].mounts, [dir.clone()]);
+        });
+        detach(&device, Duration::from_secs(20)).unwrap();
+        assert!(attachments_of(&image).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+        check.unwrap();
+    }
 
     #[test]
     fn collect_fast_exit_and_preserve_diagnostics() {

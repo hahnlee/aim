@@ -7,10 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[Mount preparation](boot-status/timeline.md#data-image-attachment)
-after the attach wait fell from 15.0 to 5.6 ms in ten repeat pairs
-against 1fa7741d7. Median boot went from 2.131 to 2.114 s, faster in
-seven pairs. All 20 reached Home, unlocked user 0, retained SystemServer
+[Native DATA mounting](boot-status/timeline.md#data-image-attachment)
+cut median attachment time from 344 to 288 ms in ten repeat pairs
+against aaf25e7e8. Median boot fell from 2.116 to 2.073 s, faster in
+eight pairs. All 20 reached Home, unlocked user 0, retained SystemServer
 and detached. [GMS unstable](https://github.com/hahnlee/aim/issues/659)
 crashed once per build.
 
