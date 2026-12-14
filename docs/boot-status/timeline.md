@@ -94,12 +94,20 @@ the main thread waited, the role controller thread used 16–18 ms of
 CPU by the time it signalled the foreground thread. The latter read
 the event within 0.08 ms of the write and woke the main thread.
 
-On a8c6da30a, the interval from RoleService to the next user-start
-callback was 0–1 ms on three independent repeat boots and 19–25 ms
-on eight clones from two other snapshots. Even clones of the same
-snapshot saved [different package hashes](https://github.com/hahnlee/aim/issues/3224).
-Compare the interval across runs before attributing a boot change to
-native code. Missing log markers leave the interval unknown.
+On 65240fc9d, two clones of one stopped guest saved
+[different role hashes](https://github.com/hahnlee/aim/issues/3224).
+Replaying Android 16's `RoleServicePlatformHelperImpl` over 286 packages
+reproduced both. Only the Google app's `EnterOpaActivityFromDeeplink`
+changed between enabled and disabled. Both states gave a 0–1 ms
+RoleService interval in four repeat boots each.
+
+A later role write reflected changes to `BackupOptInActivity` and
+`BatterySettingsContentProvider` before user 0's package restrictions
+on disk did. After [stopping in that window](https://github.com/hahnlee/aim/issues/3226),
+four repeat boots took 19–23 ms in the same interval. Waiting 24 s
+instead of 10 s also caught a Play Store update and left mismatched
+state (20–24 ms on four boots). Compare the interval on clones of one
+stopped guest. Missing markers leave the interval unknown.
 
 ## Boot timeline (2026-09-30)
 
