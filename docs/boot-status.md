@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[Parallel page locking](boot-status/timeline.md#from-ams-readiness-to-home-creation)
-reduced median time from AMS readiness to Home creation from 107 to
-102 ms vs ec793fb82 (five of eight pairs). Repeat boot medians were
-2.174 and 2.155 s. Seven pairs finished sooner, with a median paired
-change of −19.6 ms. Other intervals also varied. All 16 measured
-boots passed BPF and odsign, forked SystemServer natively without
-fallback, unlocked user 0 with the same SystemServer PID and detached
-with empty crash buffers.
+[Resident stop](aimctl.md#the-resident-guest) now asks PackageManager
+to save user 0's package restrictions before teardown. In four paired
+tests, disabling Clock survived all four restarts with the flush and none
+on b6e95510a. The [role interval](boot-status/timeline.md#from-ams-readiness-to-home-creation)
+fell to 0–1 ms on two restarts and still took 23–29 ms on the other two.
+All 16 boots reached Home, completed boot and unlocked user 0 with
+the original SystemServer PID. All detached with empty crash buffers.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
