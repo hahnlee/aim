@@ -194,6 +194,17 @@ With only the atomic wake hint, guest-init CPU over the first 3.45 s
 fell from 1758 to 1750 ms vs ee69e47d4 (seven of eight pairs faster).
 This includes native services in guest-init and excludes child processes.
 
+Guest-init reuses up to four idle fs-verity admission workers. Every
+connection authenticates separately. A busy worker cannot queue another
+request behind a held mapping or fork. Across eight alternating native
+pairs, 128 admission, publication and unmap cycles took 6.59 vs 9.43 ms
+and 6.30 vs 9.49 ms of process CPU on c57eb053a (seven pairs faster).
+In eight repeat boot pairs, Zygote preload stayed near 229 ms and the
+median paired change from Zygote start to boot completion was −3 ms.
+In two separate diagnostics before the change, SystemServer spent
+[30–33 ms opening smaps](https://github.com/hahnlee/aim/issues/3217)
+before PackageManager started.
+
 The derived init script starts the BPF loader after user 0 DE setup,
 restorecon and APEX readiness. In eight alternating pairs vs 420e737de
 (2026-12-14), each image used clones of its own first boot from empty

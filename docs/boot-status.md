@@ -7,13 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-[BPF loading alongside ART setup](boot-status/timeline.md#early-service-waits)
-brought median repeat boot to 2.207 s vs 2.292 s on 420e737de. All
-eight pairs were faster. The 16 boots passed BPF and odsign, registered
-netd after the loader exited, forked SystemServer natively, unlocked
-user 0 with the same SystemServer PID and detached with empty crash
-buffers. One control used a secondary [fork fallback](https://github.com/hahnlee/aim/issues/3175).
-A separate control warm-up logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
+Reusing [fs-verity admission workers](boot-status/timeline.md#early-service-waits)
+reduced median guest-init CPU over 3.45 s to 1.400 s vs 1.460 s on
+c57eb053a (seven of eight pairs). Median repeat boot was 2.181 vs
+2.214 s. Six pairs were faster, but one was 349 ms slower and the
+post-Zygote interval split evenly. All 16 measured boots passed BPF
+and odsign, forked SystemServer natively without fallback, unlocked
+user 0 with the same SystemServer PID and detached with empty crash buffers.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
