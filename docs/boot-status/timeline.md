@@ -152,10 +152,12 @@ bpfloader (98 ms) and odsign.key.done (56 ms).
 
 In five diagnostic repeats on ae025136b, 18 synchronous programs took
 a combined 72 ms from linux-run main to their first guest syscall.
-The five vdc processes spent 38 ms in ioctl. Three separate probes
-of the first VerifiedSource open per process attributed 17.5 ms total
-to host-to-guest path lookup, 1.0 ms to access checks and 0.3 ms to
-opening the host files. These times overlap the service waits above.
+The five vdc processes spent 38 ms in ioctl. The first host-to-guest lookup builds a view of the
+visible mounts. Darwin's `getattrlist` now confirms an exact full path
+in one call. Aliases and incomplete replies still use `realpath`.
+Across four diagnostic boots per build, checking 1,017 mount paths
+in those 18 processes took 1.98 vs 15.89 ms on 2c458509e (median
+summed wall time, included in the waits above).
 
 A process's POSIX lock holder (`aim-lock-holder`) starts
 at its first lock, for a process init launches as for a fork child;

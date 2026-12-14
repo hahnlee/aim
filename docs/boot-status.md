@@ -7,13 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-14
 
-With [lock files opened for one access mode](boot-status/timeline.md#early-service-waits),
-median repeat boot was 2.224 s vs 2.213 s on bcc16e672 (eight of 16
-pairs faster). Guest-init CPU through boot was 865 vs 869 ms (ten pairs
-faster). All 32 clones passed BPF and odsign, forked SystemServer
-natively without spawn fallback and detached normally. One candidate
-logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659).
-The separate baseline data setup logged one host-threads fallback.
+With [Darwin mount path checks](boot-status/timeline.md#early-service-waits),
+median repeat boot was 2.192 s vs 2.237 s on 2c458509e (seven of eight
+pairs faster). Zygote started at 914 vs 950 ms. All 16 measured clones
+passed BPF and odsign and retained SystemServer. The candidate logged
+one [GMS SIGSEGV](https://github.com/hahnlee/aim/issues/659) and one
+host-threads fallback. A candidate warm-up lost SystemServer during
+[CE unlock](https://github.com/hahnlee/aim/issues/3211) after boot completion.
 
 In an earlier app check, Settings, Clock, Contacts, Files and Calendar
 rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)

@@ -2869,6 +2869,46 @@ impl HostPathView {
     }
 }
 
+/// Darwin can confirm an already canonical mount in one lookup. Only
+/// accept an exact match. Aliases and incomplete replies still use realpath.
+fn host_path_is_canonical(path: &Path) -> bool {
+    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FULLPATH,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    #[repr(C)]
+    struct Reply {
+        size: u32,
+        path: libc::attrreference_t,
+        bytes: [u8; libc::PATH_MAX as usize],
+    }
+    // SAFETY: plain integer fields, a NUL-terminated name and a sized local buffer.
+    let mut reply: Reply = unsafe { std::mem::zeroed() };
+    let status = unsafe {
+        libc::getattrlist(
+            name.as_ptr(),
+            (&raw mut attrs).cast(),
+            (&raw mut reply).cast(),
+            size_of::<Reply>(),
+            libc::FSOPT_REPORT_FULLSIZE,
+        )
+    };
+    let len = reply.path.attr_length as usize;
+    status == 0
+        && (reply.size as usize) <= size_of::<Reply>()
+        && reply.path.attr_dataoffset as usize == size_of::<libc::attrreference_t>()
+        && (reply.size as usize) >= std::mem::offset_of!(Reply, bytes) + len
+        && reply.bytes.get(..len) == Some(name.as_bytes_with_nul())
+}
+
 /// The canonical form of a mount's host path. A path that was already
 /// canonical stays so and is resolved once per process; one through a
 /// symlink is resolved again each time, so a retargeted alias is seen.
@@ -2879,7 +2919,11 @@ fn canonical_host(path: &Path) -> Option<PathBuf> {
     if CANONICAL.lock().unwrap().contains(path.as_os_str()) {
         return Some(path.to_path_buf());
     }
-    let canonical = path.canonicalize().ok()?;
+    let canonical = if host_path_is_canonical(path) {
+        path.to_path_buf()
+    } else {
+        path.canonicalize().ok()?
+    };
     if canonical == path {
         CANONICAL
             .lock()

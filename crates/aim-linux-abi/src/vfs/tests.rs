@@ -1024,6 +1024,28 @@ fn inverse_procfs_read_resolves_aliases_once_and_new_reads_see_retargeting() {
 }
 
 #[test]
+fn canonical_host_requires_an_exact_existing_path() {
+    let (_view, dir) = test_view();
+    let root = dir.canonicalize().unwrap();
+    let real = root.join("canonical-real");
+    let alias = root.join("canonical-link");
+    std::fs::create_dir_all(real.join("nested")).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    assert!(host_path_is_canonical(&real));
+    for path in [
+        alias.clone(),
+        alias.join("nested"),
+        real.join("nested/.."),
+        real.join("missing"),
+    ] {
+        assert!(!host_path_is_canonical(&path));
+        assert_eq!(canonical_host(&path), path.canonicalize().ok());
+    }
+    std::fs::remove_file(alias).unwrap();
+    std::fs::remove_dir_all(real).unwrap();
+}
+
+#[test]
 fn inverse_view_resolves_again_only_mounts_not_canonical() {
     let (_view, dir) = test_view();
     let canonical = dir.join("inverse-canonical");
