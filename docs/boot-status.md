@@ -7,16 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-15
 
-[Native DATA mounting](boot-status/timeline.md#data-image-attachment)
-cut median attachment time from 344 to 288 ms in ten repeat pairs
-against aaf25e7e8. Median boot fell from 2.116 to 2.073 s, faster in
-eight pairs. All 20 reached Home, unlocked user 0, retained SystemServer
-and detached. [GMS unstable](https://github.com/hahnlee/aim/issues/659)
-crashed once per build.
+[Cgroup inheritance](boot-status/timeline.md#from-package-readiness-to-activitymanager-readiness)
+took about 110 µs per thread, down from 150 µs. Eight repeat pairs
+against ef12e2004 showed no consistent boot gain. Median boot went
+from 2.056 to 2.065 s, faster in four pairs. All 16 reached Home,
+unlocked user 0, retained SystemServer and detached.
 
-Four repeat boots on ccae0a938 completed in 2.011–2.059 s. Settings,
-Clock, Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
-still crashed.
+Settings, Clock, Contacts, Files and Calendar rendered.
+[Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).
 Use `aimctl start --android-logd` for Android logd.

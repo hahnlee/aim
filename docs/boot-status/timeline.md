@@ -91,8 +91,27 @@ pairs of stopped clones reduced median preload from 270 to 240 ms
 (faster in all six) and boot completion from 2.618 to 2.577 s (four
 faster). The full boot delta includes variation outside preload.
 
-From package readiness to ActivityManager readiness took 353
-and 356 ms. On an immediate reboot of fresh data, provider installation
+### From package readiness to ActivityManager readiness
+
+Two syscall traces on ef12e2004 recorded 104 thread clones on the
+SystemServer main thread in this interval. Clone used 22 ms of CPU.
+Private futex waits took 46–51 ms, including 74 waits immediately after
+clone, signal mask restoration and a wake. About 1,090
+[Binder calls](https://github.com/hahnlee/aim/issues/451) on one descriptor
+took 61–77 ms but used only 6 ms of caller CPU. These are instrumented
+elapsed times, including work in other threads and processes.
+
+Thread creation now holds one shared policy lock across all mounted
+cgroup hierarchies. Each hierarchy retains its own state and fragment
+locks. In two instrumented pairs, per-boot median inheritance time fell
+from 150–151 to 110 µs per thread. Across 116–117 SystemServer thread
+births in this interval, summed inheritance time fell from 19.8–20.4 to
+13.4–13.9 ms. These calls can overlap. Eight uninstrumented pairs
+measured 299 vs 300 ms from package to ActivityManager readiness.
+One candidate boot took 2.666 s with Zygote starting at 1.419 s.
+It is included in the boot medians.
+
+On an immediate reboot of fresh data, provider installation
 to `StartDropBoxManager` took 22 ms with no [SettingsState errors](https://github.com/hahnlee/aim/issues/3185).
 After Google Play services populated DeviceConfig, the next boot took
 49 ms in that interval. The original SettingsProvider checked undotted
