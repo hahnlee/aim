@@ -7,11 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-15
 
-[Mainline flag initialization](boot-status/timeline.md#early-service-waits)
-now overlaps SDK derivation and user 0 storage preparation. In six
-alternating pairs against 4a4bbd3d4, median Zygote start fell from
-871 to 829 ms and boot from 2.301 to 2.283 s. All twelve reached Home,
-unlocked user 0, retained SystemServer and detached.
+In six repeat boots after [overlapping flag initialization with user
+storage](boot-status/timeline.md#early-service-waits), median boot was
+2.051 s. [DATA attachment](boot-status/timeline.md#data-image-attachment)
+took 277 ms and blocked init for 18 ms. The trace reader now shows both.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
