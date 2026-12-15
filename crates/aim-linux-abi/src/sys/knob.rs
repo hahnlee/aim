@@ -123,7 +123,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
 
 /// A knob fd reading `contents`, whose writes go to its owner.
 pub fn open(contents: &[u8], cloexec: bool, owner: Knob) -> i64 {
-    super::procfs::publish_content(contents, cloexec, Kind::Knob(Arc::new(owner)))
+    super::procfs::content_fd_unpublished(contents, cloexec, Kind::Knob(Arc::new(owner)))
 }
 
 /// write/writev on a knob: the whole write is one request.
@@ -253,11 +253,12 @@ mod tests {
             return;
         }
         let _view = crate::vfs::test_view();
-        let fd = open(b"", true, Knob::SelinuxAccess) as i32;
+        let fd = super::super::shared_files::opened(open(b"", true, Knob::SelinuxAccess)) as i32;
         assert!(fd >= 0);
         let alias = super::super::fs::dup([fd as u64, 0, 0, 0, 0, 0]) as i32;
         assert!(alias >= 0);
-        let noexec = open(b"0\n", false, Knob::MemfdNoexec) as i32;
+        let noexec =
+            super::super::shared_files::opened(open(b"0\n", false, Knob::MemfdNoexec)) as i32;
         assert!(noexec >= 0);
         let mut w = Writer::default();
         fdtab::fork_save(&mut w);

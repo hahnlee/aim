@@ -582,7 +582,9 @@ mod tests {
         namespace.update_base(&base).unwrap();
         vfs::refresh_fuse_mounts().unwrap();
         let read = |path: &str| {
-            let fd = crate::sys::procfs::open(path, 0, libc::O_RDONLY).unwrap();
+            let fd = crate::sys::shared_files::opened(
+                crate::sys::procfs::open(path, 0, libc::O_RDONLY).unwrap(),
+            );
             assert!(fd >= 0, "{path}: {fd}");
             let mut data = vec![0; 65536];
             let n = unsafe { libc::pread(fd as i32, data.as_mut_ptr().cast(), data.len(), 0) };

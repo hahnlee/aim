@@ -105,12 +105,14 @@ Directory checks reuse the current walk's kernfs stat and omit sysfs
 listings. Opening a proc file canonicalizes its name once. Kernel file
 writes gather the caller's buffers directly into the request.
 
-Kernel files install the final descriptor kind once. A transaction reply
-skips truncation when the file is already empty. In 24 alternating
-standalone pairs against 3451f9466, median process CPU for 500
-open/write/read/close cycles on `/sys/fs/selinux/access` fell from
-9.42 to 9.04 ms (21 pairs faster). Open/close alone took 3.68 ms on
-both builds. Each guest ran one warm-up and five measured batches.
+Synthetic proc files, knobs and `/proc/PID/mem` install their final
+descriptor kind before `openat` [publishes it once](https://github.com/hahnlee/aim/issues/3240).
+A sibling cannot close the descriptor while the open is pending.
+Transaction replies skip truncation of empty files. In 24 alternating
+standalone pairs against 5957f5519, median process CPU for 500
+open/close cycles on `/sys/fs/selinux/access` fell from 3.64 to 3.58 ms
+(19 pairs faster). Including the request and reply took 8.91 vs 8.82 ms
+(17 pairs faster). Each guest ran one warm-up and five measured batches.
 
 Of the 195 synchronous `IServiceManager.addService` calls made by the
 SystemServer main thread, about 170 fall between package and ActivityManager

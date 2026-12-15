@@ -727,7 +727,7 @@ fn fusectl_lists_only_mounted_connections_and_abort_unblocks_guest_request() {
     let packet = next(connection.fd);
     assert_eq!(u32::from_le_bytes(packet[4..8].try_into().unwrap()), 1);
     let path = format!("{root}/{number}/abort");
-    let fd = super::super::fuse_sysfs::open(&path, 1).unwrap();
+    let fd = crate::sys::shared_files::opened(super::super::fuse_sysfs::open(&path, 1).unwrap());
     assert!(fd >= 0);
     let byte = b"1";
     assert_eq!(

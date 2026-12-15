@@ -145,9 +145,8 @@ pub fn open(pid: i32, flags: u64) -> i64 {
             return Err(-fd as Errno);
         }
         let fd = fd as i32;
-        let result = set(fd, META, &open.encode())
-            .and_then(|()| set(fd, POSITION, &0u64.to_le_bytes()))
-            .and_then(|()| fdtab::publish_typed_guest(fd));
+        let result =
+            set(fd, META, &open.encode()).and_then(|()| set(fd, POSITION, &0u64.to_le_bytes()));
         if let Err(error) = result {
             fdtab::on_close(fd);
             unsafe { libc::close(fd) };
@@ -481,7 +480,7 @@ mod tests {
             return;
         }
         let (_view, _root) = crate::vfs::test_view();
-        let fd = open(unsafe { libc::getpid() }, 0) as i32;
+        let fd = super::super::shared_files::opened(open(unsafe { libc::getpid() }, 0)) as i32;
         assert!(fd >= 0);
         let state = Open::load(fd).unwrap();
         assert_eq!(state.mode, 0);
