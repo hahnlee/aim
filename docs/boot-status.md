@@ -7,10 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-15
 
-[Cgroup inheritance](boot-status/timeline.md#from-package-readiness-to-activitymanager-readiness)
-took about 110 µs per thread, down from 150 µs. Eight repeat pairs
-against ef12e2004 showed no consistent boot gain. Median boot went
-from 2.056 to 2.065 s, faster in four pairs. All 16 reached Home,
+[File opens](boot-status/files.md#file-opens) used 4.3% less guest CPU
+in a DATA microbenchmark. Across six repeat pairs against b98860fed,
+median boot went from 2.104 to 2.077 s, faster in five pairs. Package
+to ActivityManager readiness stayed at 302.5 ms. All 12 reached Home,
 unlocked user 0, retained SystemServer and detached.
 
 Settings, Clock, Contacts, Files and Calendar rendered.

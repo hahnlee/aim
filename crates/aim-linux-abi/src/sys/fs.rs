@@ -407,14 +407,14 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     let image_stat = r.image_stat();
     // On a writable mount the permission check looks up the target after
     // taking the creation lock. Only a missing target needs parent access.
-    let creating = if attrs::recording() {
+    let (creating, path_stat) = if attrs::recording() {
         match open_permissions(r, flags, id, image_stat.as_ref()) {
-            Ok(()) => false,
-            Err(errno::ENOENT) if flags & O_CREAT != 0 => true,
+            Ok(stat) => (false, Some(stat)),
+            Err(errno::ENOENT) if flags & O_CREAT != 0 => (true, None),
             Err(error) => return -(error as i64),
         }
     } else {
-        false
+        (false, image_stat)
     };
     let mut creation_parent = None;
     if creating {
@@ -429,8 +429,7 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     }
     // O_PATH pins the original inode even when a translated ELF exists.
     if flags & O_PATH == 0
-        && let Some(fd) =
-            crate::xrt::open_translated(&r.host, &r.guest, hflags, image_stat.as_ref())
+        && let Some(fd) = crate::xrt::open_translated(&r.host, &r.guest, hflags, path_stat.as_ref())
     {
         return fd as i64;
     }
@@ -651,9 +650,9 @@ fn open_permissions(
     flags: u64,
     id: &super::cred::Identity,
     image_stat: Option<&libc::stat>,
-) -> Result<(), errno::Errno> {
+) -> Result<libc::stat, errno::Errno> {
     // Guest attributes apply to a copy. Translation uses the host identity.
-    let mut stat = match image_stat {
+    let stat = match image_stat {
         Some(stat) => *stat,
         None => attrs::host_stat(attrs_host(r))?,
     };
@@ -661,7 +660,7 @@ fn open_permissions(
         return Err(errno::EEXIST);
     }
     if flags & O_PATH != 0 {
-        return Ok(());
+        return Ok(stat);
     }
     if stat.st_mode & libc::S_IFMT == libc::S_IFLNK && flags & O_NOFOLLOW != 0 {
         return Err(errno::ELOOP);
@@ -669,7 +668,8 @@ fn open_permissions(
     if flags & O_DIRECTORY != 0 && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(errno::ENOTDIR);
     }
-    attrs::apply(attrs_host(r), || r.guest.clone(), &mut stat);
+    let mut guest = stat;
+    attrs::apply(attrs_host(r), || r.guest.clone(), &mut guest);
     let access = flags & O_ACCMODE;
     let mut want = match access {
         0 => 4,
@@ -680,8 +680,8 @@ fn open_permissions(
     if flags & O_TRUNC != 0 {
         want |= 2;
     }
-    if attrs::permits(&stat, want, id, attrs::FS) {
-        Ok(())
+    if attrs::permits(&guest, want, id, attrs::FS) {
+        Ok(stat)
     } else {
         Err(errno::EACCES)
     }
