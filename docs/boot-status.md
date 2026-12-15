@@ -7,11 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-15
 
-[File opens](boot-status/files.md#file-opens) used 4.3% less guest CPU
-in a DATA microbenchmark. Across six repeat pairs against b98860fed,
-median boot went from 2.104 to 2.077 s, faster in five pairs. Package
-to ActivityManager readiness stayed at 302.5 ms. All 12 reached Home,
-unlocked user 0, retained SystemServer and detached.
+[Kernel file transactions](boot-status/files.md#kernel-file-lookups)
+used 4% less process CPU in a standalone test. In four repeat pairs
+against 3451f9466 median boot went from 2.150 to 2.140 s, faster in
+two pairs. All eight reached Home, unlocked user 0, retained SystemServer
+and detached. One candidate boot used spawn for a secondary fork.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

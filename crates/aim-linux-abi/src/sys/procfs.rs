@@ -1621,9 +1621,13 @@ struct Pool(Mutex<Vec<i32>>);
 /// A file holding `data`, positioned at 0. Closing it gives the file back
 /// to the pool ([`recycle`]).
 pub(super) fn content_fd(data: &[u8], cloexec: bool) -> i64 {
-    let fd = content_fd_unpublished(data, cloexec);
+    publish_content(data, cloexec, Kind::Content)
+}
+
+pub(super) fn publish_content(data: &[u8], cloexec: bool, kind: Kind) -> i64 {
+    let fd = content_fd_unpublished(data, cloexec, kind);
     if fd >= 0 {
-        if let Err(error) = fdtab::publish_guest(fd as i32) {
+        if let Err(error) = fdtab::publish_typed_guest(fd as i32) {
             fdtab::on_close(fd as i32);
             unsafe {
                 libc::close(fd as i32);
@@ -1634,7 +1638,7 @@ pub(super) fn content_fd(data: &[u8], cloexec: bool) -> i64 {
     fd
 }
 
-pub(super) fn content_fd_unpublished(data: &[u8], cloexec: bool) -> i64 {
+pub(super) fn content_fd_unpublished(data: &[u8], cloexec: bool, kind: Kind) -> i64 {
     let fd = match POOL.reuse(data, cloexec) {
         Some(fd) => fd,
         None => match fresh(data) {
@@ -1645,7 +1649,7 @@ pub(super) fn content_fd_unpublished(data: &[u8], cloexec: bool) -> i64 {
             Err(e) => return e,
         },
     };
-    fdtab::insert(fd, Kind::Content);
+    fdtab::insert(fd, kind);
     fd as i64
 }
 
