@@ -157,12 +157,15 @@ fn prune(m: &mut Membership) {
 
 /// The group of thread `tid`: its own, else its process's, else the root.
 fn group_of(m: &Membership, tid: i32) -> String {
-    let owner = super::thread::owner(tid);
+    group_for_owner(m, tid, super::thread::owner(tid)).to_owned()
+}
+
+fn group_for_owner(m: &Membership, tid: i32, owner: i32) -> &str {
     m.threads
         .iter()
         .find(|(t, ..)| *t == tid)
         .or_else(|| m.processes.iter().find(|(p, ..)| *p == owner))
-        .map_or_else(|| "/".to_string(), |(.., g)| g.clone())
+        .map_or("/", |(.., g)| g.as_str())
 }
 
 /// The membership of the hierarchy at `root`, read under a shared lock.
@@ -825,6 +828,20 @@ mod tests {
             threads: Vec::new(),
         };
         assert_eq!(group_of(&only_process, owner), "/background");
+    }
+
+    #[test]
+    fn verified_owner_supplies_the_group_only_without_a_thread_override() {
+        let m = Membership {
+            processes: vec![
+                (10, (0, 0), "/background".into()),
+                (20, (0, 0), "/other".into()),
+            ],
+            threads: vec![(21, (0, 0), "/".into())],
+        };
+        assert_eq!(group_for_owner(&m, 23, 10), "/background");
+        assert_eq!(group_for_owner(&m, 21, 10), "/");
+        assert_eq!(group_for_owner(&m, 22, 30), "/");
     }
 
     /// A membership change affects the tasks whose first entry it changes,
