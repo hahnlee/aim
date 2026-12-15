@@ -5,12 +5,13 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-15
+## Latest check · 2026-12-16
 
-In six repeat boots after [overlapping flag initialization with user
-storage](boot-status/timeline.md#early-service-waits), median boot was
-2.051 s. [DATA attachment](boot-status/timeline.md#data-image-attachment)
-took 277 ms and blocked init for 18 ms. The trace reader now shows both.
+[Reusing the thread owner](boot-status/timeline.md#from-package-readiness-to-activitymanager-readiness)
+shortened the PMS-to-AMS interval in 14 of 16 repeat pairs. Median boot
+was 2.055 vs 2.089 s against a rebuilt control. The earlier control gave
+the opposite boot result. [Guest-init CPU](https://github.com/hahnlee/aim/issues/3248)
+rose in both series.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

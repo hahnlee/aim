@@ -96,23 +96,30 @@ faster). The full boot delta includes variation outside preload.
 
 ### From package readiness to ActivityManager readiness
 
-Two syscall traces on ef12e2004 recorded 104 thread clones on the
-SystemServer main thread in this interval. Clone used 22 ms of CPU.
-Private futex waits took 46–51 ms, including 74 waits immediately after
-clone, signal mask restoration and a wake. About 1,090
-[Binder calls](https://github.com/hahnlee/aim/issues/451) on one descriptor
-took 61–77 ms but used only 6 ms of caller CPU. These are instrumented
-elapsed times, including work in other threads and processes.
+On d5b6098f6 the SystemServer main thread spent 88–90 ms of CPU in
+Linux syscall dispatch between the two markers. In two instrumented boots
+1,113 Binder ioctls took 60–68 ms, including about 6 ms of caller CPU.
+Aligning driver sends with the caller's ioctls placed 481 synchronous
+transactions in the interval. Of those, 61 idmap verifications took
+18 ms and 170 service registrations took 14–20 ms. The transaction
+times overlap the ioctls. The main thread also made 104 clones and
+spent 37–40 ms in 74 private futex waits just after thread creation.
 
-Thread creation now holds one shared policy lock across all mounted
-cgroup hierarchies. Each hierarchy retains its own state and fragment
-locks. In two instrumented pairs, per-boot median inheritance time fell
-from 150–151 to 110 µs per thread. Across 116–117 SystemServer thread
-births in this interval, summed inheritance time fell from 19.8–20.4 to
-13.4–13.9 ms. These calls can overlap. Eight uninstrumented pairs
-measured 299 vs 300 ms from package to ActivityManager readiness.
-One candidate boot took 2.666 s with Zygote starting at 1.419 s.
-It is included in the boot medians.
+Thread creation holds one shared policy lock across all mounted cgroup
+hierarchies, retaining each hierarchy's state and fragment locks.
+When computing [host policy](https://github.com/hahnlee/aim/issues/3247),
+each thread's owner is checked once and the group paths are borrowed
+from the membership snapshots. Two instrumented boots per build measured
+median policy computation at 366–369 vs 421–513 µs per refresh.
+
+Two series of eight alternating pairs used clones of one stopped DATA
+image. Against the existing linux-run, median PMS-to-AMS time fell
+from 301.5 to 295.5 ms (six pairs faster). Boot took 2.045 vs 2.022 s.
+Rebuilding both sides with the same host/linux-run command gave 300 vs
+306.5 ms (all eight faster) and boot took 2.055 vs 2.089 s (six faster).
+[Guest-init CPU](https://github.com/hahnlee/aim/issues/3248) through
+3.45 s rose from 1500 to 1565 ms and from 1483 to 1540 ms respectively.
+This excludes child processes and includes work after boot completion.
 
 On an immediate reboot of fresh data, provider installation
 to `StartDropBoxManager` took 22 ms with no [SettingsState errors](https://github.com/hahnlee/aim/issues/3185).

@@ -104,14 +104,15 @@ pub(super) fn policies(root: &Path, m: &Membership, pid: i32) -> Result<Vec<(i32
         .collect::<Result<_, Errno>>()?;
     // A policy follows from the thread's group in each hierarchy alone, so
     // the threads of one group (most of a process's) read its values once.
-    let mut known: std::collections::HashMap<Vec<String>, Policy> = Default::default();
+    let mut known: std::collections::HashMap<Vec<&str>, Policy> = Default::default();
     tids(pid)
         .into_iter()
         .filter(|tid| super::super::thread::owner(*tid) == pid)
         .map(|tid| {
-            let groups: Vec<String> = hierarchies
+            // The owner check above covers every hierarchy in this snapshot.
+            let groups: Vec<&str> = hierarchies
                 .iter()
-                .map(|(_, _, state)| group_of(state, tid))
+                .map(|(_, _, state)| group_for_owner(state, tid, pid))
                 .collect();
             if let Some(p) = known.get(&groups) {
                 return Ok((tid, *p));
