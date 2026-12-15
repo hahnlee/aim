@@ -210,13 +210,15 @@ def print_timeline(trace):
 
 
 def framework_summary(trace, lines):
-    """Match logcat's threadtime records to the boot property writer."""
+    """Match logcat records to the primary Zygote and boot property writer."""
     boot = trace.latest_set("sys.boot_completed=1", float("inf"))
     if not boot or not boot.lane.startswith("pid/"):
         return ["No system_server PID in trace"]
     pid = boot.lane[4:]
-    record = re.compile(r"^\s*(?:\d+-\d+\s+)?[0-9:.]+\s+" + re.escape(pid)
-                        + r"\s+\d+\s+I\s+(\w+)\s*:\s*(.*)")
+    zygote = next((e.what.removeprefix("start pid ")
+                   for e in reversed(trace.lanes.get("svc/zygote", []))
+                   if e.end <= boot.start and e.what.startswith("start pid ")), None)
+    record = re.compile(r"^\s*(?:\d+-\d+\s+)?[0-9:.]+\s+(\d+)\s+\d+\s+I\s+(\w+)\s*:\s*(.*)")
     # Android 16 logs the start of each callback, without an end marker.
     user_start = re.compile(r"^\s*(\d+)\.(\d{3})\s+" + re.escape(pid)
                             + r"\s+(\d+)\s+D\s+SystemServerTimingAsync\s*:\s*"
@@ -236,10 +238,13 @@ def framework_summary(trace, lines):
         match = record.match(line)
         if not match:
             continue
-        tag, message = match.groups()
+        writer, tag, message = match.groups()
         if tag.startswith("boot_progress_") and message.isdecimal():
-            times.setdefault(tag.removeprefix("boot_progress_"), int(message))
-        elif tag == "PackageManager":
+            phase = tag.removeprefix("boot_progress_")
+            owner = zygote if phase in ("start", "preload_start", "preload_end") else pid
+            if writer == owner:
+                times.setdefault(phase, int(message))
+        elif writer == pid and tag == "PackageManager":
             if message.startswith(("Partitions fingerprint changed", "Build fingerprint changed")):
                 reasons.add("fingerprint changed")
             elif message.startswith("Starting boot dexopt for reason "):
@@ -247,9 +252,11 @@ def framework_summary(trace, lines):
     result = []
     if reasons:
         result.append("Exclude from repeat boots (" + ", ".join(sorted(reasons)) + ")")
-    for start, end in [("pms_start", "pms_ready"), ("pms_ready", "ams_ready"),
+    for start, end in [("start", "preload_start"), ("preload_start", "preload_end"),
+                       ("preload_end", "system_run"), ("system_run", "pms_start"),
+                       ("pms_start", "pms_ready"), ("pms_ready", "ams_ready"),
                        ("ams_ready", "enable_screen")]:
-        if start in times and end in times:
+        if start in times and end in times and times[end] >= times[start]:
             result.append(f"{start} to {end} {times[end] - times[start]} ms")
     if role_ms is not None:
         result.append(f"user 0 RoleService to SupervisionService {role_ms} ms")

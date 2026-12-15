@@ -5,7 +5,7 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-14
+## Latest check · 2026-12-15
 
 [Native DATA mounting](boot-status/timeline.md#data-image-attachment)
 cut median attachment time from 344 to 288 ms in ten repeat pairs
@@ -14,8 +14,8 @@ eight pairs. All 20 reached Home, unlocked user 0, retained SystemServer
 and detached. [GMS unstable](https://github.com/hahnlee/aim/issues/659)
 crashed once per build.
 
-In an earlier app check, Settings, Clock, Contacts, Files and Calendar
-rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
+Four repeat boots on ccae0a938 completed in 2.011–2.059 s. Settings,
+Clock, Contacts, Files and Calendar rendered. [Dialer](https://github.com/hahnlee/aim/issues/1919)
 still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).
@@ -57,7 +57,7 @@ and [repeat boot](perf-baseline.md) measure different workloads.
 Run `tools/boot-trace.py "$data"` before the next boot overwrites the trace.
 Use `--timeline` for individual events or `--to init.svc.zygote=running` for
 the early critical path. Pass `--logcat FILE` with `aimctl logs -b all -v monotonic`
-output captured during that boot for framework phases, the
+output captured during that boot for Zygote preload, SystemServer phases, the
 [user 0 role interval](boot-status/timeline.md#from-ams-readiness-to-home-creation)
 and upgrade warnings. Check the role interval on each run. A later
 `roles.xml` can reflect changes since user start. Missing markers
