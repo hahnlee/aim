@@ -11,9 +11,15 @@ Across processes, `openat` used 910–932 ms for about 16,270 calls.
 160–163 ms. These totals include timer overhead and overlapping work.
 Successful opens under /system and /apex together accounted for 323–328 ms.
 
+On writable mounts the pre-open translation lookup now uses the raw
+host stat from the permission check. Guest ownership and mode apply to a
+copy. The opened descriptor still gets its own stat. In 16 alternating
+pairs against b98860fed, median guest process CPU for 1,000 read-only
+open/close cycles on a 512-byte DATA file fell from 13.44 to 12.86 ms,
+lower in 14 pairs. Each guest ran a warm-up and five measured batches.
+
 On the read-only image, regular-file admission and the translation check
-reuse the path walk's original host stat. Writable paths still stat the
-opened fd. In 12 alternating pairs of standalone guests, median process
+reuse the path walk's original host stat. In 12 alternating pairs of standalone guests, median process
 CPU per 1,000 open/close cycles on `/system/etc/permissions/platform.xml`
 fell from 9.26 to 8.83 ms, lower in every pair. Each guest ran one
 warm-up and five measured batches. Files under /dev and /data showed
@@ -104,10 +110,16 @@ median CPU per 500 open/write/read/close cycles on `/sys/fs/selinux/access`
 fell from 9.11 to 8.50 ms. Reading `/proc/self/status` took 10.50 vs 10.20 ms
 and stat of `/sys/devices/system/cpu/online` took 2.67 vs 1.85 ms.
 
-Between system_run and enable_screen, servicemanager opened the access
-file 288–299 times. In two diagnostic boots per build its open CPU ranges
-overlapped (8.76–9.09 vs 8.24–9.52 ms). In each boot idmap2d spent more
-CPU opening 61 idmap files than 81 APKs.
+Two Binder traces on b98860fed near the interval from package readiness
+to ActivityManager readiness found 61 synchronous `IIdmap2.verifyIdmap`
+calls from the SystemServer main thread. They took 17.7 and 19.8 ms in
+the driver, including about 0.04 ms total for delivery and return.
+The middle span includes waking the server and its work. Separate syscall
+traces measured 148 opens across idmap2d threads in this interval,
+taking 10.6–11.0 ms in aggregate (7.4–7.7 ms CPU). These times overlap.
+Four further traced pairs showed no Binder latency gain from reusing
+the path stat. Median total time for the 61 calls rose from 18.3 to
+20.2 ms, slower in three pairs.
 
 ### Property file opens
 

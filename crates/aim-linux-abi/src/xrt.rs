@@ -182,8 +182,8 @@ fn translation_stat(
 /// index, is opened as the translated file right away. That is one host
 /// open, and the original's contents (in a compressed image, a
 /// decompression) are never read. None: the caller opens `host` and calls
-/// [`on_open`]. `known` is the unmodified host stat from walking a
-/// read-only image path, never the guest's emulated attributes.
+/// [`on_open`]. `known` is the raw host stat from the image walk or
+/// permission check. A writable path still needs a fresh stat of the fd.
 pub(crate) fn open_translated(
     host: &CStr,
     guest: &str,
@@ -223,7 +223,7 @@ pub fn on_open(fd: i32, host: &CStr, guest: &str, host_flags: i32) {
     on_open_known(fd, host, guest, host_flags, None);
 }
 
-/// `known` has the same immutable host identity as in [`open_translated`].
+/// Only an immutable image stat can stand in for the opened descriptor here.
 pub(crate) fn on_open_known(
     fd: i32,
     host: &CStr,
