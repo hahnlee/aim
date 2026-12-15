@@ -1006,12 +1006,22 @@ mod publication_tests {
         assert!(pidfd >= 0, "pidfd {pidfd}");
         let content = super::super::procfs::content_fd(b"native content", true);
         assert!(content >= 0);
+        assert!(!fdtab::visible(content as i32));
+        // A sibling guessing the number cannot close a pending open.
+        let result =
+            std::thread::spawn(move || crate::sys::fs::close([content as u64, 0, 0, 0, 0, 0]))
+                .join()
+                .unwrap();
+        assert_eq!(result, -(crate::errno::EBADF as i64));
+        assert_eq!(super::super::shared_files::opened(content), content);
         let knob = super::super::knob::open(
             b"native knob",
             true,
             super::super::knob::Knob::SelinuxContext,
         );
         assert!(knob >= 0);
+        assert!(!fdtab::visible(knob as i32));
+        assert_eq!(super::super::shared_files::opened(knob), knob);
         assert!(matches!(fdtab::get(knob as i32), Some(Kind::Knob(_))));
         for fd in [
             event, timer, epoll, inotify, memfd, ashmem, pidfd, content, knob,

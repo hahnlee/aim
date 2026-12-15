@@ -878,15 +878,19 @@ static void clone_files(void) {
   if (!child) {
     CHECK(!close(shared), "child close");
     CHECK(!fcntl(p[0], F_SETFD, FD_CLOEXEC), "child cloexec");
-    int created[3];
+    int created[4];
     CHECK(!pipe2(created, O_CLOEXEC), "shared pipe");
     created[2] = open("/data/local/tmp/process", O_RDONLY);
     CHECK(created[2] >= 0, "shared open");
+    created[3] = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    CHECK(created[3] >= 0, "shared proc open");
     CHECK(write(q[1], created, sizeof(created)) == sizeof(created), "ready");
     char c;
     CHECK(read(p[0], &c, 1) == 1 && c == 'b', "parent write");
     CHECK(read(created[0], &c, 1) == 1 && c == 'p', "shared pipe data");
     CHECK(read(created[2], &c, 1) == 1 && c == 'E', "shared ELF offset");
+    CHECK(read(created[3], &c, 1) == 1 && c == 'a', "shared proc offset");
+    CHECK(!close(created[3]), "close shared proc file");
     CHECK(fcntl(created[2], F_GETFD) == FD_CLOEXEC, "range flags");
     CHECK(!syscall(436, created[2], created[2], 0), "range close");
     CHECK(fcntl(shared, F_GETFD) == FD_CLOEXEC, "parent dup3");
@@ -908,11 +912,13 @@ static void clone_files(void) {
     _exit(0);
   }
   char c;
-  int created[3];
+  int created[4];
   struct pollfd ready = {.fd = q[0], .events = POLLIN};
   CHECK(poll(&ready, 1, 5000) == 1, "child timeout");
   CHECK(read(q[0], created, sizeof(created)) == sizeof(created), "child ready");
   CHECK(fcntl(created[0], F_GETFD) == FD_CLOEXEC, "shared pipe flags");
+  CHECK(fcntl(created[3], F_GETFD) == FD_CLOEXEC, "shared proc flags");
+  CHECK(read(created[3], &c, 1) == 1 && c == 'N', "shared proc content");
   CHECK(write(created[1], "p", 1) == 1, "parent pipe write");
   CHECK(read(created[2], &c, 1) == 1 && c == 0x7f, "shared ELF");
   CHECK(!syscall(436, created[2], created[2], 4), "range cloexec");

@@ -1621,23 +1621,11 @@ struct Pool(Mutex<Vec<i32>>);
 /// A file holding `data`, positioned at 0. Closing it gives the file back
 /// to the pool ([`recycle`]).
 pub(super) fn content_fd(data: &[u8], cloexec: bool) -> i64 {
-    publish_content(data, cloexec, Kind::Content)
+    content_fd_unpublished(data, cloexec, Kind::Content)
 }
 
-pub(super) fn publish_content(data: &[u8], cloexec: bool, kind: Kind) -> i64 {
-    let fd = content_fd_unpublished(data, cloexec, kind);
-    if fd >= 0 {
-        if let Err(error) = fdtab::publish_typed_guest(fd as i32) {
-            fdtab::on_close(fd as i32);
-            unsafe {
-                libc::close(fd as i32);
-            }
-            return -(error as i64);
-        }
-    }
-    fd
-}
-
+/// Install the final kind before openat publishes the descriptor under
+/// the shared file table and lifecycle locks.
 pub(super) fn content_fd_unpublished(data: &[u8], cloexec: bool, kind: Kind) -> i64 {
     let fd = match POOL.reuse(data, cloexec) {
         Some(fd) => fd,
@@ -2580,7 +2568,8 @@ mod tests {
     fn mounts_symlink_opens_the_same_live_namespace_as_self_mounts() {
         let (_view, root) = crate::vfs::test_view();
         let read = |path: &str| {
-            let fd = super::open(path, 0, libc::O_RDONLY).unwrap();
+            let fd =
+                crate::sys::shared_files::opened(super::open(path, 0, libc::O_RDONLY).unwrap());
             assert!(fd >= 0, "{path}: errno {}", -fd);
             let mut bytes = vec![0u8; 65536];
             let length =

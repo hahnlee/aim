@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -18,6 +19,30 @@ static int slurp(const char* path, char* buf, size_t size) {
   if (n < 0) return -1;
   buf[n] = 0;
   return n;
+}
+
+static void publication_limit(void) {
+  const char* status = "/proc/self/status";
+  int fd = open(status, O_RDONLY | O_CLOEXEC);
+  CHECK(fd >= 0);
+  int slot = dup(fd);
+  CHECK(slot >= 0 && close(slot) == 0);
+  struct rlimit saved;
+  CHECK(getrlimit(RLIMIT_NOFILE, &saved) == 0);
+  struct rlimit limit = saved;
+  limit.rlim_cur = 0;
+  CHECK(setrlimit(RLIMIT_NOFILE, &limit) == 0);
+  CHECK(open(status, O_RDONLY) == -1 && errno == EMFILE);
+  CHECK(open("/sys/fs/selinux/access", O_RDWR) == -1 && errno == EMFILE);
+  CHECK(open("/proc/self/mem", O_RDONLY) == -1 && errno == EMFILE);
+  char byte;
+  CHECK(read(fd, &byte, 1) == 1);
+  CHECK(setrlimit(RLIMIT_NOFILE, &saved) == 0);
+  // A failed publication must leave the vacant slot available for reuse.
+  CHECK(dup2(fd, slot) == slot);
+  CHECK(read(slot, &byte, 1) == 1);
+  CHECK(close(slot) == 0);
+  CHECK(close(fd) == 0);
 }
 
 static void ipv6_sysctl(void) {
@@ -148,6 +173,7 @@ static void tracefs_instances(void) {
 }
 
 int main(void) {
+  RUN(publication_limit);
   RUN(tracefs_instances);
   RUN(ipv6_sysctl);
   RUN(selinux_transaction);
