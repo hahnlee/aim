@@ -22,26 +22,29 @@ into elapsed time.
 
 ## Data image attachment
 
-With the combined diskutil command, [12 serial attachments](https://github.com/hahnlee/aim/issues/3232)
-of clones of one stopped ASIF took a median 73 ms from mount visibility
-to command exit. [DATA startup](../storage.md) now waits for diskutil
-to attach the device without mounting, then uses Disk Arbitration to
-mount its APFS volume. The callback and kernel mount must agree.
-In eight alternating pairs of standalone attachments, the median fell
-from 307 to 266 ms, faster in every pair. A second diskutil command
-to mount the volume did not consistently help.
+[DATA startup](../storage.md) waits for diskutil to attach the device
+and mounts its APFS volume with Disk Arbitration. The callback and
+kernel mount must agree. Against the [combined command](https://github.com/hahnlee/aim/issues/3232),
+[ten alternating repeat pairs](https://github.com/hahnlee/aim/issues/3234)
+showed a drop in median init wait from 84 to 22 ms and Zygote start
+from 848 to 802 ms. Guest-init CPU through 3.45 s rose from 1487 to
+1510 ms. One candidate logged a [secondary fork fallback](https://github.com/hahnlee/aim/issues/3175).
 
-In [ten alternating repeat pairs](https://github.com/hahnlee/aim/issues/3234)
-against aaf25e7e8 on two DATA paths, each boot used a clone of the same
-stopped image. Attachment finished earlier in every pair. Median init
-wait fell from 84 to 22 ms and Zygote start from 848 to 802 ms.
-Guest-init CPU over 3.45 s rose from 1487 to 1510 ms. One candidate
-logged a [secondary fork fallback](https://github.com/hahnlee/aim/issues/3175).
-No candidate retried the mount with the combined command.
+[boot-trace.py](../../tools/boot-trace.py) reports the DATA worker's
+duration and init's recorded wait separately. In six repeat boots of
+a9a324f11 on clones of one stopped image, the medians were 277 and
+18 ms. Zygote started at 773 ms and boot completed at 2.051 s.
+Directory and fscrypt setup and verity startup follow the wait.
 
-The boot trace records the attach worker, init's blocked time, data
-directories and fscrypt setup, and verity startup separately. The
-POSIX, PTY and verity endpoint files identify live processes. Their
+[Earlier mount requests](https://github.com/hahnlee/aim/issues/3244)
+at volume appearance delayed diskutil exit and increased attachment
+time in both pairs. Starting at diskutil's first device line saved a
+median 3 ms of init wait across three pairs, but all three boots took
+longer and used more guest-init CPU. A separate instrumented build
+measured 194 ms in diskutil and 89 ms mounting the volume. It booted
+later in all six pairs, so only the offline summary ships.
+
+The POSIX, PTY and verity endpoint files identify live processes. Their
 writes no longer wait for disk sync. PTY still publishes by hard link
 and init still waits for verity before exposing the persistent paths.
 
@@ -299,7 +302,8 @@ and clones of each build's stopped data seed. From the start of
 mainline initialization, median time to BPF launch fell from 123 to
 82 ms and to Zygote from 331 to 289 ms, both faster in all six pairs.
 The individual operations took slightly longer (75 to 80 ms for flags
-and 44 to 46 ms for vdc). Four pairs completed boot sooner. Guest-init
+and 44 to 46 ms for vdc). Zygote started at 829 vs 871 ms. Median boot
+fell from 2.301 to 2.283 s, with four pairs faster. Guest-init
 CPU through 3.45 s fell from 1396 to 1368 ms, excluding child processes.
 
 Guest-init's kqueue watcher flags SIGCHLD before waking the boot loop.

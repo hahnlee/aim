@@ -178,6 +178,19 @@ def ms(us):
     return f"{us / 1000:9.1f}"
 
 
+def data_summary(trace, before):
+    """Separate the attach worker's duration from the time init waited for it."""
+    for attach in trace.named.get("data image attach", []):
+        if attach.lane != "data-attach" or attach.end > before:
+            continue
+        wait = next((e for e in trace.named.get("wait", [])
+                     if e.lane == "init" and e.on == "stage:data image attach"
+                     and e.start <= attach.end <= e.end <= before), None)
+        blocked = (f"init waited {(wait.end - wait.start) / 1000:.1f} ms"
+                   if wait else "no recorded init wait")
+        return f"DATA attach {(attach.end - attach.start) / 1000:.1f} ms, {blocked}"
+
+
 def print_path(trace, target, to):
     steps = trace.critical_path(target)
     print(f"critical path to {to} at {target.end / 1e6:.3f} s ({target.lane})")
@@ -292,6 +305,8 @@ def main(argv):
     if target is None:
         print(f"{path}: no set of {args.to}", file=sys.stderr)
         return 1
+    if summary := data_summary(trace, target.end):
+        print(summary)
     print_path(trace, target, args.to)
     return 0
 
