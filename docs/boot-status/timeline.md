@@ -73,14 +73,19 @@ All six boots verified odsign and BPF and presented frames on all 24
 launches. One [secondary fork](https://github.com/hahnlee/aim/issues/3175)
 used spawn on the third new boot.
 
-Two stopped-clone event logs on 7da143dda measured 250 and 260 ms for
-Zygote preload, including 218 and 224 ms for 18,367 classes. A syscall
-trace measured 73 ms in three child waits during preload. Two exec traces
-identified three sequential [idmap2 runs](https://github.com/hahnlee/aim/issues/3184)
-for vendor, product and system_ext. The product group logged a creation
-warning, but all six children exited with status 0 in two follow-up
-traces. The children had only mappings of an executable memfd. Exec
-now discards those views in place. A retained descriptor, shared fd table
+Zygote runs [idmap2](https://github.com/hahnlee/aim/issues/3184) for
+vendor, product and system_ext in sequence. On ccae0a938 one instrumented
+boot measured 13.9, 17.4 and 13.2 ms from exec entry to exit, all status
+zero. The product warning spanned at most 0.66 ms between cache lookups.
+The original `framework-res__emulator__auto_generated_characteristics_rro.apk`
+matches the assembled copy byte for byte. Its 40-byte `resources.arsc`
+declares zero packages. Standalone `idmap2 create` with the same public
+and product policies failed to load package index 0. Android leaves this
+overlay unmapped and continues. Four uninstrumented repeat boots measured
+208–240 ms for preload and 83–88 ms from preload end to SystemServer run.
+
+Exec discards mapping-only executable memfds in place. A retained
+descriptor, shared fd table
 or missing viewer path still requires a fresh runner. Six alternating
 pairs of stopped clones reduced median preload from 270 to 240 ms
 (faster in all six) and boot completion from 2.618 to 2.577 s (four

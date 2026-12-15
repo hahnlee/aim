@@ -45,6 +45,28 @@ class CriticalPath(unittest.TestCase):
             "Exclude from repeat boots (boot-after-ota, fingerprint changed)", *summary])
         self.assertIn("No matching", boot_trace.framework_summary(trace, [lines[0]])[0])
 
+    def test_preload_uses_last_primary_zygote_before_boot_and_hands_off_to_server(self):
+        trace = boot_trace.Trace(boot_trace.parse(
+            "1\t1\tsvc/zygote\tstart pid 20\t\n"
+            "2\t2\tsvc/zygote\tstart pid 21\t\n"
+            "3\t3\tsvc/zygote_secondary\tstart pid 22\t\n"
+            "4\t4\tpid/42\tset sys.boot_completed=1\t\n"
+            "5\t5\tsvc/zygote\tstart pid 23\t\n"))
+        lines = [f"10.000 {pid} 1 I boot_progress_preload_start: 10000"
+                 for pid in (20, 22, 23, 42)] + [
+            "10.001 21 1 I PackageManager: Build fingerprint changed",
+            "10.002 21 1 I boot_progress_start: 10002",
+            "10.082 21 1 I boot_progress_preload_start: 10082",
+            "10.302 21 1 I boot_progress_preload_end: 10302",
+            "10.303 21 1 I boot_progress_system_run: 10303",
+            "10.390 42 1 I boot_progress_system_run: 10390",
+            "10.480 42 1 I boot_progress_pms_start: 10480",
+        ]
+        self.assertEqual(boot_trace.framework_summary(trace, lines + lines), [
+            "start to preload_start 80 ms", "preload_start to preload_end 220 ms",
+            "preload_end to system_run 88 ms", "system_run to pms_start 90 ms"])
+        self.assertIn("No matching", boot_trace.framework_summary(trace, lines[:6])[0])
+
     def test_role_interval_requires_adjacent_user_zero_callbacks_on_one_thread(self):
         trace = boot_trace.Trace(boot_trace.parse(
             "1\t2\tpid/42\tset sys.boot_completed=1\t\n"))
