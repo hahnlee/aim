@@ -38,7 +38,7 @@ order. While init's post-fs-data still runs `init_user0` and applies the
 locale, which the scan's first writes under /data wait for, the app host
 parses the scan's packages ahead for the configuration the boot will have
 (the Mac's locale, the display density and the SDK extensions `derive_sdk`
-sets just before `init_user0`), reading the parser cache but not writing
+sets alongside `init_user0`), reading the parser cache but not writing
 it; the scan takes each parse whose cache key its own configuration gives
 (#2985): a fresh boot's system image scan takes 0.44-0.52 s instead of
 1.2-2.0 s (load 7-16). A rejected saved package is rolled back from an undo record of the

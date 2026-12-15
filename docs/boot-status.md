@@ -7,11 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-15
 
-[Synthetic file opens](boot-status/files.md#kernel-file-lookups) now
-publish descriptors once. In four repeat pairs against 5957f5519,
-median boot was 2.033 vs 2.034 s. Guest-init CPU through 3.45 s fell
-from 1.535 to 1.522 s. All eight reached Home, unlocked user 0,
-retained SystemServer and detached.
+[Mainline flag initialization](boot-status/timeline.md#early-service-waits)
+now overlaps SDK derivation and user 0 storage preparation. In six
+alternating pairs against 4a4bbd3d4, median Zygote start fell from
+871 to 829 ms and boot from 2.301 to 2.283 s. All twelve reached Home,
+unlocked user 0, retained SystemServer and detached.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

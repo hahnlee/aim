@@ -288,18 +288,19 @@ instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
 
 ## Early service waits
 
-The original [derive_sdk](https://github.com/hahnlee/aim/issues/3231)
-ran during `init_user0` and finished first in all ten repeat boots.
-The two builds used separate image copies with regenerated translation
-caches and clones of two stopped data seeds per build. Against bd40921c5,
-median SDK start to BPF launch fell from 59.5 to 41.7 ms (nine pairs
-faster) and SDK start to Zygote from 258 to 248 ms (eight faster).
-Guest-init CPU in the first 3.45 s fell from 1352 to 1323 ms.
-Median time to [data attachment](https://github.com/hahnlee/aim/issues/3232)
-rose from 308 to 345 ms before the changed commands ran. Zygote start
-was 923 vs 932 ms. Only three pairs completed boot sooner. Moving
-classpath generation earlier too left median boot at 2.384 s in six
-separate pairs and took work out of the BPF overlap.
+After system aconfig setup, [mainline flag initialization](https://github.com/hahnlee/aim/issues/529)
+now runs alongside [SDK derivation](https://github.com/hahnlee/aim/issues/3231)
+and `init_user0`. A separate path trace showed mainline flag storage
+under `/metadata/aconfig` and vold preparing user storage under `/data`.
+The mainline socket service still starts after the flag writer exits.
+
+Six alternating pairs against 4a4bbd3d4 used separate image copies
+and clones of each build's stopped data seed. From the start of
+mainline initialization, median time to BPF launch fell from 123 to
+82 ms and to Zygote from 331 to 289 ms, both faster in all six pairs.
+The individual operations took slightly longer (75 to 80 ms for flags
+and 44 to 46 ms for vdc). Four pairs completed boot sooner. Guest-init
+CPU through 3.45 s fell from 1396 to 1368 ms, excluding child processes.
 
 Guest-init's kqueue watcher flags SIGCHLD before waking the boot loop.
 The loop checks restart deadlines on every step, but scans child PIDs

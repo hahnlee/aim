@@ -664,10 +664,12 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   APEX NetBpfLoad overrides init's `bpfloader` service, loads and pins its
   networking programs, then chains through the remaining loaders before
   `bpf.progs_loaded=1`. The derived image replaces the pinned system
-  `init.rc`. After APEX configuration and aconfig initialization, the
-  original `derive_sdk` oneshot reads extension versions from the
-  immutable image while vold prepares user 0 (#3231). Init waits for
-  the service to stop before restorecon and DE readiness. AIM uses
+  `init.rc`. After APEX configuration and system aconfig setup,
+  the original mainline aconfigd initializes flags in `/metadata/aconfig`
+  while `derive_sdk` reads extension versions from immutable APEXes
+  and vold prepares user 0 under `/data` (#529, #3231). Init waits for
+  mainline initialization before starting its socket service and for
+  all three operations before restorecon and DE readiness. AIM uses
   flattened APEXes and has no DE rollback snapshot to restore. Init
   starts the original BPF loader after DE readiness, alongside
   classpath and ART preparation. The original
