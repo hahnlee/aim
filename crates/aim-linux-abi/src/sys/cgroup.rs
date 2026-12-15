@@ -698,15 +698,7 @@ pub fn proc_cgroup(_pid: i32, tid: i32) -> String {
 /// A new thread `tid` is in its creator's group (`cgroup_post_fork`).
 pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
     let _own = super::fork::spawn::own_fds();
-    let roots = hierarchies();
-    if roots.is_empty() {
-        return Ok(());
-    }
-    let start = own_start().ok_or(ESRCH)?;
-    for (_, root) in roots {
-        state::inherit(&root, creator, tid, start)?;
-    }
-    Ok(())
+    state::inherit(&hierarchies(), creator, tid)
 }
 
 /// Thread `tid` exited: its tid may be given to a new thread of this

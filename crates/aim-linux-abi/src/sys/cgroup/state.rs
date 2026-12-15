@@ -22,7 +22,11 @@ pub(super) fn policy_lock(root: &Path, operation: i32) -> Result<HostFile, Errno
         .first()
         .map(|(_, p)| p.clone())
         .unwrap_or_else(|| root.to_path_buf());
-    lock_file(&lock_root.with_extension("policy-lock"), operation)
+    lock_policy_at(&lock_root, operation)
+}
+
+fn lock_policy_at(root: &Path, operation: i32) -> Result<HostFile, Errno> {
+    lock_file(&root.with_extension("policy-lock"), operation)
 }
 
 fn directory(root: &Path) -> PathBuf {
@@ -118,8 +122,25 @@ pub(super) fn commit(
 /// No pruning, guest-wide enumeration or host policy update: only this new
 /// task's membership changes. Policy is derived at thread start under the
 /// same shared policy lock; a migration must wait until inheritance is saved.
-pub(super) fn inherit(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
-    let _policy = policy_lock(root, libc::LOCK_SH)?;
+pub(super) fn inherit(
+    roots: &[(Option<Controller>, PathBuf)],
+    creator: i32,
+    tid: i32,
+) -> Result<(), Errno> {
+    let Some((_, first)) = roots.first() else {
+        return Ok(());
+    };
+    let start = own_start().ok_or(ESRCH)?;
+    // hierarchies() puts the shared policy lock's v1 root first, or
+    // the sole v2 root when no v1 controller is mounted.
+    let _policy = lock_policy_at(first, libc::LOCK_SH)?;
+    for (_, root) in roots {
+        inherit_one(root, creator, tid, start)?;
+    }
+    Ok(())
+}
+
+fn inherit_one(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
     let mut base = lock_file(&cgroup_v1::state_path(root), libc::LOCK_SH)?;
     // Only the creator's entry matters: the base lists the whole guest's.
     let listed = text(&mut base)?;
@@ -169,6 +190,9 @@ mod tests {
             std::fs::create_dir_all(&p).unwrap();
             Self(p.join("cpu"))
         }
+        fn inherit(&self, creator: i32, tid: i32) {
+            inherit(&[(None, self.0.clone())], creator, tid).unwrap();
+        }
         fn base(&self) -> HostFile {
             lock_file(&cgroup_v1::state_path(&self.0), libc::LOCK_EX).unwrap()
         }
@@ -188,11 +212,28 @@ mod tests {
         &m.threads.iter().find(|(t, ..)| *t == tid).unwrap().2
     }
     #[test]
+    fn birth_inherits_distinct_groups_across_hierarchies() {
+        let a = Root::new("first");
+        let b = Root::new("second");
+        replace(&mut a.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        replace(&mut b.base(), entry(10, "/b").text().as_bytes()).unwrap();
+        inherit(
+            &[(Some(Controller::Cpu), a.0.clone()), (None, b.0.clone())],
+            10,
+            20,
+        )
+        .unwrap();
+        assert_eq!(group(&read(&a.0).unwrap(), 20), "/a");
+        assert_eq!(group(&read(&b.0).unwrap(), 20), "/b");
+        assert!(a.0.with_extension("policy-lock").exists());
+        assert!(!b.0.with_extension("policy-lock").exists());
+    }
+    #[test]
     fn inherited_membership_is_independent_and_consolidates_on_migration() {
         let r = Root::new("inherit");
         replace(&mut r.base(), entry(10, "/a").text().as_bytes()).unwrap();
-        inherit(&r.0, 10, 20, own_start().unwrap()).unwrap();
-        inherit(&r.0, 20, 30, own_start().unwrap()).unwrap();
+        r.inherit(10, 20);
+        r.inherit(20, 30);
         // A move sees every birth. Moving only the creator leaves its children.
         let mut base = r.base();
         let before = text(&mut base).unwrap();
@@ -201,14 +242,14 @@ mod tests {
         m.threads.iter_mut().find(|(t, ..)| *t == 10).unwrap().2 = "/b".into();
         commit(&mut base, &before, &m.text(), &saved).unwrap();
         drop(base);
-        inherit(&r.0, 10, 40, own_start().unwrap()).unwrap();
+        r.inherit(10, 40);
         let m = read(&r.0).unwrap();
         assert_eq!(group(&m, 20), "/a");
         assert_eq!(group(&m, 30), "/a");
         assert_eq!(group(&m, 40), "/b");
         // An explicit root override must survive, too.
         replace(&mut r.base(), entry(10, "/").text().as_bytes()).unwrap();
-        inherit(&r.0, 10, 50, own_start().unwrap()).unwrap();
+        r.inherit(10, 50);
         assert_eq!(group(&read(&r.0).unwrap(), 50), "/");
     }
     #[test]
@@ -221,7 +262,7 @@ mod tests {
                 s.spawn(move || {
                     for i in 0..32 {
                         let tid = 100 + worker * 32 + i;
-                        inherit(&r.0, 10, tid, own_start().unwrap()).unwrap();
+                        r.inherit(10, tid);
                         assert_eq!(group(&read(&r.0).unwrap(), tid), "/a");
                     }
                 });
@@ -251,7 +292,7 @@ mod tests {
                 s.spawn(move || {
                     for i in 0..16 {
                         let tid = 100 + worker * 16 + i;
-                        inherit(&r.0, 10, tid, own_start().unwrap()).unwrap();
+                        r.inherit(10, tid);
                         let inherited = group(&read(&r.0).unwrap(), tid).to_string();
                         assert!(inherited == "/a" || inherited == "/b");
                         std::thread::yield_now();
@@ -275,7 +316,7 @@ mod tests {
         };
         std::fs::write(&path, old.text()).unwrap();
         assert_eq!(read(&r.0).unwrap().threads.len(), 1);
-        inherit(&r.0, 10, 20, own_start().unwrap()).unwrap();
+        r.inherit(10, 20);
         assert_eq!(group(&read(&r.0).unwrap(), 20), "/a");
     }
 
@@ -285,7 +326,7 @@ mod tests {
         let mut m = Membership::default();
         m.processes.push((me(), own_start().unwrap(), "/a".into()));
         replace(&mut r.base(), m.text().as_bytes()).unwrap();
-        inherit(&r.0, me(), 20, own_start().unwrap()).unwrap();
+        r.inherit(me(), 20);
         assert!(!directory(&r.0).exists());
         assert_eq!(read(&r.0).unwrap(), m);
     }
