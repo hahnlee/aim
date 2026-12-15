@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use super::fdtab::{self, Kind};
+use super::fdtab::Kind;
 use crate::errno::{self, Errno};
 
 /// The owner of the open file, independent of the process writing it.
@@ -123,18 +123,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
 
 /// A knob fd reading `contents`, whose writes go to its owner.
 pub fn open(contents: &[u8], cloexec: bool, owner: Knob) -> i64 {
-    let fd = super::procfs::content_fd_unpublished(contents, cloexec);
-    if fd >= 0 {
-        fdtab::insert(fd as i32, Kind::Knob(Arc::new(owner)));
-        if let Err(error) = fdtab::publish_guest(fd as i32) {
-            fdtab::on_close(fd as i32);
-            unsafe {
-                libc::close(fd as i32);
-            }
-            return -(error as i64);
-        }
-    }
-    fd
+    super::procfs::publish_content(contents, cloexec, Kind::Knob(Arc::new(owner)))
 }
 
 /// write/writev on a knob: the whole write is one request.
@@ -145,13 +134,24 @@ pub fn write(fd: i32, k: &Knob, iov: &[libc::iovec]) -> i64 {
         Err(e) => return -(e as i64),
     };
     if let Some(reply) = reply {
+        // A transaction file starts empty. Avoid a second truncate on
+        // its first reply, but discard any previous contents on reuse.
+        let stat = user_try!(super::attrs::host_stat(super::attrs::Host::Fd(fd)));
         // SAFETY: rewriting our own unlinked file.
         unsafe {
-            libc::ftruncate(fd, 0);
-            if libc::pwrite(fd, reply.as_ptr().cast(), reply.len(), 0) < 0 {
+            if stat.st_size != 0 && libc::ftruncate(fd, 0) < 0 {
                 return -(errno::last() as i64);
             }
-            libc::lseek(fd, 0, libc::SEEK_SET);
+            let n = libc::pwrite(fd, reply.as_ptr().cast(), reply.len(), 0);
+            if n < 0 {
+                return -(errno::last() as i64);
+            }
+            if n as usize != reply.len() {
+                return -(errno::EIO as i64);
+            }
+            if libc::lseek(fd, 0, libc::SEEK_SET) < 0 {
+                return -(errno::last() as i64);
+            }
         }
     }
     req.len() as i64
@@ -160,6 +160,7 @@ pub fn write(fd: i32, k: &Knob, iov: &[libc::iovec]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::super::{
+        fdtab,
         fork_state::{Reader, Writer},
         ipv6conf::Scope,
     };
@@ -301,6 +302,14 @@ mod tests {
         let n = unsafe { libc::read(fd, reply.as_mut_ptr().cast(), reply.len()) };
         assert!(n >= 0);
         assert_eq!(&reply[..n as usize], b"ffffffff ffffffff 0 ffffffff 0 0");
+        // A longer old reply must not leave a tail. The alias also
+        // shares the read offset, which the next reply resets.
+        assert_eq!(unsafe { libc::ftruncate(fd, 128) }, 0);
+        assert_eq!(write(alias, &copy, &[iov]), req.len() as i64);
+        assert_eq!(
+            unsafe { libc::read(fd, reply.as_mut_ptr().cast(), reply.len()) },
+            n
+        );
         // The deserialized owner must consult the writer, not saved credentials.
         let mut id = super::super::cred::current();
         id.cap_eff &= !(1 << super::super::cred::CAP_SYS_ADMIN);

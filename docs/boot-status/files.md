@@ -105,10 +105,21 @@ Directory checks reuse the current walk's kernfs stat and omit sysfs
 listings. Opening a proc file canonicalizes its name once. Kernel file
 writes gather the caller's buffers directly into the request.
 
-In ten alternating pairs of standalone guests (five batches after warm-up),
-median CPU per 500 open/write/read/close cycles on `/sys/fs/selinux/access`
-fell from 9.11 to 8.50 ms. Reading `/proc/self/status` took 10.50 vs 10.20 ms
-and stat of `/sys/devices/system/cpu/online` took 2.67 vs 1.85 ms.
+Kernel files install the final descriptor kind once. A transaction reply
+skips truncation when the file is already empty. In 24 alternating
+standalone pairs against 3451f9466, median process CPU for 500
+open/write/read/close cycles on `/sys/fs/selinux/access` fell from
+9.42 to 9.04 ms (21 pairs faster). Open/close alone took 3.68 ms on
+both builds. Each guest ran one warm-up and five measured batches.
+
+Of the 195 synchronous `IServiceManager.addService` calls made by the
+SystemServer main thread, about 170 fall between package and ActivityManager
+readiness. Across eight traced pairs, median total time in the driver for
+all 195 calls was 16.54 vs 16.69 ms, faster in four pairs. The target
+span, including its wake, accounted for about 13 ms on both builds.
+Four separate untraced pairs measured 317 vs 306.5 ms between the two
+readiness markers. Guest-init CPU through 3.45 s rose from 1.460 to
+1.502 s. Neither series establishes a boot speedup.
 
 Two Binder traces on b98860fed near the interval from package readiness
 to ActivityManager readiness found 61 synchronous `IIdmap2.verifyIdmap`
