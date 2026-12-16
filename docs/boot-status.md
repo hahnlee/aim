@@ -7,11 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-16
 
-[Reusing the thread owner](boot-status/timeline.md#from-package-readiness-to-activitymanager-readiness)
-shortened the PMS-to-AMS interval in 14 of 16 repeat pairs. Median boot
-was 2.055 vs 2.089 s against a rebuilt control. The earlier control gave
-the opposite boot result. [Guest-init CPU](https://github.com/hahnlee/aim/issues/3248)
-rose in both series.
+[Sharing Binder credentials](boot-status/files.md#binder-sender-credentials)
+reduced median small-call latency in 12 of 16 pairs. Eight repeat boot
+pairs split evenly (2.045 vs 2.064 s). [Guest-init CPU](https://github.com/hahnlee/aim/issues/3248)
+through 3.45 s rose from 1.519 to 1.540 s.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

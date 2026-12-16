@@ -114,25 +114,38 @@ open/close cycles on `/sys/fs/selinux/access` fell from 3.64 to 3.58 ms
 (19 pairs faster). Including the request and reply took 8.91 vs 8.82 ms
 (17 pairs faster). Each guest ran one warm-up and five measured batches.
 
-Of the 195 synchronous `IServiceManager.addService` calls made by the
-SystemServer main thread, about 170 fall between package and ActivityManager
-readiness. Across eight traced pairs, median total time in the driver for
-all 195 calls was 16.54 vs 16.69 ms, faster in four pairs. The target
-span, including its wake, accounted for about 13 ms on both builds.
-Four separate untraced pairs measured 317 vs 306.5 ms between the two
-readiness markers. Guest-init CPU through 3.45 s rose from 1.460 to
-1.502 s. Neither series establishes a boot speedup.
+### Binder sender credentials
 
-Two Binder traces on b98860fed near the interval from package readiness
-to ActivityManager readiness found 61 synchronous `IIdmap2.verifyIdmap`
-calls from the SystemServer main thread. They took 17.7 and 19.8 ms in
-the driver, including about 0.04 ms total for delivery and return.
+The driver shares the immutable credentials captured at open across
+transactions and forwarded calls. For nodes requesting a security context,
+it copies the label directly into the zero-filled receive image. The NUL
+and padding still occupy space even when the label is word aligned.
+
+In 16 alternating release pairs of 20,000 small Mach round trips each,
+median p50 fell from 10.71 to 10.56 µs (12 pairs faster). Caller CPU
+rose from 2.60 to 2.75 µs per call. Worker CPU was 7.44 vs 7.45 µs.
+
+Four alternating Binder trace pairs against 5e617f3d4 changed only
+guest-init. Median time for the SystemServer main thread's 195 synchronous
+`IServiceManager.addService` calls fell from 17.38 to 15.89 ms, faster in
+three pairs. About 170 calls fall between package and ActivityManager
+readiness. Delivery took 3.59 vs 3.29 ms, faster in two pairs.
+
+The same traces measured 19.05 vs 18.11 ms across 61 `IIdmap2.verifyIdmap`
+calls. Delivery and return together took about 0.04 ms on both builds.
 The middle span includes waking the server and its work. Separate syscall
-traces measured 148 opens across idmap2d threads in this interval,
-taking 10.6–11.0 ms in aggregate (7.4–7.7 ms CPU). These times overlap.
-Four further traced pairs showed no Binder latency gain from reusing
-the path stat. Median total time for the 61 calls rose from 18.3 to
-20.2 ms, slower in three pairs.
+traces on b98860fed measured 148 opens across idmap2d threads in this
+interval, taking 10.6–11.0 ms in aggregate (7.4–7.7 ms CPU). These times
+overlap.
+
+Eight untraced pairs split evenly on boot time. In four more pairs with
+the previous runtime moved aside before each launch, boot fell from
+2.082 to 2.025 s (all four faster, including a 2.283 s control).
+Guest-init CPU through 3.45 s rose from 1.155 to 1.190 s in this series.
+A fixed window includes more post-boot work on earlier finishes. In the
+first 900 ms after estimated boot completion, CPU was 397 vs 402 ms
+without cleanup and 397 vs 394 ms with cleanup. These runs establish
+neither a repeat boot speedup nor a CPU saving.
 
 ### Property file opens
 
