@@ -219,7 +219,7 @@ impl State {
         };
         tr.code = t.code;
         tr.flags = t.flags;
-        tr.sender_euid = t.sender_euid;
+        tr.sender_euid = t.sender_credentials.euid;
         tr.sender_pid = if t.delegated_sender {
             if t.from.is_some() {
                 t.sender_credentials.pid

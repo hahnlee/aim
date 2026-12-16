@@ -101,7 +101,7 @@ pub(crate) struct Thread {
     pub todo: VecDeque<Work>,
     pub process_todo: bool,
     pub transaction_stack: Option<TxnId>,
-    pub forwarded_sender: Option<crate::host::Credentials>,
+    pub forwarded_sender: Option<Arc<Credentials>>,
     pub return_error: Option<u32>,
     pub reply_error: Option<u32>,
     pub ee: ExtendedError,
@@ -150,7 +150,7 @@ pub type Notifier = Arc<dyn Fn(Option<Tid>) + Send + Sync>;
 
 pub(crate) struct Proc {
     pub context: usize,
-    pub creds: Credentials,
+    pub creds: Arc<Credentials>,
     pub threads: IdMap<Tid, Thread>,
     /// Nodes this process owns, by user pointer.
     pub nodes: BTreeMap<u64, NodeId>,
@@ -231,8 +231,7 @@ pub(crate) struct Txn {
     pub to_parent: Option<TxnId>,
     pub code: u32,
     pub flags: u32,
-    pub sender_euid: u32,
-    pub sender_credentials: crate::host::Credentials,
+    pub sender_credentials: Arc<Credentials>,
     pub delegated_sender: bool,
     pub target_node: Option<NodeId>,
     /// Offset of the buffer in `to_proc`'s allocator.
@@ -344,7 +343,7 @@ impl State {
             id,
             Proc {
                 context,
-                creds,
+                creds: Arc::new(creds),
                 threads: IdMap::default(),
                 nodes: BTreeMap::new(),
                 refs_by_desc: BTreeMap::new(),

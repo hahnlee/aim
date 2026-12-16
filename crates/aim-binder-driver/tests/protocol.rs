@@ -808,14 +808,9 @@ fn security_context_only_for_nodes_that_ask() {
     q.become_context_manager(Q_PID, FLAT_BINDER_FLAG_TXN_SECURITY_CTX)
         .unwrap();
     q.flush(Q_PID, Commands::new().enter_looper());
-    let p = Process::open_with(
-        &driver,
-        Device::Binder,
-        P_PID,
-        10_001,
-        Some("u:r:untrusted_app:s0"),
-        0,
-    );
+    // An aligned label still needs another word for the NUL and padding.
+    let label = "u:r:untrusted_app:s0:c12";
+    let p = Process::open_with(&driver, Device::Binder, P_PID, 10_001, Some(label), 0);
     let mut parcel = Parcel::new();
     parcel.data = vec![1, 2, 3];
     p.flush(
@@ -824,7 +819,9 @@ fn security_context_only_for_nodes_that_ask() {
     );
     let (tr, secctx) = find_transaction(&q.transact(Q_PID, &Commands::new()));
     assert_eq!(data_of(&tr), [1, 2, 3]);
-    assert_eq!(read_c_string(secctx.unwrap()), "u:r:untrusted_app:s0");
+    let ctx = secctx.unwrap();
+    assert_eq!(read_c_string(ctx), label);
+    assert_eq!(read_guest(ctx + label.len() as u64, 8), [0; 8]);
     // The context sits inside the transaction's own buffer.
     assert!(secctx.unwrap() > tr.buffer && secctx.unwrap() < tr.buffer + BINDER_VM_SIZE as u64);
 }
