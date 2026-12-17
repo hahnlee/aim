@@ -7,13 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-After warm-up, six serial restarts reused one disposable DATA file.
+In six alternating pairs after warm-up on one disposable DATA file,
+guest-init skipped redundant inode lookups and unchanged owner/mode
+writes. Cumulative pre-Zygote `mkdir` time fell in all six pairs
+(medians 27.4 to 23.8 ms). Zygote started at 497 vs 499 ms.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.639 s** from guest-init (1.632–1.650 s). Zygote started at 500 ms.
-Guest-init CPU through 3.45 s was 1.614 s, excluding children.
-Skipping reader pins on disjoint verity mappings reduced median
-MADV_DONTNEED time with 256 DATA mappings from 0.855 to 0.589 µs
-in eight alternating pairs. Exec retires all mappings without splitting.
+**1.645 s** from guest-init (1.629–1.652 s), vs 1.643 s before.
+Three pairs finished sooner. Guest-init CPU through 3.45 s was
+1.618 s, excluding children.
 The app run logged [aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
 and detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
