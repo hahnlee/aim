@@ -74,39 +74,62 @@ pub(super) fn inherit(
     // hierarchies() puts the shared policy lock's v1 root first, or
     // the sole v2 root when no v1 controller is mounted.
     let policy = lock_policy_at(first, libc::LOCK_SH)?;
-    for (_, root) in roots {
-        inherit_one(root, creator, tid, start)?;
+    // A creator often publishes an override in the same hierarchy for
+    // every child. Predict only the lock, never the membership: even after
+    // migration or a mount change we read the current generation.
+    thread_local! {
+        static LAST_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
+    let previous = LAST_WRITE.get();
+    let mut written = None;
+    for (index, (_, root)) in roots.iter().enumerate() {
+        if inherit_one(root, creator, tid, start, previous == Some(index))? {
+            written = Some(index);
+        }
+    }
+    LAST_WRITE.set(written);
     Ok(Some(policy))
 }
 
-fn inherit_one(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
-    // The shared policy lock excludes migrations. Other births can
-    // publish their own TIDs but cannot change this creator's group.
-    let snapshot = crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
-    if !Membership::needs_inheritance(&snapshot, creator, start, tid) {
-        return Ok(());
-    }
-    // Re-read under the write lock to include concurrent births.
-    let base = lock_file(root, libc::LOCK_EX)?;
+fn inherit_one(
+    root: &Path,
+    creator: i32,
+    tid: i32,
+    start: Start,
+    likely_write: bool,
+) -> Result<bool, Errno> {
+    // A stale prediction must not make an implicit birth require an extra fd.
+    let base = match likely_write.then(|| lock_file(root, libc::LOCK_EX)) {
+        Some(Ok(file)) => file,
+        _ => {
+            // The policy lock excludes migrations. Other births cannot
+            // change this creator's group.
+            let snapshot =
+                crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
+            if !Membership::needs_inheritance(&snapshot, creator, start, tid) {
+                return Ok(false);
+            }
+            lock_file(root, libc::LOCK_EX)?
+        }
+    };
     let mut before = text(&base)?;
     let group = Membership::thread_group(&before, creator, start);
-    let mut child = Membership::default();
-    if let Some(group) = group {
-        child.threads.push((tid, start, group.to_owned()));
-    }
+    let explicit = group.is_some();
     if Membership::has_thread(&before, tid) {
         // Even an implicit process group must replace a stale TID override.
         let mut m = Membership::parse(&before);
         m.threads.retain(|(id, ..)| *id != tid);
-        m.threads.extend(child.threads);
-        return replace(&base, m.text().as_bytes());
+        if let Some(group) = group {
+            m.threads.push((tid, start, group.to_owned()));
+        }
+        replace(&base, m.text().as_bytes())?;
+    } else if let Some(group) = group {
+        let mut child = Membership::default();
+        child.threads.push((tid, start, group.to_owned()));
+        before.push_str(&child.text());
+        replace(&base, before.as_bytes())?;
     }
-    if group.is_none() {
-        return Ok(());
-    }
-    before.push_str(&child.text());
-    replace(&base, before.as_bytes())
+    Ok(explicit)
 }
 
 #[cfg(test)]
@@ -303,6 +326,19 @@ mod tests {
         replace(&r.base(), stale.text().as_bytes()).unwrap();
         r.inherit(me(), 20);
         assert_eq!(read(&r.0).unwrap(), m);
+    }
+
+    #[test]
+    fn repeated_births_follow_the_current_override() {
+        let r = Root::new("override-change");
+        replace(&r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.inherit(10, 20);
+        replace(&r.base(), entry(10, "/b").text().as_bytes()).unwrap();
+        r.inherit(10, 21);
+        assert_eq!(group(&read(&r.0).unwrap(), 21), "/b");
+        replace(&r.base(), entry(22, "/old").text().as_bytes()).unwrap();
+        r.inherit(10, 22);
+        assert_eq!(read(&r.0).unwrap(), Membership::default());
     }
 
     #[test]

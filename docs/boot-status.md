@@ -9,12 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.649 s** from guest-init (1.637–1.682 s). Zygote started at 499 ms.
-Guest-init CPU through 3.45 s was 1.601 s, excluding children.
-Removing only the departing TID from cgroup membership cut summed
-pre-completion exit handling from 43.3 to 12.2 ms across three
-instrumented pairs. These waits overlap. Six uninstrumented pairs
-measured 1.660 vs 1.642 s overall, with three faster candidates.
+**1.667 s** from guest-init (1.629–1.694 s). Zygote started at 496 ms.
+Guest-init CPU through 3.45 s was 1.592 s, excluding children.
+Locking the likely cgroup override before reading current membership
+reduced median SystemServer thread inheritance time between PMS and AMS
+readiness from 115.7 to 108.1 µs across three instrumented pairs.
+Six uninstrumented pairs measured 1.661 vs 1.658 s overall, with only
+two faster candidates. The boot improvement is inconclusive.
 The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
