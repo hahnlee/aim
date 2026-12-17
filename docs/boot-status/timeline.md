@@ -30,7 +30,17 @@ the descriptor owner checks the socket cookie and Darwin's
 removes the INET BPF group file. Queued rights and other aliases keep the
 record live. [Unobserved final closes](https://github.com/hahnlee/aim/issues/3251),
 including abrupt process death, still rely on runtime cleanup.
-The effect on boot time is unmeasured.
+
+Eight serial alternating pairs against 9e7be97ec used clones of one
+stopped DATA image. Each build swept its own previous runtime. Median
+socket directory entries after stop fell from 3,669.5 to 301. Sampled
+sweep CPU fell from 307 to 194 ms in all eight pairs. Remaining guest-init
+CPU through 3.45 s rose from 1,239 to 1,277 ms. This window includes
+post-boot work and excludes child processes. Boot completion fell from
+2,050 to 1,973 ms (six faster, median paired change −60 ms), including
+one 2,455 ms candidate. DATA attachment also fell from 285 to 266 ms.
+An initial fresh image missed the 9 s check. A second reached completion
+at 3.967 s. Neither fresh boot nor warm-ups enter the repeat series.
 
 ## Data image attachment
 
