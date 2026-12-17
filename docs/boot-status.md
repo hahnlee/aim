@@ -7,11 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Mount writers reuse their validated journal state while the same
-namespace generation remains current. In six alternating pairs against
-9f5ca02f2, SystemServer set `sys.boot_completed=1` at a median 1.852 vs
-1.872 s from guest-init. Five pairs were faster, with substantial variation
-in both builds. Guest-init CPU through 3.45 s was 1.441 vs 1.421 s.
+Init runs linkerconfig while creating APEX data directories and waits
+for both before starting delayed services. Full APEX configuration took
+27.6 vs 32.5 ms in six alternating pairs against 785b0dceb, faster in
+all six. SystemServer set `sys.boot_completed=1` at a median 1.900 vs
+1.902 s from guest-init. Four pairs were faster. Guest-init CPU through
+3.45 s was 1.397 vs 1.381 s.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

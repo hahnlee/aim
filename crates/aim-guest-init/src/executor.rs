@@ -573,9 +573,7 @@ impl GuestExecutor {
         Ok(CommandFlow::ExecServiceRunning)
     }
 
-    /// `GenerateLinkerConfiguration`: runs the original linkerconfig and
-    /// waits for it, as init's `logwrap_fork_execvp` does.
-    fn update_linker_config(&mut self) -> Result<(), String> {
+    fn launch_linker_config(&mut self) -> Result<(u32, Instant), String> {
         let def = template_service(
             "linkerconfig",
             vec![
@@ -596,6 +594,10 @@ impl GuestExecutor {
             spec,
             helper: true,
         });
+        Ok((pid, Instant::now() + self.helper_timeout))
+    }
+
+    fn wait_linker_config(&mut self, (pid, deadline): (u32, Instant)) -> Result<(), String> {
         if !self.fs.apply {
             self.effect(Effect::Launch {
                 service: "linkerconfig".to_string(),
@@ -603,7 +605,6 @@ impl GuestExecutor {
             });
             return Ok(());
         }
-        let deadline = Instant::now() + self.helper_timeout;
         loop {
             let mut helper = None;
             for (exited, exit) in self.launcher.reap() {
@@ -969,6 +970,10 @@ impl GuestExecutor {
     }
 
     fn perform_apex_config(&mut self, bootstrap: bool) -> Result<(), String> {
+        // The pinned linkerconfig reads the mounted APEXes and writes to
+        // /linkerconfig independently of /data/misc/apexdata. Join it before
+        // any delayed service can use the new configuration.
+        let helper = self.launch_linker_config();
         if !bootstrap {
             // CreateApexDataDirs.
             let names = self
@@ -1009,7 +1014,7 @@ impl GuestExecutor {
                 names.len()
             )));
         }
-        self.update_linker_config()?;
+        self.wait_linker_config(helper?)?;
         if !bootstrap {
             let mut failures = Vec::new();
             for name in self.supervisor.take_delayed() {
@@ -1350,7 +1355,8 @@ impl GuestExecutor {
                 return Ok(CommandFlow::Done);
             }
             Command::UpdateLinkerConfig => {
-                self.update_linker_config()?;
+                let helper = self.launch_linker_config()?;
+                self.wait_linker_config(helper)?;
                 return Ok(CommandFlow::Done);
             }
             Command::Sysclktz { minutes_west } => Effect::NoOp(format!(
@@ -1673,6 +1679,7 @@ mod apex_linkerconfig_tests {
     use aim_storage::mount_namespace::Namespace;
     type InvocationRecord = (String, Vec<String>, Vec<String>);
     struct RecordingLauncher {
+        apexdata: std::path::PathBuf,
         namespace: Rc<RefCell<Namespace>>,
         seen: Rc<RefCell<Vec<InvocationRecord>>>,
         pending: Vec<(u32, Exit)>,
@@ -1690,6 +1697,9 @@ mod apex_linkerconfig_tests {
                 .collect::<Vec<_>>();
             inventory.sort();
             let mut seen = self.seen.borrow_mut();
+            if seen.len() == 1 {
+                assert!(!self.apexdata.join("optional").exists());
+            }
             seen.push((owner.id().to_owned(), inventory, spec.argv.clone()));
             let pid = 1000 + seen.len() as u32;
             self.pending.push((pid, *self.exit.borrow()));
@@ -1701,6 +1711,9 @@ mod apex_linkerconfig_tests {
             panic!("fixture helper must finish rather than time out");
         }
         fn reap(&mut self) -> Vec<(u32, Exit)> {
+            if self.seen.borrow().len() == 2 {
+                assert!(self.apexdata.join("optional").is_dir());
+            }
             std::mem::take(&mut self.pending)
         }
     }
@@ -1757,7 +1770,10 @@ mod apex_linkerconfig_tests {
         let selected = Rc::new(RefCell::new(bootstrap));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let exit = Rc::new(RefCell::new(Exit::Code(0)));
+        let apexdata = layout.data.join("data/misc/apexdata");
+        std::fs::create_dir_all(&apexdata).unwrap();
         let launcher = RecordingLauncher {
+            apexdata,
             namespace: selected.clone(),
             seen: seen.clone(),
             pending: vec![],
