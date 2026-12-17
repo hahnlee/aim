@@ -109,7 +109,7 @@ pub fn node(others: &[Node]) -> Result<Node, String> {
         inputs,
         outputs: vec![aim_paths::derived_image().join(".identity")],
         tools: Vec::new(),
-        recipe: 3,
+        recipe: 4,
         action: Action::DerivedImage,
         boot: true,
     })
@@ -147,7 +147,9 @@ pub fn run(log: &mut Log) -> Result<(), String> {
         // another identity.
         system::attach(&image, Some(&shadow), &mount, false)?;
         let found = identity::read_tree_identity(&aim_paths::derived_image())?;
-        if found.as_deref() == Some(derived.hex.as_str()) {
+        if found.as_deref() == Some(derived.hex.as_str())
+            && mount.join(aim_storage::image_attrs::NAME).is_file()
+        {
             log.line(&format!("reused {} ({})", mount.display(), derived.hex));
             return Ok(());
         }
@@ -167,7 +169,9 @@ pub fn run(log: &mut Log) -> Result<(), String> {
         fs::remove_file(&new_shadow).map_err(|e| format!("{}: {e}", new_shadow.display()))?;
     }
     system::attach(&image, Some(&new_shadow), &new_mount, true)?;
-    let applied = assemble::apply(&plan, &derived, &system::root(&new_mount));
+    let applied = assemble::apply(&plan, &derived, &system::root(&new_mount)).and_then(|()| {
+        aim_storage::image_attrs::build(&new_mount).map_err(|e| format!("image attributes: {e}"))
+    });
     system::detach(&image, Some(&new_shadow))?;
     if let Err(error) = applied {
         let _ = fs::remove_file(&new_shadow);

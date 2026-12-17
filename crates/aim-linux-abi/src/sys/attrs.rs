@@ -492,7 +492,12 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     let key = (st.st_dev, st.st_ino);
     let ctime = (st.st_ctime, st.st_ctime_nsec);
     let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
-        (None, original(host))
+        (
+            None,
+            vfs::image_attributes(st)
+                .map(decode_original)
+                .unwrap_or_else(|| original(host)),
+        )
     } else if let Host::Path(path) = host
         && st.st_mode & (libc::S_IFMT | 0o222) == libc::S_IFREG
         && lacks_owner_attrs(path)

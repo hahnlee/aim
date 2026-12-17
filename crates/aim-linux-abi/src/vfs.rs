@@ -1122,6 +1122,7 @@ struct Vfs {
     mapped: bool,
     /// The device of the root when it is a read-only mount (the image's).
     read_only_dev: Option<i32>,
+    image_attrs: Option<aim_storage::image_attrs::Index>,
     /// Longest guest prefix first; among equal prefixes the latest mount.
     mounts: MountTable,
     journal: aim_storage::mount_namespace::Generation,
@@ -1537,6 +1538,8 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
             .map_err(|error| format!("mount propagation generation: {error}"))?;
     let _ = VFS.set(Vfs {
         journal,
+        image_attrs: read_only_dev
+            .and_then(|dev| aim_storage::image_attrs::Index::open(&root, dev)),
         root,
         mapped: map.is_some(),
         read_only_dev,
@@ -1618,6 +1621,10 @@ fn read_only_dev(root: &Path) -> Option<i32> {
     let ok =
         unsafe { libc::statfs(c.as_ptr(), &mut fs) == 0 && libc::stat(c.as_ptr(), &mut st) == 0 };
     (ok && fs.f_flags & libc::MNT_RDONLY as u32 != 0).then_some(st.st_dev)
+}
+
+pub(crate) fn image_attributes(st: &libc::stat) -> Option<&'static [u8]> {
+    VFS.get()?.image_attrs.as_ref()?.get(st)
 }
 
 /// Whether host device `dev` is the read-only volume of the root: nothing

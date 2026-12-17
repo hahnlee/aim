@@ -197,10 +197,13 @@ Distribution of the base image is covered by [gsi-base.md](gsi-base.md).
 The `derived-image` node attaches the system image with a shadow file,
 `target/aim/derived.shadow`, which takes every write, applies the overlay
 to its `root/` (`aim_android_image::assemble::apply`) and writes the
-derived identity last. The `translation-cache` node then attaches it
-writable again and runs `linux-translate --image` for what the system
-image's cache lacks: the overlay's files, or every file after a
-translator version change. It stays attached read-only at
+derived identity. Before sealing the shadow it indexes original Android
+owner and mode attributes in `android-inodes-v1` beside `root/`. Readers
+share the read-only mapping and check device, inode and ctime. A missing
+index or a miss falls back to the inode xattr. The `translation-cache` node
+then attaches the shadow writable again and runs `linux-translate --image`
+for the overlay files or, after a translator version change, every file.
+The volume stays attached read-only at
 `target/aim/derived`; `aim_paths::derived_image()` is
 `target/aim/derived/root`. The shadow holds only the changes (tens of
 MB), where the derived image used to be an APFS clone of the whole

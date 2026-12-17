@@ -9,13 +9,12 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.663 s** from guest-init (1.659–1.681 s). Zygote started at 498 ms.
-Guest-init CPU through 3.45 s was 1.577 s, excluding children.
-Cgroup inheritance for 104 SystemServer threads between PMS and AMS
-readiness took 11.67 vs 13.78 ms over four instrumented pairs.
-Six uninstrumented pairs showed mixed results (1.666 vs 1.670 s,
-guest-init CPU 1.579 vs 1.558 s). The app run detached normally.
-One restart recorded a [GMS crash](https://github.com/hahnlee/aim/issues/3273).
+**1.649 s** from guest-init (1.617–1.657 s). Zygote started at 487 ms.
+Guest-init CPU through 3.45 s was 1.622 s, excluding children.
+Reading original inode attributes from the sealed image index improved
+five of six alternating pairs (1.633 vs 1.671 s). Guest-init CPU rose
+to 1.620 from 1.573 s through 3.45 s, including [more CPU after boot](https://github.com/hahnlee/aim/issues/3274).
+All 5,277 indexed paths matched the xattrs. The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
