@@ -7,11 +7,16 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Unchanged mount views skip namespace copies during path lookup.
-In six alternating pairs against 738e0b2c1, SystemServer set
-`sys.boot_completed=1` at a median 1.832 vs 1.866 s from guest-init.
-Five pairs were faster. DATA attachment also varied (277 vs 284 ms).
-Guest-init CPU through 3.45 s was 1.450 vs 1.428 s.
+On 85e6a8d5d, six serial restarts after warm-up carried each stopped
+DATA image into the next boot. The original SystemServer set
+`sys.boot_completed=1` at a median **1.765 s** from guest-init
+(1.742–1.798 s). PackageManager's data scan took 4.5 ms vs 22 ms
+on warm-up. One [GMS unstable abort](https://github.com/hahnlee/aim/issues/3264)
+is included. Guest-init CPU through 3.45 s was 1.462 s.
+
+Separately, restoring a fixed earlier seed for each run, skipping mount
+view copies took 1.832 vs 1.866 s in six alternating pairs against
+738e0b2c1. Guest-init CPU was 1.450 vs 1.428 s.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
