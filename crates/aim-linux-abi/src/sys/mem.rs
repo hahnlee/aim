@@ -293,10 +293,11 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
         },
         _ => None,
     };
-    let identity = match held.kind() {
-        Some(super::fdtab::Kind::Regular(description)) => Some(description.identity),
+    let regular = match held.kind() {
+        Some(super::fdtab::Kind::Regular(description)) => Some(description.clone()),
         _ => None,
     };
+    let identity = regular.as_ref().map(|description| description.identity);
     let client = identity.and_then(|_| crate::verity_client());
     // Begin before the VM epoch: an enable transaction may need its exclusive
     // epoch while admission waits. Proof lookup below happens after this ACK.
@@ -319,9 +320,10 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
     }
     let _mapping = super::memfd::mapping_change();
     a[4] = held.descriptor().as_raw_fd() as u64;
-    let result = match object {
-        Some(pieces) => mmap_object(a, &pieces),
-        None => mmap_pinned(a, &held),
+    let result = match (object, regular) {
+        (Some(pieces), _) => mmap_object(a, &pieces),
+        (None, Some(description)) => mmap_regular(a, held, description),
+        (None, None) => mmap_owned(a),
     };
     if let Some(admission) = admission {
         let finish = if result >= 0 {
@@ -394,121 +396,77 @@ fn mmap_object(a: [u64; 6], pieces: &[(u64, u64)]) -> i64 {
     }
     base
 }
-fn mmap_pinned(a: [u64; 6], held: &super::fdtab::Pinned) -> i64 {
-    use std::os::fd::AsRawFd;
-    if let Some(super::fdtab::Kind::Regular(description)) = held.kind() {
-        if !matches!(description.flags & 3, 0 | 2) {
-            return -(errno::EACCES as i64);
-        }
-        let proof = match description.store.lookup(description.identity) {
-            Ok(proof) => proof,
-            Err(_) => return -(errno::EIO as i64),
-        };
-        if let Some(proof) = proof {
-            use std::os::fd::FromRawFd;
-            let source = match aim_storage::private_fd::PrivateFd::allocate(|| {
-                let fd =
-                    unsafe { libc::fcntl(held.descriptor().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-            }) {
-                Ok(data) => std::sync::Arc::new(super::verity_pager::Source {
-                    data,
-                    proof: Some(std::sync::Arc::new(proof)),
-                    description: Some(description.clone()),
-                    cache: match super::verity_pager::MappingCache::runtime() {
-                        Ok(cache) => cache,
-                        Err(error) => {
-                            return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-                                as i64);
-                        }
-                    },
-                    extent: None,
-                    derivative: None,
-                }),
-                Err(error) => {
-                    return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-                }
-            };
-            let shared = matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
-            if shared && a[2] & PROT_WRITE != 0 {
-                return -(errno::EACCES as i64);
-            }
-            let result = mmap_owned([
-                a[0],
-                a[1],
-                0,
-                (a[3] & !MAP_TYPE) | MAP_PRIVATE | MAP_ANONYMOUS,
-                u64::MAX,
-                0,
-            ]);
-            if result < 0 {
-                return result;
-            }
-            let base = result as u64;
-            let length = page_up(a[1]);
-            match super::verity_pager::register(base, length, a[5], host_prot(a[2]), shared, source)
-            {
-                Ok(mapping) => {
-                    super::verity_pager::retain(mapping);
-                    return result;
-                }
-                Err(error) => {
-                    window::unmap(base, length);
-                    return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-                }
-            }
-        }
+fn mmap_regular(
+    a: [u64; 6],
+    held: super::fdtab::Pinned,
+    description: std::sync::Arc<super::regular_file::Description>,
+) -> i64 {
+    if !matches!(description.flags & 3, 0 | 2) {
+        return -(errno::EACCES as i64);
     }
-    let result = mmap_owned(a);
-    if result >= 0
-        && let Some(super::fdtab::Kind::Regular(description)) = held.kind()
-    {
-        use std::os::fd::FromRawFd;
-        let data = match aim_storage::private_fd::PrivateFd::allocate(|| {
-            let fd =
-                unsafe { libc::fcntl(held.descriptor().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-        }) {
-            Ok(data) => data,
-            Err(error) => {
-                return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-            }
-        };
-        let cache = match super::verity_pager::MappingCache::runtime() {
-            Ok(cache) => cache,
-            Err(error) => {
-                crate::diag!(
-                    "[mmap-owner] stage=mapping-cache native_fd={} error={error}",
-                    held.descriptor().as_raw_fd()
-                );
-                return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-            }
-        };
-        let source = std::sync::Arc::new(super::verity_pager::Source {
-            data,
-            proof: None,
-            description: Some(description.clone()),
-            cache,
-            extent: None,
-            derivative: None,
-        });
-        if let Err(error) = super::verity_pager::track_existing(
-            result as u64,
-            page_up(a[1]),
-            a[5],
-            host_prot(a[2]),
-            matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE),
-            source,
-        ) {
-            window::unmap(result as u64, page_up(a[1]));
+    let proof = match description.store.lookup(description.identity) {
+        Ok(proof) => proof,
+        Err(_) => return -(errno::EIO as i64),
+    };
+    let shared = matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
+    if proof.is_some() && shared && a[2] & PROT_WRITE != 0 {
+        return -(errno::EACCES as i64);
+    }
+    let cache = match super::verity_pager::MappingCache::runtime() {
+        Ok(cache) => cache,
+        Err(error) => {
+            crate::diag!(
+                "[mmap-owner] stage=mapping-cache native_fd={} error={error}",
+                a[4]
+            );
             return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
         }
+    };
+    let data = match held.into_mapping_file() {
+        Ok(data) => data,
+        Err(error) => {
+            return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
+        }
+    };
+    let verified = proof.is_some();
+    let source = std::sync::Arc::new(super::verity_pager::Source {
+        data,
+        proof: proof.map(std::sync::Arc::new),
+        description: Some(description),
+        cache,
+        extent: None,
+        derivative: None,
+    });
+    // A verified mapping starts inaccessible until its first fault.
+    let result = if verified {
+        mmap_owned([
+            a[0],
+            a[1],
+            0,
+            (a[3] & !MAP_TYPE) | MAP_PRIVATE | MAP_ANONYMOUS,
+            u64::MAX,
+            0,
+        ])
+    } else {
+        use std::os::fd::AsRawFd;
+        let mut args = a;
+        args[4] = source.data.as_raw_fd() as u64;
+        mmap_owned(args)
+    };
+    if result < 0 {
+        return result;
+    }
+    let base = result as u64;
+    let length = page_up(a[1]);
+    let tracked = if verified {
+        super::verity_pager::register(base, length, a[5], host_prot(a[2]), shared, source)
+            .map(super::verity_pager::retain)
+    } else {
+        super::verity_pager::track_existing(base, length, a[5], host_prot(a[2]), shared, source)
+    };
+    if let Err(error) = tracked {
+        window::unmap(base, length);
+        return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
     }
     result
 }

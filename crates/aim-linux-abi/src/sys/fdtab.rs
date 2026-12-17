@@ -858,6 +858,30 @@ impl Pinned {
     pub fn kind(&self) -> Option<&Kind> {
         self.kind.as_ref()
     }
+    /// Transfer the private pin to a regular file mapping. The pager
+    /// owns the description separately and needs only the hidden carrier.
+    pub(super) fn into_mapping_file(
+        mut self,
+    ) -> std::io::Result<aim_storage::private_fd::PrivateFd> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        debug_assert!(matches!(self.kind, Some(Kind::Regular(_))));
+        if self.fuse.is_none()
+            && let Some(data) = self.descriptor.take()
+        {
+            let previous = TABLE.write().remove(&data.as_raw_fd());
+            retire(previous);
+            return Ok(data);
+        }
+        // A borrowed guest slot cannot outlive the syscall.
+        aim_storage::private_fd::PrivateFd::allocate(|| {
+            let fd =
+                unsafe { libc::fcntl(self.descriptor().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        })
+    }
     pub fn socket_allowed(&self) -> bool {
         self.socket_allowed
     }
@@ -868,7 +892,7 @@ impl Pinned {
 impl Drop for Pinned {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
-        if self.borrowed.is_some() {
+        if self.descriptor.is_none() {
             return;
         }
         let fd = self.descriptor().as_raw_fd();

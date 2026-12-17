@@ -336,9 +336,16 @@ impl MappingCache {
         })
     }
     pub fn runtime() -> io::Result<Arc<Self>> {
+        // The VFS runtime is fixed for this process. Share the directory
+        // path only after successful creation. Page verification stays per fault.
+        static CACHE: std::sync::OnceLock<Arc<MappingCache>> = std::sync::OnceLock::new();
+        if let Some(cache) = CACHE.get() {
+            return Ok(cache.clone());
+        }
         let runtime =
             crate::vfs::runtime_dir().ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?;
-        Ok(Arc::new(Self::new(&runtime.join("fs-verity-page-cache"))?))
+        let cache = Arc::new(Self::new(&runtime.join("fs-verity-page-cache"))?);
+        Ok(CACHE.get_or_init(|| cache).clone())
     }
     fn path(&self, source: &Source, offset: u64, valid: usize) -> io::Result<std::path::PathBuf> {
         let identity = source.identity()?;

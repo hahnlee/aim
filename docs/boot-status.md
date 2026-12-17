@@ -9,13 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.641 s** from guest-init (1.621–1.651 s). Zygote started at 490 ms.
-Guest-init CPU through 3.45 s was 1.600 s, excluding children.
-Before preload, Zygote's privileged procfs directory checks took
-0.29–0.31 ms vs 4.74–5.43 ms with tracing. Six uninstrumented pairs
-showed 130 vs 137 ms from Zygote start to preload and 1.634 vs 1.637 s
-overall. [Guest-init CPU](https://github.com/hahnlee/aim/issues/3274)
-through 3.45 s rose to 1.602 from 1.568 s. The app run detached normally.
+**1.640 s** from guest-init (1.638–1.670 s). Zygote started at 490 ms.
+Guest-init CPU through 3.45 s was 1.599 s, excluding children.
+Reusing the private mapping descriptor and pager cache directory cut
+16 KiB shared DATA map, touch and unmap from 78.3 to 66.9 µs per cycle
+(56.0 to 45.8 µs of guest CPU) in eight alternating pairs. Six paired
+boots were slower overall (1.642 vs 1.626 s), with guest-init CPU
+of 1.613 vs 1.620 s through 3.45 s. The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
