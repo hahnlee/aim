@@ -4,11 +4,11 @@
 //!
 //! Darwin runs every guest process as the host user, so the guest's
 //! credentials are a model of their own. A process starts from the
-//! identity file aim-guest-init wrote for it (`linux-run --identity`,
+//! identity supplied by aim-guest-init (`linux-run --identity-text`,
 //! `docs/guest-init-contract.md` section 4), or as root with every
 //! capability when started without one. The set*id calls, `setgroups`,
 //! `capset` and the capability prctls change it under the kernel's rules
-//! (`kernel/sys.c`, `security/commoncap.c`); the file itself never changes.
+//! (`kernel/sys.c`, `security/commoncap.c`).
 //!
 //! - fork: the parent publishes the child's inherited credentials before
 //!   releasing it. Peers read the boot table keyed by PID and start time.

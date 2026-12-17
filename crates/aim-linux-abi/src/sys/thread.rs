@@ -86,9 +86,9 @@ pub struct Thread {
     pub(super) fork_wait: fork_wait::Wait,
     clear_child_tid: AtomicU64,
     robust_list: AtomicU64,
-    /// `comm`, as PR_SET_NAME sets it.
     slack: AtomicU64,
     default_slack: AtomicU64,
+    /// `comm`, as PR_SET_NAME sets it.
     pub name: Mutex<[u8; 16]>,
     pub sched: Sched,
     stacks: Mutex<Option<HostStacks>>,

@@ -17,7 +17,7 @@ Each service is one host process, started in a new process group with
 
 ```
 linux-run [--cache <dir>] --root <image> --path-map <runtime>/path-map \
-          --identity <runtime>/identity/<service>.<n> --inherit-env \
+          --identity-text <credentials> --by-pid <runtime>/identity/by-pid --inherit-env \
           --binder <name> [--seclabel <label>] [--gpu <dir>] \
           [--vulkan <dir>] [--display <socket>] [--trace] <program> <args...>
 ```
@@ -161,14 +161,13 @@ change. It is the environment adbd's shell inherits: `aimctl shell` and
 `tools/guest-shell.sh` start the guest's shell with it and
 `--inherit-env`.
 
-## 4. `--identity FILE`: credentials
+## 4. Service credentials
 
-Darwin runs every service as the host user. The Linux credentials init would
-set before `execv` are in a per-process file.
-
-`FILE` and its sibling `by-pid` table are host paths, outside the guest's
-mounts. `--identity` exposes no guest file path; guests read credentials
-through the syscalls and `/proc` entries below. The file format is:
+Darwin runs every service as the host user. Init publishes Linux credentials
+in the boot's shared table before resuming a managed child. It passes the
+same text via `--identity-text` and the table directory via `--by-pid`.
+Older runners accept `--identity FILE` with a sibling `by-pid` directory.
+Guests see the values through syscalls and procfs. The record format is
 
 ```
 # aim-guest-init identity v1
@@ -209,16 +208,15 @@ rlimit	13	40	40
   - `/proc/self/attr/current` (`seclabel`, or `u:r:init:s0` when empty).
 - `setuid`, `setgid`, `setresuid`, `setgroups`, `capset`,
   `prctl(PR_CAPBSET_DROP)` and `PR_SET_KEEPCAPS` update the in-process
-  state with Linux permission rules. They do not change the file.
+  state with Linux permission rules. Peers read the updated shared record.
 - **Children.** A forked child inherits the in-process state
   (`docs/fork.md`). The parent publishes the child's credentials in
   `by-pid/.credentials` before releasing it. The child publishes on
   startup, after exec and when its credentials change. Each record names
   the Darwin PID and its exact start time. Under the table lock, writers
   fill inactive copies and publish the header last. Readers validate the
-  process incarnation before using the text. An init service can start
-  with a numeric link to its immutable identity file. Publication removes
-  that link without writing through it. The native POSIX broker still
+  process incarnation before using the text. Legacy bootstrap links are removed on
+  publication without writing through them. The native POSIX broker still
   rejects links. Exit or reaping retires the record and its continuations.
   - `SO_PEERCRED` and `SCM_CREDENTIALS` on AF_UNIX sockets must report the
     peer's guest pid, uid and gid from there (`LOCAL_PEERPID` →

@@ -501,65 +501,55 @@ pub fn objects_beside(area: &Path) -> std::path::PathBuf {
 /// file the guest made is no pin.
 const PIN: &std::ffi::CStr = c"dev.aim.bpf.pin";
 
-/// The pin template of object file `object`: an empty file beside it that
-/// carries [`PIN`].
-fn template(object: &Path) -> std::path::PathBuf {
-    let mut name = object.as_os_str().to_os_string();
-    name.push(".pin");
-    name.into()
-}
-
-/// Makes the pin template of the new object file `object` (in
-/// [`OBJECTS`]), before any process can pin it.
-pub fn make_pin_template(object: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
-    let name = object
-        .file_name()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let path = template(object);
-    let file = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    // SAFETY: the attribute's name and value outlive the call.
-    if unsafe {
-        libc::fsetxattr(
-            file.as_raw_fd(),
-            PIN.as_ptr(),
-            name.as_bytes().as_ptr().cast(),
-            name.len(),
-            0,
-            0,
-        )
-    } != 0
+/// Publish a complete, independently owned bpffs inode without retaining
+/// a template for every object. Stage it outside the guest's mount.
+pub fn pin(pin: &Path, object: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let name = object.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let to = std::ffi::CString::new(pin.as_os_str().as_bytes())?;
+    let tmp = object.with_file_name(format!(".pin.{:016x}", unsafe {
+        (libc::arc4random() as u64) << 32 | libc::arc4random() as u64
+    }));
+    let from = std::ffi::CString::new(tmp.as_os_str().as_bytes())?;
+    let mut created = false;
+    let file = crate::private_fd::PrivateFile::allocate(|| {
+        let file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        created = true;
+        Ok(file)
+    })
+    .inspect_err(|_| {
+        if created {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    })?;
+    // The host inherits the guest umask. Staging needs owner write access
+    // for the attribute even when the final pin will be read-only.
+    // SAFETY: both names and the attribute bytes remain live through publication.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0
+        || unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                PIN.as_ptr(),
+                name.as_bytes().as_ptr().cast(),
+                name.len(),
+                0,
+                0,
+            )
+        } != 0
+        || unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0
     {
         let error = io::Error::last_os_error();
-        let _ = std::fs::remove_file(&path);
+        unsafe {
+            libc::unlink(from.as_ptr());
+        }
         return Err(error);
     }
     Ok(())
-}
-
-/// Pins the object file `object` (in [`OBJECTS`]) at `pin`: as bpffs's, an
-/// empty file of its own, so its mode and owner are its own, that refers
-/// to the object. A clone of the object's pin template, it appears whole
-/// or not at all. Fails with `AlreadyExists` when `pin` exists.
-pub fn pin(pin: &Path, object: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(template(object).as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(pin.as_os_str().as_bytes())?;
-    // SAFETY: two paths; clonefile fails with EEXIST on an existing `to`.
-    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Removes the pin template of `object`, whose creation failed.
-pub fn remove_pin_template(object: &Path) {
-    let _ = std::fs::remove_file(template(object));
 }
 
 /// The object file pinned at `pin`, of those in `objects`. A file that is
@@ -673,9 +663,13 @@ mod tests {
         std::fs::create_dir_all(dir.join(OBJECTS)).unwrap();
         std::fs::create_dir_all(dir.join("bpf")).unwrap();
         std::fs::write(&object, b).unwrap();
-        make_pin_template(&object).unwrap();
         let path = dir.join("bpf/map");
         pin(&path, &object).unwrap();
+        assert_eq!(
+            pin(&path, &object).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read_dir(dir.join(OBJECTS)).unwrap().count(), 1);
         path
     }
 

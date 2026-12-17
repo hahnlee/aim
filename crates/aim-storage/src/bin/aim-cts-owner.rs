@@ -346,15 +346,8 @@ fn authenticated_init_pid(table: &std::path::Path) -> io::Result<i32> {
     if ProcessIdentity::running_strict(process.host_pid)? != process {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
-    let expected = table
-        .parent()
-        .ok_or_else(invalid)?
-        .join("init.identity")
-        .canonicalize()?;
-    if table.join(process.host_pid.to_string()).canonicalize()? != expected {
-        return Err(io::Error::from_raw_os_error(libc::EPERM));
-    }
-    let identity = read_owner_text(&expected)?;
+    let identity = aim_storage::process_identity::lookup(&table, process.host_pid)?
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EPERM))?;
     let lines = identity.lines().collect::<Vec<_>>();
     if lines.first() != Some(&"# aim-guest-init identity v1") {
         return Err(invalid());
@@ -675,7 +668,6 @@ mod tests {
     }
     #[test]
     fn init_selection_requires_registered_birth_and_init_kind() {
-        use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(format!(
             "aim-cts-init-{}-{}",
             std::process::id(),
@@ -698,16 +690,17 @@ mod tests {
             process.start_microseconds
         );
         fs::write(table.join("namespace-init"), &record).unwrap();
-        let identity = root.join("init.identity");
-        fs::write(
-            &identity,
+        assert!(authenticated_init_pid(&table).is_err());
+        aim_storage::process_identity::publish(
+            &table,
+            process.host_pid,
             "# aim-guest-init identity v1\nservice\tinit\nuid\t0\ngid\t0\n",
         )
         .unwrap();
-        symlink(&identity, table.join(process.host_pid.to_string())).unwrap();
         assert_eq!(authenticated_init_pid(&table).unwrap(), process.host_pid);
-        fs::write(
-            &identity,
+        aim_storage::process_identity::publish(
+            &table,
+            process.host_pid,
             "# aim-guest-init identity v1\nservice\tcontroller\nuid\t0\ngid\t0\n",
         )
         .unwrap();

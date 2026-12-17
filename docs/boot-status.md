@@ -7,13 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-Timer slack lives on each thread, shared by prctl and procfs.
-
-[Mount namespace registrations](guest-init-contract.md) share one table.
-Four alternating repeat pairs against 0088ee968 measured 1.884 vs 1.859 s
-to boot (four faster) and 1.551 vs 1.575 s of guest-init CPU through
-3.45 s (one lower). One candidate boot saw a background
-[GMS crash](https://github.com/hahnlee/aim/issues/3258). Attribution is unknown.
+Timer slack lives on each thread. Init publishes credentials before service
+startup, and BPF creates pin inodes on demand. Four alternating repeat pairs
+against de0203aff measured 1.826 vs 1.827 s to boot (two faster) and 1.584
+vs 1.594 s of guest-init CPU through 3.45 s (three lower).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

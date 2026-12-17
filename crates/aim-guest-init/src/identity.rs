@@ -1,8 +1,8 @@
 //! The Linux credentials of a service process.
 //!
 //! Darwin processes all run as the host user, so init's `setuid`,
-//! `setgroups` and `capset` in the child become a per-process identity file
-//! that the syscall layer reads at startup (`linux-run --identity FILE`)
+//! `setgroups` and `capset` in the child become a per-process identity record
+//! that the syscall layer reads at startup (`linux-run --identity-text TEXT`)
 //! and reports from `getuid`, `getresuid`, `getgroups`, `capget` and
 //! friends. The format is in `docs/guest-init-contract.md`, "Identity".
 

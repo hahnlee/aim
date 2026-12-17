@@ -127,7 +127,6 @@ fn create_object(mut header: Header, data_len: usize, initial: Option<&[u8]>, ac
                 return Err(if count < 0 { errno::last() } else { errno::EIO });
             }
         }
-        make_pin_template(object).map_err(io_errno)?;
         if access == libc::O_RDWR {
             return Ok(publish_object(fd));
         }
@@ -136,7 +135,6 @@ fn create_object(mut header: Header, data_len: usize, initial: Option<&[u8]>, ac
     })();
     let result = result.unwrap_or_else(|error| -(error as i64));
     if result < 0 {
-        remove_pin_template(object);
         unsafe {
             libc::unlink(tmpl.as_ptr().cast());
         }
@@ -834,7 +832,7 @@ fn obj_pin(path: u64, fd: i32, file_flags: u32, path_fd: u32) -> i64 {
     }
     // The new inode is the pinner's (its fsuid and fsgid, or a setgid
     // directory's group), mode 0600 less its umask. Unrecorded, a file
-    // reads as root's, as the template's 0600.
+    // reads as root's, mode 0600.
     let owned = (|| {
         let mode = 0o600 & !super::pstate::current_umask();
         if mode != 0o600 && unsafe { libc::chmod(r.host.as_ptr(), mode as libc::mode_t) } != 0 {
