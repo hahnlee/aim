@@ -99,6 +99,12 @@ Median process CPU on the first pass fell from 10.426 to 9.778 ms
 (14 pairs faster). The second pass was even at 3.189 vs 3.175 ms
 (eight pairs faster). The host filesystem cache stayed warm.
 
+On a mapped index miss, linux-run checks the original header before
+probing individual links. In eight alternating pairs against a3ee3312c,
+CPU for opening, reading a byte and closing 137 distinct image files
+fell from 3.296 to 3.007 ms (all faster). For 137 shared libraries the
+medians were 3.540 and 3.477 ms (six faster).
+
 ### Kernel file lookups
 
 Directory checks reuse the current walk's kernfs stat and omit sysfs

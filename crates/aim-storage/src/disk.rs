@@ -3,6 +3,7 @@
 //! makes a case-sensitive APFS volume on a blank one, `diskutil eject`
 //! detaches, and the IORegistry lists what is attached.
 
+use crate::process_namespace::wait_for_exit;
 use std::ffi::CStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -68,42 +69,6 @@ fn command_error(command: &Command, output: &Output) -> String {
         command.get_program().to_string_lossy(),
         args.join(" ")
     )
-}
-
-/// Wait for an exit notification, leaving status collection to Child.
-/// An unreaped child's pid cannot be reused. If it already exited, the
-/// registration can fail with ESRCH and try_wait will collect it.
-fn wait_for_exit(pid: u32, deadline: Instant) -> std::io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // SAFETY: a new queue, owned here until the single wait returns.
-    let fd = unsafe { libc::kqueue() };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
-    let change = libc::kevent {
-        ident: pid as usize,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    let mut event = change;
-    let left = deadline.saturating_duration_since(Instant::now());
-    let timeout = libc::timespec {
-        tv_sec: left.as_secs() as _,
-        tv_nsec: left.subsec_nanos() as _,
-    };
-    // SAFETY: one change and one result, both local to this call.
-    let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
-    if n < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if n == 1 && event.flags & libc::EV_ERROR != 0 {
-        return Err(std::io::Error::from_raw_os_error(event.data as i32));
-    }
-    Ok(())
 }
 
 fn run_output_until(command: &mut Command, deadline: Instant) -> Result<Output, String> {

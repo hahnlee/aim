@@ -638,7 +638,17 @@ impl GuestExecutor {
                     "linkerconfig did not finish in time".to_string()
                 });
             }
-            std::thread::sleep(Duration::from_millis(1));
+            // Wait only for the helper. The next reap still collects every
+            // child. Bound the wait so shutdown can interrupt a stuck helper.
+            let until = deadline.min(Instant::now() + Duration::from_millis(32));
+            let until = self.stop_at.map_or(until, |stop| stop.min(until));
+            if let Err(error) = aim_storage::process_namespace::wait_for_exit(pid, until)
+                && error.raw_os_error() != Some(libc::ESRCH)
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                // Keep polling if Darwin cannot install the process filter.
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 

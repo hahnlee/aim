@@ -9,14 +9,12 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts carried each stopped DATA image
 into the next boot. The original SystemServer set `sys.boot_completed=1`
-at a median **1.797 s** from guest-init (1.768–1.808 s). Guest-init CPU
-through 3.45 s was 1.466 s, excluding children. Compared with a3ee3312c,
-DATA attach wait grew from 86 to 117 ms and odsign key wait fell from
-76 to 74 ms. These separate runs do not establish a boot speedup.
+at a median **1.811 s** from guest-init (1.785–1.825 s). Guest-init CPU
+through 3.45 s was 1.469 s, excluding children.
 
-Deferring translation link probes on image index misses reduced first-open
-CPU for 137 image files from 3.296 to 3.007 ms in eight alternating pairs
-(all faster). Opening 137 shared libraries took 3.477 vs 3.540 ms.
+Init uses kqueue to wait for linkerconfig. Bootstrap and full APEX
+configuration took 15.86 and 25.52 ms vs 17.23 and 25.97 ms on 0c1ec4d12.
+DATA mounted at 327 vs 312 ms. The separate runs show no overall speedup.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
