@@ -23,7 +23,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 9,
+        recipe: 10,
         action: Action::InitRc,
         boot: true,
     }
@@ -55,6 +55,15 @@ fn generate(original: &str) -> Result<String, String> {
         .find("\n\n")
         .ok_or("missing end of media setup")?;
     let media = &original[start..start + end + 2];
+    // The system flag oneshot reads /metadata and APEXes, not the
+    // mirrors. Keep every bind before user 0 setup and the socket service.
+    let start = original
+        .find("    # A tmpfs directory, which will contain all apps")
+        .ok_or("missing data mirrors")?;
+    let end = original[start..]
+        .find("    mkdir /data/cache ")
+        .ok_or("missing end of data mirrors")?;
+    let mirrors = &original[start..start + end];
     // Mainline flags live in /metadata/aconfig, SDK versions in the
     // flattened APEXes and user storage under /data. Join the flag
     // writer before its socket service, and all three before restorecon.
@@ -62,6 +71,17 @@ fn generate(original: &str) -> Result<String, String> {
     // output directory is already labeled. Keep load_exports after DE readiness.
     Ok(original
         .replacen(media, "", 1)
+        .replacen(mirrors, "", 1)
+        .replacen(
+            "    exec_start system_aconfigd_mainline_init\n",
+            &[
+                "    start system_aconfigd_mainline_init\n",
+                mirrors,
+                "    wait_for_prop init.svc.system_aconfigd_mainline_init stopped\n",
+            ]
+            .concat(),
+            1,
+        )
         .replacen("    exec_start derive_classpath\n", "", 1)
         .replacen(
             "    exec - system system -- /system/bin/vdc checkpoint markBootAttempt\n",
@@ -135,7 +155,12 @@ mod tests {
             "    wait_for_prop keystore.module_hash.sent true",
             APEX,
             "    start bpfloader\n",
-            "    exec_start system_aconfigd_mainline_init\n",
+            "    start system_aconfigd_mainline_init\n",
+            "    mount tmpfs tmpfs /data_mirror ",
+            "    mount none /data/user /data_mirror/data_ce/null bind rec\n",
+            "    mount none /data/misc/profiles/ref /data_mirror/ref_profiles bind rec\n",
+            "    wait_for_prop init.svc.system_aconfigd_mainline_init stopped\n",
+            "    start system_aconfigd_socket_service\n",
             "    start mainline_aconfigd_init\n",
             "    start derive_sdk\n",
             "    restorecon /data/media\n",
@@ -181,6 +206,13 @@ mod tests {
         assert_eq!(generated.matches(SNAPSHOT).count(), 1);
         assert_eq!(generated.matches("    start bpfloader\n").count(), 1);
         assert_eq!(generated.matches("    init_user0\n").count(), 1);
+        assert_eq!(
+            generated
+                .matches("    mount tmpfs tmpfs /data_mirror ")
+                .count(),
+            1
+        );
+        assert!(!generated.contains("exec_start system_aconfigd_mainline_init"));
         assert!(!generated.contains("exec_start mainline_aconfigd_init"));
         assert!(!generated.contains("exec_start derive_sdk"));
         assert!(!generated.contains("exec_start art_boot"));

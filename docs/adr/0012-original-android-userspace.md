@@ -673,7 +673,10 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   The derived `otapreopt.rc` uses a nonempty `ro.boot.slot_suffix`
   trigger for the original A/B artifact mover, matching its first check.
   AIM has no boot slots. Cache relabeling remains unconditional.
-  After APEX configuration and system aconfig setup,
+  After APEX configuration, init sets up the DATA mirrors while the
+  original system aconfigd mainline oneshot checks the flag configuration.
+  It uses no mirrors. Init waits for its exit before starting the system
+  socket service or the mainline writer. Once the binds are complete,
   the original mainline aconfigd initializes flags in `/metadata/aconfig`
   while `derive_sdk` reads extension versions from immutable APEXes.
   Init relabels `/data/media` and waits for the original casefold
