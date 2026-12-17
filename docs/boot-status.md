@@ -11,9 +11,11 @@ Cgroup controls, membership and recorded kernfs values now use directory
 attributes. After the app run, the cgroup and kernfs trees contained zero
 regular files. Open controls use immediately unlinked descriptors.
 A 16 KiB initial membership buffer avoided retries on all four sampled
-hierarchies. Two alternating pairs against cb1f54ca8 measured 2.035 vs
-2.040 s to boot and 1.261 vs 1.262 s of guest-init CPU through 3.45 s.
-Neither metric improved consistently ([#3259](https://github.com/hahnlee/aim/issues/3259)).
+hierarchies. Runtime cleanup now runs at Darwin utility QoS. In four alternating pairs
+against 69ba553a2, DATA wait fell in three pairs (median paired change
+−8 ms) and guest-init CPU through 3.45 s fell in three (−14 ms).
+Zygote start and boot completion each improved twice. Boot medians were
+2.025 and 2.030 s ([#3259](https://github.com/hahnlee/aim/issues/3259)).
 
 On cb1f54ca8, Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
