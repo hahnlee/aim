@@ -2276,13 +2276,22 @@ fn record_write(guest: &str, flags: u64) -> i64 {
 /// stat of a guest path under /proc or /sys (links followed when
 /// `follow`). None: not ours.
 pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
-    stat_known(guest, follow, None)
+    stat_known(guest, follow, None, false)
 }
 
-pub(super) fn stat_known(
+/// For directory search only. Uniform execute bits need no peer credentials.
+pub(super) fn search_stat(
+    guest: &str,
+    known: Option<&libc::stat>,
+) -> Option<Result<libc::stat, Errno>> {
+    stat_known(guest, true, known, true)
+}
+
+fn stat_known(
     guest: &str,
     follow: bool,
     known: Option<&libc::stat>,
+    search: bool,
 ) -> Option<Result<libc::stat, Errno>> {
     let kernfs = kernfs_path(guest)?;
     // These links belong to procfs. A directory used to store controls
@@ -2290,7 +2299,7 @@ pub(super) fn stat_known(
     let alias = matches!(guest, "/proc/self" | "/proc/thread-self");
     let canon = canonical(guest);
     // A process's files belong to its effective ids, the rest to root.
-    let owner = match proc_entry(&canon).map(super::thread::owner) {
+    let owner = || match proc_entry(&canon).map(super::thread::owner) {
         Some(p) if p == pid() => super::attrs::ids(super::attrs::EFFECTIVE),
         Some(p) => {
             let c = super::cred::peer(p);
@@ -2351,14 +2360,12 @@ pub(super) fn stat_known(
                 &mut st,
             );
         } else {
-            (st.st_uid, st.st_gid) = owner;
+            (st.st_uid, st.st_gid) = owner();
         }
         return Some(Ok(st));
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let me = pid();
-    st.st_uid = owner.0;
-    st.st_gid = owner.1;
     st.st_blksize = 1024;
     st.st_ino = canon.bytes().fold(1469598103934665603u64, |h, b| {
         (h ^ b as u64).wrapping_mul(1099511628211)
@@ -2428,6 +2435,7 @@ pub(super) fn stat_known(
             if unsafe { libc::stat(path.as_ptr(), &mut st) } < 0 {
                 return Some(Err(errno::last()));
             }
+            return Some(Ok(st));
         }
         Some(Node::Link(t)) => {
             st.st_mode = libc::S_IFLNK | 0o777;
@@ -2435,6 +2443,9 @@ pub(super) fn stat_known(
             st.st_size = t.len() as i64;
         }
         None => return Some(Err(ENOENT)),
+    }
+    if !search || st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_mode & 0o111 != 0o111 {
+        (st.st_uid, st.st_gid) = owner();
     }
     Some(Ok(st))
 }
