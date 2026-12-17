@@ -3145,11 +3145,11 @@ fn image_walk(
 /// else the lstat of what is there), which never change: resolving walks
 /// every component, and the image's paths are the most walked.
 type ImageNode = (Option<PathBuf>, Option<libc::stat>);
-static IMAGE_LINKS: Mutex<Option<HashMap<OsString, ImageNode>>> = Mutex::new(None);
+static IMAGE_LINKS: RwLock<Option<HashMap<OsString, ImageNode>>> = RwLock::new(None);
 const IMAGE_LINKS_MAX: usize = 1 << 14;
 
 fn image_node(host: &OsStr) -> Option<ImageNode> {
-    IMAGE_LINKS.lock().unwrap().as_ref()?.get(host).cloned()
+    IMAGE_LINKS.read().as_ref()?.get(host).cloned()
 }
 
 /// The target of `host` if it is a symlink, else (where an lstat found it)
@@ -3176,7 +3176,7 @@ fn link_target(host: &Path, area: Area) -> ImageNode {
         return known;
     }
     let known = node(host);
-    let mut links = IMAGE_LINKS.lock().unwrap();
+    let mut links = IMAGE_LINKS.write();
     let map = links.get_or_insert_with(HashMap::new);
     if map.len() >= IMAGE_LINKS_MAX {
         map.clear();
