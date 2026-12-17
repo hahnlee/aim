@@ -43,6 +43,40 @@ fn the_scratch_directory_does_not_take_the_guest_umask() {
     std::fs::write(scratch.join("file"), b"").unwrap();
 }
 
+#[test]
+fn fuse_lookup_tracks_mount_shadow_and_removal() {
+    let (_view, dir) = super::test_view();
+    let path = "/route-test/file";
+    let options = crate::sys::fuse_mount::parse(
+        b"fd=3,rootmode=40000,user_id=0,group_id=0,default_permissions",
+    )
+    .unwrap();
+    assert!(super::fuse_route(path).is_none());
+    super::add_fuse_mount(
+        "/route-test",
+        dir.join("session"),
+        dir.to_owned(),
+        "fuse",
+        &options,
+        false,
+    )
+    .unwrap();
+    assert_eq!(super::fuse_route(path).unwrap().relative, "file");
+    super::add_mount(
+        "/route-test",
+        dir.to_owned(),
+        super::Area::Writable,
+        "tmpfs",
+        "tmpfs",
+    )
+    .unwrap();
+    assert!(super::fuse_route(path).is_none());
+    assert!(super::remove_mount("/route-test").unwrap());
+    assert!(super::fuse_route(path).unwrap().default_permissions);
+    assert!(super::remove_mount("/route-test").unwrap());
+    assert!(super::fuse_route(path).is_none());
+}
+
 /// The table's visibility of each mount and its generation follow
 /// every write.
 #[test]
