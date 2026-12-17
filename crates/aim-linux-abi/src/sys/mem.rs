@@ -2511,15 +2511,20 @@ mod tests {
             0,
         )
         .unwrap();
-        // SAFETY: this isolated test owns all five writable pages.
-        unsafe { std::ptr::write_bytes(base as *mut u8, 9, 5 * page) };
         copies::note(base, 2 * PAGE, &path, "/data/pages", 0);
         copies::note(base + 3 * PAGE, 2 * PAGE, &path, "/data/pages", 0);
-        assert_eq!(madvise([base + PAGE, 3 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
-        // SAFETY: discard leaves the entire mapping readable.
-        let pages = unsafe { std::slice::from_raw_parts(base as *const u8, 5 * page) };
-        for (bytes, expected) in pages.chunks_exact(page).zip([9, 2, 0, 1, 9]) {
-            assert!(bytes.iter().all(|&b| b == expected));
+        // Exercise both the untouched mapping and the populated replacement.
+        for outer in [0, 9] {
+            if outer != 0 {
+                // SAFETY: this isolated test owns all five writable pages.
+                unsafe { std::ptr::write_bytes(base as *mut u8, outer, 5 * page) };
+            }
+            assert_eq!(madvise([base + PAGE, 3 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
+            // SAFETY: discard leaves the entire mapping readable.
+            let pages = unsafe { std::slice::from_raw_parts(base as *const u8, 5 * page) };
+            for (bytes, expected) in pages.chunks_exact(page).zip([outer, 2, 0, 1, outer]) {
+                assert!(bytes.iter().all(|&b| b == expected));
+            }
         }
         copies::forget(base, base + 5 * PAGE);
         // SAFETY: release the test mapping, including the replaced pages.
