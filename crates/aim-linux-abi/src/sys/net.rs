@@ -2516,11 +2516,11 @@ fn iov_len(iov: &[libc::iovec]) -> usize {
 }
 
 /// Drop the first `n` bytes of an iovec list.
-fn advance(iov: &mut Vec<libc::iovec>, mut n: usize) {
+fn advance(mut iov: &mut [libc::iovec], mut n: usize) -> &mut [libc::iovec] {
     while n > 0 && !iov.is_empty() {
         if iov[0].iov_len <= n {
             n -= iov[0].iov_len;
-            iov.remove(0);
+            iov = &mut iov[1..];
         } else {
             // SAFETY: moving inside the same guest buffer.
             iov[0].iov_base = (iov[0].iov_base as *mut u8).wrapping_add(n).cast();
@@ -2528,6 +2528,7 @@ fn advance(iov: &mut Vec<libc::iovec>, mut n: usize) {
             n = 0;
         }
     }
+    iov
 }
 
 /// The part of an iovec list that holds its first `n` bytes.
@@ -2695,7 +2696,7 @@ fn transmit(
     let mut hflags = host_send_flags(flags);
     let total = iov_len(iov);
     let ty = s.as_ref().map(|s| s.ty);
-    let mut full: Vec<libc::iovec> = Vec::with_capacity(iov.len() + 1);
+    let mut full = smallvec::SmallVec::<[libc::iovec; 8]>::new();
     let mut hdr = [0u8; FRAME];
     match ty {
         Some(SockType::SeqPacket) => {
@@ -2755,9 +2756,9 @@ fn transmit(
             // A frame must go out whole: finish a partial one, waiting.
             let want = FRAME + total;
             let mut sent = r as usize;
-            advance(&mut full, sent);
+            let mut remaining = advance(&mut full, sent);
             while sent < want {
-                let n = sendmsg_host(fd, &mut full, None, &mut [], 0);
+                let n = sendmsg_host(fd, remaining, None, &mut [], 0);
                 if n == -(EAGAIN as i64) {
                     let w = fdtab::wait_for(fd, libc::POLLOUT);
                     if w < 0 && w != -4 {
@@ -2768,7 +2769,7 @@ fn transmit(
                 if n < 0 {
                     return epipe(n, flags);
                 }
-                advance(&mut full, n as usize);
+                remaining = advance(remaining, n as usize);
                 sent += n as usize;
             }
             total as i64
@@ -3156,12 +3157,13 @@ fn queued_records(fd: i32) -> Result<i32, i64> {
 fn recv_exact(fd: i32, mut iov: Vec<libc::iovec>, flags: i32) -> Result<usize, i64> {
     let mut got = 0;
     iov.retain(|v| v.iov_len > 0);
-    while !iov.is_empty() {
-        match recvmsg_host(fd, &mut iov, &mut [], false, flags | libc::MSG_WAITALL) {
+    let mut remaining = iov.as_mut_slice();
+    while !remaining.is_empty() {
+        match recvmsg_host(fd, remaining, &mut [], false, flags | libc::MSG_WAITALL) {
             Ok((0, ..)) => break,
             Ok((n, ..)) => {
                 got += n;
-                advance(&mut iov, n);
+                remaining = advance(remaining, n);
             }
             Err(e) if e == -(EAGAIN as i64) || e == -4 => {
                 let w = fdtab::wait_for(fd, libc::POLLIN);

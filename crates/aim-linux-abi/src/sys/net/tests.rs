@@ -298,3 +298,22 @@ fn frame_header_round_trips() {
     let (len, d) = parse_header(&header(99, c));
     assert_eq!((len, d.pid, d.uid, d.gid), (99, 42, 1036, 1037));
 }
+
+#[test]
+fn partial_frame_advances_across_empty_vectors_without_moving_the_tail() {
+    let mut bytes = [0u8; 12];
+    let base = bytes.as_mut_ptr();
+    let mut vectors = [(0, 4), (4, 0), (4, 5), (9, 3)].map(|(offset, iov_len)| libc::iovec {
+        iov_base: base.wrapping_add(offset).cast(),
+        iov_len,
+    });
+    let tail = vectors.as_ptr().wrapping_add(2);
+    let rest = super::advance(&mut vectors, 6);
+    assert_eq!(rest.as_ptr(), tail);
+    assert_eq!(rest[0].iov_base, base.wrapping_add(6).cast());
+    assert_eq!(rest[0].iov_len, 3);
+    let rest = super::advance(rest, 3);
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].iov_base, base.wrapping_add(9).cast());
+    assert!(super::advance(rest, 3).is_empty());
+}
