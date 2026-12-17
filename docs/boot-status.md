@@ -14,11 +14,9 @@ DATA image into the next boot. The original SystemServer set
 on warm-up. One [GMS unstable abort](https://github.com/hahnlee/aim/issues/3264)
 is included. Guest-init CPU through 3.45 s was 1.462 s.
 
-With [parallel page scans](boot-status/files.md#referenced-pages),
-six alternating pairs on a fixed later seed measured 1.779 vs 1.817 s
-against 2ffe4fee4. SystemServer startup to PMS took 87 vs 92.5 ms.
-Zygote already started 19 ms earlier, so the full difference cannot
-be attributed to page scans. Guest-init CPU was 1.476 vs 1.435 s.
+With single-allocation translation cache keys, six alternating pairs
+on a fixed later seed measured 1.829 vs 1.824 s against 3cc544684.
+Three pairs booted faster. Guest-init CPU was 1.446 vs 1.479 s.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
