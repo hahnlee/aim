@@ -9,12 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.649 s** from guest-init (1.617–1.657 s). Zygote started at 487 ms.
-Guest-init CPU through 3.45 s was 1.622 s, excluding children.
-Reading original inode attributes from the sealed image index improved
-five of six alternating pairs (1.633 vs 1.671 s). Guest-init CPU rose
-to 1.620 from 1.573 s through 3.45 s, including [more CPU after boot](https://github.com/hahnlee/aim/issues/3274).
-All 5,277 indexed paths matched the xattrs. The app run detached normally.
+**1.639 s** from guest-init (1.634–1.649 s). Zygote started at 490 ms.
+Guest-init CPU through 3.45 s was 1.596 s, excluding children.
+Reusing the POSIX holder's Mach send right and checking exits once per
+receive improved five of six alternating pairs (1.631 vs 1.638 s).
+In the 1.5 s after boot completion, sampled POSIX controller CPU was
+222 vs 242 ms and [guest-init CPU](https://github.com/hahnlee/aim/issues/3274)
+was 812 vs 834 ms. The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

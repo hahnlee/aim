@@ -892,7 +892,6 @@ impl State {
         Ok(holder)
     }
     fn begin(&self, request: Request) -> io::Result<Option<Forwarded>> {
-        self.retire_dead()?;
         let Request {
             frame,
             proof,
@@ -969,7 +968,9 @@ impl State {
             if holder.started().is_none() && frame.operation == Operation::Cancel {
                 return Err(error(libc::ENOENT));
             }
-            let client = holder.native()?.client.try_clone()?;
+            // The Mach send copies the right. Pin its owner through the
+            // send instead of acquiring another send reference per request.
+            let endpoint = holder.native()?;
             // An attach to this holder (an exec of the same process) may find files
             // registered before it; the attach reply says so.
             if frame.operation == Operation::Register {
@@ -979,7 +980,7 @@ impl State {
             // Cancel must not overtake the corresponding Wait reservation.
             let dispatch = holder.dispatch.lock().unwrap();
             let native = holder.remap(frame)?;
-            let pending = match client.begin_right(native, proof.as_ref()) {
+            let pending = match endpoint.client.begin_right(native, proof.as_ref()) {
                 Ok(value) => value,
                 Err(failure) => {
                     holder.finished(frame.request, native.request);
@@ -1092,7 +1093,6 @@ impl Controller {
                 let mut requests: Vec<thread::JoinHandle<io::Result<()>>> = Vec::new();
                 let result = (|| {
                     while !stopped.load(Ordering::Acquire) {
-                        serving.retire_dead()?;
                         for index in (0..requests.len()).rev() {
                             if requests[index].is_finished() {
                                 match requests.swap_remove(index).join() {
@@ -1102,7 +1102,11 @@ impl Controller {
                                 }
                             }
                         }
-                        match endpoint.receive(Duration::from_millis(50)) {
+                        let received = endpoint.receive(Duration::from_millis(50));
+                        // Reap once after each receive, including idle timeouts,
+                        // before a new request can observe a dead owner.
+                        serving.retire_dead()?;
+                        match received {
                             Ok(request) => {
                                 match serving.begin(request) {
                                     Ok(Some(forwarded)) => {
