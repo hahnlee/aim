@@ -3,12 +3,8 @@ use super::super::attrs::Attr;
 use super::*;
 use crate::errno::{EIO, Errno};
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd},
-        unix::fs::OpenOptionsExt,
-    },
+    fs::File,
+    os::fd::{AsRawFd, FromRawFd, IntoRawFd},
     path::PathBuf,
 };
 fn io_error(error: std::io::Error) -> Errno {
@@ -24,9 +20,6 @@ impl Private {
     fn file(&self) -> &File {
         self.0.as_ref().unwrap()
     }
-    fn file_mut(&mut self) -> &mut File {
-        self.0.as_mut().unwrap()
-    }
 }
 impl Drop for Private {
     fn drop(&mut self) {
@@ -41,14 +34,6 @@ impl AsRawFd for Private {
         self.file().as_raw_fd()
     }
 }
-impl Write for Private {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.file_mut().write(bytes)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file_mut().flush()
-    }
-}
 fn directory() -> PathBuf {
     vfs::runtime_dir()
         .map(|path| path.join("socket-inodes"))
@@ -56,10 +41,8 @@ fn directory() -> PathBuf {
             std::env::temp_dir().join(format!("aim-socket-inodes-{}", unsafe { libc::getuid() }))
         })
 }
-fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<(Locked, PathBuf), Errno> {
-    let dir = directory();
-    let table = Locked::lock(&dir, receipt, Private::new).map_err(io_error)?;
-    Ok((table, dir.join(receipt.name())))
+fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<Locked, Errno> {
+    Locked::lock(&directory(), receipt, Private::new).map_err(io_error)
 }
 pub(crate) fn final_receipt(fd: i32, socket: &Sock) -> Option<aim_storage::socket_inode::Receipt> {
     let receipt = (*socket.inode_allocation.lock().unwrap())?;
@@ -67,12 +50,7 @@ pub(crate) fn final_receipt(fd: i32, socket: &Sock) -> Option<aim_storage::socke
 }
 pub(crate) fn reclaim(receipt: aim_storage::socket_inode::Receipt) -> Result<(), Errno> {
     let _fds = super::super::fork::spawn::own_fds();
-    let (mut table, path) = lock(receipt)?;
-    match std::fs::remove_file(path.with_extension("bpf")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_error(e)),
-    }
+    let mut table = lock(receipt)?;
     table.remove().map_err(io_error)
 }
 fn read(table: &mut Locked) -> Result<Option<Attr>, Errno> {
@@ -148,20 +126,11 @@ pub(crate) fn install(fd: i32, receipt: aim_storage::socket_inode::Receipt) -> R
     let _fds = super::super::fork::spawn::own_fds();
     let (copy, owner) = capture(fd)?;
     receipt.validate(copy.as_raw_fd()).map_err(io_error)?;
-    let (mut table, path) = lock(receipt)?;
+    let mut table = lock(receipt)?;
     read(&mut table)?.ok_or(61)?;
     let socket = owner.ok_or(61)?;
     if let Family::Inet(options) = &socket.family {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path.with_extension("bpf"))
-            .map_err(io_error)?;
-        let mut file = Private::new(file);
-        let mut groups = String::new();
-        file.file_mut()
-            .read_to_string(&mut groups)
-            .map_err(io_error)?;
+        let groups = table.groups().map_err(io_error)?;
         *options.bpf_groups.lock().unwrap() = groups.lines().map(str::to_owned).collect();
     }
     let mut previous = socket.inode_allocation.lock().unwrap();
@@ -176,7 +145,7 @@ pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
     let (copy, owner) = capture(fd)?;
     let socket = owner.ok_or(61)?;
     let receipt = aim_storage::socket_inode::Receipt::mint(copy.as_raw_fd()).map_err(io_error)?;
-    let (mut table, path) = lock(receipt)?;
+    let mut table = lock(receipt)?;
     let identity = super::super::cred::current();
     write(
         &mut table,
@@ -189,16 +158,10 @@ pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
     if let Family::Inet(options) = &socket.family {
         // Allocation receipt identity carries socket cgroup ownership across
         // SCM_RIGHTS/binder adoption; never reconstruct it from the receiver.
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path.with_extension("bpf"))
-            .map_err(io_error)?;
-        Private::new(file)
-            .write_all(options.bpf_groups.lock().unwrap().join("\n").as_bytes())
-            .map_err(io_error)?;
+        if let Err(e) = table.publish_groups(&options.bpf_groups.lock().unwrap().join("\n")) {
+            table.remove().map_err(io_error)?;
+            return Err(io_error(e));
+        }
     }
     let mut owner = socket.inode_allocation.lock().unwrap();
     if owner.is_some() {
@@ -232,7 +195,7 @@ pub(crate) fn with<T>(
     let (copy, owner) = capture(fd)?;
     let (_owner, receipt) = allocation(owner)?;
     receipt.validate(copy.as_raw_fd()).map_err(io_error)?;
-    let (mut table, _) = lock(receipt)?;
+    let mut table = lock(receipt)?;
     let old = read(&mut table)?.ok_or(61)?;
     let mut attributes = old;
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -430,9 +393,12 @@ mod tests {
                 0
             );
         }
-        let (mut table, path) = lock(receipt).unwrap();
+        let mut table = lock(receipt).unwrap();
         assert!(table.read().unwrap().is_none());
-        assert!(!path.with_extension("bpf").exists());
+        assert_eq!(
+            table.groups().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 }
 
@@ -474,7 +440,7 @@ mod creator_tests {
             ),
             -(errno::EPERM as i64)
         );
-        let (mut table, _) = lock(receipt).unwrap();
+        let mut table = lock(receipt).unwrap();
         let hidden = table.as_raw_fd();
         assert!(fdtab::is_hidden(hidden));
         assert_eq!(

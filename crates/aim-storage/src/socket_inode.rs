@@ -67,12 +67,6 @@ impl Receipt {
             generation,
         })
     }
-    pub fn name(self) -> String {
-        self.generation
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
     pub fn validate(self, fd: RawFd) -> io::Result<()> {
         if identity(fd)? != self.identity {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -138,11 +132,14 @@ fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
         mode,
     })
 }
-/// A runtime owns 256 growable shared mappings. Hold one stripe at a time.
+const BLOCK: usize = 252;
+const PAYLOAD: usize = BLOCK - 56;
+
+/// One growable mapping per runtime, keyed by the full allocation receipt.
 /// flock releases on process death. The active word commits a complete copy
 /// so an interrupted writer never exposes a partially updated owner.
 pub struct Table<H: AsRawFd> {
-    stripe: Stripe<H, 60>,
+    stripe: Stripe<H, BLOCK>,
     receipt: Receipt,
 }
 impl<H: AsRawFd> AsRawFd for Table<H> {
@@ -153,7 +150,7 @@ impl<H: AsRawFd> AsRawFd for Table<H> {
 impl<H: AsRawFd> Table<H> {
     pub fn lock(dir: &Path, receipt: Receipt, wrap: impl FnOnce(File) -> H) -> io::Result<Self> {
         Ok(Self {
-            stripe: Stripe::lock(dir, receipt.generation[0], wrap)?,
+            stripe: Stripe::lock(dir, wrap)?,
             receipt,
         })
     }
@@ -166,18 +163,92 @@ impl<H: AsRawFd> Table<H> {
         }
         self.access(Some(record), false).map(drop)
     }
+    /// Immutable INET cgroup ancestry. Publish block zero last so a failed
+    /// allocation cannot expose an incomplete list to a receiving process.
+    pub fn publish_groups(&mut self, groups: &str) -> io::Result<()> {
+        let len =
+            u32::try_from(groups.len()).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+        let key = self.receipt.to_bytes();
+        if groups.len() > PAYLOAD
+            && self
+                .stripe
+                .access(None, false, |b| {
+                    Ok((&b[..8] == b"SOCKCG01" && b[8..48] == key).then_some(()))
+                })?
+                .is_some()
+        {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        for index in (0..groups.len().div_ceil(PAYLOAD).max(1)).rev() {
+            let mut b = [0; BLOCK];
+            b[..8].copy_from_slice(b"SOCKCG01");
+            b[8..48].copy_from_slice(&key);
+            b[48..52].copy_from_slice(&(index as u32).to_le_bytes());
+            b[52..56].copy_from_slice(&len.to_le_bytes());
+            let part = &groups.as_bytes()[index * PAYLOAD..];
+            let n = part.len().min(PAYLOAD);
+            b[56..56 + n].copy_from_slice(&part[..n]);
+            self.stripe.access::<()>(Some(&b), false, |old| {
+                if old[..52] == b[..52] {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
+                Ok(None)
+            })?;
+        }
+        Ok(())
+    }
+    pub fn groups(&mut self) -> io::Result<String> {
+        let key = self.receipt.to_bytes();
+        let mut bytes = Vec::new();
+        let mut length = None;
+        loop {
+            let index = (bytes.len() / PAYLOAD) as u32;
+            let block = self
+                .stripe
+                .access(None, false, |b| {
+                    Ok((&b[..8] == b"SOCKCG01"
+                        && b[8..48] == key
+                        && b[48..52] == index.to_le_bytes())
+                    .then(|| *b))
+                })?
+                .ok_or_else(|| {
+                    io::Error::from_raw_os_error(if index == 0 { libc::ENOENT } else { libc::EIO })
+                })?;
+            let len = u32::from_le_bytes(block[52..56].try_into().unwrap()) as usize;
+            if *length.get_or_insert(len) != len {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            bytes.extend_from_slice(&block[56..56 + (len - bytes.len()).min(PAYLOAD)]);
+            if bytes.len() == len {
+                return String::from_utf8(bytes)
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EIO));
+            }
+        }
+    }
     pub fn remove(&mut self) -> io::Result<()> {
+        let key = self.receipt.to_bytes();
+        while self
+            .stripe
+            .access(None, true, |b| {
+                Ok((&b[..8] == b"SOCKCG01" && b[8..48] == key).then_some(()))
+            })?
+            .is_some()
+        {}
         self.access(None, true).map(drop)
     }
     fn access(&mut self, update: Option<Record>, remove: bool) -> io::Result<Option<Record>> {
         let receipt = self.receipt;
         let key = receipt.to_bytes();
-        let bytes = update.map(|record| encode(receipt, record));
+        let bytes = update.map(|record| {
+            let mut bytes = [0; BLOCK];
+            bytes[..60].copy_from_slice(&encode(receipt, record));
+            bytes
+        });
         self.stripe.access(bytes.as_ref(), remove, |bytes| {
-            if bytes[8..48] != key {
+            if bytes[8..48] != key || &bytes[..8] == b"SOCKCG01" {
                 return Ok(None);
             }
-            decode(bytes, receipt).map(Some)
+            decode(&bytes[..60], receipt).map(Some)
         })
     }
 }
@@ -206,9 +277,8 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut receipt = Receipt::mint(socket.as_raw_fd()).unwrap();
-        receipt.generation[0] = 1;
         for n in 0..=128u8 {
-            receipt.generation[1] = n;
+            receipt.generation[0] = n;
             Table::lock(&root, receipt, |f| f)
                 .unwrap()
                 .write(Record {
@@ -219,10 +289,10 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-        receipt.generation[1] = 0;
+        receipt.generation[0] = 0;
         let mut table = Table::lock(&root, receipt, |f| f).unwrap();
         // Simulate death after partially filling the inactive copy.
-        table.stripe.file.write_all_at(&[0xff; 32], 68).unwrap();
+        table.stripe.file.write_all_at(&[0xff; 32], 260).unwrap();
         drop(table);
         let mut table = Table::lock(&root, receipt, |f| f).unwrap();
         assert_eq!(table.read().unwrap().unwrap().uid, 0);
@@ -235,7 +305,7 @@ mod tests {
             .unwrap();
         drop(table);
         for n in 0..=128u8 {
-            receipt.generation[1] = n;
+            receipt.generation[0] = n;
             let record = Table::lock(&root, receipt, |f| f)
                 .unwrap()
                 .read()
@@ -243,12 +313,21 @@ mod tests {
                 .unwrap();
             assert_eq!(record.uid, if n == 0 { 999 } else { n.into() });
         }
-        receipt.generation[1] = 0;
+        receipt.generation[0] = 0;
         let mut first = Table::lock(&root, receipt, |f| f).unwrap();
+        let groups = "group/한글\n".repeat(90);
+        first.publish_groups(&groups).unwrap();
+        assert_eq!(first.groups().unwrap(), groups);
+        assert_eq!(
+            first.publish_groups(&groups).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(first.read().unwrap().unwrap().uid, 999);
         first.remove().unwrap();
+        assert_eq!(first.groups().unwrap_err().kind(), io::ErrorKind::NotFound);
         assert!(first.read().unwrap().is_none());
         drop(first);
-        receipt.generation[1] = 128;
+        receipt.generation[0] = 128;
         assert_eq!(
             Table::lock(&root, receipt, |f| f)
                 .unwrap()
@@ -271,7 +350,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 table.stripe.file.metadata().unwrap().len(),
-                2 * crate::shared_table::PAGE as u64
+                5 * crate::shared_table::PAGE as u64
             );
             table.remove().unwrap();
         }

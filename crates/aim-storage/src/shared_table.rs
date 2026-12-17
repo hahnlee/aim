@@ -48,7 +48,7 @@ impl Drop for Mapping {
     }
 }
 impl<H: AsRawFd, const N: usize> Stripe<H, N> {
-    pub fn lock(dir: &Path, index: u8, wrap: impl FnOnce(File) -> H) -> io::Result<Self> {
+    pub fn lock(dir: &Path, wrap: impl FnOnce(File) -> H) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let file = wrap(
             OpenOptions::new()
@@ -58,7 +58,7 @@ impl<H: AsRawFd, const N: usize> Stripe<H, N> {
                 .truncate(false)
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
                 .mode(0o600)
-                .open(dir.join(format!("{:02x}.map", index)))?,
+                .open(dir.join("records.map"))?,
         );
         Self::from_file(file)
     }
@@ -175,7 +175,7 @@ mod tests {
     use super::*;
 
     fn exchange(dir: &Path, value: u32) -> Option<u32> {
-        Stripe::<File, 4>::lock(dir, 0, |f| f)
+        Stripe::<File, 4>::lock(dir, |f| f)
             .unwrap()
             .access(Some(&value.to_le_bytes()), false, |bytes| {
                 Ok(Some(u32::from_le_bytes(*bytes)))

@@ -435,7 +435,7 @@ confirms retained private COW bytes through a private Mach alias, blocked guest
 access, bounded waiter wakeup and released VM epoch. Separate inode leases now
 let read-only ENABLE callers share write denial while competing for the distinct
 ENABLE slot; eight primitive tests pass with writer/alias/SCM lifetime checks.
-The lease directory groups lock files by device, kind and [shard](timeline.md#runtime-cleanup). An inode's
+The lease directory groups lock files by [device and kind](timeline.md#runtime-cleanup). An inode's
 lease is the open-file-description lock of the byte at a hash of its whole
 identity, so a regular file's creation no longer makes three lock files
 (#3013).

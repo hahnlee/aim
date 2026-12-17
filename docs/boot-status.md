@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-[Cgroup thread inheritance](cgroups.md) now shares one membership file
-per hierarchy. Eight alternating repeat pairs against 9c3db6dc0 measured
-1.860 vs 1.856 s to boot (five faster). Guest-init CPU at boot was
-703 vs 705 ms and through 3.45 s was 1.605 vs 1.655 s (four lower).
-The boot difference is small and the later CPU cost is unresolved.
+[Runtime cleanup](boot-status/timeline.md#runtime-cleanup) now uses one
+socket table and five lease files per device. Four alternating repeat pairs
+against 6971cf176 measured 1.884 vs 1.868 s to boot (three faster) and
+1.586 vs 1.594 s of guest-init CPU through 3.45 s (one lower). In the last
+stopped pair these two directories held 857 vs six files.
 
-The preceding [shared credential build](boot-status/files.md#peer-identity-lookups)
-rendered Settings, Clock, Contacts, Files and Calendar.
+Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).
