@@ -55,6 +55,7 @@ mod fd_visibility;
 pub(crate) mod fdtab;
 mod fileattr;
 mod fork;
+mod locked_views;
 pub use fork::native::enable_native_fork;
 mod fown;
 mod fs;

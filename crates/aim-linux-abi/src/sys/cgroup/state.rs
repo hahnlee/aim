@@ -140,84 +140,16 @@ pub(super) fn inherit(
     Ok(())
 }
 
-// Only inspect the mapping under the base file's shared lock. A writer
-// can resize it between calls, or move a thread without changing its size.
-struct BaseView {
-    address: usize,
-    len: usize,
-    identity: (u64, u64),
-    snapshot: Vec<u8>,
-    lookup: Option<(i32, Start, Option<String>)>,
-}
-
-impl Drop for BaseView {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.address as *mut _, self.len);
-        }
-    }
-}
-
 fn listed_group(base: &HostFile, creator: i32, start: Start) -> Result<Option<String>, Errno> {
-    use std::os::unix::fs::MetadataExt;
-    static VIEWS: Mutex<Vec<BaseView>> = Mutex::new(Vec::new());
-    let stat = base.metadata().map_err(io_error)?;
-    let len = stat.len() as usize;
-    if len == 0 {
-        return Ok(None);
+    use crate::sys::locked_views::LockedViews;
+    static VIEWS: LockedViews<(i32, Start), Option<String>> = LockedViews::new();
+    // SAFETY: the base lock excludes truncation through this lookup.
+    unsafe {
+        VIEWS.read(base, (creator, start), |text| {
+            Membership::thread_group(text, creator, start).map(str::to_owned)
+        })
     }
-    let identity = (stat.dev(), stat.ino());
-    let mut views = VIEWS.lock().unwrap();
-    let index = match views
-        .iter()
-        .position(|v| v.identity == identity && v.len == len)
-    {
-        Some(i) => i,
-        None => {
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    base.as_raw_fd(),
-                    0,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                return Err(io_error(std::io::Error::last_os_error()));
-            }
-            views.retain(|v| v.identity != identity);
-            // Bound mappings even when hierarchies are repeatedly remounted.
-            if views.len() == 8 {
-                views.remove(0);
-            }
-            views.push(BaseView {
-                address: ptr as usize,
-                len,
-                identity,
-                snapshot: Vec::new(),
-                lookup: None,
-            });
-            views.len() - 1
-        }
-    };
-    let view = &mut views[index];
-    // SAFETY: the inode is pinned by the mapping. The lock excludes
-    // truncation from the size check until this slice is no longer used.
-    let bytes = unsafe { std::slice::from_raw_parts(view.address as *const u8, len) };
-    if let Some((tid, owner, group)) = &view.lookup
-        && (*tid, *owner) == (creator, start)
-        && bytes == view.snapshot
-    {
-        return Ok(group.clone());
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| crate::errno::EIO)?;
-    let group = Membership::thread_group(text, creator, start).map(str::to_owned);
-    view.snapshot.clear();
-    view.snapshot.extend_from_slice(bytes);
-    view.lookup = Some((creator, start, group.clone()));
-    Ok(group)
+    .map_err(io_error)
 }
 
 fn inherit_one(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {

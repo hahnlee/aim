@@ -114,6 +114,22 @@ open/close cycles on `/sys/fs/selinux/access` fell from 3.64 to 3.58 ms
 (19 pairs faster). Including the request and reply took 8.91 vs 8.82 ms
 (17 pairs faster). Each guest ran one warm-up and five measured batches.
 
+### Peer identity lookups
+
+The syscall layer retains up to 32 read-only shared views of regular
+`by-pid` entries. With all views occupied, a first miss uses a positional
+read. A second miss for the same inode among the last 32 distinct misses
+admits a replacement. Cgroup base lookups share this policy with a limit
+of eight. The [identity format](../guest-init-contract.md) is unchanged.
+
+A standalone release probe cycled through 1, 4, 16 and 64 files for
+2,000 locked lookups. It used 16 stopped guest records, repeating the
+contents on distinct inodes for 64. Median process CPU was 16.40 vs
+12.13 ms, 16.19 vs 12.01 ms, 16.12 vs 12.19 ms and 16.14 vs 14.66 ms
+respectively. All eight alternating pairs improved at each size. The
+probe includes opening, locking, reading and parsing regular files.
+It excludes guest FD coordination, init links and concurrent writers.
+
 ### Binder sender credentials
 
 The driver shares the immutable credentials captured at open across

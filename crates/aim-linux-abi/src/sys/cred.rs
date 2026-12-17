@@ -143,7 +143,9 @@ impl Identity {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (key, value) = line.split_once('\t').ok_or(format!("bad line '{line}'"))?;
+            let (key, value) = line
+                .split_once('\t')
+                .ok_or_else(|| format!("bad line '{line}'"))?;
             match key {
                 "service" => id.service = value.into(),
                 "uid" => id.uid = [num(value)? as u32; 4],
@@ -411,22 +413,12 @@ impl<'a> Flock<'a> {
             }
         }
     }
-    fn new(f: &'a std::fs::File, op: i32) -> Flock<'a> {
-        use std::os::fd::AsRawFd as _;
-        // SAFETY: plain flock on an open file.
-        while unsafe { libc::flock(f.as_raw_fd(), op) } < 0 {
-            if crate::errno::last() != crate::errno::EINTR {
-                break;
-            }
-        }
-        Flock(f)
-    }
 }
 
 impl Drop for Flock<'_> {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd as _;
-        // SAFETY: as in `new`.
+        // SAFETY: the borrowed descriptor is still open.
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
@@ -509,7 +501,10 @@ fn rewrite(f: &aim_storage::private_fd::PrivateFile, len: &mut usize, text: Stri
     if text.len() < *len {
         text.resize(*len, b'\n');
     }
-    let _lock = Flock::new(f, libc::LOCK_EX);
+    let Ok(_lock) = Flock::checked(f, libc::LOCK_EX) else {
+        eprintln!("identity: failed to lock process entry for update");
+        return;
+    };
     if f.write_all_at(&text, 0).is_ok() {
         *len = text.len();
     }
@@ -517,19 +512,36 @@ fn rewrite(f: &aim_storage::private_fd::PrivateFile, len: &mut usize, text: Stri
 
 /// Process `pid`'s `by-pid` entry, read under a shared `flock` so that no
 /// rewrite in place is seen half done.
-fn read_entry(pid: i32) -> Option<String> {
+fn read_entry(pid: i32) -> Option<Identity> {
     read_entry_at(&BY_PID.get()?.join(pid.to_string()))
 }
 
-fn read_entry_at(path: &std::path::Path) -> Option<String> {
+fn read_entry_at(path: &std::path::Path) -> Option<Identity> {
+    use super::locked_views::LockedViews;
+    use std::os::unix::fs::OpenOptionsExt;
+    static VIEWS: LockedViews<(), Option<Identity>, 32> = LockedViews::new();
     use std::io::Read as _;
     // The locked file must not reach a fork child (`spawn::own_fds`).
     let _own = super::fork::spawn::own_fds();
-    let f = std::fs::File::open(path).ok()?;
-    let _lock = Flock::new(&f, libc::LOCK_SH);
+    // Init's bootstrap symlink points to a separate service file. Only
+    // regular process entries participate in the locked publication protocol.
+    let (f, mapped) = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => (std::fs::File::open(path).ok()?, false),
+        Err(_) => return None,
+    };
+    let _lock = Flock::checked(&f, libc::LOCK_SH).ok()?;
+    // SAFETY: writers replace the inode or rewrite under LOCK_EX.
+    if mapped && let Ok(id) = unsafe { VIEWS.read(&f, (), |text| Identity::parse(text).ok()) } {
+        return id;
+    }
     let mut text = String::new();
     (&f).read_to_string(&mut text).ok()?;
-    Some(text)
+    Identity::parse(&text).ok()
 }
 
 /// execve in place: the new program's credentials
@@ -726,7 +738,7 @@ pub(super) fn identity_of(pid: i32) -> Option<Identity> {
     if pid == unsafe { libc::getpid() } {
         return Some(current());
     }
-    read_entry(pid).and_then(|t| Identity::parse(&t).ok())
+    read_entry(pid)
 }
 
 /// The effective ids of host process `pid` from the process table. A pid
@@ -741,7 +753,7 @@ pub fn peer(pid: i32) -> PeerCred {
             gid: id.gid[1],
         });
     }
-    let id = read_entry(pid).and_then(|t| Identity::parse(&t).ok());
+    let id = read_entry(pid);
     let (uid, gid) = id.map_or((0, 0), |id| (id.uid[1], id.gid[1]));
     PeerCred { pid, uid, gid }
 }
@@ -1798,6 +1810,7 @@ mod tests {
         std::fs::write(&file, LOGD).unwrap();
         std::os::unix::fs::symlink(&file, dir.join("7")).unwrap();
         let mut id = Identity::parse(LOGD).unwrap();
+        assert_eq!(read_entry_at(&dir.join("7")).unwrap(), id);
         let (f, mut len) = open_entry(&dir, 7, &id).unwrap();
         assert!(std::fs::symlink_metadata(dir.join("7")).unwrap().is_file());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), LOGD);
@@ -1810,12 +1823,20 @@ mod tests {
         id.uid = [10060; 4];
         rewrite(&f, &mut len, id.to_text());
         assert_eq!(len, long);
-        let text = read_entry_at(&dir.join("7")).unwrap();
-        assert_eq!(Identity::parse(&text).unwrap(), id);
+        let path = dir.join("7");
+        assert_eq!(read_entry_at(&path).unwrap(), id);
+        id.uid = [10061; 4];
+        rewrite(&f, &mut len, id.to_text());
+        assert_eq!(read_entry_at(&path).unwrap(), id);
 
         // A process that has an entry of its own opens it again.
         let (_, again) = open_entry(&dir, 7, &Identity::default()).unwrap();
         assert_eq!(again, long);
+        id.uid = [10062; 4];
+        write_entry_checked(&dir, 7, &id).unwrap();
+        assert_eq!(read_entry_at(&path).unwrap(), id);
+        std::fs::remove_file(&path).unwrap();
+        assert!(read_entry_at(&path).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
