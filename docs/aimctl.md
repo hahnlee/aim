@@ -66,6 +66,12 @@ the display server and the shims' keeper get SIGTERM (ten seconds, then
 SIGKILL; an app-modal alert of the display server is ended first). The
 shims quit with the display server.
 
+Before final DATA cleanup, the keeper allows up to ten seconds within
+the remaining cleanup budget for registered processes to exit. It checks
+both PID and birth time and scans the registry again after waiting.
+Registration alone never authorizes a signal. A live worker at the
+deadline prevents detach and makes the cleanup receipt report failure.
+
 On a stop request the keeper first checks `sys.boot_completed` (one
 second). If set to 1, it asks PackageManager to flush user 0's pending
 package restrictions through `IPackageManager.flushPackageRestrictionsAsUser`

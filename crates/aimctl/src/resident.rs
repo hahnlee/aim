@@ -558,7 +558,7 @@ fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
         return Err("reaped guest birth still live".into());
     }
     let sweep = sweep_memfds(&state.inputs, deadline);
-    let workers = verify_registered_workers_ended(files);
+    let workers = verify_registered_workers_ended(files, deadline);
     let finish = match (workers, binding) {
         (Ok(()), Some(Ok(binding))) => binding.finish(files, birth, deadline),
         (Ok(()), Some(Err(error))) | (Err(error), _) => Err(error),
@@ -619,7 +619,7 @@ pub fn stop(files: &Files) -> Result<ExitCode, String> {
         ));
     }
     verify_data_detached(files)?;
-    verify_registered_workers_ended(files)?;
+    verify_registered_workers_ended(files, Instant::now())?;
     println!("stopped");
     Ok(ExitCode::SUCCESS)
 }
@@ -636,20 +636,32 @@ fn verify_data_detached(files: &Files) -> Result<(), String> {
 
 // Namespace records are a final observation, never authority to kill a PID.
 // They catch live workers that reparented before the ancestor snapshot.
-fn verify_registered_workers_ended(files: &Files) -> Result<(), String> {
+fn verify_registered_workers_ended(files: &Files, deadline: Instant) -> Result<(), String> {
     let table = files.by_pid();
-    for recorded in aim_storage::process_namespace::mount_registrations(&table)
-        .map_err(|error| format!("worker registry: {error}"))?
-    {
-        let pid = recorded.host_pid;
-        if same_birth(recorded)? {
-            return Err(format!(
-                "registered worker still live: {}:{}:{}; not signalled without owned ancestry",
-                pid, recorded.start_seconds, recorded.start_microseconds
-            ));
+    // Leave time for normal detach within the same cleanup deadline.
+    let limit = deadline.min(Instant::now() + CHILD_PATIENCE);
+    loop {
+        let mut waited = false;
+        for recorded in aim_storage::process_namespace::mount_registrations(&table)
+            .map_err(|error| format!("worker registry: {error}"))?
+        {
+            while same_birth(recorded)? {
+                let left = limit.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!(
+                        "registered worker still live: {}:{}:{}; not signalled without owned ancestry",
+                        recorded.host_pid, recorded.start_seconds, recorded.start_microseconds
+                    ));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+                waited = true;
+            }
+        }
+        // A worker could have registered another child while we waited.
+        if !waited {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn process_info(pid: i32) -> Result<Option<libc::proc_bsdinfo>, String> {
@@ -1147,6 +1159,37 @@ mod tests {
         let _ = fs::remove_file(&lock);
         assert_eq!(result, Ok(true));
         assert_eq!(peer_live, Ok(true));
+    }
+
+    #[test]
+    fn registered_worker_can_exit_naturally_but_is_never_signalled() {
+        let root =
+            std::env::temp_dir().join(format!("aimctl-worker-{}-{}", std::process::id(), now()));
+        fs::create_dir(&root).unwrap();
+        let files = Files::of(&root.join("data")).unwrap();
+        fs::create_dir_all(files.by_pid()).unwrap();
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let birth = ProcessIdentity::running(child.id() as i32).unwrap();
+        aim_storage::process_namespace::register_mount_namespace(&files.by_pid(), birth, "test")
+            .unwrap();
+        let err =
+            verify_registered_workers_ended(&files, Instant::now() + Duration::from_millis(25))
+                .unwrap_err();
+        assert!(err.contains("registered worker still live"));
+        assert!(child.try_wait().unwrap().is_none());
+        let reaper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(child.stdin.take());
+            child.wait().unwrap()
+        });
+        let result =
+            verify_registered_workers_ended(&files, Instant::now() + Duration::from_secs(3));
+        assert!(reaper.join().unwrap().success());
+        result.unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

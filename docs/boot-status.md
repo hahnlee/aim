@@ -9,13 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.662 s** from guest-init (1.653–1.706 s). Zygote started at 498 ms.
-Guest-init CPU through 3.45 s was 1.550 s, excluding children.
-Concurrent image cache reads reduced median per-thread stat time on
-framework-res.apk from 3.25 to 2.69 µs with four threads. Open time
-was similar. In six alternating pairs boot measured 1.651 vs 1.646 s.
-DATA attachment varied by more than that difference, so the boot
-effect is uncertain. The app run detached normally.
+**1.663 s** from guest-init (1.647–1.680 s). Zygote started at 500 ms.
+Guest-init CPU through 3.45 s was 1.595 s, excluding children.
+Delaying BPF until after mirror setup left APEX-to-Zygote time
+unchanged (172.2 vs 172.6 ms) and reduced the BPF exit margin before
+the network barrier from 22 to 14 ms. The original order remains.
+With [bounded worker checks](https://github.com/hahnlee/aim/issues/3267),
+all eight runs including warm-up and app validation detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
