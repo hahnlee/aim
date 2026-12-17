@@ -7,15 +7,15 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-With the shared task-ID mapping reused, six serial restarts after
-warm-up carried each stopped DATA image into the next boot. The original
-SystemServer set `sys.boot_completed=1` at a median **1.781 s** from
-guest-init (1.763–1.826 s). Zygote started at 607 ms. Guest-init CPU
-through 3.45 s was 1.482 s, excluding its children.
+After warm-up, six serial restarts carried each stopped DATA image
+into the next boot. The original SystemServer set `sys.boot_completed=1`
+at a median **1.777 s** from guest-init (1.758–1.898 s). Zygote started
+at 601 ms. Guest-init CPU through 3.45 s was 1.458 s, excluding children.
 
-In ten alternating host pairs of 2,000 TID reservations and releases
-each, median time per cycle fell from 41.4 to 38.0 µs against 8edc35b5e.
-The concurrent startup workload measured 223 vs 222 ms in six pairs.
+Binder proxy discovery skips regular files before duplicating descriptors.
+In two diagnostic restarts the median time from Binder reconnect through
+verity setup across Zygote children fell from 749 and 712 µs on 7aa06f250
+to 659 and 660 µs. These samples include launches after boot completion.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

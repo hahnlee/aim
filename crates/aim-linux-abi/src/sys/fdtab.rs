@@ -1369,6 +1369,21 @@ fn refresh_visible_capability_snapshot(
 ) -> Result<(), i32> {
     use std::os::fd::AsRawFd;
     for fd in fds {
+        // Proxy files are socket endpoints. Avoid duplicating regular
+        // files just to rule them out. A socket still needs a stable pin
+        // and endpoint comparison before publishing its capability.
+        {
+            let _guard = lifecycle();
+            if !visible(fd) {
+                continue;
+            }
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut stat) } == 0
+                && stat.st_mode & libc::S_IFMT == libc::S_IFREG
+            {
+                continue;
+            }
+        }
         let mut held = match pin_guest(fd) {
             Ok(held) => held,
             Err(crate::errno::EBADF) => continue,
@@ -2602,6 +2617,35 @@ mod tests {
         assert_eq!(checkpoint(), before + 1);
         on_close(fd);
         withdraw_guest(fd).unwrap();
+    }
+
+    #[test]
+    fn capability_refresh_skips_regular_files_but_checks_sockets() {
+        if isolated_kernel_test(
+            "sys::fdtab::tests::capability_refresh_skips_regular_files_but_checks_sockets",
+        ) {
+            return;
+        }
+        use std::os::fd::IntoRawFd;
+        let (_guard, root) = crate::vfs::test_view();
+        let file = std::fs::File::create(root.join("ordinary"))
+            .unwrap()
+            .into_raw_fd();
+        let socket = std::os::unix::net::UnixDatagram::unbound()
+            .unwrap()
+            .into_raw_fd();
+        publish_guest(file).unwrap();
+        publish_guest(socket).unwrap();
+        let mut checked = 0;
+        refresh_visible_capability_snapshot(vec![file, socket], |held| {
+            assert!(aim_binder_host::proxy_file::same_endpoint(held, socket).unwrap());
+            checked += 1;
+            Ok(0)
+        })
+        .unwrap();
+        assert_eq!(checked, 1);
+        close_owned_guest(socket, true).unwrap();
+        close_owned_guest(file, true).unwrap();
     }
 
     #[test]
