@@ -2637,15 +2637,17 @@ pub(crate) fn fork_mounts_text(private: bool) -> Result<String, Errno> {
     ))
 }
 pub(crate) fn publish_fork_mounts(pid: i32, text: &str) -> Result<(), Errno> {
+    let id = text
+        .lines()
+        .find_map(|line| line.strip_prefix("namespace-owner\t"));
+    publish_fork_namespace(pid, id)
+}
+
+pub(crate) fn publish_fork_namespace(pid: i32, id: Option<&str>) -> Result<(), Errno> {
     let Some(table) = crate::sys::cred::by_pid_dir() else {
         return Ok(());
     };
-    let Some(id) = text
-        .lines()
-        .find_map(|line| line.strip_prefix("namespace-owner\t"))
-    else {
-        return Err(errno::ENODEV);
-    };
+    let id = id.ok_or(errno::ENODEV)?;
     let process =
         aim_storage::process_namespace::ProcessIdentity::running(pid).map_err(namespace_error)?;
     aim_storage::process_namespace::register_mount_namespace(table, process, id)

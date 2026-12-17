@@ -180,7 +180,17 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         peers,
         network,
     } = prepared;
-    let mounts = crate::vfs::fork_mounts_text(setup.new_mount_namespace)?;
+    // Ordinary fork inherits the live mount table. Only CLONE_NEWNS
+    // needs a serialized view for the child to install.
+    let mounts = setup
+        .new_mount_namespace
+        .then(|| crate::vfs::fork_mounts_text(true))
+        .transpose()?;
+    let inherited = if mounts.is_none() {
+        crate::vfs::mount_namespace_id()
+    } else {
+        None
+    };
     let mut w = state::Writer::default();
     procfs::fork_save(&mut w);
     w.i32(cred::thread_nice(thread::gettid() as i32));
@@ -297,7 +307,14 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         posix_locks::reset_fork();
         let result = agents.reset_child().and_then(|_| {
             restore(
-                ctx, setup, &mut child, &queues, &blob, &mounts, old, network,
+                ctx,
+                setup,
+                &mut child,
+                &queues,
+                &blob,
+                mounts.as_deref(),
+                old,
+                network,
             )
         });
         if let Err(e) = result {
@@ -325,7 +342,11 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         return Err(error);
     }
     let publish = || -> Result<(), i32> {
-        crate::vfs::publish_fork_mounts(pid, &mounts)?;
+        if let Some(text) = &mounts {
+            crate::vfs::publish_fork_mounts(pid, text)?;
+        } else {
+            crate::vfs::publish_fork_namespace(pid, inherited.as_deref())?;
+        }
         cred::note_child(pid)?;
         pty_owner::inherit_child(pid)?;
         parent.write_all(&[1]).map_err(io)?;
@@ -363,7 +384,7 @@ fn restore(
     child: &mut UnixStream,
     queues: &[(i32, bool, i32)],
     blob: &[u8],
-    mounts: &str,
+    mounts: Option<&str>,
     old: libc::sigset_t,
     network: uplink::Paused,
 ) -> Result<(), i32> {
@@ -407,7 +428,7 @@ fn restore(
             spawn::restore_descriptor_flags(fd, flags, status)?;
         }
     }
-    if setup.new_mount_namespace {
+    if let Some(mounts) = mounts {
         // Use the same cloned owner the parent published for admission.
         crate::vfs::load_own_mounts(mounts)?;
     }
