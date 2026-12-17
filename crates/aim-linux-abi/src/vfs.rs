@@ -1139,6 +1139,7 @@ struct Table {
     visible: OnceLock<Vec<bool>>,
     has_fuse: OnceLock<bool>,
     by_prefix: OnceLock<[Vec<usize>; 64]>,
+    attr_roots: OnceLock<Vec<usize>>,
     generation: u64,
 }
 impl MountTable {
@@ -1148,6 +1149,7 @@ impl MountTable {
             visible: OnceLock::new(),
             has_fuse: OnceLock::new(),
             by_prefix: OnceLock::new(),
+            attr_roots: OnceLock::new(),
             generation: 0,
         }))
     }
@@ -1165,6 +1167,7 @@ impl Table {
         self.visible = OnceLock::new();
         self.has_fuse = OnceLock::new();
         self.by_prefix = OnceLock::new();
+        self.attr_roots = OnceLock::new();
         self.generation += 1;
     }
 }
@@ -2223,11 +2226,20 @@ pub fn attr_key(guest: &str) -> String {
     let (host, _) = lookup(guest);
     let v = vfs();
     let mounts = v.mounts.read();
-    let area = mounts
-        .iter()
-        .filter(|m| !m.own)
-        .filter_map(|m| Some((m, strip_host_prefix(&host, &m.host)?)))
-        .min_by_key(|(m, _)| (m.host.as_os_str().len(), m.guest.len()));
+    // Prefer the shortest host root, then the shortest guest alias.
+    // Stable ordering keeps the original table's tie break.
+    let roots = mounts.0.attr_roots.get_or_init(|| {
+        let mut roots: Vec<_> = (0..mounts.len()).filter(|&i| !mounts[i].own).collect();
+        roots.sort_by_key(|&i| {
+            let m = &mounts[i];
+            (m.host.as_os_str().len(), m.guest.len())
+        });
+        roots
+    });
+    let area = roots.iter().find_map(|&i| {
+        let m = &mounts[i];
+        Some((m, strip_host_prefix(&host, &m.host)?))
+    });
     if let Some((m, rest)) = area {
         return if rest.as_os_str().is_empty() {
             m.guest.clone()

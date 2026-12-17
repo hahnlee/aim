@@ -9,14 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.664 s** from guest-init (1.644–1.677 s), vs 1.659 s in the previous
-six runs. Setting up DATA mirrors during system aconfigd reduced the
-remaining wait from 16.3 to 8.8 ms. Mount completion to Zygote fell
-from 287 to 276 ms, while DATA attachment rose from 210 to 220 ms.
-Guest-init CPU through 3.45 s was 1.601 vs 1.585 s, excluding children.
-All seven binds matched their sources by device and inode. One app run
-[failed to detach](https://github.com/hahnlee/aim/issues/3267). The next
-start recovered the volume and stopped cleanly after the same app checks.
+**1.655 s** from guest-init (1.649–1.660 s). Zygote started at 494 ms.
+Guest-init CPU through 3.45 s was 1.565 s, excluding children.
+Ordering attribute roots once per mount table reduced the median for
+100,000 prefix searches on the captured map from 22.4 to 9.5 ms.
+In six alternating pairs boot fell from 1.664 to 1.643 s, while
+guest-init CPU rose from 1.566 to 1.580 s. All seven mirror binds
+matched their source inodes and the app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
