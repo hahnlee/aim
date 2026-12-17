@@ -635,13 +635,12 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
             r.usage.merge(&n.usage);
         }
         let prot = r.prot;
-        let perms = format!(
-            "{}{}{}{}",
+        let perms = [
             if prot & 1 != 0 { 'r' } else { '-' },
             if prot & 2 != 0 { 'w' } else { '-' },
             if prot & 4 != 0 { 'x' } else { '-' },
-            if r.shared { 's' } else { 'p' }
-        );
+            if r.shared { 's' } else { 'p' },
+        ];
         let (mut offset, mut dev, mut ino, mut name) = (0u64, 0u64, 0u64, String::new());
         // A host file outside the guest's view (linux-run, dyld, host
         // libraries, the process record) reads as anonymous memory: its
@@ -678,13 +677,18 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
             shmem = true;
         }
         let line = |r: &vmmap::Region, name: &str| {
-            let mut line = format!(
-                "{:08x}-{:08x} {perms} {offset:08x} {:02x}:{:02x} {ino}",
+            use std::fmt::Write;
+            let mut line = String::with_capacity(80 + name.len());
+            let [read, write, exec, sharing] = perms;
+            write!(
+                line,
+                "{:08x}-{:08x} {read}{write}{exec}{sharing} {offset:08x} {:02x}:{:02x} {ino}",
                 r.start,
                 r.end,
                 (dev >> 24) & 0xff,
                 dev & 0xff_ffff
-            );
+            )
+            .unwrap();
             if !name.is_empty() {
                 push_name(&mut line, name);
             }
@@ -738,7 +742,10 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
 
 /// A mapping's name after its `maps` line, from column 73 on.
 pub(super) fn push_name(line: &mut String, name: &str) {
-    line.push_str(&" ".repeat(73usize.saturating_sub(line.len()).max(1)));
+    line.extend(std::iter::repeat_n(
+        ' ',
+        73usize.saturating_sub(line.len()).max(1),
+    ));
     line.push_str(name);
 }
 

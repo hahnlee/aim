@@ -7,12 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six serial repeat boots per image (7a1bc029f first, separate stopped
-seeds) measured 1.826 → 1.831 s from guest-init to SystemServer setting
-`sys.boot_completed=1`. Running `art_boot` alongside classpath generation
-moved median odsign start after DATA mount from 228 to 219 ms and Zygote
-start from 612 to 602 ms. Full boot showed no clear improvement. Both
-oneshots exited successfully before odsign on every run.
+In six alternating pairs against b3e2be3af, SystemServer set
+`sys.boot_completed=1` at a median 1.832 vs 1.864 s from guest-init.
+Five pairs were faster, but Zygote already started 19 ms earlier.
+Guest-init CPU through 3.45 s rose from 1.408 to 1.453 s.
+In a separate guest with 1,024 file mappings, formatting directly into
+the output reduced median CPU for reading maps from 1.987 to 1.806 ms
+and smaps from 5.770 to 5.531 ms (all eight pairs faster).
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

@@ -318,8 +318,12 @@ fn put(out: &mut String, label: &str, bytes: u64) {
         out.push_str(&"                       0 kB\n"[label.len()..]);
         return;
     }
-    let pad = (label.len() + 1).max(16);
-    let _ = writeln!(out, "{label:<pad$}{:>w$} kB", bytes >> 10, w = 24 - pad);
+    let kb = bytes >> 10;
+    let width = (kb.ilog10() + 1) as usize;
+    let pad = (label.len() + 1).max(16).max(24 - width);
+    out.push_str(label);
+    out.push_str(&"                        "[label.len()..pad]);
+    let _ = writeln!(out, "{kb} kB");
 }
 
 /// `__show_smap`: the sizes after a mapping's (or the rollup's) header.
@@ -544,7 +548,7 @@ mod tests {
     fn zero_kilobytes_keep_the_same_columns_as_larger_counts() {
         let mut text = String::new();
         for label in ["Pss:", "Pss_Shmem:", "Private_Hugetlb:"] {
-            for bytes in [0, 1023, 1024, 123456789 << 10] {
+            for bytes in [0, 1023, 1024, 123456789 << 10, u64::MAX] {
                 let pad = (label.len() + 1).max(16);
                 let expected = format!("{label:<pad$}{:>w$} kB\n", bytes >> 10, w = 24 - pad);
                 text.clear();
