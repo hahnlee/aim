@@ -211,8 +211,10 @@ of the path links as `translated/paths-v1.bin` by atomic rename. On a
 read-only volume, processes share its pages through Darwin `MAP_SHARED`.
 The header identifies the paths directory. Each lookup checks the file's
 inode, size and modification time against the stored link target.
-Older images, writable volumes, stale snapshots and missing entries
-use the individual links.
+Older images and writable volumes use individual links. On a mapped
+snapshot miss, the runtime opens the original first. A complete non-ELF
+header rules out translation. A possible AArch64 ELF or an inconclusive
+read still checks the individual links and user cache in order.
 
 For a file under its root `R`, linux-run looks in the image's cache
 `R/../translated` first, then in the user cache (`--cache`, default

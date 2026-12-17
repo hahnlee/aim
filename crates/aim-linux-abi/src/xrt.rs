@@ -127,12 +127,16 @@ fn is_elf_fd(fd: i32) -> Option<bool> {
 fn decide(host: &Path, st: &FileStat) -> Option<FileState> {
     let r = rt();
     let e = r.caches.iter().find_map(|c| c.lookup(host, st))?;
-    Some(match e.kind {
-        _ if e.ctr_el0 != r.ctr_el0 => FileState::Uncached(None),
+    Some(entry_state(e))
+}
+
+fn entry_state(e: cache::Entry) -> FileState {
+    match e.kind {
+        _ if e.ctr_el0 != rt().ctr_el0 => FileState::Uncached(None),
         EntryKind::Translated(p) => FileState::HasTranslation(p),
         EntryKind::Identity => FileState::Identity,
         EntryKind::Unsupported(_) => FileState::Uncached(None),
-    })
+    }
 }
 
 /// Open the published translated file `path` of the original at guest path
@@ -199,7 +203,8 @@ pub(crate) fn open_translated(
     let s = match state(&st) {
         Some(s) => s,
         None => {
-            let s = decide(Path::new(std::ffi::OsStr::from_bytes(host.to_bytes())), &st)?;
+            let path = Path::new(std::ffi::OsStr::from_bytes(host.to_bytes()));
+            let s = entry_state(Cache::lookup_before_open(&rt().caches, path, &st)?);
             set_state(st, s.clone());
             s
         }

@@ -220,5 +220,27 @@ mod tests {
         let st = FileStat::of_path(&path).unwrap();
         let hit = Cache::parse_index(target, &st.image_tag()).unwrap();
         assert_eq!(Some(hit), Cache::image(&root).read_index(&path, &st));
+        let dir = std::env::temp_dir().join(format!("aim-index-miss-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let caches = [cache, Cache::new(dir.clone())];
+        let fast = Cache::lookup_before_open(&caches, &path, &st).unwrap();
+        assert_eq!(fast.key, caches[0].lookup(&path, &st).unwrap().key);
+
+        // A stale image tag must leave the normal lookup available to
+        // the descriptor path when the header identifies an ELF.
+        let changed = FileStat {
+            size: st.size + 1,
+            ..st
+        };
+        caches[1]
+            .record_index(&path, &changed, &"ab".repeat(32), "identity", Some(1))
+            .unwrap();
+        assert!(Cache::lookup_before_open(&caches, &path, &changed).is_none());
+        let fallback = caches
+            .iter()
+            .find_map(|c| c.lookup(&path, &changed))
+            .unwrap();
+        assert_eq!(fallback.kind, super::super::EntryKind::Identity);
+        super::super::remove_tree(&dir).unwrap();
     }
 }
