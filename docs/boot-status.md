@@ -7,12 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-[Peer credential lookups](boot-status/files.md#peer-identity-lookups)
-used less CPU in standalone tests before the removal of identity publication
-flushes. Eight alternating pairs against
-f436d60ea measured 1.892 vs 1.886 s to boot and 1.600 vs 1.580 s of
-guest-init CPU through 3.45 s. Both improved in five pairs. DATA attachment
-also fell by 6 ms, so the boot difference is inconclusive.
+[Shared process credentials](boot-status/files.md#peer-identity-lookups)
+replaced per-PID credential files. Six alternating repeat pairs against
+b1c0a50c0 reached boot completion in 1.871 vs 1.857 s (six faster).
+Guest-init CPU through 3.45 s was 1.601 vs 1.586 s (four lower).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

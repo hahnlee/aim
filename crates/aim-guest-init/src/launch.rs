@@ -483,7 +483,9 @@ impl HostLauncher {
             }
         }
         let by_pid = self.layout.identity_dir().join("by-pid");
-        let _ = fs::remove_file(by_pid.join(pid.to_string()));
+        if let Err(e) = aim_storage::process_identity::forget(&by_pid, pid as i32) {
+            eprintln!("identity retirement: {e}");
+        }
         let _ = fs::remove_file(by_pid.join(format!("{pid}.proc")));
     }
 
@@ -759,7 +761,7 @@ impl Launcher for HostLauncher {
                     self.retire_mount_namespace(pid).map_err(|error| {
                         format!("{failure}; native mount namespace cleanup: {error}")
                     })?;
-                    match fs::remove_file(by_pid.join(pid.to_string())) {
+                    match aim_storage::process_identity::forget(&by_pid, pid as i32) {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => {

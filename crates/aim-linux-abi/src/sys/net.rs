@@ -12,7 +12,7 @@
 //!   program) is delivered unchanged.
 //! - **Credentials:** SCM_CREDENTIALS (with SO_PASSCRED) and SO_PEERCRED
 //!   report guest identities: the sender's own for framed messages, the
-//!   peer pid's `<runtime>/identity/by-pid/<pid>` for stream peers
+//!   peer's shared process identity for stream peers
 //!   (`docs/guest-init-contract.md` section 4).
 //! - **Names:** filesystem paths go through the path map. Host paths can
 //!   exceed Darwin's 104-byte `sun_path`, so bind/connect use the short name

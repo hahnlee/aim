@@ -326,7 +326,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
     }
     let publish = || -> Result<(), i32> {
         crate::vfs::publish_fork_mounts(pid, &mounts)?;
-        cred::note_child(pid);
+        cred::note_child(pid)?;
         pty_owner::inherit_child(pid)?;
         parent.write_all(&[1]).map_err(io)?;
         let mut ack = [0; 4];

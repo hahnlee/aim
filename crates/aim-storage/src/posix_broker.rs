@@ -32,35 +32,11 @@ pub fn read_credentials(
     table: &std::path::Path,
     actor: ProcessIdentity,
 ) -> io::Result<Credentials> {
-    use std::{
-        io::Read,
-        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    };
     let namespace = crate::process_namespace::mount_namespace_of(table, actor)?;
-    let mut record = crate::private_fd::PrivateFile::allocate(|| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(table.join(actor.host_pid.to_string()))
-    })?;
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(record.as_raw_fd(), &mut stat) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(error(libc::EPROTO));
-    }
-    loop {
-        if unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_SH) } == 0 {
-            break;
-        }
-        let failure = io::Error::last_os_error();
-        if failure.kind() != io::ErrorKind::Interrupted {
-            return Err(failure);
-        }
-    }
-    let mut text = String::new();
-    record.by_ref().take(65537).read_to_string(&mut text)?;
+    let text = match crate::process_identity::lookup(table, actor.host_pid)? {
+        Some(text) => text,
+        None => read_regular(table, actor)?,
+    };
     if text.len() > 65536 {
         return Err(error(libc::EPROTO));
     }
@@ -109,6 +85,34 @@ pub fn read_credentials(
         effective_uid: euid.unwrap_or(uid),
         effective_capabilities,
     })
+}
+fn read_regular(table: &std::path::Path, actor: ProcessIdentity) -> io::Result<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let mut record = crate::private_fd::PrivateFile::allocate(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(table.join(actor.host_pid.to_string()))
+    })?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(record.as_raw_fd(), &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(error(libc::EPROTO));
+    }
+    loop {
+        if unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_SH) } == 0 {
+            break;
+        }
+        let failure = io::Error::last_os_error();
+        if failure.kind() != io::ErrorKind::Interrupted {
+            return Err(failure);
+        }
+    }
+    let mut text = String::new();
+    record.by_ref().take(65537).read_to_string(&mut text)?;
+    Ok(text)
 }
 fn key(p: ProcessIdentity) -> Key {
     (p.host_pid, p.start_seconds, p.start_microseconds)

@@ -104,8 +104,7 @@ impl Identity {
         out
     }
 
-    /// A process's `by-pid` entry, read under a shared `flock`: the
-    /// process rewrites it in place under an exclusive one.
+    /// A shared process identity or init's bootstrap service link.
     pub fn read_entry(path: &std::path::Path) -> Option<Self> {
         aim_storage::process_identity::with_entry(path, |text| Self::parse_file_text(text).ok())
             .ok()?

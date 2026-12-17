@@ -10,13 +10,8 @@
 //! `capset` and the capability prctls change it under the kernel's rules
 //! (`kernel/sys.c`, `security/commoncap.c`); the file itself never changes.
 //!
-//! - fork: the child inherits the state (memory is copied) and writes it to
-//!   `by-pid/<pid>` next to the identity file, the process table peers read
-//!   for `SO_PEERCRED` ([`peer`]). The process keeps its entry open and
-//!   every later change rewrites it in place under an exclusive `flock`,
-//!   which readers take shared ([`read_entry`]): a change costs a few
-//!   microseconds, where replacing the file costs a create and a rename.
-//!   The entry is removed when the process exits or is reaped.
+//! - fork: the parent publishes the child's inherited credentials before
+//!   releasing it. Peers read the boot table keyed by PID and start time.
 //! - exec: the state after the exec capability transform travels on
 //!   `linux-run`'s command line (`--identity-text`).
 
@@ -353,196 +348,30 @@ fn publish(id: &Identity) {
     }
 }
 
-/// This process's `by-pid` entry, open for writing in place, and the
-/// length written so far (a shorter text is padded to it with empty
-/// lines, which readers skip).
-static ENTRY: Mutex<Option<(aim_storage::private_fd::PrivateFile, usize)>> = Mutex::new(None);
-
-/// Write `id` as the `by-pid` entry of `pid`, replacing (never modifying)
-/// what is there. Returns the new file, open for writing.
-fn write_entry(
-    dir: &std::path::Path,
-    pid: i32,
-    id: &Identity,
-) -> Option<aim_storage::private_fd::PrivateFile> {
-    write_entry_checked(dir, pid, id).ok()
-}
-fn write_entry_checked(
-    dir: &std::path::Path,
-    pid: i32,
-    id: &Identity,
-) -> std::io::Result<aim_storage::private_fd::PrivateFile> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let tmp = dir.join(format!(".{pid}.tmp"));
-    let mut f = aim_storage::private_fd::PrivateFile::allocate(|| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp)
-    })?;
-    let result = (|| {
-        f.write_all(id.to_text().as_bytes())?;
-        // The table lives for one boot. Rename publishes the complete
-        // entry to peers without requiring crash durability.
-        std::fs::rename(&tmp, dir.join(pid.to_string()))
-    })();
-    if let Err(error) = result {
-        if let Err(cleanup) = std::fs::remove_file(&tmp) {
-            eprintln!("identity publication cleanup: {cleanup}");
-        }
-        return Err(error);
-    }
-    Ok(f)
-}
-
-/// An exclusive or shared `flock` on `f` for the life of the guard.
-struct Flock<'a>(&'a std::fs::File);
-
-impl<'a> Flock<'a> {
-    fn checked(f: &'a std::fs::File, op: i32) -> std::io::Result<Self> {
-        use std::os::fd::AsRawFd;
-        loop {
-            if unsafe { libc::flock(f.as_raw_fd(), op) } == 0 {
-                return Ok(Self(f));
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-}
-
-impl Drop for Flock<'_> {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd as _;
-        // SAFETY: the borrowed descriptor is still open.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-/// This process's entry, opened for writing in place: the one its parent
-/// wrote before the fork handed it its state, or one it had before an
-/// exec; a new one when there is none, or only guest-init's link to the
-/// identity file (which never changes).
-fn open_entry(
-    dir: &std::path::Path,
-    pid: i32,
-    id: &Identity,
-) -> Option<(aim_storage::private_fd::PrivateFile, usize)> {
-    open_entry_checked(dir, pid, id).ok()
-}
-fn open_entry_checked(
-    dir: &std::path::Path,
-    pid: i32,
-    id: &Identity,
-) -> std::io::Result<(aim_storage::private_fd::PrivateFile, usize)> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let f = match aim_storage::private_fd::PrivateFile::allocate(|| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dir.join(pid.to_string()))
-    }) {
-        Ok(file) => file,
-        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT) | Some(libc::ELOOP)) => {
-            write_entry_checked(dir, pid, id)?
-        }
-        Err(error) => return Err(error),
-    };
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(f.as_raw_fd(), &mut stat) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_size < 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
-    }
-    Ok((f, stat.st_size as usize))
-}
-
+use aim_storage::process_identity;
 pub(super) fn reopen_fork_entry(nice: i32) -> Result<(), i32> {
     let dir = BY_PID.get().ok_or(crate::errno::ENOENT)?;
-    // SAFETY: the parent published this process's own entry.
-    let file = open_entry_checked(dir, unsafe { libc::getpid() }, &current())
+    process_identity::publish(dir, unsafe { libc::getpid() }, &current().to_text())
         .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
-    *ENTRY.lock().unwrap() = Some(file);
     // The caller becomes the only thread and its nice becomes the leader's.
     THREAD_NICE.lock().unwrap().clear();
     with(|id| id.priority = nice);
     Ok(())
 }
 
-/// Publish `id` as this process's `by-pid` entry, in place.
 fn write_own_entry(id: &Identity) {
-    let Some(dir) = BY_PID.get() else { return };
-    // SAFETY: trivial.
-    let pid = unsafe { libc::getpid() };
-    let mut g = ENTRY.lock().unwrap();
-    if g.is_none() {
-        *g = open_entry(dir, pid, id);
-    }
-    if let Some((f, len)) = g.as_mut() {
-        rewrite(f, len, id.to_text());
-    }
-}
-
-/// Rewrite the entry `f`, `len` bytes long, with `text` in place.
-fn rewrite(f: &aim_storage::private_fd::PrivateFile, len: &mut usize, text: String) {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let borrowed =
-        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(f.as_raw_fd()) });
-    let f = &*borrowed;
-    use std::os::unix::fs::FileExt as _;
-    let mut text = text.into_bytes();
-    if text.len() < *len {
-        text.resize(*len, b'\n');
-    }
-    let Ok(_lock) = Flock::checked(f, libc::LOCK_EX) else {
-        eprintln!("identity: failed to lock process entry for update");
-        return;
-    };
-    if f.write_all_at(&text, 0).is_ok() {
-        *len = text.len();
-    }
-}
-
-/// Process `pid`'s `by-pid` entry, read under a shared `flock` so that no
-/// rewrite in place is seen half done.
-fn read_entry(pid: i32) -> Option<Identity> {
-    read_entry_at(&BY_PID.get()?.join(pid.to_string()))
-}
-
-fn read_entry_at(path: &std::path::Path) -> Option<Identity> {
-    use super::locked_views::LockedViews;
-    use std::os::unix::fs::OpenOptionsExt;
-    static VIEWS: LockedViews<(), Option<Identity>, 32> = LockedViews::new();
-    use std::io::Read as _;
-    // The locked file must not reach a fork child (`spawn::own_fds`).
-    let _own = super::fork::spawn::own_fds();
-    // Init's bootstrap symlink points to a separate service file. Only
-    // regular process entries participate in the locked publication protocol.
-    let (f, mapped) = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+    if let Some(dir) = BY_PID.get()
+        && let Err(e) = process_identity::publish(dir, unsafe { libc::getpid() }, &id.to_text())
     {
-        Ok(f) => (f, true),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => (std::fs::File::open(path).ok()?, false),
-        Err(_) => return None,
-    };
-    let _lock = Flock::checked(&f, libc::LOCK_SH).ok()?;
-    // SAFETY: writers replace the inode or rewrite under LOCK_EX.
-    if mapped && let Ok(id) = unsafe { VIEWS.read(&f, (), |text| Identity::parse(text).ok()) } {
-        return id;
+        eprintln!("identity publication: {e}");
     }
-    let mut text = String::new();
-    (&f).read_to_string(&mut text).ok()?;
-    Identity::parse(&text).ok()
+}
+fn read_entry(pid: i32) -> Option<Identity> {
+    let dir = BY_PID.get()?;
+    process_identity::with_entry(&dir.join(pid.to_string()), |text| {
+        Identity::parse(text).ok()
+    })
+    .ok()?
 }
 
 /// execve in place: the new program's credentials
@@ -579,10 +408,7 @@ pub(crate) fn publish_current_for_owner(
 ) -> Result<PathBuf, crate::errno::Errno> {
     use std::{
         io,
-        os::{
-            fd::{AsRawFd, FromRawFd},
-            unix::fs::{DirBuilderExt, MetadataExt},
-        },
+        os::unix::fs::{DirBuilderExt, MetadataExt},
     };
     let io =
         |error: io::Error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO));
@@ -614,21 +440,7 @@ pub(crate) fn publish_current_for_owner(
         .map_err(io)?;
     let identity = current();
     let text = identity.to_text();
-    let (file, mut length) = open_entry_checked(table, process.host_pid, &identity).map_err(io)?;
-    let borrowed =
-        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(file.as_raw_fd()) });
-    let lock = Flock::checked(&borrowed, libc::LOCK_EX).map_err(io)?;
-    use std::os::unix::fs::FileExt;
-    let mut bytes = text.into_bytes();
-    if bytes.len() < length {
-        bytes.resize(length, b'\n');
-    }
-    borrowed.write_all_at(&bytes, 0).map_err(io)?;
-    // Unlock publishes the update to readers in this boot.
-    length = bytes.len();
-    drop(lock);
-    let previous = ENTRY.lock().unwrap().replace((file, length));
-    drop(previous);
+    process_identity::publish(table, process.host_pid, &text).map_err(io)?;
     let actual = aim_storage::posix_broker::read_credentials(table, process).map_err(io)?;
     if actual.effective_uid != identity.uid[1] || actual.effective_capabilities != identity.cap_eff
     {
@@ -680,8 +492,7 @@ pub fn capable(cap: u32) -> bool {
 }
 
 /// Fork: the identity, the process table and the forking thread's nice
-/// value (the child's main thread has it). The open entry is not
-/// inherited: the child opens its own.
+/// value (the child's main thread has it).
 pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
     w.str(&current().to_text());
     w.opt(BY_PID.get(), |w, d| w.path(d));
@@ -707,17 +518,21 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
 /// In the parent of a fork: the child's entry, before the child takes its
 /// state, so the pid is in the process table as soon as anyone can know
 /// it. The child keeps it and writes it again when it starts.
-pub(super) fn note_child(pid: i32) {
+pub(super) fn note_child(pid: i32) -> Result<(), i32> {
     if let Some(dir) = BY_PID.get() {
-        write_entry(dir, pid, &current());
+        process_identity::publish(dir, pid, &current().to_text())
+            .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
     }
+    Ok(())
 }
 
 /// The process `pid` is gone (exited or reaped): drop its entry and
 /// record.
 pub(super) fn forget(pid: i32) {
     if let Some(dir) = BY_PID.get() {
-        let _ = std::fs::remove_file(dir.join(pid.to_string()));
+        if let Err(e) = process_identity::forget(dir, pid) {
+            eprintln!("identity retirement: {e}");
+        }
     }
     super::procrec::forget(pid);
 }
@@ -1800,55 +1615,30 @@ mod tests {
     }
 
     #[test]
-    fn entries_are_rewritten_in_place_never_through_init_links() {
+    fn shared_entries_replace_init_links_and_handle_large_groups() {
         let dir = std::env::temp_dir().join(format!("aim-cred-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
-        // guest-init links a service's pid to its identity file, which
-        // must never change.
         let file = dir.join("logd.identity");
         std::fs::write(&file, LOGD).unwrap();
-        std::os::unix::fs::symlink(&file, dir.join("7")).unwrap();
+        let pid = std::process::id() as i32;
+        let path = dir.join(pid.to_string());
+        std::os::unix::fs::symlink(&file, &path).unwrap();
         let mut id = Identity::parse(LOGD).unwrap();
-        let path = dir.join("7");
-        let read_native = || {
-            aim_storage::process_identity::with_entry(&path, |text| Identity::parse(text).unwrap())
-        };
-        assert_eq!(read_native().unwrap(), id);
-        assert_eq!(read_entry_at(&dir.join("7")).unwrap(), id);
-        let (f, mut len) = open_entry(&dir, 7, &id).unwrap();
-        assert!(std::fs::symlink_metadata(dir.join("7")).unwrap().is_file());
+        let read = || process_identity::with_entry(&path, |text| Identity::parse(text).unwrap());
+        assert_eq!(read().unwrap(), id);
+        for n in [0, 500, 1200, 65536, 0, 0] {
+            id.uid = [id.uid[0] + 1; 4];
+            id.groups = (0..n).collect();
+            process_identity::publish(&dir, pid, &id.to_text()).unwrap();
+            assert_eq!(read().unwrap(), id);
+            assert!(!path.exists());
+            assert_eq!(process_identity::pids(&dir).unwrap(), vec![pid]);
+        }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), LOGD);
-
-        // A shorter text leaves padding the parser skips, on the same file.
-        id.groups = (0..500).collect();
-        rewrite(&f, &mut len, id.to_text());
-        let long = len;
-        id.groups.clear();
-        id.uid = [10060; 4];
-        rewrite(&f, &mut len, id.to_text());
-        assert_eq!(len, long);
-        assert_eq!(read_entry_at(&path).unwrap(), id);
-        assert_eq!(read_native().unwrap(), id);
-        id.uid = [10061; 4];
-        rewrite(&f, &mut len, id.to_text());
-        assert_eq!(read_entry_at(&path).unwrap(), id);
-        assert_eq!(read_native().unwrap(), id);
-
-        // A process that has an entry of its own opens it again.
-        let (_, again) = open_entry(&dir, 7, &Identity::default()).unwrap();
-        assert_eq!(again, long);
-        id.uid = [10062; 4];
-        write_entry_checked(&dir, 7, &id).unwrap();
-        assert_eq!(read_entry_at(&path).unwrap(), id);
-        assert_eq!(read_native().unwrap(), id);
-        std::fs::remove_file(&path).unwrap();
-        assert!(read_entry_at(&path).is_none());
-        assert_eq!(
-            read_native().unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
+        process_identity::forget(&dir, pid).unwrap();
+        assert!(read().is_err());
+        assert!(process_identity::pids(&dir).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

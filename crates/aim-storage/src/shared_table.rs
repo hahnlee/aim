@@ -60,6 +60,9 @@ impl<H: AsRawFd, const N: usize> Stripe<H, N> {
                 .mode(0o600)
                 .open(dir.join(format!("{:02x}.map", index)))?,
         );
+        Self::from_file(file)
+    }
+    pub(crate) fn from_file(file: H) -> io::Result<Self> {
         loop {
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
                 return Ok(Self { file });
@@ -75,7 +78,7 @@ impl<H: AsRawFd, const N: usize> Stripe<H, N> {
         &mut self,
         update: Option<&[u8; N]>,
         remove: bool,
-        decode: impl Fn(&[u8; N]) -> io::Result<Option<T>>,
+        mut decode: impl FnMut(&[u8; N]) -> io::Result<Option<T>>,
     ) -> io::Result<Option<T>> {
         const {
             assert!(N > 0 && PAGE % size_of::<Slot<N>>() == 0);
