@@ -499,7 +499,9 @@ impl HostLauncher {
         if let Err(e) = aim_storage::process_identity::forget(&by_pid, pid as i32) {
             eprintln!("identity retirement: {e}");
         }
-        let _ = fs::remove_file(by_pid.join(format!("{pid}.proc")));
+        if let Err(e) = aim_storage::process_record::retire(&by_pid, pid as i32) {
+            eprintln!("process record retirement: {e}");
+        }
     }
 
     fn retire_mount_namespace(&mut self, pid: u32) -> io::Result<()> {

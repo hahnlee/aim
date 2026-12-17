@@ -235,8 +235,11 @@ rlimit	13	40	40
     fill the inactive extent before switching the mapped generation. Each
     source and parent pair has a stable ID in the propagation table.
     Use a single build for all participants in a running session.
-  - Beside its entry each process keeps its record, `by-pid/<pid>.proc`
-    (`sys/procrec.rs`), which it maps shared: a table of its threads
+  - Process records share `by-pid/.proc-index` and `by-pid/.proc-pages`.
+    Readers lock the index through the last positional read. Exec publishes
+    a different extent after mapping it. Retired extents are cleared before
+    reuse, and self-retired pages wait for Darwin to confirm exit.
+    Each process maps its own thread table
     (tid, host thread id, `comm`) and the stack pages that hold its
     argument and environment strings, which it maps from the record.
     `/proc/<pid>/cmdline`, `comm`, `task` and `task/<tid>/stat` of
@@ -365,7 +368,7 @@ the roots whose inode is gone, as does removing a root while a key is
 absent. The secret is written to `secret.next` and linked into place, so
 it is whole or absent; a secret of another size fails guest-init.
 `<runtime>/fscrypt-keyring` (mode 0600, replaced by a rename under
-`fscrypt-keyring.lock`, as the table is), empty at each boot, holds the
+a lock on `fscrypt-state`, as the table is), empty at each boot, holds the
 added keys' specifiers and users, never a key; the page
 `<runtime>/fscrypt-state` holds a generation, bumped by each change, and
 the number of keys the roots name that are absent.

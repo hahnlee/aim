@@ -7,11 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-Mount namespaces use a shared journal and generation index.
-Timer slack lives on each thread. Init publishes credentials before service
-startup, and BPF creates pin inodes on demand. Four alternating repeat pairs
-against de0203aff measured 1.826 vs 1.827 s to boot (two faster) and 1.584
-vs 1.594 s of guest-init CPU through 3.45 s (three lower).
+Process records and mount journals now share boot-scoped storage.
+Four alternating repeat pairs against de0203aff measured 1.821 vs 1.869 s
+to boot (four slower) and 1.630 vs 1.453 s of guest-init CPU through 3.45 s
+(four lower). Background launch counts differed ([#3259](https://github.com/hahnlee/aim/issues/3259)).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

@@ -1,5 +1,4 @@
-//! The process record, `by-pid/<pid>.proc` next to the process's `by-pid`
-//! entry: what the other processes of the pid namespace read of this one
+//! The process record in the shared by-pid arena. Peers read it
 //! for `/proc/<pid>` (`docs/guest-init-contract.md` section 4).
 //!
 //! Linux reads another process's threads and their `comm` from its tasks,
@@ -26,8 +25,8 @@
 //! fork child) and goes with the `by-pid` entry. A fork copies the string
 //! pages (`fork::spawn`) and the child maps its copy from its own record.
 
-use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
-use std::path::PathBuf;
+use aim_storage::process_record::Record;
+use std::os::unix::fs::FileExt as _;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU64, Ordering::*};
 
 use super::procfs::StackInfo;
@@ -117,10 +116,6 @@ const _: () = assert!(std::mem::offset_of!(Header, fatal) as u64 == FATAL_AT);
 /// The string pages mapped from the record: start and end.
 static MAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn path(pid: i32) -> Option<PathBuf> {
-    Some(super::cred::by_pid_dir()?.join(format!("{pid}.proc")))
-}
-
 /// Make this process's record for the program whose stack is `s`, when the
 /// process belongs to a pid namespace, replacing the one it had before
 /// execve (or a process of the same pid left).
@@ -128,8 +123,6 @@ pub fn init(s: &StackInfo) {
     let Some(dir) = super::cred::by_pid_dir() else {
         return;
     };
-    // SAFETY: trivial.
-    let pid = unsafe { libc::getpid() };
     let spans = [s.args, s.env].into_iter().filter(|(a, b)| b > a);
     let lo = spans.clone().map(|(a, _)| a).min().unwrap_or(0) & !(PAGE - 1);
     let hi = spans
@@ -142,24 +135,20 @@ pub fn init(s: &StackInfo) {
     } else {
         (0, 0)
     };
-    let tmp = dir.join(format!(".{pid}.proc.tmp"));
-    let Ok(f) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&tmp)
-    else {
+    let Ok(record) = Record::reserve(dir, STRINGS + (hi - lo)) else {
         return;
     };
+    let offset = record.offset();
     let strings: &[u8] = if hi > lo {
         // SAFETY: the string pages are this process's stack.
         unsafe { std::slice::from_raw_parts(lo as *const u8, (hi - lo) as usize) }
     } else {
         &[]
     };
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+    if record.file.write_all_at(strings, offset + STRINGS).is_err() {
+        return;
+    }
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&record.file);
     // SAFETY: a fresh shared mapping of the record's table.
     let table = unsafe {
         libc::mmap(
@@ -168,14 +157,10 @@ pub fn init(s: &StackInfo) {
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
             fd,
-            0,
+            offset as i64,
         )
     };
-    if f.set_len(STRINGS + hi - lo).is_err()
-        || f.write_all_at(strings, STRINGS).is_err()
-        || table == libc::MAP_FAILED
-    {
-        let _ = std::fs::remove_file(&tmp);
+    if table == libc::MAP_FAILED {
         return;
     }
     // SAFETY: just mapped, for the life of the record.
@@ -212,14 +197,16 @@ pub fn init(s: &StackInfo) {
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED | libc::MAP_FIXED,
                 fd,
-                STRINGS as i64,
+                (offset + STRINGS) as i64,
             )
         } != libc::MAP_FAILED;
     if mapped {
         MAPPED[0].store(lo, Relaxed);
         MAPPED[1].store(hi, Relaxed);
     }
-    let _ = std::fs::rename(&tmp, dir.join(format!("{pid}.proc")));
+    if let Err(error) = record.publish() {
+        crate::diag!("process record publication: {error}");
+    }
 }
 
 /// This process's `oom_score_adj` and `oom_score_adj_min`: from its record
@@ -292,14 +279,13 @@ pub fn oom_of(pid: i32) -> Option<[i32; 2]> {
 /// Write the `oom_score_adj` and `oom_score_adj_min` of process `pid` into
 /// its record, which it maps shared; false without a record.
 pub fn set_oom_of(pid: i32, values: [i32; 2]) -> bool {
-    let Some(f) = path(pid).and_then(|p| std::fs::OpenOptions::new().write(true).open(p).ok())
-    else {
+    let Some(f) = open(pid) else {
         return false;
     };
     let mut b = [0u8; 8];
     b[..4].copy_from_slice(&values[0].to_le_bytes());
     b[4..].copy_from_slice(&values[1].to_le_bytes());
-    f.write_all_at(&b, OOM_AT).is_ok()
+    f.file.write_all_at(&b, f.offset() + OOM_AT).is_ok()
 }
 
 /// Record that this process dies of Linux signal `sig`, which Darwin
@@ -420,10 +406,12 @@ pub fn gone(tid: i32) {
 
 /// The process `pid` is gone: drop its record and its agent's socket.
 pub fn forget(pid: i32) {
-    for p in [path(pid), super::ptrace::socket_path(pid)]
-        .into_iter()
-        .flatten()
+    if let Some(dir) = super::cred::by_pid_dir()
+        && let Err(e) = aim_storage::process_record::retire(dir, pid)
     {
+        crate::diag!("process record retirement: {e}");
+    }
+    if let Some(p) = super::ptrace::socket_path(pid) {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -438,13 +426,17 @@ pub struct ThreadInfo {
     pub tracer: i32,
 }
 
-fn open(pid: i32) -> Option<std::fs::File> {
-    std::fs::File::open(path(pid)?).ok()
+fn open(pid: i32) -> Option<Record> {
+    Record::open(super::cred::by_pid_dir()?, pid).ok()
 }
 
-fn read_at(f: &std::fs::File, off: u64, len: usize) -> Vec<u8> {
+fn read_at(f: &Record, off: u64, len: usize) -> Vec<u8> {
+    let len = len.min(f.length().saturating_sub(off) as usize);
+    if len == 0 {
+        return Vec::new();
+    }
     let mut v = vec![0u8; len];
-    let n = crate::errno::retry_io(|| f.read_at(&mut v, off)).unwrap_or(0);
+    let n = crate::errno::retry_io(|| f.file.read_at(&mut v, f.offset() + off)).unwrap_or(0);
     v.truncate(n);
     v
 }
