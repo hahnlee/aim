@@ -682,10 +682,11 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   Init waits for mainline initialization before starting its socket
   service and for all four operations before restorecon and DE readiness. AIM uses
   flattened APEXes and has no DE rollback snapshot to restore. Init
-  starts the original BPF loader after DE readiness, alongside
-  classpath export and ART preparation. The original
-  load trigger waits for both BPF publication and the service to stop
-  before netd and slot verification. The APEX service retains
+  starts the original BPF loader once KeyMint has received module info
+  and full APEX configuration has installed the override. The pinned
+  loaders read system and APEX objects and publish to bpffs independently
+  of user DE storage. The original load trigger waits for BPF publication
+  and service exit before netd and slot verification. The APEX service retains
   `reboot_on_failure`. Replacement netd
   attaches the pinned socket-create and bind4/bind6 programs to the cgroup2 root.
   Bind returns EPERM on denial, before address validation or host binding;

@@ -209,12 +209,12 @@ fn real_image_dry_run_boot() {
         );
     }
     let expected = [
+        "bpfloader",
         "system_aconfigd_mainline_init",
         "mainline_aconfigd_init",
         "derive_sdk",
         "derive_classpath",
         "mainline_aconfigd_socket_service",
-        "bpfloader",
         "art_boot",
         "odsign",
         "netd",

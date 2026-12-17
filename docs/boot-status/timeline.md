@@ -378,7 +378,13 @@ median paired change from Zygote start to boot completion was −3 ms.
 Before PackageManager starts, SystemServer also reads
 [smaps](files.md#referenced-pages) on its main thread.
 
-The derived init script starts the BPF loader after user 0 DE setup,
+With the loader starting as soon as the full APEX override is installed,
+median time from configuration completion to Zygote fell from 260 to
+214 ms against 443bf21c1. BPF publication itself took 152 vs 158 ms
+and the interval to odsign start grew from 103 to 111 ms. Each image
+used clones of its own stopped DATA seed (ten runs each, 2026-12-18).
+
+An earlier init script started the BPF loader after user 0 DE setup,
 restorecon and APEX readiness. In eight alternating pairs vs 420e737de
 (2026-12-14), each image used clones of its own first boot from empty
 data. The loader took 125 vs 102 ms and odsign key waits took 73 vs

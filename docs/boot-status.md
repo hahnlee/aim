@@ -7,13 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Four serial repeat boots on the default image reached SystemServer's
-`sys.boot_completed=1` in 1.993–2.086 s (median 2.050 s from guest-init).
-Zygote started at 698 ms. BPF publication and odsign verification passed.
-Init now derives the classpath during mainline flag initialization and
-only runs the OTA mover for a nonempty slot suffix. In four alternating
-pairs on image copies, the slot guard alone left boot time effectively
-flat (2.575 vs 2.579 s) as median BPF wait rose from 30 to 70 ms.
+Ten serial repeat boots per image in five-run blocks (ABBA) reached
+SystemServer's `sys.boot_completed=1` at a median 2.012 vs 1.992 s
+from guest-init. Starting BPF after full APEX configuration reduced
+median wait before netd from 51 ms to under 0.1 ms. Zygote started
+at 700 vs 657 ms, earlier in all ten comparisons. Full boot was faster
+in five. BPF publication, successful loader exit and odsign verification
+passed on both images. ActivityManager sometimes dropped the first
+[NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

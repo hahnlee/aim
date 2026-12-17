@@ -8,6 +8,7 @@ const INPUT: &str = "system/etc/init/hw/init.rc";
 const SHA256: &str = "133923deca1bb776b83856eba406441849fb1903f8aa2f96940183ae976e205d";
 const SNAPSHOT: &str = "    exec_start apexd-snapshotde\n";
 const RESTORED: &str = "    restorecon --recursive --skip-ce /data\n";
+const APEX: &str = "\n    perform_apex_config\n";
 const LOAD: &str = "    exec_start bpfloader\n";
 const WAIT: &str =
     "    wait_for_prop bpf.progs_loaded 1\n    wait_for_prop init.svc.bpfloader stopped\n";
@@ -22,7 +23,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 6,
+        recipe: 7,
         action: Action::InitRc,
         boot: true,
     }
@@ -83,12 +84,11 @@ fn generate(original: &str) -> Result<String, String> {
             "    wait_for_prop init.svc.derive_sdk stopped\n",
             1,
         )
+        // The pinned loaders read system and APEX objects and pin them
+        // in bpffs. They need the APEX service override, not user DE data.
+        .replacen(APEX, &format!("{APEX}    start bpfloader\n"), 1)
         .replacen(block, "", 1)
-        .replacen(
-            RESTORED,
-            &format!("{RESTORED}\n{block}    start bpfloader\n"),
-            1,
-        )
+        .replacen(RESTORED, &format!("{RESTORED}\n{block}"), 1)
         .replacen(LOAD, WAIT, 1))
 }
 
@@ -98,7 +98,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let output = aim_paths::out().join("init-rc/init.rc");
     fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
-    log.line("init: overlap mainline flags and SDK derivation with user storage and classpath generation, BPF loading with ART");
+    log.line("init: overlap mainline flags and SDK derivation with user storage and classpath generation, BPF loading with post-APEX setup");
     Ok(())
 }
 
@@ -112,7 +112,9 @@ mod tests {
         let generated = generate(&original).unwrap();
         let mut rest = generated.as_str();
         for step in [
-            "\n    perform_apex_config\n",
+            "    wait_for_prop keystore.module_hash.sent true",
+            APEX,
+            "    start bpfloader\n",
             "    exec_start system_aconfigd_mainline_init\n",
             "    start mainline_aconfigd_init\n",
             "    start derive_sdk\n",
@@ -123,7 +125,6 @@ mod tests {
             "    wait_for_prop init.svc.derive_sdk stopped\n",
             RESTORED,
             SNAPSHOT,
-            "    start bpfloader\n",
             "    load_exports /data/system/environ/classpath\n",
             "    exec_start art_boot\n",
             "    start odsign\n",
