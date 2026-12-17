@@ -24,6 +24,20 @@ Times cover a whole batch. Both seek workloads improved in every pair.
 The mapping includes map and unmap per batch. It tests an alternative
 access pattern, not an Android loader change.
 
+## Private memory barriers
+
+For private expedited membarrier, a parked guest thread can synchronize
+through its wait word. A successful compare-exchange acquires the park
+entry and releases to the exit swap, including through a wake. This leaves
+the wake token intact. Running peers and SYNC_CORE still use Mach.
+
+In two diagnostic boot pairs against 6141ca81e, the SystemServer main
+thread spent 9.13 and 9.49 ms on private barriers between PMS and AMS
+readiness, then 7.77 ms in each candidate. Of 12,404 and 12,329 peer
+checks, 2,728 and 2,699 synchronized through the wait word. In six
+separate uninstrumented pairs guest-init CPU through 3.45 s was 1,402
+vs 1,435 ms (three lower).
+
 ## Binder worker CPU
 
 One diagnostic boot sampled 55,296 completed receive iterations in the
@@ -321,7 +335,7 @@ Linux does, instead of every thread of the task (host unit benchmark, 60
 parked and 2 spinning threads: 115 to 58 µs of kernel time per call,
 #503). ashmem PIN and UNPIN skip reading the region's attribute while
 the file's ctime shows nobody changed it (an UNPIN+PIN pair: 32-39 to
-19-21 µs, #504). Neither is measured in a boot yet.
+19-21 µs, #504). The ashmem change was not measured in a boot.
 
 Executable memfd backing is reclaimed when this process has no descriptor
 (including syscall pins) or view left (#552, #2390). Successful VM mutations

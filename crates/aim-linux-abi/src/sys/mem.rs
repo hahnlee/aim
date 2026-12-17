@@ -2106,9 +2106,9 @@ unsafe extern "C" {
 /// its state also takes, and an exception return before it runs again;
 /// the fence puts the caller's accesses before that read, as Linux's
 /// smp_mb before it looks at the run queues.
-fn barrier_all_threads() {
+fn barrier_all_threads(sync_core: bool) {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    super::thread::each_running_other(|t| {
+    super::thread::each_running_other(sync_core, |t| {
         let (mut sp, mut n, mut regs) = (0u64, 128usize, [0u64; 128]);
         // SAFETY: a live thread of this task; results into locals.
         unsafe { thread_get_register_pointer_values(t, &mut sp, &mut n, regs.as_mut_ptr()) };
@@ -2130,7 +2130,7 @@ pub fn membarrier(a: [u64; 6]) -> i64 {
         MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
         | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => 0,
         MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
-            barrier_all_threads();
+            barrier_all_threads(cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE);
             0
         }
         _ => -(EINVAL as i64),

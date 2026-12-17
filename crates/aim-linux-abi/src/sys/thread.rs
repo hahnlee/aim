@@ -415,15 +415,16 @@ fn host_running(port: libc::mach_port_t) -> Option<bool> {
     }
 }
 
-/// Call `f` with the Mach port of every other guest thread that is
+/// For a memory-only barrier, first try synchronizing through the parker.
+/// Call `f` with the Mach port of every remaining guest peer that is
 /// running (on a core or waiting for one), under the table lock, so none
 /// can finish exiting meanwhile. A thread whose state cannot be read
 /// counts as running.
-pub fn each_running_other(mut f: impl FnMut(libc::mach_port_t)) {
+pub fn each_running_other(sync_core: bool, mut f: impl FnMut(libc::mach_port_t)) {
     with_table(|t| {
         for th in t.values() {
             let p = th.pthread.load(SeqCst);
-            if p == 0 || is_current(th) {
+            if p == 0 || is_current(th) || (!sync_core && th.park.barrier_if_parked()) {
                 continue;
             }
             // SAFETY: the table lock pins the pthread.

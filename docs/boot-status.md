@@ -7,11 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs against 1efe37640 reached SystemServer's
-`sys.boot_completed=1` at a median 1.888 vs 1.898 s from guest-init.
-[Mapped path lookup](boot-status/files.md#mapped-file-identity) reduced
-report CPU with no clear boot gain (three faster). One WebView child
-used [spawn](https://github.com/hahnlee/aim/issues/3175).
+Six alternating pairs against 6141ca81e reached SystemServer's
+`sys.boot_completed=1` at a median 1.902 vs 1.851 s from guest-init
+(four faster). [Private barriers](boot-status/performance.md#private-memory-barriers)
+saved about 1.5 ms in SystemServer, a fraction of the boot difference.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
