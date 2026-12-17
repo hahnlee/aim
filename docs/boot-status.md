@@ -9,13 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.648 s** from guest-init (1.636–1.664 s). Zygote started at 500 ms.
-Guest-init CPU through 3.45 s was 1.608 s, excluding children.
-[BPF hash map iteration](boot-status/timeline.md#from-package-readiness-to-activitymanager-readiness)
-skips untouched ranges. In a separate six-pair comparison, the median
-from package readiness to ActivityManager readiness fell from 253 to 251 ms.
-The app run logged [aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
-and detached normally.
+**1.633 s** from guest-init (1.625–1.645 s). Zygote started at 492 ms.
+Guest-init CPU through 3.45 s was 1.651 s, excluding children.
+Reusing Darwin's vnode identity on synthetic file close reduced CPU
+for 500 SELinux access requests from 8.00 to 7.83 ms in eight alternating
+pairs. The app run logged a [GMS unstable fault](https://github.com/hahnlee/aim/issues/3258)
+and [aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281),
+then detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
