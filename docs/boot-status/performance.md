@@ -148,19 +148,20 @@ the mapping. Refusal falls back to remapping. In a native test on macOS
 so populated private regions still use replacement to release the pages.
 Copied file ranges are restored in address order after either operation.
 
-Median guest CPU per 1,000 iterations on the M6 in eight alternating
-pairs against 745dc39d6:
+After an empty discard, the same thread first queries the VM entry
+without requesting a vnode path. It checks the current range, sharing,
+protection and page counts again. Mixed or populated ranges use the
+full query. Median guest CPU per 1,000 iterations in eight alternating
+pairs against 07b7b8b6f:
 
 | Operation | Before | After |
 | --- | ---: | ---: |
-| Discard untouched 256 KiB | 0.580 ms | 0.393 ms |
-| Discard untouched 1 MiB | 0.580 ms | 0.393 ms |
-| Write each page, discard 256 KiB, check zeros | 8.584 ms | 8.564 ms |
+| Discard untouched 256 KiB | 0.392 ms | 0.350 ms |
+| Discard untouched 1 MiB | 0.392 ms | 0.349 ms |
+| Write each page, discard 256 KiB, check zeros | 8.329 ms | 8.313 ms |
 
-Both untouched sizes improved in all eight pairs. Writing one byte per
-16 KiB page in a new 16 MiB mapping took 447 vs 446 µs before. After
-discarding in 256 KiB chunks, writing again took 496 vs 498 µs before.
-Neither first-touch measurement showed a consistent gain.
+Both untouched sizes improved in all eight pairs. The write and discard
+test was faster in four pairs.
 
 ## VM protections
 

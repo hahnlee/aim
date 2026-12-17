@@ -9,12 +9,11 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.661 s** from guest-init (1.649–1.664 s). Zygote started at 495 ms.
-Guest-init CPU through 3.45 s was 1.582 s, excluding children.
-Reusing inherited descriptor classes and connecting Binder during
-POSIX lock admission cut their combined median from 1.143 to 0.500 ms
-per child (36 children per build through Home). Six alternating pairs
-showed no overall boot gain (1.655 vs 1.661 s). The app run detached normally.
+**1.669 s** from guest-init (1.637–1.687 s). Zygote started at 498 ms.
+Guest-init CPU through 3.45 s was 1.569 s, excluding children.
+Repeated empty 256 KiB discards used 0.350 vs 0.392 ms of guest CPU
+per thousand calls. Six alternating pairs showed no overall boot gain
+(1.656 vs 1.664 s). The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

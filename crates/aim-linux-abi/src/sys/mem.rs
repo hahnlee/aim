@@ -1406,6 +1406,24 @@ pub(super) fn allocate(len: u64) -> Result<u64, i64> {
 /// Replace populated private, non-executable pieces with fresh memory of
 /// the same protection. Shared mappings keep their contents, as on Linux.
 fn discard_private(addr: u64, len: u64) -> i64 {
+    // During a run of empty discards, try the cheaper pathless query first.
+    // This hint selects the query only. Never reuse a previous VM description.
+    thread_local! {
+        static TRY_EMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    // Let Darwin validate the zero request before restoring any copied bytes.
+    if TRY_EMPTY.get() && len != 0
+        && let Some(info) = vmmap::info_at(addr)
+        && info.start <= addr && addr + len <= info.end
+        && info.tag != super::window::TAG
+        && info.empty && !info.shared
+        && info.prot as i32 & (libc::PROT_WRITE | libc::PROT_EXEC) == libc::PROT_WRITE
+        // SAFETY: the entry covers the aligned range.
+        && unsafe { libc::madvise(addr as *mut _, len as usize, libc::MADV_ZERO) } == 0
+    {
+        return refill_copy(addr, len, info.prot as i32).map_or_else(|e| e, |_| 0);
+    }
+    TRY_EMPTY.set(false);
     for r in vmmap::regions(addr, addr + len) {
         let prot = r.prot as i32 & (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
         if r.shared || prot & libc::PROT_EXEC != 0 || prot == 0 {
@@ -1447,6 +1465,7 @@ fn discard_private(addr: u64, len: u64) -> i64 {
                 // SAFETY: the mapped, page-aligned portion of the guest range.
                 && unsafe { libc::madvise(lo as *mut _, n as usize, libc::MADV_ZERO) } == 0 =>
             {
+                TRY_EMPTY.set(true);
                 Ok(lo)
             }
             None => host_mmap(
@@ -2508,6 +2527,8 @@ mod tests {
             0,
         )
         .unwrap();
+        // Prime the empty-range hint before recording copied file contents.
+        assert_eq!(madvise([base, 5 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
         copies::note(base, 2 * PAGE, &path, "/data/pages", 0);
         copies::note(base + 3 * PAGE, 2 * PAGE, &path, "/data/pages", 0);
         // Exercise both the untouched mapping and the populated replacement.
