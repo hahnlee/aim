@@ -9,11 +9,11 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.658 s** from guest-init (1.655–1.697 s). Zygote started at 503 ms.
-Guest-init CPU through 3.45 s was 1.558 s, excluding children.
-Skipping fscrypt context reads for regular files on other devices
-reduced the wait for `odsign.key.done` in all six alternating pairs
-(71.5 to 68.4 ms). DATA also mounted earlier in those pairs.
+**1.661 s** from guest-init (1.650–1.676 s). Zygote started at 500 ms.
+Guest-init CPU through 3.45 s was 1.578 s, excluding children.
+Walking the guest VM map alongside lower host mappings reduced time
+from Zygote start to completion from 1.166 to 1.159 s in six alternating
+pairs. Total boot time fell in four pairs (median paired saving 2.4 ms).
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

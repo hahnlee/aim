@@ -603,15 +603,34 @@ pub(super) fn maps() -> String {
 
 /// This process's mappings, from the VM map.
 pub(super) fn vmas() -> Vec<Vma> {
-    vmas_in(0, u64::MAX)
+    // Darwin returns a vnode path one region at a time. Walk the guest
+    // arena while decoding the lower host mappings. Never split a mapping
+    // and count its resident pages on both sides of the boundary.
+    let split = super::arena::LO;
+    if vmmap::info_at(split).is_none_or(|r| r.start < split) {
+        return vmas_in(0, u64::MAX);
+    }
+    std::thread::scope(|scope| {
+        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            vmmap::regions(split, u64::MAX).collect::<Vec<_>>()
+        }) else {
+            return vmas_in(0, u64::MAX);
+        };
+        let upper = std::iter::once_with(|| worker.join().expect("guest VM map")).flatten();
+        describe_regions(vmmap::regions(0, split).chain(upper))
+    })
 }
 
 /// This process's mappings in `[lo, hi)`, cut to it.
 pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
+    describe_regions(vmmap::regions(lo, hi))
+}
+
+fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
     let paths = vfs::HostPathView::capture();
     let stack = stack().unwrap_or_default();
     let mut out = Vec::new();
-    let mut regions = vmmap::regions(lo, hi).peekable();
+    let mut regions = regions.peekable();
     while let Some(mut r) = regions.next() {
         // The string pages are the top of the stack, mapped from the
         // process record (`procrec`): one `[stack]` with the rest.
@@ -2478,6 +2497,30 @@ pub fn is_self_exe(path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_map_keeps_host_and_guest_regions_in_address_order() {
+        use crate::sys::{arena, mem::PAGE};
+        let (_view, _) = crate::vfs::test_view();
+        let local = 0u8;
+        let host = std::ptr::addr_of!(local) as u64;
+        let guest = arena::map_anon(PAGE, libc::PROT_READ).unwrap();
+        let regions = super::vmas();
+        // SAFETY: release only the test mapping.
+        unsafe { libc::munmap(guest as *mut _, PAGE as usize) };
+        assert!(
+            regions
+                .windows(2)
+                .all(|w| w[0].region.end <= w[1].region.start)
+        );
+        for address in [host, guest] {
+            assert!(
+                regions
+                    .iter()
+                    .any(|v| (v.region.start..v.region.end).contains(&address))
+            );
+        }
+    }
+
     #[test]
     fn mapping_uses_the_captured_path_while_fd_links_follow_renames() {
         use std::os::fd::AsRawFd;
