@@ -1,6 +1,5 @@
-//! Membership fragments. Births take shared policy/state locks and change
-//! only their process's fragment. An exclusive transaction folds all fragments
-//! into the base file while holding its lock, including across rollback.
+//! One shared membership mapping per hierarchy. Implicit births only read
+//! the creator. Explicit births and migrations serialize on the base inode.
 use super::*;
 use std::fs::{File as HostFile, OpenOptions};
 use std::io::{Seek as _, Write as _};
@@ -29,12 +28,6 @@ fn lock_policy_at(root: &Path, operation: i32) -> Result<HostFile, Errno> {
     lock_file(&root.with_extension("policy-lock"), operation)
 }
 
-fn directory(root: &Path) -> PathBuf {
-    let mut path = cgroup_v1::state_path(root).into_os_string();
-    path.push(".d");
-    path.into()
-}
-
 fn text(file: &mut HostFile) -> Result<String, Errno> {
     let mut out = String::new();
     file.read_to_string(&mut out).map_err(io_error)?;
@@ -47,44 +40,6 @@ fn replace(file: &mut HostFile, bytes: &[u8]) -> Result<(), Errno> {
     crate::errno::retry_io(|| file.set_len(bytes.len() as u64)).map_err(io_error)
 }
 
-fn merge(m: &mut Membership, fragment: &Membership) {
-    for entry in &fragment.threads {
-        m.threads.retain(|(tid, ..)| *tid != entry.0);
-        m.threads.push(entry.clone());
-    }
-}
-
-/// The caller holds the base file lock, excluding consolidation. Fragment
-/// locks exclude partial reads from births in that process.
-pub(super) fn fragments(root: &Path, m: &mut Membership) -> Result<Vec<(PathBuf, String)>, Errno> {
-    let entries = match std::fs::read_dir(directory(root)) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_error(e)),
-    };
-    let mut saved = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(io_error)?.path();
-        let mut file = lock_file(&path, libc::LOCK_SH)?;
-        let contents = text(&mut file)?;
-        let fragment = Membership::parse(&contents);
-        let pid = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.parse().ok());
-        if let Some(pid) = pid
-            && fragment
-                .threads
-                .first()
-                .is_some_and(|(_, start, _)| live(pid, *start))
-        {
-            merge(m, &fragment);
-        }
-        saved.push((path, contents));
-    }
-    Ok(saved)
-}
-
 pub(super) fn read(root: &Path) -> Result<Membership, Errno> {
     let mut file = match HostFile::open(cgroup_v1::state_path(root)) {
         Ok(file) => file,
@@ -92,31 +47,15 @@ pub(super) fn read(root: &Path) -> Result<Membership, Errno> {
         Err(e) => return Err(io_error(e)),
     };
     crate::errno::retry_host(|| unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) })?;
-    let mut m = Membership::parse(&text(&mut file)?);
-    fragments(root, &mut m)?;
-    Ok(m)
+    Ok(Membership::parse(&text(&mut file)?))
 }
 
-pub(super) fn commit(
-    file: &mut HostFile,
-    before: &str,
-    after: &str,
-    fragments: &[(PathBuf, String)],
-) -> Result<(), Errno> {
-    let result = (|| {
-        replace(file, after.as_bytes())?;
-        for (path, _) in fragments {
-            std::fs::remove_file(path).map_err(io_error)?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
+pub(super) fn commit(file: &mut HostFile, before: &str, after: &str) -> Result<(), Errno> {
+    if let Err(error) = replace(file, after.as_bytes()) {
         replace(file, before.as_bytes())?;
-        for (path, contents) in fragments {
-            std::fs::write(path, contents).map_err(io_error)?;
-        }
+        return Err(error);
     }
-    result
+    Ok(())
 }
 
 /// No pruning, guest-wide enumeration or host policy update: only this new
@@ -153,39 +92,38 @@ fn listed_group(base: &HostFile, creator: i32, start: Start) -> Result<Option<St
 }
 
 fn inherit_one(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
-    let base = lock_file(&cgroup_v1::state_path(root), libc::LOCK_SH)?;
-    let listed = listed_group(&base, creator, start)?;
-    let path = directory(root).join(me().to_string());
-    match std::fs::metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if listed.is_none() {
-                return Ok(());
-            }
-            std::fs::create_dir_all(directory(root)).map_err(io_error)?;
-        }
-        Err(e) => return Err(io_error(e)),
-        Ok(_) => {}
+    let path = cgroup_v1::state_path(root);
+    let mut base = lock_file(&path, libc::LOCK_SH)?;
+    if listed_group(&base, creator, start)?.is_none() {
+        return Ok(());
     }
-    let mut file = lock_file(&path, libc::LOCK_EX)?;
-    let before = text(&mut file)?;
-    let mut fragment = Membership::parse(&before);
-    fragment.threads.retain(|(_, saved, _)| *saved == start);
-    // This process's fragment overrides the base, as `merge` folds it.
-    let group = fragment
-        .threads
-        .iter()
-        .find(|(t, ..)| *t == creator)
-        .map(|(.., group)| group.clone())
-        .or(listed);
-    // An implicit process membership needs no per-thread record. Explicit
-    // membership must be copied, even '/' (a thread moved out of its process).
-    if let Some(group) = group {
-        fragment.threads.retain(|(t, ..)| *t != tid);
-        fragment.threads.push((tid, start, group));
-        if let Err(error) = replace(&mut file, fragment.text().as_bytes()) {
-            replace(&mut file, before.as_bytes())?;
-            return Err(error);
-        }
+    // flock conversion can drop the shared lock. Re-read after the upgrade
+    // so another birth cannot be overwritten by a stale snapshot.
+    crate::errno::retry_host(|| unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_EX) })?;
+    let before = text(&mut base)?;
+    let Some(group) = Membership::thread_group(&before, creator, start) else {
+        return Ok(());
+    };
+    let mut child = Membership::default();
+    child.threads.push((tid, start, group.to_owned()));
+    if before.lines().any(|line| {
+        line.strip_prefix("T\t")
+            .and_then(|s| s.split_once('\t'))
+            .and_then(|(id, _)| id.parse::<i32>().ok())
+            == Some(tid)
+    }) {
+        // A recycled TID may still have an entry from an earlier incarnation.
+        let mut m = Membership::parse(&before);
+        m.threads.retain(|(id, ..)| *id != tid);
+        m.threads.extend(child.threads);
+        return commit(&mut base, &before, &m.text());
+    }
+    // Positional writes are visible to every MAP_SHARED reader on unlock.
+    use std::os::unix::fs::FileExt;
+    let len = before.len() as u64;
+    if let Err(error) = base.write_all_at(child.text().as_bytes(), len) {
+        crate::errno::retry_io(|| base.set_len(len)).map_err(io_error)?;
+        return Err(io_error(error));
     }
     Ok(())
 }
@@ -262,7 +200,7 @@ mod tests {
         assert!(!b.0.with_extension("policy-lock").exists());
     }
     #[test]
-    fn inherited_membership_is_independent_and_consolidates_on_migration() {
+    fn inherited_membership_is_independent_across_migrations() {
         let r = Root::new("inherit");
         replace(&mut r.base(), entry(10, "/a").text().as_bytes()).unwrap();
         r.inherit(10, 20);
@@ -271,9 +209,9 @@ mod tests {
         let mut base = r.base();
         let before = text(&mut base).unwrap();
         let mut m = Membership::parse(&before);
-        let saved = fragments(&r.0, &mut m).unwrap();
+
         m.threads.iter_mut().find(|(t, ..)| *t == 10).unwrap().2 = "/b".into();
-        commit(&mut base, &before, &m.text(), &saved).unwrap();
+        commit(&mut base, &before, &m.text()).unwrap();
         drop(base);
         r.inherit(10, 40);
         let m = read(&r.0).unwrap();
@@ -314,10 +252,10 @@ mod tests {
                     let mut base = r.base();
                     let before = text(&mut base).unwrap();
                     let mut m = Membership::parse(&before);
-                    let saved = fragments(&r.0, &mut m).unwrap();
+
                     m.threads.iter_mut().find(|(t, ..)| *t == 10).unwrap().2 =
                         if i % 2 == 0 { "/b" } else { "/a" }.into();
-                    commit(&mut base, &before, &m.text(), &saved).unwrap();
+                    commit(&mut base, &before, &m.text()).unwrap();
                 }
             });
             for worker in 0..8 {
@@ -338,19 +276,16 @@ mod tests {
     }
 
     #[test]
-    fn fragments_from_a_previous_process_incarnation_are_not_inherited() {
+    fn reused_tid_replaces_the_old_incarnation() {
         let r = Root::new("reuse");
-        replace(&mut r.base(), entry(10, "/a").text().as_bytes()).unwrap();
-        std::fs::create_dir_all(directory(&r.0)).unwrap();
-        let path = directory(&r.0).join(me().to_string());
-        let old = Membership {
-            processes: Vec::new(),
-            threads: vec![(20, (1, 1), "/old".into())],
-        };
-        std::fs::write(&path, old.text()).unwrap();
-        assert_eq!(read(&r.0).unwrap().threads.len(), 1);
+        let mut m = entry(10, "/a");
+        m.threads.push((20, (1, 1), "/old".into()));
+        replace(&mut r.base(), m.text().as_bytes()).unwrap();
         r.inherit(10, 20);
-        assert_eq!(group(&read(&r.0).unwrap(), 20), "/a");
+        let m = read(&r.0).unwrap();
+        assert_eq!(m.threads.len(), 2);
+        assert_eq!(group(&m, 20), "/a");
+        assert_eq!(m.threads[1].1, own_start().unwrap());
     }
 
     #[test]
@@ -360,32 +295,20 @@ mod tests {
         m.processes.push((me(), own_start().unwrap(), "/a".into()));
         replace(&mut r.base(), m.text().as_bytes()).unwrap();
         r.inherit(me(), 20);
-        assert!(!directory(&r.0).exists());
+        assert_eq!(
+            std::fs::read_to_string(cgroup_v1::state_path(&r.0)).unwrap(),
+            m.text()
+        );
         assert_eq!(read(&r.0).unwrap(), m);
     }
 
     #[test]
-    fn failed_commit_restores_base_and_fragments() {
-        let r = Root::new("rollback");
-        let mut base = r.base();
-        let before = entry(10, "/a").text();
-        replace(&mut base, before.as_bytes()).unwrap();
-        std::fs::create_dir_all(directory(&r.0)).unwrap();
-        let path = directory(&r.0).join("first");
-        let fragment = entry(20, "/a").text();
-        std::fs::write(&path, &fragment).unwrap();
-        // Force removal failure after the first fragment was removed.
-        let bad = directory(&r.0).join("directory");
-        std::fs::create_dir(&bad).unwrap();
-        let result = commit(
-            &mut base,
-            &before,
-            &entry(10, "/b").text(),
-            &[(path.clone(), fragment.clone()), (bad, String::new())],
-        );
-        assert!(result.is_err());
-        base.rewind().unwrap();
-        assert_eq!(text(&mut base).unwrap(), before);
-        assert_eq!(std::fs::read_to_string(path).unwrap(), fragment);
+    fn inherited_records_are_visible_to_native_init_without_consolidation() {
+        let r = Root::new("native");
+        replace(&mut r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.inherit(10, 20);
+        let raw = std::fs::read_to_string(cgroup_v1::state_path(&r.0)).unwrap();
+        assert_eq!(group(&Membership::parse(&raw), 20), "/a");
+        assert!(!r.0.with_extension("tasks.d").exists());
     }
 }

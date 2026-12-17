@@ -101,10 +101,9 @@ Measured on a loaded host (load average 90, other agents' boots running),
 
 ActivityManager's process groups constrain Darwin CPU/QoS and disk policy
 through the cgroup controllers, with freezer explicitly unavailable. Thread
-inheritance now records per-process membership fragments under shared locks;
-migrations and controller writes merge them under the existing exclusive
-transaction (#2389). Host checks cover concurrent births/reads/migrations,
-independent descendant membership, process-incarnation reuse and rollback.
+inheritance reads the shared hierarchy mapping and writes explicit overrides
+directly to the base under its lock (#2389). Host checks cover concurrent
+births, reads, migrations, independent descendant membership and TID reuse.
 Dead-task pruning reads each process incarnation's thread record once within
 the exclusive transaction, instead of rereading it for every tid (#2485).
 Twelve focused host checks and three original-bionic cgroup/priority checks
