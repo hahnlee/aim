@@ -390,6 +390,13 @@ sampling. One control used the [host-thread fallback](https://github.com/hahnlee
 The slowest candidate (2.936 s) was already 163 ms behind at odsign
 verification. The lookup gains did not consistently shorten boot.
 
+When a policy key is absent, directory walks now keep the host C
+string only for locked directories and reuse its allocation to track
+unlocked subtrees. In ten alternating release pairs on 0f7a9e4ad,
+thread CPU for 1,000 open/close cycles below an unlocked directory
+with another tree locked fell from 26.43 to 26.35 ms (all ten faster,
+five batches after warm-up). This did not consistently shorten boot.
+
 Kernfs has no fscrypt policy. Directory walks now skip policy probes on
 that mount type. A nested data mount still uses its own policy. In three
 diagnostic boots per build, SystemServer main-thread samples during the

@@ -7,13 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Four alternating pairs against 19b386bb7 reached SystemServer's
-`sys.boot_completed=1` at a median 1.939 vs 1.914 s from guest-init
-(all four faster). [Procfs link reads](boot-status/files.md) used less
-CPU. Zygote preload took 221 vs 212 ms but improved in only two pairs.
-BPF and odsign verification passed. Both builds recorded intermittent
-[GMS unstable aborts](https://github.com/hahnlee/aim/issues/3258).
-ActivityManager sometimes dropped the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
+Six alternating pairs against 0f7a9e4ad reached SystemServer's
+`sys.boot_completed=1` at a median 1.874 vs 1.879 s from guest-init.
+[Directory path handling](boot-status/files.md) saved some file-open
+CPU but boot was flat (three faster, median paired change +0.16 ms).
+BPF and odsign verification passed. ActivityManager sometimes dropped
+the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

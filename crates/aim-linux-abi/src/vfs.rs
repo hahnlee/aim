@@ -3199,24 +3199,27 @@ pub fn resolve_checked_new(
 /// path of the last such directory a walk passed, so that the directories
 /// below it are not asked.
 /// `stat` is the directory's host lstat where the walk took one. Returns
-/// the lock and the directory's host path.
+/// the lock and host path only when names need translation.
 fn dir_lock(
     dir: &str,
     unlocked: &mut Option<PathBuf>,
     stat: Option<&libc::stat>,
-) -> Result<(Lock, CString), Errno> {
+) -> Result<Option<(Lock, CString)>, Errno> {
     let (host, area) = lookup(dir);
-    let path = host_cstring(host.clone())?;
     if unlocked.as_ref().is_some_and(|root| host.starts_with(root))
         || crate::sys::fscrypt::off_data(&host, area)?
     {
-        return Ok((Lock::Plain, path));
+        return Ok(None);
     }
-    let lock = crate::sys::fscrypt::path_lock(&path, stat)?;
-    if let Lock::Unlocked = lock {
-        *unlocked = Some(host);
+    let path = host_cstring(host)?;
+    match crate::sys::fscrypt::path_lock(&path, stat)? {
+        lock @ Lock::Locked(..) => Ok(Some((lock, path))),
+        Lock::Unlocked => {
+            *unlocked = Some(OsString::from_vec(path.into_bytes()).into());
+            Ok(None)
+        }
+        Lock::Plain => Ok(None),
     }
-    Ok((lock, path))
 }
 
 /// The components a walk has passed: as the guest names them and, once a
@@ -3245,8 +3248,7 @@ impl Walk {
         let mut walk = Self::root();
         for name in dir.split('/').filter(|name| !name.is_empty()) {
             let name = name.as_bytes();
-            if locking {
-                let (lock, _) = walk.lock(None)?;
+            if locking && let Some((lock, _)) = walk.lock(None)? {
                 let shown = crate::sys::fscrypt::guest_name(&lock, name);
                 walk.append(&shown, name);
             } else {
@@ -3256,7 +3258,7 @@ impl Walk {
         Ok(walk)
     }
 
-    fn lock(&mut self, stat: Option<&libc::stat>) -> Result<(Lock, CString), Errno> {
+    fn lock(&mut self, stat: Option<&libc::stat>) -> Result<Option<(Lock, CString)>, Errno> {
         dir_lock(
             self.host.as_deref().unwrap_or(&self.guest),
             &mut self.unlocked,
@@ -3288,8 +3290,7 @@ impl Walk {
         new: bool,
         directory: Option<&libc::stat>,
     ) -> Result<(), Errno> {
-        let host = if locking {
-            let (lock, dir) = self.lock(directory)?;
+        let host = if locking && let Some((lock, dir)) = self.lock(directory)? {
             crate::sys::fscrypt::host_name(&lock, &dir, name, new)?
         } else {
             None
