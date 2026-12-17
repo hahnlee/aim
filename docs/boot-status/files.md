@@ -286,14 +286,18 @@ apps with 83 native forks and no fallback.
 
 ## Descriptor links
 
-During one diagnostic preload on 19b386bb7, three idmap2 executions
-spent 4.55 ms in 169 readlinkat calls. Procfs now resolves its dynamic
-`self` and `thread-self` links without probing kernfs control storage
-for the links themselves. The target still goes through normal stat.
-In eight alternating pairs, process CPU for 1,000 verified descriptor
-readlinks fell from 21.63 to 15.28 ms for platform.xml, 20.86 to
-14.63 ms for liblog.so and 21.65 to 15.33 ms for the benchmark under
-/data (five batches after warm-up, all pairs faster).
+Procfs handles its dynamic self links and skips regular control lookups
+for `/proc`, PID directories and their `fd` and `task` directories.
+Directory search still checks recorded modes and process visibility.
+Against ae3bc9f14, median guest CPU for 1,000 verified descriptor readlinks
+fell from 15.48 to 3.34 ms for platform.xml, 14.71 to 2.62 ms for liblog.so
+and 15.40 to 3.21 ms for the benchmark under /data (five batches after
+warm-up, all eight alternating pairs faster).
+
+Across six alternating boot pairs, Zygote start to SystemServer setting
+`sys.system_server.start_count=1` fell from 469.7 to 435.0 ms. Zygote
+itself started 19.6 ms earlier, so the full boot delta includes other
+variation. Guest-init CPU through 3.45 s rose from 1,382 to 1,402 ms.
 
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`
 calls through boot completion queried `/proc/self/fd/N`. They accounted

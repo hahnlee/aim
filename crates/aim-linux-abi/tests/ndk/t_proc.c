@@ -183,6 +183,10 @@ static void setproctitle_area(void) {
 }
 
 static void fds_and_links(void) {
+  struct stat dir;
+  CHECK(stat("/proc", &dir) == 0 && S_ISDIR(dir.st_mode));
+  CHECK(stat("/proc/self/fd", &dir) == 0 && S_ISDIR(dir.st_mode));
+  CHECK(stat("/proc/self/task", &dir) == 0 && S_ISDIR(dir.st_mode));
   char link[256];
   ssize_t n = readlink("/proc/self/exe", link, sizeof link - 1);
   CHECK(n > 0);

@@ -7,10 +7,9 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs against 0f7a9e4ad reached SystemServer's
-`sys.boot_completed=1` at a median 1.874 vs 1.879 s from guest-init.
-[Directory path handling](boot-status/files.md) saved some file-open
-CPU but boot was flat (three faster, median paired change +0.16 ms).
+Six alternating pairs against ae3bc9f14 reached SystemServer's
+`sys.boot_completed=1` at a median 1.929 vs 1.880 s from guest-init.
+All six were faster with [procfs directory checks](boot-status/files.md#descriptor-links).
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

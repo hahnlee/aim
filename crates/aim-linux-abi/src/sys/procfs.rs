@@ -2321,7 +2321,15 @@ pub(super) fn stat_known(
     let conf6 = canon
         .strip_prefix("/proc/sys/net/ipv6/conf/")
         .and_then(super::ipv6conf::file_mode);
+    // Procfs owns these directories. They can contain controls but cannot
+    // themselves be regular control files. Keep recorded directory modes.
+    let proc_dir = canon == "/proc"
+        || canon.strip_prefix("/proc/").is_some_and(|rest| {
+            let (pid, tail) = rest.split_once('/').unwrap_or((rest, ""));
+            matches!(tail, "" | "fd" | "task") && pid.parse::<u32>().is_ok()
+        });
     if !alias
+        && !proc_dir
         && conf6.is_none()
         && !device_tree(guest)
         && kernfs.1 == Area::Kernfs
