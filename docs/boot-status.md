@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Init runs linkerconfig while creating APEX data directories and waits
-for both before starting delayed services. Full APEX configuration took
-27.6 vs 32.5 ms in six alternating pairs against 785b0dceb, faster in
-all six. SystemServer set `sys.boot_completed=1` at a median 1.900 vs
-1.902 s from guest-init. Four pairs were faster. Guest-init CPU through
-3.45 s was 1.397 vs 1.381 s.
+KeyMint and Gatekeeper start before the DATA wait. Keystore2 starts
+after the mount. In separate six-run series against 5ea8783e3, the
+median from Keystore2 launch to module hash delivery was 59.5 vs
+63.6 ms. SystemServer set `sys.boot_completed=1` at 1.855 vs 1.900 s
+from guest-init. The runs used separate stopped seeds and were not
+interleaved. Guest-init CPU through 3.45 s was 1.391 vs 1.397 s.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
