@@ -217,7 +217,10 @@ rlimit	13	40	40
   and after `execve`. A process keeps its entry open and rewrites it in
   place on every credential change, under an exclusive `flock`, padding
   a shorter text with empty lines; readers take a shared `flock` around
-  their read. It never writes through guest-init's link: a process whose
+  their read. The syscall layer reopens the PID path on every peer lookup.
+  It can reuse a parsed identity from a locked read-only mapping only if the
+  inode, length and every byte still match. Init links use ordinary reads.
+  It never writes through guest-init's link: a process whose
   entry is that link replaces it with a file of its own first. The entry
   goes when a parent in the namespace reaps
   the process (until then it is a zombie there, whose uid SIGCHLD and

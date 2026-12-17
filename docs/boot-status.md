@@ -7,9 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-[Cgroup inheritance](boot-status/timeline.md#from-package-readiness-to-activitymanager-readiness)
-used less CPU in repeated creator lookups. Eight paired boots measured
-1.876 vs 1.871 s. Guest-init CPU through 3.45 s rose from 1.571 to 1.617 s.
+[Peer credential lookups](boot-status/files.md#peer-identity-lookups)
+used less CPU in standalone tests. Eight alternating pairs against
+f436d60ea measured 1.892 vs 1.886 s to boot and 1.600 vs 1.580 s of
+guest-init CPU through 3.45 s. Both improved in five pairs. DATA attachment
+also fell by 6 ms, so the boot difference is inconclusive.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
