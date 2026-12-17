@@ -75,7 +75,7 @@ fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<(Locked, PathBuf)
             .write(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .mode(0o600)
-            .open(path.with_extension("lock"))
+            .open(dir.join(receipt.lock_name()))
             .map_err(io_error)?,
     );
     loop {

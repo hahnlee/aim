@@ -63,6 +63,11 @@ impl Receipt {
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
+    /// Only the lock is striped. Keep the full generation for records and
+    /// hold at most one stripe at a time, since unrelated sockets can collide.
+    pub fn lock_name(self) -> String {
+        format!("{:02x}.lock", self.generation[0])
+    }
     pub fn validate(self, fd: RawFd) -> io::Result<()> {
         if identity(fd)? != self.identity {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -201,7 +206,7 @@ pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Resul
             .truncate(false)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .mode(0o600)
-            .open(path.with_extension("lock"))?,
+            .open(dir.join(receipt.lock_name()))?,
     );
     loop {
         if unsafe { libc::flock(lock.0.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -255,7 +260,14 @@ mod tests {
         assert_eq!(Receipt::from_bytes(&receipt.to_bytes()).unwrap(), receipt);
         receipt.validate(source.as_raw_fd()).unwrap();
         assert!(receipt.validate(peer.as_raw_fd()).is_err());
-        let bytes = std::fs::read(root.join("socket-inodes").join(receipt.name())).unwrap();
+        let dir = root.join("socket-inodes");
+        let mut collision = receipt;
+        collision.generation[15] ^= 1;
+        assert_eq!(receipt.lock_name(), collision.lock_name());
+        assert_ne!(receipt.name(), collision.name());
+        assert!(dir.join(collision.lock_name()).is_file());
+        let bytes = std::fs::read(dir.join(receipt.name())).unwrap();
+        assert!(decode(&bytes, collision).is_err());
         let record = decode(&bytes, receipt).unwrap();
         assert_eq!(record.uid, unsafe { libc::getuid() });
         let other = Receipt::mint(peer.as_raw_fd()).unwrap();

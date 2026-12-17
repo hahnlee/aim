@@ -20,6 +20,12 @@ after estimated boot completion was similar (496 vs 486 ms).
 Cleanup overlaps boot, so its CPU saving does not translate directly
 into elapsed time.
 
+Native init and the syscall layer select a socket inode lock by the first
+byte of the random allocation generation. Records still use all 16 bytes.
+Replaying the names from one stopped runtime maps 2,272 locks to 256,
+eliminating 2,016 of 9,829 entries. Unrelated sockets in the same bucket
+serialize metadata updates. The effect on boot time is unmeasured.
+
 ## Data image attachment
 
 [DATA startup](../storage.md) waits for diskutil to attach the device
