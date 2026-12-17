@@ -1082,6 +1082,12 @@ fn dac_capabilities(id: &super::cred::Identity, kind: usize) -> u64 {
 
 /// A resolved prefix has no remaining symlinks. Do not recurse through stat_at.
 pub(super) fn path_stat(guest: &str) -> Result<libc::stat, crate::errno::Errno> {
+    if vfs::cgroup(guest).is_some() {
+        let host = vfs::lookup(guest).0;
+        if aim_storage::kernfs::attrs(&host).is_ok() {
+            return super::control::stat(&host);
+        }
+    }
     if let Some(route) = vfs::fuse_route(guest) {
         return super::fuse_client::stat(&route, None, None);
     }

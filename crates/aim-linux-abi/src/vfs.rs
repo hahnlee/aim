@@ -1628,6 +1628,12 @@ pub(crate) fn data_pending() -> bool {
 /// nothing else fills, so a name is found and removed quickly), or in
 /// `$TMPDIR` without a runtime directory.
 pub(crate) fn unnamed_file(prefix: &str) -> Result<i32, Errno> {
+    scratch_fd(prefix, None)
+}
+pub(crate) fn unnamed_control(flags: i32) -> Result<i32, Errno> {
+    scratch_fd("control", Some(flags))
+}
+fn scratch_fd(prefix: &str, flags: Option<i32>) -> Result<i32, Errno> {
     static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
     let directory = match (SCRATCH.get(), runtime_dir()) {
         (Some(scratch), _) => scratch.clone(),
@@ -1648,6 +1654,26 @@ pub(crate) fn unnamed_file(prefix: &str) -> Result<i32, Errno> {
     let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
     if fd < 0 {
         return Err(errno::last());
+    }
+    if let Some(flags) = flags {
+        // Reopen with the requested access mode before unlinking. The
+        // guest umask must not restrict the private carrier.
+        let opened = unsafe {
+            if libc::fchmod(fd, 0o600) < 0 {
+                -1
+            } else {
+                libc::open(
+                    template.as_ptr().cast(),
+                    flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_SYMLINK),
+                )
+            }
+        };
+        let error = errno::last();
+        unsafe {
+            libc::unlink(template.as_ptr().cast());
+            libc::close(fd);
+        }
+        return if opened < 0 { Err(error) } else { Ok(opened) };
     }
     // SAFETY: the name mkstemp just made.
     unsafe { libc::unlink(template.as_ptr().cast()) };

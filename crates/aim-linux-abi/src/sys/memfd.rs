@@ -732,7 +732,7 @@ fn read_noexec_scope() -> Result<u32, errno::Errno> {
     if area != crate::vfs::Area::Kernfs {
         return Ok(0);
     }
-    match std::fs::read(host) {
+    match aim_storage::kernfs::read(host) {
         Ok(bytes) => parse_noexec(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(errno::from_darwin(
@@ -781,7 +781,8 @@ pub(super) fn write_noexec(bytes: &[u8]) -> Result<Option<Vec<u8>>, errno::Errno
     }
     let store = || -> std::io::Result<()> {
         std::fs::create_dir_all(host.parent().unwrap())?;
-        std::fs::write(&host, format!("{value}\n"))
+        aim_storage::kernfs::create(&host, 0o644, [])?;
+        aim_storage::kernfs::write(&host, format!("{value}\n"))
     };
     store().map_err(|e| errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
     Ok(Some(format!("{value}\n").into_bytes()))

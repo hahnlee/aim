@@ -1295,6 +1295,7 @@ pub fn on_close(fd: i32) {
     }
     match get(fd) {
         None => return,
+        Some(Kind::Knob(k)) if matches!(&*k, super::knob::Knob::Control(_)) => {}
         Some(Kind::Content | Kind::Knob(_)) => super::procfs::recycle(fd),
         Some(_) => {}
     }
@@ -1456,7 +1457,7 @@ pub(super) fn adopt_untyped(fd: i32) {
     super::bpf::adopt(fd);
     random::adopt(fd);
     super::kmsg::adopt(fd);
-    super::cgroup::adopt(fd);
+    super::control::adopt(fd);
 }
 
 /// Give the fds inherited across exec their Linux state.

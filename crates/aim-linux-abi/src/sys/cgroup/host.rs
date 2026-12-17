@@ -29,7 +29,7 @@ impl Default for Policy {
 }
 
 fn value(dir: &Path, name: &str) -> Result<String, Errno> {
-    std::fs::read_to_string(dir.join(name)).map_err(io_error)
+    aim_storage::kernfs::read_to_string(dir.join(name)).map_err(io_error)
 }
 
 fn number(dir: &Path, name: &str) -> Result<f64, Errno> {
@@ -324,8 +324,8 @@ mod tests {
         let child = dir.join("child");
         cgroup_v1::populate(Controller::Cpu, &dir, Some(&root)).unwrap();
         cgroup_v1::populate(Controller::Cpu, &child, Some(&dir)).unwrap();
-        std::fs::write(dir.join("cpu.uclamp.max"), "20.00\n").unwrap();
-        std::fs::write(child.join("cpu.uclamp.min"), "80.00\n").unwrap();
+        aim_storage::kernfs::write(dir.join("cpu.uclamp.max"), "20.00\n").unwrap();
+        aim_storage::kernfs::write(child.join("cpu.uclamp.min"), "80.00\n").unwrap();
         let mut p = Policy {
             min: INTERACTIVE,
             ..Policy::default()
@@ -348,14 +348,14 @@ mod tests {
         std::fs::create_dir_all(&io).unwrap();
         cgroup_v1::populate(Controller::Cpuset, &cpus, None).unwrap();
         cgroup_v1::populate(Controller::Cpuset, &child, Some(&cpus)).unwrap();
-        std::fs::write(cpus.join("cpus"), "0-3\n").unwrap();
-        std::fs::write(child.join("cpus"), "0-1\n").unwrap();
+        aim_storage::kernfs::write(cpus.join("cpus"), "0-3\n").unwrap();
+        aim_storage::kernfs::write(child.join("cpus"), "0-1\n").unwrap();
         let mut p = Policy::default();
         constrain(&mut p, Controller::Cpuset, &child, &cpus).unwrap();
         assert_eq!(p, Policy::default());
         cgroup_v1::populate(Controller::Blkio, &io, None).unwrap();
         for (value, want) in [("promote-to-rt", 1), ("restrict-to-be", 4), ("idle", 3)] {
-            std::fs::write(io.join("blkio.prio.class"), value).unwrap();
+            aim_storage::kernfs::write(io.join("blkio.prio.class"), value).unwrap();
             constrain(&mut p, Controller::Blkio, &io, &io).unwrap();
             assert_eq!(p.io, want);
         }
@@ -402,7 +402,11 @@ mod tests {
         }
         let foreground = cpu.join("foreground");
         let mask = cpuset.join("foreground/cpus");
-        std::fs::copy(cpuset.join("cpus"), &mask).unwrap();
+        aim_storage::kernfs::write(
+            &mask,
+            aim_storage::kernfs::read(cpuset.join("cpus")).unwrap(),
+        )
+        .unwrap();
         let policy = || {
             let mut p = Policy {
                 min: INTERACTIVE,
@@ -432,10 +436,10 @@ mod tests {
         // Device CPU masks and utilization caps can change without changing
         // these profiles. They cannot demote normal or urgent audio threads,
         // nor request task suppression (max/fair_max == BACKGROUND).
-        std::fs::write(cpuset.join("cpus"), "0-3\n").unwrap();
-        std::fs::write(&mask, "0-1\n").unwrap();
+        aim_storage::kernfs::write(cpuset.join("cpus"), "0-3\n").unwrap();
+        aim_storage::kernfs::write(&mask, "0-1\n").unwrap();
         for max in ["max", "50", "25", "0"] {
-            std::fs::write(foreground.join("cpu.uclamp.max"), max).unwrap();
+            aim_storage::kernfs::write(foreground.join("cpu.uclamp.max"), max).unwrap();
             let p = policy();
             assert!(p.max >= DEFAULT && p.fair_max >= DEFAULT, "{max}: {p:?}");
             assert_eq!(p.io, 0, "{max}");

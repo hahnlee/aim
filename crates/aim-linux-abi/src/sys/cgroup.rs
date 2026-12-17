@@ -5,8 +5,8 @@
 //! and only an empty one can be removed.
 //!
 //! Which group each task is in is kernel state shared by the processes of a
-//! boot: a text file next to the hierarchy ([`cgroup_v1::state_path`]),
-//! mapped for inheritance and changed under `flock`, naming the groups
+//! boot: a snapshot on the hierarchy directory,
+//! changed under `flock`, naming the groups
 //! of processes that left the root and of threads moved alone. A thread
 //! is in its process's group
 //! unless it was moved alone; a new thread is in its creator's, a fork
@@ -23,9 +23,7 @@ pub(super) use host::qos as clamp_qos;
 pub(crate) use host::{Policy, apply as apply_policy};
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
-use std::os::fd::AsRawFd as _;
-use std::os::unix::ffi::OsStrExt as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -54,6 +52,9 @@ pub struct Open {
 }
 
 impl Open {
+    pub(super) fn host(&self) -> PathBuf {
+        self.dir.join(&self.name)
+    }
     fn new(
         controller: Option<Controller>,
         root: PathBuf,
@@ -190,9 +191,8 @@ fn transact<R>(
 ) -> Result<R, Errno> {
     let _own = super::fork::spawn::own_fds();
     let _policy = state::policy_lock(root, libc::LOCK_EX)?;
-    let mut file = state::lock_file(&cgroup_v1::state_path(root), libc::LOCK_EX)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(io_error)?;
+    let file = state::lock_file(root, libc::LOCK_EX)?;
+    let text = state::text(&file)?;
     let mut m = Membership::parse(&text);
     prune(&mut m);
     let old = m.clone();
@@ -200,7 +200,7 @@ fn transact<R>(
     let new = m.text();
     if new != text {
         host::update(root, &old, &m, None)?;
-        if let Err(error) = state::commit(&mut file, &text, &new) {
+        if let Err(error) = state::replace(&file, new.as_bytes()) {
             host::update(root, &m, &old, None)?;
             return Err(error);
         }
@@ -313,7 +313,7 @@ fn content(open: &Open) -> Result<Vec<u8>, Errno> {
             Ok(format!("populated {}\n", u8::from(populated)).into_bytes())
         }
         File::Controllers | File::SubtreeControl => Ok(Vec::new()),
-        _ => std::fs::read(open.dir.join(&open.name))
+        _ => aim_storage::kernfs::read(open.dir.join(&open.name))
             .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))),
     }
 }
@@ -355,9 +355,9 @@ fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
     }
     // cpuset_can_attach_check: a cpuset with no cpus or mems takes no task.
     if open.controller == Some(Controller::Cpuset)
-        && ["cpus", "mems"]
-            .iter()
-            .any(|f| std::fs::read_to_string(open.dir.join(f)).is_ok_and(|v| v.trim().is_empty()))
+        && ["cpus", "mems"].iter().any(|f| {
+            aim_storage::kernfs::read_to_string(open.dir.join(f)).is_ok_and(|v| v.trim().is_empty())
+        })
     {
         return Err(ENOSPC);
     }
@@ -446,7 +446,7 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
         File::ReleaseAgent if !super::cred::capable(CAP_SYS_ADMIN) => Err(EPERM),
         file => transact(&open.root, |m| {
             let path = open.dir.join(&open.name);
-            let before = std::fs::read(&path).map_err(io_error)?;
+            let before = aim_storage::kernfs::read(&path).map_err(io_error)?;
             let effective = match file {
                 File::Cpus => Some(open.dir.join("effective_cpus")),
                 File::Mems => Some(open.dir.join("effective_mems")),
@@ -454,7 +454,7 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
             };
             let effective_before = effective
                 .as_ref()
-                .map(std::fs::read)
+                .map(aim_storage::kernfs::read)
                 .transpose()
                 .map_err(io_error)?;
             cgroup_v1::write(
@@ -479,9 +479,9 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
                     | File::PrioClass
             );
             if affects_policy && let Err(error) = host::update(&open.root, m, m, Some(&open.dir)) {
-                std::fs::write(path, before).map_err(io_error)?;
+                aim_storage::kernfs::write(path, before).map_err(io_error)?;
                 if let Some((path, before)) = effective.zip(effective_before) {
-                    std::fs::write(path, before).map_err(io_error)?;
+                    aim_storage::kernfs::write(path, before).map_err(io_error)?;
                 }
                 host::update(&open.root, m, m, Some(&open.dir))?;
                 return Err(error);
@@ -555,34 +555,6 @@ pub(super) fn opened(fd: i32, host: &Path, controller: Option<Controller>, root:
     }
 }
 
-/// `fd`, an inherited or received descriptor, is a control file if its
-/// host file is one; the caller's credentials stand for the opener's.
-pub(super) fn adopt(fd: i32) -> bool {
-    let hierarchies = hierarchies();
-    if hierarchies.is_empty() {
-        return false;
-    }
-    let mut buf = vec![0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH into a PATH_MAX buffer.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
-        return false;
-    }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let host = PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len]));
-    let Some((controller, root)) = hierarchies.into_iter().find(|(_, root)| {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        host.starts_with(&root)
-    }) else {
-        return false;
-    };
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
-    if !host.is_file() {
-        return false;
-    }
-    opened(fd, &host, controller, root);
-    matches!(fdtab::get(fd), Some(Kind::Cgroup(_)))
-}
-
 /// After a mkdir at `host` (guest `guest`) in the hierarchy: the new
 /// group's control files, owned by the creator unless it is root
 /// (`cgroup_kn_set_ugid`).
@@ -598,18 +570,18 @@ pub(super) fn made_group(host: &Path, guest: &str) -> Result<(), Errno> {
     .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
     let id = super::cred::current();
     let (uid, gid) = (id.uid[3], id.gid[3]);
-    for (file, mode) in made {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
-        super::attrs::record(
-            super::attrs::Host::Path(&path),
-            || format!("{guest}/{name}"),
-            super::attrs::Attr {
-                uid: Some(uid),
-                gid: Some(gid),
-                mode: Some(mode),
-            },
-        );
+    if uid != 0 || gid != 0 {
+        for (file, _) in made {
+            aim_storage::kernfs::change(
+                &file,
+                aim_storage::guest_inode::GuestInode {
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    mode: None,
+                },
+            )
+            .map_err(io_error)?;
+        }
     }
     Ok(())
 }

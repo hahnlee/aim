@@ -438,7 +438,7 @@ fn parse_int(s: &str, signed: bool) -> Result<i128, i32> {
 fn default_value(c: Controller, f: File, parent: Option<&Path>) -> String {
     let parent_value = |name: &str| {
         parent
-            .and_then(|p| fs::read_to_string(p.join(name)).ok())
+            .and_then(|p| crate::kernfs::read_to_string(p.join(name)).ok())
             .unwrap_or_default()
     };
     let inherited = |name: &str| {
@@ -496,8 +496,9 @@ pub fn populate(
     let mut made = Vec::new();
     for (name, f, mode) in files(c, parent.is_none()) {
         let path = dir.join(&name);
-        fs::write(&path, default_value(c, f, parent))?;
-        made.push((path, mode));
+        if crate::kernfs::create(&path, mode, default_value(c, f, parent))? {
+            made.push((path, mode));
+        }
     }
     Ok(made)
 }
@@ -508,11 +509,11 @@ fn parent_of<'a>(dir: &'a Path, root: &Path) -> Option<&'a Path> {
 }
 
 fn read_flag(dir: &Path, name: &str) -> bool {
-    fs::read_to_string(dir.join(name)).is_ok_and(|v| v.trim() == "1")
+    crate::kernfs::read_to_string(dir.join(name)).is_ok_and(|v| v.trim() == "1")
 }
 
 fn read_list(dir: &Path, name: &str) -> Vec<usize> {
-    fs::read_to_string(dir.join(name))
+    crate::kernfs::read_to_string(dir.join(name))
         .ok()
         .and_then(|v| parse_list(v.trim(), NR_CPUS).ok())
         .unwrap_or_default()
@@ -602,7 +603,7 @@ fn validate_cpuset(dir: &Path, root: &Path, trial: &Cpuset, populated: bool) -> 
 }
 
 fn store(path: &Path, value: &str) -> Result<(), i32> {
-    fs::write(path, value).map_err(|_| EIO)
+    crate::kernfs::write(path, value).map_err(|_| EIO)
 }
 
 /// `cgroup_parse_float(s, 2)`: a decimal with up to two places, in
@@ -798,12 +799,57 @@ pub fn group_path(dir: &Path, root: &Path) -> String {
     }
 }
 
-/// The file next to the hierarchy at `root` that holds which group each
-/// task is in.
-pub fn state_path(root: &Path) -> PathBuf {
-    let mut name = root.file_name().unwrap_or_default().to_os_string();
-    name.push(".tasks");
-    root.with_file_name(name)
+const MEMBERS: &std::ffi::CStr = c"dev.aim.membership";
+
+/// The hierarchy directory owns the membership snapshot. A single xattr
+/// replacement publishes a complete generation, including to native init.
+pub fn membership(root: &std::fs::File) -> std::io::Result<String> {
+    use std::os::fd::AsRawFd;
+    let mut data = Vec::<u8>::with_capacity(1024);
+    loop {
+        // SAFETY: the kernel initializes at most capacity bytes.
+        let n = unsafe {
+            libc::fgetxattr(
+                root.as_raw_fd(),
+                MEMBERS.as_ptr(),
+                data.as_mut_ptr().cast(),
+                data.capacity(),
+                0,
+                0,
+            )
+        };
+        if n >= 0 {
+            unsafe { data.set_len(n as usize) };
+            return String::from_utf8(data).map_err(|_| std::io::ErrorKind::InvalidData.into());
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ENOATTR) => return Ok(String::new()),
+            Some(libc::ERANGE) => data
+                .try_reserve_exact(data.capacity() * 2)
+                .map_err(std::io::Error::other)?,
+            _ => return Err(e),
+        }
+    }
+}
+
+pub fn set_membership(root: &std::fs::File, data: &[u8]) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the directory descriptor and input remain live for the call.
+    if unsafe {
+        libc::fsetxattr(
+            root.as_raw_fd(),
+            MEMBERS.as_ptr(),
+            data.as_ptr().cast(),
+            data.len(),
+            0,
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A process's start time, which tells it from a later one of the same pid.
@@ -954,17 +1000,20 @@ mod tests {
     fn cpusets_validate_against_parent_children_and_tasks() {
         let top = root("cpuset");
         populate(Controller::Cpuset, &top, None).unwrap();
-        let online = fs::read_to_string(top.join("cpus")).unwrap();
+        let online = crate::kernfs::read_to_string(top.join("cpus")).unwrap();
         let a = top.join("a");
         fs::create_dir(&a).unwrap();
         populate(Controller::Cpuset, &a, Some(&top)).unwrap();
-        assert_eq!(fs::read_to_string(a.join("cpus")).unwrap(), "\n");
+        assert_eq!(crate::kernfs::read_to_string(a.join("cpus")).unwrap(), "\n");
         let w = |dir: &Path, f, v: &str, populated| write(f, dir, &top, v.as_bytes(), 0, populated);
         assert_eq!(w(&top, File::Cpus, "0", false), Err(EACCES));
         w(&a, File::Mems, "0", false).unwrap();
         w(&a, File::Cpus, "0", true).unwrap();
         assert_eq!(w(&a, File::Cpus, "", true), Err(ENOSPC));
-        assert_eq!(fs::read_to_string(a.join("effective_cpus")).unwrap(), "0\n");
+        assert_eq!(
+            crate::kernfs::read_to_string(a.join("effective_cpus")).unwrap(),
+            "0\n"
+        );
         assert_eq!(w(&a, File::Mems, "1", false), Err(ERANGE));
         // A child must stay within its parent, the parent cover its children.
         let b = a.join("b");
@@ -980,9 +1029,12 @@ mod tests {
         let c = a.join("c");
         fs::create_dir(&c).unwrap();
         populate(Controller::Cpuset, &c, Some(&a)).unwrap();
-        assert_eq!(fs::read_to_string(c.join("cpus")).unwrap(), "0\n");
         assert_eq!(
-            fs::read_to_string(c.join("cgroup.clone_children")).unwrap(),
+            crate::kernfs::read_to_string(c.join("cpus")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            crate::kernfs::read_to_string(c.join("cgroup.clone_children")).unwrap(),
             "1\n"
         );
         fs::remove_dir_all(&top).unwrap();
@@ -998,12 +1050,15 @@ mod tests {
         let w = |dir: &Path, f, v: &str| write(f, dir, &top, v.as_bytes(), 0, false);
         assert_eq!(w(&top, File::Shares, "512"), Err(EINVAL));
         w(&g, File::Shares, "1").unwrap();
-        assert_eq!(fs::read_to_string(g.join("cpu.shares")).unwrap(), "2\n");
+        assert_eq!(
+            crate::kernfs::read_to_string(g.join("cpu.shares")).unwrap(),
+            "2\n"
+        );
         assert_eq!(w(&g, File::Idle, "2"), Err(EINVAL));
         assert_eq!(w(&g, File::UclampLatencySensitive, "2"), Err(EINVAL));
         w(&g, File::UclampMin, "1").unwrap();
         assert_eq!(
-            fs::read_to_string(g.join("cpu.uclamp.min")).unwrap(),
+            crate::kernfs::read_to_string(g.join("cpu.uclamp.min")).unwrap(),
             "1.00\n"
         );
         let blk = root("blkio");
@@ -1011,7 +1066,7 @@ mod tests {
         let w = |f, v: &str, off| write(f, &blk, &blk, v.as_bytes(), off, false);
         w(File::PrioClass, "idle\n", 0).unwrap();
         assert_eq!(
-            fs::read_to_string(blk.join("blkio.prio.class")).unwrap(),
+            crate::kernfs::read_to_string(blk.join("blkio.prio.class")).unwrap(),
             "idle\n"
         );
         assert_eq!(w(File::PrioClass, "idle", 4), Err(EIO));
@@ -1032,10 +1087,6 @@ mod tests {
         assert!(!m.names("/top"));
         assert!(m.names("/"));
         assert_eq!(group_path(Path::new("/r/a/b"), Path::new("/r")), "/a/b");
-        assert_eq!(
-            state_path(Path::new("/run/cgroup-v1/cpu")),
-            Path::new("/run/cgroup-v1/cpu.tasks")
-        );
     }
 
     #[test]

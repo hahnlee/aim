@@ -7,10 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-Process records and mount journals now share boot-scoped storage.
-Four alternating repeat pairs against de0203aff measured 1.821 vs 1.869 s
-to boot (four slower) and 1.630 vs 1.453 s of guest-init CPU through 3.45 s
-(four lower). Background launch counts differed ([#3259](https://github.com/hahnlee/aim/issues/3259)).
+Cgroup controls, membership and recorded kernfs values now use directory
+attributes. After the app run, the cgroup and kernfs trees contained zero
+regular files. Open controls use immediately unlinked descriptors.
+Two alternating repeat pairs against 39b8066d4 measured 1.919 vs 2.041 s
+to boot and 1.460 vs 1.255 s of guest-init CPU through 3.45 s. Both boots
+were slower, with 52 ms more median wait for DATA attachment. Background
+launch counts varied ([#3259](https://github.com/hahnlee/aim/issues/3259)).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

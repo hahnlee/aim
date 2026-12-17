@@ -16,6 +16,7 @@ use crate::errno::{self, Errno};
 /// Fork carries this identity, never a callback or the opener's credentials.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Knob {
+    Control(std::path::PathBuf),
     MemfdNoexec,
     Ipv6(super::ipv6conf::Scope, String),
     SelinuxAttr(i32, String),
@@ -31,6 +32,7 @@ pub enum Knob {
 impl Knob {
     fn request(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
         match self {
+            Self::Control(_) => unreachable!("stored controls use positional I/O"),
             Self::MemfdNoexec => super::memfd::write_noexec(bytes),
             Self::Ipv6(scope, name) => super::ipv6conf::write(*scope, name, bytes),
             Self::SelinuxAttr(opener, name) => super::selinuxfs::write_attr(*opener, name, bytes),
@@ -48,6 +50,10 @@ impl Knob {
 
 pub(super) fn save(k: &Knob, w: &mut super::fork_state::Writer) {
     match k {
+        Knob::Control(path) => {
+            w.u32(10);
+            w.path(path);
+        }
         Knob::MemfdNoexec => w.u32(0),
         Knob::Ipv6(scope, name) => {
             w.u32(1);
@@ -112,6 +118,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
         2 => Knob::SelinuxAttr(r.i32(), r.str()),
         3 => Knob::SelinuxAccess,
         4 => Knob::SelinuxContext,
+        10 => Knob::Control(r.path()),
         9 => Knob::TimerSlack(r.i32(), r.i32()),
         5 => Knob::OomScoreAdj(r.i32()),
         6 => Knob::Comm(r.i32()),
@@ -136,6 +143,9 @@ pub fn open(contents: &[u8], cloexec: bool, owner: Knob) -> i64 {
 
 /// write/writev on a knob: the whole write is one request.
 pub fn write(fd: i32, k: &Knob, iov: &[libc::iovec]) -> i64 {
+    if let Knob::Control(path) = k {
+        return super::control::io(fd, path, iov, None, true);
+    }
     let req = user_try!(super::user_memory::gather(iov));
     let reply = match k.request(&req) {
         Ok(reply) => reply,
@@ -186,6 +196,7 @@ mod tests {
             Knob::SelinuxContext,
             Knob::OomScoreAdj(43),
             Knob::TimerSlack(43, 44),
+            Knob::Control("kernfs/key".into()),
             Knob::Comm(44),
             Knob::Uevent(super::super::uevent::Device {
                 devpath: "/devices/virtual/input/input0/event0".into(),

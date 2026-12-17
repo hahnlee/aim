@@ -400,7 +400,12 @@ impl FsOps {
         for (file, mode) in made {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             let resolved = self.resolve(&format!("{dir}/{name}"), false)?;
-            self.record_attrs(&resolved, Some(uid), Some(gid), Some(*mode));
+            self.attrs.push(AttrRecord {
+                guest: resolved.guest,
+                uid: Some(uid),
+                gid: Some(gid),
+                mode: Some(*mode),
+            });
         }
         Ok(())
     }
@@ -435,7 +440,11 @@ impl FsOps {
         content: &str,
     ) -> FsResult {
         let failed = |errno| format!("Unable to write to file '{path}': {}", errno_text(errno));
-        let Some(dir) = resolved.host.parent().filter(|_| resolved.host.is_file()) else {
+        let Some(dir) = resolved
+            .host
+            .parent()
+            .filter(|_| aim_storage::kernfs::attrs(&resolved.host).is_ok())
+        else {
             return Err(failed(if resolved.host.is_dir() {
                 libc::EISDIR
             } else {
@@ -450,7 +459,8 @@ impl FsOps {
         let file = cgroup_v1::file(controller, dir == root, &name)
             .ok_or_else(|| failed(cgroup_v1::EACCES))?;
         if self.apply {
-            let populated = fs::read_to_string(cgroup_v1::state_path(root))
+            let populated = fs::File::open(root)
+                .and_then(|dir| cgroup_v1::membership(&dir))
                 .map(|text| {
                     cgroup_v1::Membership::parse(&text).names(&cgroup_v1::group_path(dir, root))
                 })
@@ -479,7 +489,8 @@ impl FsOps {
             }));
         }
         let group = cgroup_v1::group_path(&resolved.host, root);
-        let tasks = fs::read_to_string(cgroup_v1::state_path(root))
+        let tasks = fs::File::open(root)
+            .and_then(|dir| cgroup_v1::membership(&dir))
             .map(|text| cgroup_v1::Membership::parse(&text).names(&group))
             .unwrap_or(false);
         if resolved.host == root || tasks || !cgroup_v1::children(&resolved.host).is_empty() {
@@ -599,7 +610,11 @@ impl FsOps {
             if let Some(parent) = resolved.host.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            fs::write(&resolved.host, content).map_err(|e| e.to_string())?;
+            if !aim_storage::kernfs::create(&resolved.host, 0o644, content)
+                .map_err(|e| e.to_string())?
+            {
+                aim_storage::kernfs::write(&resolved.host, content).map_err(|e| e.to_string())?;
+            }
         }
         Ok(Effect::Recorded(format!(
             "{} = {:?} (kernfs value for the syscall layer's {} emulation)",
@@ -713,12 +728,57 @@ impl FsOps {
         }
     }
 
+    fn control_attrs(
+        &mut self,
+        r: &Resolved,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mode: Option<u32>,
+    ) -> Result<bool, String> {
+        if !self.apply
+            || !matches!(r.area, Area::Writable { .. } | Area::Kernfs { .. })
+            || r.host.exists()
+        {
+            return Ok(false);
+        }
+        if !matches!(r.area, Area::Kernfs { .. })
+            && self.cgroup_of(r).is_none()
+            && !self.map.entries().iter().any(|e| {
+                matches!(e.kind, crate::paths::MapKind::Cgroup2) && r.host.starts_with(&e.host)
+            })
+        {
+            return Ok(false);
+        }
+        match aim_storage::kernfs::change(
+            &r.host,
+            crate::guest_inode::GuestInode { uid, gid, mode },
+        ) {
+            Ok(()) => {
+                self.attrs.push(AttrRecord {
+                    guest: r.guest.clone(),
+                    uid,
+                    gid,
+                    mode,
+                });
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{}: {e}", r.guest)),
+        }
+    }
+
     /// `do_chmod`.
     pub fn chmod(&mut self, mode: u32, path: &str) -> FsResult {
         if let Some(effect) = self.cgroup_noop("chmod", path) {
             return Ok(effect);
         }
         let resolved = self.resolve(path, true)?;
+        if self.control_attrs(&resolved, None, None, Some(mode))? {
+            return Ok(Effect::Applied(format!(
+                "chmod {mode:o} {}",
+                resolved.guest
+            )));
+        }
         match &resolved.area {
             Area::Writable { .. } => {
                 if self.apply {
@@ -748,6 +808,9 @@ impl FsOps {
             return Ok(effect);
         }
         let resolved = self.resolve(path, true)?;
+        if self.control_attrs(&resolved, Some(uid), gid, None)? {
+            return Ok(Effect::Recorded(format!("chown {uid} {}", resolved.guest)));
+        }
         if self.apply
             && matches!(resolved.area, Area::Writable { .. })
             && fs::symlink_metadata(&resolved.host).is_err()
@@ -806,6 +869,10 @@ impl FsOps {
     fn read_source(&self, source: &str) -> Result<(Resolved, Option<Vec<u8>>), String> {
         let resolved = self.resolve(source, true)?;
         let bytes = match resolved.area {
+            _ if self.cgroup_of(&resolved).is_some() => Some(
+                aim_storage::kernfs::read(&resolved.host)
+                    .map_err(|e| format!("Could not read input file '{source}': {e}"))?,
+            ),
             // /proc and /sys contents come from the syscall layer, not from
             // this tree.
             Area::Kernfs { .. } | Area::HostDevice => None,
@@ -1027,7 +1094,10 @@ impl FsOps {
     /// view either exists already or never will.
     pub fn wait(&mut self, path: &str) -> FsResult {
         let resolved = self.resolve(path, true)?;
-        if resolved.area == Area::HostDevice || resolved.host.exists() {
+        if resolved.area == Area::HostDevice
+            || resolved.host.exists()
+            || aim_storage::kernfs::attrs(&resolved.host).is_ok()
+        {
             Ok(Effect::Applied(format!("wait {path}: present")))
         } else {
             Ok(Effect::NoOp(format!(
@@ -1211,7 +1281,10 @@ mod tests {
         let recorded = ops.write("/proc/sys/vm/overcommit_memory", "1").unwrap();
         assert!(matches!(recorded, Effect::Recorded(_)));
         assert_eq!(
-            fs::read_to_string(layout.kernfs_dir().join("proc/sys/vm/overcommit_memory")).unwrap(),
+            aim_storage::kernfs::read_to_string(
+                layout.kernfs_dir().join("proc/sys/vm/overcommit_memory")
+            )
+            .unwrap(),
             "1"
         );
         ops.chown(1036, Some(1036), "/data/misc/x").unwrap();

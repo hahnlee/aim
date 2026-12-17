@@ -376,8 +376,10 @@ the number of keys the roots name that are absent.
 ## 7. `/proc` and `/sys` values: `<runtime>/kernfs`
 
 init's `write`, `copy`, `copy_per_line`, `hostname` and `domainname` to
-`/proc/...` or `/sys/...` store the value at `<runtime>/kernfs/<same
-path>`. Nothing on the host changes. The layer's `/proc` and `/sys`
+`/proc/...` or `/sys/...` store values and guest permissions as extended
+attributes on the corresponding parent under `<runtime>/kernfs`.
+Guest directory listings and stat synthesize the control files.
+Host kernel settings are unchanged. The layer's `/proc` and `/sys`
 emulation must return the recorded value for a path it serves. It may accept
 later guest writes the same way. Values it does not emulate stay unused.
 sysfs's device trees (`/sys/{block,bus,class,dev,devices}`) are the
@@ -407,8 +409,8 @@ made with the descriptor's mode and owner, then the hierarchy's root group
 legacy cpuset). init's `mkdir` there makes a group with its control files,
 `write` and `copy` set a control file as the kernel does (or fail as it
 does: no file can be made, the root cpuset's masks are read-only), and
-`rmdir` removes an empty group. Which group each task is in is the layer's
-(`sys/cgroup.rs`), in `<runtime>/cgroup-v1/<controller>.tasks`.
+`rmdir` removes an empty group. Both cgroup versions store controls on each group
+directory and membership on the hierarchy root (see [cgroups](cgroups.md)).
 
 The cgroup v2 hierarchy (`Cgroups2` in `cgroups.json`) is the one
 exception: zygote aborts a fork when `createProcessGroup` cannot make
@@ -418,9 +420,7 @@ joined and removed, but no controller acts on them (no freezing, no memory
 limits). `SetupCgroups` creates `apps` and `system` in it as libprocessgroup's
 `CgroupSetup` does, and `/proc/mounts` lists it as `cgroup2`. The kernel
 log is the layer's (`sys/kmsg.rs`): guest-init creates its ring, an empty
-`/dev/kmsg` in the runtime `/dev`, and `/proc/kmsg` (mode 0400) in the
-runtime `/proc`, by which the layer knows a description of either, opened
-in the guest or passed by a service's `file` line.
+`/dev/kmsg` in the runtime `/dev`, and a virtual `/proc/kmsg` (mode 0400).
 
 ## 8. Property areas and the futex
 

@@ -115,6 +115,9 @@ pub(super) fn fd_guest_path_known(
     fd: i32,
     known: Option<(&FileStat, &Path)>,
 ) -> Result<String, Errno> {
+    if let Some(host) = super::control::path(fd) {
+        return vfs::guest_path_of_host(&host).ok_or(ENOENT);
+    }
     if let Some(Kind::TracePipe(open)) = fdtab::get(fd) {
         return Ok(open.path.clone());
     }
@@ -158,7 +161,7 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
     if let Some(Kind::TracePipe(open)) = fdtab::get(fd) {
         return Some(open.path.clone());
     }
-    if fdtab::character_reference(fd).is_some() {
+    if super::control::path(fd).is_some() || fdtab::character_reference(fd).is_some() {
         return fd_guest_path(fd).ok();
     }
     if let Some((inode, _)) = super::net::proc_socket_identity(fd) {
@@ -1570,7 +1573,13 @@ fn kernfs_path(guest: &str) -> Option<(PathBuf, Area)> {
     .filter(|(_, area)| *area != Area::Writable)
 }
 
-/// The host path init recorded a value at, if it exists.
+/// Per-task controls expire when their owner exits.
+fn live_owner(guest: &str) -> bool {
+    !guest.starts_with("/proc/")
+        || proc_entry(&canonical(guest))
+            .is_none_or(|n| node_listed(&format!("/proc/{n}"), false).is_some())
+}
+
 fn recorded(
     guest: &str,
     (host, area): (PathBuf, Area),
@@ -1591,11 +1600,7 @@ fn recorded(
         }
         st
     };
-    // A value written for a process or thread lasts as long as it does.
-    if guest.starts_with("/proc/")
-        && let Some(n) = proc_entry(&canonical(guest))
-        && node_listed(&format!("/proc/{n}"), false).is_none()
-    {
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR || !live_owner(guest) {
         return None;
     }
     Some((host, st))
@@ -1774,6 +1779,12 @@ fn dir_fd(guest: &str, list: Vec<Entry>, cloexec: bool) -> i64 {
         && let Some((host, _)) = recorded(guest, vfs::lookup(guest), None)
         && let Ok(rd) = std::fs::read_dir(&host)
     {
+        if let Ok(file) = std::fs::File::open(&host) {
+            use std::os::fd::AsRawFd;
+            if let Err(e) = dir::controls(file.as_raw_fd(), &mut list) {
+                return -(e as i64);
+            }
+        }
         for e in rd.flatten() {
             let name = e.file_name().as_encoded_bytes().to_vec();
             // Only the namespace's processes are directories of /proc.
@@ -1962,7 +1973,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
         return Some(super::memfd::open_noexec(write, cloexec));
     }
     if canon == "/proc/kmsg" {
-        return Some(super::kmsg::open_proc(flags, host_flags));
+        return Some(super::kmsg::open_proc(flags));
     }
     if let Some(rest) = canon.strip_prefix("/proc/sys/net/ipv6/conf/")
         && let Some(r) = super::ipv6conf::open(rest, flags & O_ACCMODE != 1, write, cloexec)
@@ -2009,16 +2020,21 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             super::knob::Knob::OomScoreAdj(p),
         ));
     }
-    if let Some((host, st)) = recorded(guest, kernfs, None)
-        && st.st_mode & libc::S_IFMT != libc::S_IFDIR
+    if !device_tree(guest)
+        && kernfs.1 == Area::Kernfs
+        && aim_storage::kernfs::attrs(&kernfs.0).is_ok()
+        && live_owner(guest)
     {
-        let c = CString::new(host.as_os_str().as_encoded_bytes()).ok()?;
-        // SAFETY: opening the recorded value file.
-        return Some(publish_plain_open(unsafe {
-            libc::open(c.as_ptr(), host_flags, 0o644)
-        }));
+        if flags & O_CREAT != 0 && flags & 0o200 != 0 {
+            return Some(-(errno::EEXIST as i64));
+        }
+        if host_flags & libc::O_TRUNC != 0
+            && let Err(e) = aim_storage::kernfs::write(&kernfs.0, [])
+        {
+            return Some(-(super::control::error(e) as i64));
+        }
+        return Some(super::control::open(&kernfs.0, flags));
     }
-
     if canon.ends_with("/tracing/trace_marker") && node(&canon).is_some() {
         // Trace events are not collected: writes are discarded.
         // SAFETY: opening the host's null device.
@@ -2157,7 +2173,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             if write {
                 // Kernel knobs the layer does not emulate: record the value
                 // under kernfs like init's writes, or refuse.
-                return Some(record_write(guest, host_flags));
+                return Some(record_write(guest, flags));
             }
             content_fd(&data, cloexec)
         }
@@ -2216,7 +2232,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 -(ENOENT as i64)
             }
         }
-        None if flags & O_CREAT != 0 || write => record_write(guest, host_flags),
+        None if flags & O_CREAT != 0 || write => record_write(guest, flags),
         None => -(ENOENT as i64),
     })
 }
@@ -2241,19 +2257,20 @@ fn device_tree(guest: &str) -> bool {
 
 /// A guest write to a /proc or /sys value: kept under kernfs when there is
 /// a path map, else refused.
-fn record_write(guest: &str, host_flags: i32) -> i64 {
+fn record_write(guest: &str, flags: u64) -> i64 {
     let (host, area) = vfs::lookup(guest);
     if area != Area::Kernfs {
         return -(EACCES as i64);
     }
-    if let Some(p) = host.parent() {
-        let _ = std::fs::create_dir_all(p);
+    if let Some(p) = host.parent()
+        && let Err(e) = std::fs::create_dir_all(p)
+    {
+        return -(super::control::error(e) as i64);
     }
-    let Ok(c) = CString::new(host.as_os_str().as_encoded_bytes()) else {
-        return -(ENOENT as i64);
-    };
-    // SAFETY: creating or opening the value file.
-    errno::check(unsafe { libc::open(c.as_ptr(), host_flags | libc::O_CREAT, 0o644) } as i64)
+    if let Err(e) = aim_storage::kernfs::create(&host, 0o644, []) {
+        return -(super::control::error(e) as i64);
+    }
+    super::control::open(&host, flags)
 }
 
 /// stat of a guest path under /proc or /sys (links followed when
@@ -2301,6 +2318,14 @@ pub(super) fn stat_known(
     let conf6 = canon
         .strip_prefix("/proc/sys/net/ipv6/conf/")
         .and_then(super::ipv6conf::file_mode);
+    if conf6.is_none()
+        && !device_tree(guest)
+        && kernfs.1 == Area::Kernfs
+        && let Ok(st) = super::control::stat(&kernfs.0)
+        && live_owner(guest)
+    {
+        return Some(Ok(st));
+    }
     if conf6.is_none()
         && let Some((host, mut st)) = recorded(guest, kernfs, known)
     {
