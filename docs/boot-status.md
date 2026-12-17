@@ -5,12 +5,11 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-16
+## Latest check · 2026-12-17
 
-[Sharing Binder credentials](boot-status/files.md#binder-sender-credentials)
-reduced median small-call latency in 12 of 16 pairs. Eight repeat boot
-pairs split evenly (2.045 vs 2.064 s). [Guest-init CPU](https://github.com/hahnlee/aim/issues/3248)
-through 3.45 s rose from 1.519 to 1.540 s.
+[Shared socket ownership and slot reuse](boot-status/timeline.md#runtime-cleanup)
+reduced median repeat boot from 2.050 to 1.973 s (six of eight pairs).
+Guest-init CPU through 3.45 s fell from 1.550 to 1.467 s (all eight).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

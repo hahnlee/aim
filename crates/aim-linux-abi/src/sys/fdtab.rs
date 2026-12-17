@@ -329,7 +329,9 @@ pub(super) fn close_exec_batch(mut targets: Vec<i32>) -> Result<(), crate::errno
     }
     let mut closed = Vec::with_capacity(targets.len());
     for fd in targets {
-        let guard = close_admission(fd)?;
+        let mut guard = close_admission(fd)?;
+        // The native exec close loop runs later and can still be aborted.
+        let last_socket = guard.last_socket.take();
         if is_hidden(fd) || !visible(fd) {
             return Err(crate::errno::EBADF);
         }
@@ -346,7 +348,7 @@ pub(super) fn close_exec_batch(mut targets: Vec<i32>) -> Result<(), crate::errno
         finish_guest_close(posix)?;
         binder_flush?;
         flush.unwrap_or(Ok(()))?;
-        closed.push((fd, socket, retained, file));
+        closed.push((fd, socket, retained, file, last_socket));
     }
     #[cfg(test)]
     BEFORE_EXEC_NATIVE_CLOSE.with(|hook| {
@@ -357,16 +359,20 @@ pub(super) fn close_exec_batch(mut targets: Vec<i32>) -> Result<(), crate::errno
     // Socket retirement is only observed by later guest socket operations.
     // Admit it before native close so the close loop itself contains no lock,
     // IPC, file-system operation, or owner drop between observable closes.
-    for (_, socket, _, _) in &closed {
+    for (_, socket, ..) in &closed {
         if *socket {
             super::close_effects::note_socket_close();
         }
     }
     let mut error = None;
-    for (fd, _, _, _) in &closed {
-        if unsafe { libc::close(*fd) } < 0 && error.is_none() {
-            error = Some(crate::errno::last());
+    for (fd, _, _, _, last_socket) in &mut closed {
+        if unsafe { libc::close(*fd) } < 0 {
+            *last_socket = None;
+            error.get_or_insert_with(crate::errno::last);
         }
+    }
+    for receipt in closed.iter().filter_map(|entry| entry.4) {
+        reclaim_socket(receipt);
     }
     drop(closed);
     error.map_or(Ok(()), Err)
@@ -729,6 +735,7 @@ pub(crate) struct CloseAdmission {
     guard: Option<Lifecycle>,
     pin: Option<Pinned>,
     _draining: Draining,
+    last_socket: Option<aim_storage::socket_inode::Receipt>,
 }
 impl Drop for CloseAdmission {
     fn drop(&mut self) {
@@ -736,10 +743,18 @@ impl Drop for CloseAdmission {
         drop(self.pin.take());
     }
 }
+fn reclaim_socket(receipt: aim_storage::socket_inode::Receipt) {
+    if let Err(error) = net::socket_inode::reclaim(receipt) {
+        eprintln!("socket inode retirement failed: errno {error}");
+    }
+}
 impl CloseAdmission {
     pub(crate) fn finish(mut self, closed: bool) -> Result<(), crate::errno::Errno> {
         drop(self.guard.take());
         if closed {
+            if let Some(receipt) = self.last_socket {
+                reclaim_socket(receipt);
+            }
             if let Some(Kind::Binder(file)) = self.pin.as_ref().and_then(|pin| pin.kind()) {
                 file.flush()?;
             }
@@ -758,7 +773,7 @@ pub(crate) fn close_admission(fd: i32) -> Result<CloseAdmission, crate::errno::E
         };
         let guard = lifecycle();
         let current = if visible(fd) { get(fd) } else { None };
-        let same = match (current, pin.as_ref().and_then(|pin| pin.kind())) {
+        let same = match (current.as_ref(), pin.as_ref().and_then(|pin| pin.kind())) {
             (Some(Kind::Binder(current)), Some(Kind::Binder(captured))) => {
                 current.port == captured.port
             }
@@ -766,7 +781,12 @@ pub(crate) fn close_admission(fd: i32) -> Result<CloseAdmission, crate::errno::E
             _ => true,
         };
         if same {
+            let last_socket = match current {
+                Some(Kind::Sock(socket)) => net::socket_inode::final_receipt(fd, &socket),
+                _ => None,
+            };
             return Ok(CloseAdmission {
+                last_socket,
                 guard: Some(guard),
                 pin,
                 _draining: draining,

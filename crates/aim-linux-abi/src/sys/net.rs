@@ -42,7 +42,7 @@ use crate::vfs;
 mod link_udp;
 mod proc_table;
 mod regular_scm;
-mod socket_inode;
+pub(super) mod socket_inode;
 mod socket_scm;
 mod traffic;
 pub(super) use link_udp::deliver as deliver_link_udp;
