@@ -1120,8 +1120,8 @@ struct Vfs {
     root: PathBuf,
     /// Whether a path map is in use (the image is then read-only).
     mapped: bool,
-    /// The device of the root when it is a read-only mount (the image's).
-    read_only_dev: Option<i32>,
+    /// The root inode on a read-only volume.
+    read_only_stat: Option<libc::stat>,
     image_attrs: Option<aim_storage::image_attrs::Index>,
     /// Longest guest prefix first; among equal prefixes the latest mount.
     mounts: MountTable,
@@ -1532,17 +1532,17 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
         hold_standalone_runtime(&directory)?;
         runtime = Some(directory);
     }
-    let read_only_dev = read_only_dev(&root);
+    let read_only_stat = read_only_stat(&root);
     let journal =
         aim_storage::mount_namespace::Generation::propagation(runtime.as_deref().unwrap())
             .map_err(|error| format!("mount propagation generation: {error}"))?;
     let _ = VFS.set(Vfs {
         journal,
-        image_attrs: read_only_dev
-            .and_then(|dev| aim_storage::image_attrs::Index::open(&root, dev)),
+        image_attrs: read_only_stat
+            .and_then(|st| aim_storage::image_attrs::Index::open(&root, st.st_dev)),
         root,
         mapped: map.is_some(),
-        read_only_dev,
+        read_only_stat,
         mounts: MountTable::new(mounts),
         runtime,
         cwd: Mutex::new("/".into()),
@@ -1612,15 +1612,23 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-/// The device of the filesystem holding `root`, if it is mounted read-only.
-fn read_only_dev(root: &Path) -> Option<i32> {
+/// The inode of `root`, if it is mounted read-only.
+fn read_only_stat(root: &Path) -> Option<libc::stat> {
     let c = CString::new(root.as_os_str().as_bytes()).ok()?;
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: NUL-terminated path, local buffers.
     let ok =
         unsafe { libc::statfs(c.as_ptr(), &mut fs) == 0 && libc::stat(c.as_ptr(), &mut st) == 0 };
-    (ok && fs.f_flags & libc::MNT_RDONLY as u32 != 0).then_some(st.st_dev)
+    (ok && fs.f_flags & libc::MNT_RDONLY as u32 != 0).then_some(st)
+}
+
+/// Absolute walks have no preceding component to supply the root stat.
+/// Recheck the mount view on each search, including after setns.
+pub(crate) fn image_root_stat() -> Option<&'static libc::stat> {
+    let v = VFS.get()?;
+    let stat = v.read_only_stat.as_ref()?;
+    (v.mapped && holder(&v.mounts.read(), "/").is_none()).then_some(stat)
 }
 
 pub(crate) fn image_attributes(st: &libc::stat) -> Option<&'static [u8]> {
@@ -1630,14 +1638,16 @@ pub(crate) fn image_attributes(st: &libc::stat) -> Option<&'static [u8]> {
 /// Whether host device `dev` is the read-only volume of the root: nothing
 /// on it can have been changed by a guest.
 pub fn on_read_only_root(dev: i32) -> bool {
-    VFS.get().and_then(|v| v.read_only_dev) == Some(dev)
+    VFS.get()
+        .and_then(|v| v.read_only_stat.as_ref())
+        .is_some_and(|st| st.st_dev == dev)
 }
 
 /// Whether the root is the read-only image: a path map's root, or a
 /// read-only volume, rather than a writable directory given as `--root`.
 pub fn read_only_root() -> bool {
     VFS.get()
-        .is_some_and(|v| v.mapped || v.read_only_dev.is_some())
+        .is_some_and(|v| v.mapped || v.read_only_stat.is_some())
 }
 
 /// Whether the guest's view has been set up.
@@ -3092,7 +3102,7 @@ impl Resolved {
         if !self.read_only() {
             return None;
         }
-        let dev = vfs().read_only_dev?;
+        let dev = vfs().read_only_stat.as_ref()?.st_dev;
         let host = OsStr::from_bytes(self.host.as_bytes());
         // An alias outside the image could be retargeted to another inode.
         strip_host_prefix(Path::new(host), root())?;
@@ -3110,8 +3120,9 @@ pub(crate) fn canonical_image_path(
 ) -> bool {
     vfs().mapped
         && vfs()
-            .read_only_dev
-            .is_some_and(|dev| image_walk(path, dev, search))
+            .read_only_stat
+            .as_ref()
+            .is_some_and(|st| image_walk(path, st.st_dev, search))
 }
 
 fn image_walk(

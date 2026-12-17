@@ -1233,3 +1233,16 @@ fn a_mount_hides_the_older_ones_below_it() {
     assert!(remove_mount("/data/user").unwrap());
     assert_eq!(lookup("/data/user/0/p").0, data.join("data/p"));
 }
+
+#[test]
+fn root_search_detects_a_covering_mount_and_its_removal() {
+    let map = parse_map("rw\t/data\t/r/data\n", None).unwrap();
+    let mounts = MountTable::new(map.mounts);
+    assert!(holder(&mounts.read(), "/").is_none());
+    let mut cover = mounts.read()[0].clone();
+    cover.guest = "/".into();
+    mounts.write().push(cover);
+    assert!(holder(&mounts.read(), "/").is_some());
+    mounts.write().pop();
+    assert!(holder(&mounts.read(), "/").is_none());
+}

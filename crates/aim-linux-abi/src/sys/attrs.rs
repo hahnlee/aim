@@ -1157,6 +1157,11 @@ pub(super) fn search(
     search_with(guest, id, kind, || {
         const SEARCH: u64 = (1 << CAP_DAC_OVERRIDE) | (1 << CAP_DAC_READ_SEARCH);
         let privileged = dac_capabilities(id, kind) & SEARCH != 0;
+        let known = if known.is_none() && guest == "/" {
+            vfs::image_root_stat()
+        } else {
+            known
+        };
         if let Some(stat) = super::procfs::search_stat(guest, known, privileged) {
             return stat;
         }
