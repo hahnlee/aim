@@ -766,10 +766,10 @@ mod offset_tests {
             .filter(|kept| *kept == path || kept.starts_with(&locks))
             .collect::<Vec<_>>();
         assert_eq!(kept.len(), 3, "{kept:?}");
-        assert!(kept.iter().any(|kept| {
-            kept.file_name()
-                .is_some_and(|name| name.to_string_lossy().contains(".offset."))
-        }));
+        let offset = locks.join(format!("{:x}.offset", description.identity.dev));
+        for expected in [path, locks, offset] {
+            assert!(kept.contains(&expected), "missing {expected:?} in {kept:?}");
+        }
         drop(description);
     }
 }
