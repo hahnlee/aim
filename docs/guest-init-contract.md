@@ -211,24 +211,18 @@ rlimit	13	40	40
   `prctl(PR_CAPBSET_DROP)` and `PR_SET_KEEPCAPS` update the in-process
   state with Linux permission rules. They do not change the file.
 - **Children.** A forked child inherits the in-process state
-  (`docs/fork.md`). The layer writes the child's identity to
-  `<dir of FILE>/by-pid/<host pid>`, where guest-init already links each
-  service's pid; each process also writes its own entry when it starts
-  and after `execve`. A process keeps its entry open and rewrites it in
-  place on every credential change, under an exclusive `flock`, padding
-  a shorter text with empty lines; readers take a shared `flock` around
-  their read. The syscall layer reopens the PID path on every peer lookup.
-  It can reuse a parsed identity from a locked read-only mapping only if the
-  inode, length and every byte still match. Init links use ordinary reads.
-  It never writes through guest-init's link: a process whose
-  entry is that link replaces it with a file of its own first. The entry
-  goes when a parent in the namespace reaps
-  the process (until then it is a zombie there, whose uid SIGCHLD and
-  `waitid` report), or when the process exits otherwise. The by-pid
-  directory is the process table for peer credentials:
+  (`docs/fork.md`). The parent publishes the child's credentials in
+  `by-pid/.credentials` before releasing it. The child publishes on
+  startup, after exec and when its credentials change. Each record names
+  the Darwin PID and its exact start time. Under the table lock, writers
+  fill inactive copies and publish the header last. Readers validate the
+  process incarnation before using the text. An init service can start
+  with a numeric link to its immutable identity file. Publication removes
+  that link without writing through it. The native POSIX broker still
+  rejects links. Exit or reaping retires the record and its continuations.
   - `SO_PEERCRED` and `SCM_CREDENTIALS` on AF_UNIX sockets must report the
     peer's guest pid, uid and gid from there (`LOCAL_PEERPID` →
-    `by-pid/<pid>`).
+    the shared process table).
   - guest-init itself does the same for `property_service` peers.
   - A pid with no entry is reported as root.
   - An entry written by the layer also carries saved ids (`suid`, `sgid`)
@@ -246,10 +240,9 @@ rlimit	13	40	40
     it (and the reader), and `/proc/<pid>` of any other host process does
     not exist. Every call that names a process resolves it there (another
     host process is ESRCH); `kill(-1)` and process groups reach its
-    processes only. An entry counts only for a process started before the
-    entry was written, so a pid the Mac reuses is never a member. A
-    forking process writes its child's entry before the child takes its
-    state, and the child keeps that file.
+    processes only. Numeric bootstrap links must postdate process creation.
+    Watchers enumerate shared entries through their original directory
+    descriptor even after the directory is renamed.
   - A `linux-run` started with neither `--identity` nor `--by-pid` makes a
     private table and is the init of that namespace: its descendants die
     with it and the table goes.

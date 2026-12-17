@@ -783,7 +783,10 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
                 return Err(-(error as i64));
             }
             // Before the handover: the child keeps this entry.
-            crate::sys::cred::note_child(pid);
+            if let Err(error) = crate::sys::cred::note_child(pid) {
+                abandon(pid, port);
+                return Err(-(error as i64));
+            }
             if let Err(error) = crate::sys::pty_owner::inherit_child(pid) {
                 abandon(pid, port);
                 return Err(-(error as i64));

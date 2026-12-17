@@ -116,19 +116,21 @@ open/close cycles on `/sys/fs/selinux/access` fell from 3.64 to 3.58 ms
 
 ### Peer identity lookups
 
-The syscall layer retains up to 32 read-only shared views of regular
-`by-pid` entries. With all views occupied, a first miss uses a positional
-read. A second miss for the same inode among the last 32 distinct misses
-admits a replacement. Cgroup base lookups share this policy with a limit
-of eight. The [identity format](../guest-init-contract.md) is unchanged.
+The [process table](../guest-init-contract.md)
+uses one growable `MAP_SHARED` file per boot. Its 2 KiB slots contain an
+atomic selector and two copies. Each copy holds up to 988 bytes of
+identity text. Longer group lists use continuation slots with a common
+generation. The table lock protects publication, enumeration and reuse.
+Init links remain available for bootstrap. Cgroup base records still use
+eight read-only mapped views.
 
-A standalone release probe cycled through 1, 4, 16 and 64 files for
-2,000 locked lookups. It used 16 stopped guest records, repeating the
-contents on distinct inodes for 64. Median process CPU was 16.40 vs
-12.13 ms, 16.19 vs 12.01 ms, 16.12 vs 12.19 ms and 16.14 vs 14.66 ms
-respectively. All eight alternating pairs improved at each size. The
-probe includes opening, locking, reading and parsing regular files.
-It excludes guest FD coordination, init links and concurrent writers.
+Six alternating repeat pairs used separate runtimes and clones of one
+stopped DATA seed after warm-up. Median paired differences were −15.8 ms
+to `sys.boot_completed` and −15.3 ms of guest-init CPU through 3.45 s.
+DATA attachment moved by −1.9 ms and POSIX owner startup by +0.43 ms
+(slower in all six pairs). In the last stopped pair, 61 regular numeric
+credential files became one 240 KiB table. Both retained the init link.
+The CPU sample excludes other processes.
 
 ### Binder sender credentials
 

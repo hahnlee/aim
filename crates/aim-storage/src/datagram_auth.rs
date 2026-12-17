@@ -3,7 +3,7 @@
 use crate::process_namespace::{ProcessIdentity, mount_namespace_of};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -68,14 +68,12 @@ pub fn peer_pid(stream: &UnixStream) -> io::Result<i32> {
 pub fn credentials(table: &Path, pid: i32) -> io::Result<(u32, u32)> {
     let process = ProcessIdentity::running_strict(pid)?;
     mount_namespace_of(table, process)?;
-    let file = std::fs::File::open(table.join(pid.to_string()))?;
-    file.lock_shared()?;
-    let mut text = String::new();
-    (&file).read_to_string(&mut text)?;
-    if !process.is_live() {
-        return Err(denied());
-    }
-    effective_ids(&text)
+    crate::process_identity::with_entry(&table.join(pid.to_string()), |text| {
+        if !process.is_live() {
+            return Err(denied());
+        }
+        effective_ids(text)
+    })?
 }
 
 fn effective_ids(text: &str) -> io::Result<(u32, u32)> {
