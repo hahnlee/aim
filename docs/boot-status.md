@@ -7,13 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs after warm-up reused one disposable DATA file.
-The original SystemServer set `sys.boot_completed=1` at **1.672 s** from
-guest-init vs 1.668 s before single-thread procfs lookups. Zygote
-started at 506 ms. Guest-init CPU through 3.45 s was 1.547 vs 1.550 s,
-excluding children. Four more pairs measured child CPU at the same
-cutoff. lmkd fell from 181 to 162 ms (all four lower), while Zygote
-rose from 534 to 546 ms. Boot time was 1.678 vs 1.674 s.
+After warm-up, six serial restarts reused one disposable DATA file.
+The original SystemServer set `sys.boot_completed=1` at a median
+**1.658 s** from guest-init (1.655–1.697 s). Zygote started at 503 ms.
+Guest-init CPU through 3.45 s was 1.558 s, excluding children.
+Skipping fscrypt context reads for regular files on other devices
+reduced the wait for `odsign.key.done` in all six alternating pairs
+(71.5 to 68.4 ms). DATA also mounted earlier in those pairs.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
