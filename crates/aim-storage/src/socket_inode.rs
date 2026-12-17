@@ -1,7 +1,7 @@
 //! Socket inode allocation shared by native init and the Linux syscall owner.
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io,
     os::{
         fd::{AsRawFd, RawFd},
         unix::fs::OpenOptionsExt,
@@ -63,11 +63,6 @@ impl Receipt {
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
-    /// Only the lock is striped. Keep the full generation for records and
-    /// hold at most one stripe at a time, since unrelated sockets can collide.
-    pub fn lock_name(self) -> String {
-        format!("{:02x}.lock", self.generation[0])
-    }
     pub fn validate(self, fd: RawFd) -> io::Result<()> {
         if identity(fd)? != self.identity {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -107,7 +102,7 @@ pub struct Record {
     pub gid: u32,
     pub mode: u32,
 }
-pub fn encode(receipt: Receipt, record: Record) -> Vec<u8> {
+fn encode(receipt: Receipt, record: Record) -> Vec<u8> {
     let mut bytes = b"SOCKIN02".to_vec();
     bytes.extend(receipt.to_bytes());
     bytes.extend(record.uid.to_le_bytes());
@@ -115,7 +110,7 @@ pub fn encode(receipt: Receipt, record: Record) -> Vec<u8> {
     bytes.extend(record.mode.to_le_bytes());
     bytes
 }
-pub fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
+fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
     if bytes.len() != 60
         || &bytes[..8] != b"SOCKIN02"
         || Receipt::from_bytes(&bytes[8..48])? != receipt
@@ -132,62 +127,141 @@ pub fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
         mode,
     })
 }
-/// Caller wraps every opened fd in its actual kernel-private descriptor owner.
-pub fn publish<H: Write + AsRawFd>(
-    path: &Path,
+/// A runtime owns 256 growable shared mappings. Hold one stripe at a time.
+/// flock releases on process death. The active word commits a complete copy
+/// so an interrupted writer never exposes a partially updated owner.
+pub struct Table<H: AsRawFd> {
+    file: H,
     receipt: Receipt,
-    record: Record,
-    wrap: impl Fn(File) -> H,
-) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (name, file) = loop {
-        let name = path.with_extension(format!(
-            "{}.{}.new",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&name)
-        {
-            Ok(file) => break (name, wrap(file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let mut cleanup = Temporary(Some(name.clone()));
-    let mut file = file;
-    file.write_all(&encode(receipt, record))?;
-    if unsafe { libc::fsync(file.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    std::fs::rename(name, path)?;
-    cleanup.0 = None;
-    let directory =
-        wrap(File::open(path.parent().ok_or_else(|| {
-            io::Error::from_raw_os_error(libc::EINVAL)
-        })?)?);
-    if unsafe { libc::fsync(directory.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
-struct Locked(File);
-impl Drop for Locked {
+impl<H: AsRawFd> AsRawFd for Table<H> {
+    fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
+impl<H: AsRawFd> Drop for Table<H> {
     fn drop(&mut self) {
         unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            libc::flock(self.as_raw_fd(), libc::LOCK_UN);
         }
     }
 }
-struct Temporary(Option<std::path::PathBuf>);
-impl Drop for Temporary {
+const PAGE: usize = 16384;
+#[repr(C)]
+struct Slot {
+    active: AtomicU64,
+    copies: [[u8; 60]; 2],
+}
+const _: () = assert!(size_of::<Slot>() == 128);
+
+struct Mapping(*mut libc::c_void, usize);
+impl Drop for Mapping {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+        unsafe {
+            libc::munmap(self.0, self.1);
+        }
+    }
+}
+impl<H: AsRawFd> Table<H> {
+    pub fn lock(dir: &Path, receipt: Receipt, wrap: impl FnOnce(File) -> H) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let file = wrap(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(dir.join(format!("{:02x}.map", receipt.generation[0])))?,
+        );
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(Self { file, receipt });
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    pub fn read(&mut self) -> io::Result<Option<Record>> {
+        self.access(None)
+    }
+    pub fn write(&mut self, record: Record) -> io::Result<()> {
+        if record.mode & !0o7777 != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        self.access(Some(record)).map(drop)
+    }
+    fn access(&mut self, update: Option<Record>) -> io::Result<Option<Record>> {
+        let fd = self.as_raw_fd();
+        let mut stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut len = stat.st_size as usize;
+        if len % PAGE != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        let key = self.receipt.to_bytes();
+        let mut start = 0;
+        loop {
+            if start == len {
+                if update.is_none() {
+                    return Ok(None);
+                }
+                len = len
+                    .checked_add(PAGE)
+                    .filter(|n| *n <= isize::MAX as usize)
+                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
+                if unsafe { libc::ftruncate(fd, len as i64) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            let size = len - start;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    start as i64,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let _mapping = Mapping(ptr, size);
+            // Page-aligned, zero-initialized storage. The exclusive file lock
+            // covers every mapping and no reference escapes this scope.
+            let slots = unsafe {
+                std::slice::from_raw_parts_mut(ptr.cast::<Slot>(), size / size_of::<Slot>())
+            };
+            for slot in slots {
+                let active = slot.active.load(Ordering::Acquire);
+                match active {
+                    0 if update.is_none() => return Ok(None),
+                    0 => {}
+                    1 | 2 => {
+                        let bytes = &slot.copies[active as usize - 1];
+                        if bytes[8..48] != key {
+                            continue;
+                        }
+                        let old = decode(bytes, self.receipt)?;
+                        if update.is_none() {
+                            return Ok(Some(old));
+                        }
+                    }
+                    _ => return Err(io::Error::from_raw_os_error(libc::EIO)),
+                }
+                let next = if active == 1 { 1 } else { 0 };
+                slot.copies[next].copy_from_slice(&encode(self.receipt, update.unwrap()));
+                slot.active.store(next as u64 + 1, Ordering::Release);
+                return Ok(update);
+            }
+            start = len;
         }
     }
 }
@@ -196,37 +270,11 @@ impl Drop for Temporary {
 pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Result<Receipt> {
     let receipt = Receipt::mint(fd)?;
     let dir = runtime.join("socket-inodes");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(receipt.name());
-    let lock = Locked(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(dir.join(receipt.lock_name()))?,
-    );
-    loop {
-        if unsafe { libc::flock(lock.0.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-    publish(
-        &path,
-        receipt,
-        Record {
-            uid: fsuid,
-            gid: fsgid,
-            mode: 0o777,
-        },
-        |file| file,
-    )?;
+    Table::lock(&dir, receipt, |f| f)?.write(Record {
+        uid: fsuid,
+        gid: fsgid,
+        mode: 0o777,
+    })?;
     Ok(receipt)
 }
 
@@ -234,6 +282,52 @@ pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Resul
 mod tests {
     use super::*;
     use std::os::fd::{FromRawFd, OwnedFd};
+    #[test]
+    fn shared_stripe_grows_and_ignores_uncommitted_copy() {
+        use std::os::unix::fs::FileExt;
+        let root = std::env::temp_dir().join(format!("aim-socket-growth-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut receipt = Receipt::mint(socket.as_raw_fd()).unwrap();
+        receipt.generation[0] = 1;
+        for n in 0..=128u8 {
+            receipt.generation[1] = n;
+            Table::lock(&root, receipt, |f| f)
+                .unwrap()
+                .write(Record {
+                    uid: n.into(),
+                    gid: 1,
+                    mode: 0o600,
+                })
+                .unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        receipt.generation[1] = 0;
+        let mut table = Table::lock(&root, receipt, |f| f).unwrap();
+        // Simulate death after partially filling the inactive copy.
+        table.file.write_all_at(&[0xff; 32], 68).unwrap();
+        drop(table);
+        let mut table = Table::lock(&root, receipt, |f| f).unwrap();
+        assert_eq!(table.read().unwrap().unwrap().uid, 0);
+        table
+            .write(Record {
+                uid: 999,
+                gid: 2,
+                mode: 0o640,
+            })
+            .unwrap();
+        drop(table);
+        for n in 0..=128u8 {
+            receipt.generation[1] = n;
+            let record = Table::lock(&root, receipt, |f| f)
+                .unwrap()
+                .read()
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.uid, if n == 0 { 999 } else { n.into() });
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn actual_allocation_receipt_records_do_not_retain_socket_or_accept_foreign_generation() {
         let mut sockets = [0; 2];
@@ -263,12 +357,22 @@ mod tests {
         let dir = root.join("socket-inodes");
         let mut collision = receipt;
         collision.generation[15] ^= 1;
-        assert_eq!(receipt.lock_name(), collision.lock_name());
-        assert_ne!(receipt.name(), collision.name());
-        assert!(dir.join(collision.lock_name()).is_file());
-        let bytes = std::fs::read(dir.join(receipt.name())).unwrap();
-        assert!(decode(&bytes, collision).is_err());
-        let record = decode(&bytes, receipt).unwrap();
+        let mut table = Table::lock(&dir, collision, |f| f).unwrap();
+        assert!(table.read().unwrap().is_none());
+        table
+            .write(Record {
+                uid: 42,
+                gid: 43,
+                mode: 0o600,
+            })
+            .unwrap();
+        drop(table);
+        let record = Table::lock(&dir, receipt, |f| f)
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
+        let bytes = encode(receipt, record);
         assert_eq!(record.uid, unsafe { libc::getuid() });
         let other = Receipt::mint(peer.as_raw_fd()).unwrap();
         assert_ne!(receipt.generation, other.generation);

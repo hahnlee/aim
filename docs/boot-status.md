@@ -12,8 +12,8 @@ reduced median small-call latency in 12 of 16 pairs. Eight repeat boot
 pairs split evenly (2.045 vs 2.064 s). [Guest-init CPU](https://github.com/hahnlee/aim/issues/3248)
 through 3.45 s rose from 1.519 to 1.540 s.
 
-Socket inode metadata now uses [256 lock files](boot-status/timeline.md#runtime-cleanup)
-at most per runtime. Boot timing above predates this change.
+Socket ownership now uses [shared mappings](boot-status/timeline.md#runtime-cleanup).
+The measurements above predate this change.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

@@ -20,11 +20,13 @@ after estimated boot completion was similar (496 vs 486 ms).
 Cleanup overlaps boot, so its CPU saving does not translate directly
 into elapsed time.
 
-Native init and the syscall layer select a socket inode lock by the first
-byte of the random allocation generation. Records still use all 16 bytes.
-Replaying the names from one stopped runtime maps 2,272 locks to 256,
-eliminating 2,016 of 9,829 entries. Unrelated sockets in the same bucket
-serialize metadata updates. The effect on boot time is unmeasured.
+Native init and the syscall layer share socket UID, GID and mode through
+up to 256 file-backed `MAP_SHARED` tables per runtime. The first random
+generation byte selects a table. Each lookup checks the full allocation
+receipt. A table lock serializes updates and a release store publishes
+the completed copy. Tables grow in 16 KiB increments. Slots and separate
+INET BPF group files [last until runtime cleanup](https://github.com/hahnlee/aim/issues/3251).
+The effect on boot time is unmeasured.
 
 ## Data image attachment
 

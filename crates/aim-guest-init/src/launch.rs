@@ -1368,8 +1368,12 @@ mod tests {
         let identity = aim_storage::socket_inode::identity(fd.as_raw_fd()).unwrap();
         assert_eq!(receipt.identity, identity);
         receipt.validate(fd.as_raw_fd()).unwrap();
-        let bytes = fs::read(dir.join("socket-inodes").join(receipt.name())).unwrap();
-        let owner = aim_storage::socket_inode::decode(&bytes, receipt).unwrap();
+        let owner =
+            aim_storage::socket_inode::Table::lock(&dir.join("socket-inodes"), receipt, |f| f)
+                .unwrap()
+                .read()
+                .unwrap()
+                .unwrap();
         assert_eq!((owner.uid, owner.gid, owner.mode), (0, 0, 0o777));
         let path_owner = crate::guest_inode::read(&spec.host_path).unwrap().unwrap();
         assert_eq!(
