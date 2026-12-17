@@ -1085,6 +1085,7 @@ const PID_ENTRIES: &[(&str, u8)] = &[
     ("maps", dir::DT_REG),
     ("mountinfo", dir::DT_REG),
     ("mounts", dir::DT_REG),
+    ("timerslack_ns", dir::DT_REG),
     ("oom_score_adj", dir::DT_REG),
     ("root", dir::DT_LNK),
     ("smaps", dir::DT_REG),
@@ -1286,6 +1287,7 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
             host_pid: p,
             info: true,
         },
+        "timerslack_ns" => Node::File(Vec::new()),
         "oom_score_adj" => {
             Node::File(format!("{}\n", super::cred::oom_score_adj_of(p).unwrap_or(0)).into_bytes())
         }
@@ -1893,6 +1895,31 @@ fn publish_plain_open(fd: i32) -> i64 {
     fd as i64
 }
 
+fn slack(p: i32, tid: i32, ns: Option<u64>) -> Result<Vec<u8>, Errno> {
+    let value = if p == pid() {
+        let th = super::thread::find(tid).ok_or(errno::ESRCH)?;
+        if tid != super::thread::host_tid() as i32
+            && !super::cred::capable(super::cred::CAP_SYS_NICE)
+        {
+            return Err(errno::EPERM);
+        }
+        th.timer_slack(ns)
+    } else {
+        super::ptrace::remote_slack(p, tid, ns)?
+    };
+    Ok(format!("{value}\n").into_bytes())
+}
+
+pub(super) fn write_slack(p: i32, tid: i32, b: &[u8]) -> Result<Vec<u8>, Errno> {
+    let s = std::str::from_utf8(b).map_err(|_| errno::EINVAL)?;
+    let ns = s
+        .strip_suffix('\n')
+        .unwrap_or(s)
+        .parse()
+        .map_err(|_| errno::EINVAL)?;
+    slack(p, tid, Some(ns))
+}
+
 pub(super) fn write_comm(tid: i32, b: &[u8]) -> Result<(), errno::Errno> {
     // Linux takes up to 15 bytes as they are, newline included.
     let mut name = [0u8; 16];
@@ -1941,6 +1968,34 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
         && let Some(r) = super::ipv6conf::open(rest, flags & O_ACCMODE != 1, write, cloexec)
     {
         return Some(r);
+    }
+    if canon.starts_with("/proc/") && canon.ends_with("/timerslack_ns") {
+        if node(&canon).is_none() {
+            return Some(-(ENOENT as i64));
+        }
+        let Some(tid) = canon
+            .split('/')
+            .rev()
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .and_then(|v| super::pidns::syscall_pid(v).ok())
+        else {
+            return Some(-(ENOENT as i64));
+        };
+        let p = super::thread::owner(tid);
+        let value = if flags & O_ACCMODE == 1 {
+            Vec::new()
+        } else {
+            match slack(p, tid, None) {
+                Ok(v) => v,
+                Err(e) => return Some(-(e as i64)),
+            }
+        };
+        return Some(if write {
+            super::knob::open(&value, cloexec, super::knob::Knob::TimerSlack(p, tid))
+        } else {
+            content_fd(&value, cloexec)
+        });
     }
     // A process's oom_score_adj is its own value, not a recorded file.
     if write && let Some(p) = oom_score_adj_pid(&canon) {
@@ -2273,6 +2328,10 @@ pub(super) fn stat_known(
     st.st_mtime = now;
     st.st_ctime = now;
     match node_listed(&canon, false) {
+        Some(Node::File(_)) if canon.ends_with("/timerslack_ns") => {
+            st.st_mode = libc::S_IFREG | 0o666;
+            st.st_nlink = 1;
+        }
         Some(Node::Mem(_)) => {
             st.st_mode = libc::S_IFREG | 0o600;
             st.st_nlink = 1;

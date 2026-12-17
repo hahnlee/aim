@@ -61,8 +61,6 @@ const PR_SET_PTRACER: u64 = 0x59616d61;
 static PDEATHSIG: AtomicU64 = AtomicU64::new(0);
 static KEEPCAPS: AtomicU64 = AtomicU64::new(0);
 static DUMPABLE: AtomicU64 = AtomicU64::new(1);
-/// Linux's default timer slack (50 us).
-static TIMERSLACK: AtomicU64 = AtomicU64::new(50_000);
 static SECCOMP: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the process is dumpable (PR_SET_DUMPABLE), which ptrace needs.
@@ -81,13 +79,13 @@ pub(super) fn exec_reset() {
 /// Fork: what a child inherits (not the parent-death signal, which
 /// Linux clears).
 pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
-    for v in [&KEEPCAPS, &DUMPABLE, &TIMERSLACK, &SECCOMP] {
+    for v in [&KEEPCAPS, &DUMPABLE, &SECCOMP] {
         w.u64(v.load(Relaxed));
     }
 }
 
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
-    for v in [&KEEPCAPS, &DUMPABLE, &TIMERSLACK, &SECCOMP] {
+    for v in [&KEEPCAPS, &DUMPABLE, &SECCOMP] {
         v.store(r.u64(), Relaxed);
     }
 }
@@ -120,10 +118,13 @@ pub fn prctl(a: [u64; 6]) -> i64 {
         }
         PR_GET_KEEPCAPS => KEEPCAPS.load(Relaxed) as i64,
         PR_SET_TIMERSLACK => {
-            TIMERSLACK.store(if a[1] == 0 { 50_000 } else { a[1] }, Relaxed);
+            super::thread::current().unwrap().timer_slack(Some(a[1]));
             0
         }
-        PR_GET_TIMERSLACK => TIMERSLACK.load(Relaxed) as i64,
+        PR_GET_TIMERSLACK => super::thread::current()
+            .unwrap()
+            .timer_slack(None)
+            .min(i32::MAX as u64) as i64,
         // minijail installs a filter in the media services and aborts when
         // it cannot. Darwin has no seccomp: the filter is accepted and not
         // enforced.

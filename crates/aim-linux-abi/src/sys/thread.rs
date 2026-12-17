@@ -87,6 +87,8 @@ pub struct Thread {
     clear_child_tid: AtomicU64,
     robust_list: AtomicU64,
     /// `comm`, as PR_SET_NAME sets it.
+    slack: AtomicU64,
+    default_slack: AtomicU64,
     pub name: Mutex<[u8; 16]>,
     pub sched: Sched,
     stacks: Mutex<Option<HostStacks>>,
@@ -99,6 +101,25 @@ unsafe impl Send for Thread {}
 unsafe impl Sync for Thread {}
 
 impl Thread {
+    fn inherit_slack(&self, ns: u64) {
+        self.default_slack.store(ns, SeqCst);
+        self.slack.store(ns, SeqCst);
+    }
+
+    pub(super) fn timer_slack(&self, ns: Option<u64>) -> u64 {
+        if let Some(ns) = ns {
+            let ns = if ns == 0 {
+                self.default_slack.load(SeqCst)
+            } else {
+                ns
+            };
+            self.slack.store(ns, SeqCst);
+            ns
+        } else {
+            self.slack.load(SeqCst)
+        }
+    }
+
     fn new(
         tid: i32,
         ctx: *mut GuestContext,
@@ -118,6 +139,8 @@ impl Thread {
             fork_wait: fork_wait::Wait::default(),
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
+            slack: AtomicU64::new(50_000),
+            default_slack: AtomicU64::new(50_000),
             name: Mutex::new([0; 16]),
             sched: Sched {
                 nice: AtomicI32::new(0),
@@ -679,6 +702,7 @@ fn spawn(ctx: &GuestContext, flags: u64, newsp: u64, ptid: u64, tls: u64, ctid: 
             parent.sig.mask(),
             Some(reservation),
         ));
+        th.inherit_slack(parent.timer_slack(None));
         *th.name.lock().unwrap() = *parent.name.lock().unwrap();
         for (d, s) in [
             (&th.sched.nice, &parent.sched.nice),
@@ -966,6 +990,7 @@ pub(super) fn exec_reset() {
 /// child's main thread takes.
 pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
     let th = current().expect("fork from a thread without a guest context");
+    w.u64(th.timer_slack(None));
     w.bytes(&*th.name.lock().unwrap_or_else(|e| e.into_inner()));
     for v in [&th.sched.nice, &th.sched.policy, &th.sched.priority] {
         w.i32(v.load(SeqCst));
@@ -975,6 +1000,7 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     let th = current().expect("fork child without a guest context");
     let mut name = [0u8; 16];
+    th.inherit_slack(r.u64());
     let saved = r.bytes();
     let n = saved.len().min(16);
     name[..n].copy_from_slice(&saved[..n]);

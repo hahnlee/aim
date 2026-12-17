@@ -55,6 +55,8 @@ pub(super) const EPOLL_TAKE: u32 = 34;
 pub(super) const EPOLL_ARM: u32 = 35;
 pub(super) const INOTIFY_ASYNC: u32 = 36;
 
+pub(super) const TIMER_SLACK: u32 = 37;
+
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
 const NT_ARM_TLS: u32 = 0x401;
@@ -899,6 +901,22 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                 }),
                 None => err(crate::errno::EIO),
             }
+        }
+        TIMER_SLACK => {
+            let (tid, ns) = (r.i32(), r.opt(|r| r.u64()));
+            if !crate::sys::pidns::contains(peer) {
+                return err(ESRCH);
+            }
+            let Some(caller) = crate::sys::cred::identity_of(peer) else {
+                return err(ESRCH);
+            };
+            if !caller.capable(crate::sys::cred::CAP_SYS_NICE) {
+                return err(crate::errno::EPERM);
+            }
+            let Some(th) = thread::find(tid) else {
+                return err(ESRCH);
+            };
+            reply(0, |w| w.u64(th.timer_slack(ns)))
         }
         PRIORITY => {
             let (tid, nice) = (r.i32(), r.opt(|r| r.i32()));

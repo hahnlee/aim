@@ -7,6 +7,8 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
+Timer slack lives on each thread, shared by prctl and procfs.
+
 [Mount namespace registrations](guest-init-contract.md) share one table.
 Four alternating repeat pairs against 0088ee968 measured 1.884 vs 1.859 s
 to boot (four faster) and 1.551 vs 1.575 s of guest-init CPU through

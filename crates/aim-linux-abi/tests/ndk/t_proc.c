@@ -429,11 +429,20 @@ static void on_usr1(int sig) {
   if (gettid() == worker_tid) worker_hits++;
 }
 
-static void* worker(void* arg) {
-  (void)arg;
+static void check_worker(void) {
+  int initial = prctl(PR_GET_TIMERSLACK);
   worker_tid = gettid();
   char c;
   read(worker_go[0], &c, 1);
+  CHECK(initial == 61234);
+  CHECK(prctl(PR_GET_TIMERSLACK) == 72500);
+  CHECK(prctl(PR_SET_TIMERSLACK, 0UL) == 0);
+  CHECK(prctl(PR_GET_TIMERSLACK) == 61234);
+}
+
+static void* worker(void* arg) {
+  (void)arg;
+  check_worker();
   return NULL;
 }
 
@@ -443,6 +452,7 @@ static void threads_and_names(void) {
   CHECK(pipe(worker_go) == 0);
   signal(SIGUSR1, on_usr1);
   pthread_t t;
+  CHECK(prctl(PR_SET_TIMERSLACK, 61234UL) == 0);
   CHECK(pthread_create(&t, NULL, worker, NULL) == 0);
   while (!__atomic_load_n(&worker_tid, __ATOMIC_SEQ_CST)) usleep(1000);
   CHECK(worker_tid > 0 && worker_tid < (1 << 22));
@@ -465,8 +475,11 @@ static void threads_and_names(void) {
   // the thread stays out of /proc's list of processes.
   snprintf(path, sizeof path, "/proc/%d/timerslack_ns", worker_tid);
   int slack = open(path, O_WRONLY | O_CLOEXEC);
-  CHECK(slack >= 0 && write(slack, "50000", 5) == 5);
-  close(slack);
+  CHECK(slack >= 0 && write(slack, "72500", 5) == 5);
+  CHECK(write(slack, "-1", 2) == -1 && errno == EINVAL);
+  CHECK(slurp(path, big, sizeof big) > 0 && !strcmp(big, "72500\n"));
+  CHECK(prctl(PR_GET_TIMERSLACK) == 61234);
+  CHECK(prctl(PR_SET_TIMERSLACK, 0UL) == 0);
   CHECK(stat(path, &st) == 0);
   listed = 0;
   d = opendir("/proc");
@@ -498,6 +511,8 @@ static void threads_and_names(void) {
   CHECK(write(worker_go[1], "x", 1) == 1);
   CHECK(pthread_join(t, NULL) == 0);
   CHECK(syscall(SYS_tgkill, getpid(), worker_tid, 0) == -1 && errno == ESRCH);
+  CHECK(write(slack, "1", 1) == -1 && errno == ESRCH);
+  close(slack);
   // The value goes with the thread.
   snprintf(path, sizeof path, "/proc/%d/timerslack_ns", worker_tid);
   CHECK(stat(path, &st) == -1 && errno == ENOENT);

@@ -31,7 +31,7 @@ const CAP_SETPCAP: u32 = 8;
 const CAP_SYS_PTRACE: u32 = 19;
 pub(super) const CAP_SYS_ADMIN: u32 = 21;
 pub(super) const CAP_IPC_LOCK: u32 = 14;
-const CAP_SYS_NICE: u32 = 23;
+pub(super) const CAP_SYS_NICE: u32 = 23;
 const RLIMIT_NICE: usize = 13;
 pub(super) const CAP_DAC_OVERRIDE: u32 = 1;
 pub(super) const CAP_DAC_READ_SEARCH: u32 = 2;
@@ -254,7 +254,7 @@ impl Identity {
         out
     }
 
-    fn capable(&self, cap: u32) -> bool {
+    pub(super) fn capable(&self, cap: u32) -> bool {
         self.cap_eff & (1 << cap) != 0
     }
 

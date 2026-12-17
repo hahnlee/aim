@@ -22,6 +22,7 @@ pub enum Knob {
     SelinuxAccess,
     SelinuxContext,
     OomScoreAdj(i32),
+    TimerSlack(i32, i32),
     Comm(i32),
     Uevent(super::uevent::Device),
     FuseAbort(super::fuse::SessionKey),
@@ -37,6 +38,7 @@ impl Knob {
             // With no policy loaded every context is valid.
             Self::SelinuxContext => Ok(None),
             Self::OomScoreAdj(pid) => super::cred::write_oom_score_adj(*pid, bytes).map(|()| None),
+            Self::TimerSlack(pid, tid) => super::procfs::write_slack(*pid, *tid, bytes).map(Some),
             Self::Comm(tid) => super::procfs::write_comm(*tid, bytes).map(|()| None),
             Self::Uevent(dev) => super::uevent::synthesize(dev, bytes).map(|()| None),
             Self::FuseAbort(key) => super::fuse::abort(key).map(|()| None),
@@ -69,6 +71,11 @@ pub(super) fn save(k: &Knob, w: &mut super::fork_state::Writer) {
         Knob::OomScoreAdj(pid) => {
             w.u32(5);
             w.i32(*pid);
+        }
+        Knob::TimerSlack(pid, tid) => {
+            w.u32(9);
+            w.i32(*pid);
+            w.i32(*tid);
         }
         Knob::Comm(tid) => {
             w.u32(6);
@@ -105,6 +112,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
         2 => Knob::SelinuxAttr(r.i32(), r.str()),
         3 => Knob::SelinuxAccess,
         4 => Knob::SelinuxContext,
+        9 => Knob::TimerSlack(r.i32(), r.i32()),
         5 => Knob::OomScoreAdj(r.i32()),
         6 => Knob::Comm(r.i32()),
         7 => Knob::Uevent(super::uevent::Device {
@@ -177,6 +185,7 @@ mod tests {
             Knob::SelinuxAccess,
             Knob::SelinuxContext,
             Knob::OomScoreAdj(43),
+            Knob::TimerSlack(43, 44),
             Knob::Comm(44),
             Knob::Uevent(super::super::uevent::Device {
                 devpath: "/devices/virtual/input/input0/event0".into(),

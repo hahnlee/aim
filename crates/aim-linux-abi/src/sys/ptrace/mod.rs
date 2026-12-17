@@ -650,6 +650,19 @@ pub fn remote_priority(pid: i32, tid: i32, nice: Option<i32>) -> i64 {
     call(pid, &req).map_or_else(|e| e, |(r, _)| r)
 }
 
+pub(super) fn remote_slack(
+    pid: i32,
+    tid: i32,
+    ns: Option<u64>,
+) -> Result<u64, crate::errno::Errno> {
+    let req = request(agent::TIMER_SLACK, |w| {
+        w.i32(tid);
+        w.opt(ns, |w, n| w.u64(n));
+    });
+    let rest = call_result(pid, &req).map_err(|e| -e as crate::errno::Errno)?;
+    Ok(Reader::new(&rest).u64())
+}
+
 /// Read the same guest-thread total as the owner's process CPU clock.
 pub(super) fn remote_cpu_times(pid: i32) -> Result<(u64, u64), i64> {
     let rest = call_result(pid, &request(agent::CPU_TIMES, |_| {}))?;
