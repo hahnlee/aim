@@ -5,17 +5,17 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-17
+## Latest check · 2026-12-18
 
 Cgroup controls, membership and recorded kernfs values now use directory
 attributes. After the app run, the cgroup and kernfs trees contained zero
 regular files. Open controls use immediately unlinked descriptors.
-Two alternating repeat pairs against 39b8066d4 measured 1.919 vs 2.041 s
-to boot and 1.460 vs 1.255 s of guest-init CPU through 3.45 s. Both boots
-were slower, with 52 ms more median wait for DATA attachment. Background
-launch counts varied ([#3259](https://github.com/hahnlee/aim/issues/3259)).
+A 16 KiB initial membership buffer avoided retries on all four sampled
+hierarchies. Two alternating pairs against cb1f54ca8 measured 2.035 vs
+2.040 s to boot and 1.261 vs 1.262 s of guest-init CPU through 3.45 s.
+Neither metric improved consistently ([#3259](https://github.com/hahnlee/aim/issues/3259)).
 
-Settings, Clock, Contacts, Files and Calendar rendered.
+On cb1f54ca8, Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).

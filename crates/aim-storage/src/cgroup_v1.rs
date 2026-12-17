@@ -805,7 +805,9 @@ const MEMBERS: &std::ffi::CStr = c"dev.aim.membership";
 /// replacement publishes a complete generation, including to native init.
 pub fn membership(root: &std::fs::File) -> std::io::Result<String> {
     use std::os::fd::AsRawFd;
-    let mut data = Vec::<u8>::with_capacity(1024);
+    // A booted hierarchy typically needs 2–14 KiB. Reserve one Apple silicon
+    // page without touching it and grow for larger snapshots.
+    let mut data = Vec::<u8>::with_capacity(16 * 1024);
     loop {
         // SAFETY: the kernel initializes at most capacity bytes.
         let n = unsafe {
