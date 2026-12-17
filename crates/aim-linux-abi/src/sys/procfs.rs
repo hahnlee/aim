@@ -2285,6 +2285,9 @@ pub(super) fn stat_known(
     known: Option<&libc::stat>,
 ) -> Option<Result<libc::stat, Errno>> {
     let kernfs = kernfs_path(guest)?;
+    // These links belong to procfs. A directory used to store controls
+    // below an alias cannot replace the link or its target's attributes.
+    let alias = matches!(guest, "/proc/self" | "/proc/thread-self");
     let canon = canonical(guest);
     // A process's files belong to its effective ids, the rest to root.
     let owner = match proc_entry(&canon).map(super::thread::owner) {
@@ -2318,7 +2321,8 @@ pub(super) fn stat_known(
     let conf6 = canon
         .strip_prefix("/proc/sys/net/ipv6/conf/")
         .and_then(super::ipv6conf::file_mode);
-    if conf6.is_none()
+    if !alias
+        && conf6.is_none()
         && !device_tree(guest)
         && kernfs.1 == Area::Kernfs
         && let Ok(st) = super::control::stat(&kernfs.0)
@@ -2326,7 +2330,8 @@ pub(super) fn stat_known(
     {
         return Some(Ok(st));
     }
-    if conf6.is_none()
+    if !alias
+        && conf6.is_none()
         && let Some((host, mut st)) = recorded(guest, kernfs, known)
     {
         if super::tracefs::tail(guest).is_some() {
@@ -2743,6 +2748,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             _ => panic!("not a directory"),
         };
+        let link = super::stat("/proc/self", false).unwrap().unwrap();
+        assert_eq!(link.st_mode & libc::S_IFMT, libc::S_IFLNK);
+        let target = super::stat(&format!("/proc/{me}"), true).unwrap().unwrap();
+        let followed = super::stat("/proc/self", true).unwrap().unwrap();
+        assert_eq!(followed.st_ino, target.st_ino);
+        assert_eq!(followed.st_mode, target.st_mode);
         let fds = format!("/proc/{me}/fd");
         assert!(names(super::node(&fds)).contains(&fd.to_string()));
         assert!(names(super::node("/proc")).contains(&me.to_string()));

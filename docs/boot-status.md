@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs against 66727f210 reached SystemServer's
-`sys.boot_completed=1` at a median 2.023 vs 1.961 s from guest-init
-(five faster). With [thread policy inheritance](cgroups.md), package
-readiness to ActivityManager readiness fell from 292 to 268.5 ms in
-the medians (all six faster). Guest-init CPU through boot was flat
-but rose [after completion](boot-status/timeline.md#native-thread-policy-inheritance).
-BPF and odsign verification passed. ActivityManager sometimes dropped
-the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
+Four alternating pairs against 19b386bb7 reached SystemServer's
+`sys.boot_completed=1` at a median 1.939 vs 1.914 s from guest-init
+(all four faster). [Procfs link reads](boot-status/files.md) used less
+CPU. Zygote preload took 221 vs 212 ms but improved in only two pairs.
+BPF and odsign verification passed. Both builds recorded intermittent
+[GMS unstable aborts](https://github.com/hahnlee/aim/issues/3258).
+ActivityManager sometimes dropped the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

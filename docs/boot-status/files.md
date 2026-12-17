@@ -286,6 +286,15 @@ apps with 83 native forks and no fallback.
 
 ## Descriptor links
 
+During one diagnostic preload on 19b386bb7, three idmap2 executions
+spent 4.55 ms in 169 readlinkat calls. Procfs now resolves its dynamic
+`self` and `thread-self` links without probing kernfs control storage
+for the links themselves. The target still goes through normal stat.
+In eight alternating pairs, process CPU for 1,000 verified descriptor
+readlinks fell from 21.63 to 15.28 ms for platform.xml, 20.86 to
+14.63 ms for liblog.so and 21.65 to 15.33 ms for the benchmark under
+/data (five batches after warm-up, all pairs faster).
+
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`
 calls through boot completion queried `/proc/self/fd/N`. They accounted
 for 152.5 ms of the syscall's 152.8 ms of cumulative thread CPU. Sharing
