@@ -61,6 +61,20 @@ fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<(Locked, PathBuf)
     let table = Locked::lock(&dir, receipt, Private::new).map_err(io_error)?;
     Ok((table, dir.join(receipt.name())))
 }
+pub(crate) fn final_receipt(fd: i32, socket: &Sock) -> Option<aim_storage::socket_inode::Receipt> {
+    let receipt = (*socket.inode_allocation.lock().unwrap())?;
+    aim_storage::socket_inode::sole_reference(fd, receipt).then_some(receipt)
+}
+pub(crate) fn reclaim(receipt: aim_storage::socket_inode::Receipt) -> Result<(), Errno> {
+    let _fds = super::super::fork::spawn::own_fds();
+    let (mut table, path) = lock(receipt)?;
+    match std::fs::remove_file(path.with_extension("bpf")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_error(e)),
+    }
+    table.remove().map_err(io_error)
+}
 fn read(table: &mut Locked) -> Result<Option<Attr>, Errno> {
     let Some(record) = table.read().map_err(io_error)? else {
         return Ok(None);
@@ -380,6 +394,7 @@ mod tests {
         );
         install(transferred.as_raw_fd(), exported.receipt).unwrap();
         fdtab::publish_guest(transferred.as_raw_fd()).unwrap();
+        let receipt = exported.receipt;
         drop(exported);
         assert_eq!(
             (
@@ -415,6 +430,9 @@ mod tests {
                 0
             );
         }
+        let (mut table, path) = lock(receipt).unwrap();
+        assert!(table.read().unwrap().is_none());
+        assert!(!path.with_extension("bpf").exists());
     }
 }
 

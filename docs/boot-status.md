@@ -12,7 +12,7 @@ reduced median small-call latency in 12 of 16 pairs. Eight repeat boot
 pairs split evenly (2.045 vs 2.064 s). [Guest-init CPU](https://github.com/hahnlee/aim/issues/3248)
 through 3.45 s rose from 1.519 to 1.540 s.
 
-Socket ownership now uses [shared mappings](boot-status/timeline.md#runtime-cleanup).
+Socket ownership uses [shared slots reclaimed on observed last close](boot-status/timeline.md#runtime-cleanup).
 The measurements above predate this change.
 
 Settings, Clock, Contacts, Files and Calendar rendered.

@@ -15,6 +15,13 @@ pub struct Identity {
     pub cookie: u64,
 }
 pub fn identity(fd: RawFd) -> io::Result<Identity> {
+    socket_info(fd).map(|(identity, _)| identity)
+}
+/// Call under descriptor lifecycle exclusion before withdrawing the last fd.
+pub fn sole_reference(fd: RawFd, receipt: Receipt) -> bool {
+    socket_info(fd).is_ok_and(|(identity, shared)| identity == receipt.identity && !shared)
+}
+fn socket_info(fd: RawFd) -> io::Result<(Identity, bool)> {
     let mut bytes = [0u8; 792];
     let size =
         unsafe { libc::proc_pidfdinfo(libc::getpid(), fd, 3, bytes.as_mut_ptr().cast(), 792) };
@@ -28,10 +35,16 @@ pub fn identity(fd: RawFd) -> io::Result<Identity> {
     if cookie == 0 {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
-    Ok(Identity {
-        inode: cookie.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23),
-        cookie,
-    })
+    // proc_fileinfo.fi_status in Darwin's socket_fdinfo.
+    const PROC_FP_SHARED: u32 = 1;
+    let shared = u32::from_ne_bytes(bytes[4..8].try_into().unwrap()) & PROC_FP_SHARED != 0;
+    Ok((
+        Identity {
+            inode: cookie.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23),
+            cookie,
+        },
+        shared,
+    ))
 }
 /// A trusted allocation receipt travels with the actual socket capability.
 /// The opaque Darwin address cookie alone is never an adoption credential.
@@ -152,6 +165,12 @@ struct Slot {
     active: AtomicU64,
     copies: [[u8; 60]; 2],
 }
+impl Slot {
+    fn publish(&mut self, receipt: Receipt, record: Record, next: usize) {
+        self.copies[next].copy_from_slice(&encode(receipt, record));
+        self.active.store(next as u64 + 1, Ordering::Release);
+    }
+}
 const _: () = assert!(size_of::<Slot>() == 128);
 
 struct Mapping(*mut libc::c_void, usize);
@@ -186,15 +205,18 @@ impl<H: AsRawFd> Table<H> {
         }
     }
     pub fn read(&mut self) -> io::Result<Option<Record>> {
-        self.access(None)
+        self.access(None, false)
     }
     pub fn write(&mut self, record: Record) -> io::Result<()> {
         if record.mode & !0o7777 != 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        self.access(Some(record)).map(drop)
+        self.access(Some(record), false).map(drop)
     }
-    fn access(&mut self, update: Option<Record>) -> io::Result<Option<Record>> {
+    pub fn remove(&mut self) -> io::Result<()> {
+        self.access(None, true).map(drop)
+    }
+    fn access(&mut self, update: Option<Record>, remove: bool) -> io::Result<Option<Record>> {
         let fd = self.as_raw_fd();
         let mut stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut stat) } != 0 {
@@ -239,27 +261,43 @@ impl<H: AsRawFd> Table<H> {
             let slots = unsafe {
                 std::slice::from_raw_parts_mut(ptr.cast::<Slot>(), size / size_of::<Slot>())
             };
+            // A retired slot must not end the search for a later live record.
+            const RETIRED: u64 = 3;
+            let mut free = None;
             for slot in slots {
                 let active = slot.active.load(Ordering::Acquire);
                 match active {
-                    0 if update.is_none() => return Ok(None),
-                    0 => {}
+                    0 => {
+                        free.get_or_insert(slot);
+                        break;
+                    }
+                    RETIRED => {
+                        free.get_or_insert(slot);
+                        continue;
+                    }
                     1 | 2 => {
                         let bytes = &slot.copies[active as usize - 1];
                         if bytes[8..48] != key {
                             continue;
                         }
                         let old = decode(bytes, self.receipt)?;
-                        if update.is_none() {
+                        if remove {
+                            slot.active.store(RETIRED, Ordering::Release);
                             return Ok(Some(old));
                         }
+                        if let Some(record) = update {
+                            slot.publish(self.receipt, record, if active == 1 { 1 } else { 0 });
+                        }
+                        return Ok(Some(old));
                     }
                     _ => return Err(io::Error::from_raw_os_error(libc::EIO)),
                 }
-                let next = if active == 1 { 1 } else { 0 };
-                slot.copies[next].copy_from_slice(&encode(self.receipt, update.unwrap()));
-                slot.active.store(next as u64 + 1, Ordering::Release);
-                return Ok(update);
+            }
+            if let Some(slot) = free {
+                if let Some(record) = update {
+                    slot.publish(self.receipt, record, 0);
+                }
+                return Ok(None);
             }
             start = len;
         }
@@ -325,6 +363,35 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(record.uid, if n == 0 { 999 } else { n.into() });
+        }
+        receipt.generation[1] = 0;
+        let mut first = Table::lock(&root, receipt, |f| f).unwrap();
+        first.remove().unwrap();
+        assert!(first.read().unwrap().is_none());
+        drop(first);
+        receipt.generation[1] = 128;
+        assert_eq!(
+            Table::lock(&root, receipt, |f| f)
+                .unwrap()
+                .read()
+                .unwrap()
+                .unwrap()
+                .uid,
+            128
+        );
+        receipt.generation[3] ^= 1;
+        for n in 129..=512u16 {
+            receipt.generation[1..3].copy_from_slice(&n.to_le_bytes());
+            let mut table = Table::lock(&root, receipt, |f| f).unwrap();
+            table
+                .write(Record {
+                    uid: 123,
+                    gid: 2,
+                    mode: 0o600,
+                })
+                .unwrap();
+            assert_eq!(table.file.metadata().unwrap().len(), 2 * PAGE as u64);
+            table.remove().unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -24,8 +24,12 @@ Native init and the syscall layer share socket UID, GID and mode through
 up to 256 file-backed `MAP_SHARED` tables per runtime. The first random
 generation byte selects a table. Each lookup checks the full allocation
 receipt. A table lock serializes updates and a release store publishes
-the completed copy. Tables grow in 16 KiB increments. Slots and separate
-INET BPF group files [last until runtime cleanup](https://github.com/hahnlee/aim/issues/3251).
+the completed copy. Tables grow in 16 KiB increments. Before guest close or replacement,
+the descriptor owner checks the socket cookie and Darwin's
+`PROC_FP_SHARED`. A successful last close retires the slot for reuse and
+removes the INET BPF group file. Queued rights and other aliases keep the
+record live. [Unobserved final closes](https://github.com/hahnlee/aim/issues/3251),
+including abrupt process death, still rely on runtime cleanup.
 The effect on boot time is unmeasured.
 
 ## Data image attachment
