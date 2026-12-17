@@ -116,6 +116,10 @@ open/close cycles on `/sys/fs/selinux/access` fell from 3.64 to 3.58 ms
 
 ### Peer identity lookups
 
+Process identities live for one boot. Initial publication uses atomic rename
+and in-place updates use an exclusive lock. Neither path forces a disk flush.
+Init and datagram authentication share the locked bootstrap reader.
+
 The syscall layer retains up to 32 read-only shared views of regular
 `by-pid` entries. With all views occupied, a first miss uses a positional
 read. A second miss for the same inode among the last 32 distinct misses

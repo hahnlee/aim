@@ -19,6 +19,7 @@ pub mod translation_cache;
 
 pub mod boot_id;
 pub mod mount_namespace;
+pub mod process_identity;
 pub mod process_namespace;
 
 pub mod datagram_auth;

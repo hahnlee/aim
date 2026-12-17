@@ -385,7 +385,8 @@ fn write_entry_checked(
     })?;
     let result = (|| {
         f.write_all(id.to_text().as_bytes())?;
-        f.sync_all()?;
+        // The table lives for one boot. Rename publishes the complete
+        // entry to peers without requiring crash durability.
         std::fs::rename(&tmp, dir.join(pid.to_string()))
     })();
     if let Err(error) = result {
@@ -613,8 +614,7 @@ pub(crate) fn publish_current_for_owner(
         .map_err(io)?;
     let identity = current();
     let text = identity.to_text();
-    let (mut file, mut length) =
-        open_entry_checked(table, process.host_pid, &identity).map_err(io)?;
+    let (file, mut length) = open_entry_checked(table, process.host_pid, &identity).map_err(io)?;
     let borrowed =
         std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(file.as_raw_fd()) });
     let lock = Flock::checked(&borrowed, libc::LOCK_EX).map_err(io)?;
@@ -624,7 +624,7 @@ pub(crate) fn publish_current_for_owner(
         bytes.resize(length, b'\n');
     }
     borrowed.write_all_at(&bytes, 0).map_err(io)?;
-    file.sync_all().map_err(io)?;
+    // Unlock publishes the update to readers in this boot.
     length = bytes.len();
     drop(lock);
     let previous = ENTRY.lock().unwrap().replace((file, length));
@@ -1810,6 +1810,11 @@ mod tests {
         std::fs::write(&file, LOGD).unwrap();
         std::os::unix::fs::symlink(&file, dir.join("7")).unwrap();
         let mut id = Identity::parse(LOGD).unwrap();
+        let path = dir.join("7");
+        let read_native = || {
+            aim_storage::process_identity::with_entry(&path, |text| Identity::parse(text).unwrap())
+        };
+        assert_eq!(read_native().unwrap(), id);
         assert_eq!(read_entry_at(&dir.join("7")).unwrap(), id);
         let (f, mut len) = open_entry(&dir, 7, &id).unwrap();
         assert!(std::fs::symlink_metadata(dir.join("7")).unwrap().is_file());
@@ -1823,11 +1828,12 @@ mod tests {
         id.uid = [10060; 4];
         rewrite(&f, &mut len, id.to_text());
         assert_eq!(len, long);
-        let path = dir.join("7");
         assert_eq!(read_entry_at(&path).unwrap(), id);
+        assert_eq!(read_native().unwrap(), id);
         id.uid = [10061; 4];
         rewrite(&f, &mut len, id.to_text());
         assert_eq!(read_entry_at(&path).unwrap(), id);
+        assert_eq!(read_native().unwrap(), id);
 
         // A process that has an entry of its own opens it again.
         let (_, again) = open_entry(&dir, 7, &Identity::default()).unwrap();
@@ -1835,8 +1841,13 @@ mod tests {
         id.uid = [10062; 4];
         write_entry_checked(&dir, 7, &id).unwrap();
         assert_eq!(read_entry_at(&path).unwrap(), id);
+        assert_eq!(read_native().unwrap(), id);
         std::fs::remove_file(&path).unwrap();
         assert!(read_entry_at(&path).is_none());
+        assert_eq!(
+            read_native().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

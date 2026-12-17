@@ -8,7 +8,8 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-17
 
 [Peer credential lookups](boot-status/files.md#peer-identity-lookups)
-used less CPU in standalone tests. Eight alternating pairs against
+used less CPU in standalone tests before the removal of identity publication
+flushes. Eight alternating pairs against
 f436d60ea measured 1.892 vs 1.886 s to boot and 1.600 vs 1.580 s of
 guest-init CPU through 3.45 s. Both improved in five pairs. DATA attachment
 also fell by 6 ms, so the boot difference is inconclusive.
