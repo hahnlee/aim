@@ -407,17 +407,20 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
     if runtime_dir().is_none() {
         return Ok(());
     }
-    let (namespace, receiving) = NAMESPACE_VIEW
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|view| (view.owner.clone(), view.records.clone()))
-        .ok_or(errno::ENODEV)?;
     let mut last = LAST_FUSE_REFRESH.lock().unwrap();
     let table = vfs().journal.current();
+    // Borrow the current records for the common unchanged case. Release the
+    // namespace lock before taking any propagation or mount table locks.
+    let changed = {
+        let view = NAMESPACE_VIEW.lock().unwrap();
+        let view = view.as_ref().ok_or(errno::ENODEV)?;
+        !last
+            .as_ref()
+            .is_some_and(|last| std::sync::Arc::ptr_eq(&last.records, &view.records))
+    };
     if last.as_mut().is_some_and(|last| {
-        last.table == table
-            && std::sync::Arc::ptr_eq(&last.records, &receiving)
+        !changed
+            && last.table == table
             && last.private == PRIVATE_MOUNTS.load(Ordering::Acquire)
             && *PROPAGATION_RULES.lock().unwrap() == last.rules
             && {
@@ -433,6 +436,12 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
     }) {
         return Ok(());
     }
+    let (namespace, receiving) = NAMESPACE_VIEW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|view| (view.owner.id().to_owned(), view.records.clone()))
+        .ok_or(errno::ENODEV)?;
     *last = None;
     let _lock = fuse_table_lock()?;
     let table = vfs().journal.current();
@@ -454,7 +463,7 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
             return Err(errno::EIO);
         }
         if mount_propagation(fields[0]) == Propagation::Private
-            || !origin_visible(namespace.id(), receiving.as_slice(), fields[0], &origin)?
+            || !origin_visible(&namespace, receiving.as_slice(), fields[0], &origin)?
         {
             continue;
         }

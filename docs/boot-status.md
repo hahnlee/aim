@@ -7,12 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-KeyMint and Gatekeeper start before the DATA wait. Keystore2 starts
-after the mount. In separate six-run series against 5ea8783e3, the
-median from Keystore2 launch to module hash delivery was 59.5 vs
-63.6 ms. SystemServer set `sys.boot_completed=1` at 1.855 vs 1.900 s
-from guest-init. The runs used separate stopped seeds and were not
-interleaved. Guest-init CPU through 3.45 s was 1.391 vs 1.397 s.
+Unchanged mount views skip namespace copies during path lookup.
+In six alternating pairs against 738e0b2c1, SystemServer set
+`sys.boot_completed=1` at a median 1.832 vs 1.866 s from guest-init.
+Five pairs were faster. DATA attachment also varied (277 vs 284 ms).
+Guest-init CPU through 3.45 s was 1.450 vs 1.428 s.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
