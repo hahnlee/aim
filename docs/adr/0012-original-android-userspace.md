@@ -679,11 +679,14 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   Init relabels `/data/media` and waits for the original casefold
   request during flag initialization. The earlier data mirrors do not
   bind that directory. Only then does vold prepare user 0 under
-  `/data` (#529, #3231). Once vold
-  returns, `derive_classpath` reads the flattened image and build
-  properties and writes to the already labeled `/data/system/environ`.
-  Init waits for mainline initialization before starting its socket
-  service and for all four operations before recursive restorecon and DE readiness. AIM uses
+  `/data` (#529, #3231). After vold returns, `derive_classpath` writes
+  to the already labeled `/data/system/environ` while the pinned
+  `art_boot` reads `persist.device_config.runtime_native_boot.useartservice`
+  and updates `dalvik.vm.useartservice`. Persistent properties are loaded
+  before APEX activation. Init waits for mainline initialization before
+  starting its socket service and for SDK and classpath generation before
+  recursive restorecon and DE readiness. It loads the classpath and waits
+  for `art_boot` to stop before starting odsign. AIM uses
   flattened APEXes and has no DE rollback snapshot to restore. Init
   starts the original BPF loader once KeyMint has received module info
   and full APEX configuration has installed the override. The pinned

@@ -7,12 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-In six alternating pairs against b3d56c69b, SystemServer set
-`sys.boot_completed=1` at a median 1.829 vs 1.833 s from guest-init.
-Three pairs were faster. Skipping peer credentials when searching synthetic
-procfs directories executable by all reduced CPU for 200 stat calls on a
-different UID's child process (`/proc/<pid>/stat`) from 31.90 to 29.16 ms
-(medians, all eight pairs faster). Returned ownership was unchanged.
+Six serial repeat boots per image (7a1bc029f first, separate stopped
+seeds) measured 1.826 → 1.831 s from guest-init to SystemServer setting
+`sys.boot_completed=1`. Running `art_boot` alongside classpath generation
+moved median odsign start after DATA mount from 228 to 219 ms and Zygote
+start from 612 to 602 ms. Full boot showed no clear improvement. Both
+oneshots exited successfully before odsign on every run.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

@@ -23,7 +23,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 8,
+        recipe: 9,
         action: Action::InitRc,
         boot: true,
     }
@@ -85,6 +85,7 @@ fn generate(original: &str) -> Result<String, String> {
                 "    start derive_sdk\n",
                 media,
                 "    init_user0\n",
+                "    start art_boot\n",
                 "    exec_start derive_classpath\n",
                 "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
             ]
@@ -94,6 +95,13 @@ fn generate(original: &str) -> Result<String, String> {
         .replacen(
             "    exec_start derive_sdk\n\n    init_user0\n",
             "    wait_for_prop init.svc.derive_sdk stopped\n",
+            1,
+        )
+        // The pinned art_boot sets dalvik.vm.useartservice from a persistent
+        // property already loaded before APEX activation. It needs no classpath.
+        .replacen(
+            "    exec_start art_boot\n",
+            "    wait_for_prop init.svc.art_boot stopped\n",
             1,
         )
         // The pinned loaders read system and APEX objects and pin them
@@ -110,7 +118,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let output = aim_paths::out().join("init-rc/init.rc");
     fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
-    log.line("init: overlap mainline flags and SDK derivation with media setup, user storage and classpath generation, BPF loading with post-APEX setup");
+    log.line("init: overlap mainline flags and SDK derivation with media setup, user storage and classpath generation, ART flags with classpath generation, BPF loading with post-APEX setup");
     Ok(())
 }
 
@@ -133,6 +141,7 @@ mod tests {
             "    restorecon /data/media\n",
             "    exec - media_rw media_rw -- /system/bin/chattr +F /data/media\n",
             "    init_user0\n",
+            "    start art_boot\n",
             "    exec_start derive_classpath\n",
             "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
             "    start mainline_aconfigd_socket_service\n",
@@ -140,7 +149,7 @@ mod tests {
             RESTORED,
             SNAPSHOT,
             "    load_exports /data/system/environ/classpath\n",
-            "    exec_start art_boot\n",
+            "    wait_for_prop init.svc.art_boot stopped\n",
             "    start odsign\n",
             "on load-bpf-programs\n",
             WAIT,
@@ -174,6 +183,8 @@ mod tests {
         assert_eq!(generated.matches("    init_user0\n").count(), 1);
         assert!(!generated.contains("exec_start mainline_aconfigd_init"));
         assert!(!generated.contains("exec_start derive_sdk"));
+        assert!(!generated.contains("exec_start art_boot"));
+        assert_eq!(generated.matches("    start art_boot\n").count(), 1);
         assert!(!generated.contains(LOAD));
         assert!(generate(&original.replace(LOAD, "")).is_err());
     }
