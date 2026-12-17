@@ -212,7 +212,10 @@ pub(super) fn ioctl(pin: &Pinned, request: u64, arg: u64) -> Option<i64> {
 mod tests {
     use super::*;
     use aim_storage::fsverity::EOVERFLOW;
-    use std::{fs::File, os::fd::AsRawFd};
+    use std::{
+        fs::File,
+        os::fd::{AsFd, AsRawFd},
+    };
     #[test]
     #[ignore = "actual native daemon run by issuer_child"]
     fn binder_child() {
@@ -523,7 +526,7 @@ mod tests {
         let path = root.join("data/query-verity");
         std::fs::write(&path, b"actual verity bytes").unwrap();
         let file = File::open(path).unwrap();
-        let description = super::super::regular_file::adopt(file.as_raw_fd(), 0)
+        let description = super::super::regular_file::adopt_kernel(file.as_fd(), 0)
             .unwrap()
             .unwrap();
         let store = description.store.clone();

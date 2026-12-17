@@ -573,27 +573,18 @@ fn openat_host(
     if flags & O_PATH != 0 {
         fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
     } else {
-        // Only the immutable image can supply the opened inode's stat from
-        // the walk. Writable mounts must inspect the actual descriptor.
-        let opened = match image_stat {
-            Some(stat) => stat,
-            None => match attrs::host_stat(attrs::Host::Fd(fd)) {
-                Ok(stat) => stat,
+        // SAFETY: this open owns the unpublished descriptor until adoption finishes.
+        let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let (opened, description) =
+            match super::regular_file::adopt_opened(source, flags, image_stat) {
+                Ok(opened) => opened,
                 Err(error) => {
-                    unsafe { libc::close(fd) };
+                    unsafe {
+                        libc::close(fd);
+                    }
                     return -(error as i64);
                 }
-            },
-        };
-        let description = match super::regular_file::adopt_stat(fd, flags, &opened) {
-            Ok(description) => description,
-            Err(error) => {
-                unsafe {
-                    libc::close(fd);
-                }
-                return -(error as i64);
-            }
-        };
+            };
         if flags & O_TRUNC != 0 {
             let writable_anchor = if flags & O_ACCMODE == 0 {
                 match aim_storage::private_fd::PrivateFile::allocate(|| {
@@ -622,9 +613,8 @@ fn openat_host(
                 .map(|anchor| anchor.as_raw_fd())
                 .unwrap_or(fd);
             if let Some(anchor) = &writable_anchor {
-                let original = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
                 match (
-                    aim_storage::inode_lease::Identity::from_fd(original),
+                    aim_storage::inode_lease::Identity::from_fd(source),
                     aim_storage::inode_lease::Identity::from_fd(anchor.as_fd()),
                 ) {
                     (Ok(original), Ok(actual)) if original == actual => {}
@@ -637,7 +627,6 @@ fn openat_host(
                 }
             }
             let _lease = if let Some(description) = &description {
-                let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
                 match description.mutation_lease(source) {
                     Ok(lease) => lease,
                     Err(error) => {
