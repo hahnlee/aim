@@ -9,12 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.656 s** from guest-init (1.635–1.670 s). Zygote started at 499 ms.
-Guest-init CPU through 3.45 s was 1.607 s, excluding children.
-Reusing the permission stat on writable mounts cut bionic open/close
-from 22.02 to 20.60 µs for a file and 10.37 to 9.79 µs for a directory
-in eight alternating pairs. Six paired boots measured 1.655 vs 1.652 s.
-One candidate had a [GMS crash](https://github.com/hahnlee/aim/issues/3280).
+**1.659 s** from guest-init (1.646–1.677 s). Zygote started at 496 ms.
+Guest-init CPU through 3.45 s was 1.605 s, excluding children.
+Reusing pinned descriptors and reading guest attributes under the
+inode lock saved about 0.6 µs per fchmod, fchown and ftruncate in
+eight alternating bionic pairs. Six paired boots measured 1.653 vs
+1.654 s. Mainline flag initialization overlapped user storage and
+classpath setup, leaving about 11 ms of direct waiting.
 The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
