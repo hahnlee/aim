@@ -686,11 +686,8 @@ pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
 /// process, which must not inherit its group.
 pub fn thread_gone(tid: i32) {
     for (_, root) in hierarchies() {
-        if state::has_thread(&root, tid).unwrap_or(false) {
-            let _ = transact(&root, |m| {
-                m.threads.retain(|(t, ..)| *t != tid);
-                Ok(())
-            });
+        if let Err(error) = state::remove_thread(&root, tid) {
+            eprintln!("cgroup thread removal failed for tid {tid}: errno={error}");
         }
     }
 }

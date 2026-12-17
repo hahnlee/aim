@@ -39,10 +39,24 @@ pub(super) fn read(root: &Path) -> Result<Membership, Errno> {
     Ok(Membership::parse(&text(&file)?))
 }
 
-pub(super) fn has_thread(root: &Path, tid: i32) -> Result<bool, Errno> {
+/// The thread has left the task table but still owns its TID. No live
+/// task changes groups, so there is no host policy to recompute.
+pub(super) fn remove_thread(root: &Path, tid: i32) -> Result<(), Errno> {
+    let snapshot = crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
+    if !Membership::has_thread(&snapshot, tid) {
+        return Ok(());
+    }
     let _own = super::super::fork::spawn::own_fds();
-    let file = lock_file(root, libc::LOCK_SH)?;
-    Ok(Membership::has_thread(&text(&file)?, tid))
+    let _policy = policy_lock(root, libc::LOCK_SH)?;
+    let file = lock_file(root, libc::LOCK_EX)?;
+    // A migration or another birth may have replaced the snapshot.
+    let mut members = Membership::parse(&text(&file)?);
+    let before = members.threads.len();
+    members.threads.retain(|(id, ..)| *id != tid);
+    if members.threads.len() != before {
+        replace(&file, members.text().as_bytes())?;
+    }
+    Ok(())
 }
 
 /// No pruning, guest-wide enumeration or host policy update: only this new
@@ -193,6 +207,27 @@ mod tests {
         r.inherit(10, 50);
         assert_eq!(group(&read(&r.0).unwrap(), 50), "/");
     }
+    #[test]
+    fn exits_preserve_other_threads_and_process_membership() {
+        let r = Root::new("exits");
+        let mut m = entry(10, "/creator");
+        m.processes
+            .push((10, own_start().unwrap(), "/process".into()));
+        m.threads.push((20, (1, 1), "/old".into()));
+        m.threads.push((20, own_start().unwrap(), "/new".into()));
+        replace(&r.base(), m.text().as_bytes()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| remove_thread(&r.0, 20).unwrap());
+            scope.spawn(|| r.inherit(10, 30));
+        });
+        remove_thread(&r.0, 20).unwrap();
+        let after = read(&r.0).unwrap();
+        assert_eq!(after.processes, m.processes);
+        assert_eq!(after.threads.len(), 2);
+        assert_eq!(group(&after, 10), "/creator");
+        assert_eq!(group(&after, 30), "/creator");
+    }
+
     #[test]
     fn concurrent_births_and_reads_do_not_lose_records() {
         let r = Root::new("parallel");
