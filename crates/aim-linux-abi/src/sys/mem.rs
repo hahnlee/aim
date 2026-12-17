@@ -785,10 +785,17 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
             }
         }
     }
-    copies::forget(base, base + len);
     super::fuse_cache::forget(base, len);
-    if noted && let Some(st) = &file {
-        note_file_copy(base, len, fd, off, st);
+    if noted
+        && let Some(st) = &file
+        && let Some(host) = xrt::fd_path(fd)
+    {
+        let key = crate::cache::FileStat::from_libc(st);
+        let guest = super::procfs::fd_guest_path_known(fd, Some((&key, &host))).unwrap_or_default();
+        // note_file also removes the previous mapping over this range.
+        copies::note_file(base, len, host, guest, off, (key.dev, key.ino));
+    } else {
+        copies::forget(base, base + len);
     }
     base as i64
 }
@@ -816,16 +823,6 @@ pub fn exec_reset() -> Result<(), crate::errno::Errno> {
     copies::forget(arena::LO, arena::HI);
     DEFERRED_UNMAPS.with(|d| d.borrow_mut().clear());
     Ok(())
-}
-
-/// Record that `[base, base+len)` maps (or holds a copy of) `fd` from
-/// `off`.
-fn note_file_copy(base: u64, len: u64, fd: i32, off: u64, st: &libc::stat) {
-    let Some(host) = xrt::fd_path(fd) else { return };
-    let key = crate::cache::FileStat::from_libc(st);
-    let guest = super::procfs::fd_guest_path_known(fd, Some((&key, &host))).unwrap_or_default();
-    let id = (key.dev, key.ino);
-    copies::note_file(base, len, &host, &guest, off, id);
 }
 
 thread_local! {
@@ -1426,7 +1423,7 @@ fn discard_private(addr: u64, len: u64) -> i64 {
                     continue;
                 }
                 // A fork child's copy reports offset 0 (`copies`).
-                let offset = copies::find(lo).map_or(r.offset, |(_, off)| off);
+                let offset = copies::offset(lo).unwrap_or(r.offset);
                 let m = host_mmap(
                     lo,
                     n,
@@ -1589,9 +1586,9 @@ fn extend_at(addr: u64, len: u64, like: u64, replace: bool) -> Result<(), i64> {
     // mapped private, from a cache file ([`mmap`]).
     let copy = copies::find(like);
     let file = match (&copy, &r.file) {
-        (Some((c, off)), _) => Some((c.host.clone(), off + PAGE, false)),
+        (Some((c, off)), _) => Some((&c.host, off + PAGE, false)),
         (None, Some((host, _))) if prot & PROT_EXEC == 0 => {
-            Some((host.clone(), r.offset + (like - r.start) + PAGE, r.shared))
+            Some((host, r.offset + (like - r.start) + PAGE, r.shared))
         }
         _ => None,
     };
@@ -1600,13 +1597,13 @@ fn extend_at(addr: u64, len: u64, like: u64, replace: bool) -> Result<(), i64> {
         unsafe { mach_vm_protect(task(), addr, len, 0, prot as i32) };
         return Ok(());
     };
-    let mapped = map_file_at(addr, len, prot, &host, off, shared);
+    let mapped = map_file_at(addr, len, prot, host, off, shared);
     if let Err(e) = mapped {
         window::unmap(addr, len);
         return Err(e);
     }
     if let Some((c, _)) = copy {
-        copies::note_file(addr, len, &c.host, &c.guest, off, (c.dev, c.ino));
+        copies::note_file(addr, len, c.host, c.guest, off, (c.dev, c.ino));
     }
     Ok(())
 }

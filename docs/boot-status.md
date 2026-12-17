@@ -7,11 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six repeat boots of f77464bc2 followed by six of the new image reached
-SystemServer's `sys.boot_completed=1` at a median 1.838 vs 1.821 s
-from guest-init. Overlapping [media setup](adr/0012-original-android-userspace.md)
-with mainline flag initialization reduced the remaining flag wait from
-20.8 to 7.0 ms and DATA mount completion to Zygote start from 336 to 323 ms.
+In six alternating pairs against 80dff08a5, SystemServer set
+`sys.boot_completed=1` at a median 1.797 vs 1.821 s from guest-init.
+[Mapping records](boot-status/performance.md#file-mappings) saved some
+CPU with no clear boot gain (three faster, median paired change +1.4 ms).
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

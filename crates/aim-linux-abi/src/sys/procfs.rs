@@ -660,7 +660,7 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
         if let Some((n, d, i)) = guest_file {
             // A fork child's copy of a private file mapping reports
             // offset 0 (`copies`).
-            offset = super::copies::find(r.start).map_or(r.offset, |(_, off)| off);
+            offset = super::copies::offset(r.start).unwrap_or(r.offset);
             dev = d;
             ino = i;
             name = n;

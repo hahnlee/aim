@@ -80,6 +80,13 @@ no clear improvement. The median paired difference was +5 ms.
 
 ## File mappings
 
+Private mappings replace the old file record under one lock and take
+ownership of both paths. An offset lookup no longer copies the paths.
+Against 80dff08a5, eight alternating pairs measured 2.151 vs 2.110 ms
+median guest CPU for 1,000 read-only page maps and unmaps of libc++.so
+(all eight faster), 2.416 vs 2.401 ms with execute permission (six faster).
+Five batches followed a warm-up in each guest.
+
 Within one `mmap`, device checks, private file mapping, diagnostics and
 mapping records share a Darwin stat of the pinned descriptor. Mapping
 records use one `F_GETPATH` for both host and guest names. Later fd
