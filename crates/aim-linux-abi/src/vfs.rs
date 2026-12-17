@@ -144,7 +144,9 @@ impl Drop for FuseTableLock {
     }
 }
 fn fuse_table_lock() -> Result<FuseTableLock, Errno> {
-    let path = fuse_table().ok_or(errno::ENODEV)?.with_extension("lock");
+    let path = fuse_table()
+        .ok_or(errno::ENODEV)?
+        .with_extension("generation");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1342,12 +1344,8 @@ pub(crate) fn inherit_fork_namespace(map: Option<&Path>) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let child = aim_storage::process_namespace::ProcessIdentity::running(unsafe { libc::getpid() })
         .map_err(|error| error.to_string())?;
-    match std::fs::symlink_metadata(table.join(format!("{}.mount-namespace", child.host_pid))) {
-        Ok(_) => {
-            return aim_storage::process_namespace::mount_namespace_of(&table, child)
-                .map(|_| ())
-                .map_err(|error| error.to_string());
-        }
+    match aim_storage::process_namespace::mount_namespace_of(&table, child) {
+        Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
@@ -1630,6 +1628,12 @@ pub(crate) fn data_pending() -> bool {
 /// nothing else fills, so a name is found and removed quickly), or in
 /// `$TMPDIR` without a runtime directory.
 pub(crate) fn unnamed_file(prefix: &str) -> Result<i32, Errno> {
+    scratch_fd(prefix, None)
+}
+pub(crate) fn unnamed_control(flags: i32) -> Result<i32, Errno> {
+    scratch_fd("control", Some(flags))
+}
+fn scratch_fd(prefix: &str, flags: Option<i32>) -> Result<i32, Errno> {
     static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
     let directory = match (SCRATCH.get(), runtime_dir()) {
         (Some(scratch), _) => scratch.clone(),
@@ -1650,6 +1654,26 @@ pub(crate) fn unnamed_file(prefix: &str) -> Result<i32, Errno> {
     let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
     if fd < 0 {
         return Err(errno::last());
+    }
+    if let Some(flags) = flags {
+        // Reopen with the requested access mode before unlinking. The
+        // guest umask must not restrict the private carrier.
+        let opened = unsafe {
+            if libc::fchmod(fd, 0o600) < 0 {
+                -1
+            } else {
+                libc::open(
+                    template.as_ptr().cast(),
+                    flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_SYMLINK),
+                )
+            }
+        };
+        let error = errno::last();
+        unsafe {
+            libc::unlink(template.as_ptr().cast());
+            libc::close(fd);
+        }
+        return if opened < 0 { Err(error) } else { Ok(opened) };
     }
     // SAFETY: the name mkstemp just made.
     unsafe { libc::unlink(template.as_ptr().cast()) };

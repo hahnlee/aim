@@ -75,13 +75,14 @@ fn startup_parallel() {
         readers.push(reader);
     }
     // Model libprocessgroup moving each app's main task alone before clone.
-    std::fs::write(
-        cgroup_v1::state_path(&root.join("cpu")),
+    cgroup_v1::set_membership(
+        &std::fs::File::open(root.join("cpu")).unwrap(),
         Membership {
             processes: Vec::new(),
             threads: entries,
         }
-        .text(),
+        .text()
+        .as_bytes(),
     )
     .unwrap();
     let start = Instant::now();

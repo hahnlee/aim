@@ -83,6 +83,25 @@ struct DarwinDirent64 {
 
 const SYS_GETDIRENTRIES64: i32 = 344;
 
+pub(super) fn controls(fd: i32, entries: &mut Vec<Entry>) -> Result<(), errno::Errno> {
+    let names = aim_storage::kernfs::names(fd).map_err(super::control::error)?;
+    if names.is_empty() {
+        return Ok(());
+    }
+    let parent = super::attrs::host_stat(super::attrs::Host::Fd(fd))?.st_ino;
+    for name in names {
+        let ino = aim_storage::kernfs::ino(
+            parent,
+            std::ffi::OsStr::new(std::str::from_utf8(&name).map_err(|_| errno::EINVAL)?),
+        );
+        if let Some(e) = entries.iter_mut().find(|e| e.name == name) {
+            e.ino = ino;
+        } else {
+            entries.push(Entry::new(ino, DT_REG, name));
+        }
+    }
+    Ok(())
+}
 fn read_host_entries(fd: i32) -> Result<Vec<Entry>, i64> {
     // SAFETY: rewinding a directory fd.
     if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } < 0 {
@@ -192,6 +211,14 @@ pub fn getdents64(a: [u64; 6]) -> i64 {
     if d.entries.is_none() {
         match read_host_entries(fd) {
             Ok(mut e) => {
+                if let Some((_, _)) = super::procfs::fd_guest_path(fd)
+                    .ok()
+                    .and_then(|g| crate::vfs::cgroup(&g))
+                {
+                    if let Err(error) = controls(fd, &mut e) {
+                        return -(error as i64);
+                    }
+                }
                 if super::evdev::is_device_dir(fd) {
                     super::evdev::fix_types(&mut e);
                 }

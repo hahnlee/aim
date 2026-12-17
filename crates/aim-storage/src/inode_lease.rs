@@ -2,19 +2,10 @@
 //! Admission is always acquired before the writer lock. Only final descriptor
 //! close releases a lease: explicitly unlocking would revoke surviving aliases.
 //!
-//! A lease directory holds lock files by device, kind and shard
-//! (`<dev>.writers.<shard>`, ...). An inode's lock of a kind is the byte at
-//! its slot (a hash of its whole identity, so a reused inode number is
-//! another inode) of the file of its shard (the slot's high bits), held as
-//! an open-file-description lock: each lease opens the file for itself,
-//! its lock goes with that open file (aliases, fork, SCM_RIGHTS) and ends
-//! at its final close, as a flock would. Only a transferable writer carries
-//! its slot in the file position. The kernel scans a file's locks on
-//! every lock operation, so shards keep each list to a share of
-//! the device's held leases. Exclusion is by slot, so two inodes whose
-//! 62-bit slots collide (a chance of 2^-62 a pair) share their locks: a
-//! writer of one is refused while the other is denied, and an admission
-//! or offset lock of one waits for the other's.
+//! Each device has one file per lock kind. The 62-bit identity hash selects
+//! a byte range. Darwin owns the locks across dup, fork and SCM_RIGHTS.
+//! Only transferable writers carry their slot in the file position.
+//! A hash collision shares exclusion for two identities (2^-62 per pair).
 use crate::private_fd::PrivateFd;
 use std::{
     fs::{self, File, OpenOptions},
@@ -26,16 +17,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
 };
-// Writer and denial locks can live as long as an open description.
-// Admission, offset and enable locks cover only an individual operation.
-// Narrowing their shard index leaves all 62 lock-position bits intact.
-fn shard(kind: &str, slot: i64) -> i64 {
-    match kind {
-        "admission" | "offset" | "enable" => slot >> 58,
-        _ => slot >> 54,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub dev: u64,
@@ -294,16 +275,10 @@ impl Inode {
     pub fn directory(&self) -> &Path {
         &self.0.directory.path
     }
-    /// An open file of the `kind` lock file of this inode's device and
-    /// shard. Lock ranges are absolute, independent of file position.
+    /// Lock ranges are absolute, independent of file position.
     fn lock_file(&self, kind: &str, access: i32) -> io::Result<PrivateFd> {
         let identity = self.identity();
-        let name = std::ffi::CString::new(format!(
-            "{:x}.{kind}.{:02x}",
-            identity.dev,
-            shard(kind, self.slot())
-        ))
-        .unwrap();
+        let name = std::ffi::CString::new(format!("{:x}.{kind}", identity.dev)).unwrap();
         let fd = PrivateFd::allocate(|| {
             // Opens racing an O_CREAT of the same new name can fail with
             // ENOENT on Darwin: only one creates it, the others open it.
@@ -1138,7 +1113,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
-                .contains(".admission.")
+                .ends_with(".admission")
         }));
     }
     /// Inodes of one device share its lock files but not their locks: a
@@ -1185,16 +1160,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         names.sort();
         let dev = fixture.inode.identity().dev;
-        let mut expected = [&fixture.inode, &other]
-            .into_iter()
-            .flat_map(|inode| {
-                let slot = inode.identity().slot();
-                ["admission", "denials", "writers"]
-                    .map(|kind| format!("{dev:x}.{kind}.{:02x}", shard(kind, slot)))
-            })
-            .collect::<Vec<_>>();
-        expected.sort();
-        expected.dedup();
+        let expected = ["admission", "denials", "writers"].map(|kind| format!("{dev:x}.{kind}"));
         assert_eq!(names, expected);
     }
     #[test]
@@ -1209,11 +1175,10 @@ pub(crate) mod tests {
                 .raw_os_error(),
             Some(libc::ELOOP)
         );
-        let target = fixture.inode.directory().join(format!(
-            "{:x}.writers.{:02x}",
-            fixture.inode.identity().dev,
-            fixture.inode.identity().slot() >> 54
-        ));
+        let target = fixture
+            .inode
+            .directory()
+            .join(format!("{:x}.writers", fixture.inode.identity().dev));
         std::os::unix::fs::symlink(fixture.path.join("source"), &target).unwrap();
         assert!(fixture.inode.admission().unwrap().writer().is_err());
     }

@@ -277,6 +277,24 @@ static void values(void) {
 static void unified(void) {
   CHECK(mkdir("/sys/fs/cgroup/a", 0755) == 0);
   CHECK(mkdir("/sys/fs/cgroup/b", 0755) == 0);
+  DIR* dir = opendir("/sys/fs/cgroup/a");
+  CHECK(dir != NULL);
+  unsigned controls = 0;
+  struct dirent* ent;
+  while ((ent = readdir(dir))) {
+    if (ent->d_name[0] == '.') continue;
+    struct stat by_name, by_fd;
+    CHECK(fstatat(dirfd(dir), ent->d_name, &by_name, 0) == 0);
+    CHECK(S_ISREG(by_name.st_mode) && by_name.st_ino == ent->d_ino);
+    int control = openat(dirfd(dir), ent->d_name, O_RDONLY);
+    CHECK(control >= 0 && fstat(control, &by_fd) == 0);
+    CHECK(by_fd.st_ino == by_name.st_ino && by_fd.st_mode == by_name.st_mode);
+    CHECK(write(control, "0", 1) == -1 && errno == EBADF);
+    close(control);
+    controls++;
+  }
+  CHECK(controls == 4);
+  closedir(dir);
   char value[256], pid[16];
   snprintf(pid, sizeof pid, "%d", getpid());
   CHECK(get("/sys/fs/cgroup/a/cgroup.controllers", value, sizeof value) == 0 && !*value);

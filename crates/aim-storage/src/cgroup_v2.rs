@@ -29,8 +29,7 @@ pub fn populate(dir: &Path, root: bool) -> std::io::Result<Vec<(PathBuf, u32)>> 
     for (name, _, mode) in files(root) {
         let path = dir.join(name);
         // Repeated init mkdir must not reset existing kernel state or owners.
-        if !path.exists() {
-            std::fs::write(&path, "")?;
+        if crate::kernfs::create(&path, *mode, "")? {
             made.push((path, *mode));
         }
     }
@@ -46,10 +45,11 @@ mod tests {
         let dir = crate::scratch_dir("aim-cgroup2");
         populate(&dir, true).unwrap();
         assert_eq!(
-            std::fs::read_to_string(dir.join("cgroup.controllers")).unwrap(),
+            crate::kernfs::read_to_string(dir.join("cgroup.controllers")).unwrap(),
             ""
         );
-        assert!(!dir.join("cgroup.freeze").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(crate::kernfs::attrs(&dir.join("cgroup.freeze")).is_err());
         assert!(!dir.join("cgroup.events").exists());
         assert!(populate(&dir, true).unwrap().is_empty());
         assert_eq!(file(true, "tasks"), None);

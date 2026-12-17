@@ -447,7 +447,7 @@ pub fn symlinkat(a: [u64; 6]) -> i64 {
 /// number.
 fn protected_hardlinks() -> bool {
     let (host, _) = vfs::lookup("/proc/sys/fs/protected_hardlinks");
-    std::fs::read_to_string(host)
+    aim_storage::kernfs::read_to_string(host)
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         == Some(1)
@@ -873,6 +873,37 @@ pub(super) fn writable_fd_metadata(fd: i32, stat: &libc::stat) -> Result<(), i64
     }
     Ok(())
 }
+fn change_control(
+    host: &std::path::Path,
+    update: impl FnOnce(&libc::stat) -> Result<Attr, i64>,
+) -> i64 {
+    let st = match super::control::stat(host) {
+        Ok(st) => st,
+        Err(e) => return -(e as i64),
+    };
+    let attr = match update(&st) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    aim_storage::kernfs::change(
+        host,
+        aim_storage::guest_inode::GuestInode {
+            uid: attr.uid,
+            gid: attr.gid,
+            mode: attr.mode,
+        },
+    )
+    .map(|_| 0)
+    .unwrap_or_else(|e| -(super::control::error(e) as i64))
+}
+fn chmod_control(host: &std::path::Path, mode: u32, id: &super::cred::Identity) -> i64 {
+    change_control(host, |st| {
+        Ok(Attr {
+            mode: Some(chmod_mode(st, mode & 0o7777, id)?),
+            ..Default::default()
+        })
+    })
+}
 fn chmod_mode(stat: &libc::stat, mode: u32, id: &super::cred::Identity) -> Result<u32, i64> {
     // `may_setattr`: an immutable or append-only inode keeps its mode and
     // owner, even when the host mode would not change.
@@ -999,6 +1030,9 @@ fn fchmodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Ok(value) => value,
         Err(error) => return error,
     };
+    if let Some(host) = super::control::resolved(&resolved) {
+        return chmod_control(host, a[2] as u32, id);
+    }
     if let Some(fd) = procfs::current_fd_link(&resolved.guest) {
         return match fd {
             Ok(fd) => chmod_fd(fd, a[2] as u32, id, true),
@@ -1090,6 +1124,9 @@ fn chmod_fd_private(
     }
     if !magic_link && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
+    }
+    if let Some(host) = super::control::path(fd) {
+        return chmod_control(&host, mode, id);
     }
     // `anon_inode_setattr`: a bpf object's inode takes no attributes.
     if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
@@ -1218,6 +1255,9 @@ fn fchownat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Ok(value) => value,
         Err(error) => return error,
     };
+    if let Some(host) = super::control::resolved(&resolved) {
+        return change_control(host, |st| chown_change(st, uid, gid, id));
+    }
     if let Some(route) = vfs::fuse_route(&resolved.guest) {
         let mut change = owner(uid, gid);
         if route.default_permissions {
@@ -1305,6 +1345,9 @@ fn fchown_fd_private(
     }
     if !allow_path && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
+    }
+    if let Some(host) = super::control::path(fd) {
+        return change_control(&host, |st| chown_change(st, a[1], a[2], id));
     }
     if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
         return -(crate::errno::EOPNOTSUPP as i64);

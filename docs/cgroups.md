@@ -33,14 +33,13 @@ bounds; cgroup policy uses the separate opcode 23. Task suppression changes
 mark every guest thread for reapplication against the task's new base priority.
 Returning to unrestricted groups clears the cgroup policy;
 the thread's own Linux scheduling remains. New threads and spawned fork
-children derive host policy from their inherited memberships. Thread births read the creator's
-membership through the hierarchy's shared mapping. Implicit membership
-requires no write. An explicit override, including the root group, is
-appended under an exclusive base lock after rechecking the creator.
-A recycled TID replaces its previous record. Migrations use the same
-inode and restore the prior text on write failure. The reader retains
-up to eight mappings and validates inode, length, contents, creator TID
-and process start time before reusing a lookup.
+children derive host policy from their inherited memberships. Each hierarchy stores membership
+in a directory attribute. Thread births read the creator under a shared
+lock. Explicit overrides, including the root group, recheck the creator
+under an exclusive lock and publish the complete snapshot atomically.
+A recycled TID replaces its previous record. Migrations take the same
+lock and roll back host policy if publication fails. The controller
+parent directory carries the policy lock.
 Thread-start policy derivation and application hold the shared policy lock so
 a concurrent migration cannot be overwritten by an older derived policy (#2389).
 

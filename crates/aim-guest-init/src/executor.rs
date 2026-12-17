@@ -1494,16 +1494,17 @@ mod cgroup_tests {
         fs.mkdir("/dev/cpuset/background", None, None, None)
             .unwrap();
         let group = root.join("background");
-        assert_eq!(std::fs::read_to_string(group.join("cpus")).unwrap(), "\n");
-        let tasks = crate::guest_inode::read(&group.join("tasks"))
-            .unwrap()
-            .unwrap();
+        assert_eq!(
+            aim_storage::kernfs::read_to_string(group.join("cpus")).unwrap(),
+            "\n"
+        );
+        let tasks = aim_storage::kernfs::attrs(&group.join("tasks")).unwrap();
         assert_eq!(tasks.mode, Some(0o644));
         fs.copy("/dev/cpuset/cpus", "/dev/cpuset/background/cpus")
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(group.join("cpus")).unwrap(),
-            std::fs::read_to_string(root.join("cpus")).unwrap()
+            aim_storage::kernfs::read_to_string(group.join("cpus")).unwrap(),
+            aim_storage::kernfs::read_to_string(root.join("cpus")).unwrap()
         );
         // The root's cpus are the kernel's, and cgroupfs makes no files.
         assert!(fs.write("/dev/cpuset/cpus", "0").is_err());
@@ -1566,13 +1567,18 @@ mod cgroup_tests {
             ]
         );
         for suffix in ["", "apps", "system"] {
-            assert!(root.join(suffix).join("cgroup.procs").is_file());
+            assert!(!root.join(suffix).join("cgroup.procs").exists());
+            assert!(aim_storage::kernfs::attrs(&root.join(suffix).join("cgroup.procs")).is_ok());
             assert!(!root.join(suffix).join("cgroup.freeze").exists());
         }
         setup_cgroup_hierarchy(&mut fs, "/sys/fs/cgroup", 0o750, 2100, 2200).unwrap();
         for suffix in ["", "apps", "system"] {
             for entry in [root.join(suffix), root.join(suffix).join("cgroup.procs")] {
-                let inode = crate::guest_inode::read(&entry).unwrap().unwrap();
+                let inode = if entry.is_dir() {
+                    crate::guest_inode::read(&entry).unwrap().unwrap()
+                } else {
+                    aim_storage::kernfs::attrs(&entry).unwrap()
+                };
                 assert_eq!(
                     (inode.uid, inode.gid, inode.mode),
                     (Some(2100), Some(2200), Some(0o750))

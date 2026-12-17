@@ -93,13 +93,7 @@ fn setup(root: &Path) {
 }
 
 fn hold(path: &Path) -> std::fs::File {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .unwrap();
+    let file = std::fs::File::open(path).unwrap();
     assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
     file
 }
@@ -190,7 +184,7 @@ fn scheduling_setup_survives_signal_storm() {
     .unwrap();
     setup(&root);
     let _storm = Storm::start();
-    let state = aim_storage::cgroup_v1::state_path(&root.join("cpu"));
+    let state = root.join("cpu");
 
     // Control: prove the storm interrupts a contended, unwrapped flock.
     let held = hold(&state);
@@ -203,10 +197,7 @@ fn scheduling_setup_survives_signal_storm() {
     drop(held);
 
     contended(&state, || cgroup::refresh_own().unwrap());
-    contended(
-        &aim_storage::cgroup_v1::state_path(&root.join("blkio")),
-        || cgroup::refresh_own().unwrap(),
-    );
+    contended(&root.join("blkio"), || cgroup::refresh_own().unwrap());
     for (nice, policy) in [(0, 0), (10, 0), (-10, 0), (0, 1), (19, 0), (0, 0)] {
         process::apply_host_sched(nice, policy).unwrap();
     }
@@ -220,10 +211,7 @@ fn scheduling_setup_survives_signal_storm() {
         Some(&root.join("cpu")),
     )
     .unwrap();
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(group.join("cpu.shares"))
-        .unwrap();
+    let file = std::fs::File::open(&group).unwrap();
     cgroup::opened(
         file.as_raw_fd(),
         &group.join("cpu.shares"),
@@ -238,10 +226,7 @@ fn scheduling_setup_survives_signal_storm() {
         iov_base: value.as_ptr().cast_mut().cast(),
         iov_len: value.len(),
     }];
-    for path in [
-        root.join("cpu").with_extension("policy-lock"),
-        state.clone(),
-    ] {
+    for path in [root.clone(), state.clone()] {
         contended(&path, || {
             assert_eq!(cgroup::write(&open, &iov, Some(0)), value.len() as i64)
         });
@@ -302,7 +287,6 @@ fn scheduling_setup_survives_signal_storm() {
         crate::errno::retry_host(|| unsafe { libc::flock(-1, libc::LOCK_SH) }),
         Err(crate::errno::EBADF)
     );
-    std::fs::remove_file(&state).unwrap();
-    std::fs::create_dir(&state).unwrap();
+    std::fs::rename(&state, root.join("removed-cpu")).unwrap();
     assert!(cgroup::refresh_own().is_err());
 }

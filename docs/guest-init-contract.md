@@ -17,7 +17,7 @@ Each service is one host process, started in a new process group with
 
 ```
 linux-run [--cache <dir>] --root <image> --path-map <runtime>/path-map \
-          --identity <runtime>/identity/<service>.<n> --inherit-env \
+          --identity-text <credentials> --by-pid <runtime>/identity/by-pid --inherit-env \
           --binder <name> [--seclabel <label>] [--gpu <dir>] \
           [--vulkan <dir>] [--display <socket>] [--trace] <program> <args...>
 ```
@@ -161,14 +161,13 @@ change. It is the environment adbd's shell inherits: `aimctl shell` and
 `tools/guest-shell.sh` start the guest's shell with it and
 `--inherit-env`.
 
-## 4. `--identity FILE`: credentials
+## 4. Service credentials
 
-Darwin runs every service as the host user. The Linux credentials init would
-set before `execv` are in a per-process file.
-
-`FILE` and its sibling `by-pid` table are host paths, outside the guest's
-mounts. `--identity` exposes no guest file path; guests read credentials
-through the syscalls and `/proc` entries below. The file format is:
+Darwin runs every service as the host user. Init publishes Linux credentials
+in the boot's shared table before resuming a managed child. It passes the
+same text via `--identity-text` and the table directory via `--by-pid`.
+Older runners accept `--identity FILE` with a sibling `by-pid` directory.
+Guests see the values through syscalls and procfs. The record format is
 
 ```
 # aim-guest-init identity v1
@@ -209,16 +208,15 @@ rlimit	13	40	40
   - `/proc/self/attr/current` (`seclabel`, or `u:r:init:s0` when empty).
 - `setuid`, `setgid`, `setresuid`, `setgroups`, `capset`,
   `prctl(PR_CAPBSET_DROP)` and `PR_SET_KEEPCAPS` update the in-process
-  state with Linux permission rules. They do not change the file.
+  state with Linux permission rules. Peers read the updated shared record.
 - **Children.** A forked child inherits the in-process state
   (`docs/fork.md`). The parent publishes the child's credentials in
   `by-pid/.credentials` before releasing it. The child publishes on
   startup, after exec and when its credentials change. Each record names
   the Darwin PID and its exact start time. Under the table lock, writers
   fill inactive copies and publish the header last. Readers validate the
-  process incarnation before using the text. An init service can start
-  with a numeric link to its immutable identity file. Publication removes
-  that link without writing through it. The native POSIX broker still
+  process incarnation before using the text. Legacy bootstrap links are removed on
+  publication without writing through them. The native POSIX broker still
   rejects links. Exit or reaping retires the record and its continuations.
   - `SO_PEERCRED` and `SCM_CREDENTIALS` on AF_UNIX sockets must report the
     peer's guest pid, uid and gid from there (`LOCAL_PEERPID` →
@@ -228,8 +226,20 @@ rlimit	13	40	40
   - An entry written by the layer also carries saved ids (`suid`, `sgid`)
     that differ from the effective ones; the permission checks between
     processes (`kill`, `setpriority`, the scheduler calls) read them.
-  - Beside its entry each process keeps its record, `by-pid/<pid>.proc`
-    (`sys/procrec.rs`), which it maps shared: a table of its threads
+  - Mount namespace registrations share `by-pid/.mount-namespaces`. A
+    4 KiB slot contains two copies and an atomic selector. Registration
+    and retirement lock the table itself. The embedded PID must match
+    the slot key, and retirement must match the exact host start time.
+    The resident checks the table for surviving workers after shutdown.
+    Namespace journals share a boot-scoped index and payload file. Writers
+    fill the inactive extent before switching the mapped generation. Each
+    source and parent pair has a stable ID in the propagation table.
+    Use a single build for all participants in a running session.
+  - Process records share `by-pid/.proc-index` and `by-pid/.proc-pages`.
+    Readers lock the index through the last positional read. Exec publishes
+    a different extent after mapping it. Retired extents are cleared before
+    reuse, and self-retired pages wait for Darwin to confirm exit.
+    Each process maps its own thread table
     (tid, host thread id, `comm`) and the stack pages that hold its
     argument and environment strings, which it maps from the record.
     `/proc/<pid>/cmdline`, `comm`, `task` and `task/<tid>/stat` of
@@ -358,7 +368,7 @@ the roots whose inode is gone, as does removing a root while a key is
 absent. The secret is written to `secret.next` and linked into place, so
 it is whole or absent; a secret of another size fails guest-init.
 `<runtime>/fscrypt-keyring` (mode 0600, replaced by a rename under
-`fscrypt-keyring.lock`, as the table is), empty at each boot, holds the
+a lock on `fscrypt-state`, as the table is), empty at each boot, holds the
 added keys' specifiers and users, never a key; the page
 `<runtime>/fscrypt-state` holds a generation, bumped by each change, and
 the number of keys the roots name that are absent.
@@ -366,8 +376,10 @@ the number of keys the roots name that are absent.
 ## 7. `/proc` and `/sys` values: `<runtime>/kernfs`
 
 init's `write`, `copy`, `copy_per_line`, `hostname` and `domainname` to
-`/proc/...` or `/sys/...` store the value at `<runtime>/kernfs/<same
-path>`. Nothing on the host changes. The layer's `/proc` and `/sys`
+`/proc/...` or `/sys/...` store values and guest permissions as extended
+attributes on the corresponding parent under `<runtime>/kernfs`.
+Guest directory listings and stat synthesize the control files.
+Host kernel settings are unchanged. The layer's `/proc` and `/sys`
 emulation must return the recorded value for a path it serves. It may accept
 later guest writes the same way. Values it does not emulate stay unused.
 sysfs's device trees (`/sys/{block,bus,class,dev,devices}`) are the
@@ -397,8 +409,8 @@ made with the descriptor's mode and owner, then the hierarchy's root group
 legacy cpuset). init's `mkdir` there makes a group with its control files,
 `write` and `copy` set a control file as the kernel does (or fail as it
 does: no file can be made, the root cpuset's masks are read-only), and
-`rmdir` removes an empty group. Which group each task is in is the layer's
-(`sys/cgroup.rs`), in `<runtime>/cgroup-v1/<controller>.tasks`.
+`rmdir` removes an empty group. Both cgroup versions store controls on each group
+directory and membership on the hierarchy root (see [cgroups](cgroups.md)).
 
 The cgroup v2 hierarchy (`Cgroups2` in `cgroups.json`) is the one
 exception: zygote aborts a fork when `createProcessGroup` cannot make
@@ -408,9 +420,7 @@ joined and removed, but no controller acts on them (no freezing, no memory
 limits). `SetupCgroups` creates `apps` and `system` in it as libprocessgroup's
 `CgroupSetup` does, and `/proc/mounts` lists it as `cgroup2`. The kernel
 log is the layer's (`sys/kmsg.rs`): guest-init creates its ring, an empty
-`/dev/kmsg` in the runtime `/dev`, and `/proc/kmsg` (mode 0400) in the
-runtime `/proc`, by which the layer knows a description of either, opened
-in the guest or passed by a service's `file` line.
+`/dev/kmsg` in the runtime `/dev`, and a virtual `/proc/kmsg` (mode 0400).
 
 ## 8. Property areas and the futex
 

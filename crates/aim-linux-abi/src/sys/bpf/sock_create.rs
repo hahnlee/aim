@@ -287,15 +287,7 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     let path = attachment(&group, &root, hook)?;
     // Serialize replacement/hierarchy checks across processes; execution sees
     // either immutable program through the atomic rename.
-    let lock = PrivateFile::allocate(|| {
-        std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(objects_dir().join("sock-create.lock"))
-    })
-    .map_err(io)?;
+    let lock = PrivateFile::allocate(|| std::fs::File::open(objects_dir())).map_err(io)?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(errno::last());
     }

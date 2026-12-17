@@ -146,6 +146,12 @@ impl PrivateFile {
             descriptor: self.descriptor.try_clone()?,
         })
     }
+    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+        self.borrowed_file().metadata()
+    }
+    pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
+        self.borrowed_file().set_len(len)
+    }
     pub fn sync_all(&self) -> io::Result<()> {
         if unsafe { libc::fsync(self.as_raw_fd()) } < 0 {
             Err(io::Error::last_os_error())
@@ -171,6 +177,14 @@ impl AsFd for PrivateFile {
 impl AsRawFd for PrivateFile {
     fn as_raw_fd(&self) -> RawFd {
         self.descriptor.as_raw_fd()
+    }
+}
+impl std::os::unix::fs::FileExt for PrivateFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.borrowed_file().read_at(buf, offset)
+    }
+    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
+        self.borrowed_file().write_at(buf, offset)
     }
 }
 impl Read for PrivateFile {

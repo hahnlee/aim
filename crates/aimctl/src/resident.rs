@@ -638,47 +638,10 @@ fn verify_data_detached(files: &Files) -> Result<(), String> {
 // They catch live workers that reparented before the ancestor snapshot.
 fn verify_registered_workers_ended(files: &Files) -> Result<(), String> {
     let table = files.by_pid();
-    for file in fs::read_dir(&table).map_err(|error| format!("worker registry: {error}"))? {
-        let file = file.map_err(|error| error.to_string())?;
-        let name = file.file_name();
-        let Some(pid) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".mount-namespace"))
-            .and_then(|pid| pid.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if pid <= 0
-            || !file
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_file()
-        {
-            return Err("invalid worker registry record".into());
-        }
-        let mut text = String::new();
-        fs::File::open(file.path())
-            .map_err(|error| error.to_string())?
-            .take(4097)
-            .read_to_string(&mut text)
-            .map_err(|error| error.to_string())?;
-        let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
-        if text.len() > 4096
-            || fields.len() != 5
-            || fields[0] != "AIMPROCNS1"
-            || fields[1].parse::<i32>() != Ok(pid)
-        {
-            return Err("invalid worker registry binding".into());
-        }
-        let recorded = ProcessIdentity {
-            host_pid: pid,
-            start_seconds: fields[2]
-                .parse()
-                .map_err(|_| "invalid worker birth".to_string())?,
-            start_microseconds: fields[3]
-                .parse()
-                .map_err(|_| "invalid worker birth".to_string())?,
-        };
+    for recorded in aim_storage::process_namespace::mount_registrations(&table)
+        .map_err(|error| format!("worker registry: {error}"))?
+    {
+        let pid = recorded.host_pid;
         if same_birth(recorded)? {
             return Err(format!(
                 "registered worker still live: {}:{}:{}; not signalled without owned ancestry",

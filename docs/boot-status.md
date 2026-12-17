@@ -7,14 +7,15 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-[Cgroup thread inheritance](cgroups.md) now shares one membership file
-per hierarchy. Eight alternating repeat pairs against 9c3db6dc0 measured
-1.860 vs 1.856 s to boot (five faster). Guest-init CPU at boot was
-703 vs 705 ms and through 3.45 s was 1.605 vs 1.655 s (four lower).
-The boot difference is small and the later CPU cost is unresolved.
+Cgroup controls, membership and recorded kernfs values now use directory
+attributes. After the app run, the cgroup and kernfs trees contained zero
+regular files. Open controls use immediately unlinked descriptors.
+Two alternating repeat pairs against 39b8066d4 measured 1.919 vs 2.041 s
+to boot and 1.460 vs 1.255 s of guest-init CPU through 3.45 s. Both boots
+were slower, with 52 ms more median wait for DATA attachment. Background
+launch counts varied ([#3259](https://github.com/hahnlee/aim/issues/3259)).
 
-The preceding [shared credential build](boot-status/files.md#peer-identity-lookups)
-rendered Settings, Clock, Contacts, Files and Calendar.
+Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).

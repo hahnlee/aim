@@ -50,10 +50,15 @@ impl Guest {
         }
         // A value init wrote (docs/guest-init-contract.md section 7).
         std::fs::create_dir_all(runtime.join("kernfs/proc/sys/kernel")).unwrap();
-        std::fs::write(runtime.join("kernfs/proc/sys/kernel/panic_on_oops"), "1\n").unwrap();
+        aim_storage::kernfs::create(
+            &runtime.join("kernfs/proc/sys/kernel/panic_on_oops"),
+            0o644,
+            "1\n",
+        )
+        .unwrap();
         // The kernel log's ring and /proc/kmsg, as guest-init makes them.
         std::fs::write(runtime.join("dev/kmsg"), b"").unwrap();
-        std::fs::write(runtime.join("kernfs/proc/kmsg"), b"").unwrap();
+        aim_storage::kernfs::create(&runtime.join("kernfs/proc/kmsg"), 0o400, b"").unwrap();
         let map = runtime.join("path-map");
         let r = runtime.display();
         std::fs::write(
@@ -687,7 +692,8 @@ fn memfd_noexec() {
     std::fs::create_dir_all(&vm).unwrap();
     let prog = g.build(&clang, "t_memfd");
     for scope in ["0", "1", "2"] {
-        std::fs::write(vm.join("memfd_noexec"), format!("{scope}\n")).unwrap();
+        aim_storage::kernfs::create(&vm.join("memfd_noexec"), 0o644, []).unwrap();
+        aim_storage::kernfs::write(vm.join("memfd_noexec"), format!("{scope}\n")).unwrap();
         let (ok, out) = g.run(&[&prog, "--noexec", scope]);
         println!("{out}");
         assert!(
@@ -709,7 +715,8 @@ fn protected_hardlinks() {
     std::fs::create_dir_all(&fs).unwrap();
     let prog = g.build(&clang, "t_hardlink");
     for value in ["0", "1"] {
-        std::fs::write(fs.join("protected_hardlinks"), format!("{value}\n")).unwrap();
+        aim_storage::kernfs::create(&fs.join("protected_hardlinks"), 0o644, []).unwrap();
+        aim_storage::kernfs::write(fs.join("protected_hardlinks"), format!("{value}\n")).unwrap();
         let (ok, out) = g.run(&[&prog, "/data/local/tmp", value]);
         println!("{out}");
         assert!(
@@ -760,6 +767,16 @@ fn cgroup_v1_hierarchies() {
     let (ok, out) = g.run(&[&prog]);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_cgroup failed:\n{out}");
+    fn directories_only(root: &std::path::Path) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(path.is_dir(), "unexpected host file {path:?}");
+            directories_only(&path);
+        }
+    }
+    directories_only(&unified);
+    directories_only(&g.runtime.join("cgroup-v1"));
+    assert!(!g.runtime.join("cgroup.tasks").exists());
 }
 
 /// The native scheduler sees cgroup transitions, including another process.
@@ -1076,7 +1093,7 @@ fn remote_nice_steps(
         std::fs::create_dir_all(&group).unwrap();
         populate(Controller::Cpu, &root, None).unwrap();
         populate(Controller::Cpu, &group, Some(&root)).unwrap();
-        std::fs::write(group.join(name), value).unwrap();
+        aim_storage::kernfs::write(group.join(name), value).unwrap();
         let mut map = std::fs::OpenOptions::new()
             .append(true)
             .open(&g.map)
@@ -1414,7 +1431,7 @@ fn uevents() {
     let g = Guest::new(&image, "t_uevent");
     let usb = g.runtime.join("kernfs/sys/class/android_usb/android0");
     std::fs::create_dir_all(&usb).unwrap();
-    std::fs::write(usb.join("enable"), "0").unwrap();
+    aim_storage::kernfs::create(&usb.join("enable"), 0o644, "0").unwrap();
     let prog = g.build(&clang, "t_uevent");
     let socket = g.runtime.join("display.sock");
     let _devs = Devices::create(&device_dir(&socket), devices(1080, 1920, 254.0, 254.0)).unwrap();

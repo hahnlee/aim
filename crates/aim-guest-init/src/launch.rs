@@ -4,7 +4,7 @@
 //! init's child-side setup (`Service::Start` after `fork`) splits in two:
 //! descriptors (`socket`, `file`) are created here and passed at fixed fd
 //! numbers with their `ANDROID_SOCKET_*` / `ANDROID_FILE_*` variables;
-//! credentials, priority and limits go into the identity file the syscall
+//! credentials, priority and limits go into the identity record the syscall
 //! layer reports from.
 
 use std::collections::BTreeSet;
@@ -85,6 +85,7 @@ pub struct LinuxRunOptions {
     pub cache: bool,
     pub path_map: bool,
     pub identity: bool,
+    pub inline_identity: bool,
     pub inherit_env: bool,
     pub binder: bool,
     pub seclabel: bool,
@@ -102,6 +103,7 @@ impl LinuxRunOptions {
         cache: true,
         path_map: true,
         identity: true,
+        inline_identity: true,
         inherit_env: true,
         binder: true,
         seclabel: true,
@@ -147,6 +149,7 @@ impl LinuxRunOptions {
                 .any(|word| word.trim_matches(['[', ']']) == "--cache"),
             path_map: usage.contains("--path-map"),
             identity: usage.contains("--identity"),
+            inline_identity: usage.contains("--identity-text") && usage.contains("--by-pid"),
             inherit_env: usage.contains("--inherit-env"),
             binder: usage.contains("--binder"),
             seclabel: usage.contains("--seclabel"),
@@ -218,7 +221,17 @@ impl LinuxRun {
             out.push("--path-map".to_string());
             out.push(self.path_map_file.display().to_string());
         }
-        if self.options.identity {
+        if self.options.inline_identity {
+            out.push("--identity-text".into());
+            out.push(spec.identity.to_file_text());
+            out.push("--by-pid".into());
+            out.push(
+                spec.identity_file
+                    .with_file_name("by-pid")
+                    .display()
+                    .to_string(),
+            );
+        } else if self.options.identity {
             out.push("--identity".to_string());
             out.push(spec.identity_file.display().to_string());
         }
@@ -486,7 +499,9 @@ impl HostLauncher {
         if let Err(e) = aim_storage::process_identity::forget(&by_pid, pid as i32) {
             eprintln!("identity retirement: {e}");
         }
-        let _ = fs::remove_file(by_pid.join(format!("{pid}.proc")));
+        if let Err(e) = aim_storage::process_record::retire(&by_pid, pid as i32) {
+            eprintln!("process record retirement: {e}");
+        }
     }
 
     fn retire_mount_namespace(&mut self, pid: u32) -> io::Result<()> {
@@ -619,8 +634,10 @@ fn append(path: &Path, line: &str) {
 
 impl Launcher for HostLauncher {
     fn launch(&mut self, spec: &LaunchSpec) -> Result<u32, String> {
-        fs::write(&spec.identity_file, spec.identity.to_file_text())
-            .map_err(|e| format!("{}: {e}", spec.identity_file.display()))?;
+        if !self.linux_run.options.inline_identity {
+            fs::write(&spec.identity_file, spec.identity.to_file_text())
+                .map_err(|e| format!("{}: {e}", spec.identity_file.display()))?;
+        }
         let mut passed: Vec<(OwnedFd, i32)> = Vec::new();
         let mut socket_receipts = Vec::new();
         for socket in &spec.sockets {
@@ -712,8 +729,12 @@ impl Launcher for HostLauncher {
                     process,
                     spec.mount_namespace.as_deref(),
                 )?;
-                std::os::unix::fs::symlink(&spec.identity_file, table.join(pid.to_string()))
-                    .map_err(|error| format!("native child identity publication: {error}"))?;
+                aim_storage::process_identity::publish(
+                    &table,
+                    process.host_pid,
+                    &spec.identity.to_file_text(),
+                )
+                .map_err(|error| format!("native child identity publication: {error}"))?;
                 let guest_pid = if init.process == process {
                     1
                 } else {
@@ -773,7 +794,7 @@ impl Launcher for HostLauncher {
             }
         }
         self.children.insert(pid);
-        if !suspended {
+        if !suspended && !self.linux_run.options.inline_identity {
             let _ = std::os::unix::fs::symlink(
                 &spec.identity_file,
                 self.layout
@@ -1024,10 +1045,11 @@ mod tests {
             launcher.mount_children.insert(pid, process);
             aim_storage::process_namespace::register_mount_namespace(&table, process, "owned")
                 .unwrap();
-            let receipt = table.join(format!("{pid}.mount-namespace"));
+            let receipt = table.join(".mount-namespaces");
             match mode {
-                "reused" | "foreign" => fs::write(
-                    &receipt,
+                "reused" | "foreign" => super::mount_fixture::overwrite(
+                    &table,
+                    process.host_pid,
                     format!(
                         "AIMPROCNS1\t{}\t{}\t{}\treplacement\n",
                         process.host_pid + i32::from(mode == "foreign"),
@@ -1036,7 +1058,9 @@ mod tests {
                     ),
                 )
                 .unwrap(),
-                "malformed" => fs::write(&receipt, b"damaged").unwrap(),
+                "malformed" => {
+                    super::mount_fixture::overwrite(&table, process.host_pid, b"damaged").unwrap()
+                }
                 _ => {}
             }
             let before = fs::read(&receipt).unwrap();
@@ -1080,7 +1104,12 @@ mod tests {
             if matches!(mode, "reused" | "foreign" | "malformed") {
                 assert_eq!(fs::read(&receipt).unwrap(), before, "{mode}");
             } else {
-                assert!(!receipt.exists(), "{mode}");
+                assert!(
+                    aim_storage::process_namespace::mount_registrations(&table)
+                        .unwrap()
+                        .is_empty(),
+                    "{mode}"
+                );
             }
             fs::remove_dir_all(directory).unwrap();
         }
@@ -1484,4 +1513,12 @@ mod capability_failure_tests {
         assert!(error.contains("capability query"));
         std::fs::remove_dir(root).unwrap();
     }
+}
+
+#[cfg(test)]
+mod mount_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aim-storage/tests/support/mount_fixture.rs"
+    ));
 }

@@ -40,7 +40,6 @@ use crate::private_fd::PrivateFile;
 
 const LOCATOR: &str = "fscrypt-root";
 const KEYRING: &str = "fscrypt-keyring";
-const KEYRING_LOCK: &str = "fscrypt-keyring.lock";
 const KEYRING_NEXT: &str = "fscrypt-keyring.next";
 const STATE: &str = "fscrypt-state";
 const TABLE: &str = "policies";
@@ -458,7 +457,6 @@ impl Owner {
         locator.extend_from_slice(dir.as_os_str().as_bytes());
         for (name, bytes) in [
             (KEYRING, &b""[..]),
-            (KEYRING_LOCK, b""),
             (STATE, &[0; PAGE]),
             (LOCATOR, &locator),
         ] {
@@ -528,7 +526,7 @@ impl Owner {
     /// ends between making the first encrypted directory and recording its
     /// policy is not taken for one from before file-based encryption.
     pub fn encrypt(&self) -> io::Result<()> {
-        let _lock = Lock::exclusive(open(&self.runtime.join(KEYRING_LOCK), false)?)?;
+        let _lock = Lock::exclusive(open(&self.runtime.join(STATE), false)?)?;
         if self.has_policies()? {
             return Ok(());
         }
@@ -798,7 +796,7 @@ impl Owner {
         &self,
         apply: impl FnOnce(&mut Vec<Entry>, &mut Vec<Root>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let _lock = Lock::exclusive(open(&self.runtime.join(KEYRING_LOCK), false)?)?;
+        let _lock = Lock::exclusive(open(&self.runtime.join(STATE), false)?)?;
         let mut entries = read(&mut open(&self.keyring, false)?)?;
         let keys = entries.clone();
         let before = self.roots()?;
@@ -1048,7 +1046,7 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         Owner::prepare(&runtime, &data).unwrap();
         let owner = Owner::locate(&runtime).unwrap().unwrap();
-        let probe = open(&runtime.join(KEYRING_LOCK), false).unwrap();
+        let probe = open(&runtime.join(STATE), false).unwrap();
         let try_lock = || {
             // SAFETY: the probe is a separate live open description.
             if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
@@ -1072,7 +1070,7 @@ mod tests {
         fs::create_dir_all(&runtime).unwrap();
         fs::create_dir_all(data.join("root")).unwrap();
         Owner::prepare(&runtime, &data).unwrap();
-        for name in [KEYRING, KEYRING_LOCK, LOCATOR, STATE] {
+        for name in [KEYRING, LOCATOR, STATE] {
             let mode = fs::metadata(runtime.join(name))
                 .unwrap()
                 .permissions()

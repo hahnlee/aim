@@ -809,15 +809,10 @@ impl Boot {
                 oom_score_adjust: 0,
                 rlimits: Vec::new(),
             };
-            let identity_file = layout.identity_dir().join("init.identity");
-            std::fs::write(&identity_file, identity.to_file_text())
-                .map_err(|error| error.to_string())?;
-            std::os::unix::fs::symlink(
-                &identity_file,
-                layout
-                    .identity_dir()
-                    .join("by-pid")
-                    .join(process.host_pid.to_string()),
+            aim_storage::process_identity::publish(
+                &layout.identity_dir().join("by-pid"),
+                process.host_pid,
+                &identity.to_file_text(),
             )
             .map_err(|error| error.to_string())?;
             aim_storage::process_namespace::register_mount_namespace(

@@ -21,17 +21,18 @@ Cleanup overlaps boot, so its CPU saving does not translate directly
 into elapsed time.
 
 Native init and the syscall layer share socket UID, GID and mode through
-up to 256 file-backed `MAP_SHARED` tables per runtime. The first random
-generation byte selects a table. Each lookup checks the full allocation
+one file-backed `MAP_SHARED` table per runtime. Each lookup checks the full allocation
 receipt. A table lock serializes updates and a release store publishes
-the completed copy. Tables grow in 16 KiB increments. Before guest close or replacement,
+the completed copy. The table grows in 16 KiB increments. INET cgroup ancestry uses additional
+slots keyed by the same receipt, with block zero published last. Before guest close or replacement,
 the descriptor owner checks the socket cookie and Darwin's
 `PROC_FP_SHARED`. A successful last close retires the slot for reuse and
-removes the INET BPF group file. Queued rights and other aliases keep the
+retires the associated INET group slots. Queued rights and other aliases keep the
 record live. [Unobserved final closes](https://github.com/hahnlee/aim/issues/3251),
 including abrupt process death, still rely on runtime cleanup.
 
-Eight serial alternating pairs against 9e7be97ec used clones of one
+Eight serial alternating pairs of the earlier sharded build against
+9e7be97ec used clones of one
 stopped DATA image. Each build swept its own previous runtime. Median
 socket directory entries after stop fell from 3,669.5 to 301. Sampled
 sweep CPU fell from 307 to 194 ms in all eight pairs. Remaining guest-init
@@ -435,8 +436,8 @@ truncation and allocation. Read-only `O_TRUNC` takes a temporary lease.
 The fs-verity store reuses the type check's stat on the same borrowed
 descriptor to identify the inode. Writer admission rechecks identity.
 
-Locks use absolute byte ranges across 256 shards for writers and denials
-and 16 for admission, offset and enable operations. Only a transferable
+Each device uses five lock files, one per operation kind. Absolute byte
+ranges preserve the full 62-bit inode hash. Only a transferable
 writer seeks to its slot so the receiver can validate it. Darwin opens
 each private lock file write-only for an exclusive lock and read-only
 for a shared lock. Guest file access is unchanged. Against bcc16e672,

@@ -41,10 +41,9 @@ fn external_entry_child() {
         Err(crate::errno::EPERM)
     );
     crate::sys::cred::init(crate::sys::cred::Identity::default(), Some(table.clone()));
-    let receipt = table.join(format!("{}.mount-namespace", current.host_pid));
-    let original = std::fs::read(&receipt).unwrap();
-    std::fs::write(
-        &receipt,
+    mount_fixture::overwrite(
+        &table,
+        current.host_pid,
         format!(
             "AIMPROCNS1\t{}\t{}\t{}\t{}\n",
             current.host_pid,
@@ -58,14 +57,15 @@ fn external_entry_child() {
         crate::sys::posix_locks::start_external(Some(&locator)),
         Err(crate::errno::ESRCH)
     );
-    std::fs::remove_file(&receipt).unwrap();
+    aim_storage::process_namespace::register_mount_namespace(&table, current, owner.id()).unwrap();
+    aim_storage::process_namespace::retire_mount_namespace(&table, current).unwrap();
     assert_eq!(
         crate::sys::posix_locks::start_external(Some(&locator)),
         Err(crate::errno::ENOENT)
     );
-    std::fs::write(&receipt, &original).unwrap();
-    let identity = table.join(current.host_pid.to_string());
-    std::fs::write(&identity, b"cap_effective\t0x200000\n").unwrap();
+    aim_storage::process_namespace::register_mount_namespace(&table, current, owner.id()).unwrap();
+    aim_storage::process_identity::publish(&table, current.host_pid, "cap_effective\t0x200000\n")
+        .unwrap();
     assert_eq!(
         crate::sys::posix_locks::start_external(Some(&locator)),
         Err(71)
@@ -219,10 +219,9 @@ fn explicit_external_entry_requires_live_authentic_owner() {
     std::fs::write(table.join("namespace-init"), b"damaged").unwrap();
     assert!(enter_init_namespace(Some(&map), None).is_err());
     std::fs::write(table.join("namespace-init"), &init).unwrap();
-    let receipt = table.join(format!("{}.mount-namespace", process.host_pid));
-    let original = std::fs::read(&receipt).unwrap();
-    std::fs::write(
-        &receipt,
+    mount_fixture::overwrite(
+        &table,
+        process.host_pid,
         format!(
             "AIMPROCNS1\t{}\t{}\t{}\tactual-owner\n",
             process.host_pid,
@@ -232,7 +231,7 @@ fn explicit_external_entry_requires_live_authentic_owner() {
     )
     .unwrap();
     assert!(enter_init_namespace(Some(&map), None).is_err());
-    std::fs::write(&receipt, &original).unwrap();
+    aim_storage::process_namespace::register_mount_namespace(&table, process, owner.id()).unwrap();
     struct Child(std::process::Child);
     impl Drop for Child {
         fn drop(&mut self) {
@@ -339,4 +338,12 @@ fn explicit_external_entry_requires_live_authentic_owner() {
             .iter()
             .any(|mount| mount.guest == "/")
     );
+}
+
+#[cfg(test)]
+mod mount_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aim-storage/tests/support/mount_fixture.rs"
+    ));
 }
