@@ -677,7 +677,7 @@ pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
         // Writers publish the creator's constraints under the exclusive
         // policy lock. The child belongs to exactly the same groups.
         let parent = super::thread::find(creator).ok_or(ESRCH)?;
-        host::apply(&[(tid, host::Policy::of(&parent))])?;
+        host::refresh(&[(tid, host::Policy::of(&parent))])?;
     }
     Ok(())
 }
@@ -686,7 +686,7 @@ pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
 /// process, which must not inherit its group.
 pub fn thread_gone(tid: i32) {
     for (_, root) in hierarchies() {
-        if snapshot(&root).threads.iter().any(|(t, ..)| *t == tid) {
+        if state::has_thread(&root, tid).unwrap_or(false) {
             let _ = transact(&root, |m| {
                 m.threads.retain(|(t, ..)| *t != tid);
                 Ok(())
@@ -761,7 +761,7 @@ pub fn refresh_own() -> Result<(), Errno> {
     // another thread's inheritance across hierarchies.
     let _policy = state::policy_lock(&root, libc::LOCK_EX)?;
     let state = checked_state(&root)?;
-    host::apply(&host::policies(&root, &state, me())?).map(|_| ())
+    host::refresh(&host::policies(&root, &state, me())?)
 }
 
 /// Fork of an open control file: what it is, its opener's uid and

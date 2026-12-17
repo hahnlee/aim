@@ -898,14 +898,22 @@ impl Membership {
     /// The group of thread `tid` started at `start` listed in `text`, as
     /// `parse(text)` would find it first, without parsing the rest.
     pub fn thread_group(text: &str, tid: i32, start: Start) -> Option<&str> {
-        text.lines().find_map(|line| {
+        Self::thread_entries(text, tid).find_map(|(saved, group)| (saved == start).then_some(group))
+    }
+
+    /// Exit removes all valid records for this tid, even from an older birth.
+    pub fn has_thread(text: &str, tid: i32) -> bool {
+        Self::thread_entries(text, tid).next().is_some()
+    }
+
+    fn thread_entries(text: &str, tid: i32) -> impl Iterator<Item = (Start, &str)> {
+        text.lines().filter_map(move |line| {
             let mut f = line.splitn(5, '\t');
             if f.next()? != "T" || f.next()?.parse::<i32>().ok()? != tid {
                 return None;
             }
-            let saved: Start = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
-            let group = f.next()?;
-            (saved == start).then_some(group)
+            let saved = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+            Some((saved, f.next()?))
         })
     }
 
@@ -1102,6 +1110,9 @@ mod tests {
         assert_eq!(Membership::thread_group(text, 8, (1, 3)), Some("/old"));
         // A process entry and a malformed line are no thread's.
         assert_eq!(Membership::thread_group(text, 7, (1, 2)), None);
+        assert!(!Membership::has_thread(text, 7));
+        assert!(Membership::has_thread(text, 8));
+        assert!(!Membership::has_thread("T\t8\t1\tbad\t/old", 8));
         assert_eq!(Membership::parse(text).threads.len(), 3);
     }
 }

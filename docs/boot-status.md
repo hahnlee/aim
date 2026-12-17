@@ -14,9 +14,10 @@ DATA image into the next boot. The original SystemServer set
 on warm-up. One [GMS unstable abort](https://github.com/hahnlee/aim/issues/3264)
 is included. Guest-init CPU through 3.45 s was 1.462 s.
 
-With single-allocation translation cache keys, six alternating pairs
-on a fixed later seed measured 1.829 vs 1.824 s against 3cc544684.
-Three pairs booted faster. Guest-init CPU was 1.446 vs 1.479 s.
+Avoiding unused cgroup rollback snapshots and parsing thread exits
+lazily measured 1.821 vs 1.817 s against 956419aa1 across six alternating
+pairs on a fixed seed. Three pairs booted faster. Guest-init CPU was
+1.430 vs 1.469 s. This excludes the guest children doing the cgroup work.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

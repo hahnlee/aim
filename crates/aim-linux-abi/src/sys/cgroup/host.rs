@@ -177,12 +177,25 @@ unsafe extern "C" {
 /// policy changes. Process backgrounding takes effect immediately, including
 /// CPU-bound threads which have not entered the syscall layer again.
 pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Errno> {
+    let mut before = Vec::new();
+    install(policies, Some(&mut before))?;
+    Ok(before)
+}
+
+/// A birth or refresh has no later commit step that could need rollback.
+pub(super) fn refresh(policies: &[(i32, Policy)]) -> Result<(), Errno> {
+    install(policies, None)
+}
+
+fn install(
+    policies: &[(i32, Policy)],
+    rollback: Option<&mut Vec<(i32, Policy)>>,
+) -> Result<(), Errno> {
     // Concurrent births must see each other's policy when deciding the task cap.
     super::super::thread::with_table_mut(|threads| {
-        let before = threads
-            .values()
-            .map(|th| (th.tid, Policy::of(th)))
-            .collect();
+        if let Some(before) = rollback {
+            before.extend(threads.values().map(|th| (th.tid, Policy::of(th))));
+        }
         let all_bg = !threads.is_empty()
             && threads.values().all(|th| {
                 let (max, fair_max) = policies.iter().find(|(tid, _)| *tid == th.tid).map_or_else(
@@ -213,7 +226,7 @@ pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Er
         for th in threads.values() {
             th.sched.host_stale.store(true, SeqCst);
         }
-        Ok(before)
+        Ok(())
     })
 }
 
@@ -285,7 +298,7 @@ pub(super) fn update(
             Err(error) => {
                 for (pid, policy) in done {
                     if pid == me() {
-                        apply(&policy)?;
+                        refresh(&policy)?;
                     } else {
                         super::super::ptrace::remote_cgroup_policy(pid, &policy)?;
                     }

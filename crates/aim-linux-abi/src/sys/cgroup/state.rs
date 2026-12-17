@@ -35,6 +35,12 @@ pub(super) fn read(root: &Path) -> Result<Membership, Errno> {
     Ok(Membership::parse(&text(&file)?))
 }
 
+pub(super) fn has_thread(root: &Path, tid: i32) -> Result<bool, Errno> {
+    let _own = super::super::fork::spawn::own_fds();
+    let file = lock_file(root, libc::LOCK_SH)?;
+    Ok(Membership::has_thread(&text(&file)?, tid))
+}
+
 /// No pruning, guest-wide enumeration or host policy update: only this new
 /// task's membership changes. Hold the shared policy lock until both the
 /// membership and its derived scheduling attributes have been inherited.
