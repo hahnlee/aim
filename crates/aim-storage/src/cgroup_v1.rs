@@ -804,21 +804,41 @@ const MEMBERS: &std::ffi::CStr = c"dev.aim.membership";
 /// The hierarchy directory owns the membership snapshot. A single xattr
 /// replacement publishes a complete generation, including to native init.
 pub fn membership(root: &std::fs::File) -> std::io::Result<String> {
+    read_membership(Hierarchy::File(root))
+}
+
+/// Read one published generation without opening a directory descriptor.
+/// Writers still need to lock the directory and re-read before replacing it.
+pub fn membership_at(root: &Path) -> io::Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes())?;
+    read_membership(Hierarchy::Path(&path))
+}
+
+enum Hierarchy<'a> {
+    File(&'a fs::File),
+    Path(&'a std::ffi::CStr),
+}
+
+fn read_membership(root: Hierarchy<'_>) -> io::Result<String> {
     use std::os::fd::AsRawFd;
     // A booted hierarchy typically needs 2–14 KiB. Reserve one Apple silicon
     // page without touching it and grow for larger snapshots.
     let mut data = Vec::<u8>::with_capacity(16 * 1024);
     loop {
-        // SAFETY: the kernel initializes at most capacity bytes.
+        let ptr = data.as_mut_ptr().cast();
+        let len = data.capacity();
+        // SAFETY: both variants supply live names or descriptors and the
+        // kernel initializes up to len bytes in the reserved buffer.
         let n = unsafe {
-            libc::fgetxattr(
-                root.as_raw_fd(),
-                MEMBERS.as_ptr(),
-                data.as_mut_ptr().cast(),
-                data.capacity(),
-                0,
-                0,
-            )
+            match root {
+                Hierarchy::File(file) => {
+                    libc::fgetxattr(file.as_raw_fd(), MEMBERS.as_ptr(), ptr, len, 0, 0)
+                }
+                Hierarchy::Path(path) => {
+                    libc::getxattr(path.as_ptr(), MEMBERS.as_ptr(), ptr, len, 0, 0)
+                }
+            }
         };
         if n >= 0 {
             unsafe { data.set_len(n as usize) };
@@ -898,22 +918,33 @@ impl Membership {
     /// The group of thread `tid` started at `start` listed in `text`, as
     /// `parse(text)` would find it first, without parsing the rest.
     pub fn thread_group(text: &str, tid: i32, start: Start) -> Option<&str> {
-        Self::thread_entries(text, tid).find_map(|(saved, group)| (saved == start).then_some(group))
+        Self::thread_entries(text, |id| id == tid)
+            .find_map(|(_, saved, group)| (saved == start).then_some(group))
     }
 
     /// Exit removes all valid records for this tid, even from an older birth.
     pub fn has_thread(text: &str, tid: i32) -> bool {
-        Self::thread_entries(text, tid).next().is_some()
+        Self::thread_entries(text, |id| id == tid).next().is_some()
     }
 
-    fn thread_entries(text: &str, tid: i32) -> impl Iterator<Item = (Start, &str)> {
+    /// A birth must copy an explicit group or remove a recycled TID.
+    pub fn needs_inheritance(text: &str, creator: i32, start: Start, tid: i32) -> bool {
+        Self::thread_entries(text, |id| id == creator || id == tid)
+            .any(|(id, saved, _)| id == tid || saved == start)
+    }
+
+    fn thread_entries(
+        text: &str,
+        select: impl Fn(i32) -> bool,
+    ) -> impl Iterator<Item = (i32, Start, &str)> {
         text.lines().filter_map(move |line| {
-            let mut f = line.splitn(5, '\t');
-            if f.next()? != "T" || f.next()?.parse::<i32>().ok()? != tid {
+            let mut f = line.strip_prefix("T\t")?.splitn(4, '\t');
+            let id = f.next()?.parse().ok()?;
+            if !select(id) {
                 return None;
             }
             let saved = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
-            Some((saved, f.next()?))
+            Some((id, saved, f.next()?))
         })
     }
 

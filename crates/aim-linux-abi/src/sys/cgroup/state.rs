@@ -2,12 +2,16 @@
 //! controller parent serializes policy changes across hierarchies.
 use super::*;
 use std::fs::File as HostFile;
-use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) fn lock_file(path: &Path, operation: i32) -> Result<HostFile, Errno> {
-    let file = crate::errno::retry_io(|| HostFile::open(path)).map_err(io_error)?;
-    crate::errno::retry_host(|| unsafe { libc::flock(file.as_raw_fd(), operation) })?;
-    Ok(file)
+    let flag = match operation {
+        libc::LOCK_SH => libc::O_SHLOCK,
+        libc::LOCK_EX => libc::O_EXLOCK,
+        _ => return Err(EINVAL),
+    };
+    crate::errno::retry_io(|| HostFile::options().read(true).custom_flags(flag).open(path))
+        .map_err(io_error)
 }
 
 pub(super) fn policy_lock(root: &Path, operation: i32) -> Result<HostFile, Errno> {
@@ -62,35 +66,30 @@ pub(super) fn inherit(
     Ok(Some(policy))
 }
 
-fn listed_group(base: &HostFile, creator: i32, start: Start) -> Result<Option<String>, Errno> {
-    Ok(Membership::thread_group(&text(base)?, creator, start).map(str::to_owned))
-}
-
 fn inherit_one(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
-    let base = lock_file(root, libc::LOCK_SH)?;
-    if listed_group(&base, creator, start)?.is_none() {
+    // The shared policy lock excludes migrations. Other births can
+    // publish their own TIDs but cannot change this creator's group.
+    let snapshot = crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
+    if !Membership::needs_inheritance(&snapshot, creator, start, tid) {
         return Ok(());
     }
-    // flock conversion can drop the shared lock. Re-read after the upgrade
-    // so another birth cannot be overwritten by a stale snapshot.
-    crate::errno::retry_host(|| unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_EX) })?;
+    // Re-read under the write lock to include concurrent births.
+    let base = lock_file(root, libc::LOCK_EX)?;
     let mut before = text(&base)?;
-    let Some(group) = Membership::thread_group(&before, creator, start) else {
-        return Ok(());
-    };
+    let group = Membership::thread_group(&before, creator, start);
     let mut child = Membership::default();
-    child.threads.push((tid, start, group.to_owned()));
-    if before.lines().any(|line| {
-        line.strip_prefix("T\t")
-            .and_then(|s| s.split_once('\t'))
-            .and_then(|(id, _)| id.parse::<i32>().ok())
-            == Some(tid)
-    }) {
-        // A recycled TID may still have an entry from an earlier incarnation.
+    if let Some(group) = group {
+        child.threads.push((tid, start, group.to_owned()));
+    }
+    if Membership::has_thread(&before, tid) {
+        // Even an implicit process group must replace a stale TID override.
         let mut m = Membership::parse(&before);
         m.threads.retain(|(id, ..)| *id != tid);
         m.threads.extend(child.threads);
         return replace(&base, m.text().as_bytes());
+    }
+    if group.is_none() {
+        return Ok(());
     }
     before.push_str(&child.text());
     replace(&base, before.as_bytes())
@@ -135,20 +134,23 @@ mod tests {
         for group in ["/a", "/a", "/b", "/longer", "/"] {
             replace(&file, entry(10, group).text().as_bytes()).unwrap();
             assert_eq!(
-                listed_group(&file, 10, start).unwrap().as_deref(),
+                Membership::thread_group(&cgroup_v1::membership_at(&root.0).unwrap(), 10, start),
                 Some(group)
             );
             assert_eq!(
-                listed_group(&file, 10, start).unwrap().as_deref(),
+                Membership::thread_group(&text(&file).unwrap(), 10, start),
                 Some(group)
             );
         }
         assert_eq!(
-            listed_group(&file, 10, (start.0 + 1, start.1)).unwrap(),
+            Membership::thread_group(&text(&file).unwrap(), 10, (start.0 + 1, start.1)),
             None
         );
         replace(&file, b"").unwrap();
-        assert_eq!(listed_group(&file, 10, start).unwrap(), None);
+        assert_eq!(
+            Membership::thread_group(&text(&file).unwrap(), 10, start),
+            None
+        );
     }
     #[test]
     fn birth_inherits_distinct_groups_across_hierarchies() {
@@ -254,6 +256,18 @@ mod tests {
         assert_eq!(m.threads.len(), 2);
         assert_eq!(group(&m, 20), "/a");
         assert_eq!(m.threads[1].1, own_start().unwrap());
+    }
+
+    #[test]
+    fn implicit_membership_clears_a_recycled_tid() {
+        let r = Root::new("implicit-reuse");
+        let mut m = entry(30, "/other");
+        m.processes.push((me(), own_start().unwrap(), "/a".into()));
+        let mut stale = m.clone();
+        stale.threads.push((20, (1, 1), "/old".into()));
+        replace(&r.base(), stale.text().as_bytes()).unwrap();
+        r.inherit(me(), 20);
+        assert_eq!(read(&r.0).unwrap(), m);
     }
 
     #[test]

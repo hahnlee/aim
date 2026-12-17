@@ -9,11 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.669 s** from guest-init (1.637–1.687 s). Zygote started at 498 ms.
-Guest-init CPU through 3.45 s was 1.569 s, excluding children.
-Repeated empty 256 KiB discards used 0.350 vs 0.392 ms of guest CPU
-per thousand calls. Six alternating pairs showed no overall boot gain
-(1.656 vs 1.664 s). The app run detached normally.
+**1.663 s** from guest-init (1.659–1.681 s). Zygote started at 498 ms.
+Guest-init CPU through 3.45 s was 1.577 s, excluding children.
+Cgroup inheritance for 104 SystemServer threads between PMS and AMS
+readiness took 11.67 vs 13.78 ms over four instrumented pairs.
+Six uninstrumented pairs showed mixed results (1.666 vs 1.670 s,
+guest-init CPU 1.579 vs 1.558 s). The app run detached normally.
+One restart recorded a [GMS crash](https://github.com/hahnlee/aim/issues/3273).
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
