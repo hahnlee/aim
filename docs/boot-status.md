@@ -9,12 +9,12 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.658 s** from guest-init (1.641–1.683 s). Zygote started at 492 ms.
-Guest-init CPU through 3.45 s was 1.586 s, excluding children.
-Parsing mount and propagation records together reduced median path-map
-setup from 8.23 to 5.78 µs. Six alternating pairs measured 1.676 vs
-1.656 s to boot, with most variation after screen enable.
-The app run detached normally.
+**1.669 s** from guest-init (1.653–1.746 s). Zygote started at 500 ms.
+Guest-init CPU through 3.45 s was 1.577 s, excluding children.
+Native fork retains the fs-verity coordinator configuration while
+registering each child independently. Four instrumented pairs showed
+about 52 µs less setup per child. Six alternating pairs showed no clear
+boot change (1.672 vs 1.666 s). The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

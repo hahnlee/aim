@@ -448,7 +448,20 @@ mod tests {
         assert_eq!(bytes, [39; 8193]);
         assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
         let runtime = crate::VERITY_RUNTIME.lock().unwrap().take().unwrap();
+        let member = runtime.client.member;
         runtime.shutdown().unwrap();
+        // Losing the process-local runtime must not reuse its membership or
+        // require the bootstrap locator to connect to the same owner again.
+        std::fs::remove_file(root.join("run/verity-control-owner")).unwrap();
+        assert!(crate::started_verity_client().is_none());
+        assert_ne!(crate::verity_client().unwrap().member, member);
+        crate::VERITY_RUNTIME
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .shutdown()
+            .unwrap();
         running.shutdown().unwrap();
         let owner = aim_storage::fscrypt::Owner::locate(&root.join("run"))
             .unwrap()

@@ -435,7 +435,7 @@ fn restore(
     posix_locks::attach_fork()?;
     crate::sys::sharedfile::reset_child();
     crate::sys::binder::reconnect_child()?;
-    if crate::VERITY_PENDING.lock().unwrap().is_none() {
+    if crate::VERITY_CONFIG.get().is_none() {
         crate::start_verity_runtime().map_err(|_| EIO)?;
     }
     crate::sys::verity_pager::restore_memberships().map_err(io)?;
