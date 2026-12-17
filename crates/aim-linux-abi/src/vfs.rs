@@ -639,7 +639,7 @@ pub fn private_mount_namespace() -> Result<(), Errno> {
             page: owner.generation().map_err(namespace_error)?,
             owner,
             generation,
-            records: std::sync::Arc::new(state.mounts.clone()),
+            records: std::sync::Arc::new(state.mounts),
         });
         publish_process_namespace()?;
     }
@@ -685,12 +685,16 @@ fn namespace_event(event: &str) -> Result<(), Errno> {
         .as_ref()
         .map(|view| view.owner.clone());
     if let Some(owner) = owner {
-        owner.append(event).map_err(namespace_error)?;
-        refresh_namespace()?;
+        let state = owner.append(event).map_err(namespace_error)?;
+        refresh_namespace_after(Some((&owner, state)))?;
     }
     Ok(())
 }
-fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(), Errno> {
+fn apply_namespace_state(
+    base_map: &str,
+    events: Vec<String>,
+    records: &[aim_storage::mount_namespace::MountRecord],
+) -> Result<(), Errno> {
     struct Replay;
     impl Drop for Replay {
         fn drop(&mut self) {
@@ -699,15 +703,27 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
     }
     REPLAYING_NAMESPACE.with(|value| value.set(true));
     let _replay = Replay;
-    PROPAGATION_RULES.lock().unwrap().clear();
-    PRIVATE_MOUNTS.store(false, Ordering::Release);
-    let (_, base) = parse_map(&state.base).map_err(|_| errno::EIO)?;
-    *PROPAGATION_RULES.lock().unwrap() = map_propagation(&state.base)?;
-    let mut base = base;
+    let (_, mut base) = parse_map(base_map).map_err(|_| errno::EIO)?;
+    let rules = map_propagation(base_map)?;
     base.extend(input_mount());
     base.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
-    *vfs().mounts.write() = base;
-    for event in state.events {
+    let old_rules = std::mem::replace(&mut *PROPAGATION_RULES.lock().unwrap(), rules);
+    let private = PRIVATE_MOUNTS.swap(false, Ordering::AcqRel);
+    let mounts = std::mem::replace(&mut *vfs().mounts.write(), base);
+    if let Err(error) = replay_namespace_events(events, records) {
+        *vfs().mounts.write() = mounts;
+        *PROPAGATION_RULES.lock().unwrap() = old_rules;
+        PRIVATE_MOUNTS.store(private, Ordering::Release);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn replay_namespace_events(
+    events: Vec<String>,
+    records: &[aim_storage::mount_namespace::MountRecord],
+) -> Result<(), Errno> {
+    for event in events {
         if let Some(guest) = event.strip_prefix("remove\t") {
             remove_mount(guest)?;
         } else if let Some(guest) = event.strip_prefix("detach\t") {
@@ -760,8 +776,7 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
         !mount.own
             || mount.origin.is_some()
             || mount.projected_fuse
-            || state
-                .mounts
+            || records
                 .iter()
                 .any(|record| record.guest == mount.guest && Path::new(&record.host) == mount.host)
     });
@@ -809,31 +824,46 @@ fn publish_mount_policy(guest: &str) -> Result<(), Errno> {
 }
 
 fn refresh_namespace() -> Result<(), Errno> {
+    refresh_namespace_after(None)
+}
+
+fn refresh_namespace_after(
+    published: Option<(
+        &aim_storage::mount_namespace::Namespace,
+        aim_storage::mount_namespace::State,
+    )>,
+) -> Result<(), Errno> {
     if REPLAYING_NAMESPACE.with(std::cell::Cell::get) {
         return Ok(());
     }
     let _refresh = NAMESPACE_REFRESH.lock().unwrap();
     let owner = NAMESPACE_VIEW.lock().unwrap().as_ref().and_then(|view| {
-        (view.page.current() != view.generation).then(|| (view.owner.clone(), view.generation))
+        let current = view.page.current();
+        (current != view.generation).then(|| (view.owner.clone(), view.generation, current))
     });
-    if let Some((owner, generation)) = owner {
-        let state = owner.read().map_err(namespace_error)?;
+    if let Some((owner, generation, current)) = owner {
+        // Another writer may have advanced the journal since append released its lock.
+        let state = match published {
+            Some((writer, state))
+                if writer.id() == owner.id()
+                    && writer.runtime() == owner.runtime()
+                    && state.generation == current =>
+            {
+                state
+            }
+            _ => owner.read().map_err(namespace_error)?,
+        };
         if state.generation != generation {
             let next = state.generation;
-            let mounts = vfs().mounts.read().clone();
-            let rules = PROPAGATION_RULES.lock().unwrap().clone();
-            let private = PRIVATE_MOUNTS.load(Ordering::Acquire);
+            let records = std::sync::Arc::new(state.mounts);
             let previous = {
                 let mut view = NAMESPACE_VIEW.lock().unwrap();
                 let view = view.as_mut().ok_or(errno::ENODEV)?;
-                std::mem::replace(&mut view.records, std::sync::Arc::new(state.mounts.clone()))
+                std::mem::replace(&mut view.records, records.clone())
             };
             // Replay can import shared routes while applying propagation flags.
             // Authenticate them against this same complete owner generation.
-            if let Err(error) = apply_namespace_state(state) {
-                *vfs().mounts.write() = mounts;
-                *PROPAGATION_RULES.lock().unwrap() = rules;
-                PRIVATE_MOUNTS.store(private, Ordering::Release);
+            if let Err(error) = apply_namespace_state(&state.base, state.events, &records) {
                 if let Some(view) = NAMESPACE_VIEW.lock().unwrap().as_mut() {
                     view.records = previous;
                 }

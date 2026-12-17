@@ -7,11 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-In six alternating pairs against 6deaf3f49, SystemServer set
-`sys.boot_completed=1` at a median 1.848 vs 1.841 s from guest-init.
-Two pairs were faster. [Log verification](boot-status/logging.md#native-logging)
-reduced aim-logd CPU through boot from 43.1 to 39.6 ms at the median.
-Guest-init CPU through 3.45 s was 1.475 vs 1.478 s.
+Mount writers reuse their validated journal state while the same
+namespace generation remains current. In six alternating pairs against
+9f5ca02f2, SystemServer set `sys.boot_completed=1` at a median 1.852 vs
+1.872 s from guest-init. Five pairs were faster, with substantial variation
+in both builds. Guest-init CPU through 3.45 s was 1.441 vs 1.421 s.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

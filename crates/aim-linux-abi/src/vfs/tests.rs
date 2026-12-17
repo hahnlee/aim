@@ -603,7 +603,13 @@ fn shared_namespace_generation_refreshes_mounts_and_unshare_keeps_private_owner(
     .unwrap();
     assert_eq!(lookup("/data/shared-owner-test/file").0, host.join("file"));
     let external = aim_storage::mount_namespace::Namespace::open(runtime, &id).unwrap();
-    external.append("remove\t/data/shared-owner-test").unwrap();
+    let stale = owner.read().unwrap();
+    let latest = external.append("remove\t/data/shared-owner-test").unwrap();
+    refresh_namespace_after(Some((&owner, stale))).unwrap();
+    assert_eq!(
+        NAMESPACE_VIEW.lock().unwrap().as_ref().unwrap().generation,
+        latest.generation
+    );
     refresh_fuse_mounts().unwrap();
     assert_ne!(lookup("/data/shared-owner-test/file").0, host.join("file"));
     let inherited = own_mounts_text();
