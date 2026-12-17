@@ -246,7 +246,7 @@ fn apply_host_qos(qos: libc::qos_class_t) -> Result<(), errno::Errno> {
 /// process's nice value moves (a job a shell starts in the background runs
 /// at nice 5); a Linux thread's priority is its own, so the importance is
 /// taken from the task's base priority as it is, and threads apply theirs
-/// again when it changes ([`task_priority_changed`]).
+/// again when it changes.
 pub fn apply_host_sched(nice: i32, policy: i32) -> Result<(), crate::errno::Errno> {
     let th = thread::current();
     let (floor, ceiling, io) = th.map_or((0, 33, 0), |th| {
@@ -333,16 +333,6 @@ pub fn apply_host_sched(nice: i32, policy: i32) -> Result<(), crate::errno::Errn
         )
     })?;
     apply_host_io(io)
-}
-
-/// Task suppression changed the base priority: every guest thread applies
-/// its own scheduling again at its next syscall.
-pub fn task_priority_changed() {
-    thread::with_table(|t| {
-        for th in t.values() {
-            th.sched.host_stale.store(true, SeqCst);
-        }
-    });
 }
 
 /// Apply the calling thread's scheduling, changed by another thread, to

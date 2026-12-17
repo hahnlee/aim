@@ -32,16 +32,19 @@ owner/RLIMIT_NICE checks and changes its nice value independently of these
 bounds; cgroup policy uses the separate opcode 23. Task suppression changes
 mark every guest thread for reapplication against the task's new base priority.
 Returning to unrestricted groups clears the cgroup policy;
-the thread's own Linux scheduling remains. New threads and spawned fork
-children derive host policy from their inherited memberships. Each hierarchy stores membership
-in a directory attribute. Thread births read the creator under a shared
+the thread's own Linux scheduling remains. Spawned fork children derive
+host policy from their inherited memberships. A new pthread inherits
+its creator's published cgroup constraints along with its memberships.
+Each hierarchy stores membership in a directory attribute. Thread births read the creator under a shared
 lock. Explicit overrides, including the root group, recheck the creator
 under an exclusive lock and publish the complete snapshot atomically.
 A recycled TID replaces its previous record. Migrations take the same
 lock and roll back host policy if publication fails. The controller
 parent directory carries the policy lock.
-Thread-start policy derivation and application hold the shared policy lock so
-a concurrent migration cannot be overwritten by an older derived policy (#2389).
+Births hold the shared policy lock through publication. Full policy
+refreshes and migrations take it exclusively so a snapshot cannot
+overwrite an inheritance in progress (#2389). The thread table lock
+serializes Darwin task suppression decisions across simultaneous births.
 
 Non-default disk policies require explicit Darwin thread scheduling: XNU
 removes QoS when they are set, and a subsequent QoS request fails with

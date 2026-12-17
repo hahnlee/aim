@@ -135,6 +135,18 @@ transactions in the interval. Of those, 61 idmap verifications took
 times overlap the ioctls. The main thread also made 104 clones and
 spent 37–40 ms in 74 private futex waits just after thread creation.
 
+#### Native thread policy inheritance
+
+On 2026-12-18 six alternating pairs used clones of one stopped DATA seed
+against 66727f210. Inheriting the creator's published constraints instead
+of refreshing every thread at pthread startup reduced PMS-to-AMS time
+by 23.5 ms and full boot by 50.6 ms (median paired differences).
+Other phases varied, including Zygote launch and Home startup.
+[Guest-init CPU](https://github.com/hahnlee/aim/issues/3248) sampled
+near boot completion was 593 vs 592 ms. At 3.45 s it was 1307 vs 1365 ms.
+From 900 ms after completion to the cutoff it was 298 vs 354 ms. This
+last window varies with boot duration. Child CPU is excluded.
+
 Thread creation holds one shared policy lock across all mounted cgroup
 hierarchies, retaining each hierarchy's state and fragment locks.
 When computing [host policy](https://github.com/hahnlee/aim/issues/3247),

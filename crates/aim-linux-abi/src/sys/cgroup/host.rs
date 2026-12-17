@@ -17,6 +17,17 @@ pub(crate) struct Policy {
     pub io: i32,
 }
 
+impl Policy {
+    pub(super) fn of(th: &super::super::thread::Thread) -> Self {
+        Policy {
+            min: th.sched.cgroup_min.load(SeqCst),
+            max: th.sched.cgroup_max.load(SeqCst),
+            fair_max: th.sched.cgroup_fair_max.load(SeqCst),
+            io: th.sched.cgroup_io.load(SeqCst),
+        }
+    }
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -166,24 +177,13 @@ unsafe extern "C" {
 /// policy changes. Process backgrounding takes effect immediately, including
 /// CPU-bound threads which have not entered the syscall layer again.
 pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Errno> {
-    let before = super::super::thread::with_table(|threads| {
-        threads
+    // Concurrent births must see each other's policy when deciding the task cap.
+    super::super::thread::with_table_mut(|threads| {
+        let before = threads
             .values()
-            .map(|th| {
-                (
-                    th.tid,
-                    Policy {
-                        min: th.sched.cgroup_min.load(SeqCst),
-                        max: th.sched.cgroup_max.load(SeqCst),
-                        fair_max: th.sched.cgroup_fair_max.load(SeqCst),
-                        io: th.sched.cgroup_io.load(SeqCst),
-                    },
-                )
-            })
-            .collect()
-    });
-    let all_bg = super::super::thread::with_table(|threads| {
-        !threads.is_empty()
+            .map(|th| (th.tid, Policy::of(th)))
+            .collect();
+        let all_bg = !threads.is_empty()
             && threads.values().all(|th| {
                 let (max, fair_max) = policies.iter().find(|(tid, _)| *tid == th.tid).map_or_else(
                     || {
@@ -200,8 +200,24 @@ pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Er
                     max.min(fair_max)
                 };
                 cap == BACKGROUND
-            })
-    });
+            });
+        suppress(all_bg)?;
+        for (tid, p) in policies {
+            if let Some(th) = threads.get(tid) {
+                th.sched.cgroup_min.store(p.min, SeqCst);
+                th.sched.cgroup_max.store(p.max, SeqCst);
+                th.sched.cgroup_fair_max.store(p.fair_max, SeqCst);
+                th.sched.cgroup_io.store(p.io, SeqCst);
+            }
+        }
+        for th in threads.values() {
+            th.sched.host_stale.store(true, SeqCst);
+        }
+        Ok(before)
+    })
+}
+
+fn suppress(all_bg: bool) -> Result<(), Errno> {
     let mut policy = Suppression {
         active: i32::from(all_bg),
         lowpri_cpu: i32::from(all_bg),
@@ -224,19 +240,7 @@ pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Er
             _ => EIO,
         });
     }
-    super::super::process::task_priority_changed();
-    super::super::thread::with_table(|threads| {
-        for (tid, p) in policies {
-            if let Some(th) = threads.get(tid) {
-                th.sched.cgroup_min.store(p.min, SeqCst);
-                th.sched.cgroup_max.store(p.max, SeqCst);
-                th.sched.cgroup_fair_max.store(p.fair_max, SeqCst);
-                th.sched.cgroup_io.store(p.io, SeqCst);
-                th.sched.host_stale.store(true, SeqCst);
-            }
-        }
-    });
-    Ok(before)
+    Ok(())
 }
 
 pub(super) fn update(

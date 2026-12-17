@@ -36,24 +36,24 @@ pub(super) fn read(root: &Path) -> Result<Membership, Errno> {
 }
 
 /// No pruning, guest-wide enumeration or host policy update: only this new
-/// task's membership changes. Policy is derived at thread start under the
-/// same shared policy lock; a migration must wait until inheritance is saved.
+/// task's membership changes. Hold the shared policy lock until both the
+/// membership and its derived scheduling attributes have been inherited.
 pub(super) fn inherit(
     roots: &[(Option<Controller>, PathBuf)],
     creator: i32,
     tid: i32,
-) -> Result<(), Errno> {
+) -> Result<Option<HostFile>, Errno> {
     let Some((_, first)) = roots.first() else {
-        return Ok(());
+        return Ok(None);
     };
     let start = own_start().ok_or(ESRCH)?;
     // hierarchies() puts the shared policy lock's v1 root first, or
     // the sole v2 root when no v1 controller is mounted.
-    let _policy = lock_policy_at(first, libc::LOCK_SH)?;
+    let policy = lock_policy_at(first, libc::LOCK_SH)?;
     for (_, root) in roots {
         inherit_one(root, creator, tid, start)?;
     }
-    Ok(())
+    Ok(Some(policy))
 }
 
 fn listed_group(base: &HostFile, creator: i32, start: Start) -> Result<Option<String>, Errno> {

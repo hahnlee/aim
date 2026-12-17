@@ -671,7 +671,15 @@ pub fn proc_cgroup(_pid: i32, tid: i32) -> String {
 /// A new thread `tid` is in its creator's group (`cgroup_post_fork`).
 pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
     let _own = super::fork::spawn::own_fds();
-    state::inherit(&hierarchies(), creator, tid)
+    let roots = hierarchies();
+    let _policy = state::inherit(&roots, creator, tid)?;
+    if roots.iter().any(|(controller, _)| controller.is_some()) {
+        // Writers publish the creator's constraints under the exclusive
+        // policy lock. The child belongs to exactly the same groups.
+        let parent = super::thread::find(creator).ok_or(ESRCH)?;
+        host::apply(&[(tid, host::Policy::of(&parent))])?;
+    }
+    Ok(())
 }
 
 /// Thread `tid` exited: its tid may be given to a new thread of this
@@ -742,14 +750,16 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     }
 }
 
-/// Rebuild derived host policy after a new host thread/process starts.
+/// Rebuild host policy at process startup and on scheduler changes.
 /// The membership remains the owner; these cache fields are not fork state.
 pub fn refresh_own() -> Result<(), Errno> {
     let Some((_, root)) = vfs::cgroup_v1_hierarchies().into_iter().next() else {
         return Ok(());
     };
     let _own = super::fork::spawn::own_fds();
-    let _policy = state::policy_lock(&root, libc::LOCK_SH)?;
+    // A full refresh must not publish a snapshot taken partway through
+    // another thread's inheritance across hierarchies.
+    let _policy = state::policy_lock(&root, libc::LOCK_EX)?;
     let state = checked_state(&root)?;
     host::apply(&host::policies(&root, &state, me())?).map(|_| ())
 }
