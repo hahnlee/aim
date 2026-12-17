@@ -9,13 +9,14 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.655 s** from guest-init (1.649–1.660 s). Zygote started at 494 ms.
-Guest-init CPU through 3.45 s was 1.565 s, excluding children.
-Ordering attribute roots once per mount table reduced the median for
-100,000 prefix searches on the captured map from 22.4 to 9.5 ms.
-In six alternating pairs boot fell from 1.664 to 1.643 s, while
-guest-init CPU rose from 1.566 to 1.580 s. All seven mirror binds
-matched their source inodes and the app run detached normally.
+**1.657 s** from guest-init (1.638–1.669 s). Zygote started at 492 ms.
+Guest-init CPU through 3.45 s was 1.551 s, excluding children.
+Using paired loads and stores for unaligned single-page user copies
+reduced the 128-byte copy loop from 5.2 to 2.2 ns. In six alternating
+pairs boot fell from 1.670 to 1.642 s and guest-init CPU rose from
+1.544 to 1.563 s. The separate repeat median was close to the prior
+1.655 s. [GMS unstable](https://github.com/hahnlee/aim/issues/3268)
+faulted in one candidate run. The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

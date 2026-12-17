@@ -11,8 +11,8 @@ _aim_user_copy:
     orr x3, x0, x1
     tst x3, #15
     b.ne Lcopy_tail
-    // Mapped reads can also enter here for >=16 bytes within one page
-    // at each endpoint, even when the file offset is unaligned.
+    // Other copies can enter here for >=16 bytes within one page
+    // at each endpoint, even when unaligned.
 .globl _aim_user_copy_pairs
 _aim_user_copy_pairs:
 Lcopy_load16:

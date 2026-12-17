@@ -235,7 +235,13 @@ extern "C" fn aim_resolve_user_fault() -> i32 {
 }
 
 fn transfer(source: u64, destination: u64, length: usize) -> Result<(), Errno> {
-    transfer_with(source, destination, length, aim_user_copy)
+    // Unaligned pairs are safe when neither endpoint can straddle a page fault.
+    let within_page = |p: u64| length as u64 <= PAGE - p % PAGE;
+    if length >= 16 && within_page(source) && within_page(destination) {
+        transfer_with(source, destination, length, aim_user_copy_pairs)
+    } else {
+        transfer_with(source, destination, length, aim_user_copy)
+    }
 }
 
 #[inline]
@@ -407,12 +413,7 @@ fn copy_into_spare(bytes: &mut Vec<u8>, address: u64, length: usize) -> Result<(
 /// # Safety
 /// The source mapping must remain live for the entire copy.
 pub(super) unsafe fn write_mapped(address: u64, source: u64, length: usize) -> Result<(), Errno> {
-    let within_page = |p: u64| length as u64 <= PAGE - p % PAGE;
-    if length >= 16 && within_page(source) && within_page(address) {
-        transfer_with(source, address, length, aim_user_copy_pairs)
-    } else {
-        transfer(source, address, length)
-    }
+    transfer(source, address, length)
 }
 
 pub fn write_exact(address: u64, bytes: &[u8]) -> Result<(), Errno> {
