@@ -7,13 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-In six alternating pairs against b3e2be3af, SystemServer set
-`sys.boot_completed=1` at a median 1.832 vs 1.864 s from guest-init.
-Five pairs were faster, but Zygote already started 19 ms earlier.
-Guest-init CPU through 3.45 s rose from 1.408 to 1.453 s.
-In a separate guest with 1,024 file mappings, formatting directly into
-the output reduced median CPU for reading maps from 1.987 to 1.806 ms
-and smaps from 5.770 to 5.531 ms (all eight pairs faster).
+In six alternating pairs against 4885dc635, SystemServer set
+`sys.boot_completed=1` at a median 1.829 vs 1.852 s from guest-init.
+Four pairs were faster with [guest pathname copies](boot-status/performance.md#guest-pathname-copies).
+Guest-init CPU through 3.45 s rose from 1.422 to 1.446 s. The last two
+pairs used fresh clones after a [detach timeout](https://github.com/hahnlee/aim/issues/3210).
+Normal eject later succeeded. One candidate hit the known
+[GMS crash](https://github.com/hahnlee/aim/issues/3258) after boot.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

@@ -90,10 +90,8 @@ pub(super) fn gather(vectors: &[libc::iovec]) -> Result<Vec<u8>, Errno> {
         let source = vector.iov_base as u64;
         let length = vector.iov_len;
         range(source, length)?;
-        let start = bytes.len();
         bytes.try_reserve(length).map_err(|_| errno::ENOMEM)?;
-        bytes.resize(start + length, 0);
-        transfer(source, bytes[start..].as_mut_ptr() as u64, length)?;
+        copy_into_spare(&mut bytes, source, length)?;
     }
     Ok(bytes)
 }
@@ -393,9 +391,17 @@ pub fn read_exact(address: u64, length: usize) -> Result<Vec<u8>, Errno> {
     range(address, length)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|_| errno::ENOMEM)?;
-    bytes.resize(length, 0);
-    transfer(address, bytes.as_mut_ptr() as u64, length)?;
+    copy_into_spare(&mut bytes, address, length)?;
     Ok(bytes)
+}
+
+fn copy_into_spare(bytes: &mut Vec<u8>, address: u64, length: usize) -> Result<(), Errno> {
+    let destination = bytes.spare_capacity_mut()[..length].as_mut_ptr();
+    transfer(address, destination as u64, length)?;
+    // SAFETY: only a complete transfer initializes the entire reserved slice.
+    // On a fault the partial copy stays outside the vector's length.
+    unsafe { bytes.set_len(bytes.len() + length) };
+    Ok(())
 }
 
 /// # Safety
@@ -431,10 +437,12 @@ pub fn read_cstr(address: u64, max: usize) -> Result<Vec<u8>, Errno> {
             .min(max - start)
             .min(start.max(128));
         result.try_reserve(count).map_err(|_| errno::ENOMEM)?;
-        result.resize(start + count, 0u8);
-        transfer(at, result[start..].as_mut_ptr() as u64, count)?;
-        if let Some(end) = result[start..].iter().position(|byte| *byte == 0) {
-            result.truncate(start + end);
+        copy_into_spare(&mut result, at, count)?;
+        let chunk = &result[start..];
+        // SAFETY: search only the initialized bytes copied from this page.
+        let nul = unsafe { libc::memchr(chunk.as_ptr().cast(), 0, chunk.len()) };
+        if !nul.is_null() {
+            result.truncate(nul as usize - result.as_ptr() as usize);
             return Ok(result);
         }
     }
@@ -475,6 +483,36 @@ mod tests {
         fn drop(&mut self) {
             assert_eq!(unsafe { libc::munmap(self.0, (2 * PAGE) as usize) }, 0);
         }
+    }
+
+    #[test]
+    fn append_exposes_only_complete_user_copies() {
+        if isolated("append_exposes_only_complete_user_copies") {
+            return;
+        }
+        let mapping = Mapping::new();
+        let edge = mapping.address() + PAGE;
+        write_exact(edge - 16, &[42; 32]).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    mapping.0.byte_add(PAGE as usize),
+                    PAGE as usize,
+                    libc::PROT_NONE,
+                )
+            },
+            0
+        );
+        let mut bytes = Vec::with_capacity(64);
+        bytes.push(7);
+        assert_eq!(
+            copy_into_spare(&mut bytes, edge - 16, 32),
+            Err(errno::EFAULT)
+        );
+        assert_eq!(bytes, [7]);
+        copy_into_spare(&mut bytes, edge - 16, 16).unwrap();
+        assert_eq!(bytes[0], 7);
+        assert_eq!(bytes[1..], [42; 16]);
     }
 
     #[test]

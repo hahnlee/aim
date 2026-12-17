@@ -24,6 +24,18 @@ Times cover a whole batch. Both seek workloads improved in every pair.
 The mapping includes map and unmap per batch. It tests an alternative
 access pattern, not an Android loader change.
 
+### Guest pathname copies
+
+The runtime publishes newly copied bytes in a vector only after a complete
+fault-checked transfer. It searches each initialized pathname chunk with
+Darwin `memchr`, stopping at the same page boundaries as before.
+
+Against 4885dc635, eight alternating guest pairs measured CPU for 30,000
+`readlinkat` calls with a zero output size. Each returned EINVAL after
+copying the path, before filesystem lookup. Median times across runs
+(five batches after warm-up) were 1.207 → 1.090 ms for 15 bytes,
+1.820 → 1.109 ms for 111 and 11.656 → 4.455 ms for 1,023.
+
 ## Private memory barriers
 
 For private expedited membarrier, a parked guest thread can synchronize
