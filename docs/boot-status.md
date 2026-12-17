@@ -9,13 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.655 s** from guest-init (1.633–1.665 s). Zygote started at 496 ms.
-Guest-init CPU through 3.45 s was 1.605 s, excluding children.
-Inline iovecs cut five-vector bionic preadv from 1.553 to 1.525 µs
-in eight alternating pairs. With cached datagram signing state, six
-paired boots took 1.654 vs 1.643 s and used 1.551 vs 1.581 s of
-guest-init CPU through 3.45 s. Private logd rejected no packets in
-the candidate runs. The app run detached normally.
+**1.659 s** from guest-init (1.644–1.670 s). Zygote started at 496 ms.
+Guest-init CPU through 3.45 s was 1.592 s, excluding children.
+Sharing smaps batches across up to four workers cut SystemServer's
+median smaps generation from 16.74 to 14.13 ms in three instrumented
+pairs. Six uninstrumented pairs measured 1.648 vs 1.646 s overall.
+The app run reproduced the [GMS crash](https://github.com/hahnlee/aim/issues/3258)
+and detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
