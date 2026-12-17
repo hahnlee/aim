@@ -446,22 +446,40 @@ fn u64_at(b: &[u8], i: usize) -> u64 {
         .map_or(0, |w| u64::from_le_bytes(w.try_into().unwrap()))
 }
 
+fn thread_slots(b: &[u8]) -> impl Iterator<Item = ThreadInfo> + '_ {
+    b.chunks_exact(SLOT).filter_map(|s| {
+        let tid = i32::from_le_bytes(s[..4].try_into().unwrap());
+        (tid != 0).then(|| ThreadInfo {
+            tid,
+            host: u64_at(s, 8),
+            name: s[16..32].try_into().unwrap(),
+            tracer: i32::from_le_bytes(s[4..8].try_into().unwrap()),
+        })
+    })
+}
+
+/// Most single-thread queries find the leader near the start. Keep
+/// enumeration and sorting for callers that actually need every thread.
+pub fn thread_info(pid: i32, tid: i32) -> Option<ThreadInfo> {
+    let f = open(pid)?;
+    const FIRST: usize = 64 * SLOT;
+    let first = read_at(&f, HEADER as u64, FIRST);
+    if let Some(info) = thread_slots(&first).find(|t| t.tid == tid) {
+        return Some(info);
+    }
+    let rest = read_at(
+        &f,
+        (HEADER + FIRST) as u64,
+        (SLOTS + FOREIGN) * SLOT - FIRST,
+    );
+    thread_slots(&rest).find(|t| t.tid == tid)
+}
+
 /// The threads of process `pid`, by tid; none without a record.
 pub fn threads(pid: i32) -> Option<Vec<ThreadInfo>> {
     let f = open(pid)?;
     let b = read_at(&f, HEADER as u64, (SLOTS + FOREIGN) * SLOT);
-    let mut v: Vec<ThreadInfo> = b
-        .chunks_exact(SLOT)
-        .filter_map(|s| {
-            let tid = i32::from_le_bytes(s[..4].try_into().unwrap());
-            (tid != 0).then(|| ThreadInfo {
-                tid,
-                host: u64_at(s, 8),
-                name: s[16..32].try_into().unwrap(),
-                tracer: i32::from_le_bytes(s[4..8].try_into().unwrap()),
-            })
-        })
-        .collect();
+    let mut v: Vec<_> = thread_slots(&b).collect();
     v.sort_unstable_by_key(|t| t.tid);
     Some(v)
 }

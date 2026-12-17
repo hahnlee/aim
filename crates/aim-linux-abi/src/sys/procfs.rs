@@ -435,10 +435,7 @@ fn thread_times(p: i32, tid: i32) -> Option<(u64, u64, char)> {
     let host = if p == pid() {
         super::thread::host_thread_id(tid)?
     } else {
-        super::procrec::threads(p)?
-            .into_iter()
-            .find(|t| t.tid == tid)?
-            .host
+        super::procrec::thread_info(p, tid)?.host
     };
     let Some(ti) = host_thread_info(p, host) else {
         return Some((0, 0, 'S'));
@@ -533,6 +530,12 @@ fn status(p: i32, thread: Option<i32>) -> Option<String> {
     };
     let kb = |b: u64| b / 1024;
     let n = ncpu();
+    let tid = thread.unwrap_or(p);
+    let (name, tracer) = if p == pid() {
+        (thread_comm(p, tid), super::ptrace::tracer_of(tid))
+    } else {
+        super::procrec::thread_info(p, tid).map_or((None, 0), |t| (comm_name(t.name), t.tracer))
+    };
     let guest_tgid = super::pidns::guest_pid(super::procrec::tgid(p)).ok()?;
     // task_mem: the guest's own mappings (Darwin's virtual size counts the
     // whole address space it reserved), Darwin's without a record.
@@ -546,12 +549,10 @@ fn status(p: i32, thread: Option<i32>) -> Option<String> {
          ShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n\
          SigCgt:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n\
          Cpus_allowed:\t{:x}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t0\n",
-        thread
-            .and_then(|tid| thread_comm(p, tid))
-            .unwrap_or_else(|| comm(p)),
-        super::pidns::guest_pid(thread.unwrap_or(p)).ok()?,
+        name.unwrap_or_else(|| comm(p)),
+        super::pidns::guest_pid(tid).ok()?,
         super::process::linux_ppid(t.pbsd.pbi_ppid as i32),
-        super::pidns::guest_pid(tracer(p, thread.unwrap_or(p))).ok()?,
+        super::pidns::guest_pid(tracer).ok()?,
         cred_lines(p),
         kb(peak),
         kb(total),
@@ -568,16 +569,6 @@ fn status(p: i32, thread: Option<i32>) -> Option<String> {
         n - 1,
         t.ptinfo.pti_csw,
     ))
-}
-
-/// The tracer of thread `tid` of process `p`, or 0.
-fn tracer(p: i32, tid: i32) -> i32 {
-    if p == pid() {
-        return super::ptrace::tracer_of(tid);
-    }
-    super::procrec::threads(p)
-        .and_then(|v| v.into_iter().find(|t| t.tid == tid))
-        .map_or(0, |t| t.tracer)
 }
 
 /// In pages of the guest's page size (`AT_PAGESZ`), as `rss` in `stat`.
@@ -1228,11 +1219,12 @@ fn thread_comm(p: i32, tid: i32) -> Option<String> {
     let n = if p == pid() {
         super::thread::name_of(tid)?
     } else {
-        super::procrec::threads(p)?
-            .into_iter()
-            .find(|t| t.tid == tid)?
-            .name
+        super::procrec::thread_info(p, tid)?.name
     };
+    comm_name(n)
+}
+
+fn comm_name(n: [u8; 16]) -> Option<String> {
     let len = n.iter().position(|&b| b == 0).unwrap_or(16);
     (len > 0).then(|| String::from_utf8_lossy(&n[..len]).into_owned())
 }

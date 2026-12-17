@@ -8,13 +8,12 @@ recorded [separately](boot-status/app-startup.md).
 ## Latest check · 2026-12-18
 
 Six alternating pairs after warm-up reused one disposable DATA file.
-With prefix buckets for visible mounts, the original SystemServer set
-`sys.boot_completed=1` at **1.678 s** from guest-init (1.662–1.691 s),
-vs 1.690 s. DATA attached 8 ms earlier, so only part of the difference
-is downstream of mounting (1.460 vs 1.465 s). Guest-init CPU through
-3.45 s was 1.573 vs 1.584 s, excluding children, with three pairs faster.
-[Direct APFS mounting](boot-status/timeline.md#data-image-attachment)
-left 15 ms of DATA wait. Zygote started at 507 ms.
+The original SystemServer set `sys.boot_completed=1` at **1.672 s** from
+guest-init vs 1.668 s before single-thread procfs lookups. Zygote
+started at 506 ms. Guest-init CPU through 3.45 s was 1.547 vs 1.550 s,
+excluding children. Four more pairs measured child CPU at the same
+cutoff. lmkd fell from 181 to 162 ms (all four lower), while Zygote
+rose from 534 to 546 ms. Boot time was 1.678 vs 1.674 s.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
