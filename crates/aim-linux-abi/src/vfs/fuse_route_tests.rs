@@ -234,7 +234,7 @@ fn init_path_map_alias_receives_late_mount_and_exec_import_does_not_duplicate_sh
         root.display(),
         parent.display()
     );
-    let (_, entries) = parse_map(&text).unwrap();
+    let entries = parse_map(&text, None).unwrap().mounts;
     assert_eq!(
         entries[0].bind_source.as_deref(),
         Some("/mnt/aim-init-user")

@@ -591,7 +591,12 @@ fn separate_process_mount_owner_preserves_shared_and_private_state() {
     *NAMESPACE_VIEW.lock().unwrap() = old_view;
     *PROPAGATION_RULES.lock().unwrap() = old_rules;
     PRIVATE_MOUNTS.store(old_private, Ordering::Release);
-    let (_, base) = parse_map(&std::fs::read_to_string(runtime.join("path-map")).unwrap()).unwrap();
+    let base = parse_map(
+        &std::fs::read_to_string(runtime.join("path-map")).unwrap(),
+        None,
+    )
+    .unwrap()
+    .mounts;
     *vfs().mounts.write() = base;
     if let Some(bytes) = old_table {
         std::fs::write(table, bytes).unwrap();
@@ -673,7 +678,12 @@ fn shared_namespace_generation_refreshes_mounts_and_unshare_keeps_private_owner(
     *NAMESPACE_VIEW.lock().unwrap() = previous;
     *PROPAGATION_RULES.lock().unwrap() = old_rules;
     PRIVATE_MOUNTS.store(old_private, Ordering::Release);
-    let (_, base) = parse_map(&std::fs::read_to_string(runtime.join("path-map")).unwrap()).unwrap();
+    let base = parse_map(
+        &std::fs::read_to_string(runtime.join("path-map")).unwrap(),
+        None,
+    )
+    .unwrap()
+    .mounts;
     *vfs().mounts.write() = base;
     std::fs::remove_dir_all(host).unwrap();
 }
@@ -1115,17 +1125,37 @@ fn inverse_view_resolves_again_only_mounts_not_canonical() {
 }
 
 #[test]
+fn map_keeps_propagation_order_and_requires_three_fields() {
+    let map = parse_map("propagation\t/a\tshared\npropagation\t/a\tslave\n", None).unwrap();
+    assert_eq!(
+        map.rules,
+        vec![
+            ("/a".into(), Propagation::Shared),
+            ("/a".into(), Propagation::Slave)
+        ]
+    );
+    assert!(parse_map("propagation\t/a\tunknown", None).is_err());
+    assert!(parse_map("rw\t/a\t/b\t", None).is_err());
+}
+
+#[test]
 fn map_parses_and_orders_longest_first() {
-    let (root, m) = parse_map(
-            "# aim-guest-init path map v1\nroot\t/\t/img\nrw\t/dev\t/r/dev\nrw\t/apex/apex-info-list.xml\t/r/a.xml\nkernfs\t/proc\t/r/kernfs/proc\n",
-        )
-        .unwrap();
+    let text = "# aim-guest-init path map v1\n\
+                root\t/\t/img\n\
+                rw\t/dev\t/r/dev\n\
+                rw\t/apex/apex-info-list.xml\t/r/a.xml\n\
+                kernfs\t/proc\t/r/kernfs/proc\n";
+    let PathMap {
+        root, mounts: m, ..
+    } = parse_map(text, None).unwrap();
     assert_eq!(root, Some(PathBuf::from("/img")));
     assert_eq!(m[0].guest, "/apex/apex-info-list.xml");
     assert_eq!(m.last().unwrap().guest, "/dev");
-    assert!(parse_map("bogus\t/\t/x\n").is_err());
-    assert!(parse_map("rw\t/x\n").is_err());
-    let (_, m) = parse_map("cgroup2\t/sys/fs/cgroup\t/r/cgroup\n").unwrap();
+    assert!(parse_map("bogus\t/\t/x\n", None).is_err());
+    assert!(parse_map("rw\t/x\n", None).is_err());
+    let m = parse_map("cgroup2\t/sys/fs/cgroup\t/r/cgroup\n", None)
+        .unwrap()
+        .mounts;
     assert_eq!(
         (m[0].area, m[0].fstype.as_deref()),
         (Area::Writable, Some("cgroup2"))

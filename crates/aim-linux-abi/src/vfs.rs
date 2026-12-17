@@ -712,10 +712,11 @@ fn apply_namespace_state(
     }
     REPLAYING_NAMESPACE.with(|value| value.set(true));
     let _replay = Replay;
-    let (_, mut base) = parse_map(base_map).map_err(|_| errno::EIO)?;
-    let rules = map_propagation(base_map)?;
-    base.extend(input_mount());
-    base.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
+    let PathMap {
+        mounts: base,
+        rules,
+        ..
+    } = parse_map(base_map, input_mount()).map_err(|_| errno::EIO)?;
     let old_rules = std::mem::replace(&mut *PROPAGATION_RULES.lock().unwrap(), rules);
     let private = PRIVATE_MOUNTS.swap(false, Ordering::AcqRel);
     let mounts = std::mem::replace(&mut *vfs().mounts.write(), base);
@@ -1245,56 +1246,48 @@ fn input_mount() -> Option<Mount> {
     })
 }
 
-/// Parse a path map file: `kind<TAB>guest<TAB>host` lines, kinds `root`,
-/// `ro`, `rw` and `kernfs`; `#` starts a comment line.
-fn map_propagation(text: &str) -> Result<Vec<(String, Propagation)>, Errno> {
-    text.lines()
-        .filter_map(|line| line.strip_prefix("propagation\t"))
-        .map(|line| {
-            let (guest, kind) = line.split_once('\t').ok_or(errno::EINVAL)?;
-            let kind = match kind {
-                "private" => Propagation::Private,
-                "slave" => Propagation::Slave,
-                "shared" => Propagation::Shared,
-                _ => return Err(errno::EINVAL),
-            };
-            Ok((guest.into(), kind))
-        })
-        .collect()
+struct PathMap {
+    root: Option<PathBuf>,
+    mounts: Vec<Mount>,
+    rules: Vec<(String, Propagation)>,
 }
 
-fn parse_map(text: &str) -> Result<(Option<PathBuf>, Vec<Mount>), String> {
+// Preserve equal-length mount order, including a process-local input mount.
+fn parse_map(text: &str, input: Option<Mount>) -> Result<PathMap, String> {
+    let mut rules = Vec::new();
     let mut root = None;
     let mut mounts: Vec<Mount> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split('\t').collect();
-        if let ["bind-source", guest, source] = f.as_slice() {
-            let mount: &mut Mount = mounts
+        let mut fields = line.split('\t');
+        let (Some(kind), Some(guest), Some(host), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("line {}: expected 3 tab-separated fields", n + 1));
+        };
+        if kind == "bind-source" {
+            let mount = mounts
                 .iter_mut()
-                .find(|mount| mount.guest == *guest)
+                .find(|mount| mount.guest == guest)
                 .ok_or_else(|| format!("line {}: bind source has no map owner", n + 1))?;
-            if !source.starts_with('/') || source.contains(['\n', '\t']) {
+            if !host.starts_with('/') {
                 return Err(format!("line {}: invalid bind source", n + 1));
             }
-            mount.bind_source = Some((*source).into());
+            mount.bind_source = Some(host.into());
             continue;
         }
-        if let ["propagation", _guest, kind] = f.as_slice() {
-            let propagation = match *kind {
+        if kind == "propagation" {
+            let propagation = match host {
                 "slave" => Propagation::Slave,
                 "private" => Propagation::Private,
                 "shared" => Propagation::Shared,
                 _ => return Err(format!("line {}: invalid propagation", n + 1)),
             };
-            let _ = propagation;
+            rules.push((guest.into(), propagation));
             continue;
         }
-        let [kind, guest, host] = f[..] else {
-            return Err(format!("line {}: expected 3 tab-separated fields", n + 1));
-        };
         let area = match kind {
             "root" => {
                 root = Some(PathBuf::from(host));
@@ -1333,8 +1326,13 @@ fn parse_map(text: &str) -> Result<(Option<PathBuf>, Vec<Mount>), String> {
             origin: None,
         });
     }
+    mounts.extend(input);
     mounts.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
-    Ok((root, mounts))
+    Ok(PathMap {
+        root,
+        mounts,
+        rules,
+    })
 }
 
 /// Explicit external entry, equivalent to selecting an authenticated namespace
@@ -1361,7 +1359,11 @@ pub(crate) fn enter_init_namespace(
         }
     }
     std::fs::read_to_string(&map)
-        .and_then(|text| parse_map(&text).map(|_| ()).map_err(std::io::Error::other))
+        .and_then(|text| {
+            parse_map(&text, None)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        })
         .map_err(|error| error.to_string())?;
     let process =
         aim_storage::process_namespace::ProcessIdentity::running(unsafe { libc::getpid() })
@@ -1489,19 +1491,21 @@ fn sweep_standalone_runtimes() {
 /// Initialize from `--root` and, when given, a `--path-map` file (whose
 /// `root` line overrides `root`).
 pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
-    let (map_root, mut mounts, mut runtime) = match map {
+    let (map_root, mounts, mut runtime) = match map {
         Some(map) => {
             let text =
                 std::fs::read_to_string(map).map_err(|e| format!("{}: {e}", map.display()))?;
-            let (r, m) = parse_map(&text).map_err(|e| format!("{}: {e}", map.display()))?;
-            *PROPAGATION_RULES.lock().unwrap() = map_propagation(&text)
-                .map_err(|error| format!("mount propagation: errno {error}"))?;
-            (r, m, map.parent().map(Path::to_path_buf))
+            let parsed =
+                parse_map(&text, input_mount()).map_err(|e| format!("{}: {e}", map.display()))?;
+            *PROPAGATION_RULES.lock().unwrap() = parsed.rules;
+            (
+                parsed.root,
+                parsed.mounts,
+                map.parent().map(Path::to_path_buf),
+            )
         }
-        None => (None, Vec::new(), None),
+        None => (None, input_mount().into_iter().collect(), None),
     };
-    mounts.extend(input_mount());
-    mounts.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
     let root = map_root.as_deref().unwrap_or(root);
     let root = root
         .canonicalize()
@@ -1881,8 +1885,11 @@ fn namespace_backend_points(id: &str) -> Result<Vec<MountPoint>, Errno> {
         aim_storage::mount_namespace::Namespace::open(&runtime, id).map_err(namespace_error)?;
     let state = owner.read().map_err(namespace_error)?;
     let receiving = state.clone();
-    let (_, mut mounts) = parse_map(&state.base).map_err(|_| errno::EIO)?;
-    let mut rules = map_propagation(&state.base)?;
+    let PathMap {
+        mut mounts,
+        mut rules,
+        ..
+    } = parse_map(&state.base, None).map_err(|_| errno::EIO)?;
     let mut private = false;
     for event in state.events {
         if let Some(guest) = event.strip_prefix("remove\t") {

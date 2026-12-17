@@ -9,13 +9,12 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.676 s** from guest-init (1.663–1.687 s). Zygote started at 495 ms.
-Guest-init CPU through 3.45 s was 1.553 s, excluding children.
-Splitting the guest VM walk at a mapping boundary reduced SystemServer
-smaps generation from 17.18 to 14.96 ms in four instrumented pairs.
-Six uninstrumented pairs showed no boot gain (1.668 vs 1.677 s).
-The app run detached normally. One repeat saw a
-[GMS crash](https://github.com/hahnlee/aim/issues/3270) after boot.
+**1.658 s** from guest-init (1.641–1.683 s). Zygote started at 492 ms.
+Guest-init CPU through 3.45 s was 1.586 s, excluding children.
+Parsing mount and propagation records together reduced median path-map
+setup from 8.23 to 5.78 µs. Six alternating pairs measured 1.676 vs
+1.656 s to boot, with most variation after screen enable.
+The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
