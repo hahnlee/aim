@@ -7,17 +7,15 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-On 85e6a8d5d, six serial restarts after warm-up carried each stopped
-DATA image into the next boot. The original SystemServer set
-`sys.boot_completed=1` at a median **1.765 s** from guest-init
-(1.742–1.798 s). PackageManager's data scan took 4.5 ms vs 22 ms
-on warm-up. One [GMS unstable abort](https://github.com/hahnlee/aim/issues/3264)
-is included. Guest-init CPU through 3.45 s was 1.462 s.
+With the shared task-ID mapping reused, six serial restarts after
+warm-up carried each stopped DATA image into the next boot. The original
+SystemServer set `sys.boot_completed=1` at a median **1.781 s** from
+guest-init (1.763–1.826 s). Zygote started at 607 ms. Guest-init CPU
+through 3.45 s was 1.482 s, excluding its children.
 
-Avoiding unused cgroup rollback snapshots and parsing thread exits
-lazily measured 1.821 vs 1.817 s against 956419aa1 across six alternating
-pairs on a fixed seed. Three pairs booted faster. Guest-init CPU was
-1.430 vs 1.469 s. This excludes the guest children doing the cgroup work.
+In ten alternating host pairs of 2,000 TID reservations and releases
+each, median time per cycle fell from 41.4 to 38.0 µs against 8edc35b5e.
+The concurrent startup workload measured 223 vs 222 ms in six pairs.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
