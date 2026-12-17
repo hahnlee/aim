@@ -38,13 +38,16 @@ bench`) keeps everything of `DATA` in `DATA.asif` beside it:
   that costs about a second once.
 - **Attached at start, detached at stop**. A guest-init worker runs
   `diskutil image attach --noMount`, finds the image's single APFS volume
-  in the IORegistry and mounts it at `DATA` with Disk Arbitration.
-  Both the native and diskutil paths request `nobrowse` and `noatime`
-  on the whole DATA volume, including after a resize. This matches
-  `/data` in [fstab.aim](../image/vendor/etc/fstab.aim).
-  Guest-init waits for the mount callback and checks the kernel's
-  device and mount point. If the native mount fails, it confirms ownership
-  and ejects the device before retrying with the combined diskutil command.
+  in the IORegistry and checks that the exact image is writable,
+  unmounted and has no shadow. When the unprivileged caller owns the
+  device node and mount directory, it runs `/sbin/mount_apfs`. The
+  kernel must report the expected device and mount point, writable with
+  `nodev,nosuid,noowners,nobrowse,noatime`. On command failure it
+  rechecks the attachment and mount point before trying Disk Arbitration.
+  Other owners use Disk Arbitration directly. Its callback and the
+  kernel mount must agree. Recovery can still eject a confirmed attachment
+  and retry with the combined diskutil command. All paths request
+  `nobrowse` and `noatime`, including after a resize.
   Normal teardown uses `diskutil eject` at boot end, timeout, SIGINT or
   SIGTERM. The volume holds `/data`, `/metadata` and `/cache`.
   Meanwhile the boot lays out its

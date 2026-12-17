@@ -53,12 +53,22 @@ is too small to establish a speedup.
 ## Data image attachment
 
 [DATA startup](../storage.md) waits for diskutil to attach the device
-and mounts its APFS volume with Disk Arbitration. The callback and
-kernel mount must agree. Against the [combined command](https://github.com/hahnlee/aim/issues/3232),
-[ten alternating repeat pairs](https://github.com/hahnlee/aim/issues/3234)
-showed a drop in median init wait from 84 to 22 ms and Zygote start
-from 848 to 802 ms. Guest-init CPU through 3.45 s rose from 1487 to
-1510 ms. One candidate logged a [secondary fork fallback](https://github.com/hahnlee/aim/issues/3175).
+and mounts the APFS volume with `mount_apfs` when owned by the caller.
+In six alternating pairs against Disk Arbitration on ee452b1d2, both
+builds reused the same stopped DATA file. Median attachment including
+mount fell from 263 to 218 ms, init wait from 69 to 25 ms and Zygote
+start from 561 to 509 ms. All six boots finished sooner (median 1.673
+vs 1.748 s). Guest-init CPU through 3.45 s rose from 1.504 to 1.550 s
+in the same window, which includes more post-boot work on faster boots.
+One [GMS unstable fault](https://github.com/hahnlee/aim/issues/3265)
+followed completion. The final mount check reads flags and both names
+from one statfs result.
+
+Keep the disposable DATA file in place between normal restarts. In a
+separate six-pair diagnostic on ee452b1d2, replacing it with a fresh
+APFS clone of the same stopped contents raised median mount time from
+79 to 100 ms and boot time from 1.735 to 1.780 s. The first boot after
+cloning remains useful for fixed-input comparisons.
 
 [boot-trace.py](../../tools/boot-trace.py) reports the DATA worker's
 duration and init's recorded wait separately. In six repeat boots of

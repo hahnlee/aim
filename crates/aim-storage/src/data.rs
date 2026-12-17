@@ -272,8 +272,8 @@ fn copy_template(template: &Path, image: &Path) -> Result<(), String> {
     fs::rename(&part, image).map_err(|e| format!("{}: {e}", image.display()))
 }
 
-/// Disk Arbitration can mount DATA as soon as diskutil has attached
-/// the device. Keep the combined command for recovery and older layouts.
+/// Mount the single APFS volume once diskutil attaches the device.
+/// Keep the combined command for recovery and older layouts.
 fn attach_volume(image: &Path, dir: &Path) -> Result<String, String> {
     let how = Attach::data(dir);
     let attempt = match disk::attach(image, Attach::default()) {

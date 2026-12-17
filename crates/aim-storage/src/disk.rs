@@ -228,7 +228,7 @@ pub fn attachments_of(image: &Path) -> Result<Vec<Attached>, String> {
 }
 
 /// Resolve only the single APFS volume of our own unmounted DATA device.
-pub(crate) fn mount_data(image: &Path, device: &str, dir: &Path) -> Result<(), String> {
+fn data_volume(image: &Path, device: &str) -> Result<String, String> {
     let attached = attachments_of(image)?;
     let [disk] = attached.as_slice() else {
         return Err(format!("{device}: ambiguous DATA attachment"));
@@ -242,7 +242,52 @@ pub(crate) fn mount_data(image: &Path, device: &str, dir: &Path) -> Result<(), S
     if !registry::is_apfs_volume(volume) {
         return Err(format!("{volume}: not an APFS volume"));
     }
-    arbitration::mount(volume, dir)
+    Ok(volume.clone())
+}
+
+const DATA_FLAGS: u32 = (libc::MNT_NODEV
+    | libc::MNT_NOSUID
+    | libc::MNT_IGNORE_OWNERSHIP
+    | libc::MNT_DONTBROWSE
+    | libc::MNT_NOATIME) as u32;
+
+pub(crate) fn mount_data(image: &Path, device: &str, dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let volume = data_volume(image, device)?;
+    // A disk image owned by this user can normally be mounted without
+    // elevation. Keep Disk Arbitration for hosts that require its broker.
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0
+        && std::fs::metadata(&volume).is_ok_and(|m| m.uid() == uid)
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid)
+    {
+        match run(Command::new("/sbin/mount_apfs")
+            .args(["-o", "nobrowse,noatime,nodev,nosuid,noowners"])
+            .arg(&volume)
+            .arg(dir))
+        {
+            Ok(_) => {
+                if let Some(fs) = statfs(dir)
+                    && fs.f_flags & DATA_FLAGS == DATA_FLAGS
+                    && fs.f_flags & libc::MNT_RDONLY as u32 == 0
+                    && mount_names(&fs) == (dir.as_os_str().as_bytes(), volume.as_bytes())
+                {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{volume}: unexpected DATA mount at {}",
+                    dir.display()
+                ));
+            }
+            Err(error) => {
+                if data_volume(image, device)? != volume || is_mount_point(dir) {
+                    return Err(error);
+                }
+                eprintln!("aim-storage: {error}; retrying with Disk Arbitration");
+            }
+        }
+    }
+    arbitration::mount(&volume, dir)
 }
 
 /// How to attach an image.
@@ -387,8 +432,8 @@ mod command_tests {
             mount_data(&image, &device, &dir).unwrap();
             assert!(is_mount_point(&dir));
             let flags = statfs(&dir).unwrap().f_flags;
-            assert_ne!(flags & libc::MNT_NOATIME as u32, 0, "{flags:#x}");
-            assert_ne!(flags & libc::MNT_DONTBROWSE as u32, 0);
+            assert_eq!(flags & DATA_FLAGS, DATA_FLAGS, "{flags:#x}");
+            assert_eq!(flags & libc::MNT_RDONLY as u32, 0);
             assert!(mount_data(&image, &device, &root.join("other")).is_err());
             assert_eq!(attachments_of(&image).unwrap()[0].mounts, [dir.clone()]);
         });
@@ -798,17 +843,21 @@ fn statfs(path: &Path) -> Option<libc::statfs> {
 /// The mount point of the filesystem holding `path`, and its device.
 pub fn mount_of(path: &Path) -> Option<(PathBuf, String)> {
     let fs = statfs(path)?;
-    // SAFETY: statfs NUL-terminates both names.
-    let (on, from) = unsafe {
-        (
-            CStr::from_ptr(fs.f_mntonname.as_ptr()),
-            CStr::from_ptr(fs.f_mntfromname.as_ptr()),
-        )
-    };
+    let (on, from) = mount_names(&fs);
     Some((
-        PathBuf::from(on.to_string_lossy().into_owned()),
-        from.to_string_lossy().into_owned(),
+        PathBuf::from(String::from_utf8_lossy(on).into_owned()),
+        String::from_utf8_lossy(from).into_owned(),
     ))
+}
+
+fn mount_names(fs: &libc::statfs) -> (&[u8], &[u8]) {
+    // SAFETY: statfs NUL-terminates both names.
+    unsafe {
+        (
+            CStr::from_ptr(fs.f_mntonname.as_ptr()).to_bytes(),
+            CStr::from_ptr(fs.f_mntfromname.as_ptr()).to_bytes(),
+        )
+    }
 }
 
 /// Whether a volume is mounted exactly at `path`.

@@ -7,14 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-After warm-up, six serial restarts carried each stopped DATA image
-into the next boot. The original SystemServer set `sys.boot_completed=1`
-at a median **1.811 s** from guest-init (1.785–1.825 s). Guest-init CPU
-through 3.45 s was 1.469 s, excluding children.
-
-Init uses kqueue to wait for linkerconfig. Bootstrap and full APEX
-configuration took 15.86 and 25.52 ms vs 17.23 and 25.97 ms on 0c1ec4d12.
-DATA mounted at 327 vs 312 ms. The separate runs show no overall speedup.
+After warm-up, six serial restarts reused one disposable DATA file.
+The original SystemServer set `sys.boot_completed=1` at a median
+**1.665 s** from guest-init (1.659–1.678 s). Guest-init CPU through
+3.45 s was 1.543 s, excluding children. [Direct APFS mounting](boot-status/timeline.md#data-image-attachment)
+left 19 ms of DATA wait. Zygote started at 505 ms.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
