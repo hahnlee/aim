@@ -5,12 +5,12 @@
 //! A lease directory holds lock files by device, kind and shard
 //! (`<dev>.writers.<shard>`, ...). An inode's lock of a kind is the byte at
 //! its slot (a hash of its whole identity, so a reused inode number is
-//! another inode) of the file of its shard (the slot's top byte), held as
+//! another inode) of the file of its shard (the slot's high bits), held as
 //! an open-file-description lock: each lease opens the file for itself,
 //! its lock goes with that open file (aliases, fork, SCM_RIGHTS) and ends
 //! at its final close, as a flock would. Only a transferable writer carries
 //! its slot in the file position. The kernel scans a file's locks on
-//! every lock operation, so the 256 shards keep each list to a share of
+//! every lock operation, so shards keep each list to a share of
 //! the device's held leases. Exclusion is by slot, so two inodes whose
 //! 62-bit slots collide (a chance of 2^-62 a pair) share their locks: a
 //! writer of one is refused while the other is denied, and an admission
@@ -26,6 +26,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
 };
+// Writer and denial locks can live as long as an open description.
+// Admission, offset and enable locks cover only an individual operation.
+// Narrowing their shard index leaves all 62 lock-position bits intact.
+fn shard(kind: &str, slot: i64) -> i64 {
+    match kind {
+        "admission" | "offset" | "enable" => slot >> 58,
+        _ => slot >> 54,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub dev: u64,
@@ -291,7 +301,7 @@ impl Inode {
         let name = std::ffi::CString::new(format!(
             "{:x}.{kind}.{:02x}",
             identity.dev,
-            self.slot() >> 54
+            shard(kind, self.slot())
         ))
         .unwrap();
         let fd = PrivateFd::allocate(|| {
@@ -1178,9 +1188,9 @@ pub(crate) mod tests {
         let mut expected = [&fixture.inode, &other]
             .into_iter()
             .flat_map(|inode| {
-                let shard = inode.identity().slot() >> 54;
+                let slot = inode.identity().slot();
                 ["admission", "denials", "writers"]
-                    .map(|kind| format!("{dev:x}.{kind}.{shard:02x}"))
+                    .map(|kind| format!("{dev:x}.{kind}.{:02x}", shard(kind, slot)))
             })
             .collect::<Vec<_>>();
         expected.sort();

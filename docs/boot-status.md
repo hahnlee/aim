@@ -7,9 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-[Shared socket ownership and slot reuse](boot-status/timeline.md#runtime-cleanup)
-reduced median repeat boot from 2.050 to 1.973 s (six of eight pairs).
-Guest-init CPU through 3.45 s fell from 1.550 to 1.467 s (all eight).
+[Short-lived inode locks](boot-status/timeline.md#runtime-cleanup) used
+560 files including long-lived leases, down from 1,071 (rounded medians).
+Four paired repeat boots measured 1.853 vs 1.850 s. Guest-init CPU through
+3.45 s fell from 1.642 to 1.626 s.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
