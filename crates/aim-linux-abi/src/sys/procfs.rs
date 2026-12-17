@@ -603,6 +603,11 @@ pub(super) fn maps() -> String {
 
 /// This process's mappings, from the VM map.
 pub(super) fn vmas() -> Vec<Vma> {
+    // First-fit allocation concentrates small mappings near the arena base.
+    vmas_with_probe(super::arena::LO + (1 << 30))
+}
+
+fn vmas_with_probe(probe: u64) -> Vec<Vma> {
     // Darwin returns a vnode path one region at a time. Walk the guest
     // arena while decoding the lower host mappings. Never split a mapping
     // and count its resident pages on both sides of the boundary.
@@ -612,13 +617,47 @@ pub(super) fn vmas() -> Vec<Vma> {
     }
     std::thread::scope(|scope| {
         let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
-            vmmap::regions(split, u64::MAX).collect::<Vec<_>>()
+            let serial = || [vmmap::regions(split, u64::MAX).collect(), Vec::new()];
+            let Some(r) = vmmap::info_at(probe).filter(|r| r.start < super::arena::HI) else {
+                return serial();
+            };
+            let at = if r.start < probe { r.end } else { r.start };
+            let Ok(tail) = std::thread::Builder::new()
+                .spawn_scoped(scope, move || whole_regions(at, u64::MAX))
+            else {
+                return serial();
+            };
+            let head = whole_regions(split, at);
+            match (head, tail.join().expect("upper VM map")) {
+                (Some(head), Some(tail)) => [head, tail],
+                _ => serial(),
+            }
         }) else {
             return vmas_in(0, u64::MAX);
         };
-        let upper = std::iter::once_with(|| worker.join().expect("guest VM map")).flatten();
+        let upper = std::iter::once_with(|| worker.join().expect("guest VM map"))
+            .flatten()
+            .flatten();
         describe_regions(vmmap::regions(0, split).chain(upper))
     })
+}
+
+// A concurrent remap can move an entry across the chosen boundary.
+// Darwin reports counts for the entire entry, so retry without the split.
+fn whole_regions(mut lo: u64, hi: u64) -> Option<Vec<vmmap::Region>> {
+    let mut regions = Vec::new();
+    while lo < hi {
+        let Some(r) = vmmap::region_at(lo) else { break };
+        if r.start >= hi {
+            break;
+        }
+        if r.start < lo || r.end <= lo || r.end > hi {
+            return None;
+        }
+        lo = r.end;
+        regions.push(r);
+    }
+    Some(regions)
 }
 
 /// This process's mappings in `[lo, hi)`, cut to it.
@@ -2497,6 +2536,27 @@ pub fn is_self_exe(path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_map_keeps_a_region_crossing_the_arena_probe_whole() {
+        use crate::sys::{arena, mem::PAGE};
+        let (_view, _) = crate::vfs::test_view();
+        let start = arena::map_anon(2 * PAGE, libc::PROT_READ).unwrap();
+        let probe = start + PAGE;
+        let left = super::whole_regions(start, probe);
+        let right = super::whole_regions(probe, start + 2 * PAGE);
+        let regions = super::vmas_with_probe(probe);
+        // SAFETY: release only our two-page mapping.
+        unsafe { libc::munmap(start as *mut _, (2 * PAGE) as usize) };
+        assert!(left.is_none() && right.is_none());
+        let mut overlapping = regions
+            .iter()
+            .map(|v| &v.region)
+            .filter(|r| r.start < probe + PAGE && start < r.end);
+        let region = overlapping.next().unwrap();
+        assert!(region.start <= start && region.end >= probe + PAGE);
+        assert!(overlapping.next().is_none());
+    }
+
     #[test]
     fn full_map_keeps_host_and_guest_regions_in_address_order() {
         use crate::sys::{arena, mem::PAGE};
