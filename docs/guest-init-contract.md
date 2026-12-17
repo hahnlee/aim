@@ -231,6 +231,9 @@ rlimit	13	40	40
     and retirement lock the table itself. The embedded PID must match
     the slot key, and retirement must match the exact host start time.
     The resident checks the table for surviving workers after shutdown.
+    Namespace journals share a boot-scoped index and payload file. Writers
+    fill the inactive extent before switching the mapped generation. Each
+    source and parent pair has a stable ID in the propagation table.
     Use a single build for all participants in a running session.
   - Beside its entry each process keeps its record, `by-pid/<pid>.proc`
     (`sys/procrec.rs`), which it maps shared: a table of its threads

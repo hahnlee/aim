@@ -144,7 +144,9 @@ impl Drop for FuseTableLock {
     }
 }
 fn fuse_table_lock() -> Result<FuseTableLock, Errno> {
-    let path = fuse_table().ok_or(errno::ENODEV)?.with_extension("lock");
+    let path = fuse_table()
+        .ok_or(errno::ENODEV)?
+        .with_extension("generation");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)

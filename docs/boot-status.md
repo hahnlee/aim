@@ -7,6 +7,7 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
+Mount namespaces use a shared journal and generation index.
 Timer slack lives on each thread. Init publishes credentials before service
 startup, and BPF creates pin inodes on demand. Four alternating repeat pairs
 against de0203aff measured 1.826 vs 1.827 s to boot (two faster) and 1.584

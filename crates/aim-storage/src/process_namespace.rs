@@ -308,19 +308,13 @@ impl InitNamespaceEntry {
     }
 }
 fn entry_lock(table: &Path) -> io::Result<crate::private_fd::PrivateFile> {
-    record_lock(&table.join("namespace-entry-lock"))
-}
-fn record_lock(path: &Path) -> io::Result<crate::private_fd::PrivateFile> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    // Registration replaces files atomically. Lock the stable table directory.
     let file = crate::private_fd::PrivateFile::allocate(|| {
         fs::OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(table)
     })?;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {

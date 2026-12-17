@@ -1,5 +1,5 @@
 //! Shared mount namespace generation journal (#1158). Mutations are serialized
-//! under a distinct lock inode so atomic state replacement never drops the lock.
+//! by the shared index. Each namespace publishes one atomic generation.
 use std::{
     fs,
     io::{self, Read, Write},
@@ -13,6 +13,8 @@ pub struct State {
     pub events: Vec<String>,
     pub mounts: Vec<MountRecord>,
 }
+mod journal;
+use journal::Journal;
 mod records;
 pub use records::MountRecord;
 #[derive(Clone, Debug)]
@@ -21,6 +23,7 @@ pub struct Namespace {
     id: String,
 }
 pub struct Generation {
+    offset: usize,
     address: *mut std::sync::atomic::AtomicU64,
 }
 unsafe impl Send for Generation {}
@@ -34,15 +37,22 @@ impl Generation {
             .truncate(false)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        file.set_len(4096)?;
+        file.set_len(crate::shared_table::PAGE as u64)?;
+        Self::map(&file, 0)
+    }
+    fn counter(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: the offset selects an aligned atomic within the live mapping.
+        unsafe { &*self.address.add(self.offset) }
+    }
+    fn map(file: &fs::File, offset: u64) -> io::Result<Self> {
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                4096,
+                crate::shared_table::PAGE,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 file.as_raw_fd(),
-                0,
+                offset as i64,
             )
         };
         if address == libc::MAP_FAILED {
@@ -50,6 +60,7 @@ impl Generation {
         }
         Ok(Self {
             address: address.cast(),
+            offset: 0,
         })
     }
 
@@ -61,17 +72,18 @@ impl Generation {
     /// Called under the journal lock before publishing a new table.
     pub fn invalidate(&self) {
         // SAFETY: the mapped page is writable and shared by all publishers.
-        unsafe { (*self.address).fetch_add(1, std::sync::atomic::Ordering::AcqRel) };
+        self.counter()
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     pub fn current(&self) -> u64 {
-        unsafe { (*self.address).load(std::sync::atomic::Ordering::Acquire) }
+        self.counter().load(std::sync::atomic::Ordering::Acquire)
     }
 }
 impl Drop for Generation {
     fn drop(&mut self) {
         unsafe {
-            libc::munmap(self.address.cast(), 4096);
+            libc::munmap(self.address.cast(), crate::shared_table::PAGE);
         }
     }
 }
@@ -92,47 +104,13 @@ impl Namespace {
         &self.runtime
     }
     pub fn generation(&self) -> io::Result<Generation> {
-        Generation::open(&self.directory().join(format!("{}.generation", self.id)))
-    }
-    fn publish_generation(&self, generation: u64) -> io::Result<()> {
-        let page = self.generation()?;
-        unsafe {
-            (*page.address).store(generation, std::sync::atomic::Ordering::Release);
-        }
-        if unsafe { libc::msync(page.address.cast(), 4096, libc::MS_SYNC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        Ok(Journal::lock(self)?.page)
     }
     fn directory(&self) -> PathBuf {
         self.runtime.join("mount-namespaces")
     }
-    fn locked<T>(&self, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-        fs::create_dir_all(self.directory())?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(self.directory().join(format!("{}.lock", self.id)))?;
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-        action()
-    }
-    fn path(&self) -> PathBuf {
-        self.directory().join(format!("{}.state", self.id))
-    }
-    fn read_unlocked(&self) -> io::Result<State> {
-        let mut bytes = Vec::new();
-        fs::File::open(self.path())?.read_to_end(&mut bytes)?;
+    fn read_unlocked(&self, journal: &Journal) -> io::Result<State> {
+        let bytes = journal.read()?;
         let mut at = 0usize;
         let take = |at: &mut usize, n: usize| -> io::Result<&[u8]> {
             let end = at.checked_add(n).ok_or_else(protocol)?;
@@ -184,7 +162,7 @@ impl Namespace {
                 own: take(&mut at, 1)?[0] != 0,
             });
         }
-        if at != bytes.len() || generation == 0 {
+        if at != bytes.len() || generation != journal.page.current() {
             return Err(protocol());
         }
         records::validate(&mounts)?;
@@ -195,9 +173,7 @@ impl Namespace {
             mounts,
         })
     }
-    /// The rename publishes the new state whole; the runtime directory does
-    /// not outlive the boot, so nothing is flushed to the disk.
-    fn write_unlocked(&self, state: &State) -> io::Result<()> {
+    fn write_unlocked(&self, journal: &Journal, state: &State) -> io::Result<()> {
         let mut bytes = b"AIMMNT3\0".to_vec();
         bytes.extend(state.generation.to_le_bytes());
         fn text(bytes: &mut Vec<u8>, value: &str) {
@@ -228,30 +204,12 @@ impl Namespace {
             }
             bytes.push(u8::from(mount.own));
         }
-        let temporary = self
-            .path()
-            .with_extension(format!("{}.tmp", std::process::id()));
-        let result = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&temporary)?;
-            file.write_all(&bytes)?;
-            fs::rename(&temporary, self.path())?;
-            self.publish_generation(state.generation)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result
+        journal.publish(state.generation, &bytes)
     }
     pub fn initialize(&self, base: &str) -> io::Result<State> {
-        self.locked(|| match self.read_unlocked() {
-            Ok(state) => {
-                self.publish_generation(state.generation)?;
-                Ok(state)
-            }
+        let journal = Journal::lock(self)?;
+        match self.read_unlocked(&journal) {
+            Ok(state) => Ok(state),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let mounts = records::initialize(self, base)?;
                 let state = State {
@@ -260,71 +218,66 @@ impl Namespace {
                     events: Vec::new(),
                     mounts,
                 };
-                self.write_unlocked(&state)?;
+                self.write_unlocked(&journal, &state)?;
                 Ok(state)
             }
             Err(error) => Err(error),
-        })
+        }
     }
     pub fn read(&self) -> io::Result<State> {
-        self.locked(|| self.read_unlocked())
+        self.read_unlocked(&Journal::lock(self)?)
     }
     pub fn append(&self, event: &str) -> io::Result<State> {
-        self.locked(|| {
-            let mut state = self.read_unlocked()?;
-            state.generation = state.generation.checked_add(1).ok_or_else(protocol)?;
-            records::apply(self, &mut state.mounts, event)?;
-            state.events.push(event.into());
-            self.write_unlocked(&state)?;
-            Ok(state)
-        })
+        let journal = Journal::lock(self)?;
+        let mut state = self.read_unlocked(&journal)?;
+        state.generation = state.generation.checked_add(1).ok_or_else(protocol)?;
+        records::apply(self, &mut state.mounts, event)?;
+        state.events.push(event.into());
+        self.write_unlocked(&journal, &state)?;
+        Ok(state)
     }
     /// Native init changes its actual mapped roots while preserving guest mutations.
     pub fn update_base(&self, base: &str) -> io::Result<State> {
-        self.locked(|| {
-            let mut state = self.read_unlocked()?;
-            if state.base != base {
-                records::replace_base(self, &mut state.mounts, &state.base, base)?;
-                state.base = base.into();
-                state.generation = state.generation.checked_add(1).ok_or_else(protocol)?;
-                self.write_unlocked(&state)?;
-            }
-            Ok(state)
-        })
-    }
-    pub fn bind_base(&self, base: &str, target: &str) -> io::Result<State> {
-        self.locked(|| {
-            let mut state = self.read_unlocked()?;
-            records::bind_base(self, &mut state.mounts, &state.base, base, target)?;
+        let journal = Journal::lock(self)?;
+        let mut state = self.read_unlocked(&journal)?;
+        if state.base != base {
+            records::replace_base(self, &mut state.mounts, &state.base, base)?;
             state.base = base.into();
             state.generation = state.generation.checked_add(1).ok_or_else(protocol)?;
-            self.write_unlocked(&state)?;
-            Ok(state)
-        })
+            self.write_unlocked(&journal, &state)?;
+        }
+        Ok(state)
+    }
+    pub fn bind_base(&self, base: &str, target: &str) -> io::Result<State> {
+        let journal = Journal::lock(self)?;
+        let mut state = self.read_unlocked(&journal)?;
+        records::bind_base(self, &mut state.mounts, &state.base, base, target)?;
+        state.base = base.into();
+        state.generation = state.generation.checked_add(1).ok_or_else(protocol)?;
+        self.write_unlocked(&journal, &state)?;
+        Ok(state)
     }
     pub fn propagated_group(&self, source: u64, parent_group: u64) -> io::Result<u64> {
         records::propagated_group(self, source, parent_group)
     }
     pub fn sync_projections(&self, live: &[MountRecord]) -> io::Result<State> {
-        self.locked(|| {
-            let mut state = self.read_unlocked()?;
-            if records::sync_projections(self, &mut state.mounts, live)? {
-                state.generation = state.generation.checked_add(1).ok_or_else(protocol)?;
-                self.write_unlocked(&state)?;
-            }
-            Ok(state)
-        })
+        let journal = Journal::lock(self)?;
+        let mut state = self.read_unlocked(&journal)?;
+        if records::sync_projections(self, &mut state.mounts, live)? {
+            state.generation = state.generation.checked_add(1).ok_or_else(protocol)?;
+            self.write_unlocked(&journal, &state)?;
+        }
+        Ok(state)
     }
     pub fn clone_to(&self, id: &str) -> io::Result<Self> {
         let mut state = self.read()?;
         records::clone_mounts(self, &mut state.mounts)?;
         let target = Self::open(&self.runtime, id)?;
-        target.locked(|| {
-            if target.path().exists() {
-                return Err(io::Error::from_raw_os_error(libc::EEXIST));
-            }
-            target.write_unlocked(&state)
-        })?;
+        let journal = Journal::lock(&target)?;
+        if journal.page.current() != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
+        }
+        target.write_unlocked(&journal, &state)?;
         Ok(target)
     }
 }
