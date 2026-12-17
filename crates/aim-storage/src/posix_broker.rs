@@ -1617,9 +1617,9 @@ mod standalone_tests {
                 .raw_os_error(),
             Some(libc::ESRCH)
         );
-        let receipt = table.join(format!("{}.mount-namespace", actor.host_pid));
-        std::fs::write(
-            receipt,
+        super::mount_fixture::overwrite(
+            &table,
+            actor.host_pid,
             format!(
                 "AIMPROCNS1\t{}\t{}\t{}\tother\n",
                 forged.host_pid, forged.start_seconds, forged.start_microseconds
@@ -1637,8 +1637,9 @@ mod standalone_tests {
         );
         assert_eq!(controller.state.owners.lock().unwrap().len(), 1);
         for invalid in ["", "../foreign", "bad\0namespace", "bad\nnamespace"] {
-            std::fs::write(
-                table.join(format!("{}.mount-namespace", actor.host_pid)),
+            super::mount_fixture::overwrite(
+                &table,
+                actor.host_pid,
                 format!(
                     "AIMPROCNS1\t{}\t{}\t{}\t{invalid}\n",
                     actor.host_pid, actor.start_seconds, actor.start_microseconds
@@ -1684,4 +1685,12 @@ mod standalone_tests {
         controller.shutdown().unwrap();
         drop(fixture);
     }
+}
+
+#[cfg(test)]
+mod mount_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aim-storage/tests/support/mount_fixture.rs"
+    ));
 }

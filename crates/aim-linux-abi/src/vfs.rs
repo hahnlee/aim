@@ -1342,12 +1342,8 @@ pub(crate) fn inherit_fork_namespace(map: Option<&Path>) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let child = aim_storage::process_namespace::ProcessIdentity::running(unsafe { libc::getpid() })
         .map_err(|error| error.to_string())?;
-    match std::fs::symlink_metadata(table.join(format!("{}.mount-namespace", child.host_pid))) {
-        Ok(_) => {
-            return aim_storage::process_namespace::mount_namespace_of(&table, child)
-                .map(|_| ())
-                .map_err(|error| error.to_string());
-        }
+    match aim_storage::process_namespace::mount_namespace_of(&table, child) {
+        Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }

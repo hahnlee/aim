@@ -1024,10 +1024,11 @@ mod tests {
             launcher.mount_children.insert(pid, process);
             aim_storage::process_namespace::register_mount_namespace(&table, process, "owned")
                 .unwrap();
-            let receipt = table.join(format!("{pid}.mount-namespace"));
+            let receipt = table.join(".mount-namespaces");
             match mode {
-                "reused" | "foreign" => fs::write(
-                    &receipt,
+                "reused" | "foreign" => super::mount_fixture::overwrite(
+                    &table,
+                    process.host_pid,
                     format!(
                         "AIMPROCNS1\t{}\t{}\t{}\treplacement\n",
                         process.host_pid + i32::from(mode == "foreign"),
@@ -1036,7 +1037,9 @@ mod tests {
                     ),
                 )
                 .unwrap(),
-                "malformed" => fs::write(&receipt, b"damaged").unwrap(),
+                "malformed" => {
+                    super::mount_fixture::overwrite(&table, process.host_pid, b"damaged").unwrap()
+                }
                 _ => {}
             }
             let before = fs::read(&receipt).unwrap();
@@ -1080,7 +1083,12 @@ mod tests {
             if matches!(mode, "reused" | "foreign" | "malformed") {
                 assert_eq!(fs::read(&receipt).unwrap(), before, "{mode}");
             } else {
-                assert!(!receipt.exists(), "{mode}");
+                assert!(
+                    aim_storage::process_namespace::mount_registrations(&table)
+                        .unwrap()
+                        .is_empty(),
+                    "{mode}"
+                );
             }
             fs::remove_dir_all(directory).unwrap();
         }
@@ -1484,4 +1492,12 @@ mod capability_failure_tests {
         assert!(error.contains("capability query"));
         std::fs::remove_dir(root).unwrap();
     }
+}
+
+#[cfg(test)]
+mod mount_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aim-storage/tests/support/mount_fixture.rs"
+    ));
 }

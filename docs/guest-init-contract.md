@@ -228,6 +228,12 @@ rlimit	13	40	40
   - An entry written by the layer also carries saved ids (`suid`, `sgid`)
     that differ from the effective ones; the permission checks between
     processes (`kill`, `setpriority`, the scheduler calls) read them.
+  - Mount namespace registrations share `by-pid/.mount-namespaces`. A
+    4 KiB slot contains two copies and an atomic selector. Registration
+    and retirement lock the table itself. The embedded PID must match
+    the slot key, and retirement must match the exact host start time.
+    The resident checks the table for surviving workers after shutdown.
+    Use a single build for all participants in a running session.
   - Beside its entry each process keeps its record, `by-pid/<pid>.proc`
     (`sys/procrec.rs`), which it maps shared: a table of its threads
     (tid, host thread id, `comm`) and the stack pages that hold its
