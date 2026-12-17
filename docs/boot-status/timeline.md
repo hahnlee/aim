@@ -421,6 +421,13 @@ init wait for `earlyBootEnded` fell from 26.3 to 20.9 ms. Overall boot
 was effectively flat (2.597 vs 2.593 s). The [`init_user0` helper](https://github.com/hahnlee/aim/issues/3182)
 accounted for 10.6 ms in `wait4` in the syscall trace.
 
+On 2f794ca4b the five vdc waits totaled 114.2 ms in one traced boot.
+Synchronous IVold calls accounted for 46.5 ms, including 28.3 ms for
+init_user0. The remainder includes loading, service discovery and exit.
+Skipping repeated inherited descriptor adoption did not reduce the waits
+in four alternating pairs (112.5 vs 114.7 ms median, three slower).
+The experiment was reverted.
+
 In two diagnostic boots on 600f487d4,
 [mainline aconfigd](https://github.com/hahnlee/aim/issues/3065) spent
 24–32 ms in 332 opens. Path walks took 1.7–2.5 ms and applying guest
