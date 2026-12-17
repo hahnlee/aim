@@ -140,11 +140,89 @@ pub(super) fn inherit(
     Ok(())
 }
 
+// Only inspect the mapping under the base file's shared lock. A writer
+// can resize it between calls, or move a thread without changing its size.
+struct BaseView {
+    address: usize,
+    len: usize,
+    identity: (u64, u64),
+    snapshot: Vec<u8>,
+    lookup: Option<(i32, Start, Option<String>)>,
+}
+
+impl Drop for BaseView {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.address as *mut _, self.len);
+        }
+    }
+}
+
+fn listed_group(base: &HostFile, creator: i32, start: Start) -> Result<Option<String>, Errno> {
+    use std::os::unix::fs::MetadataExt;
+    static VIEWS: Mutex<Vec<BaseView>> = Mutex::new(Vec::new());
+    let stat = base.metadata().map_err(io_error)?;
+    let len = stat.len() as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    let identity = (stat.dev(), stat.ino());
+    let mut views = VIEWS.lock().unwrap();
+    let index = match views
+        .iter()
+        .position(|v| v.identity == identity && v.len == len)
+    {
+        Some(i) => i,
+        None => {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    base.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io_error(std::io::Error::last_os_error()));
+            }
+            views.retain(|v| v.identity != identity);
+            // Bound mappings even when hierarchies are repeatedly remounted.
+            if views.len() == 8 {
+                views.remove(0);
+            }
+            views.push(BaseView {
+                address: ptr as usize,
+                len,
+                identity,
+                snapshot: Vec::new(),
+                lookup: None,
+            });
+            views.len() - 1
+        }
+    };
+    let view = &mut views[index];
+    // SAFETY: the inode is pinned by the mapping. The lock excludes
+    // truncation from the size check until this slice is no longer used.
+    let bytes = unsafe { std::slice::from_raw_parts(view.address as *const u8, len) };
+    if let Some((tid, owner, group)) = &view.lookup
+        && (*tid, *owner) == (creator, start)
+        && bytes == view.snapshot
+    {
+        return Ok(group.clone());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| crate::errno::EIO)?;
+    let group = Membership::thread_group(text, creator, start).map(str::to_owned);
+    view.snapshot.clear();
+    view.snapshot.extend_from_slice(bytes);
+    view.lookup = Some((creator, start, group.clone()));
+    Ok(group)
+}
+
 fn inherit_one(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
-    let mut base = lock_file(&cgroup_v1::state_path(root), libc::LOCK_SH)?;
-    // Only the creator's entry matters: the base lists the whole guest's.
-    let listed = text(&mut base)?;
-    let listed = Membership::thread_group(&listed, creator, start).map(str::to_owned);
+    let base = lock_file(&cgroup_v1::state_path(root), libc::LOCK_SH)?;
+    let listed = listed_group(&base, creator, start)?;
     let path = directory(root).join(me().to_string());
     match std::fs::metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -210,6 +288,29 @@ mod tests {
     }
     fn group(m: &Membership, tid: i32) -> &str {
         &m.threads.iter().find(|(t, ..)| *t == tid).unwrap().2
+    }
+    #[test]
+    fn mapped_lookup_tracks_rewrites_growth_and_pid_reuse() {
+        let root = Root::new("mapped");
+        let mut file = root.base();
+        let start = own_start().unwrap();
+        for group in ["/a", "/a", "/b", "/longer", "/"] {
+            replace(&mut file, entry(10, group).text().as_bytes()).unwrap();
+            assert_eq!(
+                listed_group(&file, 10, start).unwrap().as_deref(),
+                Some(group)
+            );
+            assert_eq!(
+                listed_group(&file, 10, start).unwrap().as_deref(),
+                Some(group)
+            );
+        }
+        assert_eq!(
+            listed_group(&file, 10, (start.0 + 1, start.1)).unwrap(),
+            None
+        );
+        replace(&mut file, b"").unwrap();
+        assert_eq!(listed_group(&file, 10, start).unwrap(), None);
     }
     #[test]
     fn birth_inherits_distinct_groups_across_hierarchies() {

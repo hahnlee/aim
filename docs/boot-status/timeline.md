@@ -150,6 +150,19 @@ Rebuilding both sides with the same host/linux-run command gave 300 vs
 3.45 s rose from 1500 to 1565 ms and from 1483 to 1540 ms respectively.
 This excludes child processes and includes work after boot completion.
 
+[Thread inheritance](../cgroups.md) reuses mappings of the base membership.
+In a standalone release probe alternating across four stopped hierarchy
+files, 2,000 locked lookups for the same unlisted creator took 17.08 vs
+12.85 ms of process CPU (12 of 12 pairs faster). This excludes fragment
+updates. Mapping on each lookup had slowed three of four earlier boots.
+
+Against 29cf97a4f, eight alternating pairs measured 1.876 vs 1.871 s
+(five faster), including one [secondary fork fallback](https://github.com/hahnlee/aim/issues/3175).
+Guest-init CPU through 3.45 s rose from 1,571 to 1,617 ms. Through estimated
+boot completion it was 693 vs 696 ms and in the following 900 ms it was
+448 vs 446 ms. The remaining interval measured 432 vs 474 ms, higher in
+four pairs. Neither a boot speedup nor an overall CPU saving is established.
+
 On an immediate reboot of fresh data, provider installation
 to `StartDropBoxManager` took 22 ms with no [SettingsState errors](https://github.com/hahnlee/aim/issues/3185).
 After Google Play services populated DeviceConfig, the next boot took
