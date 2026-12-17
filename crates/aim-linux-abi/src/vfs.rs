@@ -2849,7 +2849,7 @@ impl HostPathView {
         if let Some(guest) = crate::sys::tty::pts_guest(s) {
             return Some(guest);
         }
-        let mut best: Option<(usize, usize, String)> = None;
+        let mut best: Option<(usize, &str, &Path)> = None;
         let canonical = self.canonical_mounts.get_or_init(|| {
             self.visible
                 .aliases
@@ -2862,34 +2862,27 @@ impl HostPathView {
         let root = self
             .canonical_root
             .get_or_init(|| canonical_host(&self.root).unwrap_or_else(|| self.root.clone()));
-        let roots = [
-            ("/".to_owned(), self.root.clone()),
-            ("/".to_owned(), root.clone()),
-        ];
-        for (guest, prefix) in self
+        let mounts = self
             .visible
             .mounts
             .iter()
-            .chain(canonical.iter())
-            .chain(roots.iter())
-        {
-            let Some(rest) = strip_host_prefix(host, prefix) else {
-                continue;
-            };
+            .chain(canonical)
+            .map(|(guest, host)| (guest.as_str(), host.as_path()));
+        let alias = (root.as_os_str() != self.root.as_os_str()).then_some(("/", root.as_path()));
+        for (guest, prefix) in mounts.chain([("/", self.root.as_path())]).chain(alias) {
             let len = prefix.as_os_str().len();
-            if best
-                .as_ref()
-                .is_none_or(|b| len > b.0 || (len == b.0 && guest.len() < b.1))
+            if best.is_none_or(|(n, name, _)| len > n || (len == n && guest.len() < name.len()))
+                && let Some(rest) = strip_host_prefix(host, prefix)
             {
-                let path = if rest.as_os_str().is_empty() {
-                    guest.clone()
-                } else {
-                    format!("{}/{}", guest.trim_end_matches('/'), rest.display())
-                };
-                best = Some((len, guest.len(), path));
+                best = Some((len, guest, rest));
             }
         }
-        best.map(|(_, _, guest)| guest)
+        let (_, guest, rest) = best?;
+        Some(if rest.as_os_str().is_empty() {
+            guest.to_owned()
+        } else {
+            format!("{}/{}", guest.trim_end_matches('/'), rest.display())
+        })
     }
 }
 

@@ -265,6 +265,13 @@ These are elapsed times inside open, excluding the subsequent reads.
 
 ### Mapped file identity
 
+Inverse mount lookup borrows both root paths, checks an identical root
+once and formats only the winning guest path. With 1,024 mappings of
+`platform.xml`, median process CPU against 1efe37640 fell from 2.16 to
+2.03 ms for maps, 5.94 to 5.81 ms for smaps and 5.70 to 5.58 ms for
+smaps_rollup. All eight alternating pairs improved, with five timed
+reads after warm-up. Both full reports named all 1,024 mappings.
+
 Darwin's VM region query supplies the device, inode, size and modification
 time of the mapped file. The maps walk now uses those fields directly to
 find the original guest name of a translated file. One diagnostic boot

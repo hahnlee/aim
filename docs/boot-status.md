@@ -7,9 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs against ae3bc9f14 reached SystemServer's
-`sys.boot_completed=1` at a median 1.929 vs 1.880 s from guest-init.
-All six were faster with [procfs directory checks](boot-status/files.md#descriptor-links).
+Six alternating pairs against 1efe37640 reached SystemServer's
+`sys.boot_completed=1` at a median 1.888 vs 1.898 s from guest-init.
+[Mapped path lookup](boot-status/files.md#mapped-file-identity) reduced
+report CPU with no clear boot gain (three faster). One WebView child
+used [spawn](https://github.com/hahnlee/aim/issues/3175).
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
