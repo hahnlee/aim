@@ -13,18 +13,23 @@ pub const ISSUER: &str = "datagram-issuer";
 pub type Key = [u8; 32];
 pub const TAG: usize = 32;
 
-fn mac(key: &Key, data: &[u8]) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
-    mac.update(data);
-    mac
-}
-
 pub fn derive(boot: &Key, credentials: &[u8; 12]) -> Key {
-    mac(boot, credentials).finalize().into_bytes().into()
+    Signer::new(boot).sign(credentials)
 }
 
-pub fn sign(sender: &Key, payload: &[u8]) -> [u8; TAG] {
-    mac(sender, payload).finalize().into_bytes().into()
+/// Clone the keyed state before each packet. Signing consumes the clone.
+#[derive(Clone)]
+pub struct Signer(Hmac<Sha256>);
+
+impl Signer {
+    pub fn new(key: &Key) -> Self {
+        Self(Hmac::<Sha256>::new_from_slice(key).unwrap())
+    }
+
+    pub fn sign(mut self, payload: &[u8]) -> [u8; TAG] {
+        self.0.update(payload);
+        self.0.finalize().into_bytes().into()
+    }
 }
 
 /// One boot's private endpoint. Cache only the last authenticated sender,
@@ -135,7 +140,7 @@ mod tests {
         let mut frame = b"LXCRabcdefghijklmessage".to_vec();
         let sender = derive(&key, frame[4..16].try_into().unwrap());
         let mut verifier = Verifier::new(key);
-        let tag = sign(&sender, &frame[16..]);
+        let tag = Signer::new(&sender).sign(&frame[16..]);
         assert!(verifier.verify(&frame).is_none());
         frame.extend_from_slice(&tag);
         assert_eq!(verifier.verify(&frame).unwrap(), &frame[..23]);
@@ -163,6 +168,20 @@ mod tests {
             assert_eq!(verifier.verify(&frame), Some(&frame[..144]));
             frame[16] ^= 1;
             assert!(verifier.verify(&frame).is_none());
+        }
+    }
+
+    #[test]
+    fn cloned_signer_starts_each_packet_from_the_key() {
+        let key = [3; 32];
+        let sender = Signer::new(&key);
+        for length in [0, 63, 64, 65, 512, 0] {
+            let payload = vec![7; length];
+            let mut independent = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+            independent.update(&payload);
+            independent
+                .verify_slice(&sender.clone().sign(&payload))
+                .unwrap();
         }
     }
 

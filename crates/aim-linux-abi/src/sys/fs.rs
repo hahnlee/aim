@@ -910,6 +910,9 @@ fn special_read(fd: i32, iov: &[libc::iovec], scalar: bool) -> Option<i64> {
     if let Err(error) = prepare_iov(&pin, iov, false, false) {
         return Some(-(error as i64));
     }
+    if iov.is_empty() {
+        return Some(0);
+    }
     read_pinned(pin, iov, scalar)
 }
 
@@ -989,6 +992,9 @@ fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     };
     if let Err(error) = prepare_iov(&pin, iov, true, false) {
         return Some(-(error as i64));
+    }
+    if iov.is_empty() {
+        return Some(0);
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
@@ -1379,25 +1385,6 @@ pub fn pwrite64(a: [u64; 6]) -> i64 {
     errno::check(unsafe { libc::pwrite(a[0] as i32, a[1] as *const _, len, a[3] as i64) } as i64)
 }
 
-fn iovs(ptr: u64, n: u64) -> Result<Vec<libc::iovec>, i64> {
-    if n > 1024 {
-        return Err(-(EINVAL as i64));
-    }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    // SAFETY: guest iovec array; struct iovec is { void *base; size_t len; }
-    // on both kernels.
-    let bytes =
-        super::user_memory::read_exact(ptr, n as usize * 16).map_err(|error| -(error as i64))?;
-    Ok(bytes
-        .chunks_exact(16)
-        .map(|bytes| libc::iovec {
-            iov_base: u64::from_le_bytes(bytes[..8].try_into().unwrap()) as *mut _,
-            iov_len: u64::from_le_bytes(bytes[8..].try_into().unwrap()) as usize,
-        })
-        .collect())
-}
 fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno> {
     if matches!(pin.kind(), Some(Kind::Path(_))) {
         return Err(EBADF);
@@ -1467,7 +1454,7 @@ fn prepare_iov(
 }
 
 pub fn readv(a: [u64; 6]) -> i64 {
-    let v = match iovs(a[1], a[2]) {
+    let v = match super::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -1480,7 +1467,7 @@ pub fn readv(a: [u64; 6]) -> i64 {
 }
 
 pub fn writev(a: [u64; 6]) -> i64 {
-    let v = match iovs(a[1], a[2]) {
+    let v = match super::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -1561,7 +1548,7 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
         Ok(pin) => pin,
         Err(error) => return -(error as i64),
     };
-    let vectors = match iovs(a[1], a[2]) {
+    let vectors = match super::user_memory::iovs(a[1], a[2]) {
         Ok(vectors) => vectors,
         Err(error) => return error,
     };
@@ -1571,6 +1558,13 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
     }
     if let Err(error) = rw_flags(flags) {
         return -(error as i64);
+    }
+    if vectors.is_empty()
+        && (pos == -1
+            || pin.regular_access().is_some()
+            || matches!(pin.kind(), Some(Kind::Regular(_))))
+    {
+        return 0;
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();

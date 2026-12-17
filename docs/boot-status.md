@@ -9,13 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.653 s** from guest-init (1.646–1.686 s). Zygote started at 497 ms.
-Guest-init CPU through 3.45 s was 1.586 s, excluding children.
-Restricting exec adoption to published guest descriptors and classifying
-Binder files once reduced median idmap2 descriptor setup from 1.047 to
-0.879 ms (15 control and 9 candidate execs). Six alternating boot pairs
-measured 1.643 vs 1.638 s, too close to establish a boot speedup.
-The app run detached normally.
+**1.655 s** from guest-init (1.633–1.665 s). Zygote started at 496 ms.
+Guest-init CPU through 3.45 s was 1.605 s, excluding children.
+Inline iovecs cut five-vector bionic preadv from 1.553 to 1.525 µs
+in eight alternating pairs. With cached datagram signing state, six
+paired boots took 1.654 vs 1.643 s and used 1.551 vs 1.581 s of
+guest-init CPU through 3.45 s. Private logd rejected no packets in
+the candidate runs. The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

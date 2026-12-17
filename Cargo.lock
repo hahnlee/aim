@@ -351,6 +351,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "sha2",
+ "smallvec",
 ]
 
 [[package]]

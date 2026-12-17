@@ -83,9 +83,40 @@ pub unsafe fn copy_bytes(
     write_exact(destination as u64, &bytes)
 }
 
+/// Linux UIO_FASTIOV keeps the first eight entries on the stack.
+pub(super) fn iovs(address: u64, count: u64) -> Result<smallvec::SmallVec<[libc::iovec; 8]>, i64> {
+    if count > 1024 {
+        return Err(-(errno::EINVAL as i64));
+    }
+    let mut vectors = smallvec::SmallVec::new();
+    if count != 0 {
+        let n = count as usize;
+        vectors
+            .try_reserve_exact(n)
+            .map_err(|_| -(errno::ENOMEM as i64))?;
+        // Both ABIs use a 64-bit raw pointer followed by a 64-bit length.
+        transfer(
+            address,
+            vectors.as_mut_ptr() as u64,
+            n * size_of::<libc::iovec>(),
+        )
+        .map_err(|error| -(error as i64))?;
+        // SAFETY: the complete array was copied and every bit pattern is valid.
+        unsafe { vectors.set_len(n) };
+    }
+    Ok(vectors)
+}
+
 /// Snapshot vectors before any owner consumes their data.
 pub(super) fn gather(vectors: &[libc::iovec]) -> Result<Vec<u8>, Errno> {
+    gather_reserved(vectors, 0)
+}
+
+pub(super) fn gather_reserved(vectors: &[libc::iovec], capacity: usize) -> Result<Vec<u8>, Errno> {
     let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| errno::ENOMEM)?;
     for vector in vectors {
         let source = vector.iov_base as u64;
         let length = vector.iov_len;
