@@ -203,14 +203,18 @@ spawn, as do direct Metal calls and other stateful host modules.
 The [GPU test](../crates/aim-host-gpu/tests/fork.rs) checks a pixel before
 fork, in the child and again in the parent.
 
-The child recovers the Binder file port by presenting its inherited
-readiness socket to the daemon. The daemon checks both kernel socket
-identities against the live open file. The PTY client reconnects to
-the namespace owner and imports each inherited description through its
-carrier. Standalone holders publish the same locator before returning to
+Native fork copies the classified descriptor table. The child opens a
+fresh Binder transport while waiting for POSIX lock admission. After
+authenticating the broker reply, it recovers each Binder file port by
+presenting its inherited readiness socket to the daemon. The daemon
+checks both kernel socket identities against the live open file.
+The PTY client reconnects to the namespace owner and imports each
+inherited description through its carrier. Standalone holders publish the same locator before returning to
 the guest. Duplicates share the restored description. The process test
 `native_fork_binder_pty` exercises both devices across repeated forks,
 including a worker forking while the leader waits for Binder work.
+It also checks that two children read the same proxy file at successive
+offsets and that the parent observes both advances.
 
 The caller asks [guest peers](https://github.com/hahnlee/aim/issues/3131)
 to pause at supported waits or on syscall return. The Rust trampoline

@@ -432,9 +432,11 @@ fn restore(
         // Use the same cloned owner the parent published for admission.
         crate::vfs::load_own_mounts(mounts)?;
     }
-    posix_locks::attach_fork()?;
+    // Prepare the independent transport during the lock broker round trip.
+    // Inherit Binder ports only after the broker authenticates the child.
+    posix_locks::attach_fork(crate::sys::binder::reconnect_child)?;
     crate::sys::sharedfile::reset_child();
-    crate::sys::binder::reconnect_child()?;
+    crate::sys::binder::inherit_child_ports()?;
     if crate::VERITY_CONFIG.get().is_none() {
         crate::start_verity_runtime().map_err(|_| EIO)?;
     }

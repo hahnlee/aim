@@ -1816,6 +1816,8 @@ static void fork_binder_pty(void) {
     pid_t pid = fork();
     CHECK(pid >= 0, "fork");
     if (!pid) {
+      char byte;
+      CHECK(read(STDIN_FILENO, &byte, 1) == 1 && byte == 'a' + i, "inherited proxy");
       CHECK(close(binder) == 0 && close(master) == 0, "close originals");
       struct binder_version version = {0};
       CHECK(ioctl(b, BINDER_VERSION, &version) == 0 &&
@@ -1826,6 +1828,7 @@ static void fork_binder_pty(void) {
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && status == 0, "wait");
+    CHECK(lseek(STDIN_FILENO, 0, SEEK_CUR) == i + 1, "shared proxy offset");
     struct binder_version version = {0};
     CHECK(ioctl(binder, BINDER_VERSION, &version) == 0, "parent binder");
     CHECK(ioctl(master, TIOCGPTN, &index) == 0, "parent pty");
