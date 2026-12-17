@@ -1155,15 +1155,16 @@ pub(super) fn search(
     known: Option<&libc::stat>,
 ) -> Result<(), crate::errno::Errno> {
     search_with(guest, id, kind, || {
-        if let Some(stat) = super::procfs::search_stat(guest, known) {
+        const SEARCH: u64 = (1 << CAP_DAC_OVERRIDE) | (1 << CAP_DAC_READ_SEARCH);
+        let privileged = dac_capabilities(id, kind) & SEARCH != 0;
+        if let Some(stat) = super::procfs::search_stat(guest, known, privileged) {
             return stat;
         }
         // Either capability permits directory search regardless of owner
         // and mode. The walk already established the inode type.
-        const SEARCH: u64 = (1 << CAP_DAC_OVERRIDE) | (1 << CAP_DAC_READ_SEARCH);
         if let Some(st) = known
             && st.st_mode & libc::S_IFMT == libc::S_IFDIR
-            && dac_capabilities(id, kind) & SEARCH != 0
+            && privileged
         {
             return Ok(*st);
         }

@@ -2333,22 +2333,39 @@ fn record_write(guest: &str, flags: u64) -> i64 {
 /// stat of a guest path under /proc or /sys (links followed when
 /// `follow`). None: not ours.
 pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
-    stat_known(guest, follow, None, false)
+    stat_known(guest, follow, None, StatUse::Metadata)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatUse {
+    Metadata,
+    Search,
+    PrivilegedSearch,
 }
 
 /// For directory search only. Uniform execute bits need no peer credentials.
 pub(super) fn search_stat(
     guest: &str,
     known: Option<&libc::stat>,
+    privileged: bool,
 ) -> Option<Result<libc::stat, Errno>> {
-    stat_known(guest, true, known, true)
+    stat_known(
+        guest,
+        true,
+        known,
+        if privileged {
+            StatUse::PrivilegedSearch
+        } else {
+            StatUse::Search
+        },
+    )
 }
 
 fn stat_known(
     guest: &str,
     follow: bool,
     known: Option<&libc::stat>,
-    search: bool,
+    usage: StatUse,
 ) -> Option<Result<libc::stat, Errno>> {
     let kernfs = kernfs_path(guest)?;
     // These links belong to procfs. A directory used to store controls
@@ -2406,7 +2423,14 @@ fn stat_known(
     {
         return Some(Ok(st));
     }
+    // A recorded directory can supply different permissions, but cannot
+    // change the type of the proc root or the current process's directories.
+    // Still resolve the node and let the caller enforce directory search.
+    let intrinsic = usage == StatUse::PrivilegedSearch
+        && kernel_dir
+        && (canon == "/proc" || proc_entry(&canon) == Some(pid()));
     if !alias
+        && !intrinsic
         && conf6.is_none()
         && let Some((host, mut st)) = recorded(guest, kernfs, known)
     {
@@ -2477,7 +2501,7 @@ fn stat_known(
             } else {
                 format!("/proc/{t}")
             };
-            if let Some(r) = stat(&target, true) {
+            if let Some(r) = stat_known(&target, true, None, usage) {
                 return Some(r);
             }
             let path = if target == super::process::exe_guest_path() {
@@ -2501,7 +2525,10 @@ fn stat_known(
         }
         None => return Some(Err(ENOENT)),
     }
-    if !search || st.st_mode & libc::S_IFMT != libc::S_IFDIR || st.st_mode & 0o111 != 0o111 {
+    if usage == StatUse::Metadata
+        || st.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || st.st_mode & 0o111 != 0o111
+    {
         (st.st_uid, st.st_gid) = owner();
     }
     Some(Ok(st))
@@ -2855,6 +2882,45 @@ mod tests {
             );
         }
         assert!(super::node_listed("/sys/devices/system/cpu/cpu999999", false).is_none());
+    }
+
+    #[test]
+    fn proc_search_respects_recorded_modes_and_credential_selection() {
+        use super::super::{attrs, cred};
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, root) = crate::vfs::test_view();
+        let host = root.join("proc-search");
+        let process = host.join(super::pid().to_string());
+        let fds = host.join("self/fd");
+        std::fs::create_dir_all(&fds).unwrap();
+        std::fs::create_dir(&process).unwrap();
+        for dir in [&host, &process, &fds] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        crate::vfs::add_mount("/proc", host.clone(), super::Area::Kernfs, "proc", "proc").unwrap();
+        let id = cred::Identity {
+            uid: [10101; 4],
+            gid: [10101; 4],
+            cap_eff: 1 << cred::CAP_DAC_READ_SEARCH,
+            ..Default::default()
+        };
+        for path in ["/proc", "/proc/self", "/proc/self/fd"] {
+            assert_eq!(
+                super::stat(path, true).unwrap().unwrap().st_mode & 0o777,
+                0o700
+            );
+            assert_eq!(
+                attrs::search(path, &id, attrs::REAL, None),
+                Err(crate::errno::EACCES)
+            );
+            assert_eq!(attrs::search(path, &id, attrs::FS, None), Ok(()));
+        }
+        assert_eq!(
+            attrs::search("/proc/self/comm", &id, attrs::FS, None),
+            Err(crate::errno::ENOTDIR)
+        );
+        crate::vfs::remove_mount("/proc").unwrap();
+        std::fs::remove_dir_all(host).unwrap();
     }
 
     #[test]
