@@ -720,11 +720,16 @@ pub fn retain(registration: Registration) {
     MAPPINGS.lock().unwrap().push(registration);
 }
 pub fn wait_pending(start: u64, length: u64) {
+    let end = start.saturating_add(length);
     loop {
-        let intent = (0..HIGH.load(Ordering::Acquire)).find_map(|index| {
-            let slot = &REGISTRY[index];
+        let intent = used_slots().iter().enumerate().find_map(|(index, slot)| {
             let readers = slot.readers.load(Ordering::Acquire);
-            if readers == RETIRED {
+            // As in fault_intent, reject disjoint ranges before taking a
+            // reader, then recheck the pinned mapping in case of slot reuse.
+            if readers == RETIRED
+                || start >= slot.end.load(Ordering::Relaxed)
+                || end <= slot.base.load(Ordering::Relaxed)
+            {
                 return None;
             }
             if slot
@@ -738,7 +743,7 @@ pub fn wait_pending(start: u64, length: u64) {
             if !mapping.is_null() {
                 let map = unsafe { &*mapping };
                 if start < map.base + map.length
-                    && map.base < start.saturating_add(length)
+                    && map.base < end
                     && map.pending.load(Ordering::Acquire)
                 {
                     return Some(FaultIntent {
@@ -1584,7 +1589,12 @@ pub fn moved_existing(view: MappingView, new: u64, length: u64, keep_old: bool) 
 }
 pub fn clear() -> io::Result<()> {
     wait_pending(0, u64::MAX);
-    forget(0, u64::MAX)?;
+    {
+        let _lifecycle = LIFECYCLE.lock().unwrap();
+        // Exec keeps no pieces. Drop retires each registration behind
+        // the reader barrier without copying pages or shifting the tail.
+        MAPPINGS.lock().unwrap().clear();
+    }
     reconcile_memberships()
 }
 pub fn covered(start: u64, length: u64) -> Vec<(u64, u64)> {
@@ -2358,6 +2368,11 @@ mod tests {
 
     #[test]
     fn published_failure_wakes_faults_without_restoring_unverified_access() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::verity_pager::tests::published_failure_wakes_faults_without_restoring_unverified_access",
+        ) {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("aim-verity-fail-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("data"), vec![37; PAGE as usize * 2]).unwrap();
@@ -2408,6 +2423,9 @@ mod tests {
         )
         .unwrap();
         let guard = prepare_enable(identity, proof).unwrap();
+        // Adjacent intervals must not wait on this outstanding enable.
+        wait_pending(base - PAGE, PAGE);
+        wait_pending(base + 2 * PAGE, PAGE);
         let intent = fault_intent(base + PAGE + 17, Access::Read).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
@@ -2457,7 +2475,10 @@ mod tests {
         {
             let _epoch = mutation();
         }
-        forget(base, PAGE * 2).unwrap();
+        clear().unwrap();
+        assert!(used_slots().is_empty());
+        assert!(mapping_view(base, PAGE * 2).is_none());
+        assert!(fault_intent(base, Access::Read).is_none());
         unsafe {
             libc::munmap(memory, PAGE as usize * 2);
             libc::munmap(alias, PAGE as usize * 2);

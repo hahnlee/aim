@@ -9,13 +9,13 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.661 s** from guest-init (1.617–1.688 s). Zygote started at 497 ms.
-Guest-init CPU through 3.45 s was 1.639 s, excluding children.
-Recognizing unmarked regular files on the immutable volume shortened
-descriptor adoption in each of Zygote's three idmap2 children from
-about 0.8 to 0.2 ms in instrumented runs. The previous six-run boot
-median was 1.648 s. Overall boot time did not improve.
-The app run detached normally.
+**1.639 s** from guest-init (1.632–1.650 s). Zygote started at 500 ms.
+Guest-init CPU through 3.45 s was 1.614 s, excluding children.
+Skipping reader pins on disjoint verity mappings reduced median
+MADV_DONTNEED time with 256 DATA mappings from 0.855 to 0.589 µs
+in eight alternating pairs. Exec retires all mappings without splitting.
+The app run logged [aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
+and detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
