@@ -238,7 +238,7 @@ memory pressure since #277, see "Memory pressure").
   cgroup2, or `unlabeled`; `stat` reports an image file's original owner
   and mode. installd's restorecon and the tethering module's
   `verifyClatPerms` need them.
-- `init_user0` runs `vdc cryptfs init_user0`; vold prepares `/data/data`
+- `init_user0` calls `IVold.initUser0` over Binder. Vold prepares `/data/data`
   and user 0's storage. `/data/user/0` was a symlink to `/data/data` (#221);
   it is now a path-map bind (see #234 under "Open").
 - Fork is a freshly spawned linux-run that takes over a copy-on-write

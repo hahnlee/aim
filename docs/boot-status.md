@@ -7,17 +7,16 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Cgroup controls, membership and recorded kernfs values now use directory
-attributes. After the app run, the cgroup and kernfs trees contained zero
-regular files. Open controls use immediately unlinked descriptors.
-A 16 KiB initial membership buffer avoided retries on all four sampled
-hierarchies. Runtime cleanup now runs at Darwin utility QoS. In four alternating pairs
-against 69ba553a2, DATA wait fell in three pairs (median paired change
-−8 ms) and guest-init CPU through 3.45 s fell in three (−14 ms).
-Zygote start and boot completion each improved twice. Boot medians were
-2.025 and 2.030 s ([#3259](https://github.com/hahnlee/aim/issues/3259)).
+Native init calls the original vold directly for five operations.
+Six alternating pairs on the same image against the vdc fallback reduced
+median combined wait from 120 to 71 ms. Zygote started earlier in five
+pairs (741 vs 706 ms). Boot medians were 2.087 vs 2.040 s, faster in
+three pairs with a +1.5 ms median paired change. One native run recorded
+a [GMS unstable fault](https://github.com/hahnlee/aim/issues/3258).
+An earlier run hit the [DATA detach deadline](https://github.com/hahnlee/aim/issues/3210)
+and was excluded. Normal eject later succeeded.
 
-On cb1f54ca8, Settings, Clock, Contacts, Files and Calendar rendered.
+Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).

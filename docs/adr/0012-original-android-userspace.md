@@ -664,7 +664,13 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   APEX NetBpfLoad overrides init's `bpfloader` service, loads and pins its
   networking programs, then chains through the remaining loaders before
   `bpf.progs_loaded=1`. The derived image replaces the pinned system
-  `init.rc`. After APEX configuration and system aconfig setup,
+  `init.rc`. Three explicit `aim_vold` commands replace system-UID vdc
+  checkpoint and early-boot invocations. The `installkey` and `init_user0`
+  builtins issue their root calls directly. Init calls the original vold
+  over Binder as PID 1, waits for its reply while servicing properties,
+  and preserves recovery on encryption failure. The original vdc remains
+  available for other callers and simulated or filtered boots.
+  After APEX configuration and system aconfig setup,
   the original mainline aconfigd initializes flags in `/metadata/aconfig`
   while `derive_sdk` reads extension versions from immutable APEXes
   and vold prepares user 0 under `/data` (#529, #3231). Init waits for

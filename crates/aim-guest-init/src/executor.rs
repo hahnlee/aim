@@ -29,7 +29,7 @@ use aim_android_init::engine::{
 use aim_android_init::props::service::ControlMessage;
 use aim_android_init::props::{SetEffect, SetOutcome};
 use aim_android_init::rc::{CommandSpec, Rlimit, Service, expand_props};
-use aim_services::boot_trace;
+use aim_services::{app_host::VoldBoot, boot_trace};
 
 use crate::fscrypt::Action;
 use crate::fsops::{Effect, FsOps, parse_mode};
@@ -129,6 +129,11 @@ pub struct GuestExecutor {
     next_reap: Instant,
     /// The running exec service's pid and name.
     pub exec_pid: Option<u32>,
+    pub(crate) vold: Option<(
+        Arc<aim_binder_host::server::Server>,
+        std::sync::mpsc::Sender<crate::propsvc::PropertyEvent>,
+    )>,
+    pub(crate) vold_pending: Option<VoldBoot>,
     exec_service: Option<String>,
     /// The exec service (`init_user0`'s) after which the data template's
     /// files are placed.
@@ -167,6 +172,8 @@ impl GuestExecutor {
             child_exits: None,
             next_reap: Instant::now(),
             exec_pid: None,
+            vold: None,
+            vold_pending: None,
             exec_service: None,
             template_after: None,
             helper_timeout: Duration::from_secs(60),
@@ -849,10 +856,58 @@ impl GuestExecutor {
         self.props.borrow().property("ro.crypto.type").as_deref() == Some("file")
     }
 
+    fn start_vold(&mut self, op: VoldBoot) -> Result<CommandFlow, String> {
+        let (server, events) = self.vold.clone().ok_or("missing Binder host")?;
+        if self.vold_pending.is_some() {
+            return Err("overlapping IVold commands".into());
+        }
+        if let Err(error) = std::thread::Builder::new()
+            .name("init-vold".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let result = op.run(&server);
+                boot_trace::span(&format!("IVold.{op:?}"), "transaction", "", start);
+                let _ = events.send(crate::propsvc::PropertyEvent::VoldFinished(op, result));
+            })
+        {
+            let message = format!("IVold worker: {error}");
+            self.fatal.get_or_insert(message.clone());
+            return Err(message);
+        }
+        self.vold_pending = Some(op);
+        Ok(CommandFlow::ExecServiceRunning)
+    }
+
+    pub(crate) fn vold_finished(&mut self, op: VoldBoot, result: Result<(), String>) {
+        self.vold_pending = None;
+        if let Err(error) = &result {
+            self.log.push(format!("IVold {op:?}: {error}"));
+            if self.file_encrypted() && matches!(op, VoldBoot::Enable | VoldBoot::User0) {
+                let arg = if op == VoldBoot::Enable {
+                    "enablefilecrypto"
+                } else {
+                    "init_user0"
+                };
+                self.shutdown
+                    .get_or_insert_with(|| format!("{RECOVERY_WIPE}{arg}_failed"));
+            }
+        }
+        if op == VoldBoot::User0 && self.shutdown.is_none() {
+            self.place_template(result.is_ok());
+        }
+    }
+
     /// `ExecVdcRebootOnFailure`: `vdc --wait cryptfs <arg>`, whose failure
     /// on a device with FBE reboots into recovery to prompt for a data
     /// wipe, which ends this boot.
     fn exec_vdc_reboot_on_failure(&mut self, arg: &str) -> Result<CommandFlow, String> {
+        if self.vold.is_some() && self.filtered("vdc").is_none() {
+            return self.start_vold(match arg {
+                "enablefilecrypto" => VoldBoot::Enable,
+                "init_user0" => VoldBoot::User0,
+                _ => return Err(format!("unknown cryptfs operation {arg}")),
+            });
+        }
         let spec = ExecSpec {
             seclabel: None,
             user: None,
@@ -1318,6 +1373,28 @@ impl GuestExecutor {
             // user 0's DE storage, with their keys when FBE is on.
             // The data template's files follow, in the directories it
             // made.
+            Command::AimVold(method) => {
+                let (op, group) = match method.as_str() {
+                    "markBootAttempt" => (VoldBoot::MarkBootAttempt, "checkpoint"),
+                    "prepareCheckpoint" => (VoldBoot::PrepareCheckpoint, "checkpoint"),
+                    "earlyBootEnded" => (VoldBoot::EarlyBootEnded, "keymaster"),
+                    _ => return Err(format!("unsupported aim_vold method {method}")),
+                };
+                if self.vold.is_some() && self.filtered("vdc").is_none() {
+                    return self.start_vold(op);
+                }
+                return self.exec(
+                    &ExecSpec {
+                        seclabel: None,
+                        user: Some("system".into()),
+                        group: Some("system".into()),
+                        supplementary_groups: Vec::new(),
+                        args: vec!["/system/bin/vdc".into(), group.into(), method.clone()],
+                    },
+                    true,
+                    None,
+                );
+            }
             Command::InitUser0 => {
                 let flow = self.exec_vdc_reboot_on_failure("init_user0")?;
                 if flow == CommandFlow::ExecServiceRunning {

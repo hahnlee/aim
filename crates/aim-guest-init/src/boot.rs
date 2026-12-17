@@ -1283,6 +1283,11 @@ impl Boot {
         executor.sync_services(manager.services());
 
         let (events, sockets) = if options.mode == RunMode::Run {
+            if options.simulate_after.is_none() {
+                executor.vold = binder
+                    .as_ref()
+                    .map(|server| (server.clone(), event_sender.clone()));
+            }
             crate::mac::watch(event_sender.clone(), tzdata, mac);
             executor.child_exits = Some(
                 watch_children(event_sender.clone())
@@ -1536,6 +1541,10 @@ impl Boot {
                     self.write_boot_trace();
                 }
             }
+            PropertyEvent::VoldFinished(op, result) => {
+                self.executor.vold_finished(op, result);
+                self.manager.exec_finished();
+            }
             PropertyEvent::ChildExited => {
                 if let Err(e) = self.reap_private_logd() {
                     self.executor.fatal = Some(format!("private logd wait: {e}"));
@@ -1752,6 +1761,10 @@ impl Boot {
                         continue;
                     }
                     waiting.get_or_insert_with(|| {
+                        if let Some(op) = self.executor.vold_pending {
+                            let name = format!("IVold.{op:?}");
+                            return (at, name.clone(), format!("lane:{name}"));
+                        }
                         let pid = self.executor.exec_pid.unwrap_or(0);
                         let launch = self.executor.launches.iter().rev().find(|l| l.pid == pid);
                         let service = launch.map_or("", |l| l.spec.service.as_str());

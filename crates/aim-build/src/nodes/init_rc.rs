@@ -22,7 +22,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 4,
+        recipe: 5,
         action: Action::InitRc,
         boot: true,
     }
@@ -49,6 +49,21 @@ fn generate(original: &str) -> Result<String, String> {
     // flattened APEXes and user storage under /data. Join the flag
     // writer before its socket service, and all three before restorecon.
     Ok(original
+        .replacen(
+            "    exec - system system -- /system/bin/vdc checkpoint markBootAttempt\n",
+            "    aim_vold markBootAttempt\n",
+            1,
+        )
+        .replacen(
+            "    exec - system system -- /system/bin/vdc checkpoint prepareCheckpoint\n",
+            "    aim_vold prepareCheckpoint\n",
+            1,
+        )
+        .replacen(
+            "    exec - system system -- /system/bin/vdc keymaster earlyBootEnded\n",
+            "    aim_vold earlyBootEnded\n",
+            1,
+        )
         .replacen(
             "    exec_start mainline_aconfigd_init\n",
             concat!(
@@ -119,6 +134,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing or out of order: {step}"))
                 .1;
         }
+        assert!(!generated.contains("/system/bin/vdc "));
+        let calls: Vec<_> = generated
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("aim_vold "))
+            .collect();
+        assert_eq!(
+            calls,
+            ["markBootAttempt", "prepareCheckpoint", "earlyBootEnded"]
+        );
         assert_eq!(generated.matches(SNAPSHOT).count(), 1);
         assert_eq!(generated.matches("    start bpfloader\n").count(), 1);
         assert_eq!(generated.matches("    init_user0\n").count(), 1);

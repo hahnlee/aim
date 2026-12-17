@@ -193,6 +193,7 @@ mod safe_labels;
 pub mod sensor_privacy;
 pub mod sensor_service;
 mod service_manager;
+pub use service_manager::VoldBoot;
 pub mod services;
 pub mod settings;
 pub mod settings_provider;

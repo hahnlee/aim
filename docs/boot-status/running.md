@@ -84,8 +84,8 @@ guest-init --image <derived> --data <data> --run \
   `wait_for_prop` or `exec` that only an excluded service would end is
   satisfied after two seconds, as with `--only`. An `exec` whose failure
   reboots (`installkey`'s and `init_user0`'s `vdc`) left out is a failure:
-  the boot ends, as /data cannot be encrypted without vold, vdc,
-  keystore2 and the KeyMint HAL (ADR 0016).
+  the boot ends. Full boots call vold directly over Binder. Filtering out
+  vdc also excludes those equivalent operations (ADR 0016).
 - SIGINT, SIGTERM or SIGHUP to `cargo aim boot` stops the guest and
   leaves no guest process. `cargo aim boot` catches those signals rather
   than blocking them (a blocked mask survives exec, so guest-init would
