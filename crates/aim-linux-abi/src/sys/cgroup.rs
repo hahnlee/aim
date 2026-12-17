@@ -6,10 +6,9 @@
 //!
 //! Which group each task is in is kernel state shared by the processes of a
 //! boot: a text file next to the hierarchy ([`cgroup_v1::state_path`]),
-//! read and changed under `flock`, with per-process thread-inheritance fragments
-//! (`state`) so births in different processes can proceed concurrently,
-//! naming the groups of processes that left
-//! the root and of threads moved alone. A thread is in its process's group
+//! mapped for inheritance and changed under `flock`, naming the groups
+//! of processes that left the root and of threads moved alone. A thread
+//! is in its process's group
 //! unless it was moved alone; a new thread is in its creator's, a fork
 //! child in its forking thread's. Entries name the process by its start
 //! time too, so that a reused pid is not taken for one that exited; exited
@@ -195,14 +194,13 @@ fn transact<R>(
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(io_error)?;
     let mut m = Membership::parse(&text);
-    let fragments = state::fragments(root, &mut m)?;
     prune(&mut m);
     let old = m.clone();
     let r = f(&mut m)?;
     let new = m.text();
     if new != text {
         host::update(root, &old, &m, None)?;
-        if let Err(error) = state::commit(&mut file, &text, &new, &fragments) {
+        if let Err(error) = state::commit(&mut file, &text, &new) {
             host::update(root, &m, &old, None)?;
             return Err(error);
         }

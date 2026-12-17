@@ -7,12 +7,14 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-17
 
-[Shared process credentials](boot-status/files.md#peer-identity-lookups)
-replaced per-PID credential files. Six alternating repeat pairs against
-b1c0a50c0 reached boot completion in 1.871 vs 1.857 s (six faster).
-Guest-init CPU through 3.45 s was 1.601 vs 1.586 s (four lower).
+[Cgroup thread inheritance](cgroups.md) now shares one membership file
+per hierarchy. Eight alternating repeat pairs against 9c3db6dc0 measured
+1.860 vs 1.856 s to boot (five faster). Guest-init CPU at boot was
+703 vs 705 ms and through 3.45 s was 1.605 vs 1.655 s (four lower).
+The boot difference is small and the later CPU cost is unresolved.
 
-Settings, Clock, Contacts, Files and Calendar rendered.
+The preceding [shared credential build](boot-status/files.md#peer-identity-lookups)
+rendered Settings, Clock, Contacts, Files and Calendar.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).
