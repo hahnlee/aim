@@ -291,6 +291,20 @@ the same stopped guest without instrumentation. Median completion was
 odsign and native SystemServer fork. A separate boot rendered all five
 apps with 83 native forks and no fallback.
 
+## Kernel directory search
+
+The sysfs root, its `fs` directory and the SELinux mount skip regular
+control probes. Their recorded directory modes and the access transaction
+are unchanged. Against fbd5e4a20, median guest process CPU for 500
+open/close pairs on `/sys/fs/selinux/access` fell from 9.85 to 3.78 ms.
+Including a service manager access request and checking each reply took
+14.30 vs 8.04 ms. All eight alternating pairs improved in both tests.
+
+In two separate Binder trace pairs, the SystemServer main thread's 195
+synchronous service registrations took 19.53 and 18.59 ms vs 15.51 and
+15.51 ms. Time from delivery to reply fell from 15.60 to 12.19 ms
+at the median. Untraced full boots were slower in four of six pairs.
+
 ## Descriptor links
 
 Procfs handles its dynamic self links and skips regular control lookups

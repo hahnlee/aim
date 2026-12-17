@@ -7,10 +7,10 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs against 6141ca81e reached SystemServer's
-`sys.boot_completed=1` at a median 1.902 vs 1.851 s from guest-init
-(four faster). [Private barriers](boot-status/performance.md#private-memory-barriers)
-saved about 1.5 ms in SystemServer, a fraction of the boot difference.
+Six alternating pairs against fbd5e4a20 reached SystemServer's
+`sys.boot_completed=1` at a median 1.869 vs 1.892 s from guest-init
+(two faster). [Service registration](boot-status/files.md#kernel-directory-search)
+took less time in separate Binder traces.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
