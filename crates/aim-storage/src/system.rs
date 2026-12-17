@@ -184,6 +184,7 @@ pub fn attach(
             read_only: !writable,
             shadow,
             mount: Some(mount),
+            noatime: false,
         },
     )
     .map(|_| ())

@@ -7,13 +7,12 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-In six alternating pairs against 4885dc635, SystemServer set
-`sys.boot_completed=1` at a median 1.829 vs 1.852 s from guest-init.
-Four pairs were faster with [guest pathname copies](boot-status/performance.md#guest-pathname-copies).
-Guest-init CPU through 3.45 s rose from 1.422 to 1.446 s. The last two
-pairs used fresh clones after a [detach timeout](https://github.com/hahnlee/aim/issues/3210).
-Normal eject later succeeded. One candidate hit the known
-[GMS crash](https://github.com/hahnlee/aim/issues/3258) after boot.
+In six alternating pairs against 60347f5c3, SystemServer set
+`sys.boot_completed=1` at a median 1.827 vs 1.833 s from guest-init.
+Four pairs were faster. [DATA](storage.md) mounted with `noatime` on
+every candidate. Mount timing was mixed (three pairs faster), and
+guest-init CPU through 3.45 s was 1.465 vs 1.451 s. One control hit a
+[GMS crash](https://github.com/hahnlee/aim/issues/3263) after boot.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

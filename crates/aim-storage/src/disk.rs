@@ -289,6 +289,18 @@ pub struct Attach<'a> {
     /// Where to mount its volume, hidden from the Finder; None attaches
     /// the device only.
     pub mount: Option<&'a Path>,
+    pub noatime: bool,
+}
+
+impl<'a> Attach<'a> {
+    /// Match /data in fstab.aim, including recovery and grow remounts.
+    pub(crate) fn data(dir: &'a Path) -> Self {
+        Self {
+            mount: Some(dir),
+            noatime: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Attaches `image` by its real path, which is what [`attached`] then
@@ -303,6 +315,9 @@ pub fn attach(image: &Path, how: Attach) -> Result<String, String> {
     match how.mount {
         Some(mount) => {
             command.args(["--nobrowse", "--mountPoint"]).arg(mount);
+            if how.noatime {
+                command.args(["--mountOptions", "noatime"]);
+            }
         }
         None => {
             command.arg("--noMount");
@@ -406,13 +421,23 @@ mod command_tests {
             assert!(attachments_of(&image).unwrap()[0].mounts.is_empty());
             mount_data(&image, &device, &dir).unwrap();
             assert!(is_mount_point(&dir));
+            let flags = statfs(&dir).unwrap().f_flags;
+            assert_ne!(flags & libc::MNT_NOATIME as u32, 0, "{flags:#x}");
+            assert_ne!(flags & libc::MNT_DONTBROWSE as u32, 0);
             assert!(mount_data(&image, &device, &root.join("other")).is_err());
             assert_eq!(attachments_of(&image).unwrap()[0].mounts, [dir.clone()]);
         });
         detach(&device, Duration::from_secs(20)).unwrap();
         assert!(attachments_of(&image).unwrap().is_empty());
-        std::fs::remove_dir_all(root).unwrap();
         check.unwrap();
+        let device = attach(&image, Attach::data(&dir)).unwrap();
+        let flags = statfs(&dir).map(|fs| fs.f_flags);
+        detach(&device, Duration::from_secs(20)).unwrap();
+        assert!(attachments_of(&image).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+        let flags = flags.unwrap();
+        assert_ne!(flags & libc::MNT_NOATIME as u32, 0);
+        assert_ne!(flags & libc::MNT_DONTBROWSE as u32, 0);
     }
 
     #[test]

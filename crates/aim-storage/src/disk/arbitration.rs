@@ -43,7 +43,8 @@ pub(super) fn mount(volume: &str, dir: &Path) -> Result<(), String> {
     let name = CString::new(volume).map_err(|e| e.to_string())?;
     let path = dir.as_os_str().as_bytes();
     let mode = Cf::string(c"aim.storage.mount").ok_or("mount run loop mode")?;
-    let option = Cf::string(c"nobrowse").ok_or("mount option")?;
+    let hidden = Cf::string(c"nobrowse").ok_or("mount option")?;
+    let noatime = Cf::string(c"noatime").ok_or("mount option")?;
     let mut result: Option<i32> = None;
     // SAFETY: keep the session, disk, URL and arguments alive through
     // completion. A private mode avoids pumping unrelated callbacks.
@@ -60,7 +61,7 @@ pub(super) fn mount(volume: &str, dir: &Path) -> Result<(), String> {
         ))
         .ok_or("mount point URL")?;
         let run_loop = CFRunLoopGetCurrent();
-        let args = [option.0, null()];
+        let args = [hidden.0, noatime.0, null()];
         DASessionScheduleWithRunLoop(session.0, run_loop, mode.0);
         DADiskMountWithArguments(
             disk.0,

@@ -275,10 +275,7 @@ fn copy_template(template: &Path, image: &Path) -> Result<(), String> {
 /// Disk Arbitration can mount DATA as soon as diskutil has attached
 /// the device. Keep the combined command for recovery and older layouts.
 fn attach_volume(image: &Path, dir: &Path) -> Result<String, String> {
-    let how = Attach {
-        mount: Some(dir),
-        ..Default::default()
-    };
+    let how = Attach::data(dir);
     let attempt = match disk::attach(image, Attach::default()) {
         Ok(device) => {
             if let Err(error) = disk::mount_data(image, &device, dir) {
@@ -344,13 +341,7 @@ impl DataImage {
             disk::detach(attached.device.as_ref().unwrap(), PATIENCE)?;
             attached.device = None;
             disk::resize(&attached.image, ceiling)?;
-            attached.device = Some(disk::attach(
-                &attached.image,
-                Attach {
-                    mount: Some(&attached.dir),
-                    ..Default::default()
-                },
-            )?);
+            attached.device = Some(disk::attach(&attached.image, Attach::data(&attached.dir))?);
         }
         Ok(attached)
     }
