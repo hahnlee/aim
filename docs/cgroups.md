@@ -37,7 +37,12 @@ children derive host policy from their inherited memberships. Thread births
 record explicit inherited memberships in per-process fragments under shared
 policy/base locks; migrations and controller writes fold the live fragments
 into the base membership under exclusive locks. Readers merge them under the
-same base/fragment locks, without caching memberships or controller values.
+same base/fragment locks. Thread inheritance keeps up to eight read-only
+shared mappings per process. Under the base lock it verifies the device,
+inode and size. It reuses the last creator lookup only when the entire
+base still matches the saved bytes, including after same-size migrations,
+and both creator TID and process start time match. The process fragment
+still overrides the base.
 Thread-start policy derivation and application hold the shared policy lock so
 a concurrent migration cannot be overwritten by an older derived policy (#2389).
 
