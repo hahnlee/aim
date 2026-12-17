@@ -196,9 +196,17 @@ fn count_referenced(pages: &[libc::c_char]) -> u64 {
 }
 
 /// Split large page scans at a VMA boundary. Only mappings with resident
-/// pages need mincore. Keep the worker local to this read so no idle host
+/// pages need mincore. Keep workers local to this read so no idle host
 /// thread survives into a later guest fork.
 fn mapping_stats(vmas: &[Vma]) -> Vec<Stats> {
+    // At most four slices, and only split the halves again for large walks.
+    partition_stats(vmas, 2)
+}
+
+fn partition_stats(vmas: &[Vma], depth: u8) -> Vec<Stats> {
+    if depth == 0 {
+        return scan_stats(vmas);
+    }
     let pages = |v: &Vma| {
         let r = &v.region;
         if r.usage.resident == 0 {
@@ -208,8 +216,8 @@ fn mapping_stats(vmas: &[Vma]) -> Vec<Stats> {
         }
     };
     let total = vmas.iter().map(pages).sum::<u64>();
-    // Leave at least 16 chunks on each side to amortize pthread startup.
-    let minimum = 16 * CHUNK_PAGES as u64;
+    // Require twice as much work per slice before adding more workers.
+    let minimum = if depth == 2 { 16 } else { 32 } * CHUNK_PAGES as u64;
     if total >= 2 * minimum {
         let mut left = 0;
         for (i, v) in vmas.iter().enumerate() {
@@ -217,8 +225,9 @@ fn mapping_stats(vmas: &[Vma]) -> Vec<Stats> {
             if left + n >= total / 2 {
                 let after = left + n;
                 let split = if left > total - after { i } else { i + 1 };
-                if left.max(total - after) >= minimum {
-                    return split_stats(vmas, split);
+                let before = if split == i { left } else { after };
+                if before.min(total - before) >= minimum {
+                    return split_stats(vmas, split, depth - 1);
                 }
                 break;
             }
@@ -228,14 +237,15 @@ fn mapping_stats(vmas: &[Vma]) -> Vec<Stats> {
     scan_stats(vmas)
 }
 
-fn split_stats(vmas: &[Vma], split: usize) -> Vec<Stats> {
+fn split_stats(vmas: &[Vma], split: usize, depth: u8) -> Vec<Stats> {
     let (left, right) = vmas.split_at(split);
     std::thread::scope(|scope| {
-        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, || scan_stats(right))
+        let Ok(worker) =
+            std::thread::Builder::new().spawn_scoped(scope, || partition_stats(right, depth))
         else {
             return scan_stats(vmas);
         };
-        let mut all = scan_stats(left);
+        let mut all = partition_stats(left, depth);
         all.extend(worker.join().expect("smaps page scan"));
         all
     })
@@ -656,6 +666,39 @@ mod tests {
         assert!(!text.contains("VmFlags") && !text.contains("Size:"));
     }
 
+    #[test]
+    fn large_sparse_scan_preserves_mapping_order_and_counts() {
+        let pages = 32 * CHUNK_PAGES;
+        let len = 4 * pages * PAGE as usize;
+        // SAFETY: reserve anonymous address space and touch only ten pages.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let mut ranges = Vec::new();
+        for i in 0..4 {
+            let start = p as u64 + (i * pages) as u64 * PAGE;
+            for j in 0..=i {
+                // SAFETY: each range has at least four writable pages.
+                unsafe { *((start + j as u64 * PAGE) as *mut u8) = 1 };
+            }
+            let u = usage(SM_PRIVATE, 1, i as u64 + 1, i as u64 + 1);
+            ranges.push(vma(start, pages as u64, 3, false, "", u));
+        }
+        let parallel = mapping_stats(&ranges);
+        let serial = scan_stats(&ranges);
+        // SAFETY: all workers have returned and the reservation is still live.
+        unsafe { libc::munmap(p, len) };
+        assert_eq!(parallel, serial);
+    }
+
     /// This process's own smaps: every mapping parses, and an anonymous
     /// mapping's Rss grows as its pages are touched.
     #[test]
@@ -725,7 +768,7 @@ mod tests {
             vma(end - 2 * PAGE, 2, 3, false, "", usage(SM_PRIVATE, 1, 1, 0)),
         ];
         let batch = mapping_stats(&pair);
-        assert_eq!(split_stats(&pair, 1), batch);
+        assert_eq!(split_stats(&pair, 1, 1), batch);
         for (v, actual) in pair.iter().zip(batch) {
             assert_eq!(actual, mapping_stats(std::slice::from_ref(v))[0]);
         }

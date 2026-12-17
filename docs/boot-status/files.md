@@ -252,16 +252,17 @@ standalone pairs measured median process CPU of 9.92 vs 10.07 ms for
 smaps (9 faster) and 9.68 vs 9.82 ms for smaps_rollup (10 faster).
 Each process ran a warm-up and five measured reads per report.
 
-Large reports split the scan near the halfway point by page count,
-at a mapping boundary with at least 4,096 candidate pages on each
-side. One scoped worker scans the second slice while the caller scans
-the first. The caller joins it before returning results in mapping order.
-If thread creation fails, the caller scans both slices serially.
+Large reports split at the mapping boundary nearest half the candidate
+pages. Each side needs at least 4,096 pages. Each half can split once
+more with 8,192 pages on both sides. The caller joins all workers before
+returning results in mapping order. A failed spawn scans its slice serially.
 
-In three alternating diagnostic pairs against 47509c649, median
-SystemServer time checking referenced pages fell from 21.02 to
-11.86 ms. Full `smaps` generation fell from 32.35 to 22.81 ms.
-These are elapsed times inside open, excluding the subsequent reads.
+In three alternating diagnostic pairs against 2ffe4fee4, SystemServer's
+page scan took 7.21 vs 11.19 ms and full `smaps` generation took 17.42 vs
+21.18 ms. In eight alternating standalone pairs with 32 sparse mappings
+of 2,047 pages each, a full read fell from 12.12 to 6.91 ms. Host CPU
+per guest rose from 370 to 377 ms including startup and seven reads
+each of `smaps` and `smaps_rollup`. Guest thread clocks omit host workers.
 
 ### Mapped file identity
 
