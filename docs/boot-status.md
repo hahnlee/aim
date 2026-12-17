@@ -9,12 +9,12 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.648 s** from guest-init (1.633–1.673 s). Zygote started at 503 ms.
-Guest-init CPU through 3.45 s was 1.626 s, excluding children.
-Reusing the opened descriptor's stat for fs-verity admission reduced
-median DATA file open/close time from 20.57 to 20.39 µs in eight
-alternating pairs (seven faster). Boot time did not improve over the
-previous 1.643 s median.
+**1.661 s** from guest-init (1.617–1.688 s). Zygote started at 497 ms.
+Guest-init CPU through 3.45 s was 1.639 s, excluding children.
+Recognizing unmarked regular files on the immutable volume shortened
+descriptor adoption in each of Zygote's three idmap2 children from
+about 0.8 to 0.2 ms in instrumented runs. The previous six-run boot
+median was 1.648 s. Overall boot time did not improve.
 The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).

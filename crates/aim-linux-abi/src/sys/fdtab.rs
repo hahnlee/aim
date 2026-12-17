@@ -1344,6 +1344,18 @@ pub fn on_dup(old: i32, new: i32) {
 /// Recognize an fd that arrived from elsewhere (exec, `SCM_RIGHTS`,
 /// binder): a socket or a memfd gets its Linux state.
 pub fn adopt(fd: i32) {
+    // Linked, unmarked regular files on the immutable image cannot be
+    // runtime scratch carriers (proc memory, controls), marked files
+    // (memfd, ashmem, BPF), sockets, pipes or character devices.
+    if let Ok(st) = super::attrs::host_stat(super::attrs::Host::Fd(fd))
+        && st.st_mode & libc::S_IFMT == libc::S_IFREG
+        && st.st_nlink != 0
+        && st.st_flags == 0
+        && crate::vfs::on_read_only_root(st.st_dev)
+    {
+        super::kmsg::adopt(fd);
+        return;
+    }
     if super::fuse_device::adopt(fd) {
         return;
     }
