@@ -1350,21 +1350,19 @@ pub fn adopt(fd: i32) {
     if super::fuse_client::adopt(fd) == Ok(true) {
         return;
     }
-    if super::binder::file_class(fd) == Ok(aim_binder_host::proxy_file::CLASS) {
-        insert(fd, Kind::ProxyFile);
-        return;
-    }
-    if super::binder::file_class(fd) == Ok(aim_binder_host::path_file::CLASS) {
-        if let Err(error) = install_path(fd) {
-            on_close(fd);
-            unsafe {
-                libc::close(fd);
+    match super::binder::file_class(fd) {
+        Ok(aim_binder_host::proxy_file::CLASS) => insert(fd, Kind::ProxyFile),
+        Ok(aim_binder_host::path_file::CLASS) => {
+            if let Err(error) = install_path(fd) {
+                on_close(fd);
+                unsafe {
+                    libc::close(fd);
+                }
+                eprintln!("path descriptor adoption failed: errno={error}");
             }
-            eprintln!("path descriptor adoption failed: errno={error}");
         }
-        return;
+        _ => adopt_untyped(fd),
     }
-    adopt_untyped(fd);
 }
 
 pub(super) fn adopt_received(fd: i32) -> Result<(), i32> {
@@ -1513,11 +1511,12 @@ pub fn adopt_plain() {
         slot.store(0, Ordering::Relaxed);
         super::attrs::forget_write_mode(fd as i32);
     }
-    for fd in open_fds()
-        .into_iter()
-        .filter(|&fd| get(fd).is_none() && !is_hidden(fd))
-    {
-        adopt(fd);
+    // Host services may hold unpublished slots outside the hidden range.
+    // Only the guest table participates in exec, including CLOEXEC cleanup.
+    for fd in super::fd_visibility::visible() {
+        if get(fd).is_none() {
+            adopt(fd);
+        }
     }
 }
 
@@ -2514,6 +2513,26 @@ mod tests {
         );
         assert_eq!(unsafe { libc::munmap(buffer, 2 * page) }, 0);
         assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn exec_adopts_only_published_descriptors() {
+        if isolated_kernel_test("sys::fdtab::tests::exec_adopts_only_published_descriptors") {
+            return;
+        }
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (_guard, _) = crate::vfs::test_view();
+        let host = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/urandom")
+            .unwrap();
+        let guest = host.try_clone().unwrap().into_raw_fd();
+        publish_guest(guest).unwrap();
+        assert!(!visible(host.as_raw_fd()));
+        adopt_plain();
+        assert!(matches!(get(guest), Some(Kind::Random)));
+        assert!(get(host.as_raw_fd()).is_none());
+        assert_eq!(super::super::fs::close([guest as u64, 0, 0, 0, 0, 0]), 0);
     }
 
     #[test]
