@@ -145,6 +145,17 @@ transactions in the interval. Of those, 61 idmap verifications took
 times overlap the ioctls. The main thread also made 104 clones and
 spent 37–40 ms in 74 private futex waits just after thread creation.
 
+Hash map iteration skips ranges that have never held a key. In two
+diagnostic pairs after warm-up, the 14 BPF_MAP_GET_NEXT_KEY calls on
+the main thread took 1.48 and 16.15 ms before, 0.047 and 0.048 ms after.
+Each run returned three keys and eleven ENOENTs. Six uninstrumented
+alternating pairs on the same disposable DATA file measured 253 vs
+251 ms from PMS to AMS (five pairs faster), and 1.637 vs 1.627 s to
+boot completion (four faster). Guest-init CPU at 1.6 s was 589 vs
+591 ms, rising to 1.640 vs 1.652 s at the 3.45 s sampling cutoff.
+One [GMS unstable fault](https://github.com/hahnlee/aim/issues/3258)
+followed completion on the new build.
+
 #### Native thread policy inheritance
 
 On 2026-12-18 six alternating pairs used clones of one stopped DATA seed

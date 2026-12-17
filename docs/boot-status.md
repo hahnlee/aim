@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-In six alternating pairs after warm-up on one disposable DATA file,
-guest-init skipped redundant inode lookups and unchanged owner/mode
-writes. Cumulative pre-Zygote `mkdir` time fell in all six pairs
-(medians 27.4 to 23.8 ms). Zygote started at 497 vs 499 ms.
+After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.645 s** from guest-init (1.629–1.652 s), vs 1.643 s before.
-Three pairs finished sooner. Guest-init CPU through 3.45 s was
-1.618 s, excluding children.
+**1.648 s** from guest-init (1.636–1.664 s). Zygote started at 500 ms.
+Guest-init CPU through 3.45 s was 1.608 s, excluding children.
+[BPF hash map iteration](boot-status/timeline.md#from-package-readiness-to-activitymanager-readiness)
+skips untouched ranges. In a separate six-pair comparison, the median
+from package readiness to ActivityManager readiness fell from 253 to 251 ms.
 The app run logged [aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
 and detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped

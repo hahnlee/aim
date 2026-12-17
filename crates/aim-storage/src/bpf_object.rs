@@ -54,7 +54,9 @@ pub struct Header {
     pub data_len: u64,
     /// The spin lock: its holder ([`Holder`]), or 0.
     pub lock: AtomicU64,
-    pub _pad: [u8; 48],
+    pub _pad: [u8; 40],
+    /// One bit per range of hash slots. Zero-filled older headers scan all ranges.
+    pub untouched: AtomicU64,
 }
 const _: () = assert!(std::mem::size_of::<Header>() == HEADER);
 
@@ -316,6 +318,10 @@ impl Map {
             Ok(i) => Ok(i),
             Err(_) if flags == BPF_EXIST => Err(NoSlot::Missing),
             Err(Some(i)) if count.load(Ordering::Relaxed) < self.params.max_entries => {
+                // Clear before publishing the slot. An interrupted insertion
+                // or a deletion can only leave an extra range to search.
+                let bit = 1u64 << (i / self.range_len());
+                self.h().untouched.fetch_and(!bit, Ordering::Relaxed);
                 let s = self.slot(i);
                 // SAFETY: a free slot of the mapping, and a key of its size.
                 unsafe {
@@ -377,6 +383,41 @@ impl Map {
         Some(unsafe { std::slice::from_raw_parts(v, self.value_len()) }.to_vec())
     }
 
+    fn range_len(&self) -> usize {
+        (self.params.max_entries as usize).div_ceil(64)
+    }
+
+    /// Under the map lock, visit used slots in physical order from `from`.
+    fn hash_keys_from(&self, from: usize) -> impl Iterator<Item = Vec<u8>> + '_ {
+        assert!(hashed(self.params.ty));
+        let n = self.params.max_entries as usize;
+        let width = self.range_len().max(1);
+        let untouched = self.h().untouched.load(Ordering::Relaxed);
+        (from / width..n.div_ceil(width))
+            .filter(move |&r| untouched & (1 << r) == 0)
+            .flat_map(move |r| from.max(r * width)..n.min((r + 1) * width))
+            .filter_map(|i| {
+                let slot = self.slot(i);
+                // SAFETY: slot i and its key belong to the hash mapping.
+                unsafe {
+                    (slot.cast::<u32>().read() == SLOT_USED).then(|| {
+                        std::slice::from_raw_parts(slot.add(8), self.params.key_size as usize)
+                            .to_vec()
+                    })
+                }
+            })
+    }
+
+    /// A missing or null key restarts iteration at the first used slot.
+    pub fn next_hash_key(&self, key: Option<&[u8]>) -> Option<Vec<u8>> {
+        if !hashed(self.params.ty) {
+            return None;
+        }
+        let _g = self.lock();
+        let from = key.and_then(|k| self.probe(k).ok()).map_or(0, |i| i + 1);
+        self.hash_keys_from(from).next()
+    }
+
     /// A snapshot of the keys visited by BPF_MAP_GET_NEXT_KEY. Values can
     /// change or disappear before a subsequent lookup.
     pub fn keys(&self) -> io::Result<Vec<Vec<u8>>> {
@@ -390,18 +431,7 @@ impl Map {
         if !hashed(h.ty) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        Ok((0..h.max_entries as usize)
-            .filter_map(|i| {
-                let slot = self.slot(i);
-                // SAFETY: slot i and its key belong to the mapping; the
-                // lock excludes updates and deletion while copying keys.
-                unsafe {
-                    (slot.cast::<u32>().read() == SLOT_USED).then(|| {
-                        std::slice::from_raw_parts(slot.add(8), h.key_size as usize).to_vec()
-                    })
-                }
-            })
-            .collect())
+        Ok(self.hash_keys_from(0).collect())
     }
 }
 
@@ -671,6 +701,40 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(dir.join(OBJECTS)).unwrap().count(), 1);
         path
+    }
+
+    #[test]
+    fn sparse_iteration_across_mappings_tracks_insertions_and_deletions() {
+        let dir = std::env::temp_dir().join(format!("aim-bpf-sparse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir, 4095);
+        let objects = objects_beside(&dir.join("bpf"));
+        let writer = Mapped::open(&path, &objects).unwrap();
+        let reader = Mapped::open(&path, &objects).unwrap();
+        let map = writer.map();
+        map.h().untouched.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(reader.map().next_hash_key(None), None);
+        let mut slots = Vec::new();
+        for k in 0..128u32 {
+            let key = k.to_ne_bytes();
+            let _g = map.lock();
+            slots.push((map.claim(&key, 0).unwrap(), key.to_vec()));
+        }
+        slots.sort();
+        let expected: Vec<_> = slots.iter().map(|(_, k)| k.clone()).collect();
+        assert_eq!(reader.map().keys().unwrap(), expected);
+        let mut key = None;
+        for k in &expected {
+            key = reader.map().next_hash_key(key.as_deref());
+            assert_eq!(key.as_ref(), Some(k));
+        }
+        assert_eq!(reader.map().next_hash_key(key.as_deref()), None);
+        for (i, _) in slots {
+            let _g = map.lock();
+            map.remove(i);
+        }
+        assert_eq!(reader.map().next_hash_key(None), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
