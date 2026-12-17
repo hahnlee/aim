@@ -226,14 +226,15 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         };
     }
     let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
-    let r = if flags & O_CREAT != 0 {
-        vfs::resolve_checked_new(dirfd, path, follow, |directory, known| {
-            attrs::search(directory, id, attrs::FS, known)
-        })
-    } else {
-        resolve_as(dirfd, path, follow, id, attrs::FS)
+    let search = |directory: &str, known: Option<&libc::stat>| {
+        attrs::search(directory, id, attrs::FS, known)
     };
-    let r = match r {
+    let r = if flags & O_CREAT != 0 {
+        vfs::resolve_checked_new(dirfd, path, follow, search).map(|r| (r, None))
+    } else {
+        vfs::resolve_for_stat(dirfd, path, follow, search)
+    };
+    let (r, walked) = match r {
         Ok(r) => r,
         Err(e) => return -(e as i64),
     };
@@ -384,25 +385,46 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // neither creates nor truncates goes without it while no creation is in
     // progress there, and again under it if one began meanwhile.
     if attrs::recording() && !r.read_only() {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let found = unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } == 0;
-        // Do not hold a directory lock across a blocking FIFO/device open.
-        if found && stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return openat_host(&r, flags, mode, id);
+        // A directory needs no creation lock. Recheck the walk's hint
+        // before using the fresh directory stat for access checks.
+        if walked.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+            && let Ok(dir) = attrs::host_stat(attrs_host(&r))
+            && dir.st_mode & libc::S_IFMT == libc::S_IFDIR
+        {
+            return openat_host(&r, flags, mode, id, Some(&dir));
         }
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let parent = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()))
             .parent()
             .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
-        let Some(parent) = parent else {
-            return -(EINVAL as i64);
+        let parent = parent.ok_or(EINVAL as i64).and_then(|parent| {
+            if unsafe { libc::stat(parent.as_ptr(), &mut stat) } < 0 {
+                Err(errno::last() as i64)
+            } else {
+                Ok(parent)
+            }
+        });
+        // Sample the directory before the target so the same lstat can
+        // classify the file and supply its mode inside the quiet interval.
+        let quiet = if parent.is_ok() && flags & (O_CREAT | O_TRUNC) == 0 {
+            attrs::Quiet::of(&stat)
+        } else {
+            None
         };
-        if unsafe { libc::stat(parent.as_ptr(), &mut stat) } < 0 {
-            return -(errno::last() as i64);
-        }
-        if flags & (O_CREAT | O_TRUNC) == 0
-            && let Some(quiet) = attrs::Quiet::of(&stat)
+        let target = attrs::host_stat(attrs_host(&r)).ok();
+        // Do not hold a directory lock across a blocking FIFO/device open.
+        if target
+            .as_ref()
+            .is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG)
         {
-            let fd = openat_host(&r, flags, mode, id);
+            return openat_host(&r, flags, mode, id, None);
+        }
+        let parent = match parent {
+            Ok(parent) => parent,
+            Err(error) => return -error,
+        };
+        if let Some(quiet) = quiet {
+            let fd = openat_host(&r, flags, mode, id, target.as_ref());
             if quiet.kept() {
                 return fd;
             }
@@ -412,7 +434,7 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                 unsafe { libc::close(fd as i32) };
             }
         }
-        let open = || Ok(openat_host(&r, flags, mode, id));
+        let open = || Ok(openat_host(&r, flags, mode, id, None));
         let parent = attrs::Host::Path(&parent);
         return if flags & O_CREAT != 0 {
             attrs::with_creation_lock(parent, &stat, open)
@@ -421,10 +443,16 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         }
         .unwrap_or_else(|error| -(error as i64));
     }
-    openat_host(&r, flags, mode, id)
+    openat_host(&r, flags, mode, id, None)
 }
 
-fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Identity) -> i64 {
+fn openat_host(
+    r: &vfs::Resolved,
+    flags: u64,
+    mode: u64,
+    id: &super::cred::Identity,
+    permission_stat: Option<&libc::stat>,
+) -> i64 {
     let hflags = open_flags_to_host(flags);
     let pts = super::tty::pts_index(&r.guest);
     if flags & (O_CREAT | O_TRUNC) != 0 || flags & O_ACCMODE != 0 {
@@ -438,7 +466,7 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     // On a writable mount the permission check looks up the target after
     // taking the creation lock. Only a missing target needs parent access.
     let (creating, path_stat) = if attrs::recording() {
-        match open_permissions(r, flags, id, image_stat.as_ref()) {
+        match open_permissions(r, flags, id, image_stat.as_ref().or(permission_stat)) {
             Ok(stat) => (false, Some(stat)),
             Err(errno::ENOENT) if flags & O_CREAT != 0 => (true, None),
             Err(error) => return -(error as i64),
@@ -679,10 +707,10 @@ fn open_permissions(
     r: &vfs::Resolved,
     flags: u64,
     id: &super::cred::Identity,
-    image_stat: Option<&libc::stat>,
+    known: Option<&libc::stat>,
 ) -> Result<libc::stat, errno::Errno> {
     // Guest attributes apply to a copy. Translation uses the host identity.
-    let stat = match image_stat {
+    let stat = match known {
         Some(stat) => *stat,
         None => attrs::host_stat(attrs_host(r))?,
     };
