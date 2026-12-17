@@ -382,7 +382,8 @@ CPU through 3.45 s fell from 1396 to 1368 ms, excluding child processes.
 Guest-init's kqueue watcher flags SIGCHLD before waking the boot loop.
 The loop checks restart deadlines on every step, but scans child PIDs
 only on notification or at the 100 ms safety poll. The synchronous
-linkerconfig wait still polls every millisecond and preserves all
+linkerconfig wait uses bounded kqueue waits, falls back to polling if
+registration fails, and preserves all
 [other exits in the same batch](https://github.com/hahnlee/aim/issues/3206).
 A separate trial with a 10 ms interruptible helper wait and a wake
 channel measured 2.341 s vs 2.281 s across eight alternating pairs.

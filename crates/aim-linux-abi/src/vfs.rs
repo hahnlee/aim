@@ -1138,7 +1138,7 @@ struct Table {
     mounts: Vec<Mount>,
     visible: OnceLock<Vec<bool>>,
     has_fuse: OnceLock<bool>,
-    by_top: OnceLock<HashMap<String, Vec<usize>>>,
+    by_prefix: OnceLock<[Vec<usize>; 64]>,
     generation: u64,
 }
 impl MountTable {
@@ -1147,7 +1147,7 @@ impl MountTable {
             mounts,
             visible: OnceLock::new(),
             has_fuse: OnceLock::new(),
-            by_top: OnceLock::new(),
+            by_prefix: OnceLock::new(),
             generation: 0,
         }))
     }
@@ -1164,7 +1164,7 @@ impl Table {
     fn changed(&mut self) {
         self.visible = OnceLock::new();
         self.has_fuse = OnceLock::new();
-        self.by_top = OnceLock::new();
+        self.by_prefix = OnceLock::new();
         self.generation += 1;
     }
 }
@@ -2132,32 +2132,32 @@ fn hidden(mounts: &[Mount], m: &Mount) -> bool {
 /// the deepest one not hidden. `mounts` is ordered longest mount point
 /// first, the latest first among equal ones.
 fn holder<'a, 'p>(mounts: &'a MountsRead<'_>, guest: &'p str) -> Option<(&'a Mount, &'p str)> {
-    // Most mounts are unrelated to a given walk. Group by the first
-    // component, preserving the table's precedence within each group.
-    fn top(path: &str) -> &str {
-        path.strip_prefix('/')
-            .unwrap_or(path)
-            .split('/')
-            .next()
-            .unwrap()
+    // Index the first two bytes of the top component. Collisions keep
+    // mount precedence and below() still checks the full path boundary.
+    fn bucket(path: &str) -> usize {
+        let bytes = path.strip_prefix('/').unwrap_or(path).as_bytes();
+        let first = bytes.first().copied().unwrap_or(0);
+        let second = bytes.get(1).copied().filter(|&b| b != b'/').unwrap_or(0);
+        usize::from(first.wrapping_mul(31).wrapping_add(second) % 64)
     }
-    let groups = mounts.0.by_top.get_or_init(|| {
-        let mut groups = HashMap::<String, Vec<usize>>::new();
+    let groups = mounts.0.by_prefix.get_or_init(|| {
+        let mut groups = std::array::from_fn(|_| Vec::new());
         for (index, mount) in mounts.iter().enumerate() {
             if mounts.visible(index) {
-                groups
-                    .entry(top(&mount.guest).to_owned())
-                    .or_default()
-                    .push(index);
+                groups[bucket(&mount.guest)].push(index);
             }
         }
         groups
     });
-    let component = top(guest);
-    if matches!(component, "data" | "metadata" | "cache") && data_pending() {
+    let path = guest.strip_prefix('/').unwrap_or(guest);
+    if ["data", "metadata", "cache"]
+        .iter()
+        .any(|dir| below(dir, path).is_some())
+        && data_pending()
+    {
         return None;
     }
-    groups.get(component)?.iter().find_map(|&index| {
+    groups[bucket(guest)].iter().find_map(|&index| {
         let mount = &mounts[index];
         Some((mount, below(&mount.guest, guest)?))
     })
