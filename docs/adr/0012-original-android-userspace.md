@@ -670,15 +670,20 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   over Binder as PID 1, waits for its reply while servicing properties,
   and preserves recovery on encryption failure. The original vdc remains
   available for other callers and simulated or filtered boots.
+  The derived `otapreopt.rc` uses a nonempty `ro.boot.slot_suffix`
+  trigger for the original A/B artifact mover, matching its first check.
+  AIM has no boot slots. Cache relabeling remains unconditional.
   After APEX configuration and system aconfig setup,
   the original mainline aconfigd initializes flags in `/metadata/aconfig`
   while `derive_sdk` reads extension versions from immutable APEXes
-  and vold prepares user 0 under `/data` (#529, #3231). Init waits for
-  mainline initialization before starting its socket service and for
-  all three operations before restorecon and DE readiness. AIM uses
+  and vold prepares user 0 under `/data` (#529, #3231). Once vold
+  returns, `derive_classpath` reads the flattened image and build
+  properties and writes to the already labeled `/data/system/environ`.
+  Init waits for mainline initialization before starting its socket
+  service and for all four operations before restorecon and DE readiness. AIM uses
   flattened APEXes and has no DE rollback snapshot to restore. Init
   starts the original BPF loader after DE readiness, alongside
-  classpath and ART preparation. The original
+  classpath export and ART preparation. The original
   load trigger waits for both BPF publication and the service to stop
   before netd and slot verification. The APEX service retains
   `reboot_on_failure`. Replacement netd

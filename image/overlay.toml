@@ -52,7 +52,12 @@ schema = 1
 [[replace]]
 path = "/system/etc/init/hw/init.rc"
 source = "target/aim/init-rc/init.rc"
-reason = "call IVold from native init for checkpoint and early boot commands and overlap mainline flag initialization and SDK extension derivation with user 0 storage and BPF loading with ART setup after DE readiness, joining each before its consumers (ADR 0012, #529, #3231, #3215)"
+reason = "call IVold from native init for checkpoint and early boot commands and overlap mainline flag initialization and SDK extension derivation with user 0 storage and classpath generation, and BPF loading with ART setup after DE readiness, joining each before its consumers (ADR 0012, #529, #3231, #3215)"
+
+[[replace]]
+path = "/system/etc/init/otapreopt.rc"
+source = "image/system/etc/init/otapreopt.rc"
+reason = "run the A/B artifact mover only with a boot slot suffix and keep unconditional dalvik-cache relabeling (ADR 0012)"
 
 [[add]]
 path = "/vendor/etc/init/hw/init.aim.rc"

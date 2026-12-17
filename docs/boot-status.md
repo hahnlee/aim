@@ -7,14 +7,13 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Native init calls the original vold directly for five operations.
-Six alternating pairs on the same image against the vdc fallback reduced
-median combined wait from 120 to 71 ms. Zygote started earlier in five
-pairs (741 vs 706 ms). Boot medians were 2.087 vs 2.040 s, faster in
-three pairs with a +1.5 ms median paired change. One native run recorded
-a [GMS unstable fault](https://github.com/hahnlee/aim/issues/3258).
-An earlier run hit the [DATA detach deadline](https://github.com/hahnlee/aim/issues/3210)
-and was excluded. Normal eject later succeeded.
+Four serial repeat boots on the default image reached SystemServer's
+`sys.boot_completed=1` in 1.993–2.086 s (median 2.050 s from guest-init).
+Zygote started at 698 ms. BPF publication and odsign verification passed.
+Init now derives the classpath during mainline flag initialization and
+only runs the OTA mover for a nonempty slot suffix. In four alternating
+pairs on image copies, the slot guard alone left boot time effectively
+flat (2.575 vs 2.579 s) as median BPF wait rose from 30 to 70 ms.
 
 Settings, Clock, Contacts, Files and Calendar rendered.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.

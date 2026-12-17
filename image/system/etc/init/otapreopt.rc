@@ -1,0 +1,7 @@
+# Only a slotted device can have artifacts to move for the active slot.
+on post-fs-data && property:ro.boot.slot_suffix=*
+    exec - root -- /system/bin/otapreopt_slot
+
+# Keep the original cache relabeling on every device.
+on post-fs-data
+    restorecon_recursive /data/dalvik-cache/arm /data/dalvik-cache/arm64 /data/dalvik-cache/riscv64 /data/dalvik-cache/x86 /data/dalvik-cache/x86_64

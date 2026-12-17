@@ -343,7 +343,8 @@ instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
 
 After system aconfig setup, [mainline flag initialization](https://github.com/hahnlee/aim/issues/529)
 now runs alongside [SDK derivation](https://github.com/hahnlee/aim/issues/3231)
-and `init_user0`. A separate path trace showed mainline flag storage
+and `init_user0`, followed by classpath generation before the flag wait.
+A separate path trace showed mainline flag storage
 under `/metadata/aconfig` and vold preparing user storage under `/data`.
 The mainline socket service still starts after the flag writer exits.
 

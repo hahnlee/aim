@@ -22,7 +22,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 5,
+        recipe: 6,
         action: Action::InitRc,
         boot: true,
     }
@@ -48,7 +48,10 @@ fn generate(original: &str) -> Result<String, String> {
     // Mainline flags live in /metadata/aconfig, SDK versions in the
     // flattened APEXes and user storage under /data. Join the flag
     // writer before its socket service, and all three before restorecon.
+    // Classpath generation reads immutable jars and build properties. Its
+    // output directory is already labeled. Keep load_exports after DE readiness.
     Ok(original
+        .replacen("    exec_start derive_classpath\n", "", 1)
         .replacen(
             "    exec - system system -- /system/bin/vdc checkpoint markBootAttempt\n",
             "    aim_vold markBootAttempt\n",
@@ -70,6 +73,7 @@ fn generate(original: &str) -> Result<String, String> {
                 "    start mainline_aconfigd_init\n",
                 "    start derive_sdk\n",
                 "    init_user0\n",
+                "    exec_start derive_classpath\n",
                 "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
             ),
             1,
@@ -94,7 +98,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let output = aim_paths::out().join("init-rc/init.rc");
     fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
-    log.line("init: overlap mainline flags and SDK derivation with user storage and BPF loading with ART");
+    log.line("init: overlap mainline flags and SDK derivation with user storage and classpath generation, BPF loading with ART");
     Ok(())
 }
 
@@ -113,13 +117,13 @@ mod tests {
             "    start mainline_aconfigd_init\n",
             "    start derive_sdk\n",
             "    init_user0\n",
+            "    exec_start derive_classpath\n",
             "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
             "    start mainline_aconfigd_socket_service\n",
             "    wait_for_prop init.svc.derive_sdk stopped\n",
             RESTORED,
             SNAPSHOT,
             "    start bpfloader\n",
-            "    exec_start derive_classpath\n",
             "    load_exports /data/system/environ/classpath\n",
             "    exec_start art_boot\n",
             "    start odsign\n",
@@ -142,6 +146,12 @@ mod tests {
         assert_eq!(
             calls,
             ["markBootAttempt", "prepareCheckpoint", "earlyBootEnded"]
+        );
+        assert_eq!(
+            generated
+                .matches("    exec_start derive_classpath\n")
+                .count(),
+            1
         );
         assert_eq!(generated.matches(SNAPSHOT).count(), 1);
         assert_eq!(generated.matches("    start bpfloader\n").count(), 1);
