@@ -294,6 +294,21 @@ fn keys_install_and_evict_through_the_ioctls() {
     std::fs::create_dir(&dir).unwrap();
     fscrypt::ensure_policy(&kernel, &policy, &dir).unwrap();
     fscrypt::ensure_policy(&kernel, &policy, &dir).unwrap();
+    // Correct directory metadata must not suppress policy verification.
+    use std::os::unix::fs::MetadataExt;
+    let st = std::fs::metadata(&dir).unwrap();
+    let mut other = policy.clone();
+    other.key_raw_ref[0] ^= 1;
+    let error = crate::storage::prepare_dir_with_policy(
+        &kernel,
+        &dir,
+        st.mode() & 0o7777,
+        st.uid(),
+        st.gid(),
+        Some(&other),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
     let full = scratch.0.join("full");
     std::fs::create_dir_all(full.join("x")).unwrap();
     assert!(fscrypt::ensure_policy(&kernel, &policy, &full).is_err());

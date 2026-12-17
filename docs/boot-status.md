@@ -9,11 +9,12 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.645 s** from guest-init (1.632–1.694 s). Zygote started at 500 ms.
-Guest-init CPU through 3.45 s was 1.625 s, excluding children.
-Absolute path searches reuse the read-only image root stat while the
-root is uncovered. Mount and permission checks still run per search.
-The preceding six-run median was 1.664 s. The ranges overlap.
+**1.643 s** from guest-init (1.627–1.680 s). Zygote started at 495 ms.
+Guest-init CPU through 3.45 s was 1.613 s, excluding children.
+Vold now checks directory ownership and mode before writing them and
+still verifies encryption policies. Median IVold.User0 wait fell from
+25.3 to 21.6 ms, with more time waiting for mainline flags. The first
+restart logged [aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281).
 The app run detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
