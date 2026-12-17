@@ -547,11 +547,17 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     } else {
         // Only the immutable image can supply the opened inode's stat from
         // the walk. Writable mounts must inspect the actual descriptor.
-        let admission = match &image_stat {
-            Some(stat) => super::regular_file::adopt_stat(fd, flags, stat),
-            None => super::regular_file::adopt(fd, flags),
+        let opened = match image_stat {
+            Some(stat) => stat,
+            None => match attrs::host_stat(attrs::Host::Fd(fd)) {
+                Ok(stat) => stat,
+                Err(error) => {
+                    unsafe { libc::close(fd) };
+                    return -(error as i64);
+                }
+            },
         };
-        let description = match admission {
+        let description = match super::regular_file::adopt_stat(fd, flags, &opened) {
             Ok(description) => description,
             Err(error) => {
                 unsafe {
@@ -627,7 +633,9 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         if let Some(description) = description {
             fdtab::insert(fd, Kind::Regular(description));
         }
-        crate::xrt::on_open_known(fd, &r.host, &r.guest, hflags, image_stat.as_ref());
+        // Truncation above changes the size used for the translation key.
+        let known = (flags & O_TRUNC == 0).then_some(&opened);
+        crate::xrt::on_open_known(fd, &r.host, &r.guest, hflags, known);
     }
     if matches!(r.guest.as_str(), "/dev/random" | "/dev/urandom") {
         super::random::adopt(fd);
