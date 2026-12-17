@@ -7,10 +7,11 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs against fbd5e4a20 reached SystemServer's
-`sys.boot_completed=1` at a median 1.869 vs 1.892 s from guest-init
-(two faster). [Service registration](boot-status/files.md#kernel-directory-search)
-took less time in separate Binder traces.
+Six repeat boots of f77464bc2 followed by six of the new image reached
+SystemServer's `sys.boot_completed=1` at a median 1.838 vs 1.821 s
+from guest-init. Overlapping [media setup](adr/0012-original-android-userspace.md)
+with mainline flag initialization reduced the remaining flag wait from
+20.8 to 7.0 ms and DATA mount completion to Zygote start from 336 to 323 ms.
 BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 

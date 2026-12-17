@@ -675,12 +675,15 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   AIM has no boot slots. Cache relabeling remains unconditional.
   After APEX configuration and system aconfig setup,
   the original mainline aconfigd initializes flags in `/metadata/aconfig`
-  while `derive_sdk` reads extension versions from immutable APEXes
-  and vold prepares user 0 under `/data` (#529, #3231). Once vold
+  while `derive_sdk` reads extension versions from immutable APEXes.
+  Init relabels `/data/media` and waits for the original casefold
+  request during flag initialization. The earlier data mirrors do not
+  bind that directory. Only then does vold prepare user 0 under
+  `/data` (#529, #3231). Once vold
   returns, `derive_classpath` reads the flattened image and build
   properties and writes to the already labeled `/data/system/environ`.
   Init waits for mainline initialization before starting its socket
-  service and for all four operations before restorecon and DE readiness. AIM uses
+  service and for all four operations before recursive restorecon and DE readiness. AIM uses
   flattened APEXes and has no DE rollback snapshot to restore. Init
   starts the original BPF loader once KeyMint has received module info
   and full APEX configuration has installed the override. The pinned

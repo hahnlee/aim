@@ -23,7 +23,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 7,
+        recipe: 8,
         action: Action::InitRc,
         boot: true,
     }
@@ -46,12 +46,22 @@ fn generate(original: &str) -> Result<String, String> {
             .ok_or("missing snapshot command")?
         + SNAPSHOT.len();
     let block = &original[start..end];
+    // The mirrors do not bind /data/media. Keep the original relabel and
+    // casefold request together, before vold can create user media directories.
+    let start = original
+        .find("    # Set the casefold flag")
+        .ok_or("missing media setup")?;
+    let end = original[start..]
+        .find("\n\n")
+        .ok_or("missing end of media setup")?;
+    let media = &original[start..start + end + 2];
     // Mainline flags live in /metadata/aconfig, SDK versions in the
     // flattened APEXes and user storage under /data. Join the flag
     // writer before its socket service, and all three before restorecon.
     // Classpath generation reads immutable jars and build properties. Its
     // output directory is already labeled. Keep load_exports after DE readiness.
     Ok(original
+        .replacen(media, "", 1)
         .replacen("    exec_start derive_classpath\n", "", 1)
         .replacen(
             "    exec - system system -- /system/bin/vdc checkpoint markBootAttempt\n",
@@ -70,13 +80,15 @@ fn generate(original: &str) -> Result<String, String> {
         )
         .replacen(
             "    exec_start mainline_aconfigd_init\n",
-            concat!(
+            &[
                 "    start mainline_aconfigd_init\n",
                 "    start derive_sdk\n",
+                media,
                 "    init_user0\n",
                 "    exec_start derive_classpath\n",
                 "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
-            ),
+            ]
+            .concat(),
             1,
         )
         .replacen(
@@ -98,7 +110,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let output = aim_paths::out().join("init-rc/init.rc");
     fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
-    log.line("init: overlap mainline flags and SDK derivation with user storage and classpath generation, BPF loading with post-APEX setup");
+    log.line("init: overlap mainline flags and SDK derivation with media setup, user storage and classpath generation, BPF loading with post-APEX setup");
     Ok(())
 }
 
@@ -118,6 +130,8 @@ mod tests {
             "    exec_start system_aconfigd_mainline_init\n",
             "    start mainline_aconfigd_init\n",
             "    start derive_sdk\n",
+            "    restorecon /data/media\n",
+            "    exec - media_rw media_rw -- /system/bin/chattr +F /data/media\n",
             "    init_user0\n",
             "    exec_start derive_classpath\n",
             "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
@@ -154,6 +168,7 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(generated.matches("chattr +F /data/media").count(), 1);
         assert_eq!(generated.matches(SNAPSHOT).count(), 1);
         assert_eq!(generated.matches("    start bpfloader\n").count(), 1);
         assert_eq!(generated.matches("    init_user0\n").count(), 1);
