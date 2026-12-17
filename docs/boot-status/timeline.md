@@ -42,6 +42,13 @@ one 2,455 ms candidate. DATA attachment also fell from 285 to 266 ms.
 An initial fresh image missed the 9 s check. A second reached completion
 at 3.967 s. Neither fresh boot nor warm-ups enter the repeat series.
 
+Four alternating pairs against 96c3c3f15 used clones of one stopped DATA
+image, with each build cleaning its own previous runtime. Reducing shards
+for admission, offset and enable locks cut median lease files from 1,071
+to 559.5. Sampled sweep CPU fell from 187 to 174 ms. Boot and guest-init
+CPU improved in three pairs each. The 3 ms difference in boot medians
+is too small to establish a speedup.
+
 ## Data image attachment
 
 [DATA startup](../storage.md) waits for diskutil to attach the device
@@ -415,7 +422,8 @@ truncation and allocation. Read-only `O_TRUNC` takes a temporary lease.
 The fs-verity store reuses the type check's stat on the same borrowed
 descriptor to identify the inode. Writer admission rechecks identity.
 
-Locks use absolute byte ranges across 256 shards. Only a transferable
+Locks use absolute byte ranges across 256 shards for writers and denials
+and 16 for admission, offset and enable operations. Only a transferable
 writer seeks to its slot so the receiver can validate it. Darwin opens
 each private lock file write-only for an exclusive lock and read-only
 for a shared lock. Guest file access is unchanged. Against bcc16e672,
