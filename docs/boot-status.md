@@ -26,6 +26,10 @@ a control mapping per request. Private expedited [memory barriers](boot-status/p
 can synchronize with peers waiting in kevent on host-only buffers.
 Proc maps and smaps write headers into the [report buffer](boot-status/performance.md#mapping-reports).
 
+Native reboot re-execs guest-init with the same PID. Its namespace
+watcher now releases the old table on exec or exit. A guest Linux init
+keeps its namespace across ordinary exec.
+
 Guest-init reads APEX metadata and Mac settings before joining host
 discovery. In 32 alternating boots against b0802f763, preparation fell
 from 82.68 to 80.60 ms fresh and 95.07 to 92.46 ms on restart (15/16

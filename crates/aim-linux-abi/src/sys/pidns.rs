@@ -209,9 +209,8 @@ fn report_ready() -> io::Result<()> {
     ready.write_all(&[1])
 }
 
-/// A kqueue with `init`'s exit registered, once `init` is known to run.
-/// NOTE_EXIT survives exec and PID reuse.
-fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
+/// Register before signalling readiness, while the PID still names init.
+fn init_queue(init: ProcessIdentity, events: u32) -> io::Result<OwnedFd> {
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         return Err(io::Error::last_os_error());
@@ -221,7 +220,7 @@ fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
     event.ident = init.host_pid as usize;
     event.filter = libc::EVFILT_PROC;
     event.flags = libc::EV_ADD | libc::EV_ONESHOT;
-    event.fflags = libc::NOTE_EXIT;
+    event.fflags = events;
     if unsafe {
         libc::kevent(
             kq.as_raw_fd(),
@@ -241,7 +240,7 @@ fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
     Ok(kq)
 }
 
-fn wait_exit(kq: &OwnedFd) -> io::Result<()> {
+fn wait_init_event(kq: &OwnedFd) -> io::Result<()> {
     let mut event: libc::kevent = unsafe { std::mem::zeroed() };
     loop {
         match unsafe {
@@ -294,7 +293,9 @@ fn watch_existing_table(
     init: ProcessIdentity,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let kq = exit_queue(init)?;
+    // Native guest-init re-execs itself on reboot. The replacement keeps
+    // its PID and waits for this watcher before sweeping the old table.
+    let kq = init_queue(init, libc::NOTE_EXIT | libc::NOTE_EXEC)?;
     // Retain the directory: teardown walks this one, wherever it is by then.
     let directory = std::fs::File::open(dir)?;
     let _holder = hold_watcher_lock(
@@ -306,7 +307,7 @@ fn watch_existing_table(
             .open(dir.join(WATCHER)),
     )?;
     ready()?;
-    let result = wait_exit(&kq);
+    let result = wait_init_event(&kq);
     kill_members(&directory, init.host_pid)?;
     result
 }
@@ -318,7 +319,8 @@ fn watch_table<T>(
 ) -> io::Result<()> {
     // Register before creating the table: even death during startup leaves
     // either no table or a watcher.
-    let kq = exit_queue(init)?;
+    // A Linux init can exec a new program within the same namespace.
+    let kq = init_queue(init, libc::NOTE_EXIT)?;
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(dir)?;
     // Retain the directory so its inode cannot be recycled under this watcher.
@@ -332,7 +334,7 @@ fn watch_table<T>(
     )
     .and_then(|_holder| {
         let _owner = ready()?;
-        wait_exit(&kq)
+        wait_init_event(&kq)
     });
     kill_members(&directory, init.host_pid)?;
     // Normal exit may already have removed it.

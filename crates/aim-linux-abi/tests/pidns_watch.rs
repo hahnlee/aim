@@ -73,3 +73,39 @@ fn a_killed_init_takes_its_namespace_along() {
     assert!(table.exists(), "the table is the next boot's to sweep");
     assert_eq!(std::fs::read(&log).unwrap(), b"");
 }
+
+#[test]
+fn native_reboot_releases_watcher_before_replacement_init_exits() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut init = Sleeper(
+        Command::new("/bin/sh")
+            .args(["-c", "read gate && exec /bin/sleep 60"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut member = sleeper();
+    let identity = ProcessIdentity::running(init.0.id() as i32).unwrap();
+    let dir = Dir(std::env::temp_dir().join(format!("aim-pidns-reboot-{}", init.0.id())));
+    let table = dir.0.join("by-pid");
+    std::fs::create_dir_all(&table).unwrap();
+    for process in [&init, &member] {
+        std::fs::write(table.join(process.0.id().to_string()), "member").unwrap();
+    }
+    aim_guest_init::boot::watch_namespace(
+        Path::new(env!("CARGO_BIN_EXE_linux-run")),
+        &table,
+        identity,
+        &dir.0.join("pidns-watch.log"),
+    )
+    .unwrap();
+    writeln!(init.0.stdin.take().unwrap(), "reboot").unwrap();
+    wait_until("old member survived native reboot", || {
+        member.0.try_wait().unwrap().is_some()
+    });
+    assert_eq!(member.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(init.0.try_wait().unwrap().is_none());
+    aim_storage::process_namespace::wait_for_watcher(&table).unwrap();
+    assert!(identity.is_live());
+}
