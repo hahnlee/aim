@@ -6,13 +6,12 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-Fresh DATA placement reads each existing destination directory's
-fscrypt policy once and generates a separate nonce per inherited inode.
-Across five alternating headless pairs on the same template, median
-time from the IVold.User0 reply to init resuming fell from 31.90 to
-21.37 ms, faster in all five pairs. Median guest-init to
-`sys.boot_completed=1` was 1.872 s (previously 1.868 s), with one
-2.444 s run. All ten boots verified odsign.
+Guest attribute writes reuse the just-read inode identity before locking
+and recheck it after acquisition. Five alternating headless pairs on
+fresh DATA showed no clear timing change. Median guest-init to
+`sys.boot_completed=1` was 1.911 s vs 1.910 s, including one 2.496 s
+candidate boot. Mainline aconfigd took 119 vs 117 ms. All ten boots
+verified odsign.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.
