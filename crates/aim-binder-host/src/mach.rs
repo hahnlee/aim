@@ -665,6 +665,103 @@ pub fn reply_bounded(buf: &mut Buffer, to: Port, msg: &Msg, timeout_ms: u32) -> 
 mod tests {
     use super::*;
 
+    /// Growing an object by appending an entry must preserve the first
+    /// entry's aliases. Removing a writer alone cannot revoke those aliases.
+    #[test]
+    fn adjacent_entries_keep_shared_offsets_and_separate_protections() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let len = 2 * page;
+        let rw = VM_PROT_READ | VM_PROT_WRITE;
+        let rx = VM_PROT_READ | libc::PROT_EXEC;
+        let (reservation, base) = new_shared_memory(4 * len).unwrap();
+        release_send(reservation);
+        let reader = base + 2 * len;
+        let mut alias = 0;
+        for i in 0..2 {
+            let (port, source) = named_memory(len, 0, rw | rx, VM_INHERIT_SHARE).unwrap();
+            for (mut at, prot) in [(base + i * len, rw), (reader + i * len, rx)] {
+                // SAFETY: both target ranges belong to this test's reservation.
+                check(unsafe {
+                    mach_vm_map(
+                        task(),
+                        &mut at,
+                        len,
+                        0,
+                        VM_FLAGS_FIXED_OVERWRITE,
+                        port,
+                        0,
+                        0,
+                        prot,
+                        prot,
+                        VM_INHERIT_SHARE,
+                    )
+                })
+                .unwrap();
+            }
+            if i == 0 {
+                // SAFETY: the second page is within the retained entry.
+                check(unsafe {
+                    mach_vm_map(
+                        task(),
+                        &mut alias,
+                        page,
+                        0,
+                        VM_FLAGS_ANYWHERE,
+                        port,
+                        page,
+                        0,
+                        VM_PROT_READ,
+                        VM_PROT_READ,
+                        VM_INHERIT_SHARE,
+                    )
+                })
+                .unwrap();
+            }
+            unmap(source, len);
+            release_send(port);
+            // SAFETY: the writable and executable views cover the same entry.
+            unsafe { ((base + i * len + page) as *mut u8).write_volatile(41 + i as u8) };
+        }
+        // SAFETY: the reader cannot exceed its RX maximum protection.
+        assert_eq!(
+            unsafe { libc::mprotect(reader as *mut _, page as usize, rw) },
+            -1
+        );
+        // SAFETY: the child only accesses inherited shared memory and calls
+        // _exit. It never runs the test harness or takes a userspace lock.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                ((base + page) as *mut u8).write_volatile(77);
+                ((base + len) as *mut u8).write_volatile(88);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        loop {
+            let result = unsafe { libc::waitpid(child, &mut status, 0) };
+            if result == child {
+                break;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+        }
+        assert_eq!(status, 0);
+        unmap(base, 2 * len);
+        // SAFETY: only the writers were removed. Both read views remain live.
+        unsafe {
+            assert_eq!((alias as *const u8).read_volatile(), 77);
+            assert_eq!(((reader + page) as *const u8).read_volatile(), 77);
+            assert_eq!(((reader + len) as *const u8).read_volatile(), 88);
+            assert_eq!(((reader + len + page) as *const u8).read_volatile(), 42);
+        }
+        unmap(reader, 2 * len);
+        unmap(alias, page);
+    }
+
     #[test]
     fn thread_messages_borrow_only_inline_bytes_and_control_keeps_the_sender() {
         let port = new_port(true).unwrap();
