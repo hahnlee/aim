@@ -25,7 +25,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 11,
+        recipe: 12,
         action: Action::InitRc,
         boot: true,
     }
@@ -143,6 +143,13 @@ fn generate(original: &str) -> Result<String, String> {
             &format!("{SELF_TEST}    disabled\n    oneshot\n"),
             1,
         )
+        // update_verifier_main exits immediately without a boot slot.
+        // Keep both adjacent zygote-start actions unconditional.
+        .replacen(
+            "    exec_start update_verifier\n",
+            "on zygote-start && property:ro.boot.slot_suffix=*\n    exec_start update_verifier\n\non zygote-start\n",
+            1,
+        )
         .replacen(LOAD, WAIT, 1))
 }
 
@@ -195,7 +202,9 @@ mod tests {
             "on load-bpf-programs\n",
             WAIT,
             "    start netd\n",
-            "    exec_start update_verifier\n",
+            "on zygote-start\n    wait_for_prop odsign.verification.done 1\n",
+            "on zygote-start && property:ro.boot.slot_suffix=*\n    exec_start update_verifier\n",
+            "on zygote-start\n    start statsd\n",
             "    start zygote\n",
         ] {
             rest = rest

@@ -54,7 +54,8 @@ keeps exiting and init restarts it every 5 s.
 | boringssl_self_test64, boringssl_self_test64_vendor, boringssl_self_test_apex64 | exit 0 | |
 | system_aconfigd_platform_init, system_aconfigd_socket_service, mainline_aconfigd_init, mainline_aconfigd_socket_service | exit 0 | |
 | system_aconfigd_mainline_init | exit 1 | "aconfigd_mainline is enabled, skipping mainline init" |
-| derive_sdk, derive_classpath, art_boot, logd-reinit, update_verifier | exit 0 | |
+| derive_sdk, derive_classpath, art_boot, logd-reinit | exit 0 | |
+| update_verifier | inactive | A/B slots only. AIM has no boot slot. |
 | usbd | exit 0 | no USB HAL |
 | odsign | stopped after verification (SIGKILL) | its keystore key initializes (#200); odrefresh accepts the shipped system preopts after correcting the product's GC property, creates cache metadata on fresh data without dex2oat, and finds it valid on later boots; verification succeeds (#2418, #2432) |
 | misctrl | exit 1 | no `/misc` partition |

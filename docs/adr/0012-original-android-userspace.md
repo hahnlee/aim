@@ -676,7 +676,11 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   and preserves recovery on encryption failure. The original vdc remains
   available for other callers and simulated or filtered boots.
   The derived `otapreopt.rc` uses a nonempty `ro.boot.slot_suffix`
-  trigger for the original A/B artifact mover, matching its first check.
+  trigger for the original A/B artifact mover. The generated init.rc uses
+  the same condition for the A/B update verifier, matching the early
+  return in Android 16's `update_verifier_main.cpp`. Init always waits
+  for odsign verification before the conditional verifier and starts
+  statsd and Zygote after it.
   AIM has no boot slots. Cache relabeling remains unconditional.
   After APEX configuration, init sets up the DATA mirrors while the
   original system aconfigd mainline oneshot checks the flag configuration.
