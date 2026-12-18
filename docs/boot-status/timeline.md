@@ -72,7 +72,7 @@ cloning remains useful for fixed-input comparisons.
 
 [boot-trace.py](../../tools/boot-trace.py) reports the DATA worker's
 duration and init's recorded wait separately. For normal split attachments
-it also reports template selection (including SKU discovery), preparation
+it also reports template selection (SKU discovery overlaps attachment for a single v2 candidate), preparation
 (locking, cloning if needed and stale attachment cleanup), diskutil device
 attachment and APFS mounting with validation. Combined recovery commands,
 resizes and older traces retain the total and wait only. In six repeat boots of

@@ -67,15 +67,31 @@ impl DataMount {
                     .name("data-attach".into())
                     .spawn(move || {
                         let started = Instant::now();
+                        let identity =
+                            std::cell::LazyCell::new(|| read_tree_identity(&image).ok().flatten());
+                        let sku = std::cell::LazyCell::new(sku);
                         let template = userdata
                             .filter(|_| !data::image_of(&dir).exists())
                             .and_then(|userdata| {
-                                let identity = read_tree_identity(&image).ok().flatten();
-                                let sku = sku();
-                                data::template(&userdata, identity.as_deref(), sku.as_deref())
+                                identity
+                                    .as_deref()
+                                    .and_then(|id| data::sole_template(&userdata, id))
+                                    .or_else(|| {
+                                        data::template(
+                                            &userdata,
+                                            identity.as_deref(),
+                                            sku.as_deref(),
+                                        )
+                                    })
                             });
                         let selected = Instant::now();
                         let (image, timing) = DataImage::attach_timed(&dir, template.as_deref())?;
+                        data::admit_template(image.dir(), || {
+                            identity
+                                .as_deref()
+                                .map(|id| data::template_name(id, sku.as_deref()))
+                        })
+                        .map_err(|e| format!("data template: {e}"))?;
                         let finished = Instant::now();
                         boot_trace::between(
                             "data-attach",
