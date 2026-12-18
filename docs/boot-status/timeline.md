@@ -70,7 +70,12 @@ APFS clone of the same stopped contents raised median mount time from
 79 to 100 ms and boot time from 1.735 to 1.780 s. The first boot after
 cloning remains useful for fixed-input comparisons.
 
-[boot-trace.py](../../tools/boot-trace.py) reports the DATA worker's
+With `--logcat`, [boot-trace.py](../../tools/boot-trace.py) matches
+monotonic odsign messages to the service PID. Capture early before the
+buffer rolls over. New-key time is part of key setup and includes work
+through keystore initialization. Missing endpoints omit that interval.
+
+The tool reports the DATA worker's
 duration and init's recorded wait separately. For normal split attachments
 it also reports template selection (SKU discovery overlaps attachment for a single v2 candidate), preparation
 (locking, cloning if needed and stale attachment cleanup), diskutil device

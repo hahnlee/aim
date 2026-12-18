@@ -240,6 +240,10 @@ def framework_summary(trace, lines):
     user_start = re.compile(r"^\s*(\d+)\.(\d{3})\s+" + re.escape(pid)
                             + r"\s+(\d+)\s+D\s+SystemServerTimingAsync\s*:\s*"
                               r"ssm\.onStartUser-0_(\S+)\s*$")
+    odsign = next((e.what.removeprefix("start pid ")
+                   for e in reversed(trace.lanes.get("svc/odsign", []))
+                   if e.end <= boot.start and e.what.startswith("start pid ")), None)
+    signing = {}
     previous = role_ms = None
     times = {}
     reasons = set()
@@ -256,7 +260,10 @@ def framework_summary(trace, lines):
         if not match:
             continue
         writer, tag, message = match.groups()
-        if tag.startswith("boot_progress_") and message.isdecimal():
+        if writer == odsign and tag == "odsign":
+            if stamp := re.match(r"^\s*(\d+)\.(\d{3})\s", line):
+                signing.setdefault(message, int(stamp[1]) * 1000 + int(stamp[2]))
+        elif tag.startswith("boot_progress_") and message.isdecimal():
             phase = tag.removeprefix("boot_progress_")
             owner = zygote if phase in ("start", "preload_start", "preload_end") else pid
             if writer == owner:
@@ -275,6 +282,14 @@ def framework_summary(trace, lines):
                        ("ams_ready", "enable_screen")]:
         if start in times and end in times and times[end] >= times[start]:
             result.append(f"{start} to {end} {times[end] - times[start]} ms")
+    initialized = "Initialized Keystore key."
+    for start, end, label in [
+        ("Trying to retrieve existing HMAC key...", initialized, "key setup"),
+        ("Existing keystore key not found or invalid, creating new key", initialized, "new keystore key to ready"),
+        (initialized, "On-device signing done.", "verification and signing"),
+    ]:
+        if start in signing and end in signing and signing[end] >= signing[start]:
+            result.append(f"odsign {label} {signing[end] - signing[start]} ms")
     if role_ms is not None:
         result.append(f"user 0 RoleService to SupervisionService {role_ms} ms")
     return result or [f"No matching boot markers for system_server PID {pid}"]
