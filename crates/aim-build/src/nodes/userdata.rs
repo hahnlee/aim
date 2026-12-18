@@ -11,8 +11,8 @@
 //!   on the image and the SKU, for the derived image's identity and this
 //!   Mac's SKU, with `userdata-<image>-<sku>.sha256`, the files it holds:
 //!   PackageManager's settings and decompressed stubs, boot dexopt's
-//!   output, and the permission module's state (docs/first-boot.md, "What
-//!   can be made at build time"). A first boot from it runs the original
+//!   output, image overlay idmaps and the permission module's state
+//!   (docs/first-boot.md, "What can be made at build time"). A first boot from it runs the original
 //!   from that state: PackageManager and the permission module as on a
 //!   repeat boot. Guest-init admits the parser cache only for the build
 //!   boot's locale and display density (#722).
@@ -143,7 +143,16 @@ impl Drop for TemplateBoot {
     }
 }
 
-fn volume_paths(settings: &Path) -> Result<Vec<PathBuf>, String> {
+// idmap2 names compiled overlays after their APK path with '/' encoded as
+// '@'. Exclude fabricated overlays and anything installed under /data.
+fn image_idmap(name: &str) -> bool {
+    ["product@overlay@", "system_ext@overlay@", "vendor@overlay@"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        && name.ends_with(".apk@idmap")
+}
+
+fn volume_paths(volume: &Path, settings: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = vec![PathBuf::from(DALVIK_CACHE)];
     if settings
         .join(data::PARSER_CONFIG)
@@ -151,6 +160,16 @@ fn volume_paths(settings: &Path) -> Result<Vec<PathBuf>, String> {
         .map_err(|e| e.to_string())?
     {
         paths.push(PathBuf::from(data::PARSER_CACHE));
+    }
+    let cache = Path::new("data/resource-cache");
+    for entry in fs::read_dir(volume.join(cache)).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(image_idmap)
+            && entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            paths.push(cache.join(name));
+        }
     }
     Ok(paths)
 }
@@ -239,7 +258,7 @@ pub fn template() -> Node {
         // Named after the SKU, which the build boot names.
         outputs: Vec::new(),
         tools: Vec::new(),
-        recipe: 9,
+        recipe: 10,
         action: Action::UserdataTemplate,
         boot: true,
     }
@@ -284,7 +303,7 @@ pub fn run_template(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
         .ok_or("the derived image has no identity")?;
     let name = data::template_name(&identity, sku.as_deref());
     let from = DataImage::attach(&boot, None)?;
-    let mut volume_files = volume_paths(&settings)?;
+    let mut volume_files = volume_paths(from.dir(), &settings)?;
     volume_files.extend(check(
         from.dir(),
         &settings,
@@ -442,7 +461,7 @@ pub fn run_isolated_template(ctx: &Ctx, config: &IsolatedTemplate) -> Result<(),
     )?;
     let name = data::template_name(&identity, sku.as_deref());
     let from = DataImage::attach(&data, None)?;
-    let mut volume_files = volume_paths(&settings)?;
+    let mut volume_files = volume_paths(from.dir(), &settings)?;
     volume_files.extend(check(from.dir(), &settings, &config.image, &admission)?);
     let settings_files: Vec<_> = SETTINGS
         .iter()
@@ -1052,6 +1071,36 @@ fn check(
 #[cfg(test)]
 mod isolation_tests {
     use super::*;
+    #[test]
+    fn template_selects_only_image_overlay_idmaps() {
+        let root = std::env::temp_dir().join(format!("aim-idmaps-{}", std::process::id()));
+        let cache = root.join("data/resource-cache");
+        fs::create_dir_all(&cache).unwrap();
+        for name in [
+            "product@overlay@A.apk@idmap",
+            "vendor@overlay@B.apk@idmap",
+            "system_ext@overlay@C.apk@idmap",
+            "data@app@D.apk@idmap",
+            "product@overlay@A.frro@idmap",
+            "vendor@overlay@B.apk@idmap.tmp",
+        ] {
+            fs::write(cache.join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("missing", cache.join("vendor@overlay@link.apk@idmap")).unwrap();
+        let mut paths = volume_paths(&root, &root).unwrap();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from(DALVIK_CACHE),
+                PathBuf::from("data/resource-cache/product@overlay@A.apk@idmap"),
+                PathBuf::from("data/resource-cache/system_ext@overlay@C.apk@idmap"),
+                PathBuf::from("data/resource-cache/vendor@overlay@B.apk@idmap"),
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn template_orders_the_renderer_before_first_boot() {
         let node = template();
