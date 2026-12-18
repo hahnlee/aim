@@ -7,7 +7,19 @@ use aim_storage::{
     mount_namespace::Namespace,
     process_namespace::{self, ProcessIdentity},
 };
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// A starting service may already have the old map open. Never truncate
+/// that inode while it is parsing the snapshot.
+pub(crate) fn publish_path_map(path: &Path, map: &PathMap) -> Result<(), String> {
+    let temporary = path.with_extension("mount-next");
+    fs::write(&temporary, map.to_file_text()).map_err(|error| error.to_string())?;
+    fs::rename(&temporary, path).map_err(|error| error.to_string())
+}
 
 pub struct MountNamespaces {
     bootstrap: Namespace,
@@ -198,9 +210,7 @@ impl MountNamespaces {
     }
 
     fn publish_current(&self, map: &PathMap, id: &str) -> Result<(), String> {
-        let temporary = self.path_map.with_extension("mount-next");
-        fs::write(&temporary, map.to_file_text()).map_err(|error| error.to_string())?;
-        fs::rename(&temporary, &self.path_map).map_err(|error| error.to_string())?;
+        publish_path_map(&self.path_map, map)?;
         process_namespace::register_mount_namespace(&self.table, self.process, id)
             .map_err(|error| error.to_string())
     }

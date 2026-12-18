@@ -191,6 +191,7 @@ impl FsOps {
         let Some(file) = &self.path_map_file else {
             return Ok(());
         };
+        crate::mount_namespace::publish_path_map(file, &self.map)?;
         let Some(runtime) = file.parent() else {
             return Err("path-map has no owner directory".into());
         };
@@ -278,10 +279,7 @@ impl FsOps {
         for entry in below {
             self.map.add(entry);
         }
-        if self.apply
-            && let Some(file) = &self.path_map_file
-        {
-            fs::write(file, self.map.to_file_text()).map_err(|e| e.to_string())?;
+        if self.apply && self.path_map_file.is_some() {
             if let Some(owner) = &self.namespaces {
                 owner.publish_bind(&self.map, &to.guest)?;
             } else {
@@ -322,9 +320,6 @@ impl FsOps {
             kind: MapKind::Cgroup(controller),
         });
         if self.apply {
-            if let Some(file) = &self.path_map_file {
-                fs::write(file, self.map.to_file_text()).map_err(|e| e.to_string())?;
-            }
             self.publish_mount_owner()?;
         }
         if fresh {
@@ -971,10 +966,7 @@ impl FsOps {
                 kind,
                 options.iter().any(|option| option == "rec"),
             );
-            if self.apply
-                && let Some(file) = &self.path_map_file
-            {
-                fs::write(file, self.map.to_file_text()).map_err(|error| error.to_string())?;
+            if self.apply && self.path_map_file.is_some() {
                 self.publish_mount_owner()?;
             }
             return Ok(Effect::Applied(format!(
@@ -1117,8 +1109,13 @@ mod tests {
             &["bind".into(), "rec".into()],
         )
         .unwrap();
+        let mut snapshot = fs::File::open(layout.path_map_file()).unwrap();
+        let before = fs::read_to_string(layout.path_map_file()).unwrap();
         ops.mount("none", "none", "/storage", &["slave".into(), "rec".into()])
             .unwrap();
+        let mut retained = String::new();
+        std::io::Read::read_to_string(&mut snapshot, &mut retained).unwrap();
+        assert_eq!(retained, before);
         // Later original init binds reorder map entries but retain all prior
         // namespace relationships and policies.
         ops.mkdir("/data/user_de", Some(0o755), None, None).unwrap();

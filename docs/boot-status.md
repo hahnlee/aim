@@ -28,7 +28,12 @@ Proc maps and smaps write headers into the [report buffer](boot-status/performan
 
 Native reboot re-execs guest-init with the same PID. Its namespace
 watcher now releases the old table on exec or exit. A guest Linux init
-keeps its namespace across ordinary exec.
+keeps its namespace across ordinary exec. Two consecutive Android
+reboots reached boot completion with distinct boot IDs on one init PID.
+
+Mount changes replace the path map atomically. Readers already holding a
+descriptor keep their complete snapshot. In 48 serial headless boots
+bpfloader exited successfully and odsign verification passed every time.
 
 Guest-init reads APEX metadata and Mac settings before joining host
 discovery. In 32 alternating boots against b0802f763, preparation fell

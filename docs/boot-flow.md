@@ -78,6 +78,11 @@ flowchart TD
   at F. The `prepare` lane measures intervals between marks, so
   `display server up` only includes the remaining wait at that point.
 
+On native reboot, guest-init execs its replacement with the same PID.
+The watcher observes NOTE_EXEC, retires old namespace members and releases
+the lock before the replacement sweeps the runtime. A standalone Linux
+init watcher observes only NOTE_EXIT.
+
 ## I and F · Init, service launch and storage
 
 [Boot::run](../crates/aim-guest-init/src/boot.rs) drives the action queue.
