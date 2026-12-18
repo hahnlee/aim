@@ -48,10 +48,13 @@ flowchart TD
     Sup --> Display["start_display"]
     G --> Disk["DataMount::start_with_sku"]
     G --> Density["CoreGraphics display density"]
+    G --> SKU["Sensor and camera SKU discovery when needed"]
     G --> Layout["Runtime layout and property areas"]
+    Layout --> Inputs["Read APEX manifests and Mac settings"]
+    SKU --> Props
     Density --> Props["Publish initial properties"]
-    Layout --> Props
-    Props --> RC["APEX list and init scripts"]
+    Inputs --> Props
+    Props --> RC["Publish APEX list and load init scripts"]
     RC --> Owners["POSIX and PTY owners"]
     Owners --> Wait["wait_for_display"]
     Display --> Wait

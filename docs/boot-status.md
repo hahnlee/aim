@@ -26,6 +26,12 @@ a control mapping per request. Private expedited [memory barriers](boot-status/p
 can synchronize with peers waiting in kevent on host-only buffers.
 Proc maps and smaps write headers into the [report buffer](boot-status/performance.md#mapping-reports).
 
+Guest-init reads APEX metadata and Mac settings before joining host
+discovery. In 32 alternating boots against b0802f763, preparation fell
+from 82.68 to 80.60 ms fresh and 95.07 to 92.46 ms on restart (15/16
+pairs faster). Full boot medians were mixed at 1.930 vs 1.948 s fresh
+and 1.600 vs 1.597 s on restart.
+
 Guest-init queries display density in parallel with runtime and property
 area setup. The property preparation interval fell by about 4 ms in
 48 alternating headless boots (20 of 24 pairs faster).

@@ -860,6 +860,15 @@ impl Boot {
             RunMode::DryRun => heap_properties(info)?,
             RunMode::Run => mapped_properties(&layout.properties_dir(), info)?,
         };
+        // Read image metadata and Mac settings while host discovery finishes.
+        // Publish the APEX list only after property initialization as before.
+        let apexes = apex::scan(&image);
+        let xml = apex::apex_info_list_xml(&apexes);
+        let tzdata = image.read(aim_services::tzdata::PATH).unwrap_or_default();
+        let mac = match options.mode {
+            RunMode::Run => crate::mac::properties(&tzdata),
+            RunMode::DryRun => Vec::new(),
+        };
         let density = display.and_then(|worker| worker.join().expect("host display discovery"));
         let build_incremental = aim_android_image::identity::read_derived_identity(image.root())?
             .map(|identity| format!("aim.{identity}"));
@@ -883,13 +892,6 @@ impl Boot {
         };
         diagnostics.extend(property_init(&mut properties, &image, &init_options));
         diagnostics.extend(start_property_service(&mut properties));
-        // The Mac's settings the device follows, before init's first
-        // action reads them (docs/mac-settings.md).
-        let tzdata = image.read(aim_services::tzdata::PATH).unwrap_or_default();
-        let mac = match options.mode {
-            RunMode::Run => crate::mac::properties(&tzdata),
-            RunMode::DryRun => Vec::new(),
-        };
         for (name, value) in &mac {
             properties.init_set(name, value);
         }
@@ -908,8 +910,6 @@ impl Boot {
         mark("properties initialized");
         report.diagnostics = diagnostics.iter().map(|d| d.to_string()).collect();
 
-        let apexes = apex::scan(&image);
-        let xml = apex::apex_info_list_xml(&apexes);
         std::fs::write(layout.apex_info_list(), &xml).map_err(|e| e.to_string())?;
         apex::write_bootstrap(&layout.bootstrap_apex_dir(), &apexes).map_err(|e| e.to_string())?;
         let mount_namespaces = if options.mode == RunMode::Run {
