@@ -52,12 +52,13 @@ restart. These exclude exited processes. All builds used the same GPU daemon.
 
 Process record lookups use the PID index. Guest [memory reports](boot-status/files.md#memory-reports)
 exclude the runtime's own kernel tables. Binder reads encode reserved
-descriptors directly from the thread pool of placeholders. In 24 alternating
-pairs of 20,000 small calls, median p50 fell from 11.920 to 11.375 µs
-while process CPU per call rose from 14.17 to 14.27 µs. In 16 serial
-boots against 6ec3f4221 (four samples per condition), median guest-init
-time was 2.074 vs 1.927 s fresh and 1.650 vs 1.587 s on restart. The
-boot samples include unrelated startup variation.
+descriptors directly from thread placeholders and reuse the request argument
+buffer for reply copyout. Against abb6672bd, 24 alternating pairs of
+20,000 small calls measured median p50 of 10.21 vs 10.08 µs and process
+CPU per call of 13.75 vs 13.47 µs. In 16 serial boots (four samples per
+condition), median guest-init time was 2.140 vs 2.000 s fresh and 1.673 vs
+1.583 s on restart. Timing already differed before Zygote started, so
+these boot differences cannot be attributed solely to buffer reuse.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.

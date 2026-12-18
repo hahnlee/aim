@@ -953,7 +953,7 @@ impl BinderFile {
                     Ok(r) if r.id == wire::REPLY => r,
                     _ => return Err(EIO),
                 };
-                let reply = match IoctlReply::decode(&r.data) {
+                let reply = match IoctlReply::decode_with_arg(&r.data, io.arg) {
                     Ok(reply) => reply,
                     Err(error) => {
                         for port in r.ports {

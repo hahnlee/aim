@@ -432,13 +432,21 @@ impl IoctlReply {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, Errno> {
+        Self::decode_with_arg(b, Vec::new())
+    }
+
+    // The request has been sent. Reuse its argument allocation for copyout.
+    pub(crate) fn decode_with_arg(b: &[u8], mut arg: Vec<u8>) -> Result<Self, Errno> {
         let mut r = Reader::new(b);
         if r.u32()? != IOCTL_VERSION {
             return Err(EPROTO);
         }
+        let status = r.i32()?;
+        arg.clear();
+        arg.extend_from_slice(r.bytes()?);
         let mut rep = IoctlReply {
-            status: r.i32()?,
-            arg: r.bytes()?.to_vec(),
+            status,
+            arg,
             writes: r.segments()?,
             ..Default::default()
         };
@@ -602,6 +610,10 @@ mod tests {
             deliveries: vec![(0x4000, 123)],
         };
         assert_eq!(IoctlReply::decode(&rep.encode()).unwrap(), rep);
+        let storage = io.arg.as_ptr();
+        let reused = IoctlReply::decode_with_arg(&rep.encode(), io.arg).unwrap();
+        assert_eq!(reused.arg.as_ptr(), storage);
+        assert_eq!(reused, rep);
         assert_eq!(Ioctl::decode(&[1, 2]), Err(EPROTO));
     }
     #[test]
