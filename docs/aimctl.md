@@ -31,7 +31,6 @@ Full AIM boots use native `aim-logd`. Use `aimctl start --android-logd`
 or `aimctl run --android-logd` for Android's original service, including
 its full access policy, statistics and pruning. The choice lasts one boot.
 The legacy `--private-logd` option forces the native daemon on full images.
-App hosts keep their own service list.
 
 Every command takes `--data DIR`, the data directory; the default is
 `~/Library/Application Support/aim/data`. Tests and checks use a
@@ -104,23 +103,6 @@ holds `lock`; a `state` left by a keeper that was killed is not one.
 `start` and `run` refuse a data directory with a resident guest, and one
 whose data image another guest-init holds (`DATA.lock`, as `cargo aim
 boot` on it does).
-
-## The app host
-
-With `--image` an app host image ([app-host.md](app-host.md),
-`tools/app-host-image.sh`), the resident guest boots without
-system_server: guest-init starts only the services the image lists in
-`/system/etc/aim/app-host-services` (`--only`). `aimctl status` says
-`running` once UserManager reports user 0 unlocking or unlocked. Agent
-startup precedes package construction and CE storage preparation; until the
-user unlocks, Android resolves only direct-boot-aware activities. `aimctl
-open PACKAGE` asks the app host to start the package's launch activity
-(`aim.app_host`), which it resolves as `getLaunchIntentForPackage` does;
-it returns in about 0.3 s, and the app's first frame follows about 0.6 s
-after the command (Calculator, 2026-10-17). With `--windows` the app
-host is the display server's task bridge ([windows.md](windows.md), "The
-app host"): each app opens in its own window, and `open` opens its shim
-as with a whole Android.
 
 ## Talking to the guest
 

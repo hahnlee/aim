@@ -52,8 +52,7 @@ window closes with its task.
 **App shims**: the keeper now reselects cached launcher entries when user-0
 package restrictions change, honoring component overrides and manifest defaults
 (#2527; fixture selection/bundle checks, 2026-10-31). It polls the main, backup
-and reserve paths every two seconds; the app host can defer its write for ten
-seconds. No guest boot or live launcher-query comparison was run for this change.
+and reserve paths every two seconds.
 
 In the 2026-10-01 boots, `aim-apps shims --watch` wrote 19 shims into
 `target/aim/boot/apps`, the packages `cmd package query-activities -a MAIN

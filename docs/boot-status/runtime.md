@@ -44,33 +44,6 @@ signals (setitimer, POSIX timers) that it has no handler for, as it drops
 `kill`s and rt_(tg)sigqueueinfo of itself (#2774, #2805): bionic's abort() in
 a standalone guest, its namespace's init, ends in `_exit(127)` as on Linux.
 
-A guest stop runs the app host's part of `ShutdownThread` before services stop
-(#2694): ACTION_SHUTDOWN (foreground, registered receivers only, every user)
-with a result, waited for up to `MAX_BROADCAST_TIME` (10 s), then
-`ActivityManagerService.shutdown`'s usage stats shutdown (DEVICE_SHUTDOWN,
-stats and app standby flushed). The original receivers in aim-system run
-(SyncManager writes its state, 50-180 ms after `aimctl stop`), replacing the
-private sync flush that stood in for its receiver; five of six disposable boots
-stopped in 0.89-1.15 s, one in 7.0 s after the broadcast had finished, as in
-#2657 (2026-11-10). ACTION_SHUTDOWN, not
-ordered, goes to every process at once, so one receiver that does not finish
-holds back none of the others. A broadcast not ordered whose receivers differ
-in priority goes tranche by tranche (`blockedUntilBeyondCount`); with
-`limit_priority_scope`, only around receivers whose app has
-LIMIT_PRIORITY_SCOPE disabled, so across processes by default nothing waits
-(#2830). A delivery the queue waits for (a manifest receiver's, or one of a
-broadcast ordered or with a result) ends after `BROADCAST_FG_TIMEOUT` (10 s)
-or `BROADCAST_BG_TIMEOUT` (60 s), or the `bcast_fg_constants` /
-`bcast_bg_constants` setting's `timeout`, PRE_BOOT_COMPLETED exempt: its
-broadcast moves on, and its process is not responding (#2831); the soft
-timeout's extension by the process's CPU delay is not measured (#2842). An
-ANR, a broadcast's or a foreground service's, kills its process only when it
-is silent (`isSilentAnr`: not the system process, SystemUI, persistent or
-perceptible, without `anr_show_background`); otherwise it is logged and the
-process kept, as no ANR dialog, traces or dropbox entry exist (#2843). As the
-app host reports every attached process TOP, no ANR kills yet. Activities are not put to sleep first, and app ops, battery stats
-and process stats write nothing at shutdown (#1872).
-
 `signalfd4` (#2648) creates and updates signal descriptors whose reads take the
 reader's pending signals as `signalfd_siginfo` records, returning the records
 copied before a fault. Poll, select and epoll report POLLIN alone, for a masked

@@ -724,7 +724,7 @@ mod tests {
         let Some(image) = aim_paths::input(aim_paths::derived_image(), "derived-image") else {
             return;
         };
-        let root = crate::app_host::test_temp_dir("parse-ahead");
+        let root = aim_paths::scratch_dir("parse-ahead");
         let app = root.join("system/app/Fixture");
         fs::create_dir_all(&app).unwrap();
         fs::copy(

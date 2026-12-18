@@ -3,11 +3,11 @@ use std::process::Command;
 
 use super::*;
 
-/// An APK of the image the app host runs, signed with v2 or v3.
+/// An APK of the derived image, signed with v2 or v3.
 fn image_apk() -> Option<PathBuf> {
     aim_paths::input(
-        aim_paths::out().join("app-host/root/system/priv-app/Telecom/Telecom.apk"),
-        "app-host",
+        aim_paths::derived_image().join("system/priv-app/Telecom/Telecom.apk"),
+        "derived",
     )
 }
 

@@ -36,34 +36,6 @@ All three are `device.internal`; the keyboard is `keyboard.builtIn`
 keyboard); the mouse is `touch.deviceType = pointer`. Key layout and
 character map are the image's `Generic.kl` and `Generic.kcm`.
 
-On the app host ([app-host.md](app-host.md)) no InputReader runs: the
-app host agent (`daemons/app-host-agent/src/input.rs`) reads `event0` and
-`event1` itself. It finds the keyboard as EventHub does (its `.idc`, key
-layout and character map by name, `keyboard.builtIn`), maps each key as
-`KeyboardInputMapper` does (`aim_input_transport::keyboard`: the `.kl`
-parser, meta state with the lock keys, the HID usage of `MSC_SCAN`), and
-publishes it to the focused window, repeating a held key as
-InputDispatcher synthesizes repeats with the input settings' timeout and
-delay. InputManager answers the keyboard's `InputDevice` with the device
-id the agent stamps on its keys and its key character map. While the
-device is not interactive (the app host tells the agent, as
-`InputManagerInternal.setInteractive` does), the agent asks the app host's
-window policy about each key and touch (`interceptKeyBeforeQueueing`,
-`interceptMotionBeforeQueueingNonInteractive`, `app_host/input_policy.rs`):
-a touch's first down wakes the device, the touchscreen's `.idc` setting
-`touch.wake` as a Mac's input wakes the Mac, and goes on to the window
-(whose app drops it while its `ViewRootImpl` is still stopped, as on
-Android); a wake key's down (`KeyEvent.isWakeKey`, the layout's `WAKE`, an
-external keyboard's keys) wakes it and is consumed with its up; anything
-else is consumed while the display is off. A key or touch consumed cancels
-what its device holds down in a window, as InputDispatcher's
-`dropInboundEventLocked` does: the keys get a canceled up and their repeat
-stops, a gesture under way gets `ACTION_CANCEL`. The built-in keyboard's ordinary keys do
-not wake it, as an internal keyboard's do not. The sleep and wake keys the
-agent applies itself as PhoneWindowManager does
-(`daemons/app-host-agent/src/power.rs`). The rest of the window manager
-policy's key interception and the mouse are not modelled (#1434).
-
 ### Decision: the primary button is a finger, the rest a mouse
 
 - **Click and drag** (user's decision, #214). Phone apps are touch-first:
@@ -346,47 +318,6 @@ through the server's own path from a window host's records
 
 ## IME (#23)
 
-### The app host: the Mac's input method
-
-On the app host image ([app-host.md](app-host.md)) no Android input method
-runs: the app host's native InputMethodManager makes the Mac's input
-method the input method (the owner's choice, 2026-10-17; option A below
-without the APK; [ADR 0015](adr/0015-host-input-method.md)).
-
-- **No Android input method.** To Android the device has a physical
-  keyboard and no input method: `getInputMethodList`,
-  `getEnabledInputMethodList` and their legacy forms are empty, whatever
-  the installed IMEs and the settings say (the owner's choice,
-  2026-10-19).
-- **Which window types.** An editor's start
-  (`startInputOrWindowGainedFocusAsync` with an `EditorInfo` and an input
-  connection) is told to the display server on the app host's text input
-  connection (`OP_TEXT_INPUT`, `aim_host_display::text_input`), which
-  passes it to the window showing the editor's task (a window host's in
-  window mode). Each start is answered with `InputBindResult.NO_IME`.
-- **The view is the input method's client.** In that window a key
-  without Command or Control goes through `interpretKeyEvents:`: the
-  content view is an `NSTextInputClient`, and what the input method
-  gives becomes the app's `InputConnection` calls: marked text
-  `setComposingText` (underlined by the editor's default composing
-  spans), inserted text `commitText`, `unmarkText`
-  `finishComposingText`, Delete `deleteSurroundingText`, Return the editor's action as
-  `InputMethodService.sendDefaultEditorAction` sends it (else Enter), Tab,
-  Esc and the arrows as soft keyboard key events. Other keys still go out
-  as physical keys.
-- **What the input method reads back.** The view keeps the text the input
-  method typed since the editor started, the caret moved or the view was
-  touched, and reports the caret after it: Korean input composes a
-  syllable by replacing the one before the caret (`insertText:` with a
-  replacement range), which becomes `deleteSurroundingText` and
-  `commitText`. G K S R M F, Space, A K give 한글 마, and Backspace takes a
-  syllable apart, as in an `NSTextView`
-  (`aim_host_display::text_input::Composition`). A new start or the
-  editor's end discards the input method's marked text: the app's
-  InputMethodManager has finished it on the old connection. The candidate
-  window stays at the window's bottom left (#1458).
-
-### The original image
 
 Keys go out as physical keys, and Android's own input method composes
 text from them. That is enough for Latin layouts and for the Korean,
@@ -403,6 +334,3 @@ component, the user's decision):
 | **A. The Mac's input method through a bridging IME** (recommended) | The content view adopts `NSTextInputClient` and sends `keyDown:` through `interpretKeyEvents:`; keys the input method does not consume still go out as evdev keys. Marked and committed text go to a minimal Android IME (an `InputMethodService` in an APK in the derived image, the default IME) over the display server's connection, which applies them with `InputConnection.setComposingText` and `commitText`, and reports `onUpdateCursorAnchorInfo` so `firstRectForCharacterRange:` puts the candidate window at the caret (pixels mapped back to points). Non-editor focus keeps the raw key path, so games still get keys. | Every Mac input source, its candidates and dictionaries, dictation and the emoji picker; switching as on the Mac; ChromeOS (ARC) and Windows Subsystem for Android bridge the same way | A new APK (Java, the one framework class an IME must extend) replacing Gboard as the IME; the IME's protocol to the host; `EditorInfo` and selection kept in sync both ways |
 | B. Android's IME, following the Mac's input source | Keys as now; a system tool (as `aim-keyboard`) switches Gboard's subtype when the Mac's input source changes (`com.apple.inputmethod.Korean` → Korean) | No new component; Gboard's composition works today | Gboard's candidates and dictionaries, not the Mac's; subtype switching needs the IME's own subtype ids; the Mac keeps intercepting its switching keys (Caps Lock, Ctrl+Space) |
 | C. Committed text as key events | `injectInputEvent` of `ACTION_MULTIPLE` key events with characters | Nothing in the guest | No composing text, no candidates; apps handle it unevenly; deprecated |
-
-The app host takes A without the APK: its native InputMethodManager is
-the bridge (ADR 0015).

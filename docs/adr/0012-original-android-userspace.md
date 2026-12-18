@@ -573,8 +573,8 @@ framework is patched ([input.md](../input.md), "Layouts").
 The vendor/build.prop replacement selects `ro.vendor.aim.logd=native`
 for full AIM boots. Init passes the original logd.rc sockets to aim-logd
 and excludes only the logd service. Android's logd-reinit still runs.
-This reduces CPU spent processing logs. App hosts and template generation
-keep their existing service selection. Use `--android-logd` for Android's
+This reduces CPU spent processing logs. Template generation keeps its
+existing service selection. Use `--android-logd` for Android's
 original access policy, audit inputs, pruning and statistics.
 See [limitations and measurements](../boot-status/logging.md#native-logging)
 and [#3110](https://github.com/hahnlee/aim/issues/3110).

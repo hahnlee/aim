@@ -116,7 +116,7 @@ pub fn node(others: &[Node]) -> Result<Node, String> {
 }
 
 pub fn run(log: &mut Log) -> Result<(), String> {
-    super::sync_seam::check_oat(
+    super::system_server::check_oat(
         &fs::read(super::system_server::out().join("services.jar")).map_err(|e| e.to_string())?,
         &fs::read(oat::out().join("root/system/framework/oat/arm64/services.odex"))
             .map_err(|e| e.to_string())?,

@@ -13,7 +13,8 @@
 //! ([`aim_binder_host::local`]). docs/system-services.md tracks which
 //! services are native and how they conform.
 
-pub mod app_host;
+mod vold_boot;
+pub use vold_boot::VoldBoot;
 pub mod boot_trace;
 mod bundle;
 pub mod clip;
@@ -27,7 +28,7 @@ mod nonces;
 pub mod notifications;
 pub mod package;
 mod pasteboard;
-mod power_assertion;
+
 mod service_host;
 mod settings;
 pub mod shadow;
@@ -86,7 +87,6 @@ pub struct NativeServices {
     package_runtime: std::sync::Mutex<Option<Arc<system::package_runtime::Runtime>>>,
     package_constructing: std::sync::atomic::AtomicBool,
     shutdown: std::sync::Mutex<Shutdown>,
-    app_host: Option<Arc<app_host::AppHost>>,
 }
 
 struct Shutdown {
@@ -192,7 +192,6 @@ impl NativeServices {
                 &system,
             ))),
         )];
-        let mut app_host = None;
         for name in names {
             // A service and the names it is published under, as its
             // original publishes them.
@@ -241,35 +240,13 @@ impl NativeServices {
                     system.request_native_package_manager();
                     Vec::new()
                 }
-                // The app host image's ActivityManager (docs/app-host.md).
-                "activity" => app_host
-                    .get_or_insert_with(|| app_host::AppHost::new(process.clone()))
-                    .services(),
                 other => return Err(format!("no native implementation of `{other}`")),
             };
             for (name, service) in published {
                 services.push((name.to_string(), process.add_service(service)));
             }
         }
-        if let Some(host) = &app_host {
-            host.set_system(system.clone());
-            system.set_native_uri_grants(host);
-            let front = |name| services.iter().find(|(n, _)| n == name).map(|(_, b)| *b);
-            system
-                .retain_public_package_fronts(
-                    front("package").ok_or("app-host package front unavailable")?,
-                    front("package_native").ok_or("app-host native package front unavailable")?,
-                )
-                .map_err(|error| error.message)?;
-            host.set_published(&services);
-            let host = Arc::downgrade(host);
-            system.set_window_manager_internal(Box::new(move |uid| {
-                host.upgrade().is_some_and(|h| h.uid_focused(uid))
-            }));
-        }
-        if app_host.is_none() {
-            locale::start(process.clone(), &system);
-        }
+        locale::start(process.clone(), &system);
         process.start();
         Ok(Self {
             system,
@@ -277,69 +254,7 @@ impl NativeServices {
             package_runtime: std::sync::Mutex::new(None),
             package_constructing: std::sync::atomic::AtomicBool::new(false),
             shutdown: std::sync::Mutex::new(Shutdown::open()),
-            app_host,
         })
-    }
-
-    /// The app host's inputs (`app_host::AppHost::configure`), when
-    /// `activity` is native. Reads nothing under `data`: the package boot
-    /// starts with [`Self::start_app_host_package_boot`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn configure_app_host(
-        &self,
-        root: &std::path::Path,
-        data: &std::path::Path,
-        bpf: &std::path::Path,
-        net: &std::path::Path,
-        properties: app_host::Properties,
-        wait_property: app_host::WaitProperty,
-        set_property: app_host::SetProperty,
-        connect: app_host::Connect,
-        display: Option<&std::path::Path>,
-        ce_keychain: Option<&std::path::Path>,
-    ) -> Result<(), String> {
-        let Some(host) = &self.app_host else {
-            return Ok(());
-        };
-        if let Some(keychain) = ce_keychain {
-            host.keep_ce_secrets_in(keychain);
-        }
-        host.configure(
-            root,
-            data,
-            bpf,
-            net,
-            properties,
-            wait_property,
-            set_property,
-            connect,
-        )?;
-        // Window mode is the display server's (`FN_WINDOWS`).
-        if let Some(display) = display {
-            host.connect_display(display);
-            host.connect_text_input(display);
-        }
-        Ok(())
-    }
-
-    /// Starts the app host's native package boot, once `data` (of
-    /// [`Self::configure_app_host`]) is mounted; each consumer waits for the
-    /// init inputs it needs.
-    pub fn start_app_host_package_boot(&self) {
-        let Some(host) = self.app_host.clone() else {
-            return;
-        };
-        let spawned = std::thread::Builder::new()
-            .name("app-host package boot".into())
-            .spawn(move || {
-                boot_trace::mark("app-host package boot", "started", "lane:init");
-                if let Err(e) = app_host::package_boot::run(&host) {
-                    eprintln!("app host: early package boot: {e:?}");
-                }
-            });
-        if let Err(e) = spawned {
-            eprintln!("app host: early package boot: {e}");
-        }
     }
 
     /// Compares the original services `names` with their native models
@@ -424,23 +339,6 @@ impl NativeServices {
         Ok(endpoints)
     }
 
-    /// `ShutdownThread.run`'s broadcast and activity manager shutdown before
-    /// service stop; retain failures for reporting after final persistence.
-    pub fn prepare_shutdown(&self) {
-        self.prepare_shutdown_until(
-            std::time::Instant::now() + app_host::shutdown::MAX_BROADCAST_TIME,
-        );
-    }
-
-    fn prepare_shutdown_until(&self, deadline: std::time::Instant) {
-        if let Some(host) = &self.app_host
-            && let Err(error) = host.shutdown_thread(deadline)
-        {
-            eprintln!("{error}");
-            self.shutdown.lock().unwrap().errors.push(error);
-        }
-    }
-
     /// Retire boot-scoped service resources before the data volume detaches,
     /// even when another holder still retains this facade.
     pub fn shutdown(&self) -> Result<(), String> {
@@ -450,20 +348,6 @@ impl NativeServices {
         }
         shutdown.phase = ShutdownPhase::Closing;
         if !shutdown.package {
-            if let Some(host) = &self.app_host {
-                if let Err(error) = host.shutdown_persistence() {
-                    shutdown
-                        .errors
-                        .push(format!("app host persistence shutdown: {}", error.message));
-                }
-            }
-            if let Some(owner) = self.system.native_permissions() {
-                if let Err(error) = owner.shutdown() {
-                    shutdown
-                        .errors
-                        .push(format!("permission shutdown: {}", error.message));
-                }
-            }
             if let Ok(bridge) = self.system.package_bootstrap() {
                 if let Err(error) = self.system.close_package_boot_session(&bridge) {
                     shutdown.errors.push(format!(
@@ -532,9 +416,17 @@ fn test_process(euid: u32) -> Arc<LocalProcess> {
 }
 
 #[cfg(test)]
-mod shutdown_tests {
+mod service_tests {
     use super::*;
     use std::{fs, os::fd::AsRawFd};
+
+    #[test]
+    fn activity_manager_stays_with_system_server() {
+        assert!(matches!(
+            NativeServices::new(&Driver::new(), &["activity".into()]),
+            Err(message) if message.contains("no native implementation of `activity`")
+        ));
+    }
 
     struct DataKeeper(Arc<fs::File>);
     impl aim_binder_host::local::Service for DataKeeper {
@@ -576,41 +468,5 @@ mod shutdown_tests {
         assert!(weak.upgrade().is_none());
         retained.shutdown().unwrap();
         fs::remove_file(path).unwrap();
-    }
-
-    /// A boot that stops before the package boot (a failed data mount)
-    /// shuts the app host down without loading what nothing loaded, so
-    /// without waiting for init's properties.
-    #[test]
-    fn configured_app_host_never_booted_shuts_down_without_waiting_for_init() {
-        let root = aim_paths::scratch_dir("aim-native-services-unbooted");
-        let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let services = NativeServices::new(&Driver::new(), &["activity".into()]).unwrap();
-        let seen = waits.clone();
-        services
-            .configure_app_host(
-                &root,
-                &root.join("data"),
-                &root.join("bpf"),
-                &root.join("net"),
-                Box::new(|_| None),
-                Box::new(move |name, _, _| {
-                    seen.lock().unwrap().push(name.to_string());
-                    Ok(false)
-                }),
-                Box::new(|_, _| {}),
-                Box::new(|| Err(std::io::ErrorKind::NotFound.into())),
-                None,
-                None,
-            )
-            .unwrap();
-        assert_eq!(services.shutdown(), Ok(()));
-        assert!(
-            waits.lock().unwrap().is_empty(),
-            "{:?}",
-            waits.lock().unwrap()
-        );
-        drop(services);
-        fs::remove_dir_all(root).unwrap();
     }
 }

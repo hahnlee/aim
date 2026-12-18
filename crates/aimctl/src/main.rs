@@ -84,8 +84,8 @@ fn running(files: &Files) -> Result<(State, Guest), String> {
 
 /// Like [`running`], and Android finished booting.
 fn booted(files: &Files) -> Result<Guest, String> {
-    let (state, guest) = running(files)?;
-    if !guest.booted(state.inputs.app_host_services()?.is_some()) {
+    let (_, guest) = running(files)?;
+    if !guest.booted() {
         return Err("Android is still booting; `aimctl status` shows when it is ready".into());
     }
     Ok(guest)
@@ -114,7 +114,7 @@ fn status(files: &Files) -> Result<ExitCode, String> {
         None => "stopped",
         Some(s) => match Guest::of(files, s) {
             None => "starting",
-            Some(g) if g.booted(s.inputs.app_host_services()?.is_some()) => "running",
+            Some(g) if g.booted() => "running",
             Some(_) => "booting",
         },
     };
@@ -277,7 +277,6 @@ fn shim_of(dir: &Path, package: &str) -> Option<PathBuf> {
 
 fn open(files: &Files, package: &str) -> Result<ExitCode, String> {
     let (state, _) = running(files)?;
-    // A shim can show its splash before the app host can accept its launch.
     let guest = booted(files)?;
     // In window mode the app's shim hosts its windows under its own Dock
     // icon, and opening it launches the app.
@@ -288,23 +287,6 @@ fn open(files: &Files, package: &str) -> Result<ExitCode, String> {
             .arg(&shim)
             .status()
             .map_err(|e| format!("open: {e}"))?;
-        return Ok(exit_code(status));
-    }
-    // The app host resolves the launch activity itself, from the packages
-    // it loaded (`aim.app_host`'s `startActivity`).
-    if state.inputs.app_host_services()?.is_some() {
-        let (status, out) = guest.output(
-            &[
-                "/system/bin/service",
-                "call",
-                "aim.app_host",
-                "1",
-                "s16",
-                package,
-            ],
-            COMMAND_PATIENCE,
-        )?;
-        print!("{out}");
         return Ok(exit_code(status));
     }
     let app = launcher_apps(files)?
@@ -339,7 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opening_a_window_shim_requires_user_readiness() {
+    fn opening_a_window_shim_requires_boot_completion() {
         let root = std::env::temp_dir().join(format!("aimctl-open-ready-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         struct Cleanup(PathBuf);
@@ -360,14 +342,8 @@ mod tests {
         assert!(shim_of(&files.apps(), "com.android.settings").is_some());
         fs::create_dir_all(files.path_map().parent().unwrap()).unwrap();
         fs::write(files.path_map(), "").unwrap();
-        let services = root.join("system/etc/aim/app-host-services");
-        fs::create_dir_all(services.parent().unwrap()).unwrap();
-        fs::write(services, "").unwrap();
-        let code = aim_service_aidl::android_os_iusermanager::IS_USER_UNLOCKING_OR_UNLOCKED;
         let probe = root.join("linux-run");
-        fs::write(&probe, format!(
-            "#!/bin/sh\ncase \"$*\" in\n*'/system/bin/service call user {code} i32 0') echo \"Result: Parcel(00000000 00000000   '........')\" ;;\n*) exit 1 ;;\nesac\n"
-        )).unwrap();
+        fs::write(&probe, "#!/bin/sh\necho 0\n").unwrap();
         fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
         let state = State {
             pid: std::process::id(),

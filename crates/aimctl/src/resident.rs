@@ -73,9 +73,6 @@ fn check_free(files: &Files) -> Result<(), String> {
 
 fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
     if selected.private_logd == Some(true) {
-        if selected.app_host_services()?.is_some() {
-            return Err("--private-logd requires a full guest".into());
-        }
         if !selected.program("aim-logd").is_file() {
             return Err("missing aim-logd in the selected host runtime".into());
         }
@@ -242,24 +239,13 @@ fn guest_init_args(
             format!("aim.adb.port={port}").into(),
         ]);
     }
-    if let Some(services) = selected.app_host_services()? {
-        args.extend(["--only".into(), services.join(",").into()]);
-    } else if selected.private_logd != Some(false) {
+    if selected.private_logd != Some(false) {
         let flag = if selected.private_logd == Some(true) {
             "--private-logd"
         } else {
             "--image-logd"
         };
         args.extend([flag.into(), selected.program("aim-logd").into()]);
-    }
-    // A data directory other than the user's own is a throwaway one (a
-    // test's): its CE secrets stay in a keychain file beside it, which
-    // goes with it, never in the user's keychain (ADR 0016).
-    if !files.is_default() {
-        args.extend([
-            "--ce-keychain".into(),
-            aim_storage::data::keychain_of(&files.data).into(),
-        ]);
     }
     Ok(args)
 }
@@ -952,8 +938,6 @@ mod tests {
         assert!(args.contains(&"--run"));
         assert!(!args.contains(&"--binder-trace"));
         assert!(!args.contains(&"--androidboot"));
-        // Not the user's own data directory: a throwaway keychain file.
-        assert_eq!(after("--ce-keychain"), "/d.keychain");
         let shims = shims_args(&files, false, &crate::inputs::Inputs::default());
         let shims = strings(&shims);
         assert_eq!(
@@ -971,33 +955,6 @@ mod tests {
                 .contains(&"--scoped")
         );
         assert!(files.is_of(Path::new("/d")) && !files.is_of(Path::new("/e")));
-    }
-
-    #[test]
-    fn an_app_host_image_starts_only_its_services() {
-        let image = std::env::temp_dir().join(format!("aimctl-app-host-{}", std::process::id()));
-        fs::create_dir_all(image.join("system/etc/aim")).unwrap();
-        fs::write(
-            image.join("system/etc/aim/app-host-services"),
-            "# what starts\nlogd\n\nzygote # the app's\n",
-        )
-        .unwrap();
-        let files = Files::of(Path::new("/d")).unwrap();
-        let selected = crate::inputs::Inputs {
-            image: image.clone(),
-            ..Default::default()
-        };
-        let args = guest_init_args(&files, &selected).unwrap();
-        let args = strings(&args);
-        assert!(!args.contains(&"--image-logd"));
-        assert_eq!(
-            args[args.iter().position(|a| *a == "--only").unwrap() + 1],
-            "logd,zygote"
-        );
-        // An image that boots Android whole starts everything.
-        fs::remove_file(image.join("system/etc/aim/app-host-services")).unwrap();
-        assert!(!strings(&guest_init_args(&files, &selected).unwrap()).contains(&"--only"));
-        fs::remove_dir_all(image).unwrap();
     }
 
     #[test]

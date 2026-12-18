@@ -115,7 +115,7 @@ fn original_dex_use_owner_starts_records_and_reloads_existing_state() {
         .unwrap();
 
     // A standalone VM needs only these native namespaces, with all three
-    // sharing the already loaded runtime. SystemProcessHost uses a shared
+    // sharing the already loaded runtime. The test uses a shared
     // system-server class loader instead; its lifecycle is tested separately.
     let libraries = "/system/${LIB}:/apex/com.android.art/${LIB}:/apex/com.android.runtime/${LIB}/bionic:/apex/com.android.i18n/${LIB}:/apex/com.android.os.statsd/${LIB}";
     let mut config =

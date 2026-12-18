@@ -15,7 +15,7 @@ writes.
 | The devices' IPv6 configuration, `/proc/sys/net/ipv6/conf/*` | `sys/ipv6conf.rs` |
 | IPv6 autoconfiguration, the IPv6 routes, the virtual router's advertisements | `sys/addrconf.rs` |
 | The guest's IPv6 addresses standing for the Mac's (NAT66) | `sys/nat66.rs` |
-| The Mac's network: default routes, addresses, gateways, MTU, DNS servers; watching it | `crates/aim-uplink` (also the app host's `connectivity`); the test hook, the lease and the advertisement: `sys/uplink.rs` |
+| The Mac's network: default routes, addresses, gateways, MTU, DNS servers; watching it | `crates/aim-uplink`; the test hook, the lease and the advertisement: `sys/uplink.rs` |
 | NETLINK_ROUTE: dumps, changes, group announcements | `sys/netlink.rs` |
 | AF_PACKET SOCK_RAW and classic BPF filters | `sys/packet.rs` |
 | `eth0`'s virtual router: DHCP and ARP | `sys/dhcp.rs` |
@@ -24,20 +24,6 @@ writes.
 | INetd interface calls over ioctls and rtnetlink; `/proc/sys/net` as InterfaceController writes it | `daemons/netd/src/interfaces.rs`, `sysctl.rs` |
 | `android.hardware.ethernet` | `image/vendor/etc/permissions/android.hardware.ethernet.xml` |
 | NDK tests | `crates/aim-linux-abi/tests/ndk/t_netif.c`, `t_netwatch.c`, `t_ipv6.c` |
-
-The app host's native connectivity owner presents the same Ethernet capabilities
-without starting EthernetService. It owns the `EthernetNetworkFactory` provider
-(the first provider ID), retaining it across outages, and registers its offer
-only while the uplink is present, as `updateLinkState` does at android-16.0.0_r1.
-The offer's needed set follows matching requests, excluding listens and default
-tracking. Agent and offer use NetworkScore's default policies/keep-connected
-reason; FullScore adds the observed validation/evaluation and unmetered policies.
-Registration uses wall time, connection and validation use elapsed realtime,
-and netd creation is recorded at successful `networkCreate`, independently of
-later resolver setup. Validation times describe acceptance of the host uplink
-(diagnostics reports `SKIPPED`), with no invented probe events. DNS changes keep
-the lifecycle; reevaluation updates only the latest validation time. These fields
-travel in the typed dump snapshot for the pinned Java formatting (#2333).
 
 ## Bring-up
 
@@ -146,10 +132,7 @@ Mac: new DNS servers only        the next renewal (normally within 30 s),
   the IPv4 one's interface, router `fe80::1`, when it has none), and
   `temp6 A`, `gateway6 G` and `dns6 S...` its temporary address, router
   and DNS servers. An empty or
-  missing file is the Mac's network as it is. The app host's
-  `connectivity` reads the same hook (`aim_uplink::hook`), so a simulated
-  outage or change is what both the guest's `eth0` and the framework's
-  default network see. Guest sockets still use the Mac's real network, so
+  missing file is the Mac's network as it is. Guest sockets use the Mac's real network, so
   a simulated address is only what Android is told.
 
 ```sh

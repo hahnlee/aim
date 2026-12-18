@@ -1,11 +1,15 @@
 # Boot status
 
 The default image boots Android 16 through the original SystemServer and
-PackageManagerService, reaches `sys.boot_completed=1` and launches Settings. The separate
-[app host](app-host.md) starts apps without SystemServer. Its results are
-recorded [separately](boot-status/app-startup.md).
+PackageManagerService, reaches `sys.boot_completed=1` and launches Settings.
+Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
+
+After removing the standalone App Host, serial headless, device and
+window-mode boots on disposable data reached `sys.boot_completed=1`.
+Settings resumed and rendered in both fullscreen and freeform. The
+`activity` and `package` services were present and `aim.app_host` was absent.
 
 At ce3c2f03a, six alternating pairs of serial restarts used separate
 disposable DATA clones after warm-up. The original SystemServer set `sys.boot_completed=1`
@@ -90,8 +94,7 @@ describe which Android components run unchanged.
 | Performance | [Boot timeline](boot-status/timeline.md) · [Files and memory](boot-status/files.md) · [Logging](boot-status/logging.md) · [CPU, memory and first boot](boot-status/performance.md) |
 | Runtime | [ART, signals, descriptors and storage](boot-status/runtime.md) · [Guest startup and shutdown](boot-status/running.md#how-to-reproduce) |
 | System services | [Native services](boot-status/services.md) · [PackageManager evidence by topic](boot-status/packages.md) |
-| App host | [Startup and package readiness](boot-status/app-startup.md) · [Framework services](boot-status/app-host.md) |
-| Desktop | [Windows and tasks](boot-status/windows.md) · [Pointer, scrolling and shortcuts](boot-status/input.md) |
+| Desktop | [Windows and tasks](windows.md) · [Pointer, scrolling and shortcuts](boot-status/input.md) |
 | Device | [Network, memory pressure, Mac settings and disk images](boot-status/device.md) |
 
 Keep the current result and its test conditions here. Update the relevant

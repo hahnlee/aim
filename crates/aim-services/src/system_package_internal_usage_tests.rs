@@ -64,7 +64,6 @@ struct Fixture {
     context: Option<Arc<LocalProcess>>,
     system: Arc<System>,
     root: PathBuf,
-    host: Option<Arc<crate::app_host::AppHost>>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -84,7 +83,7 @@ impl Fixture {
         separate: bool,
         context: impl FnOnce(&Arc<Driver>, &Arc<LocalProcess>, &Arc<System>) -> Arc<dyn Service>,
     ) -> Self {
-        let root = crate::app_host::test_temp_dir("usage-epoch");
+        let root = aim_paths::scratch_dir("usage-epoch");
         std::fs::create_dir(root.join("image")).unwrap();
         std::fs::create_dir(root.join("data")).unwrap();
         let driver = Driver::new();
@@ -154,7 +153,6 @@ impl Fixture {
             context: separate.then_some(manager),
             system,
             root,
-            host: None,
         }
     }
     fn attach(&mut self) -> Arc<crate::package::bootstrap::Bridge> {
@@ -190,9 +188,6 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Some(host) = &self.host {
-            host.shutdown_persistence().unwrap();
-        }
         if let Ok(bridge) = self.system.package_bootstrap() {
             self.system.close_package_boot_session(&bridge).unwrap();
             self.system.detach_package_bootstrap(&bridge).unwrap();
@@ -282,7 +277,6 @@ fn publish_with_lifecycle(
         )]))
         .unwrap();
     let context = Context {
-        access: None,
         scan_version: 1,
         native_domains: None,
         boot_classes: None,
@@ -341,404 +335,6 @@ fn publish_with_lifecycle(
         .system
         .publish_package_scan_with_queries(bridge, None, owner, Usage::new(["p"]), context)
         .unwrap()
-}
-
-fn publish_restart_capture(
-    fixture: &Fixture,
-    bridge: &Arc<crate::package::bootstrap::Bridge>,
-) -> Arc<crate::package::scan_snapshot::query_state::Capture> {
-    let capture = publish(fixture, bridge);
-    let mut owner = capture.scan().owner().clone();
-    owner.settings.packages[0].signatures = Some(Default::default());
-    let mut context = (**capture.context()).clone();
-    context.scan_version = capture.scan().version() + 1;
-    context.platform.android_application = Some(Arc::new(crate::package::info::ApplicationInfo {
-        item: crate::package::info::PackageItemInfo {
-            package_name: Some("android".into()),
-            ..Default::default()
-        },
-        uid: 1000,
-        flags: crate::package::info::FLAG_SYSTEM,
-        source_dir: Some("/system/framework/framework-res.apk".into()),
-        ..Default::default()
-    }));
-    fixture
-        .system
-        .publish_package_scan_with_queries(
-            bridge,
-            Some(capture.scan()),
-            owner,
-            capture.scan().usage().clone(),
-            context,
-        )
-        .unwrap()
-}
-
-fn restart_application_info(system: &Arc<System>, name: &str) -> crate::shadow::Value {
-    use aim_service_aidl::android_content_pm_ipackagemanager as pm;
-    // The process-lifetime app-host front, including the first request from a
-    // new aim-system before any of its bridge owners have republished state.
-    let host = crate::app_host::AppHost::new(system.binder_process().clone());
-    host.set_system(system.clone());
-    // Construction completed before this bootstrap epoch was retired.
-    host.package_booted_for_test();
-    let service = crate::app_host::package_service::PackageService::new(host);
-    let mut request = Parcel::new();
-    pm::GetApplicationInfo {
-        package_name: Some(name.into()),
-        flags: if name == "android" {
-            crate::package::info::flags::GET_SHARED_LIBRARY_FILES
-                | crate::package::info::flags::MATCH_SYSTEM_ONLY
-        } else {
-            crate::package::info::flags::MATCH_UNINSTALLED_PACKAGES
-        },
-        user_id: 0,
-    }
-    .write(&mut request);
-    let reply = service
-        .transact(&mut Call {
-            code: pm::GET_APPLICATION_INFO,
-            flags: 0,
-            sender_pid: 97200,
-            sender_euid: 1000,
-            data: request.reader(),
-        })
-        .unwrap();
-    crate::package::reply::decode(
-        pm::DESCRIPTOR,
-        pm::GET_APPLICATION_INFO,
-        &mut reply.reader(),
-    )
-    .unwrap()
-    .unwrap()
-}
-
-#[test]
-fn first_application_query_survives_package_bridge_replacement_and_death() {
-    use crate::shadow::Value;
-    for death in [false, true] {
-        let mut fixture = Fixture::new();
-        let old = fixture.attach();
-        let capture = publish_restart_capture(&fixture, &old);
-        let expected = restart_application_info(&fixture.system, "android");
-        assert!(matches!(expected, Value::Fields(_)), "{expected:?}");
-        if death {
-            fixture
-                .driver
-                .release(fixture.original.last().unwrap().proc_handle());
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while fixture.system.package_bootstrap().is_ok() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "bridge did not detach"
-                );
-                std::thread::yield_now();
-            }
-            assert_eq!(
-                restart_application_info(&fixture.system, "android"),
-                expected
-            );
-        }
-        let replacement = fixture.attach();
-        assert_eq!(
-            restart_application_info(&fixture.system, "android"),
-            expected
-        );
-        assert!(Arc::ptr_eq(
-            &capture,
-            &fixture.system.capture_package_queries().unwrap()
-        ));
-        assert!(fixture.system.capture_package_queries_for(&old).is_err());
-        assert!(
-            fixture
-                .system
-                .capture_package_queries_for(&replacement)
-                .is_err()
-        );
-        let latest = publish_restart_capture(&fixture, &replacement);
-        assert_eq!(
-            restart_application_info(&fixture.system, "android"),
-            expected
-        );
-        assert!(Arc::ptr_eq(
-            &latest,
-            &fixture
-                .system
-                .capture_package_queries_for(&replacement)
-                .unwrap()
-        ));
-        // A late death/close of the original cannot retire the new publication.
-        fixture.system.detach_package_bootstrap(&old).unwrap();
-        assert!(Arc::ptr_eq(
-            &latest,
-            &fixture.system.capture_package_queries().unwrap()
-        ));
-    }
-}
-
-#[test]
-fn canonical_package_change_during_bridge_gap_invalidates_retained_capture() {
-    use crate::shadow::Value;
-    for usage_only in [true, false] {
-        let mut fixture = Fixture::new();
-        let old = fixture.attach();
-        let capture = publish_restart_capture(&fixture, &old);
-        let snapshots = fixture
-            .system
-            .package_bootstrap
-            .lock()
-            .unwrap()
-            .current
-            .as_ref()
-            .unwrap()
-            .snapshots
-            .clone()
-            .unwrap();
-        let expected = restart_application_info(&fixture.system, "p");
-        fixture.attach();
-        let mut owner = capture.scan().owner().clone();
-        let mut usage = capture.scan().usage().clone();
-        if usage_only {
-            usage.notify("p", 0, 17);
-        } else {
-            owner.settings.packages[0].version_code = 1;
-        }
-        owner
-            .capture_replica_runtime(BTreeMap::from([(
-                ("p".into(), false),
-                crate::package::scan::ReplicaRuntime {
-                    usage: *usage.times("p").unwrap(),
-                    seinfo: None,
-                    override_seinfo: None,
-                    library_files: vec![],
-                    libraries: vec![],
-                },
-            )]))
-            .unwrap();
-        // The canonical store is the writer's actual commit point; the query
-        // projection can still be pending when a bridge is replaced.
-        if usage_only {
-            let update = capture.prepare_usage_update(usage).unwrap();
-            snapshots
-                .publish_validated_store_after(capture.scan(), &update.store)
-                .unwrap();
-        } else {
-            snapshots
-                .publish_after(capture.scan(), owner, usage, |_| Ok(()))
-                .unwrap();
-        }
-        let actual = restart_application_info(&fixture.system, "p");
-        if usage_only {
-            assert_eq!(actual, expected);
-        } else {
-            assert!(
-                matches!(
-                    actual,
-                    Value::Exception {
-                        code: aim_binder_host::parcel::EX_ILLEGAL_STATE,
-                        ..
-                    }
-                ),
-                "{actual:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn package_change_during_bridge_gap_cannot_resurrect_old_query_capture() {
-    use crate::shadow::Value;
-    let mut fixture = Fixture::new();
-    let old = fixture.attach();
-    let capture = publish_restart_capture(&fixture, &old);
-    let before = restart_application_info(&fixture.system, "p");
-    assert!(matches!(before, Value::Fields(_)), "{before:?}");
-    let replacement = fixture.attach();
-    let mut owner = capture.scan().owner().clone();
-    owner.settings.packages[0].version_code = 1;
-    owner
-        .capture_replica_runtime(BTreeMap::from([(
-            ("p".into(), false),
-            crate::package::scan::ReplicaRuntime {
-                usage: [0; 8],
-                seinfo: None,
-                override_seinfo: None,
-                library_files: vec![],
-                libraries: vec![],
-            },
-        )]))
-        .unwrap();
-    let scan = fixture
-        .system
-        .publish_package_scan(
-            &replacement,
-            None,
-            owner.clone(),
-            capture.scan().usage().clone(),
-        )
-        .unwrap();
-    let unavailable = restart_application_info(&fixture.system, "p");
-    assert!(matches!(
-        unavailable,
-        Value::Exception {
-            code: aim_binder_host::parcel::EX_ILLEGAL_STATE,
-            ..
-        }
-    ));
-    // Reattachment after the real change must not revive the earlier capture.
-    let next = fixture.attach();
-    assert_eq!(restart_application_info(&fixture.system, "p"), unavailable);
-    let mut context = (**capture.context()).clone();
-    context.scan_version = scan.version() + 1;
-    context
-        .packages
-        .get_mut(&("p".into(), false))
-        .unwrap()
-        .version = 1;
-    fixture
-        .system
-        .publish_package_scan_with_queries(
-            &next,
-            None,
-            owner,
-            capture.scan().usage().clone(),
-            context,
-        )
-        .unwrap();
-    let after = restart_application_info(&fixture.system, "p");
-    assert!(matches!(after, Value::Fields(_)), "{after:?}");
-    let version = |value: &Value| {
-        let Value::Fields(fields) = value else {
-            panic!("{value:?}")
-        };
-        fields
-            .iter()
-            .find(|(key, _)| key == "longVersionCode")
-            .unwrap()
-            .1
-            .clone()
-    };
-    assert_eq!(version(&before), Value::Long(0));
-    assert_eq!(version(&after), Value::Long(1));
-}
-
-/// The app-host refresh leaf reads the current native capture's UID and instant
-/// state, even while the joined package inputs cannot load.
-#[test]
-fn permission_refresh_uses_the_current_native_capture() {
-    use crate::app_host::{AppHost, package_bootstrap::PackageBootstrap};
-    let mut fixture = Fixture::new();
-    let bridge = fixture.attach();
-    let before = publish(&fixture, &bridge);
-    let data = fixture.root.join("data");
-    for (path, xml) in [
-        (
-            "misc/apexdata/com.android.permission/access.abx",
-            r#"<access><permissions>
-            <permission name="normal" packageName="p" protectionLevel="0" type="0"/>
-            <permission name="instant" packageName="p" protectionLevel="1000" type="0"/>
-            </permissions></access>"#,
-        ),
-        (
-            "misc_de/0/apexdata/com.android.permission/access.abx",
-            r#"<access><app-id-permissions><app-id id="10100">
-            <permission name="normal" flags="1"/><permission name="instant" flags="1"/>
-            </app-id></app-id-permissions></access>"#,
-        ),
-    ] {
-        let path = data.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let root = aim_android_xml::read(xml.as_bytes()).unwrap();
-        std::fs::write(path, aim_android_xml::abx::write(&root).unwrap()).unwrap();
-    }
-    let host = AppHost::new(fixture.native.clone());
-    crate::app_host::configure_test_host(
-        &host,
-        &fixture.root.join("image"),
-        &data,
-        &data,
-        Box::new(|name| {
-            Some(
-                match name {
-                    "ro.build.version.sdk" => "36",
-                    "ro.build.version.codename" => "REL",
-                    "persist.sys.locale" => "en-US",
-                    "ro.sf.lcd_density" => "320",
-                    _ => return None,
-                }
-                .into(),
-            )
-        }),
-    );
-    host.set_system(fixture.system.clone());
-    host.package_booted_for_test();
-    let _services = host.services();
-    let Binder::Local(ptr) = fixture
-        .native
-        .add_service(Arc::new(PackageBootstrap::new(host)))
-    else {
-        unreachable!()
-    };
-    let node = fixture.native.local_service(ptr).unwrap();
-    let granted = |app_id, user_id| {
-        let mut request = Parcel::new();
-        bootstrap::GetPackageGrantedPermissions {
-            package_name: Some("p".into()),
-            app_id,
-            user_id,
-        }
-        .write(&mut request);
-        let reply = node
-            .transact(bootstrap::GET_PACKAGE_GRANTED_PERMISSIONS, &request, false)
-            .unwrap();
-        bootstrap::read_get_package_granted_permissions_reply(&mut reply.reader()).unwrap()
-    };
-    assert_eq!(
-        granted(10100, 0).unwrap(),
-        Some(vec![Some("instant".into()), Some("normal".into())])
-    );
-    assert_eq!(
-        granted(10101, 0).unwrap_err().message,
-        "permission UID owner differs"
-    );
-    assert_eq!(
-        granted(10100, 10).unwrap_err().message,
-        "permission user owner differs"
-    );
-    let mut owner = before.scan().owner().clone();
-    owner
-        .capture_user_states(BTreeMap::from([(
-            ("p".into(), false),
-            crate::package::scan::CapturedUsers {
-                states: BTreeMap::from([(
-                    0,
-                    crate::package::restrictions::UserState {
-                        instant_app: true,
-                        ..Default::default()
-                    },
-                )]),
-                active_aliases: Default::default(),
-            },
-        )]))
-        .unwrap();
-    let mut context = (**before.context()).clone();
-    context.scan_version = before.scan().version() + 1;
-    let after = fixture
-        .system
-        .publish_package_scan_with_queries(
-            &bridge,
-            Some(before.scan()),
-            owner,
-            before.scan().usage().clone(),
-            context,
-        )
-        .unwrap();
-    assert!(!before.state().packages["p"].users[&0].instant_app);
-    assert!(after.state().packages["p"].users[&0].instant_app);
-    assert_eq!(
-        granted(10100, 0).unwrap(),
-        Some(vec![Some("instant".into())])
-    );
 }
 
 #[test]
@@ -2912,11 +2508,7 @@ fn app_data_read_through_observes_persisted_session_receipts() {
     let mut fixture = Fixture::new();
     let bridge = fixture.attach();
     let before = publish(&fixture, &bridge);
-    let host = crate::app_host::AppHost::new(fixture.native.clone());
-    assert!(host.package_capture().is_err());
-    host.set_system(fixture.system.clone());
-    host.package_booted_for_test();
-    let old = host.package_capture().unwrap();
+    let old = before.clone();
     assert!(Arc::ptr_eq(&old, &before));
     let snapshots = fixture
         .system
@@ -2962,7 +2554,7 @@ fn app_data_read_through_observes_persisted_session_receipts() {
     receipt.ce_data_inode = 991;
     receipt.de_data_inode = 992;
     store.user_state("p", 0, receipt.clone()).unwrap();
-    let current = host.package_capture().unwrap();
+    let current = fixture.system.capture_package_queries_for(&bridge).unwrap();
     let user = crate::package::info::user_state(&current.state().packages["p"], 0);
     assert_eq!((user.ce_data_inode, user.de_data_inode), (991, 992));
     assert_eq!(
@@ -2981,15 +2573,12 @@ fn app_data_read_through_observes_persisted_session_receipts() {
     assert_eq!((written.ce_data_inode, written.de_data_inode), (991, 992));
     // Repeating preparation with the same actual receipts retains their values.
     store.user_state("p", 0, receipt).unwrap();
-    let current = host.package_capture().unwrap();
+    let current = fixture.system.capture_package_queries_for(&bridge).unwrap();
     assert_eq!(
         crate::package::info::user_state(&current.state().packages["p"], 0).ce_data_inode,
         991
     );
 }
-
-#[path = "system_package_host_mutation_tests.rs"]
-pub(crate) mod host_mutations;
 
 #[test]
 fn user_unlocking_during_query_lag_preserves_canonical_install_and_retained_users() {

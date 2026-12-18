@@ -31,7 +31,7 @@ impl Inputs {
         })
     }
     /// Whether these inputs read the image directory `image`. The same
-    /// directory, not the same spelling: the app host's root may reach it
+    /// directory, not the same spelling: the supplied root may reach it
     /// through a symbolic link (`/tmp` on macOS), while the package image
     /// owner holds its canonical path.
     pub fn reads(&self, image: &Path) -> bool {
@@ -216,7 +216,7 @@ mod tests {
     /// image the package image configuration identifies (#2763).
     #[test]
     fn inputs_through_a_symbolic_link_read_the_configured_image() {
-        let dir = crate::app_host::test_temp_dir("boot-image-link");
+        let dir = aim_paths::scratch_dir("boot-image-link");
         let image = dir.join("image");
         let other = dir.join("other");
         std::fs::create_dir(&image).unwrap();
@@ -233,7 +233,7 @@ mod tests {
     }
     #[test]
     fn boot_inputs_retain_policy_but_reapply_environment_and_retire_with_boot() {
-        let root = crate::app_host::test_temp_dir("boot-image-inputs");
+        let root = aim_paths::scratch_dir("boot-image-inputs");
         let dir = root.join("system/etc/sysconfig");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("features.xml");
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn boot_input_errors_are_lazy_and_confined_to_their_epoch() {
-        let root = crate::app_host::test_temp_dir("boot-image-errors");
+        let root = aim_paths::scratch_dir("boot-image-errors");
         let inputs = Inputs::new(&root);
         let platform_error = inputs.platform().err().unwrap();
         std::fs::create_dir_all(root.join("system/etc/selinux")).unwrap();

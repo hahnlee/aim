@@ -3,13 +3,12 @@
 //! The first mount_all waits for it on images with an fs action.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use aim_android_image::identity::read_tree_identity;
-use aim_android_image::system_server::APP_HOST_SERVICES;
-use aim_services::{NativeServices, boot_trace};
+use aim_services::boot_trace;
 use aim_storage::data::{self, DataImage};
 use aim_storage::fscrypt::CeProtector;
 
@@ -29,7 +28,6 @@ pub struct DataMount {
     sweep: Option<Sweep>,
     verity: Option<aim_storage::verity_control::RunningServer>,
     deferred: bool,
-    services: Option<Weak<NativeServices>>,
     image: Option<DataImage>,
 }
 
@@ -83,19 +81,13 @@ impl DataMount {
             sweep: None,
             verity: None,
             deferred: false,
-            services: None,
             image: None,
         })
     }
 
     /// Hide the persistent mounts from early guests until both owners
     /// have published their locators.
-    pub fn prepare(
-        &mut self,
-        deferred: bool,
-        services: Option<&Arc<NativeServices>>,
-    ) -> Result<(), String> {
-        self.services = services.map(Arc::downgrade);
+    pub fn prepare(&mut self, deferred: bool) -> Result<(), String> {
         if !deferred {
             return self.mount().map(drop);
         }
@@ -164,9 +156,6 @@ impl DataMount {
                     .map_err(|e| e.to_string())?;
             }
         }
-        if let Some(services) = self.services.take().and_then(|services| services.upgrade()) {
-            services.start_app_host_package_boot();
-        }
         let waited = start.elapsed();
         self.mounted = Some((self.epoch.elapsed(), waited));
         Ok(waited)
@@ -199,24 +188,13 @@ impl DataMount {
         Ok(written && !self.fscrypt()?.has_policies().map_err(failed)?)
     }
 
-    /// Claims the protection of the users' CE keys for the image's
-    /// LockSettings (ADR 0016): the app host's in an app host image
-    /// (`APP_HOST_SERVICES`), else the original LockSettingsService. Each
-    /// keeps the protector of a CE key where the other cannot open it (a
-    /// keychain item; a synthetic password blob in `system_de`), so a data
-    /// directory the other protected is refused here rather than leaving
-    /// its users locked (Direct Boot).
+    /// Reject data protected by legacy LockSettings before mounting it (ADR 0016).
     pub fn claim_ce_protection(&self) -> Result<(), String> {
-        let image = aim_android_init::ImageRoot::new(&self.layout.image);
-        let protector = match image.host_path(APP_HOST_SERVICES).try_exists() {
-            Ok(true) => CeProtector::AppHost,
-            Ok(false) => CeProtector::Original,
-            Err(e) => return Err(format!("{APP_HOST_SERVICES}: {e}")),
-        };
+        let protector = CeProtector::Original;
         match self.fscrypt()?.claim_ce_protection(protector) {
             Ok(None) => Ok(()),
             Ok(Some(other)) => Err(format!(
-                "{}: its CE storage is protected by {other}, and this image's is {protector}, which cannot unlock it: boot it with an image of {other}, or use another data directory (ADR 0016)",
+                "{}: its CE storage is protected by {other}, and this image's is {protector}, which cannot unlock it: use another data directory (ADR 0016)",
                 self.layout.data.display()
             )),
             Err(e) => Err(format!("fscrypt: {e}")),
@@ -417,8 +395,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The first image to mount a data directory protects its CE storage;
-    /// an image whose LockSettings is the other's is refused.
+    /// Repeated boots keep the original CE protector.
     #[test]
     fn a_data_directory_stays_with_its_ce_protection() {
         let dir = std::env::temp_dir().join(format!("aim-ce-owner-{}", std::process::id()));
@@ -430,20 +407,9 @@ mod tests {
             mount.mount().unwrap();
             mount
         };
-        let services = dir.join("app-host").join(&APP_HOST_SERVICES[1..]);
-        std::fs::create_dir_all(services.parent().unwrap()).unwrap();
-        std::fs::write(services, "vold\n").unwrap();
         std::fs::create_dir_all(dir.join("derived/system")).unwrap();
         mount("derived").claim_ce_protection().unwrap();
         mount("derived").claim_ce_protection().unwrap();
-        let refused = mount("app-host").claim_ce_protection().unwrap_err();
-        assert!(
-            refused.contains("protected by the original LockSettingsService"),
-            "{refused}"
-        );
-        std::fs::remove_dir_all(dir.join("data")).unwrap();
-        mount("app-host").claim_ce_protection().unwrap();
-        assert!(mount("derived").claim_ce_protection().is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

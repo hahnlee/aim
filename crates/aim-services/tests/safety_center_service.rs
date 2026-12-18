@@ -256,12 +256,4 @@ fn original_safety_center_owns_publication_state_aggregate_and_listeners() {
                 .any(|c| c.descriptor.starts_with("Lcom/android/safetycenter/"))
         );
     }
-    ordered(
-        &route(&vendor, "Ldev/aim/server/SystemProcessHost$Server;", "main"),
-        &[
-            "Lcom/android/safetycenter/SafetyCenterService;-><init>",
-            "Lcom/android/server/SystemService;->onStart",
-            "Lcom/android/server/appsearch/AppSearchModule$Lifecycle;-><init>",
-        ],
-    );
 }

@@ -53,18 +53,12 @@ impl Drop for Boot {
 /// Also checks that the boot left no inode without a policy below an
 /// encrypted `/data` directory.
 #[test]
-#[ignore = "boots the app host on fresh disposable data; run explicitly"]
-fn fresh_app_host_publishes_the_pinned_device_lock_aidl() {
+#[ignore = "boots the derived image on fresh disposable data; run explicitly"]
+fn fresh_boot_publishes_the_pinned_device_lock_aidl() {
     let directory = std::env::temp_dir().join(format!("aim-device-lock-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     let boot = Boot(directory.join("data"));
-    let output = boot
-        .command()
-        .arg("--image")
-        .arg(aim_paths::out().join("app-host/root"))
-        .arg("start")
-        .output()
-        .unwrap();
+    let output = boot.command().arg("start").output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let deadline = std::time::Instant::now() + Duration::from_secs(180);
     loop {

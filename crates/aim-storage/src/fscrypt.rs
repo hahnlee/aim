@@ -129,7 +129,7 @@ struct Entry {
 }
 
 /// What protects the users' CE keys of a data filesystem (ADR 0016): the
-/// app host's LockSettings (a keychain secret) or the original
+/// retired app host's LockSettings (a keychain secret) or the original
 /// LockSettingsService (a synthetic password), neither able to open the
 /// other's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,7 +318,7 @@ pub fn inherit(parent: &Path, child: &Path) -> io::Result<()> {
 }
 
 /// `fscrypt_prepare_new_inode` for an inode a host-side owner made without
-/// the syscall layer (the app host's services): `path`, unless it has a
+/// the syscall layer: `path`, unless it has a
 /// policy, takes its directory's, after the directories above it made with
 /// it have taken theirs. Linux gives no inode below an encrypted directory
 /// none, so the walk ends at the first inode with a policy, or at the root
@@ -1221,7 +1221,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// What the app host makes host-side below an encrypted directory takes
+    /// What a host process makes below an encrypted directory takes
     /// its policy, as the kernel would have given it, with a nonce of its
     /// own; what already has one keeps it.
     #[test]

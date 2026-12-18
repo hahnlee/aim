@@ -89,29 +89,13 @@ impl Guest {
         Ok(())
     }
 
-    /// App launches require the system user to be unlocking: agent startup
-    /// precedes package construction and CE storage preparation.
-    pub fn booted(&self, app_host: bool) -> bool {
-        if app_host {
-            let code = aim_service_aidl::android_os_iusermanager::IS_USER_UNLOCKING_OR_UNLOCKED
-                .to_string();
-            return self
-                .output(
-                    &["/system/bin/service", "call", "user", &code, "i32", "0"],
-                    Duration::from_secs(10),
-                )
-                .is_ok_and(|(status, out)| status.success() && unlocked_reply(&out));
-        }
+    pub fn booted(&self) -> bool {
         self.output(
             &["/system/bin/getprop", "sys.boot_completed"],
             Duration::from_secs(10),
         )
         .is_ok_and(|(status, out)| status.success() && out.trim() == "1")
     }
-}
-
-fn unlocked_reply(output: &str) -> bool {
-    service_reply(output, &["00000000", "00000001"])
 }
 
 /// `service call` prints the Parcel's exception code followed by the return value.
@@ -280,45 +264,6 @@ esac
             assert!(flush("1", "Result: Parcel(ffffffff 00000000)").is_err());
             assert!(flush("1", "Result: Parcel(bad 00000000)").is_err());
         });
-    }
-
-    #[test]
-    fn app_host_readiness_waits_for_the_user_unlocking() {
-        with_guest("user-ready", |guest| {
-            let executable = &guest.linux_run;
-            let code = aim_service_aidl::android_os_iusermanager::IS_USER_UNLOCKING_OR_UNLOCKED;
-            let script = |unlocked: bool| {
-                format!(
-                    "#!/bin/sh\ncase \"$*\" in\n*init.svc.aim-app-host-agent) echo running ;;\n*sys.boot_completed) echo 1 ;;\n*'/system/bin/service call user {code} i32 0') echo \"Result: Parcel(00000000 {:08x}   '........')\" ;;\n*) exit 1 ;;\nesac\n",
-                    i32::from(unlocked)
-                )
-            };
-            std::fs::write(executable, script(false)).unwrap();
-            assert!(guest.booted(false));
-            assert!(!guest.booted(true), "agent running is not user readiness");
-            std::fs::write(executable, script(true)).unwrap();
-            assert!(guest.booted(true));
-        });
-    }
-
-    #[test]
-    fn unlocking_requires_a_successful_boolean_service_reply() {
-        assert!(unlocked_reply(
-            "Result: Parcel(00000000 00000001   '........')\n"
-        ));
-        assert!(unlocked_reply(
-            "Result: Parcel(\n  0x00000000: 00000000 00000001 '........'\n)"
-        ));
-        for output in [
-            "",
-            "running",
-            "Result: Parcel(00000000 00000000 '........')",
-            "Result: Parcel(ffffffff 00000001 '........')",
-            "Result: Parcel(00000000)",
-            "Result: Parcel(00000000 00000001 00000001)",
-        ] {
-            assert!(!unlocked_reply(output), "{output}");
-        }
     }
 
     #[test]

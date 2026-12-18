@@ -117,9 +117,4 @@ fn original_print_service_keeps_settings_policy_and_real_spooler_binding() {
     for bytes in &vendor {
         assert!(Dex::parse(bytes).unwrap().class(SERVICE).is_none());
     }
-    invokes(
-        &calls(&vendor, "Ldev/aim/server/SystemProcessHost$Server;", "main"),
-        SERVICE,
-        "<init>",
-    );
 }

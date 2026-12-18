@@ -55,7 +55,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = crate::app_host::test_temp_dir("boot-epoch");
+        let root = aim_paths::scratch_dir("boot-epoch");
         std::fs::create_dir(root.join("image")).unwrap();
         std::fs::create_dir(root.join("data")).unwrap();
         let driver = Driver::new();
@@ -345,7 +345,6 @@ fn empty_query_publication(
         .collect();
     owner.complete_shared_processes(process_order).unwrap();
     let context = Context {
-        access: None,
         scan_version: version,
         native_domains: None,
         boot_classes: None,
@@ -763,7 +762,6 @@ fn native_services_shutdown_detaches_boot_session_store_while_facade_is_retained
         package_runtime: Mutex::new(None),
         package_constructing: std::sync::atomic::AtomicBool::new(false),
         shutdown: Mutex::new(crate::Shutdown::open()),
-        app_host: None,
     });
     let retained_services = services.clone();
     assert!(
@@ -889,7 +887,6 @@ fn native_services_shutdown_closes_retained_boot_session_before_registry_release
         package_runtime: Mutex::new(None),
         package_constructing: std::sync::atomic::AtomicBool::new(false),
         shutdown: Mutex::new(crate::Shutdown::open()),
-        app_host: None,
     };
     services.shutdown().unwrap();
     assert!(

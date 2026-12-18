@@ -374,12 +374,7 @@ then retires the package's signing/alias keyset references. Shared sets and publ
 keys remain until their last owner disappears; upgrade aliases add no separate
 references and last-issued IDs never rewind (#823). KeySetData now restores
 KEYSET_UNASSIGNED=-1, including the original unversioned-settings reset. A keyset
-owner failure leaves the earlier domain removal in place. Boot removal clears
-implicit visibility and persisted preferred choices, posts keystore cleanup,
-removes setting/UID membership, reconciles modern permissions through the app host
-owner, then converts eligible shared UIDs and removes renamed-package mappings,
-with pre-ready home updates skipped and posted preferred-change broadcasts
-delivered by the app host's boot-completion owner (#798/#822).
+owner failure leaves the earlier domain removal in place.
 Between keyset retirement and visibility cleanup, the scan removes
 the deleted provider from native update-ownership denylist relations, preserving
 other providers for overlapping targets. Repeated additions accumulate, matching
