@@ -529,7 +529,16 @@ mod tests {
             },
             0
         );
-        assert_eq!(place(&staged, &volume).unwrap(), 7);
+        for i in 0..65 {
+            std::fs::write(staged.join(format!("data/system/users/0/{i}")), []).unwrap();
+        }
+        assert_eq!(place(&staged, &volume).unwrap(), 7 + 65);
+        let mut nonces = std::collections::HashSet::new();
+        for i in 0..65 {
+            let placed = policy(&format!("data/system/users/0/{i}")).unwrap();
+            assert_eq!(placed[..24], context[..24]);
+            assert!(nonces.insert(placed[24..].to_vec()));
+        }
         for path in [
             "data/system/packages.xml",
             "data/system/users",
