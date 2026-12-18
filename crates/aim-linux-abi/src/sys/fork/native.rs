@@ -223,11 +223,6 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(io)?;
     }
-    for (_, kind) in fdtab::fds_where(|k| matches!(k, fdtab::Kind::Event(_))) {
-        if let fdtab::Kind::Event(event) = kind {
-            crate::sys::event::share_event(&event)?;
-        }
-    }
     for (_, kind) in fdtab::fds_where(|k| matches!(k, fdtab::Kind::Timer(_))) {
         if let fdtab::Kind::Timer(timer) = kind {
             timer.share()?;

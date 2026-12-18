@@ -12,7 +12,8 @@ live in a per-boot shared memory table. Each open has its own offset.
 Ordinary proc and sysfs snapshots and their write handlers also use
 shared memory, including replies shared across fork. Signal descriptors
 share their masks through an atomic word in shared memory. Fresh and repeat
-headless boots reached completion and verified odsign. With one v2
+headless boots verified odsign before the eventfd change. Shared atomic
+eventfd counters passed guest fork and readiness tests. With one v2
 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.

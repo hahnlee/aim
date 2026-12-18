@@ -3,7 +3,7 @@
 //!
 //! Every guest fd is a real host fd, so dup, fork, close-on-exec and
 //! descriptor passing keep working. Some need Linux semantics on top: an
-//! eventfd is a datagram socketpair carrying counter records, a SEQPACKET
+//! eventfd uses a socketpair for readiness and a shared counter, a SEQPACKET
 //! socket is a framed stream socket, epoll and inotify are kqueues. Those
 //! fds are listed here and have their [`SLOW`] byte set, so the lean path in
 //! `trampoline.S` sends read, write, pread, pwrite and close on them to Rust.
@@ -2340,7 +2340,10 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
             return (fd, objects.get(i).cloned());
         }
         let k = match r.u32() {
-            0 => Kind::Event(event::load_event(r)),
+            0 => match event::load_event(r) {
+                Some(e) => Kind::Event(e),
+                None => return (fd, None),
+            },
             1 => Kind::Timer(event::load_timer(r)),
             2 => Kind::Sock(net::load_sock(r)),
             3 => Kind::Epoll(epoll::load(r)),

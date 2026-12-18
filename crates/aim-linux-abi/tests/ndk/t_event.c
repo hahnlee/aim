@@ -71,6 +71,53 @@ static void eventfd_blocking_wakeup(void) {
   close(fd);
 }
 
+// A writer blocked for more than one unit must wake on a read in a
+// different process, even though the socket stays writable throughout.
+static void eventfd_shared_overflow(void) {
+  int fd = eventfd(10, 0), ready[2];
+  CHECK(fd >= 0 && pipe(ready) == 0);
+  FORK_OR_SKIP(child);
+  if (!child) {
+    close(ready[0]);
+    alarm(3);
+    if (write(ready[1], "x", 1) != 1) _exit(1);
+    _exit(eventfd_write(fd, UINT64_MAX - 10) == 0 ? 0 : 2);
+  }
+  close(ready[1]);
+  char byte;
+  CHECK(read(ready[0], &byte, 1) == 1);
+  close(ready[0]);
+  usleep(50000);
+  struct pollfd interest = {.fd = fd, .events = POLLOUT};
+  CHECK(poll(&interest, 1, 0) == 1 && interest.revents == POLLOUT);
+  uint64_t value;
+  CHECK(eventfd_read(fd, &value) == 0 && value == 10);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(eventfd_read(fd, &value) == 0 && value == UINT64_MAX - 10);
+  close(fd);
+}
+
+static void eventfd_concurrent_writers(void) {
+  int fd = eventfd(0, EFD_NONBLOCK);
+  CHECK(fd >= 0);
+  FORK_OR_SKIP(child);
+  for (int i = 0; i < 1000; i++) {
+    if (eventfd_write(fd, child ? 1 : 2) != 0) {
+      if (!child) _exit(1);
+      CHECK(0);
+    }
+  }
+  if (!child) _exit(0);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  uint64_t value;
+  CHECK(eventfd_read(fd, &value) == 0 && value == 3000);
+  struct pollfd interest = {.fd = fd, .events = POLLIN};
+  CHECK(poll(&interest, 1, 0) == 0);
+  close(fd);
+}
+
 // EPOLLEXCLUSIVE as epoll_ctl(2) has it: ADD only, events within
 // EPOLLEXCLUSIVE_OK_BITS, no epoll target, and never modified once set.
 static void epoll_exclusive(void) {
@@ -376,6 +423,8 @@ int main(void) {
   RUN(eventfd_counter);
   RUN(eventfd_semaphore);
   RUN(eventfd_blocking_wakeup);
+  RUN(eventfd_shared_overflow);
+  RUN(eventfd_concurrent_writers);
   RUN(epoll_exclusive);
   RUN(epoll_level_edge_oneshot);
   RUN(epoll_hup_and_out);

@@ -4,20 +4,9 @@
 //! dup, fork and close like any fd, and kqueue sees them readable exactly
 //! when a read would not block.
 //!
-//! - **eventfd:** the counter lives in the socket as 8-byte records sent
-//!   from the hidden peer end; a read or write drains and sums them and
-//!   leaves the new count as one record. The count therefore survives fork
-//!   and is shared by every process holding the fd. The guest end is
-//!   writable while the peer end has room to receive, so filling the peer
-//!   end with empty records makes it unwritable: that is done while a write
-//!   of 1 would block, and only then (`eventfd_poll` drops EPOLLOUT at
-//!   ULLONG_MAX - 1, whoever waits). A read or write is one step under one
-//!   lock, `wqh.lock`: the description's mutex, and once a fork shares the
-//!   count, also a record lock on an unlinked file the processes share,
-//!   which Darwin drops with a process that dies holding it. A write that
-//!   waits for a read to make room (`eventfd_write`) sleeps on a kqueue
-//!   watching that file, made on its first such wait, and each read then
-//!   writes to the file, waking every waiter (`wake_up_locked_poll`).
+//! - **eventfd:** the count and read generation live in shared memory.
+//!   The socketpair provides kqueue readiness. Overflowing writers wait
+//!   on the read generation independently of POLLOUT.
 //! - **timerfd:** the timer kqueue's thread (`park`) sends a token record
 //!   when a timer expires; a read computes the expirations from the
 //!   timer's settings and drains the token. Fork shares the settings in a locked
@@ -33,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use super::clock::{self, Base, Deadline};
 use super::fdtab::{self, Kind};
-use crate::errno::{self, EAGAIN, EBADF, EINTR, EINVAL, EPERM};
+use crate::errno::{self, EAGAIN, EBADF, EINVAL, EPERM};
 
 /// Linux's ECANCELED.
 const ECANCELED: crate::errno::Errno = 125;
@@ -42,7 +31,7 @@ static TRACE_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 fn trace_event(fd: i32, operation: &str, value: u64, semaphore: bool) {
     if super::tracing()
         && TRACE_EVENT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 64).then_some(n + 1)
             })
             .is_ok()
@@ -104,61 +93,8 @@ fn drain(fd: i32) -> u64 {
     sum
 }
 
-pub struct EventFd {
-    peer: AtomicI32,
-    semaphore: bool,
-    lock: Mutex<()>,
-    /// The file whose record lock the processes sharing the count take,
-    /// and that reads write to for waiting writers; -1 until a fork shares
-    /// the count or a write first waits.
-    shared: AtomicI32,
-}
-
-impl Drop for EventFd {
-    fn drop(&mut self) {
-        close_peer(&self.peer);
-        close_peer(&self.shared);
-    }
-}
-
-/// A read or write's hold on the count ([`EventFd::locked`]).
-struct Locked<'a> {
-    _local: MutexGuard<'a, ()>,
-    shared: i32,
-}
-
-impl Drop for Locked<'_> {
-    fn drop(&mut self) {
-        if self.shared >= 0 {
-            if let Err(error) = record_lock(self.shared, libc::F_UNLCK) {
-                crate::diag!("eventfd shared unlock: errno {error}");
-            }
-        }
-    }
-}
-
-/// Takes (F_WRLCK) or drops (F_UNLCK) this process's lock on all of `fd`.
-fn record_lock(fd: i32, kind: i16) -> Result<(), crate::errno::Errno> {
-    // SAFETY: a zeroed flock is a valid whole-file range.
-    let mut range: libc::flock = unsafe { std::mem::zeroed() };
-    range.l_type = kind;
-    range.l_whence = libc::SEEK_SET as i16;
-    loop {
-        // SAFETY: fcntl with a flock on our stack.
-        if unsafe { libc::fcntl(fd, libc::F_SETLKW, &range) } == 0 {
-            return Ok(());
-        }
-        match errno::last() {
-            EINTR => continue,
-            error => return Err(error),
-        }
-    }
-}
-
-/// A new unlinked file for a shared count's record lock, hidden.
-fn lock_file() -> Result<i32, crate::errno::Errno> {
-    Ok(fdtab::hide(crate::vfs::unnamed_file("linux-abi-eventfd")?))
-}
+mod counter;
+pub use counter::EventFd;
 
 fn close_peer(peer: &AtomicI32) {
     let fd = peer.swap(-1, Ordering::Relaxed);
@@ -166,157 +102,6 @@ fn close_peer(peer: &AtomicI32) {
         if let Err(error) = fdtab::close_fork_private(fd) {
             crate::diag!("event private peer close: errno {error}");
         }
-    }
-}
-
-/// A waiting write's hidden kqueue on the count's lock file.
-struct ReadWatch(i32);
-
-impl Drop for ReadWatch {
-    fn drop(&mut self) {
-        if let Err(error) = fdtab::close_fork_private(self.0) {
-            crate::diag!("eventfd read watch close: errno {error}");
-        }
-    }
-}
-
-impl EventFd {
-    /// Holds the count against every other read and write of it.
-    fn locked(&self) -> Result<Locked<'_>, crate::errno::Errno> {
-        let local = self.lock.lock().unwrap();
-        let shared = self.shared.load(Ordering::Relaxed);
-        if shared >= 0 {
-            record_lock(shared, libc::F_WRLCK)?;
-        }
-        Ok(Locked {
-            _local: local,
-            shared,
-        })
-    }
-
-    /// A kqueue that reports the next read of the count ([`Self::read`]),
-    /// watching from now, under the lock, so that no read slips past.
-    fn watch_reads(&self) -> Result<ReadWatch, crate::errno::Errno> {
-        let mut file = self.shared.load(Ordering::Relaxed);
-        if file < 0 {
-            file = lock_file()?;
-            self.shared.store(file, Ordering::Relaxed);
-        }
-        Self::watch_writes(file)
-    }
-
-    fn watch_writes(file: i32) -> Result<ReadWatch, crate::errno::Errno> {
-        // SAFETY: plain kqueue creation.
-        let kq = unsafe { libc::kqueue() };
-        if kq < 0 {
-            return Err(errno::last());
-        }
-        // Out of the guest's way while the write waits, however long.
-        let kq = ReadWatch(fdtab::hide(kq));
-        fdtab::set_flags(kq.0, false, true);
-        // SAFETY: a zeroed kevent is valid; one change, no events out.
-        let mut change: libc::kevent = unsafe { std::mem::zeroed() };
-        change.ident = file as usize;
-        change.filter = libc::EVFILT_VNODE;
-        change.flags = libc::EV_ADD | libc::EV_CLEAR;
-        change.fflags = libc::NOTE_WRITE;
-        let r =
-            unsafe { libc::kevent(kq.0, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
-        if r < 0 {
-            return Err(errno::last());
-        }
-        Ok(kq)
-    }
-
-    /// Leaves `count` in the socket as one record (it was drained, so
-    /// there is room), and the guest end writable unless `full`.
-    fn put(&self, fd: i32, count: u64, full: bool) {
-        let peer = self.peer.load(Ordering::Relaxed);
-        if count > 0 {
-            send_record(peer, count);
-        }
-        if full {
-            while send_record(fd, 0) {}
-        } else {
-            while recv_record(peer).is_some() {}
-        }
-    }
-
-    fn try_read(&self, fd: i32, buf: u64, len: usize) -> Option<i64> {
-        if len < 8 {
-            return Some(-(EINVAL as i64));
-        }
-
-        let _g = match self.locked() {
-            Ok(g) => g,
-            Err(error) => return Some(-(error as i64)),
-        };
-        let count = drain(fd);
-        if count > 0 {
-            let v = if self.semaphore { 1 } else { count };
-            self.put(fd, count - v, false);
-            let waiters = self.shared.load(Ordering::Relaxed);
-            // SAFETY: writing one byte from a local to our file.
-            if waiters >= 0 && unsafe { libc::pwrite(waiters, [0u8].as_ptr().cast(), 1, 0) } != 1 {
-                crate::diag!("eventfd read wakeup: errno {}", errno::last());
-            }
-            // SAFETY: guest buffer of at least 8 bytes.
-            user_write!(buf, u64, v);
-            trace_event(fd, "read", v, self.semaphore);
-            return Some(8);
-        }
-        None
-    }
-
-    fn write(&self, fd: i32, buf: u64, len: usize) -> i64 {
-        if len < 8 {
-            return -(EINVAL as i64);
-        }
-        // SAFETY: guest buffer of at least 8 bytes.
-        let v = user_read!(buf, u64);
-        if v == u64::MAX {
-            return -(EINVAL as i64);
-        }
-        // A write of 0 never blocks: the count is at most ULLONG_MAX - 1.
-        while v > 0 {
-            let nonblocking = fdtab::nonblocking(fd);
-            let reads = {
-                let _g = match self.locked() {
-                    Ok(g) => g,
-                    Err(error) => return -(error as i64),
-                };
-                let count = drain(fd);
-                if u64::MAX - count > v {
-                    self.put(fd, count + v, count + v >= u64::MAX - 1);
-                    break;
-                }
-                self.put(fd, count, count >= u64::MAX - 1);
-                if nonblocking {
-                    return -(EAGAIN as i64);
-                }
-                match self.watch_reads() {
-                    Ok(kq) => kq,
-                    Err(error) => return -(error as i64),
-                }
-            };
-            // SAFETY: a zeroed kevent receives the one event.
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-            let r = unsafe {
-                libc::kevent(
-                    reads.0,
-                    std::ptr::null(),
-                    0,
-                    &mut event,
-                    1,
-                    std::ptr::null(),
-                )
-            };
-            if r < 0 {
-                return -(errno::last() as i64);
-            }
-        }
-        trace_event(fd, "write", v, self.semaphore);
-        8
     }
 }
 
@@ -329,18 +114,16 @@ pub fn eventfd2(a: [u64; 6]) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    if init > 0 {
-        send_record(peer, init);
-    }
-    fdtab::insert(
-        fd,
-        Kind::Event(Arc::new(EventFd {
-            peer: AtomicI32::new(peer),
-            semaphore: flags & EFD_SEMAPHORE != 0,
-            lock: Mutex::new(()),
-            shared: AtomicI32::new(-1),
-        })),
-    );
+    let counter = match EventFd::new(peer, flags & EFD_SEMAPHORE != 0, init) {
+        Ok(counter) => counter,
+        Err(e) => {
+            unsafe {
+                libc::close(fd);
+            }
+            return -(e as i64);
+        }
+    };
+    fdtab::insert(fd, Kind::Event(counter));
     if let Err(error) = fdtab::publish_guest(fd) {
         fdtab::on_close(fd);
         unsafe {
@@ -604,7 +387,7 @@ const TIMER: u32 = 3;
 pub(super) fn export(kind: Option<&Kind>, files: &mut Vec<i32>) -> Result<u32, i32> {
     match kind {
         Some(Kind::Event(e)) => {
-            files.extend([e.peer.load(Ordering::Relaxed), share_event(e)?]);
+            files.extend([e.peer.load(Ordering::Relaxed), e.shared]);
             Ok(if e.semaphore { SEMAPHORE } else { COUNTER })
         }
         Some(Kind::Timer(t)) => {
@@ -630,12 +413,7 @@ pub(super) fn import(tag: u32, files: Vec<std::os::fd::OwnedFd>) -> Result<Kind,
     let peer = fdtab::hide(peer.into_raw_fd());
     let shared = fdtab::hide(shared.into_raw_fd());
     if tag < TIMER {
-        return Ok(Kind::Event(Arc::new(EventFd {
-            peer: AtomicI32::new(peer),
-            semaphore: tag == SEMAPHORE,
-            lock: Mutex::new(()),
-            shared: AtomicI32::new(shared),
-        })));
+        return EventFd::map(peer, tag == SEMAPHORE, shared).map(Kind::Event);
     }
     let t = Arc::new(TimerFd::new(peer, Base::from_index(tag - TIMER), shared));
     super::park::watch_timer(shared)?;
@@ -644,41 +422,24 @@ pub(super) fn import(tag: u32, files: Vec<std::os::fd::OwnedFd>) -> Result<Kind,
     Ok(Kind::Timer(t))
 }
 
-/// Fork: an eventfd is its hidden peer (inherited), its mode and the lock
-/// file the parent and child share from now on, made under the local lock
-/// so that no read or write of the parent's straddles the change.
+/// Both the notification peer and counter survive a spawned fork.
 pub(super) fn save_event(e: &EventFd, w: &mut super::fork_state::Writer) {
     let peer = e.peer.load(Ordering::Relaxed);
     w.retain_private(peer);
     w.i32(peer);
     w.bool(e.semaphore);
-    match share_event(e) {
-        Ok(shared) => {
-            w.retain_private(shared);
-            w.i32(shared);
-        }
-        Err(error) => w.error(error),
-    }
+    w.retain_private(e.shared);
+    w.i32(e.shared);
 }
 
-pub(super) fn share_event(e: &EventFd) -> Result<i32, crate::errno::Errno> {
-    let _g = e.lock.lock().unwrap();
-    let mut shared = e.shared.load(Ordering::Relaxed);
-    if shared < 0 {
-        shared = lock_file()?;
-        e.shared.store(shared, Ordering::Relaxed);
+pub(super) fn load_event(r: &mut super::fork_state::Reader) -> Option<Arc<EventFd>> {
+    let (peer, semaphore, shared) = (r.i32(), r.bool(), r.i32());
+    if !r.intact() {
+        return None;
     }
-    Ok(shared)
-}
-
-pub(super) fn load_event(r: &mut super::fork_state::Reader) -> Arc<EventFd> {
-    let peer = r.i32();
-    Arc::new(EventFd {
-        peer: AtomicI32::new(peer),
-        semaphore: r.bool(),
-        lock: Mutex::new(()),
-        shared: AtomicI32::new(r.i32()),
-    })
+    EventFd::map(peer, semaphore, shared)
+        .map_err(|_| r.invalidate())
+        .ok()
 }
 
 /// Keep both the socket peer and the shared deadline across spawn.
@@ -1200,7 +961,7 @@ mod count_tests {
     /// Whether a write on `fd` has started waiting for reads.
     fn watched(fd: i64) -> bool {
         match fdtab::get(fd as i32) {
-            Some(Kind::Event(e)) => e.shared.load(Ordering::Relaxed) >= 0,
+            Some(Kind::Event(e)) => e.waiting(),
             _ => false,
         }
     }
@@ -1334,66 +1095,47 @@ mod count_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(writer.join().unwrap(), -(EINTR as i64));
+        assert_eq!(writer.join().unwrap(), -(errno::EINTR as i64));
         assert!(writable(counter));
         assert_eq!(read_count(counter), 10);
         assert_eq!(super::super::fs::close([counter as u64, 0, 0, 0, 0, 0]), 0);
     }
 
-    /// Once a fork shares the count, a write waits for a read or write of
-    /// another process sharing it to finish (`wqh.lock` is one lock).
     #[test]
-    fn a_shared_count_is_one_lock_across_processes() {
-        // A Darwin fork child runs below.
+    fn concurrent_mappings_share_one_counter() {
         if fdtab::isolated_kernel_test(
-            "sys::event::count_tests::a_shared_count_is_one_lock_across_processes",
+            "sys::event::count_tests::concurrent_mappings_share_one_counter",
         ) {
             return;
         }
         let _view = crate::vfs::test_view();
-        let counter = eventfd2([0, O_NONBLOCK, 0, 0, 0, 0]);
-        assert!(counter >= 0);
-        let Some(Kind::Event(e)) = fdtab::get(counter as i32) else {
-            panic!("no eventfd")
+        let fd = eventfd2([0, O_NONBLOCK, 0, 0, 0, 0]);
+        assert!(fd >= 0);
+        let Some(Kind::Event(e)) = fdtab::get(fd as i32) else {
+            panic!("eventfd")
         };
-        save_event(&e, &mut super::super::fork_state::Writer::default());
-        let shared = e.shared.load(Ordering::Relaxed);
-        assert!(shared >= 0);
-        let mut ready = [0i32; 2];
-        // SAFETY: a pipe into a local array.
-        assert_eq!(unsafe { libc::pipe(ready.as_mut_ptr()) }, 0);
-        // SAFETY: the child only locks, writes, sleeps and exits.
-        let child = unsafe { libc::fork() };
-        if child == 0 {
-            unsafe {
-                if record_lock(shared, libc::F_WRLCK).is_ok() {
-                    libc::write(ready[1], [1u8].as_ptr().cast(), 1);
-                    libc::usleep(200_000);
-                }
-                libc::_exit(0);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(e.shared, &mut st) }, 0);
+        assert_eq!(st.st_mode & libc::S_IFMT, 0);
+        let dup = |fd| {
+            let n = unsafe { libc::dup(fd) };
+            assert!(n >= 0);
+            fdtab::hide(n)
+        };
+        let other =
+            EventFd::map(dup(e.peer.load(Ordering::Relaxed)), false, dup(e.shared)).unwrap();
+        let writer = std::thread::spawn(move || {
+            let one = 1u64;
+            for _ in 0..1000 {
+                assert_eq!(other.write(fd as i32, &one as *const _ as u64, 8), 8);
             }
+        });
+        for _ in 0..1000 {
+            assert_eq!(write_count(fd, 1), 8);
         }
-        assert!(child > 0);
-        let mut byte = 0u8;
-        // SAFETY: reading a byte into a local.
-        assert_eq!(
-            unsafe { libc::read(ready[0], (&mut byte as *mut u8).cast(), 1) },
-            1
-        );
-        let start = std::time::Instant::now();
-        assert_eq!(write_count(counter, 1), 8);
-        assert!(start.elapsed() >= std::time::Duration::from_millis(100));
-        // SAFETY: reaping the child forked above.
-        assert_eq!(
-            unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) },
-            child
-        );
-        assert_eq!(read_count(counter), 1);
-        // SAFETY: our pipe.
-        unsafe {
-            libc::close(ready[0]);
-            libc::close(ready[1]);
-        }
-        assert_eq!(super::super::fs::close([counter as u64, 0, 0, 0, 0, 0]), 0);
+        writer.join().unwrap();
+        assert_eq!(read_count(fd), 2000);
+        assert_eq!(read_count(fd), -(EAGAIN as i64));
+        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
     }
 }

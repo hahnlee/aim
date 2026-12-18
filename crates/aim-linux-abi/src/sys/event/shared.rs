@@ -1,6 +1,6 @@
 //! After fork the socket still conveys readiness. Its token and the
 //! deadline must change under the same lock in every process.
-use super::{Base, MutexGuard, Ordering, TimerFd, TimerState, lock_file, record_lock};
+use super::{Base, MutexGuard, Ordering, TimerFd, TimerState};
 use crate::errno::{self, Errno};
 use std::ops::{Deref, DerefMut};
 
@@ -127,4 +127,27 @@ impl TimerFd {
         self.shared.store(fd, Ordering::Relaxed);
         Ok(fd)
     }
+}
+
+/// Takes (F_WRLCK) or drops (F_UNLCK) this process's lock on all of `fd`.
+fn record_lock(fd: i32, kind: i16) -> Result<(), crate::errno::Errno> {
+    // SAFETY: a zeroed flock is a valid whole-file range.
+    let mut range: libc::flock = unsafe { std::mem::zeroed() };
+    range.l_type = kind;
+    range.l_whence = libc::SEEK_SET as i16;
+    loop {
+        // SAFETY: fcntl with a flock on our stack.
+        if unsafe { libc::fcntl(fd, libc::F_SETLKW, &range) } == 0 {
+            return Ok(());
+        }
+        match errno::last() {
+            errno::EINTR => continue,
+            error => return Err(error),
+        }
+    }
+}
+
+/// A new unlinked file for shared timer state, hidden.
+fn lock_file() -> Result<i32, crate::errno::Errno> {
+    Ok(super::fdtab::hide(crate::vfs::unnamed_file("linux-abi-timerfd")?))
 }
