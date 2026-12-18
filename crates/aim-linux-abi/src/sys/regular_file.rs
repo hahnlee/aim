@@ -132,7 +132,8 @@ impl Description {
     /// Writable opens already hold a writer lease until final close. A
     /// read-only O_TRUNC needs a temporary lease on the same inode.
     pub(super) fn mutation_lease(&self, fd: BorrowedFd<'_>) -> Result<Option<WriterLease>, Errno> {
-        if self.writer.is_some() {
+        if let Some(writer) = &self.writer {
+            writer.check_live().map_err(io)?;
             if Identity::from_fd(fd).map_err(io)? != self.identity {
                 return Err(errno::EBADF);
             }
@@ -149,6 +150,11 @@ impl Description {
         if !matches!(self.flags & 3, 1 | 2) {
             return Err(errno::EBADF);
         }
+        self.writer
+            .as_ref()
+            .ok_or(errno::EBADF)?
+            .check_live()
+            .map_err(io)?;
         if self.store.lookup(self.identity).map_err(core)?.is_some() {
             return Err(errno::EPERM);
         }

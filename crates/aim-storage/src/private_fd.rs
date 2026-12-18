@@ -408,3 +408,27 @@ mod tests {
         println!("PRIVATE_FD_OWNER_EXECUTED");
     }
 }
+
+pub(crate) fn pipe() -> io::Result<(PrivateFd, PrivateFd)> {
+    let (_, mut fds) = receive_allocations(|| {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fds = fds
+            .into_iter()
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .collect::<Vec<_>>();
+        for fd in &fds {
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+                || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(((), fds))
+    })?;
+    let write = fds.pop().unwrap();
+    let read = fds.pop().unwrap();
+    Ok((read, write))
+}

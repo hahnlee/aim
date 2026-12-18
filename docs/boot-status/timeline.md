@@ -512,9 +512,12 @@ truncation and allocation. Read-only `O_TRUNC` takes a temporary lease.
 The fs-verity store reuses the type check's stat on the same borrowed
 descriptor to identify the inode. Writer admission rechecks identity.
 
-Each device uses two lease files for writers and denials. Only a
-transferable writer seeks to its slot so the receiver can validate it.
-The shared lease table uses the same 62-bit inode hash and two tag bits
+The native fs-verity owner retains pipe readers and drains kqueue EOF
+events before each claim or import. Writer imports must match both the
+kernel pipe identity and the full inode identity. An unavailable configured
+owner fails admission. Standalone stores without an owner use separate
+writer and denial lock ranges in one file per device.
+The shared lease table uses a 62-bit inode hash and two tag bits
 to separate offsets, admission and enable operations. Enable can outlive
 admission and excludes competing builds without waiting for them.
 

@@ -14,8 +14,8 @@ can hold 64 distinct active keys before returning ENOLCK.
 
 DATA file offsets, fs-verity admission and enable operations use separate
 keys in the shared lease table. Concurrent enable attempts return EBUSY.
-Only writers and writer denials use host lock files for final-close
-semantics across descriptor transfers.
+The native fs-verity owner issues anonymous pipes for writers and writer
+denials. The last close across FD transfers signals EOF to the owner.
 
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. File and directory creation reuse the initial child
