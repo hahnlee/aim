@@ -118,7 +118,9 @@ masks use shared objects. Eventfd uses a shared counter and an anonymous pipe fo
 kqueue notifications. Read notifications start on first observation. Inotify shares a mutation
 ring across AIM processes and checks APFS generations.
 
-Each memfd inode owns its 2 MiB Mach entries directly. Shared memory
+Each memfd inode owns its 2 MiB Mach entries directly. Shared views
+inherit sharing explicitly and source write checks query only basic Mach
+region information. See [memfd measurements](boot-status/performance.md#memfd-shared-views). Shared memory
 holds inode metadata, seals and open offsets. A socket endpoint keeps
 each description alive across fork, Binder and SCM_RIGHTS. Reopens get
 independent offsets. The GPU daemon and display map the same Mach entries
