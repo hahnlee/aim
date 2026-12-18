@@ -667,7 +667,8 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
     let paths = vfs::HostPathView::capture();
     let stack = stack().unwrap_or_default();
     let mut out = Vec::new();
-    let mut regions = regions.peekable();
+    let internal = aim_storage::kernfs::kernel_mappings();
+    let mut regions = regions.filter(|r| !internal(r.start, r.end)).peekable();
     while let Some(mut r) = regions.next() {
         // The string pages are the top of the stack, mapped from the
         // process record (`procrec`): one `[stack]` with the rest.
@@ -2407,6 +2408,31 @@ pub fn is_self_exe(path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maps_hide_kernel_tables_but_keep_guest_aliases() {
+        use crate::sys::mem::PAGE;
+        let (_view, root) = crate::vfs::test_view();
+        let dir = root.join("proc-mapping-table");
+        std::fs::create_dir(&dir).unwrap();
+        let record = aim_storage::process_record::Record::reserve(&dir, PAGE).unwrap();
+        let base = record.address();
+        let alias = crate::patch::vm::alias(base, PAGE, None, libc::PROT_READ).unwrap();
+        let maps = super::vmas();
+        let clipped = super::vmas_in(base, base + PAGE);
+        // SAFETY: only the test alias is released here.
+        unsafe { libc::munmap(alias as *mut _, PAGE as usize) };
+        drop(record);
+        aim_storage::kernfs::retire(&dir).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let visible = |addr| {
+            maps.iter()
+                .any(|v| (v.region.start..v.region.end).contains(&addr))
+        };
+        assert!(!visible(base));
+        assert!(visible(alias));
+        assert!(clipped.is_empty());
+    }
+
     #[test]
     fn full_map_keeps_a_region_crossing_the_arena_probe_whole() {
         use crate::sys::{arena, mem::PAGE};

@@ -164,6 +164,22 @@ struct Mapping {
     name: CString,
 }
 static MAPS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
+/// Pin the runtime's kernel tables during a guest VM walk. Aliases mapped
+/// elsewhere (including guest stack pages) remain guest-visible.
+pub fn kernel_mappings() -> impl Fn(u64, u64) -> bool {
+    let regions: Vec<_> = MAPS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.region.clone())
+        .collect();
+    move |start, end| {
+        regions
+            .iter()
+            .any(|r| start >= r.0 as u64 && end <= (r.0 + LEN) as u64)
+    }
+}
+
 extern "C" fn cleanup() {
     let Ok(maps) = MAPS.try_lock() else { return };
     for map in maps.iter() {
