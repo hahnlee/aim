@@ -139,8 +139,8 @@ vnode notes when it fires and drop POLLIN|POLLRDNORM for notes that decode to
 nothing, so a level-triggered wait on it sleeps; an event equal to the last
 queued one is merged into it, and past 16384 queued events
 (/proc/sys/fs/inotify/max_queued_events) one IN_Q_OVERFLOW (wd -1) is queued
-(#2670). Directory watches record local creates, links, removals and ordinary
-renames until kqueue wakes the reader. A matching APFS generation delta
+(#2670). Directory watches share a 16,384-record ring of creates, links, removals
+and ordinary renames across AIM processes until kqueue wakes the reader. A matching APFS generation delta
 lets the reader refresh only affected names and pair moves by cookie.
 External changes, generation mismatches, unavailable counters, oversized
 batches and the first notification after watch reconstruction use a directory

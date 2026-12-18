@@ -1,12 +1,12 @@
 //! Keep names alongside coalesced vnode notes. Only trust the batch when
 //! the directory generation accounts for every mutation since the last read.
+use aim_storage::kernfs::Notifications;
 use std::ffi::{CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::{IN_CREATE, IN_DELETE, IN_ISDIR, MAX_QUEUED_EVENTS};
+use super::{IN_CREATE, IN_DELETE, IN_ISDIR};
 
 pub(super) struct Change {
     pub name: Vec<u8>,
@@ -16,17 +16,27 @@ pub(super) struct Change {
 
 struct Directory {
     fd: i32,
-    path: PathBuf,
+    key: u64,
+    cursor: u64,
     generation: Option<u32>,
-    count: u32,
-    changes: Vec<Change>,
 }
 
 static DIRS: Mutex<Vec<Directory>> = Mutex::new(Vec::new());
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn journal() -> Option<&'static Notifications> {
+    static LOG: std::sync::OnceLock<Option<Notifications>> = std::sync::OnceLock::new();
+    let root = crate::vfs::runtime_dir()?;
+    LOG.get_or_init(|| Notifications::open(root).ok()).as_ref()
+}
+
+fn key(path: &Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    path.hash(&mut hash);
+    hash.finish()
+}
 const IN_MOVED_FROM: u32 = 0x40;
 const IN_MOVED_TO: u32 = 0x80;
-static COOKIE: AtomicU32 = AtomicU32::new(1);
 
 fn generation(fd: i32) -> Option<u32> {
     let mut attrs: libc::attrlist = unsafe { std::mem::zeroed() };
@@ -51,32 +61,47 @@ fn path(p: &CStr) -> &Path {
 }
 
 pub(super) fn register(fd: i32, host: &CStr, restored: bool) {
+    let Some(log) = journal() else { return };
     let mut dirs = DIRS.lock().unwrap();
+    let key = key(path(host));
+    let _lock = log.lock();
     dirs.push(Directory {
         fd,
-        path: path(host).to_owned(),
+        key,
+        cursor: log.watch(key),
         generation: if restored { None } else { generation(fd) },
-        count: 0,
-        changes: Vec::new(),
     });
-    ACTIVE.store(true, Ordering::Release);
 }
 
 pub(super) fn unregister(fd: i32) {
-    let mut dirs = DIRS.lock().unwrap();
-    dirs.retain(|d| d.fd != fd);
-    ACTIVE.store(!dirs.is_empty(), Ordering::Release);
+    DIRS.lock().unwrap().retain(|d| d.fd != fd);
 }
 
 pub(super) fn take(fd: i32) -> Option<Vec<Change>> {
     let mut dirs = DIRS.lock().unwrap();
     let d = dirs.iter_mut().find(|d| d.fd == fd)?;
+    let guard = journal()?.lock();
     let now = generation(fd);
     let previous = std::mem::replace(&mut d.generation, now);
-    let count = std::mem::take(&mut d.count);
-    let changes = std::mem::take(&mut d.changes);
-    (count > 0
-        && changes.len() <= MAX_QUEUED_EVENTS
+    let mut changes = Vec::new();
+    let mut count = 0;
+    let complete = guard.drain(d.key, &mut d.cursor, |name, mask, cookie| {
+        // Both halves of a rename in one directory advance APFS only once.
+        if !(mask & IN_MOVED_TO != 0
+            && changes
+                .last()
+                .is_some_and(|c: &Change| c.cookie == cookie && c.mask & IN_MOVED_FROM != 0))
+        {
+            count += 1;
+        }
+        changes.push(Change {
+            name: name.to_vec(),
+            mask,
+            cookie,
+        });
+    });
+    (complete
+        && count > 0
         && previous
             .zip(now)
             .is_some_and(|(a, b)| b.wrapping_sub(a) == count))
@@ -84,7 +109,7 @@ pub(super) fn take(fd: i32) -> Option<Vec<Change>> {
 }
 
 pub(in crate::sys) fn active() -> bool {
-    ACTIVE.load(Ordering::Acquire)
+    journal().is_some_and(Notifications::active)
 }
 
 pub(in crate::sys) fn create(p: &CStr, dir: bool, op: impl FnOnce() -> i32) -> i32 {
@@ -99,51 +124,42 @@ pub(in crate::sys) fn rename(from: &CStr, to: &CStr, op: impl FnOnce() -> i32) -
     mutate(from, Some(to), IN_MOVED_FROM, false, op)
 }
 
-fn mutate(p: &CStr, to: Option<&CStr>, mask: u32, dir: bool, op: impl FnOnce() -> i32) -> i32 {
-    if !active() {
+fn mutate<'a>(
+    p: &'a CStr,
+    to: Option<&'a CStr>,
+    mask: u32,
+    dir: bool,
+    op: impl FnOnce() -> i32,
+) -> i32 {
+    let Some(log) = journal().filter(|j| j.active()) else {
         return op();
-    }
-    let src = path(p);
-    let dst = to.map(path);
-    let matches = |d: &Directory, p: &Path| p.parent() == Some(d.path.as_path());
-    let mut dirs = DIRS.lock().unwrap();
-    if !dirs
-        .iter()
-        .any(|d| matches(d, src) || dst.is_some_and(|t| matches(d, t)))
-    {
-        drop(dirs);
-        return op();
-    }
-    let dir = dir || (to.is_some() && src.symlink_metadata().is_ok_and(|m| m.is_dir()));
-    // Only the raw mutation is inside the lock. A reader awakened by the
-    // syscall must see its name before consuming the vnode note.
-    let rc = op();
-    if rc < 0 {
-        return rc;
-    }
-    let cookie = if to.is_some() {
-        COOKIE.fetch_add(1, Ordering::Relaxed).max(1)
-    } else {
-        0
     };
-    for d in dirs.iter_mut() {
-        let mut changed = false;
-        for (target, kind) in [(Some(src), mask), (dst, IN_MOVED_TO)] {
-            if let Some(t) = target
-                && matches(d, t)
-                && let Some(name) = t.file_name()
-            {
-                changed = true;
-                if d.changes.len() <= MAX_QUEUED_EVENTS {
-                    d.changes.push(Change {
-                        name: name.as_bytes().to_vec(),
-                        mask: kind | if dir { IN_ISDIR } else { 0 },
-                        cookie,
-                    });
-                }
+    let target = |p: &'a Path| {
+        let k = key(p.parent()?);
+        if !log.watched(k) {
+            return None;
+        }
+        Some((k, p.file_name()?.as_bytes()))
+    };
+    let src = target(path(p));
+    let dst = to.and_then(|p| target(path(p)));
+    if src.is_none() && dst.is_none() {
+        return op();
+    }
+    let mut guard = log.lock();
+    let dir = dir || (to.is_some() && path(p).symlink_metadata().is_ok_and(|m| m.is_dir()));
+    let rc = op();
+    if rc >= 0 {
+        let cookie = if to.is_some() {
+            (guard.sequence() as u32).wrapping_add(1).max(1)
+        } else {
+            0
+        };
+        for (item, kind) in [(src, mask), (dst, IN_MOVED_TO)] {
+            if let Some((k, name)) = item {
+                guard.push(k, name, kind | if dir { IN_ISDIR } else { 0 }, cookie);
             }
         }
-        d.count = d.count.saturating_add(changed as u32);
     }
     rc
 }

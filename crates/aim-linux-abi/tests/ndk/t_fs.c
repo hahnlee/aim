@@ -512,9 +512,14 @@ static void inotify_transient(void) {
   int in = inotify_init1(IN_NONBLOCK);
   int wd = inotify_add_watch(in, p("batch"), IN_CREATE | IN_DELETE | IN_MOVE);
   CHECK(wd > 0);
-  CHECK(mkdir(p("batch/a"), 0700) == 0);
-  CHECK(rename(p("batch/a"), p("batch/b")) == 0);
-  CHECK(rmdir(p("batch/b")) == 0);
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    close(in);
+    if (mkdir(p("batch/a"), 0700) || rename(p("batch/a"), p("batch/b")) || rmdir(p("batch/b"))) _exit(1);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   char buf[4096];
   ssize_t n = read(in, buf, sizeof buf);
   size_t off = 0;

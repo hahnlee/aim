@@ -35,6 +35,7 @@ struct Entry {
 #[repr(C)]
 struct Table {
     writer: AtomicI32,
+    journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
 }
@@ -415,5 +416,123 @@ impl Guard<'_> {
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         self.lock().store(0, Release);
+    }
+}
+
+// Namespace events use a separate lock so an APFS mutation never holds
+// up access to controls. The ring is advisory; overflow requires a rescan.
+const RECORDS: usize = 16384;
+#[repr(C)]
+struct Record {
+    directory: u64,
+    mask: u32,
+    cookie: u32,
+    len: u16,
+    name: [u8; 255],
+}
+#[repr(C)]
+struct Journal {
+    owner: AtomicI32,
+    watching: AtomicU32,
+    filters: [AtomicU32; 256],
+    sequence: std::sync::atomic::AtomicU64,
+    records: [Record; RECORDS],
+}
+
+pub struct Notifications(Arc<Region>);
+impl Notifications {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        Ok(Self(mapping(
+            Identity::from_stat(&stat(root)?).to_bytes(),
+            true,
+        )?))
+    }
+    fn ptr(&self) -> *mut Journal {
+        unsafe { &raw mut (*(self.0.0 as *mut Table)).journal }
+    }
+    pub fn active(&self) -> bool {
+        unsafe { (*self.ptr()).watching.load(Acquire) != 0 }
+    }
+    fn filter(&self, key: u64) -> (&AtomicU32, u32) {
+        (
+            unsafe { &(*self.ptr()).filters[(key as usize >> 5) % 256] },
+            1 << (key & 31),
+        )
+    }
+    pub fn watch(&self, key: u64) -> u64 {
+        let (word, bit) = self.filter(key);
+        word.fetch_or(bit, Release);
+        unsafe {
+            (*self.ptr()).watching.store(1, Release);
+            (*self.ptr()).sequence.load(Acquire)
+        }
+    }
+    pub fn watched(&self, key: u64) -> bool {
+        let (word, bit) = self.filter(key);
+        word.load(Acquire) & bit != 0
+    }
+    pub fn lock(&self) -> NotificationGuard<'_> {
+        let owner = unsafe { &(*self.ptr()).owner };
+        let pid = unsafe { libc::getpid() };
+        while let Err(other) = owner.compare_exchange(0, pid, Acquire, Acquire) {
+            if other != pid
+                && unsafe { libc::kill(other, 0) } < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                let _ = owner.compare_exchange(other, 0, Release, Acquire);
+            }
+            std::thread::yield_now();
+        }
+        NotificationGuard(self)
+    }
+}
+pub struct NotificationGuard<'a>(&'a Notifications);
+impl Drop for NotificationGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { (*self.0.ptr()).owner.store(0, Release) }
+    }
+}
+impl NotificationGuard<'_> {
+    pub fn sequence(&self) -> u64 {
+        unsafe { (*self.0.ptr()).sequence.load(Acquire) }
+    }
+    pub fn push(&mut self, directory: u64, name: &[u8], mask: u32, cookie: u32) {
+        if name.len() > 255 {
+            return;
+        }
+        let n = self.sequence();
+        // SAFETY: a single writer publishes only fully initialized records.
+        unsafe {
+            let j = self.0.ptr();
+            let r = &mut (*j).records[n as usize % RECORDS];
+            r.directory = directory;
+            r.name[..name.len()].copy_from_slice(name);
+            r.len = name.len() as u16;
+            r.mask = mask;
+            r.cookie = cookie;
+            (*j).sequence.store(n.wrapping_add(1), Release);
+        }
+    }
+    pub fn drain(
+        &self,
+        directory: u64,
+        cursor: &mut u64,
+        mut visit: impl FnMut(&[u8], u32, u32),
+    ) -> bool {
+        let end = self.sequence();
+        let start = std::mem::replace(cursor, end);
+        if end.wrapping_sub(start) > RECORDS as u64 {
+            return false;
+        }
+        for n in start..end {
+            let r = unsafe { &(*self.0.ptr()).records[n as usize % RECORDS] };
+            if r.directory == directory {
+                let Some(name) = r.name.get(..r.len as usize) else {
+                    return false;
+                };
+                visit(name, r.mask, r.cookie);
+            }
+        }
+        true
     }
 }

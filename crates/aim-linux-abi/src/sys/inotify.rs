@@ -1,14 +1,14 @@
 //! inotify over kqueue EVFILT_VNODE.
 //!
 //! An inotify fd is a kqueue with one vnode knote per watch. Directory
-//! watches consume named local mutations when the vnode generation matches.
+//! watches consume named mutations across AIM processes when the vnode generation matches.
 //! Other changes use a snapshot diff. A
 //! write into a file changes nothing of its directory's vnode on Darwin,
 //! so a directory watch that asks for IN_MODIFY or IN_CLOSE_WRITE also has
 //! a knote on each regular file in it, which reports them for that entry.
 //! A file watch reports IN_MODIFY/IN_CLOSE_WRITE on writes. Self events
 //! (IN_ATTRIB, IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED) come from the
-//! knote. Local renames carry paired move cookies.
+//! knote. AIM renames carry paired move cookies.
 //!
 //! Events are decoded into a queue when read or polled; while the queue
 //! is not empty, a user event keeps the kqueue readable. A vnode note may
