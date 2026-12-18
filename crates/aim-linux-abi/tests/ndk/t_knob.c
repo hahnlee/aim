@@ -174,6 +174,11 @@ static void proc_targets(void) {
   int attr = open("/proc/self/attr/current", O_WRONLY | O_CLOEXEC);
   CHECK(oom >= 0 && comm >= 0 && attr >= 0);
   char original[32];
+  CHECK(read(comm, original, 1) == -1 && errno == EBADF);
+  CHECK(pread(oom, original, 1, 0) == -1 && errno == EBADF);
+  int ro = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
+  CHECK(ro >= 0 && write(ro, "x", 1) == -1 && errno == EBADF);
+  CHECK(close(ro) == 0);
   CHECK(slurp("/proc/self/oom_score_adj", original, sizeof original) > 0);
   FORK_OR_SKIP(pid);
   if (pid == 0) {

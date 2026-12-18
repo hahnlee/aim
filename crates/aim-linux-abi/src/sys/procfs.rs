@@ -2079,10 +2079,11 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             return Some(-(EACCES as i64));
         }
         let value = super::cred::oom_score_adj_of(p).unwrap_or(0);
-        return Some(super::knob::open(
+        return Some(super::control::task_snapshot(
+            &canon,
             format!("{value}\n").as_bytes(),
-            cloexec,
-            super::knob::Knob::OomScoreAdj(p),
+            flags,
+            Some(super::knob::Knob::OomScoreAdj(p)),
         ));
     }
     if !device_tree(guest)
@@ -2109,10 +2110,11 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     }
     if let Some(tid) = comm_tid(&canon) {
         let name = thread_comm(pid(), tid).unwrap_or_else(|| comm(pid()));
-        return Some(super::knob::open(
+        return Some(super::control::task_snapshot(
+            &canon,
             format!("{name}\n").as_bytes(),
-            cloexec,
-            super::knob::Knob::Comm(tid),
+            flags,
+            Some(super::knob::Knob::Comm(tid)),
         ));
     }
     if write && let Some(dev) = super::uevent::attribute(&canon) {

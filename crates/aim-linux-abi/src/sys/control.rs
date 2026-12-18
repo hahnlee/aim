@@ -77,7 +77,7 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
 // The Darwin shared-memory object is the open description. Its last
 // descriptor releases it, including after fork, exec or SCM_RIGHTS.
 const MAGIC: u64 = u64::from_le_bytes(*b"AIMctl01");
-const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc01");
+const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc02");
 const PAGE: usize = 16384;
 const _: () = assert!(std::mem::size_of::<Header>() <= PAGE);
 #[repr(C)]
@@ -88,6 +88,8 @@ struct Header {
     flags: AtomicI32,
     length: u32,
     path: [u8; libc::PATH_MAX as usize],
+    task: i32,
+    operation: u32,
 }
 
 struct Mapping(*mut Header, usize);
@@ -158,16 +160,20 @@ pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
     if flags & super::fs::O_PATH != 0 {
         return fdtab::PathDescription::open_control(host, flags);
     }
-    create(host, flags, None)
+    create(host, flags, None, None)
 }
 
 pub(super) fn snapshot(guest: &str, data: &[u8], flags: u64) -> i64 {
-    let fd = user_try!(create(Path::new(guest), flags, Some(data)));
+    task_snapshot(guest, data, flags, None)
+}
+
+pub(super) fn task_snapshot(guest: &str, data: &[u8], flags: u64, owner: Option<Knob>) -> i64 {
+    let fd = user_try!(create(Path::new(guest), flags, Some(data), owner));
     fdtab::insert(fd, Kind::Snapshot(guest.into()));
     fd as i64
 }
 
-fn create(host: &Path, flags: u64, data: Option<&[u8]>) -> Result<i32, Errno> {
+fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> Result<i32, Errno> {
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
     let size = data.map_or(0, |bytes| bytes.len());
     let len = (std::mem::size_of::<Header>() + size).next_multiple_of(PAGE);
@@ -198,6 +204,12 @@ fn create(host: &Path, flags: u64, data: Option<&[u8]>) -> Result<i32, Errno> {
     let h = unsafe { &mut *map.0 };
     h.magic = if data.is_some() { SNAPSHOT } else { MAGIC };
     h.size = size as u64;
+    (h.operation, h.task) = match owner {
+        None => (0, 0),
+        Some(Knob::Comm(tid)) => (1, tid),
+        Some(Knob::OomScoreAdj(pid)) => (2, pid),
+        _ => return Err(errno::EINVAL),
+    };
     h.flags.store(super::fs::open_flags_to_host(flags), Relaxed);
     h.length = bytes.len() as u32;
     h.path[..bytes.len()].copy_from_slice(bytes);
@@ -343,15 +355,32 @@ pub(super) fn snapshot_stat(fd: i32) -> Result<libc::stat, Errno> {
     {
         return Err(errno::EIO);
     }
-    st.st_mode = libc::S_IFREG | 0o444;
+    st.st_mode = libc::S_IFREG | if h.operation == 0 { 0o444 } else { 0o644 };
     st.st_size = h.size as i64;
     st.st_nlink = 1;
     Ok(st)
 }
 
+pub(super) fn snapshot_write(fd: i32, iov: &[libc::iovec]) -> i64 {
+    let map = user_try!(Mapping::map(fd));
+    let h = map.header();
+    if !permits(h.flags.load(Relaxed), true) {
+        return -(errno::EBADF as i64);
+    }
+    let owner = match h.operation {
+        1 => Knob::Comm(h.task),
+        2 => Knob::OomScoreAdj(h.task),
+        _ => return -(errno::EBADF as i64),
+    };
+    super::knob::write(fd, &owner, iov)
+}
+
 pub(super) fn snapshot_read(fd: i32, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
     let size = user_try!(snapshot_stat(fd)).st_size as usize;
     let map = user_try!(Mapping::extent(fd, std::mem::size_of::<Header>() + size));
+    if !permits(map.header().flags.load(Relaxed), false) {
+        return -(errno::EBADF as i64);
+    }
     // The length was checked against the pinned object's size above.
     let data = unsafe { std::slice::from_raw_parts(map.0.add(1).cast::<u8>(), size) };
     let field = &map.header().offset;

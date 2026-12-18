@@ -1313,7 +1313,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         | Kind::Binder(_)
         | Kind::Bpf => Some(-(EINVAL as i64)),
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
-        Kind::Snapshot(_) => Some(-(EBADF as i64)),
+        Kind::Snapshot(_) => Some(super::control::snapshot_write(fd, iov)),
         Kind::Content => None,
         Kind::Knob(k) => Some(super::knob::write(fd, &k, iov)),
         Kind::Random => Some(super::random::write(iov)),
@@ -1371,7 +1371,7 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         }
         Kind::Dir(_) if !write => Some(-EISDIR),
         Kind::Binder(_) => Some(-(EINVAL as i64)),
-        Kind::Snapshot(_) if write => Some(-(EBADF as i64)),
+        Kind::Snapshot(_) if write => Some(super::control::snapshot_write(fd, &one(buf, len))),
         Kind::Snapshot(_) => Some(super::control::snapshot_read(
             fd,
             &one(buf, len),

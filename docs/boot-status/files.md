@@ -153,7 +153,10 @@ Ordinary read-only proc snapshots, including maps, status, mount and
 network tables, store immutable bytes after the shared description.
 Aliases share the offset. Positional reads leave it unchanged, and
 reopening the proc fd generates a new snapshot. The guest cannot map
-the private header. Special handlers such as proc memory, writable
+the private header. Writable comm and oom_score_adj descriptions keep
+the target task in that header across fork and descriptor transfer.
+Writes update the task while the original read snapshot stays intact.
+Special handlers such as proc memory, writable
 transactions and mapped SELinux status retain their own backing.
 
 Directory checks reuse the current walk's kernfs stat and omit sysfs
