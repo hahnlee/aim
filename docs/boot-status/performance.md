@@ -19,6 +19,20 @@ Median SystemServer CPU time was 1.467 vs 1.461 s and 1.037 vs 1.030 s.
 Guest-init medians were 1.880 vs 1.872 s and 1.500 vs 1.506 s. These
 measurements do not establish an overall boot speedup.
 
+On 12 alternating pairs of clones of one stopped DATA volume, boot-time
+SystemServer instructions fell in all pairs (median 9.760 to 9.683 billion)
+and CPU time fell in ten (1.028 to 1.018 s). Eight more pairs reproduced
+lower instruction counts in six and lower CPU time in five. Guest-init
+medians moved from 1.503 to 1.487 s in the first set and 1.485 to 1.489 s
+in the second.
+
+In the 12 longer pairs, SystemServer footprint at 10 s was nearly even
+(median paired change −0.016 MiB). At 60 s the paired change was
++2.67 MiB (ten increases) and CPU time was +0.097 s (seven increases).
+Between 10 and 20 s, CPU credited to exited children rose by over 10 s
+in six controls and eight candidates. The later workload varied and the
+measurements leave a possible memory regression unresolved.
+
 ## Verity identity batches
 
 Fork admission and bulk unmap transfer the existing 80-byte frames in
