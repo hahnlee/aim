@@ -1033,11 +1033,9 @@ fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
         addr
     };
     match fd {
-        // A file with no blocks once what its mappings wrote is flushed
-        // holds only zeros, as the fresh memory does: ART sizes its JIT
-        // cache's memfd to the cache's capacity and maps it twice at once,
-        // and reading 64 MiB of holes would touch every page.
-        Some(fd) if !holds_data(fd) => {}
+        // ART sizes its JIT cache to capacity before mapping it twice.
+        // Leave untouched pages demand-zero in the executable object.
+        Some(fd) if !holds_data(fd, file_size) => {}
         Some(fd) => {
             let mut done = 0u64;
             while done < file_size {
@@ -1177,12 +1175,56 @@ pub fn note_alias(from: u64, to: u64, len: u64) {
     }
 }
 
-/// Whether the file of `fd` has any block, with the pages its mappings
-/// dirtied written first (a sparse file's holes have none).
-fn holds_data(fd: i32) -> bool {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: plain fsync and fstat of our fd.
-    unsafe { libc::fsync(fd) != 0 || libc::fstat(fd, &mut st) != 0 || st.st_blocks != 0 }
+/// A sparse vnode can still have dirty pages in the unified buffer cache.
+/// Query residency without faulting them in or forcing writeback. Check
+/// allocation last to catch pages written back and evicted during the scan.
+/// On any uncertainty, seed the Mach object through the normal read path.
+fn holds_data(fd: i32, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let allocated = || stat_fd(fd).is_none_or(|st| st.st_blocks != 0 || st.st_size as u64 != len);
+    if allocated() {
+        return true;
+    }
+    // SAFETY: a temporary read-only view of the pinned source descriptor.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len as usize,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if base == libc::MAP_FAILED {
+        return true;
+    }
+    let mut pages = [0 as libc::c_char; 512];
+    let mut offset = 0;
+    let mut resident = false;
+    while offset < len {
+        let bytes = (len - offset).min(PAGE * pages.len() as u64);
+        // SAFETY: page-aligned range within the view, one byte per page.
+        if unsafe {
+            libc::mincore(
+                base.add(offset as usize),
+                bytes as usize,
+                pages.as_mut_ptr(),
+            )
+        } != 0
+            || pages[..bytes.div_ceil(PAGE) as usize]
+                .iter()
+                .any(|&v| v != 0)
+        {
+            resident = true;
+            break;
+        }
+        offset += bytes;
+    }
+    unsafe { libc::munmap(base, len as usize) };
+    resident || allocated()
 }
 
 /// What [`map_shared`] did.
@@ -2103,8 +2145,31 @@ mod tests {
         close(plain);
     }
 
-    /// F_SEAL_EXEC on an executable memfd brings the write seals; a
-    /// MFD_NOEXEC_SEAL memfd is not executable and sealable.
+    #[test]
+    fn sparse_conversion_detects_dirty_pages_beyond_the_first_chunk() {
+        let _view = crate::vfs::test_view();
+        let fd = create("sparse", MFD_CLOEXEC);
+        let len = PAGE * 514 + 1;
+        assert_eq!(unsafe { libc::ftruncate(fd, len as i64) }, 0);
+        assert!(!holds_data(fd, len));
+        let last = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PAGE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                (len - 1) as i64,
+            )
+        };
+        assert_ne!(last, libc::MAP_FAILED);
+        unsafe { last.cast::<u8>().write_volatile(42) };
+        assert!(holds_data(fd, len));
+        assert_eq!(unsafe { libc::munmap(last, PAGE as usize) }, 0);
+        assert!(holds_data(fd, len));
+        close(fd);
+    }
+
     #[test]
     fn executable_view_keeps_what_was_written_through_a_mapping() {
         // memfd_create reaches the guest's view.
@@ -2151,6 +2216,8 @@ mod tests {
         assert!(!with(|m| m.contains_key(&k)));
     }
 
+    /// F_SEAL_EXEC on an executable memfd brings the write seals; a
+    /// MFD_NOEXEC_SEAL memfd is not executable and sealable.
     #[test]
     fn exec_seal() {
         // memfd_create reaches the guest's view.

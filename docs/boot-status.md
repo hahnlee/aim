@@ -20,7 +20,8 @@ masks use shared objects. Eventfd uses a shared counter and an anonymous pipe fo
 kqueue notifications. Read notifications start on first observation. Inotify shares a mutation
 ring across AIM processes and checks APFS generations.
 
-Executable memfds use fork-shared Mach objects. Fixed-size data mappings
+Executable memfds use fork-shared Mach objects. Conversion checks sparse
+allocation and page residency without forcing writeback. Fixed-size data mappings
 reuse shared ranges via Mach remap or receive Mach entries from the Binder
 host. On cache miss, non-executable fixed-size objects up to 1 MiB with
 WRITE and EXEC sealed use anonymous snapshots. Files still supply initial
