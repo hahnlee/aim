@@ -782,7 +782,6 @@ impl System {
                     drop(state);
                     continue;
                 }
-                let access = capture.context().access.clone();
                 let publish = || {
                     current.set_queries(Some(capture));
                     if let Some(page) = &current.version_page {
@@ -790,15 +789,7 @@ impl System {
                     }
                     Ok::<(), String>(())
                 };
-                if let Some(owner) = system.native_permissions() {
-                    owner.commit_install(
-                        &latest,
-                        &access.ok_or("install capture access unavailable")?,
-                        publish,
-                    )?;
-                } else {
-                    publish()?;
-                }
+                publish()?;
                 state.version = latest.version();
                 break;
             }

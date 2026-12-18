@@ -1,13 +1,8 @@
 # ADR 0016: File-based encryption on a Mac data volume
 
-Status: accepted 2026-11-10 (#2761). The owner chose the recommended path:
-option B, CE protected by a Mac Keychain item, FileVault for confidentiality
-at rest (D not now), and existing data directories recreated by a breaking
-migration on a branch. Slices 1 to 4 are implemented (#2845, #2846, #2847,
-#2848, #2849): the guest is a device with file-based encryption (FBE),
-`ro.crypto.state=encrypted` and `ro.crypto.type=file`, vold manages the
-keys as `FsCrypt.cpp` does and the app host protects and unlocks CE with
-the keychain's secret.
+Android's original LockSettingsService protects credential-encrypted (CE)
+storage. The guest uses file-based encryption with vold managing the keys.
+The Mac volume relies on FileVault for confidentiality at rest.
 
 ## Context
 
@@ -34,10 +29,7 @@ checked in the image's `framework.jar`). Everything else follows from them:
 - The package manager's `fixAppsDataOnBoot` prepares only DE data at boot
   and leaves CE to the user's unlock; without FBE, `maybeMigrateAppDataLIF`
   migrates every system app to the storage it defaults to and creates its
-  data again, on every boot. In the app host (`system_package_internal_storage.rs`,
-  a port of the original) that ends package construction 0.44-0.98 s after
-  it would on an FBE device (#2761). Batching installd's calls did not help
-  (#2749).
+  data again, on every boot.
 - CTS checks the claim, not just the property: `EncryptionTest` requires
   `encrypted`/`file` for this API level, and `FileBasedEncryptionPolicyTest`
   reads an app file's policy with `FS_IOC_GET_ENCRYPTION_POLICY_EX` and
@@ -112,14 +104,8 @@ independent of B; one key for DE and CE, so CE locking stays B's.
    The other gains are fidelity: CTS `EncryptionTest` and the policy test,
    `DevicePolicyManager.getStorageEncryptionStatus` = ACTIVE_PER_USER, and
    Direct Boot behaving as on every device since Android 10. Decided: yes.
-2. **What protects CE.** LockSettings sets no credential; its type follows
-   the Mac's (`lock_settings`, #1887). Either CE is protected like a
-   credential-less user (vold's empty secret, unlocked at user start as
-   `unlockUserKeyIfUnsecured` does), or by a Keychain item available while
-   the Mac user's session is unlocked, which matches "the device is the
-   Mac's lock". Recommended: the Keychain, so CE locks when the Mac user
-   logs out and needs no Android credential.
-   Decided: the Keychain.
+2. **What protects CE.** Android's LockSettingsService owns the synthetic
+   password and unlocks storage through vold.
 3. **Real encryption at rest (D) or FileVault only.** Decided: FileVault
    only for now; D stays optional.
 4. **Existing data directories.** An unencrypted non-empty directory cannot
@@ -173,7 +159,7 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
    original does: it starts at `early-fs`, before `mount_all` sets it.
    The device's `on fs` no longer makes `/data/misc/keystore` (#1253): it
    can only be made with the system DE key, after `installkey`, as on a
-   device. The app host image lets `rm` run (`--only`): boot_completed's
+   device. At boot completion,
    `rm -rf /data/per_boot` removes the previous boot's directory, whose
    per-boot key is gone, before it is made again.
    The migration (decision 4): `mount_all` refuses a `/data` with entries
@@ -191,62 +177,10 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
    leaves the rest staged for the next and none in `/data` without one;
    copies (`aim_storage::copy`) never carry a
    context, which names a key of its own volume.
-4. **App host**: CE protection per decision 2 in `lock_settings` and the
-   user's unlock. Implemented (#2849), in the original's order for an
-   unsecured user: StorageManagerService's `restoreCeUnlockedUsers` asks
-   vold for the users it unlocked (user 0 on the first boot, its new key
-   installed); LockSettingsService's one-time migration
-   (`MIGRATED_SP_FULL`) makes user 0's secret if it has no protector
-   (`initializeSyntheticPassword`: a random 32-byte secret, a random
-   protector id as `sp-handle` in `locksettings.db`) and calls
-   `setCeStorageProtection` with it before the user starts; at the
-   unlock, `unlockUserKeyIfUnsecured` reads it back for `unlockCeStorage`
-   unless vold had unlocked the user. The secret is a generic password of
-   the Mac user's keychain (`aim-host-lock`): service `dev.aim.ce-secret`,
-   account the user and its protector, so each data directory has its
-   own. `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` belongs to the
-   data-protection keychain, which an ad-hoc signed process cannot use;
-   its equivalent is the file-based login keychain, unlocked by the Mac
-   user's login and locked at logout, never synchronized, read without UI
-   so a locked keychain fails the read (`errAuthorizationInternal`, tested
-   on a throwaway keychain) instead of prompting. The item's access lets
-   any of the user's applications decrypt it and carries no partition
-   list: an item made with the default access is bound to its maker's
-   ad-hoc cdhash, and a second, separately built ad-hoc binary reading it
-   blocked on a prompt, where with this access it read the item without
-   one (checked with two throwaway binaries and a throwaway keychain). A
-   rebuilt app host is therefore never prompted, and setting a partition
-   list, which needs the keychain's password, is not needed. It loses
-   nothing, as every process of the user can read the plaintext data
-   image. As in the original, a failed unlock (the keychain locked, the
-   item missing) is logged and the user stays locked (Direct Boot): the
-   app host's boot stops after `LOCKED_BOOT_COMPLETED` instead of failing.
-   Every user is unsecured to LockSettings here: the Mac's session is the
-   credential. A throwaway data directory (a test's, the build's: any but
-   aimctl's default, or one booted with `guest-init --ce-keychain`) keeps
-   its secrets in a keychain file of its own beside it
-   (`aim_storage::data::keychain_of`, `<data>.keychain`, out of the
-   user's search list, taken out again at each open, the list's read and
-   write serialized among aim's processes by a lock file of the user's),
-   which `data::remove` removes with it, so nothing of it reaches the
-   user's login keychain (#2882).
-   A data directory has one CE protector. The derived image runs the
-   original LockSettingsService, which protects user 0's CE key with its
-   synthetic password (a blob under `system_de/0/spblob`, sealed by
-   Keystore), and the app host image the keychain's secret; neither can
-   open the other's, and both record the migration done in
-   `locksettings.db`, so a data directory booted by one and then the other
-   would leave user 0 in Direct Boot. guest-init's `mount_all` records,
-   with the fscrypt owner's state (`fscrypt/ce-protector`), the protector
-   of the image that first mounts a data directory (the app host's in an
-   image with `/system/etc/aim/app-host-services`), and refuses the other
-   image's with both named. Unwrapping the original's protector in the app
-   host (as `SyntheticPasswordManager` does for an unsecured user) would
-   let the original's data directories move to the app host, but not back;
-   it is not done. With slice 3 the FBE
-   branches of the ported `fixAppsDataOnBoot` and `UserDataPreparer` run
-   as on a device. Remaining: CTS `EncryptionTest` and
-   `FileBasedEncryptionPolicyTest`.
+4. **Legacy volumes.** Init checks the `fscrypt/ce-protector` record before
+   unlocking users. It refuses volumes marked `app-host` because the original
+   LockSettingsService cannot unwrap their Keychain-based secrets. A new
+   data directory is required. The old volume and its keys are left intact.
 
 ## Risks
 
@@ -257,8 +191,7 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
   locks its inodes at once: open files keep working, as busy files do on
   Linux, but the key is reported absent rather than `FILES_BUSY`.
 
-- Host-side writers bypass the syscall layer: the app host and aim-system
-  write `/data/system*` and prepare app data directly or through installd.
+- Host-side writers bypass the syscall layer.
   They give what they make the policy Linux would through the fscrypt
   owner's `aim_storage::fscrypt::adopt` (#2901): `guest_inode::record`,
   which every such writer calls on the inodes it makes, adopts, and the few
@@ -289,11 +222,8 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
   writer that bypasses both after that is a bug `policy_less` finds, not
   a state the mount repairs: it found the package parser's cache
   (`/data/system/package_cache`, 494 inodes) and the move claims'
-  directory, which now adopt. The fresh app host boot of
-  `aim-services/tests/device_lock.rs` checks that a boot leaves none.
-  The app host's writers of `/data/system_ce/<user>` wait for the user's unlock, as their originals do (usage stats,
-  shortcuts, widgets, launch params, accounts' CE database, hibernation),
-  so vold prepares a fresh directory's CE storage at the first try.
+  directory, which now adopt. The disposable boot test in
+  `aim-services/tests/device_lock.rs` checks for missing policies.
 - The hot path: inheritance costs an xattr write per inode created under
   `/data`, and a host-side adoption an xattr read and an `lstat` per
   directory it climbs, up to the first with a policy or the data volume's

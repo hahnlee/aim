@@ -28,13 +28,8 @@ public final class PackageBootstrapJavaTest {
             }
         }
         Binder.uid = 1000;
-        ArtPackageLocalTest.run(args[0]);
-        DefaultGrantOwnersTest.run();
         PackageShutdownJavaTest.run();
         ExistingInstallJavaTest.run(args[0]);
-        PackageLocalOwnersTest.run();
-        RoleIdentityTest.run();
-        PackageDiagnosticsJavaTest.run(args[0]);
         Locale.setDefault(Locale.US);
         TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
         check(bridge.formatPackageTimestamp(0).equals("1970-01-01 00:00:00"));

@@ -95,7 +95,6 @@ fn headless_display_has_no_windows_or_native_ui() {
         wire::OP_NOTIFICATIONS,
         wire::OP_MEDIA,
         wire::OP_SHELL,
-        wire::OP_TEXT_INPUT,
     ] {
         let mut ui = UnixStream::connect(&socket).unwrap();
         ui.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

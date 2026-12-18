@@ -94,25 +94,21 @@ fn a_boot_ended_before_the_first_policy_is_not_taken_for_one_from_before_fbe() {
     drop(second);
 }
 
-/// A data directory the original image's LockSettings protects is refused
-/// to an app host image, naming both.
 #[test]
-fn an_app_host_image_refuses_a_data_directory_the_original_protects() {
+fn original_lock_settings_refuses_legacy_ce_data() {
     let root = common::temp_dir("fbe-mount-protector");
     let image = image(&root);
     let mut first = boot(&root, &image);
     mount_all(&mut first).unwrap();
     assert!(first.fatal.is_none(), "{:?}", first.fatal);
     drop(first);
-    let services = image.join("system/etc/aim/app-host-services");
-    std::fs::create_dir_all(services.parent().unwrap()).unwrap();
-    std::fs::write(&services, "vold\n").unwrap();
+    std::fs::write(root.join("data/fscrypt/ce-protector"), "app-host").unwrap();
     let mut second = boot(&root, &image);
     assert!(mount_all(&mut second).is_err());
     let fatal = second.fatal.clone().unwrap();
     assert!(
-        fatal.contains("protected by the original LockSettingsService")
-            && fatal.contains("this image's is the app host"),
+        fatal.contains("protected by the app host")
+            && fatal.contains("this image's is the original LockSettingsService"),
         "{fatal}"
     );
     drop(second);

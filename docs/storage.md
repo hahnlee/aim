@@ -58,7 +58,7 @@ bench`) keeps everything of `DATA` in `DATA.asif` beside it:
   Other images wait during preparation. While `DATA.run/data-pending`
   exists, guests see the underlying image paths and defer discovery of
   fscrypt and fs-verity. The mount publishes both owners, removes the
-  marker and starts app-host package boot. The runtime directory earlier
+  marker and lets init continue. The runtime directory earlier
   boots kept in the image (`DATA/run`) is removed at the mount.
 - **One user**: guest-init holds an exclusive lock on `DATA.lock` while the
   image is attached. A second guest-init on the same data fails at once.

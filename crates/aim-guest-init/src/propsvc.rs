@@ -54,12 +54,11 @@ impl SetRequest {
 #[derive(Debug)]
 pub enum PropertyEvent {
     Set(SetRequest),
-    /// A property the host sets: the Mac's settings (`mac::watch`) and the
-    /// app host's; its name, value and setter's trace lane.
+    /// A property the host sets: the Mac's settings (`mac::watch`), its name, value and setter's trace lane.
     Host(String, String, String),
     /// SIGCHLD: a child may have exited; the loop reaps it.
     ChildExited,
-    VoldFinished(aim_services::app_host::VoldBoot, Result<(), String>),
+    VoldFinished(aim_services::VoldBoot, Result<(), String>),
 }
 
 /// The listening sockets and their threads.

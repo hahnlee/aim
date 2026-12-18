@@ -535,7 +535,7 @@ reason = "freeform windows: window mode shows each freeform task as a macOS wind
 [[replace]]
 path = "/system/framework/services.jar"
 source = "target/aim/system-server/services.jar"
-reason = "SystemServer does not start the services image/native-services lists (their startService calls are nops), which native implementations replace, and the call sites image/system-server-redirects lists call static methods of aim-services.jar (the dex gets their method ids); the package entry attaches the original package-policy bridge before calling original PMS main (#834); image/sync-seam adds typed account constructor seams to SyncManager/ContentService, covering all six concrete account singleton sites a system-UID local-notify helper and an explicit original-handler replay barrier, with source/DEX/image pins and a matched oat cohort; sync forwarding remains inactive (#1460, ADR 0013)"
+reason = "SystemServer does not start the services image/native-services lists (their startService calls are nops), which native implementations replace, and the call sites image/system-server-redirects lists call static methods of aim-services.jar (the dex gets their method ids); the package entry attaches the original package-policy bridge before calling original PMS main (#834) (ADR 0013)"
 
 [[add]]
 path = "/system/etc/aim/native-services"
@@ -788,7 +788,7 @@ reason = "declares Wi-Fi Direct; the Mac's Wi-Fi offers no P2P to the guest, so 
 
 [[remove]]
 path = "/vendor/etc/permissions/android.hardware.wifi.passpoint.xml"
-reason = "declares Passpoint; the app host's wifi reports the Mac's Wi-Fi and provisions no Passpoint networks (docs/network.md)"
+reason = "declares Passpoint; the guest uses Ethernet and does not provision Passpoint networks (docs/network.md)"
 
 [[remove]]
 path = "/vendor/etc/init/health-storage-default.rc"

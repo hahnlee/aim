@@ -6,10 +6,7 @@
 //! hands them to [`Input`] (a window host sends them to the server, which
 //! applies them the same way, `hosts::apply`); the window delegate releases
 //! everything when the window stops being key. Keys go out as physical
-//! keys, except in a window whose task has an editor the app host serves
-//! (`text_input`): there the view is the Mac's input method's client
-//! (`NSTextInputClient`), and its marked and committed text and editing
-//! commands go to the app's editor.
+//! keys to Android InputReader.
 //!
 //! The views' cursor is the pointer's sprite (`cursor.rs`). The primary
 //! button is a touch; hovering, the other buttons, scrolling
@@ -26,8 +23,6 @@ use aim_host_display::input::server::Devices;
 use aim_host_display::input::translate::{COMMAND, Input, Phase, double_tap};
 use aim_host_display::input::{KEYBOARD, device_dir, devices, keymap};
 use aim_host_display::wire::{HostInput, input as kind};
-
-use aim_host_display::text_input::{Composition, Message as Text, NOT_FOUND};
 
 use crate::objc::{CGPoint, CGRect, Id, Sel, class, class_addMethod, sel};
 use crate::objc::{objc_allocateClassPair, objc_registerClassPair};
@@ -120,8 +115,6 @@ fn pointer(view: Id, event: Id, phase: Phase, t: i64) {
 }
 
 extern "C" fn mouse_down(this: Id, _: Sel, event: Id) {
-    // A touch may move the caret.
-    COMPOSITION.lock().unwrap().forget_typed();
     pointer(this, event, Phase::Down, time(event));
 }
 
@@ -318,21 +311,6 @@ fn key(view: Id, event: Id, down: bool) {
     if down && !repeat && flags & COMMAND != 0 && window_shortcut(view, code) {
         return;
     }
-    // Typing into an editor: the Mac's input method takes the key.
-    if down && editing(view).is_some() && flags & (COMMAND | CONTROL) == 0 {
-        // The view's input context is made at its first use: it is the
-        // current one before the input method sees the key.
-        COMPOSITION.lock().unwrap().key();
-        let context = send!(view, c"inputContext" => Id);
-        if !context.is_null()
-            && send!(class(c"NSTextInputContext"), c"currentInputContext" => Id) != context
-        {
-            send!(context, c"activate" => ());
-        }
-        let events = send!(class(c"NSArray"), c"arrayWithObject:" => Id, Id = event);
-        send!(view, c"interpretKeyEvents:" => (), Id = events);
-        return;
-    }
     // A release goes where its press went.
     {
         let mut pressed = PRESSED.lock().unwrap();
@@ -356,256 +334,7 @@ fn key(view: Id, event: Id, down: bool) {
     });
 }
 
-/// `NSEventModifierFlagControl`.
-const CONTROL: u64 = 1 << 18;
-/// `EditorInfo.IME_MASK_ACTION`, `IME_ACTION_NONE`, `IME_FLAG_NO_ENTER_ACTION`;
-/// the Android key codes of the editing commands.
-const IME_MASK_ACTION: i32 = 0xff;
-const IME_ACTION_NONE: i32 = 1;
-const IME_FLAG_NO_ENTER_ACTION: i32 = 0x4000_0000;
-const KEYCODE_ENTER: i32 = 66;
-const KEYCODE_TAB: i32 = 61;
-const KEYCODE_ESCAPE: i32 = 111;
-const KEYCODE_DPAD_UP: i32 = 19;
-const KEYCODE_DPAD_DOWN: i32 = 20;
-const KEYCODE_DPAD_LEFT: i32 = 21;
-const KEYCODE_DPAD_RIGHT: i32 = 22;
-
-/// The editor this process's views type into: its task (-1: the
-/// display, in device mode) and its `EditorInfo.imeOptions`.
-static EDITOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-/// What the input method composes in the editor.
-static COMPOSITION: Mutex<Composition> = Mutex::new(Composition::new());
-/// The keys whose press went to the keyboard device.
 static PRESSED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-
-/// The app host's editor, or its end (`text_input::Message::Editor`).
-pub fn editor(m: &Text) {
-    let Text::Editor {
-        task,
-        active,
-        ime_options,
-        ..
-    } = *m
-    else {
-        return;
-    };
-    {
-        let mut editor = EDITOR.lock().unwrap();
-        let same = editor.is_some_and(|(t, _)| t == task);
-        if active {
-            *editor = Some((task, ime_options));
-        } else if same {
-            *editor = None;
-        } else {
-            return;
-        }
-    }
-    // A start, a restart included, or the end of the editor: the app's
-    // InputMethodManager has finished its composing text
-    // (`RemoteInputConnectionImpl.deactivate`), so the input method
-    // starts over.
-    if COMPOSITION.lock().unwrap().reset() {
-        let context = send!(class(c"NSTextInputContext"), c"currentInputContext" => Id);
-        if !context.is_null() {
-            send!(context, c"discardMarkedText" => ());
-        }
-    }
-}
-
-/// What the input method gave.
-fn give_all(messages: Vec<Text>) {
-    messages.into_iter().for_each(give);
-}
-
-/// The editor's `imeOptions`, if `view` shows its task.
-fn editing(view: Id) -> Option<i32> {
-    let (task, options) = (*EDITOR.lock().unwrap())?;
-    (crate::windows::task_of_view(view).unwrap_or(-1) == task).then_some(options)
-}
-
-/// What the input method gave: to the app host, through the server if
-/// this is a window host.
-fn give(m: Text) {
-    if crate::shim::is_host() {
-        crate::shim::text_input(&m);
-    } else {
-        crate::text_input::to_app_host(&m);
-    }
-}
-
-/// `NSRange`.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct NsRange {
-    location: usize,
-    length: usize,
-}
-
-/// The text of an `NSString` or `NSAttributedString`.
-fn string_of(s: Id) -> String {
-    if send!(s, c"isKindOfClass:" => bool, Id = class(c"NSAttributedString")) {
-        crate::objc::text(send!(s, c"string" => Id))
-    } else {
-        crate::objc::text(s)
-    }
-}
-
-extern "C" fn insert_text(_: Id, _: Sel, s: Id, replacement: NsRange) {
-    let m = COMPOSITION
-        .lock()
-        .unwrap()
-        .insert(string_of(s), replacement.location);
-    give_all(m);
-}
-
-extern "C" fn set_marked_text(_: Id, _: Sel, s: Id, _: NsRange, replacement: NsRange) {
-    let m = COMPOSITION
-        .lock()
-        .unwrap()
-        .mark(string_of(s), replacement.location);
-    give_all(m);
-}
-
-extern "C" fn unmark_text(_: Id, _: Sel) {
-    let m = COMPOSITION.lock().unwrap().unmark();
-    give_all(m.into_iter().collect());
-}
-
-extern "C" fn has_marked_text(_: Id, _: Sel) -> bool {
-    COMPOSITION.lock().unwrap().marked_range().is_some()
-}
-
-extern "C" fn marked_range(_: Id, _: Sel) -> NsRange {
-    let (location, length) = COMPOSITION
-        .lock()
-        .unwrap()
-        .marked_range()
-        .unwrap_or((NOT_FOUND, 0));
-    NsRange { location, length }
-}
-
-/// The caret: after the typed and the marked text.
-extern "C" fn selected_range(_: Id, _: Sel) -> NsRange {
-    NsRange {
-        location: COMPOSITION.lock().unwrap().document().len(),
-        length: 0,
-    }
-}
-
-/// The marked text's attributes the app shows: its underline and
-/// clauses (`NSUnderlineStyleAttributeName`,
-/// `NSMarkedClauseSegmentAttributeName`), as the composing span does.
-extern "C" fn valid_attributes(_: Id, _: Sel) -> Id {
-    let names = [
-        crate::objc::nsstring("NSUnderline"),
-        crate::objc::nsstring("NSMarkedClauseSegment"),
-    ];
-    send!(class(c"NSArray"), c"arrayWithObjects:count:" => Id, *const Id = names.as_ptr(), usize = names.len())
-}
-
-/// The part of the typed and marked text in `range`: the input method
-/// reads what is before the caret back to go on composing it.
-extern "C" fn attributed_substring(_: Id, _: Sel, range: NsRange, actual: *mut NsRange) -> Id {
-    let marked = COMPOSITION.lock().unwrap().document();
-    let start = range.location.min(marked.len());
-    let end = range
-        .location
-        .saturating_add(range.length)
-        .min(marked.len());
-    if range.location == NOT_FOUND || start >= end {
-        return std::ptr::null_mut();
-    }
-    if !actual.is_null() {
-        // SAFETY: AppKit's out parameter for the range given.
-        unsafe {
-            *actual = NsRange {
-                location: start,
-                length: end - start,
-            }
-        };
-    }
-    let text = String::from_utf16_lossy(&marked[start..end]);
-    let s = send!(class(c"NSAttributedString"), c"alloc" => Id);
-    let s = send!(s, c"initWithString:" => Id, Id = crate::objc::nsstring(&text));
-    send!(s, c"autorelease" => Id)
-}
-
-/// Where the input method shows its candidates: the window's content's
-/// bottom left, on the screen (the caret's place is not reported yet,
-/// #1458).
-extern "C" fn first_rect(view: Id, _: Sel, _: NsRange, _: *mut NsRange) -> CGRect {
-    let window = send!(view, c"window" => Id);
-    if window.is_null() {
-        return CGRect::default();
-    }
-    let bounds = send!(view, c"bounds" => CGRect);
-    let in_window =
-        send!(view, c"convertRect:toView:" => CGRect, CGRect = bounds, Id = std::ptr::null_mut());
-    let on_screen = send!(window, c"convertRectToScreen:" => CGRect, CGRect = in_window);
-    CGRect {
-        x: on_screen.x,
-        y: on_screen.y,
-        size: crate::objc::CGSize {
-            width: 0.0,
-            height: 20.0,
-        },
-    }
-}
-
-extern "C" fn character_index(_: Id, _: Sel, _: CGPoint) -> usize {
-    NOT_FOUND
-}
-
-/// The input method's editing commands, as an Android input method sends
-/// them: Return as `InputMethodService.sendDefaultEditorAction` does,
-/// deletions as `deleteSurroundingText`, the rest as keys.
-extern "C" fn do_command(view: Id, _: Sel, command: Sel) {
-    // SAFETY: a selector's NUL-terminated name.
-    let name = unsafe { std::ffi::CStr::from_ptr(crate::objc::sel_getName(command)) }.to_bytes();
-    let options = editing(view).unwrap_or(0);
-    let m = match name {
-        b"deleteBackward:" | b"deleteBackwardByDecomposingPreviousCharacter:" => {
-            COMPOSITION.lock().unwrap().delete_backward()
-        }
-        b"deleteForward:" => Text::Delete {
-            before: 0,
-            after: 1,
-        },
-        b"insertNewline:" | b"insertLineBreak:" => {
-            let action = options & IME_MASK_ACTION;
-            if options & IME_FLAG_NO_ENTER_ACTION == 0 && action != IME_ACTION_NONE {
-                Text::Action { code: action }
-            } else {
-                Text::Key {
-                    code: KEYCODE_ENTER,
-                }
-            }
-        }
-        b"insertTab:" => Text::Key { code: KEYCODE_TAB },
-        b"cancelOperation:" => Text::Key {
-            code: KEYCODE_ESCAPE,
-        },
-        b"moveUp:" => Text::Key {
-            code: KEYCODE_DPAD_UP,
-        },
-        b"moveDown:" => Text::Key {
-            code: KEYCODE_DPAD_DOWN,
-        },
-        b"moveLeft:" => Text::Key {
-            code: KEYCODE_DPAD_LEFT,
-        },
-        b"moveRight:" => Text::Key {
-            code: KEYCODE_DPAD_RIGHT,
-        },
-        _ => return,
-    };
-    if !matches!(m, Text::Delete { .. }) {
-        COMPOSITION.lock().unwrap().forget_typed();
-    }
-    give_all(vec![m]);
-}
-
 extern "C" fn key_down(this: Id, _: Sel, event: Id) {
     key(this, event, true);
 }
@@ -747,71 +476,8 @@ fn view_class() -> Id {
                 (c"cursorUpdate:", crate::cursor::cursor_update),
             ],
         );
-        // SAFETY: adds methods of the stated encodings, and the protocol
-        // they make, to the class registered above.
+        // SAFETY: the encodings match the two responder methods.
         unsafe {
-            let range = "{_NSRange=QQ}";
-            let rect = "{CGRect={CGPoint=dd}{CGSize=dd}}";
-            for (name, imp, types) in [
-                (
-                    c"insertText:replacementRange:",
-                    insert_text as *const c_void,
-                    format!("v@:@{range}"),
-                ),
-                (
-                    c"setMarkedText:selectedRange:replacementRange:",
-                    set_marked_text as *const c_void,
-                    format!("v@:@{range}{range}"),
-                ),
-                (c"unmarkText", unmark_text as *const c_void, "v@:".into()),
-                (
-                    c"hasMarkedText",
-                    has_marked_text as *const c_void,
-                    "B@:".into(),
-                ),
-                (
-                    c"markedRange",
-                    marked_range as *const c_void,
-                    format!("{range}@:"),
-                ),
-                (
-                    c"selectedRange",
-                    selected_range as *const c_void,
-                    format!("{range}@:"),
-                ),
-                (
-                    c"validAttributesForMarkedText",
-                    valid_attributes as *const c_void,
-                    "@@:".into(),
-                ),
-                (
-                    c"attributedSubstringForProposedRange:actualRange:",
-                    attributed_substring as *const c_void,
-                    format!("@@:{range}^{range}"),
-                ),
-                (
-                    c"firstRectForCharacterRange:actualRange:",
-                    first_rect as *const c_void,
-                    format!("{rect}@:{range}^{range}"),
-                ),
-                (
-                    c"characterIndexForPoint:",
-                    character_index as *const c_void,
-                    "Q@:{CGPoint=dd}".into(),
-                ),
-                (
-                    c"doCommandBySelector:",
-                    do_command as *const c_void,
-                    "v@::".into(),
-                ),
-            ] {
-                let types = std::ffi::CString::new(types).unwrap();
-                class_addMethod(cls, sel(name), imp, types.as_ptr());
-            }
-            crate::objc::class_addProtocol(
-                cls,
-                crate::objc::objc_getProtocol(c"NSTextInputClient".as_ptr()),
-            );
             class_addMethod(
                 cls,
                 sel(c"acceptsFirstResponder"),

@@ -33,9 +33,7 @@ use crate::launch::{
 };
 use crate::mount::DataMount;
 use crate::paths::{Layout, Sweep};
-use crate::props::{
-    AreaReader, Properties, heap_properties, mapped_properties, share_areas, wait_property,
-};
+use crate::props::{AreaReader, Properties, heap_properties, mapped_properties, share_areas};
 use crate::propsvc::{PropertyEvent, PropertySockets, SetRequest};
 use crate::supervisor::{DEFAULT_PATH, Planner};
 
@@ -161,9 +159,6 @@ pub struct BootOptions {
     /// Run mode: the data templates (`userdata` build node) a new data
     /// directory starts from (`aim_storage::data::template`).
     pub userdata: Option<PathBuf>,
-    /// Run mode: the keychain file of the users' CE secrets, a throwaway
-    /// data directory's; the Mac user's keychain without one.
-    pub ce_keychain: Option<PathBuf>,
 }
 
 impl BootOptions {
@@ -197,7 +192,6 @@ impl BootOptions {
             timeout: None,
             simulate_after: None,
             userdata: None,
-            ce_keychain: None,
         }
     }
 }
@@ -398,10 +392,6 @@ fn wait_for_display(socket: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// The app host agent's zygote relay socket (`aim-app-host-agent`,
-/// docs/app-host.md).
-const APP_HOST_ZYGOTE_RELAY: &str = "aim_zygote_relay";
 
 /// The system services the image says are native (ADR 0013): SystemServer
 /// does not start them, so they are created here, to be registered with
@@ -704,7 +694,6 @@ impl Boot {
             &mut options.gpu_daemon,
             &mut options.vulkan,
             &mut options.display,
-            &mut options.ce_keychain,
         ] {
             *path = path.as_deref().map(absolute).transpose()?;
         }
@@ -1096,41 +1085,6 @@ impl Boot {
                 native_pid,
                 options.package_constructor_capture.as_deref(),
             )?;
-            if let Some(services) = &native_services {
-                let properties_dir = layout.properties_dir();
-                let areas = AreaReader::new(&properties_dir);
-                let wait_dir = properties_dir.clone();
-                let socket_dir = layout.socket_dir();
-                let sets = std::sync::Mutex::new(event_sender.clone());
-                services
-                    .configure_app_host(
-                        image.root(),
-                        &layout.data.join("data"),
-                        &layout.bpf_dir(),
-                        &layout.net_dir(),
-                        Box::new(move |name| lookup_property(&areas, &properties_dir, name)),
-                        Box::new(move |name, value, deadline| {
-                            let from = Instant::now();
-                            let ready = wait_property(&wait_dir, name, value, deadline)
-                                .map_err(|e| e.to_string());
-                            let on = format!("property:{name}={value}");
-                            boot_trace::span(&boot_trace::thread_lane(), "wait", &on, from);
-                            ready
-                        }),
-                        Box::new(move |name, value| {
-                            let lane = boot_trace::thread_lane();
-                            let set =
-                                PropertyEvent::Host(name.to_string(), value.to_string(), lane);
-                            drop(sets.lock().unwrap().send(set))
-                        }),
-                        Box::new(move || {
-                            crate::unixsock::connect_at(&socket_dir, APP_HOST_ZYGOTE_RELAY)
-                        }),
-                        options.display.as_deref(),
-                        options.ce_keychain.as_deref(),
-                    )
-                    .map_err(|e| format!("app host: {e}"))?;
-            }
             if let Some((names, log)) = &options.binder_shadow {
                 let properties_dir = layout.properties_dir();
                 let areas = AreaReader::new(&properties_dir);
@@ -1182,9 +1136,7 @@ impl Boot {
         if options.mode == RunMode::Run {
             // Images without an unconditional fs mount still need DATA
             // before the first service can start.
-            data_mount
-                .borrow_mut()
-                .prepare(mounts_data, native_services.as_ref())?;
+            data_mount.borrow_mut().prepare(mounts_data)?;
         }
         let linux_run = LinuxRun {
             binary: linux_run_binary,
@@ -1908,9 +1860,6 @@ impl Boot {
                 self.executor
                     .fatal
                     .get_or_insert_with(|| format!("init namespace retirement: {error}"));
-            }
-            if let Some(services) = &self.native_services {
-                services.prepare_shutdown();
             }
             self.stop_services_for_shutdown();
             self.executor

@@ -5,10 +5,6 @@
 //!   Java of its AIDL, compiled against the stubs of the image's classes in
 //!   `java/device-services/stubs` and checked against the image
 //!   ([`java::check_linkage`]);
-//! - `aim-nearby.jar`, the app host system process's Connectivity initializers
-//!   for Nearby and the cold netstats query/counter owners
-//!   (`java/nearby-initializer`), checked against the image with the
-//!   Connectivity module's standalone jar;
 //! - `systemserverclasspath.pb`, the platform's classpath fragment with the
 //!   jar appended, which the `oat` node compiles like the others;
 //! - `framework-overlay.apk`, the static overlay of framework-res of
@@ -39,12 +35,6 @@ use std::fs;
 use std::path::PathBuf;
 
 const SOURCES: &str = "java/device-services";
-/// The app host system process's stand-in for ConnectivityServiceInitializer's
-/// part for Nearby (`aim-nearby.jar`).
-const NEARBY: &str = "java/nearby-initializer";
-/// SystemServer's CONNECTIVITY_SERVICE_APEX_PATH, the standalone jar below
-/// whose class loader the system process loads `aim-nearby.jar`.
-const CONNECTIVITY_JAR: &str = "/apex/com.android.tethering/javalib/service-connectivity.jar";
 const OVERLAY: &str = "java/framework-overlay";
 const SHELL_OVERLAY: &str = "java/lightweight-shell-overlay";
 const SETTINGS_OVERLAY: &str = "java/settings-overlay";
@@ -97,8 +87,6 @@ pub fn jar() -> PathBuf {
 pub fn node() -> Node {
     let mut inputs = vec![repo(java::LOCK)];
     inputs.extend(files(SOURCES));
-    inputs.extend(super::sync_seam::inputs());
-    inputs.extend(files(NEARBY));
     inputs.extend(files(OVERLAY));
     inputs.extend(files(SHELL_OVERLAY));
     inputs.extend(files(SETTINGS_OVERLAY));
@@ -107,7 +95,6 @@ pub fn node() -> Node {
     }
     let mut outputs = vec![
         jar(),
-        out().join("aim-nearby.jar"),
         out().join("systemserverclasspath.pb"),
         out().join("framework-overlay.apk"),
         out().join("lightweight-shell-overlay.apk"),
@@ -168,70 +155,9 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     )?);
     let mut policy_jars = jars.clone();
     policy_jars.push("/apex/com.android.permission/javalib/service-permission.jar".into());
-    let seam_work = work.join("sync-seam");
-    fs::create_dir_all(&seam_work).map_err(|e| e.to_string())?;
-    let seam = super::sync_seam::generate(&image, &seam_work, &tools, log)?;
-    java::check_linkage_on(
-        aim_android_image::linkage::ClassPath::read_replacing(
-            &image,
-            &policy_jars,
-            "/system/framework/services.jar",
-            seam.clone(),
-        )?,
-        Some(&stubs_dex),
-        &dex,
-    )?;
+    java::check_linkage(&image, &policy_jars, Some(&stubs_dex), &dex)?;
     service_aidl::check_own_stubs(&dex)?;
     tools.jar(log, &dex, &staged.join("aim-services.jar"))?;
-
-    // The Connectivity initializers link against the system server class path and
-    // the standalone jar its class loader's parent loads.
-    let nearby = repo(NEARBY);
-    let nearby_stubs = work.join("nearby-stubs");
-    tools.javac(
-        log,
-        &[sources.join("stubs"), nearby.join("stubs")],
-        &[],
-        &nearby_stubs,
-        false,
-    )?;
-    let nearby_generated = work.join("nearby-aidl");
-    fs::create_dir_all(&nearby_generated).map_err(|e| e.to_string())?;
-    for name in ["INetworkStatsBridge", "IConnectivityDumpLeaf"] {
-        fs::copy(
-            generated.join(format!("dev/aim/server/{name}.java")),
-            nearby_generated.join(format!("{name}.java")),
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    let nearby_classes = work.join("nearby-classes");
-    tools.javac(
-        log,
-        &[nearby.join("src"), nearby_generated],
-        std::slice::from_ref(&nearby_stubs),
-        &nearby_classes,
-        true,
-    )?;
-    let nearby_stubs_dex = tools.d8(log, &nearby_stubs, None, &work.join("nearby-stubs-dex"))?;
-    let nearby_dex = tools.d8(
-        log,
-        &nearby_classes,
-        Some(&nearby_stubs),
-        &work.join("nearby-dex"),
-    )?;
-    let mut nearby_jars = jars.clone();
-    nearby_jars.push(CONNECTIVITY_JAR.into());
-    java::check_linkage_on(
-        aim_android_image::linkage::ClassPath::read_replacing(
-            &image,
-            &nearby_jars,
-            "/system/framework/services.jar",
-            seam,
-        )?,
-        Some(&nearby_stubs_dex),
-        &nearby_dex,
-    )?;
-    tools.jar(log, &nearby_dex, &staged.join("aim-nearby.jar"))?;
 
     let mut fragment = fs::read(image.join(FRAGMENT)).map_err(|e| format!("{FRAGMENT}: {e}"))?;
     if classpath::parse(&fragment)?.iter().any(|j| j.path == JAR) {

@@ -46,7 +46,6 @@ mod shim;
 mod stats;
 mod status;
 mod system_icons;
-mod text_input;
 mod titlebar;
 mod toast;
 mod un;
@@ -519,14 +518,6 @@ impl Display {
                         && self.mode != mode::HEADLESS
                     {
                         media::serve_bridge(sock.into(), self.mode == mode::WINDOWS);
-                    }
-                    return;
-                }
-                wire::OP_TEXT_INPUT if r.id == wire::VERSION => {
-                    if wire::send(sock.as_fd(), wire::bytes(&self.mode), None).is_ok()
-                        && self.mode != mode::HEADLESS
-                    {
-                        text_input::serve_bridge(sock.into(), self.mode == mode::WINDOWS);
                     }
                     return;
                 }

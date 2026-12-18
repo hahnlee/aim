@@ -17,7 +17,7 @@ pub struct Context<'a> {
     _synchronous: PhantomData<Rc<()>>,
 }
 /// What the shell's operations ask of the server whose package manager
-/// runs them: the system server's native owners, or the app host's.
+/// runs them.
 pub trait Host: Send + Sync {
     /// The system server's native owners, which the operations that read
     /// its scan and permission state need; none for another host.
@@ -336,10 +336,6 @@ impl<'a> Context<'a> {
     ) -> Result<Vec<(String, Vec<String>)>, Exception> {
         self.system()?
             .shell_requested_runtime_permissions(self.uid, self.pid, package, user)
-    }
-    pub fn read_leaf(&self, code: u32, request: Parcel) -> Result<Parcel, Exception> {
-        self.system()?
-            .shell_read_leaf(self.uid, self.pid, code, request)
     }
     pub fn uninstall_package_flags(
         &self,

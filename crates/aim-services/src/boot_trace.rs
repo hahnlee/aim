@@ -152,11 +152,11 @@ mod tests {
     #[test]
     fn a_named_thread_is_its_own_lane() {
         let lane = std::thread::Builder::new()
-            .name("app-host boot".into())
+            .name("boot worker".into())
             .spawn(thread_lane)
             .unwrap()
             .join()
             .unwrap();
-        assert_eq!(lane, "app-host boot");
+        assert_eq!(lane, "boot worker");
     }
 }

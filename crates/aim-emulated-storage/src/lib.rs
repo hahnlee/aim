@@ -1,5 +1,5 @@
 //! The emulated external storage's FUSE daemon, in MediaProvider's
-//! FuseDaemon's place on the app host (docs/app-host.md): vold mounts the
+//! FuseDaemon's place in broker tests: vold mounts the
 //! FUSE connection at `/mnt/user/<user>/emulated` and hands it over; each
 //! request is answered by the same operation on the volume's lower path
 //! (`/data/media`), as the daemon's own (Linux FUSE 7.39, `<linux/fuse.h>`).

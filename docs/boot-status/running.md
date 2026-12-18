@@ -4,18 +4,14 @@
 
 ## Boot trace
 
-Every boot writes its trace to `DATA.run/logs/boot-trace` when the app host
-sets `sys.boot_completed` and again when it stops
+Guest-init writes `DATA.run/logs/boot-trace` at boot completion and shutdown
 (`crates/aim-services/src/boot_trace.rs`); it stays there until the next
 boot, as the other logs do. It is always on: events are kept in memory
 (the first 20000) and written whole. A line is `START END LANE WHAT ON`
 in microseconds from the boot's epoch, which `ro.boottime.*` count from.
 Lanes are init's main loop (`init`: each command, its waits for a
 property or an `exec`, its idle queue), each service (`svc/NAME`: its
-start, exit and property sets; `pid/N` for a process that is not one) and
-the app host's threads (`app-host boot`, `app-host package boot`: their
-stages, `package_boot::wait_for`'s waits and their property waits and
-sets). `ON` is what an event waited on: `property:NAME=VALUE`,
+start, exit and property sets), and workers. `ON` records the wait target, such as `property:NAME=VALUE`,
 `lane:LANE` or `stage:NAME`, or a description where nothing records the
 other end.
 
@@ -41,28 +37,7 @@ steps under 5 ms on one lane are one line, and the totals per lane
 follow. Not traced yet: the layer's own stages (exec, fork) and binder
 waits for a service, so a guest service's time before its property set
 is one `(running)` step, and a wait whose other end the trace does not
-hold goes on along its own lane. A warm boot (2026-11-11, guest-init
-rebuilt, so its parse cache was stale) reached `sys.boot_completed` at
-2.88 s: init to vold's start 0.38 s, vold until user 0's DE storage
-0.58 s, the package scan 1.41 s, construction 0.13 s, app data 0.17 s,
-then the app host's user storage, system ready and home 0.21 s.
-The app data is traced in its parts, which match the original
-`fixAppsDataOnBoot` and `onBeforeStartUser`/`onBeforeUnlockUser`, each
-done on every boot: installd's `fixupAppData` (0.085-0.11 s warm) and the
-deferred packages' `reconcileAppsData` (0.09 s) on the deferring
-thread, which `package app data` waits for, then user 0's
-`prepareUserData` (0.02 s) and DE `reconcileAppsData` (0.09 s) in
-`user storage`, and the CE ones (0.12-0.13 s) after `sys.boot_completed`.
-Their time is installd's syscalls in the layer (a sampled warm boot:
-`newfstatat` 40% of it, mostly each component's lstat, then `getxattr`),
-not the app host's. A path xattr call resolves its path once. A walk
-reads a directory's fscrypt context once per inode and ctime, also where
-it took no stat of it (a directory fd's path, after a symlink or `..`),
-and a walk relative to a directory fd starts from the fd's path walked
-once; `fixupAppData`'s fts, which stats relative to directory fds while
-CE is locked, went from 0.12-0.14 s to 0.085-0.11 s (six alternating warm
-boots a side, both orders, load 4-7, 2026-11-11), the reconciles and
-`sys.boot_completed` unchanged within noise.
+hold goes on along its own lane.
 
 ## How to reproduce
 
@@ -104,9 +79,6 @@ guest-init --image <derived> --data <data> --run \
   members of its `by-pid` table, through the directory it holds, when
   guest-init exits. The next boot of the same data waits for the
   watcher's lock in that table before it sweeps the runtime (#2763).
-- An `--image` reached through a symbolic link (`/tmp` on macOS) boots:
-  package boot compares the app host's image inputs with the native
-  package image by directory identity, not by path spelling (#2763).
 - `<data>` is a case-sensitive disk image, `<data>.asif`, that guest-init
   attaches at `<data>` for the boot and detaches when it stops
   (docs/storage.md); `cargo aim storage` shows what it occupies. The
@@ -115,7 +87,7 @@ guest-init --image <derived> --data <data> --run \
   signature check. The POSIX lock, PTY and binder owners, the display
   wait and the native services' construction run beside it too (the POSIX
   owner at 0.15-0.20 s after `aimctl start` warm, was 0.33-0.39 s); only
-  the verity store and the app host's package boot wait for it.
+  the verity store waits for it.
   The disk command runner waits for a kqueue exit notification with the
   command's deadline. It falls back to bounded polling if the watch fails.
   On an M6 with the original SystemServer and a headless 60 Hz display

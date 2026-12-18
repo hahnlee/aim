@@ -230,7 +230,7 @@ fn load_scripts(
 }
 
 #[test]
-fn app_host_retains_the_original_early_boot_security_chain() {
+fn original_early_boot_security_chain_precedes_zygote() {
     let Some(root) = aim_paths::original_image_with(
         "apex/com.android.hardware.gatekeeper/etc/android.hardware.gatekeeper-service.nonsecure.rc",
     ) else {
@@ -251,7 +251,6 @@ fn app_host_retains_the_original_early_boot_security_chain() {
         bootstrap_apexes: vec!["com.android.hardware.gatekeeper".into()],
     }
     .load();
-    let allowed = include_str!("../../../image/app-host/services");
     for name in [
         "keystore2",
         "vendor.keymint-default",
@@ -265,7 +264,6 @@ fn app_host_retains_the_original_early_boot_security_chain() {
             .unwrap_or_else(|| panic!("{name} missing: {:?}", scripts.bootstrap_apex.diagnostics));
         assert!(service.classnames.contains("early_hal"));
         assert!(!service.disabled);
-        assert!(allowed.lines().any(|line| line == name), "{name} excluded");
     }
     let commands: Vec<_> = scripts
         .boot
@@ -337,10 +335,6 @@ fn image_netbpfload_override_and_exec_completion_precede_netd() {
             .iter()
             .any(|f| f.ends_with("/netbpfload.35rc"))
     );
-    let allowed = include_str!("../../../image/app-host/services");
-    for name in ["bpfloader", "netd"] {
-        assert!(allowed.lines().any(|line| line == name));
-    }
     let late_init = scripts
         .boot
         .actions

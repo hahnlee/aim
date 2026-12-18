@@ -1,4 +1,4 @@
-//! Identify the original framework receivers reached by the app host's boot
+//! Identify the original framework receivers reached by the boot
 //! broadcast without booting a guest or changing the pinned image.
 use aim_android_image::{dex::Dex, system_server::dex_files};
 use aim_services::package::parse::{self, Platform};

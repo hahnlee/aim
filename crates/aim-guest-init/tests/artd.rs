@@ -21,14 +21,8 @@ use aim_guest_init::supervisor::{Planner, flags};
 
 // Unmodified art/build/apex/art.rc, android-16.0.0_r1, installed as etc/init.rc.
 const ART_RC: &[u8] = include_bytes!("fixtures/art.rc");
-const SERVICES: &str = include_str!("../../../image/app-host/services");
-
 fn allowed() -> BTreeSet<String> {
-    SERVICES
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect()
+    BTreeSet::from(["artd".into()])
 }
 
 /// The executor of a fresh root, dropped before its root.

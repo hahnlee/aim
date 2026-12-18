@@ -944,23 +944,6 @@ pub fn write(fd: i32, buf: u64, len: usize) -> Option<i64> {
     }
 }
 
-/// The guest is about to dup2 onto `fd`, one of our hidden peer ends: move
-/// it elsewhere first.
-pub fn relocate_hidden(fd: i32) {
-    for (_, k) in fdtab::fds_where(|k| matches!(k, Kind::Event(_) | Kind::Timer(_))) {
-        let peer = match &k {
-            Kind::Event(e) => &e.peer,
-            Kind::Timer(t) => &t.peer,
-            _ => continue,
-        };
-        if peer.load(Ordering::Relaxed) == fd {
-            fdtab::unhide(fd);
-            peer.store(fdtab::hide(fd), Ordering::Relaxed);
-            return;
-        }
-    }
-}
-
 #[cfg(test)]
 mod publication_tests {
     use super::*;

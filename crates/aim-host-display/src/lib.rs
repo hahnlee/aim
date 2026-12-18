@@ -22,7 +22,6 @@ pub mod media;
 pub mod notify;
 pub mod screen;
 pub mod shell;
-pub mod text_input;
 pub mod unixsock;
 pub mod windows;
 pub mod wire;

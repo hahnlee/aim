@@ -29,7 +29,7 @@ use aim_android_init::engine::{
 use aim_android_init::props::service::ControlMessage;
 use aim_android_init::props::{SetEffect, SetOutcome};
 use aim_android_init::rc::{CommandSpec, Rlimit, Service, expand_props};
-use aim_services::{app_host::VoldBoot, boot_trace};
+use aim_services::{VoldBoot, boot_trace};
 
 use crate::fscrypt::Action;
 use crate::fsops::{Effect, FsOps, parse_mode};
@@ -89,11 +89,6 @@ const RECOVERY_WIPE: &str = "reboot,recovery --prompt_and_wipe_data --reason=";
 
 /// `/data/property/persistent_properties`.
 pub const PERSISTENT_PROPERTY_FILE: &str = "/data/property/persistent_properties";
-
-/// Set once `init_user0` has prepared user 0's DE storage and the data
-/// template's files are in it: the app host's package boot, whose writes
-/// under /data follow them, waits for it.
-const USER0_DE_READY: &str = "vendor.aim.user0.de_ready";
 
 /// How a process launch is reported.
 #[derive(Clone, Debug)]
@@ -837,24 +832,17 @@ impl GuestExecutor {
         )))
     }
 
-    /// Places the data template's files (`DataMount::place_template`), then
-    /// marks user 0's DE storage ready if `init_user0` succeeded; a failure
-    /// ends the boot.
-    fn place_template(&mut self, init_user0_succeeded: bool) {
+    fn place_template(&mut self) {
         let placed = match &self.data {
             Some(data) => data.borrow().place_template(),
             None => Ok(0),
         };
-        let ready = placed.and_then(|moved| {
+        let ready = placed.map(|moved| {
             if moved > 0 {
                 self.log.push(format!(
                     "data template: placed {moved} files and directories"
                 ));
             }
-            if init_user0_succeeded {
-                self.set_property(USER0_DE_READY, "true")?;
-            }
-            Ok(())
         });
         if let Err(error) = ready {
             self.log.push(format!("FATAL: {error}"));
@@ -904,7 +892,7 @@ impl GuestExecutor {
             }
         }
         if op == VoldBoot::User0 && self.shutdown.is_none() {
-            self.place_template(result.is_ok());
+            self.place_template();
         }
     }
 
@@ -1097,14 +1085,14 @@ impl GuestExecutor {
                         self.run_onrestart(&service, &commands);
                         self.current = saved;
                     }
-                    SupervisorEvent::ExecFinished { service, success } => {
+                    SupervisorEvent::ExecFinished { service, .. } => {
                         self.log.push(format!("exec service '{service}' finished"));
                         self.exec_pid = None;
                         self.exec_service = None;
                         if self.template_after.as_ref() == Some(&service) {
                             self.template_after = None;
                             if self.shutdown.is_none() {
-                                self.place_template(success);
+                                self.place_template();
                             }
                         }
                         self.outbox.push_back(Outgoing::ExecFinished);
@@ -1416,7 +1404,7 @@ impl GuestExecutor {
                 if flow == CommandFlow::ExecServiceRunning {
                     self.template_after = self.exec_service.clone();
                 } else {
-                    self.place_template(false);
+                    self.place_template();
                 }
                 return Ok(flow);
             }

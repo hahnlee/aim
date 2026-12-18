@@ -103,7 +103,6 @@ pub fn context(snapshot: &Arc<Snapshot>) -> Context {
         );
     }
     Context {
-        access: None,
         scan_version: snapshot.version(),
         native_domains: None,
         boot_classes: None,

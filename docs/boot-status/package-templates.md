@@ -84,9 +84,8 @@ Actual ABI import/re-export/discard/reconnect/ACK/EOF regression passes. No know
 pre-auth failure is waived. The live b04 cohort still uses the older carrier;
 all common runtime binaries must be rebuilt coherently before runtime replay.
 
-The inactive UM redirect gate verifies all 14 original PMS
-call sites. An isolated experimental C worktree has built redirected services.jar and its
-matching oat/vdex and derived image; the default image remains original. Experimental C boots now reach the redirected native PM main.
+The retired experimental image redirected 14 UserManagerService calls to
+the native PMS. The default image keeps the original calls.
 The first attempts exposed startup ordering defects: native image mapping
 must open the actual mounted guest `/data` only at PM entry, and the headless
 mode Binder query must follow original UM registration. C now reaches the

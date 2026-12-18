@@ -276,23 +276,10 @@ fn pinner_stats_pull_reaches_the_original_system_service() {
                 .is_empty()
         );
     }
-    // Bind that original route to the built vendor startup. The vendor jar must
-    // construct the original class and must never define a replacement for it.
     let vendor = fs::read(aim_paths::out().join("device-services/aim-services.jar"))
         .expect("NOT RUN: build device-services first");
     let vendor = dex_files(&vendor).unwrap();
     for bytes in &vendor {
         assert!(Dex::parse(bytes).unwrap().class(PINNER).is_none());
     }
-    const SERVER: &str = "Ldev/aim/server/SystemProcessHost$Server;";
-    let bytes = vendor
-        .iter()
-        .find(|bytes| Dex::parse(bytes).unwrap().class(SERVER).is_some())
-        .unwrap();
-    let dex = Dex::parse(bytes).unwrap();
-    assert!(calls(&dex, bytes, SERVER, "main").contains(&(
-        PINNER.into(),
-        "<init>".into(),
-        "(Landroid/content/Context;)V".into()
-    )));
 }

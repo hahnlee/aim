@@ -1,4 +1,4 @@
-//! Package boot session lifecycle for the app host.
+//! Package boot session lifecycle.
 use super::*;
 use aim_binder_host::{
     local::{Call, Reply, Service},

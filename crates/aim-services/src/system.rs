@@ -51,13 +51,6 @@ mod internal_suspension;
 #[cfg(test)]
 #[path = "system_package_internal_usage_tests.rs"]
 mod internal_usage_tests;
-#[cfg(test)]
-pub(crate) use internal_usage_tests::host_mutations::{
-    complete_owner as complete_discovery_owner, install_publication, with_boot_discovery_binders,
-    with_discovery_binders, with_discovery_binders_features, with_discovery_binders_flags,
-    with_discovery_binders_lifecycle, with_discovery_context, with_discovery_session,
-    with_discovery_session_flags, with_late_package_boot, with_late_package_construction,
-};
 mod legacy_domain;
 #[path = "system_package_original_domains.rs"]
 pub mod original_domains;
@@ -251,10 +244,6 @@ const ALLOW_ISOLATED: &[&str] = &["activity", "display", "webviewupdate"];
 
 pub struct System {
     diagnostic_self: Weak<Self>,
-    native_uri_grants: std::sync::OnceLock<Weak<crate::app_host::AppHost>>,
-    native_app_host: Mutex<Weak<crate::app_host::AppHost>>,
-    native_permissions:
-        std::sync::OnceLock<Weak<crate::app_host::permission_manager::PermissionManager>>,
     process: Arc<LocalProcess>,
     services: Mutex<HashMap<&'static str, Arc<Strong>>>,
     listeners: Listeners,
@@ -266,9 +255,6 @@ pub struct System {
     instrumented: Mirror<i32, bool>,
     /// The focused root task's effective uid.
     focus: Mirror<(), Option<i32>>,
-    /// `WindowManagerInternal.isUidFocused` where the window manager is in
-    /// this process (the app host's).
-    window_manager_internal: std::sync::OnceLock<Box<dyn Fn(i32) -> bool + Send + Sync>>,
     /// Whether the system user's device is locked.
     locked: Mirror<(), bool>,
     notes: Sender<Note>,
@@ -610,20 +596,8 @@ struct Listeners {
 type Result<T> = std::result::Result<T, Exception>;
 
 impl System {
-    pub(crate) fn set_native_uri_grants(&self, owner: &Arc<crate::app_host::AppHost>) {
-        let retained = self.native_uri_grants.get_or_init(|| Arc::downgrade(owner));
-        assert!(
-            retained.ptr_eq(&Arc::downgrade(owner)),
-            "native URI grant owner replaced"
-        );
-    }
-
     pub(crate) fn new_clipboard_uri_owner(&self) -> Result<crate::clipboard_permissions::UriOwner> {
         use crate::clipboard_permissions::UriOwner;
-        if let Some(host) = self.native_uri_grants.get().and_then(Weak::upgrade) {
-            let owner = host.new_clipboard_uri_owner();
-            return Ok(UriOwner::Native { host, owner });
-        }
         let bridge = self
             .nonces
             .lock()
@@ -652,14 +626,10 @@ impl System {
                 "bridge returned no URI permission owner",
             ));
         };
-        Ok(UriOwner::Remote {
+        Ok(UriOwner {
             bridge,
             token: self.process.strong(handle),
         })
-    }
-
-    pub(crate) fn set_native_app_host(&self, host: &Arc<crate::app_host::AppHost>) {
-        *self.native_app_host.lock().unwrap() = Arc::downgrade(host);
     }
 
     pub(crate) fn vibration_ignored(
@@ -668,10 +638,6 @@ impl System {
         device_id: i32,
         attrs: &crate::vibrator::VibrationAttributes,
     ) -> Result<bool> {
-        let host = self.native_app_host.lock().unwrap().upgrade();
-        if let Some(host) = host {
-            return host.vibration_ignored(uid, device_id, attrs);
-        }
         let source = self.nonces.lock().unwrap().clone().ok_or_else(|| {
             Exception::new(
                 aim_binder_host::parcel::EX_ILLEGAL_STATE,
@@ -700,10 +666,6 @@ impl System {
         flags: i32,
         priv_flags: i32,
     ) -> Result<Option<crate::vibrator::VibrationAttributes>> {
-        let host = self.native_app_host.lock().unwrap().upgrade();
-        if let Some(host) = host {
-            return host.haptic_attributes(constant, input_source, flags, priv_flags);
-        }
         let source = self.nonces.lock().unwrap().clone().ok_or_else(|| {
             Exception::new(
                 aim_binder_host::parcel::EX_ILLEGAL_STATE,
@@ -738,23 +700,6 @@ impl System {
             })
     }
 
-    pub(crate) fn set_native_permissions(
-        &self,
-        owner: &Arc<crate::app_host::permission_manager::PermissionManager>,
-    ) {
-        let retained = self
-            .native_permissions
-            .get_or_init(|| Arc::downgrade(owner));
-        assert!(
-            retained.ptr_eq(&Arc::downgrade(owner)),
-            "native permission owner replaced"
-        );
-    }
-    pub(crate) fn native_permissions(
-        &self,
-    ) -> Option<Arc<crate::app_host::permission_manager::PermissionManager>> {
-        self.native_permissions.get().and_then(Weak::upgrade)
-    }
     /// `ops` are the app ops the service decides by.
     pub fn new(process: Arc<LocalProcess>, ops: &[i32]) -> Arc<Self> {
         let (notes, noted) = mpsc::channel::<Note>();
@@ -789,9 +734,6 @@ impl System {
             };
             Self {
                 diagnostic_self: this.clone(),
-                native_uri_grants: std::sync::OnceLock::new(),
-                native_permissions: std::sync::OnceLock::new(),
-                native_app_host: Mutex::new(Weak::new()),
                 process: process.clone(),
                 services: Mutex::new(HashMap::new()),
                 listeners,
@@ -799,7 +741,6 @@ impl System {
                 modes: Mirror::new(),
                 instrumented: Mirror::new(),
                 focus: Mirror::new(),
-                window_manager_internal: std::sync::OnceLock::new(),
                 locked: Mirror::new(),
                 notes,
                 collected_ops: Mutex::new(HashMap::new()),
@@ -5085,9 +5026,6 @@ impl System {
         user_id: i32,
     ) -> Result<()> {
         let _identity = aim_binder_host::local::clear_calling_identity();
-        if let Some(host) = self.native_uri_grants.get().and_then(Weak::upgrade) {
-            return host.check_clipboard_uri(uid, uri, user_id, mode_flags);
-        }
         let args = ugm::CheckGrantUriPermissionIgnoreNonSystem {
             source_uid: uid,
             target_pkg: None,
@@ -5480,22 +5418,10 @@ impl System {
         )
     }
 
-    /// The window manager's `isUidFocused` in this process, for the services
-    /// that ask it.
-    pub(crate) fn set_window_manager_internal(
-        &self,
-        is_uid_focused: Box<dyn Fn(i32) -> bool + Send + Sync>,
-    ) {
-        let _ = self.window_manager_internal.set(is_uid_focused);
-    }
-
     /// Stands in for `WindowManagerInternal.isUidFocused`, which has no
     /// binder form: whether `uid` owns the focused root task (#430).
     /// Any change of the tasks may change it (`ITaskStackListener`).
     pub fn uid_focused(self: &Arc<Self>, uid: i32) -> Result<bool> {
-        if let Some(is_uid_focused) = self.window_manager_internal.get() {
-            return Ok(is_uid_focused(uid));
-        }
         let focused = self.focus.get(
             (),
             || {
@@ -6492,19 +6418,15 @@ impl System {
                 (capture, canonical)
             };
             // RPCs can reenter the permission owner; hold no publication lock.
-            let access = self
-                .native_permissions()
-                .map(|owner| owner.retained_access())
-                .transpose()?;
             let (view, update) = if Arc::ptr_eq(capture.scan(), &canonical) {
                 let update = capture
-                    .prepare_permission_refresh(bridge, access.clone())
+                    .prepare_permission_refresh(bridge)
                     .map_err(|cause| failure(&cause))?;
                 (update.capture.clone(), Some(update))
             } else {
                 (
                     capture
-                        .permission_view(capture.scan().clone(), bridge, access)
+                        .permission_view(capture.scan().clone(), bridge)
                         .map_err(|cause| failure(&cause))?,
                     None,
                 )
@@ -6526,18 +6448,8 @@ impl System {
             {
                 continue;
             }
-            let access = view.context().access.clone();
-            let publish = || self.publish_internal_query_view(&mut state, &canonical, view, update);
-            let published = if let Some(owner) = self.native_permissions() {
-                let access =
-                    access.ok_or_else(|| failure("permission refresh access unavailable"))?;
-                let Some(result) = owner.if_current_access(&access, publish) else {
-                    continue;
-                };
-                result?
-            } else {
-                publish()?
-            };
+            let published =
+                self.publish_internal_query_view(&mut state, &canonical, view, update)?;
             if !published {
                 continue;
             }
@@ -6548,8 +6460,6 @@ impl System {
 
 #[path = "system_package_shell.rs"]
 mod package_shell;
-#[path = "system_package_shell_read.rs"]
-mod package_shell_read;
 #[path = "system_package_shell_art.rs"]
 mod shell_art;
 

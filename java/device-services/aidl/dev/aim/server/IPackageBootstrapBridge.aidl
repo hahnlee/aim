@@ -1,6 +1,5 @@
 package dev.aim.server;
 import dev.aim.server.IPackageShellPolicyBridge;
-import dev.aim.server.IPackageShellReadLeaf;
 import dev.aim.server.IPackageShellInstallPolicy;
 import dev.aim.server.IPackageResolutionPolicy;
 import dev.aim.server.IPackageDomainSettings;
@@ -156,7 +155,6 @@ interface IPackageBootstrapBridge {
     void resetPreferredRuntimePermissions(int userId);
     void resetPreferredNetworkPolicies(int userId);
     IPackageResolutionPolicy getPackageResolutionPolicy();
-    IPackageShellReadLeaf getPackageShellReadLeaf();
     IPackageShellInstallPolicy getPackageShellInstallPolicy();
     IPackageDomainSettings getPackageDomainSettings();
     /** Original guest timezone and Settings diagnostic date formatting. */
@@ -168,8 +166,6 @@ interface IPackageBootstrapBridge {
         code and marshalled data; the reply holds the count answered, at least one, then each
         answered call's marshalled reply as a byte[], in order. */
     byte[] transactBatch(in byte[] calls);
-    /** Synchronous original default grant policy, before app-host process readiness. */
-    void grantDefaultPermissions(dev.aim.server.IPackageDefaultGrantQueries queries, int userId);
     /** Eligibility is selected from the native domain owner; delivery uses its original proxy. */
     void sendDomainVerificationRequest(in List<String> packageNames);
 }

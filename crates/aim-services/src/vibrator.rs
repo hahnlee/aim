@@ -581,30 +581,6 @@ impl WriteParcelable for VibrationAttributes {
     }
 }
 
-/// HapticFeedbackVibrationProvider with EMPTY_VIBRATOR_INFO: predefined
-/// fallbacks exist even though no vibrator can play them.
-pub(crate) fn haptic_attributes(
-    constant: i32,
-    input_source: i32,
-    flags: i32,
-    priv_flags: i32,
-) -> Option<VibrationAttributes> {
-    let usage = match constant {
-        14 | 15 => policy::PHYSICAL,
-        10002 | 10003 => policy::HARDWARE,
-        18..=20 if input_source == 0 || input_source == 0x00400000 => policy::HARDWARE,
-        3 | 7 if priv_flags & 1 != 0 => policy::IME,
-        10004 | 10005 => policy::COMMUNICATION,
-        0 | 1 | 3..=9 | 11..=13 | 16..=27 | 10001 => policy::TOUCH,
-        _ => return None,
-    };
-    Some(VibrationAttributes {
-        usage,
-        audio_usage: 0,
-        flags: if flags & 2 != 0 { 2 } else { 0 } | if matches!(constant, 18..=20) { 1 } else { 0 },
-    })
-}
-
 const MONO: i32 = 1;
 const STEREO: i32 = 2;
 const SEQUENTIAL: i32 = 3;

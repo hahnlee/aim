@@ -27,14 +27,10 @@ pub fn node() -> Node {
     Node {
         name: "system-server".into(),
         deps: vec![Dep::on("image"), Dep::on("device-services")],
-        inputs: [
-            vec![repo(LIST), repo(REDIRECTS)],
-            super::sync_seam::inputs(),
-        ]
-        .concat(),
+        inputs: vec![repo(LIST), repo(REDIRECTS)],
         outputs: vec![out().join("services.jar")],
         tools: Vec::new(),
-        recipe: 5,
+        recipe: 6,
         action: Action::SystemServer,
         boot: true,
     }
@@ -55,14 +51,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let _ = force_remove(&work);
     fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let jar = work.join("services.jar");
-    let tools = Toolchain::fetch(log)?;
-    let seamed = work.join("seamed.jar");
-    fs::write(
-        &seamed,
-        super::sync_seam::generate(&image, &work, &tools, log)?,
-    )
-    .map_err(|e| e.to_string())?;
-    patch_services_jar(&seamed, &jar, &classes)?;
+    patch_services_jar(&image.join("system/framework/services.jar"), &jar, &classes)?;
     let targets = fs::read(device_services::jar()).map_err(|e| e.to_string())?;
     let patched = fs::read(&jar).map_err(|e| e.to_string())?;
     let redirected = redirect::redirect_jar(&patched, &redirects, &dex_files(&targets)?)
@@ -78,4 +67,34 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     }
     let _ = force_remove(&out);
     fs::rename(&work, &out).map_err(|e| e.to_string())
+}
+
+/// OatDexFile location, dex magic/version, ZIP location CRC and SHA-1
+/// (ART runtime/oat/oat_file.cc). Reject old preopts beside the edited jar.
+pub fn check_oat(jar: &[u8], oat: &[u8]) -> Result<(), String> {
+    for (i, dex) in dex_files(jar)?.iter().enumerate() {
+        let suffix = if i == 0 {
+            String::new()
+        } else {
+            format!("!classes{}.dex", i + 1)
+        };
+        let location = format!("/system/framework/services.jar{suffix}");
+        let mut record = (location.len() as u32).to_le_bytes().to_vec();
+        record.extend(location.as_bytes());
+        record.extend(&dex[..8]);
+        let mut identity = crc32fast::hash(dex).to_le_bytes().to_vec();
+        identity.extend(&dex[12..32]);
+        let records: Vec<_> = oat
+            .windows(record.len())
+            .enumerate()
+            .filter(|(_, b)| *b == record)
+            .collect();
+        if records.len() != 1
+            || oat.get(records[0].0 + record.len()..records[0].0 + record.len() + identity.len())
+                != Some(identity.as_slice())
+        {
+            return Err(format!("{location}: services.jar/oat mismatch"));
+        }
+    }
+    Ok(())
 }

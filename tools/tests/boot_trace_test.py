@@ -8,7 +8,7 @@ spec = importlib.util.spec_from_file_location("boot_trace", ROOT / "tools/boot-t
 boot_trace = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot_trace)
 
-# init starts a service whose property ends init's wait; an app host thread
+# init starts a service whose property ends init's wait; a worker thread
 # waits for a stage another thread runs, then sets sys.boot_completed.
 TRACE = "\n".join("\t".join(map(str, line)) for line in [
     (0, 1000, "init", "[early-init] start a", ""),
