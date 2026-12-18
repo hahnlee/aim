@@ -6,15 +6,15 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-Fresh DATA can reuse the template's PMS parser cache for a matching
-image, SKU, locale and density. Across three serial headless pairs
-(ko-KR, 320 dpi, host caches intact), median first-boot PMS time fell
-from 225 to 153 ms and system package scanning from 123 to 60 ms.
-Median guest-init to `sys.boot_completed=1` was 1.855 s on first boot
-(previously 1.965 s) and 1.510 s on restart (previously 1.522 s).
-First boots ranged from 1.839 to 2.073 s. All six verified odsign.
-All 286 template parcels matched by hash after each first boot and
-each pair returned the same 243 package names and UIDs.
+Fresh DATA reuses 66 image overlay idmaps alongside the locale and
+density checked PMS cache. In five alternating headless first-boot
+pairs with host caches intact, the median PMS-ready to AMS-ready
+interval fell from 285 to 273 ms (four faster pairs). From guest-init
+to `sys.boot_completed=1`, the median fell from 1.910 to 1.849 s but
+two runs exceeded 2.1 s, raising the mean from 1.887 to 1.950 s.
+The whole-boot result is inconclusive. All ten boots verified odsign.
+Separate first boots and restarts preserved all 66 idmap hashes and
+the package/UID list.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.

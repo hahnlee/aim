@@ -174,6 +174,7 @@ module:
 | `system/packages.xml`, its `.reservecopy`, `system/packages.list` | package settings; the uid list for native daemons |
 | `system/users/0/package-restrictions.xml`, its `.reservecopy` | user 0's package state: installed, enabled, stopped, preferred activities |
 | `app/~~*/<pkg>-*/` of the three stubs | the decompressed APKs and their `oat/` |
+| `resource-cache/*apk@idmap` | Android-generated mappings for product, system_ext and vendor overlay APKs. Android still verifies them. Fabricated overlays and APKs under `/data` are excluded. |
 | `system/package_cache/` | system package parcels for matching locale and density only |
 | `dalvik-cache/arm64/` | what first-boot dexopt compiled for the APKs inside APEXes |
 | `misc/apexdata/com.android.permission/access.abx`; `misc_de/0/apexdata/com.android.permission/{access.abx,runtime-permissions.xml,roles.xml}`; each with its `.reservecopy` | the permission module's state of the device and of user 0: runtime permissions with their flags and app ops, the default grants' fingerprint, roles (the user's decision on #565) |
