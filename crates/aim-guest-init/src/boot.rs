@@ -735,21 +735,27 @@ impl Boot {
         let named = options
             .androidboot
             .iter()
-            .find(|(k, _)| k == crate::sku::KEY);
-        let data_mount = DataMount::start(
+            .find(|(k, _)| k == crate::sku::KEY)
+            .map(|(_, value)| value.clone());
+        // Template selection and Android properties must see the same sensor
+        // and camera snapshot, including a Mac with no SKU.
+        let discover = options.mode == RunMode::Run && named.is_none();
+        let sku = Arc::new(std::sync::LazyLock::new(crate::sku::host));
+        let template_sku = sku.clone();
+        let data_mount = DataMount::start_with_sku(
             layout.clone(),
             (options.mode == RunMode::Run).then(|| options.data.clone()),
             options.userdata.clone(),
-            named.map(|(_, value)| value.clone()),
+            move || named.or_else(|| template_sku.map(str::to_string)),
             epoch,
         )?;
         // Sensor and camera discovery can run while init prepares the runtime
         // and property areas. An explicit bootloader SKU takes precedence.
-        let host_sku = (options.mode == RunMode::Run && named.is_none())
+        let host_sku = discover
             .then(|| {
                 std::thread::Builder::new()
                     .name("host-sku".into())
-                    .spawn(crate::sku::host)
+                    .spawn(move || **sku)
             })
             .transpose()
             .map_err(|e| format!("host SKU: {e}"))?;

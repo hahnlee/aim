@@ -6,12 +6,12 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-Guest attribute writes reuse the just-read inode identity before locking
-and recheck it after acquisition. Five alternating headless pairs on
-fresh DATA showed no clear timing change. Median guest-init to
-`sys.boot_completed=1` was 1.911 s vs 1.910 s, including one 2.496 s
-candidate boot. Mainline aconfigd took 119 vs 117 ms. All ten boots
-verified odsign.
+DATA template selection and Android properties share one host SKU
+discovery per boot unless the bootloader supplies the SKU. In five
+alternating headless pairs on fresh DATA, median attach time fell from
+257 to 252 ms and init wait from 81 to 77 ms. Guest-init to
+`sys.boot_completed=1` was effectively flat (1.881 vs 1.884 s),
+with one 2.255 s candidate boot. All ten boots verified odsign.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.

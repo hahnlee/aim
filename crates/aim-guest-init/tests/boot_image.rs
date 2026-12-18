@@ -45,6 +45,21 @@ fn assert_in_order(report: &BootReport, chain: &[&str]) {
 }
 
 #[test]
+fn explicit_bootloader_sku_reaches_android_properties() {
+    let root = common::temp_dir("boot-explicit-sku");
+    let image = common::fixture_image(&root);
+    let mut options = BootOptions::new(image, root.join("data"), RunMode::DryRun);
+    options
+        .androidboot
+        .push((aim_guest_init::sku::KEY.into(), "hinge_front".into()));
+    let boot = Boot::prepare(options).unwrap();
+    assert_eq!(
+        boot.property("ro.boot.product.vendor.sku").as_deref(),
+        Some("hinge_front")
+    );
+}
+
+#[test]
 fn fixture_image_dry_run_boot() {
     let root = common::temp_dir("boot-fixture");
     let image = common::fixture_image(&root);
