@@ -1066,9 +1066,7 @@ unsafe extern "C" {
 
 const VM_INHERIT_SHARE: u32 = 0;
 
-/// Map the pages of `[src, src+len)` at `dst` too (replacing what is
-/// there), sharing them; protections and inheritance follow the source.
-pub(super) fn remap_shared(dst: u64, src: u64, len: u64) -> Result<(), i64> {
+fn remap_alias(dst: u64, src: u64, len: u64, inheritance: u32) -> Result<(), i64> {
     let (mut addr, mut cur, mut max) = (dst, 0, 0);
     // SAFETY: remapping guest memory within our own task.
     let kr = unsafe {
@@ -1083,12 +1081,26 @@ pub(super) fn remap_shared(dst: u64, src: u64, len: u64) -> Result<(), i64> {
             0,
             &mut cur,
             &mut max,
-            VM_INHERIT_COPY,
+            inheritance,
         )
     };
     if kr != 0 {
         return Err(-(ENOMEM as i64));
     }
+    Ok(())
+}
+
+/// The process record arena is MAP_SHARED throughout. Asking Darwin for
+/// resident page counts on the entire arena just to infer inheritance is
+/// expensive even when argv occupies a single page.
+pub(super) fn remap_record_pages(dst: u64, src: u64, len: u64) -> Result<(), i64> {
+    remap_alias(dst, src, len, VM_INHERIT_SHARE)
+}
+
+/// Map the pages of `[src, src+len)` at `dst` too (replacing what is
+/// there), sharing them; protections and inheritance follow the source.
+pub(super) fn remap_shared(dst: u64, src: u64, len: u64) -> Result<(), i64> {
+    remap_alias(dst, src, len, VM_INHERIT_COPY)?;
     // mach_vm_remap sets the inheritance given; keep the source's sharing.
     for r in vmmap::infos(src, src + len) {
         if r.shared {
@@ -2331,6 +2343,31 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_pages_share_writes_and_fork_inheritance() {
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: independent, page-aligned mappings owned by this test.
+        unsafe {
+            let src = libc::mmap(
+                std::ptr::null_mut(),
+                PAGE as usize,
+                rw,
+                libc::MAP_SHARED | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(src, libc::MAP_FAILED);
+            let dst = arena::map_anon(PAGE, rw).unwrap();
+            assert!(!vmmap::info_at(dst).unwrap().shared);
+            remap_record_pages(dst, src as u64, PAGE).unwrap();
+            assert!(vmmap::info_at(dst).unwrap().shared);
+            (dst as *mut u8).write_volatile(42);
+            assert_eq!(src.cast::<u8>().read_volatile(), 42);
+            assert_eq!(libc::munmap(dst as *mut _, PAGE as usize), 0);
+            assert_eq!(libc::munmap(src, PAGE as usize), 0);
+        }
+    }
 
     #[test]
     fn memory_locking_charges_pages_once_and_honors_linux_limits() {

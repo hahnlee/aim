@@ -97,7 +97,9 @@ flowchart TD
     Queue --> Cmd["Execute one command"]
     Cmd --> FS["Filesystem or property operation"]
     Cmd --> Launch["Service start or exec"]
-    Launch --> Guest["linux-run · original Android executable"]
+    Launch --> Stack["linux-run · load ELF and build initial stack"]
+    Stack --> Record["Share argv and environment pages with the process record"]
+    Record --> Guest["Enter original Android executable"]
     Launch --> Native["Image-selected native executable"]
     Guest -.-> Events["Property requests and child changes"]
     Native -.-> Events

@@ -184,7 +184,7 @@ pub fn init(s: &StackInfo) {
     // SAFETY: replacing the string pages of our own stack with the same
     // bytes, from the record; no other thread runs yet.
     let mapped =
-        hi == lo || super::mem::remap_shared(lo, record.address() + STRINGS, hi - lo).is_ok();
+        hi == lo || super::mem::remap_record_pages(lo, record.address() + STRINGS, hi - lo).is_ok();
     if mapped {
         MAPPED[0].store(lo, Relaxed);
         MAPPED[1].store(hi, Relaxed);

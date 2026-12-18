@@ -9,12 +9,13 @@ and completion markers.
 
 ## Latest check · 2026-12-19
 
-With host binaries warmed up, 64 serial headless boots against 5fa5fd07c
-showed median guest-init time moving from 2.003 to **1.990 s** with
-empty DATA and from 1.633 to **1.644 s** on restart. In eight more
-pairs using identical DATA clones, footprint 60 seconds after boot fell by
-**749 MiB** and cumulative CPU by **5.6%**. See the
-[comparison and sampling limits](boot-status/performance.md#native-runtime-comparison).
+The loader maps argument and environment pages from the shared process
+record with explicit Mach sharing. Against 25c6c6f1c, median guest-init
+time fell from 2.013 to **1.751 s** with empty DATA and from 1.647 to
+**1.428 s** on restart. All 32 pairs improved after warming the host
+binaries. On identical DATA clones, 60-second footprint rose by 41 MiB.
+See [process record measurements](boot-status/performance.md#process-record-mapping)
+and the [earlier CPU and memory comparison](boot-status/performance.md#native-runtime-comparison).
 
 [App data setup](boot-status/files.md#app-data-setup) reuses resolved
 parent paths for mkdirat, short stack buffers for lstat and pinned inode
@@ -28,7 +29,7 @@ Proc maps and smaps write headers into the [report buffer](boot-status/performan
 
 Native reboot re-execs guest-init with the same PID. Its namespace
 watcher now releases the old table on exec or exit. A guest Linux init
-keeps its namespace across ordinary exec. Two consecutive Android
+keeps its namespace across ordinary exec. Ten consecutive Android
 reboots reached boot completion with distinct boot IDs on one init PID.
 
 Mount changes replace the path map atomically. Readers already holding a
