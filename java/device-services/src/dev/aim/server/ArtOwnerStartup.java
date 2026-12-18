@@ -18,12 +18,26 @@ final class ArtOwnerStartup extends IArtDeletion.Stub {
     private final ArtManagerLocal art;
     private boolean systemReady;
 
+    static ArtManagerLocal construct(Context context, PackageManagerLocal packages) {
+        var art = create(context, packages);
+        LocalManagerRegistry.addManager(ArtManagerLocal.class, art);
+        return art;
+    }
+    private static ArtManagerLocal create(Context context, PackageManagerLocal packages) {
+        if (LocalManagerRegistry.getManager(PackageManagerLocal.class) != Objects.requireNonNull(packages))
+            throw new IllegalStateException("ART PackageManagerLocal generation differs");
+        Objects.requireNonNull(LocalManagerRegistry.getManager(DexUseManagerLocal.class));
+        if (LocalManagerRegistry.getManager(ArtManagerLocal.class) != null)
+            throw new IllegalStateException("ART manager already registered");
+        return new ArtManagerLocal(context);
+    }
+
     static void start(Context context, IDexUsePackages epoch) throws RemoteException {
         var packages = (PackageLocal) Objects.requireNonNull(
                 LocalManagerRegistry.getManager(PackageManagerLocal.class));
         try {
             long generation = epoch.getArtOwnerGeneration();
-            var art = NativePackageManagerService.OriginalArtOwner.construct(context, packages);
+            var art = construct(context, packages);
             var owner = new ArtOwnerStartup(epoch, generation, packages, art);
             boolean ready = epoch.attachArtOwner(generation, owner);
             epoch.checkArtOwner(generation);

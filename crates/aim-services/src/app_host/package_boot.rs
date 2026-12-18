@@ -1,6 +1,5 @@
-//! The native package boot, run by the app host as system_server's
-//! `NativePackageBootstrap` runs it (`begin`, then `Construction.finish`):
-//! the app host's own bootstrap bridge attached as this process's node,
+//! The app host runs its own package boot with
+//! its bootstrap bridge attached as this process's node,
 //! the boot session begun, its scans and construction finished, then its
 //! deferred app-data preparation joined. Each stage publishes its result.
 
@@ -102,7 +101,7 @@ fn call<T>(
     read(&mut reply.reader()).map_err(state)?
 }
 
-/// `NativePackageBootstrap.begin`, and `finish` through its construction.
+/// Start the app host package session and finish construction.
 pub(crate) fn run(host: &Arc<AppHost>) -> Result<(), Exception> {
     prepare(
         &host.package_boot,

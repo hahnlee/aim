@@ -76,7 +76,7 @@ public final class ArtOwnerTest {
         check(art != null && ArtManagerLocal.constructions == 1 && ArtManagerLocal.calls == 0);
         check(LocalManagerRegistry.getManager(PackageManagerLocal.class) == local);
         check(LocalManagerRegistry.getManager(DexUseManagerLocal.class) == dex && LocalManagerRegistry.size() == 3);
-        rejected(IllegalStateException.class, () -> NativePackageManagerService.OriginalArtOwner.construct(context, local));
+        rejected(IllegalStateException.class, () -> ArtOwnerStartup.construct(context, local));
         for (int uid : new int[] {0, 10100}) {
             Binder.uid = uid;
             rejected(SecurityException.class, () -> attached[0].clearAppProfiles(7, "p"));
