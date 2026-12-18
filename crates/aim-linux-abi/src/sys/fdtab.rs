@@ -41,7 +41,7 @@ pub enum Kind {
     Sock(Arc<net::Sock>),
     Epoll(Arc<epoll::Epoll>),
     Memory(Arc<memfd::native::Open>),
-    Memfd(memfd::Key),
+
     Inotify(Arc<inotify::Inotify>),
     /// A directory stream: host entries read once, or a synthesized
     /// `/proc`/`/sys` directory.
@@ -1304,7 +1304,6 @@ pub fn withdraw_guest(fd: i32) -> Result<(), crate::errno::Errno> {
 }
 
 pub fn insert(fd: i32, kind: Kind) {
-    let key = memfd::kind_key(&kind);
     let native = if let Kind::Memory(o) = &kind {
         Some(o.clone())
     } else {
@@ -1315,8 +1314,8 @@ pub fn insert(fd: i32, kind: Kind) {
         clear_regular_access(fd);
         table.insert(fd, kind)
     };
-    let previous = match key {
-        Some(key) => memfd::install(fd, key, native, install),
+    let previous = match native {
+        Some(o) => memfd::install(&o, install),
         None => install(),
     };
     set_slow(fd, true);
@@ -1543,7 +1542,7 @@ pub(super) fn adopt_untyped(fd: i32) {
         return;
     }
     net::adopt(fd);
-    memfd::adopt(fd);
+
     super::ashmem::adopt(fd);
     super::bpf::adopt(fd);
     random::adopt(fd);
@@ -1616,7 +1615,6 @@ pub fn anon_name(fd: i32) -> Option<String> {
             Kind::Evdev(e) => return Some(e.path()),
             Kind::Sock(_)
             | Kind::Dir(_)
-            | Kind::Memfd(_)
             | Kind::Path(_)
             | Kind::Snapshot(_)
             | Kind::TracePipe(_)
@@ -2217,8 +2215,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Control(a) => Arc::as_ptr(a) as *const (),
             Kind::TracePipe(a) => Arc::as_ptr(a) as *const (),
             Kind::Memory(o) => Arc::as_ptr(o).cast(),
-            Kind::Memfd(_)
-            | Kind::SyncFile
+            Kind::SyncFile
             | Kind::Random
             | Kind::Ashmem
             | Kind::Bpf
@@ -2303,11 +2300,6 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 super::dir::save(&d.lock().unwrap(), w);
             }
             Kind::Memory(_) => w.u32(28),
-            Kind::Memfd(k) => {
-                w.u32(6);
-                w.u64(k.0);
-                w.u64(k.1);
-            }
             Kind::SyncFile => w.u32(7),
             Kind::Random => w.u32(8),
             Kind::Ashmem => w.u32(13),
@@ -2466,7 +2458,10 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                     return (fd, None);
                 }
             },
-            _ => Kind::Memfd((r.u64(), r.u64())),
+            _ => {
+                r.fail_descriptor("unknown", fd, crate::errno::EINVAL);
+                return (fd, None);
+            }
         };
         objects.push(k.clone());
         (fd, Some(k))

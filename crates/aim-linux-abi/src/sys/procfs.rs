@@ -175,9 +175,6 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
     }
     // The translation lookup and the special inode checks share one fstat.
     let (key, st) = crate::cache::FileStat::of_fd(fd).ok()?;
-    if let Some(n) = super::memfd::fd_link(fd, &st) {
-        return Some(n);
-    }
     if let Some(n) = super::ashmem::link_name(&st) {
         return Some(n);
     }
@@ -693,10 +690,10 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
         // A host file outside the guest's view (linux-run, dyld, host
         // libraries, the process record) reads as anonymous memory: its
         // path is the Mac's, not a file of the guest.
-        let shmem_file = r.file.as_ref().and_then(|(path, st)| {
-            super::memfd::link_name(path, st.dev, st.ino)
-                .or_else(|| super::ashmem::map_name(st.dev, st.ino))
-        });
+        let shmem_file = r
+            .file
+            .as_ref()
+            .and_then(|(_, st)| super::ashmem::map_name(st.dev, st.ino));
         let mut shmem = shmem_file.is_some();
         let guest_file = r.file.as_ref().and_then(|(path, st)| {
             shmem_file

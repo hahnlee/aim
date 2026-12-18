@@ -258,7 +258,7 @@ impl Source {
             // foreground group, and the description's O_ASYNC is the pty
             // keeper's.
             Some(Kind::Pty(_)) => (Some(Fasync::Tty), false),
-            None | Some(Kind::Sock(_) | Kind::Regular(_) | Kind::Memory(_) | Kind::Memfd(_))
+            None | Some(Kind::Sock(_) | Kind::Regular(_) | Kind::Memory(_))
                 if super::fuse_client::get(fd).is_none() =>
             {
                 let fasync = Fasync::of(fd)?;

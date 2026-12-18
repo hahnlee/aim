@@ -621,14 +621,11 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
             Err(e) => return e,
         }
     } else if shared {
-        let memfd = if anon {
-            None
-        } else {
-            match super::memfd::map_shared(fd, addr, len, host_prot(prot), fixed, off) {
-                super::memfd::Shared::Done(r) => return r,
-                super::memfd::Shared::File(k) => k,
-            }
-        };
+        if !anon
+            && let Some(r) = super::memfd::map_shared(fd, addr, len, host_prot(prot), fixed, off)
+        {
+            return r;
+        }
         let f = hflags | libc::MAP_SHARED | if anon { libc::MAP_ANON } else { 0 };
         match host_mmap(
             addr,
@@ -638,13 +635,7 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
             if anon { -1 } else { fd },
             off as i64,
         ) {
-            Ok(b) => {
-                if let Some((k, _guard)) = memfd {
-                    super::memfd::note_view(k, b, len, off);
-                    super::memfd::seal_view(fd, b, len, host_prot(prot));
-                }
-                (b, Finish::Nothing)
-            }
+            Ok(b) => (b, Finish::Nothing),
             Err(e) => return e,
         }
     } else if kind == MAP_PRIVATE {
@@ -877,11 +868,8 @@ pub fn run_deferred_unmaps() -> usize {
     })
 }
 
-/// Whether private mappings of this inode can map the file itself: a regular
-/// file, but not a memfd whose pages moved to anonymous memory for an
-/// executable view (`memfd`). Copying a 16 MiB memfd cost 1.6 ms (#501).
 fn maps_file(st: &libc::stat) -> bool {
-    st.st_mode & libc::S_IFMT == libc::S_IFREG && !super::memfd::converted(st)
+    st.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
 /// Whether the region at `addr` maps a file whose pages are never
@@ -998,9 +986,6 @@ fn mprotect_owned(a: [u64; 6]) -> i64 {
     }
     let rwx = prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC;
     if prot & PROT_EXEC != 0 {
-        if let Err(error) = super::memfd::before_exec_protect(addr, addr + len) {
-            return error;
-        }
         let end = addr + len;
         let mut cur = addr;
         while cur < end {

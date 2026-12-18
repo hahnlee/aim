@@ -1567,9 +1567,6 @@ impl Boot {
     /// init's main loop. Returns when the queue is idle (dry run), on a
     /// fatal error or shutdown, or at the timeout.
     pub fn run(&mut self) -> &BootReport {
-        if self.options.mode == RunMode::Run {
-            self.sweep_memfds();
-        }
         let deadline = self.options.timeout.map(|t| Instant::now() + t);
         self.executor.stop_at = deadline;
         let dry = self.options.mode == RunMode::DryRun;
@@ -1768,27 +1765,6 @@ impl Boot {
         &self.report
     }
 
-    fn sweep_memfds(&mut self) {
-        match std::process::Command::new(&self.linux_run.binary)
-            .arg("--sweep-memfds")
-            .output()
-        {
-            Ok(output) if output.status.success() => self
-                .report
-                .log
-                .push(String::from_utf8_lossy(&output.stdout).trim().to_string()),
-            Ok(output) => self.report.log.push(format!(
-                "memfd cleanup failed: {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            )),
-            Err(error) => self
-                .report
-                .log
-                .push(format!("memfd cleanup failed: {error}")),
-        }
-    }
-
     /// `DoReboot`'s service stop: the services that are not shutdown
     /// critical get SIGTERM in shutdown order and half of
     /// `ro.build.shutdown_timeout` (6 s by default) to exit, then SIGKILL.
@@ -1883,7 +1859,6 @@ impl Boot {
             }
             match self.executor.reap_all_processes() {
                 Ok(()) => {
-                    self.sweep_memfds();
                     if let Some(services) = self.native_services.take()
                         && let Err(error) = services.shutdown()
                     {

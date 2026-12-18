@@ -32,7 +32,7 @@ const CHILD_PATIENCE: Duration = Duration::from_secs(10);
 /// How long `stop` waits for `aimctl run`: guest-init's patience, the
 /// children's and the detach. After it, the run's process group is killed.
 const RUN_PATIENCE: Duration = Duration::from_secs(STOP_PATIENCE.as_secs() + 60);
-/// An absolute bound on post-reap sweep and normal DATA detach.
+/// An absolute bound on post-reap cleanup and normal DATA detach.
 const FINISH_PATIENCE: Duration = Duration::from_secs(60);
 /// How long a killed process group may take to go.
 const KILL_PATIENCE: Duration = Duration::from_secs(10);
@@ -447,32 +447,6 @@ impl DataBinding {
     }
 }
 
-fn sweep_memfds(inputs: &crate::inputs::Inputs, deadline: Instant) -> Result<(), String> {
-    if Instant::now() >= deadline {
-        return Err("memfd cleanup deadline reached".into());
-    }
-    let mut command = crate::spawn::Spec::new(inputs.program("linux-run"));
-    command.arg("--sweep-memfds");
-    use crate::spawn::Stdio as Io;
-    let (mut child, _) = crate::spawn::spawn(&command, [Io::Null, Io::Null, Io::Inherit])
-        .map_err(|error| format!("memfd cleanup: {error}"))?;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(format!("memfd cleanup: {status}"))
-            };
-        }
-        if Instant::now() >= deadline {
-            child.kill().map_err(|error| error.to_string())?;
-            child.wait().map_err(|error| error.to_string())?;
-            return Err("memfd cleanup deadline reached".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
     let mut children = Children(vec![start_display(files, state.mode, &state.inputs)?]);
     // guest-init prepares the boot while the display server starts, and
@@ -543,18 +517,13 @@ fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
     if birth.is_live() {
         return Err("reaped guest birth still live".into());
     }
-    let sweep = sweep_memfds(&state.inputs, deadline);
     let workers = verify_registered_workers_ended(files, deadline);
     let finish = match (workers, binding) {
         (Ok(()), Some(Ok(binding))) => binding.finish(files, birth, deadline),
         (Ok(()), Some(Err(error))) | (Err(error), _) => Err(error),
         (Ok(()), None) => verify_data_detached(files),
     };
-    match (sweep, finish) {
-        (Err(sweep), Err(finish)) => return Err(format!("{sweep}; DATA finish: {finish}")),
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-        (Ok(()), Ok(())) => {}
-    }
+    finish?;
     if display == Some(false) {
         return Err("aim-display did not come up".into());
     }
