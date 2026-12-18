@@ -104,6 +104,7 @@ rewriting. The loader, archive reader and copied-page refill reuse the
 owned output of an exact read. Protected reads authenticate before copyout. See the
 [WebView footprint measurement](boot-status/performance.md#private-executable-mappings).
 
+ELF analysis skips four-word groups with no matching instruction family.
 The [load-time patcher](boot-status/performance.md#branch-islands) checks
 branch reach before creating writable and executable views of a stub island.
 

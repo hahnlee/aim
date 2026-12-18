@@ -14,6 +14,15 @@ physical footprint of `webview_zygote` fell from 432.4 to 159.7 MiB
 (peak 432.7 to 160.0 MiB). The old process retained 272.5 MiB of empty
 large malloc regions. This is one process, not a system-wide RSS sum.
 
+## ELF analysis
+
+The translator filters groups of four A64 words using the bits common to
+each family, then classifies candidate words and the tail individually.
+The pinned Trichrome arm64 member produced identical site records for all
+9,241 locations. Across 12 alternating pairs, median thread CPU for analysis
+fell from 37.12 to 14.13 ms, excluding file reads, hashing and patching.
+A cache hit bypasses analysis entirely.
+
 ## Branch islands
 
 Darwin may place an anonymous mapping far from its hint. The patcher checks
