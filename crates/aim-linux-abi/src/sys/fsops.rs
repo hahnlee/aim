@@ -742,19 +742,28 @@ pub(super) fn inode_mutation(
     follow: bool,
     change: impl FnOnce(&libc::stat) -> i64,
 ) -> i64 {
-    // Only the host device and inode select the lock. Read guest attributes under it.
-    let initial = match metadata_identity(host, follow) {
-        Ok(stat) => stat,
-        Err(error) => return error,
-    };
-    attrs::with_inode_lock(host, &initial, || {
-        let stat = metadata_stat(host, guest, follow).map_err(|error| (-error) as i32)?;
+    let apply = |stat: libc::stat| {
         let result = change(&stat);
         if result < 0 {
             Err((-result) as i32)
         } else {
             Ok(result)
         }
+    };
+    if let Host::Fd(fd) = host {
+        return attrs::with_fd_stat(fd, |mut stat| {
+            attrs::apply(host, || guest.to_owned(), &mut stat);
+            apply(stat)
+        })
+        .unwrap_or_else(|error| -(error as i64));
+    }
+    let initial = match metadata_identity(host, follow) {
+        Ok(stat) => stat,
+        Err(error) => return error,
+    };
+    attrs::with_inode_lock(host, &initial, || {
+        let stat = metadata_stat(host, guest, follow).map_err(|error| (-error) as i32)?;
+        apply(stat)
     })
     .unwrap_or_else(|error| -(error as i64))
 }
