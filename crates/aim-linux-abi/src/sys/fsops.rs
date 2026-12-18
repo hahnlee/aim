@@ -1551,10 +1551,14 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             Ok(value) => value,
             Err(error) => return -(error as i64),
         };
-        if memfd::resize_sealed(fd, len as u64) {
-            return -EPERM;
-        }
-        let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
+        let result = if let Some(super::fdtab::Kind::Memfd(k)) = pinned.kind() {
+            memfd::truncate(fd, len, *k)
+        } else {
+            if memfd::resize_sealed(fd, len as u64) {
+                return -EPERM;
+            }
+            errno::check(unsafe { libc::ftruncate(fd, len) } as i64)
+        };
         if result == 0 {
             if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
                 return error;

@@ -461,14 +461,30 @@ const PROC_PIDREGIONPATHINFO: i32 = 8;
 /// looks in this process.
 fn viewed_writable_by(pid: i32, k: Key, anon: Option<(u64, u64)>) -> bool {
     let size = std::mem::size_of::<RegionWithPath>() as i32;
-    let object = anon.and_then(|(base, _)| {
-        let mut r: RegionWithPath = unsafe { std::mem::zeroed() };
-        let n = unsafe {
-            libc::proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, base, (&raw mut r).cast(), size)
-        };
-        (n == size && r.info.address <= base && base < r.info.address + r.info.size)
-            .then_some(r.info.obj_id)
-    });
+    // Growth preserves each existing VM object. An alias of any extent
+    // counts, including an alias that starts beyond the original capacity.
+    let mut objects = Vec::new();
+    if let Some((base, len)) = anon {
+        let mut cursor = base;
+        while cursor < base.saturating_add(len) {
+            let mut r: RegionWithPath = unsafe { std::mem::zeroed() };
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    PROC_PIDREGIONPATHINFO,
+                    cursor,
+                    (&raw mut r).cast(),
+                    size,
+                )
+            };
+            let end = r.info.address.saturating_add(r.info.size);
+            if n != size || r.info.address > cursor || end <= cursor {
+                break;
+            }
+            objects.push(r.info.obj_id);
+            cursor = end;
+        }
+    }
     let mut at = super::arena::LO;
     while at < super::arena::HI {
         // SAFETY: zeroed plain data, filled by proc_pidinfo up to its size.
@@ -484,7 +500,7 @@ fn viewed_writable_by(pid: i32, k: Key, anon: Option<(u64, u64)>) -> bool {
             && r.info.max_protection & libc::PROT_WRITE as u32 != 0
             && r.info.user_tag != super::window::TAG
             && ((st.vst_dev as u32 as u64, st.vst_ino) == k
-                || (object == Some(r.info.obj_id)
+                || (objects.contains(&r.info.obj_id)
                     && !anon.is_some_and(|(base, len)| {
                         r.info.address >= base && r.info.address + r.info.size <= base + len
                     })))
@@ -790,11 +806,52 @@ fn noexec_flags(mut flags: u64, scope: u32) -> Result<u64, crate::errno::Errno> 
     Ok(flags)
 }
 
+// The host truncation updates the length visible through all descriptions.
+// Pages in a converted object are independent of the vnode and must also
+// lose the discarded bytes, including a partial last page.
+fn discard_tail(k: Key, len: u64) {
+    if let Some((base, size)) = with(|m| m.get(&k).and_then(|f| f.anon))
+        && len < size
+    {
+        // SAFETY: RECLAIM pins the writable source, including all extents.
+        unsafe { std::ptr::write_bytes((base + len) as *mut u8, 0, (size - len) as usize) };
+    }
+}
+
+pub(super) fn truncate(fd: i32, len: i64, k: Key) -> i64 {
+    let _seals = match state_lock() {
+        Ok(lock) => lock,
+        Err(e) => return e,
+    };
+    let _guard = RECLAIM.lock().unwrap();
+    let Some(st) = stat_fd(fd) else {
+        return -(errno::last() as i64);
+    };
+    if resize_sealed(fd, len as u64) {
+        return -(EPERM as i64);
+    }
+    let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
+    if result == 0 && len < st.st_size {
+        discard_tail(k, len as u64);
+    }
+    result
+}
+
 /// Open of `/proc/<pid>/fd/N` naming memfd `fd`: a new open file
 /// description of the same file. None when `fd` is not a memfd.
 pub fn reopen(fd: i32, host_flags: i32) -> Option<i64> {
     let st = memfd_stat(fd)?;
-    if host_flags & libc::O_TRUNC != 0 && st.st_size > 0 && read_seals(fd) & F_SEAL_SHRINK != 0 {
+    let truncating = host_flags & libc::O_TRUNC != 0;
+    let _seals = if truncating {
+        match state_lock() {
+            Ok(lock) => Some(lock),
+            Err(e) => return Some(e),
+        }
+    } else {
+        None
+    };
+    let _guard = truncating.then(|| RECLAIM.lock().unwrap());
+    if truncating && resize_sealed(fd, 0) {
         return Some(-(EPERM as i64));
     }
     let mut path = [0u8; libc::PATH_MAX as usize];
@@ -818,6 +875,11 @@ pub fn reopen(fd: i32, host_flags: i32) -> Option<i64> {
         unsafe { libc::close(new) };
         return Some(-(libc::ENOENT as i64));
     }
+    if truncating {
+        discard_tail(key_of(&st), 0);
+    }
+    drop(_guard);
+    drop(_seals);
     hold(new);
     know(key_of(&st), fd);
     fdtab::insert(new, Kind::Memfd(key_of(&st)));
@@ -986,13 +1048,57 @@ pub fn anon_name(addr: u64) -> Option<String> {
     })
 }
 
+fn executable_range(size: u64) -> Result<u64, i64> {
+    let base = {
+        use super::arena;
+        use aim_binder_host::mach;
+        let _placing = arena::placing();
+        let addr =
+            mach::new_executable_memory(size, arena::LO).map_err(|_| -(errno::ENOMEM as i64))?;
+        if !arena::contains(addr, size) {
+            mach::unmap(addr, size);
+            return Err(-(errno::ENOMEM as i64));
+        }
+        addr
+    };
+    Ok(base)
+}
+
+// RECLAIM pins the current contiguous source during I/O and replacement.
+// Re-aliasing its prefix (instead of copying it) preserves existing mappings,
+// including aliases inherited by fork children.
+fn grow(k: Key, fd: i32, old: (u64, u64), end: u64) -> Result<(u64, u64), i64> {
+    if end <= old.1 {
+        return Ok(old);
+    }
+    let end = end.max(old.1.saturating_mul(2).min(old.1 + (64 << 20)));
+    let size = end.checked_add(PAGE - 1).ok_or(-(libc::EFBIG as i64))? & !(PAGE - 1);
+    let base = executable_range(size)?;
+    let result = super::mem::remap_shared(base, old.0, old.1).and_then(|()| {
+        with(|m| {
+            let f = m.get_mut(&k).ok_or(-(errno::ENOENT as i64))?;
+            publish_viewer(f, Some(fd), &format!("{base:x}:{size:x}")).map_err(|e| -(e as i64))?;
+            f.anon = Some((base, size));
+            Ok(())
+        })
+    });
+    if let Err(e) = result {
+        aim_binder_host::mach::unmap(base, size);
+        return Err(e);
+    }
+    aim_binder_host::mach::unmap(old.0, old.1);
+    Ok((base, size))
+}
+
 /// Move a memfd's contents into shared anonymous memory and remap every
 /// existing view of it onto that memory. `fd`, when known, supplies the
 /// contents; otherwise the existing views do.
 fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
-    let _guard = RECLAIM.lock().unwrap();
     if let Some(a) = with(|m| m.get(&k).and_then(|f| f.anon)) {
-        return Ok(a);
+        return match fd {
+            Some(fd) => grow(k, fd, a, min_size),
+            None => Ok(a),
+        };
     }
     if let Some(fd) = fd {
         note_viewer(k, fd);
@@ -1020,18 +1126,7 @@ fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
         .max()
         .unwrap_or(0);
     let size = file_size.max(extent).max(min_size).div_ceil(PAGE) * PAGE;
-    let base = {
-        use super::arena;
-        use aim_binder_host::mach;
-        let _placing = arena::placing();
-        let addr =
-            mach::new_executable_memory(size, arena::LO).map_err(|_| -(errno::ENOMEM as i64))?;
-        if !arena::contains(addr, size) {
-            mach::unmap(addr, size);
-            return Err(-(errno::ENOMEM as i64));
-        }
-        addr
-    };
+    let base = executable_range(size)?;
     match fd {
         // ART sizes its JIT cache to capacity before mapping it twice.
         // Leave untouched pages demand-zero in the executable object.
@@ -1344,6 +1439,7 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
         }
         return Shared::File(Some((k, guard)));
     }
+    let source_guard = RECLAIM.lock().unwrap();
     let (base, size) = match convert(k, Some(fd), off + len) {
         Ok(a) => a,
         Err(e) => return Shared::Done(e),
@@ -1362,6 +1458,7 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
     if let Err(e) = super::mem::remap_shared(target, base + off, len) {
         return Shared::Done(e);
     }
+    drop(source_guard);
     note_view(k, target, len, off);
     // SAFETY: the view we just created.
     if unsafe { libc::mprotect(target as *mut _, len as usize, prot) } < 0 {
@@ -1404,6 +1501,7 @@ pub fn before_exec_protect(lo: u64, hi: u64) -> Result<(), i64> {
             }
         }
         let _guard = state_lock()?;
+        let _guard = RECLAIM.lock().unwrap();
         convert(k, source.as_ref().map(|p| p.descriptor().as_raw_fd()), 0)?;
     }
     Ok(())
@@ -1416,16 +1514,43 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
     if write && write_sealed(fd) {
         return Some(-(EPERM as i64));
     }
-    let (base, size) = with(|m| m.get(&k).and_then(|f| f.anon))?;
-    let st = stat_fd(fd)?;
-    // SAFETY: plain lseek on our fd.
-    let at = pos.unwrap_or_else(|| unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }) as u64;
+    let _guard = RECLAIM.lock().unwrap();
+    let old = with(|m| m.get(&k).and_then(|f| f.anon))?;
+    let Some(st) = stat_fd(fd) else {
+        return Some(-(errno::last() as i64));
+    };
+    let at = pos.unwrap_or_else(|| unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) });
+    if at < 0 {
+        return Some(-(errno::EINVAL as i64));
+    }
+    let at = at as u64;
+    if len == 0 {
+        return Some(0);
+    }
+    let needed = if write {
+        let Some(end) = at.checked_add(len as u64).filter(|&n| n <= i64::MAX as u64) else {
+            return Some(-(libc::EFBIG as i64));
+        };
+        if end > st.st_size as u64 && read_seals(fd) & F_SEAL_GROW != 0 {
+            return Some(-(EPERM as i64));
+        }
+        end
+    } else {
+        (st.st_size as u64).min(at.saturating_add(len as u64))
+    };
+    let (base, size) = match grow(k, fd, old, needed) {
+        Ok(range) => range,
+        Err(e) => return Some(e),
+    };
     let end = if write {
         size
     } else {
         (st.st_size as u64).min(size)
     };
     let n = (len as u64).min(end.saturating_sub(at));
+    if n == 0 {
+        return Some(0);
+    }
     // SAFETY: inside the memfd's memory and the guest buffer.
     unsafe {
         if write {
@@ -1442,7 +1567,9 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
             ));
         }
         if write && at + n > st.st_size as u64 {
-            libc::ftruncate(fd, (at + n) as i64);
+            if libc::ftruncate(fd, (at + n) as i64) < 0 {
+                return Some(-(errno::last() as i64));
+            }
         }
         if pos.is_none() {
             libc::lseek(fd, (at + n) as i64, libc::SEEK_SET);

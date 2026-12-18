@@ -281,6 +281,47 @@ static void seals_across_scm_rights(void) {
   close(sv[0]);
 }
 
+static void executable_growth(void) {
+  int fd = memfd_create("grow", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* first = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(first != MAP_FAILED);
+  CHECK(pwrite(fd, "A", 1, 0) == 1);
+  CHECK(pwrite(fd, "Z", 1, 2 * PAGE) == 1);
+  CHECK(ftruncate(fd, 4 * PAGE) == 0);
+  char* all = mmap(NULL, 4 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(all != MAP_FAILED);
+  CHECK(all[0] == 'A' && all[PAGE] == 0 && all[2 * PAGE] == 'Z' && all[3 * PAGE] == 0);
+  all[0] = 'B';
+  CHECK(first[0] == 'B');
+  FORK_OR_SKIP(child);
+  if (child == 0) {
+    if (pwrite(fd, "T", 1, 3 * PAGE) != 1 || first[0] != 'B') _exit(1);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(all[3 * PAGE] == 'T');
+  all[1] = 'C';
+  CHECK(ftruncate(fd, 1) == 0 && ftruncate(fd, 4 * PAGE) == 0);
+  CHECK(first[0] == 'B' && first[1] == 0 && all[2 * PAGE] == 0);
+  int reset = reopen(fd, O_RDWR | O_TRUNC);
+  CHECK(reset >= 0 && ftruncate(reset, 4 * PAGE) == 0 && first[0] == 0);
+  close(reset);
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) == 0);
+  errno = 0;
+  CHECK(pwrite(fd, "X", 1, 4 * PAGE) == -1 && errno == EPERM);
+  char* tail = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 3 * PAGE);
+  CHECK(tail != MAP_FAILED);
+  munmap(first, PAGE);
+  munmap(all, 4 * PAGE);
+  errno = 0;
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == -1 && errno == EBUSY);
+  munmap(tail, PAGE);
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0);
+  close(fd);
+}
+
 // Executable conversion must preserve the entire object, including holes
 // between views and data outside the mapped range.
 static void partial_exec_conversion(void) {
@@ -687,6 +728,7 @@ int main(int argc, char** argv) {
   RUN(seals_across_fork);
   RUN(seals_across_scm_rights);
   RUN(fixed_data_across_scm_rights);
+  RUN(executable_growth);
   RUN(partial_exec_conversion);
   RUN(seals_and_views);
   RUN(views_in_other_processes);
