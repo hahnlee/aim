@@ -133,14 +133,11 @@ pub fn prepare_verified_member_rewrite(
     offset: u64,
 ) -> Result<VerifiedMemberRewrite, Errno> {
     let failure = std::cell::Cell::new(None);
-    let read = |at: u64, len: usize| {
-        let mut bytes = vec![0; len];
-        match source.read_exact_at(&mut bytes, at) {
-            Ok(()) => Some(bytes),
-            Err(error) => {
-                failure.set(Some(error));
-                None
-            }
+    let read = |at: u64, len: usize| match source.read_exact_vec(at, len) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            failure.set(Some(error));
+            None
         }
     };
     let members = crate::zip::members(source.len()?, read);
@@ -181,9 +178,8 @@ fn prepare_with_rewrite(
     if offset.checked_add(length).ok_or(errno::EIO)? > source.len()? {
         return Err(errno::EIO);
     }
-    let mut bytes = vec![0; usize::try_from(length).map_err(|_| errno::EIO)?];
     // No Option conversion: corrupt blocks and short reads remain EIO.
-    source.read_exact_at(&mut bytes, offset)?;
+    let bytes = source.read_exact_vec(offset, usize::try_from(length).map_err(|_| errno::EIO)?)?;
     let digest = xlate::sha256_hex(&bytes);
     let key = (digest.clone(), xlate::VERSION, ctr);
     let witness = MEMO.lock().unwrap().get(&key).and_then(Weak::upgrade);
@@ -283,14 +279,11 @@ pub fn prepare_verified_member(
     offset: u64,
 ) -> Result<Option<VerifiedExecPlan>, Errno> {
     let failure = std::cell::Cell::new(None);
-    let read = |at: u64, len: usize| {
-        let mut bytes = vec![0; len];
-        match source.read_exact_at(&mut bytes, at) {
-            Ok(()) => Some(bytes),
-            Err(error) => {
-                failure.set(Some(error));
-                None
-            }
+    let read = |at: u64, len: usize| match source.read_exact_vec(at, len) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            failure.set(Some(error));
+            None
         }
     };
     let members = crate::zip::members(source.len()?, read);

@@ -503,8 +503,8 @@ fn map_copied(
     let len = file
         .len()
         .map_err(|error| format!("{name}: Linux errno {error}"))?;
-    let mut whole = vec![0u8; len as usize];
-    file.read_exact_at(&mut whole, 0)
+    let whole = file
+        .read_exact_vec(0, len as usize)
         .map_err(|error| format!("{name}: Linux errno {error}"))?;
     let analysis = xlate::elf::parse(&whole).ok().map(|e| xlate::analyze(&e));
     let fips_hash = analysis
@@ -646,8 +646,7 @@ pub(crate) fn interpreter_errno(host: &CStr) -> Result<Option<String>, crate::er
     {
         return Err(crate::errno::ENOEXEC);
     }
-    let mut bytes = vec![0; interp.p_filesz as usize];
-    source.read_exact_at(&mut bytes, interp.p_offset)?;
+    let bytes = source.read_exact_vec(interp.p_offset, interp.p_filesz as usize)?;
     let end = bytes
         .iter()
         .position(|byte| *byte == 0)

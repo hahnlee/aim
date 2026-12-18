@@ -93,7 +93,8 @@ descriptors directly and reuse the request argument for reply copyout.
 Each calling thread now retains one request buffer up to 32 KiB.
 
 Private executable mappings read into their fresh writable pages before
-rewriting. Protected bytes are authenticated before copyout. See the
+rewriting. The loader, archive reader and copied-page refill reuse the
+owned output of an exact read. Protected reads authenticate before copyout. See the
 [WebView footprint measurement](boot-status/performance.md#private-executable-mappings).
 
 Single-buffer regular file reads use Darwin read or pread after the

@@ -177,23 +177,20 @@ impl VerifiedSource {
         if len == 0 {
             return Ok(());
         }
-        self.check_read(offset, len)?;
-        if let Some(proof) = &self.proof {
-            let bytes = proof
-                .verify_range(&self.data, offset, len)
-                .map_err(|_| errno::EIO)?;
-            if bytes.len() != len {
-                return Err(errno::EIO);
-            }
+        if self.proof.is_some() {
+            let bytes = self.read_exact_vec(offset, len)?;
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) };
             return Ok(());
         }
+        unsafe { self.pread_exact(dst, len, offset) }
+    }
+
+    unsafe fn pread_exact(&self, dst: *mut u8, len: usize, offset: u64) -> Result<(), Errno> {
+        debug_assert!(self.proof.is_none());
         let mut done = 0;
         while done < len {
             let at = offset + done as u64;
-            if done != 0 {
-                self.check_read(at, len - done)?;
-            }
+            self.check_read(at, len - done)?;
             let count = unsafe { self.pread(dst.add(done), len - done, at)? };
             if count == 0 {
                 return Err(errno::EIO);
@@ -204,12 +201,28 @@ impl VerifiedSource {
     }
 
     pub fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> Result<(), Errno> {
-        let mut verified = vec![0; buffer.len()];
-        // SAFETY: private staging storage keeps the caller unchanged on error.
-        unsafe { self.fill_mapping(verified.as_mut_ptr(), verified.len(), offset)? };
-        buffer.copy_from_slice(&verified);
+        buffer.copy_from_slice(&self.read_exact_vec(offset, buffer.len())?);
         Ok(())
     }
+
+    /// Keep authenticated output owned until the entire read succeeds.
+    pub(crate) fn read_exact_vec(&self, offset: u64, len: usize) -> Result<Vec<u8>, Errno> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(proof) = &self.proof {
+            self.check_read(offset, len)?;
+            let bytes = proof
+                .verify_range(&self.data, offset, len)
+                .map_err(|_| errno::EIO)?;
+            return (bytes.len() == len).then_some(bytes).ok_or(errno::EIO);
+        }
+        let mut bytes = vec![0; len];
+        // SAFETY: only this allocation is written, and it is dropped on error.
+        unsafe { self.pread_exact(bytes.as_mut_ptr(), len, offset)? };
+        Ok(bytes)
+    }
+
     pub fn protected(&self) -> bool {
         self.proof.is_some()
     }

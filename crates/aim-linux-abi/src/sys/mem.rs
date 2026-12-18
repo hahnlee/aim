@@ -164,7 +164,6 @@ fn rehash_fips(m: &fips::Module, b: u64, len: u64, fd: i32, off: u64) -> Result<
     let text_addr = b + (m.text_offset - off);
     let rodata = match m.rodata {
         Some((lo, hi)) => {
-            let mut v = vec![0u8; (hi - lo) as usize];
             use std::os::fd::BorrowedFd;
             let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
             let description =
@@ -172,8 +171,8 @@ fn rehash_fips(m: &fips::Module, b: u64, len: u64, fd: i32, off: u64) -> Result<
             let source =
                 super::verified_source::VerifiedSource::from_descriptor(borrowed, description)
                     .map_err(|error| -(error as i64))?;
-            source
-                .read_exact_at(&mut v, m.rodata_offset)
+            let v = source
+                .read_exact_vec(m.rodata_offset, (hi - lo) as usize)
                 .map_err(|error| -(error as i64))?;
             Some(v)
         }
@@ -1484,9 +1483,8 @@ fn refill_copy(lo: u64, n: u64, prot: i32) -> Result<(), i64> {
             .map_err(|_| -(errno::EINVAL as i64))?;
         let source = super::verified_source::VerifiedSource::open(&path, false)
             .map_err(|error| -(error as i64))?;
-        let mut bytes = vec![0; (end - cur) as usize];
-        source
-            .read_exact_at(&mut bytes, copy.offset)
+        let bytes = source
+            .read_exact_vec(copy.offset, (end - cur) as usize)
             .map_err(|error| -(error as i64))?;
         if prot & libc::PROT_WRITE == 0
             && host_mprotect(cur, end - cur, prot | libc::PROT_WRITE) < 0
