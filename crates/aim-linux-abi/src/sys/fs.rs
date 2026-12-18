@@ -554,14 +554,24 @@ fn openat_host(
     } else {
         mode
     };
+    // Only an exclusive creation proves the file started empty. A lookup
+    // alone can race a rename. Never truncate a concurrent writer's data
+    // after publishing a newly created inode.
+    let fresh = creating && flags & O_TRUNC != 0 && hflags & libc::O_CREAT != 0;
+    let extra = if fresh { libc::O_EXCL } else { 0 };
     // SAFETY: host path from the resolver.
     let fd = unsafe {
         libc::open(
             r.host.as_ptr(),
-            hflags & !libc::O_TRUNC,
+            (hflags & !libc::O_TRUNC) | extra,
             host_create_mode as libc::c_uint,
         )
     };
+    if fd < 0 && fresh && flags & O_EXCL == 0 && errno::last() == errno::EEXIST {
+        // Recheck permissions on the winning file without assigning it
+        // creation attributes. Clearing O_CREAT bounds this retry to one.
+        return openat_host(r, flags & !O_CREAT, mode, id, None);
+    }
     if fd < 0 {
         return -(errno::last() as i64);
     }
@@ -617,7 +627,7 @@ fn openat_host(
             unsafe { libc::close(fd) };
             return -(error as i64);
         }
-        if flags & O_TRUNC != 0 {
+        if flags & O_TRUNC != 0 && !fresh {
             let writable_anchor = if flags & O_ACCMODE == 0 {
                 match aim_storage::private_fd::PrivateFile::allocate(|| {
                     std::fs::OpenOptions::new()

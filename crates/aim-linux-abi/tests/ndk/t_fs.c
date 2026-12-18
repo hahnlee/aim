@@ -566,7 +566,11 @@ static void inotify_write_into_entry(void) {
   CHECK(write(fd, "data", 4) == 4);
   close(fd);
   CHECK(next_named(in, IN_CLOSE_WRITE, "w"));
-  fd = open(p("written/w"), O_WRONLY | O_TRUNC | O_CLOEXEC);
+  CHECK(open(p("written/w"), O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0600) == -1 && errno == EEXIST);
+  struct stat before;
+  CHECK(stat(p("written/w"), &before) == 0 && before.st_size == 4);
+  fd = open(p("written/w"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  CHECK(fd >= 0 && fstat(fd, &before) == 0 && before.st_size == 0);
   CHECK(fd >= 0 && write(fd, "again", 5) == 5);
   close(fd);
   CHECK(next_named(in, IN_CLOSE_WRITE, "w"));
