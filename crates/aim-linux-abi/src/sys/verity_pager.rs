@@ -9,7 +9,7 @@ use std::{
     os::fd::AsFd,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -615,6 +615,30 @@ impl Slot {
         }
     }
 }
+// A negative lookup skips the registry scan. Each live slot contributes
+// once per covered 256 KiB bucket, even when the address wraps the index.
+// Collisions only cause a full lookup. WRITERS serializes publication and
+// retirement, while signal handlers need just one atomic load.
+const BUCKETS: usize = 8192;
+const SHIFT: u32 = 18;
+const _: () = assert!(SLOTS <= u16::MAX as usize);
+static COVERAGE: [AtomicU16; BUCKETS] = [const { AtomicU16::new(0) }; BUCKETS];
+
+fn buckets(base: u64, end: u64) -> impl Iterator<Item = usize> {
+    ((base >> SHIFT)..=((end - 1) >> SHIFT))
+        .take(BUCKETS)
+        .map(|i| i as usize % BUCKETS)
+}
+
+fn empty_bucket(address: u64) -> bool {
+    COVERAGE[(address >> SHIFT) as usize % BUCKETS].load(Ordering::Acquire) == 0
+}
+
+// For a range crossing a bucket boundary, use the full registry.
+fn outside_coverage(start: u64, end: u64) -> bool {
+    start < end && start >> SHIFT == (end - 1) >> SHIFT && empty_bucket(start)
+}
+
 static REGISTRY: [Slot; SLOTS] = [const { Slot::new() }; SLOTS];
 /// Slots at or above this index have never held a mapping (slots are taken
 /// lowest first), and the number that hold one now: a page fault or a kernel
@@ -721,6 +745,9 @@ pub fn retain(registration: Registration) {
 }
 pub fn wait_pending(start: u64, length: u64) {
     let end = start.saturating_add(length);
+    if outside_coverage(start, end) {
+        return;
+    }
     loop {
         let intent = used_slots().iter().enumerate().find_map(|(index, slot)| {
             let readers = slot.readers.load(Ordering::Acquire);
@@ -766,7 +793,11 @@ pub fn wait_pending(start: u64, length: u64) {
     }
 }
 pub fn failed_range(start: u64, length: u64) -> bool {
-    MAPPINGS.lock().unwrap().iter().any(|registration| {
+    let mappings = MAPPINGS.lock().unwrap();
+    if outside_coverage(start, start.saturating_add(length)) {
+        return false;
+    }
+    mappings.iter().any(|registration| {
         let map = unsafe { &*registration.mapping };
         start < map.base + map.length
             && map.base < start.saturating_add(length)
@@ -774,16 +805,16 @@ pub fn failed_range(start: u64, length: u64) -> bool {
     })
 }
 pub fn overlaps(start: u64, length: u64) -> bool {
-    let end = start.saturating_add(length);
-    MAPPINGS.lock().unwrap().iter().any(|registration| {
-        let map = unsafe { &*registration.mapping };
-        start < map.base + map.length && map.base < end
-    })
+    overlaps_unlocked(&MAPPINGS.lock().unwrap(), start, length)
 }
 fn overlaps_unlocked(mappings: &[Registration], start: u64, length: u64) -> bool {
+    let end = start.saturating_add(length);
+    if outside_coverage(start, end) {
+        return false;
+    }
     mappings.iter().any(|registration| {
         let map = unsafe { &*registration.mapping };
-        start < map.base + map.length && map.base < start.saturating_add(length)
+        start < map.base + map.length && map.base < end
     })
 }
 pub fn remap(
@@ -1600,6 +1631,9 @@ pub fn clear() -> io::Result<()> {
 pub fn covered(start: u64, length: u64) -> Vec<(u64, u64)> {
     let end = start.saturating_add(length);
     let mappings = MAPPINGS.lock().unwrap();
+    if outside_coverage(start, end) {
+        return Vec::new();
+    }
     let mut ranges: Vec<_> = mappings
         .iter()
         .filter_map(|registration| {
@@ -1621,6 +1655,9 @@ pub fn forget(start: u64, length: u64) -> io::Result<()> {
         .checked_add(length)
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
     let mut mappings = MAPPINGS.lock().unwrap();
+    if outside_coverage(start, end) {
+        return Ok(());
+    }
     let mut index = 0;
     while index < mappings.len() {
         let map = unsafe { &*mappings[index].mapping };
@@ -1672,6 +1709,9 @@ pub fn forget(start: u64, length: u64) -> io::Result<()> {
 
 pub fn note_protection(start: u64, length: u64, protection: i32) {
     let mappings = MAPPINGS.lock().unwrap();
+    if outside_coverage(start, start.saturating_add(length)) {
+        return;
+    }
     for registration in mappings.iter() {
         let map = unsafe { &*registration.mapping };
         if map.source.proof.is_some() {
@@ -1924,6 +1964,12 @@ impl Registration {
             std::thread::yield_now();
         }
         slot.mapping.store(std::ptr::null_mut(), Ordering::Release);
+        for i in buckets(
+            slot.base.load(Ordering::Relaxed),
+            slot.end.load(Ordering::Relaxed),
+        ) {
+            COVERAGE[i].fetch_sub(1, Ordering::Release);
+        }
         CHECK_RETIREMENTS.store(true, Ordering::Release);
         USED.fetch_sub(1, Ordering::Release);
         unsafe {
@@ -2061,6 +2107,9 @@ fn register_inner(
             (length / PAGE) as usize
         ]),
     }));
+    for i in buckets(base, base + length) {
+        COVERAGE[i].fetch_add(1, Ordering::Release);
+    }
     REGISTRY[slot].base.store(base, Ordering::Relaxed);
     REGISTRY[slot].end.store(base + length, Ordering::Relaxed);
     REGISTRY[slot].mapping.store(mapping, Ordering::Release);
@@ -2072,6 +2121,9 @@ fn register_inner(
 
 /// No allocation, filesystem call, mutex, or Arc clone. Bounded registry scan.
 pub fn fault_intent(address: u64, access: Access) -> Option<FaultIntent> {
+    if empty_bucket(address) {
+        return None;
+    }
     for (index, slot) in used_slots().iter().enumerate() {
         let mut readers = slot.readers.load(Ordering::Acquire);
         // Most user copies miss every mapping. Avoid taking a reader
@@ -2681,6 +2733,19 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn coverage_wraps_and_counts_each_bucket_once() {
+        let span = (BUCKETS as u64) << SHIFT;
+        assert_eq!(buckets(0, 1 << SHIFT).collect::<Vec<_>>(), [0]);
+        assert_eq!(
+            buckets(span - PAGE, span + PAGE).collect::<Vec<_>>(),
+            [BUCKETS - 1, 0]
+        );
+        assert_eq!(buckets(PAGE, u64::MAX).count(), BUCKETS);
+        assert!(!outside_coverage(span - PAGE, span + PAGE));
+        assert!(!outside_coverage(0, 0));
+    }
+
+    #[test]
     fn worker_verifies_touched_page_before_publish_and_rejects_corrupt_neighbor() {
         let root = aim_paths::scratch_dir("aim-verity-pager");
         let bytes = vec![37; PAGE as usize * 2];
@@ -2728,6 +2793,20 @@ mod tests {
             source.clone(),
         )
         .unwrap();
+        // A distinct range hashing to the same bucket must neither mask
+        // the live mapping nor manufacture a fault after retirement.
+        let alias = base + ((BUCKETS as u64) << SHIFT);
+        let collision = register(alias, PAGE, 0, libc::PROT_READ, false, source.clone()).unwrap();
+        assert_eq!(
+            fault_intent(alias, Access::Read).unwrap().slot,
+            collision.slot
+        );
+        drop(collision);
+        assert!(fault_intent(alias, Access::Read).is_none());
+        assert_eq!(
+            fault_intent(base, Access::Read).unwrap().slot,
+            registration.slot
+        );
         // /proc/pid/mem may read PROT_NONE, but must fault in authenticated
         // bytes through this owner rather than aliasing the empty reservation.
         let forced = register(

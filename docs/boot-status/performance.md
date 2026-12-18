@@ -2,6 +2,23 @@
 
 [Boot status](../boot-status.md)
 
+## Verity address coverage
+
+The pager maintains 8,192 atomic counts (16 KiB per process) indexed by
+256 KiB address ranges. A slot increments each affected count once before
+publication and decrements it after retirement. Collisions and ranges
+crossing a bucket boundary fall back to the registry. A matching bucket
+still requires the pinned mapping and its original permission checks.
+
+With 256 live registrations, median time per unrelated address lookup
+fell from 65 to 1 ns across 16 alternating pairs against a4f4b7e5a.
+First-slot hits stayed at 4 ns and last-slot hits rose from 71 to 73 ns.
+In 64 serial headless boots the SystemServer instruction count at boot
+completion fell in 15/16 empty DATA pairs and 12/16 restart pairs.
+Median SystemServer CPU time was 1.467 vs 1.461 s and 1.037 vs 1.030 s.
+Guest-init medians were 1.880 vs 1.872 s and 1.500 vs 1.506 s. These
+measurements do not establish an overall boot speedup.
+
 ## Verity identity batches
 
 Fork admission and bulk unmap transfer the existing 80-byte frames in
