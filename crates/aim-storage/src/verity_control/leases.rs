@@ -7,12 +7,12 @@ use Operation::{AdoptWriter, Denial, Exclusive, Writer};
 struct Claim {
     _reader: PrivateFd,
     key: pipe_identity::Key,
-    identity: Identity,
     kind: Operation,
 }
 pub(super) struct Registry {
     queue: PrivateFd,
-    claims: BTreeMap<i32, Claim>,
+    claims: BTreeMap<(Identity, i32), Claim>,
+    readers: BTreeMap<i32, Identity>,
 }
 impl Registry {
     pub(super) fn new() -> io::Result<Self> {
@@ -26,9 +26,13 @@ impl Registry {
         Ok(Self {
             queue,
             claims: BTreeMap::new(),
+            readers: BTreeMap::new(),
         })
     }
     fn reap(&mut self) -> io::Result<()> {
+        if self.claims.is_empty() {
+            return Ok(());
+        }
         let mut events: [libc::kevent; 32] = unsafe { std::mem::zeroed() };
         let now = libc::timespec {
             tv_sec: 0,
@@ -54,7 +58,10 @@ impl Registry {
             }
             for event in &events[..n as usize] {
                 if event.flags & libc::EV_EOF != 0 {
-                    self.claims.remove(&(event.ident as i32));
+                    let fd = event.ident as i32;
+                    if let Some(identity) = self.readers.remove(&fd) {
+                        self.claims.remove(&(identity, fd));
+                    }
                 }
             }
             if n < events.len() as i32 {
@@ -69,14 +76,14 @@ impl Registry {
         proof: Option<&PrivateFd>,
     ) -> io::Result<Option<PrivateFd>> {
         self.reap()?;
+        let mut matching = self
+            .claims
+            .range((identity, 0)..=(identity, i32::MAX))
+            .map(|(_, claim)| claim);
         if kind == AdoptWriter {
             let fd = proof.ok_or_else(|| error(libc::EINVAL))?;
             let key = pipe_identity::key(fd.as_raw_fd())?.ok_or_else(|| error(libc::EINVAL))?;
-            if self
-                .claims
-                .values()
-                .any(|c| c.identity == identity && c.kind == Writer && c.key == key)
-            {
+            if matching.any(|c| c.kind == Writer && c.key == key) {
                 return Ok(None);
             }
             return Err(error(libc::EINVAL));
@@ -84,12 +91,11 @@ impl Registry {
         if proof.is_some() || !matches!(kind, Writer | Denial | Exclusive) {
             return Err(error(libc::EPROTO));
         }
-        if self.claims.values().any(|c| {
-            c.identity == identity
-                && !matches!(
-                    (kind, c.kind),
-                    (Writer, Writer) | (Denial, Denial | Exclusive) | (Exclusive, Denial)
-                )
+        if matching.any(|c| {
+            !matches!(
+                (kind, c.kind),
+                (Writer, Writer) | (Denial, Denial | Exclusive) | (Exclusive, Denial)
+            )
         }) {
             return Err(error(libc::EBUSY));
         }
@@ -117,12 +123,12 @@ impl Registry {
         {
             return Err(io::Error::last_os_error());
         }
+        self.readers.insert(fd, identity);
         self.claims.insert(
-            fd,
+            (identity, fd),
             Claim {
                 _reader: reader,
                 key,
-                identity,
                 kind,
             },
         );
@@ -183,5 +189,58 @@ impl OwnerConfig {
             return Err(error(reply.error));
         }
         Ok(fd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reap_multiple_batches_preserves_live_siblings() {
+        let mut registry = Registry::new().unwrap();
+        let identity = Identity {
+            dev: 1,
+            ino: 1,
+            generation: 1,
+            birth_seconds: 1,
+            birth_nanoseconds: 0,
+        };
+        let live = registry.request(identity, Writer, None).unwrap().unwrap();
+        let mut writers = Vec::new();
+        for ino in 1..=66 {
+            writers.push(
+                registry
+                    .request(Identity { ino, ..identity }, Writer, None)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        drop(writers);
+        registry
+            .request(identity, AdoptWriter, Some(&live))
+            .unwrap();
+        assert_eq!(registry.claims.len(), 1);
+        assert_eq!(registry.readers.len(), 1);
+        assert_eq!(
+            registry
+                .request(identity, Denial, None)
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EBUSY)
+        );
+        let other = registry
+            .request(
+                Identity {
+                    generation: 2,
+                    ..identity
+                },
+                Denial,
+                None,
+            )
+            .unwrap();
+        drop((live, other));
+        registry.reap().unwrap();
+        assert!(registry.claims.is_empty() && registry.readers.is_empty());
     }
 }
