@@ -2,6 +2,27 @@
 
 [Boot status](../boot-status.md)
 
+## Executable module lifetimes
+
+[Executable module diagnostics](https://github.com/hahnlee/aim/issues/3328)
+keep disjoint address ranges sorted by address. Partial unmaps retain the
+original symbol offset. The private fork record carries that offset and the
+optional file offset. Translated names share storage with the runtime and
+diagnostics format offsets only when reporting a PC.
+
+Against 2e3fc8037, a guest repeatedly mapped the first page of
+system/lib64/libc++.so private RX, checked the ELF header and unmapped it.
+Median Darwin peak footprint from /usr/bin/time -l was 4.86 vs 3.97 MiB
+at 10,000 cycles and 39.01 vs 3.95 MiB at 400,000 cycles (six pairs each).
+At 100,000 cycles, twelve pairs gave 13.72 vs 3.97 MiB and median thread
+CPU of 405.16 vs 395.50 ms. This measures one process under mapping churn.
+
+After warmup, 64 serial headless boots gave median guest-init times of
+1.795 vs 1.802 s with empty DATA and 1.455 vs 1.449 s on restart.
+Median paired changes were −1.47 and +1.30 ms. At completion the summed
+footprint medians were about 8 MiB higher in both groups. These results
+do not establish a system-wide memory or boot improvement.
+
 ## Translation index fields
 
 Entry lookup borrows the digest and summary while the mapped index or

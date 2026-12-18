@@ -23,6 +23,8 @@ identities for chmod and chown. [File opens](boot-status/files.md#file-opens)
 use one mount snapshot for FUSE and kernel filesystem selection.
 The loader reads [translation index fields](boot-status/performance.md#translation-index-fields)
 directly from the mapped index or link target.
+[Executable module diagnostics](boot-status/performance.md#executable-module-lifetimes)
+retain live address ranges across unmap, replacement, remap and fork.
 
 [Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) reuse
 a control mapping per request. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)

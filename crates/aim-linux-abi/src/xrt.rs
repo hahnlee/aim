@@ -36,7 +36,7 @@ use crate::zip;
 #[derive(Clone, Debug)]
 enum FileState {
     /// A published translated file; the guest path of its original.
-    Translated { guest: String },
+    Translated { guest: Arc<str> },
     /// An original with a translated entry at this path.
     HasTranslation(PathBuf),
     /// An original the cache says needs no rewriting.
@@ -152,7 +152,7 @@ fn open_published(path: &Path, guest: &str, cloexec: i32) -> Option<i32> {
         set_state(
             tst,
             FileState::Translated {
-                guest: guest.to_string(),
+                guest: guest.into(),
             },
         );
     }
@@ -449,8 +449,12 @@ pub fn original_guest_path(fd: i32) -> Option<String> {
 }
 
 pub(crate) fn original_guest_path_for(st: &FileStat) -> Option<String> {
-    match state(st)? {
-        FileState::Translated { guest } => Some(guest),
+    translated_guest(st).map(|guest| guest.to_string())
+}
+
+pub(crate) fn translated_guest(st: &FileStat) -> Option<Arc<str>> {
+    match rt().files.lock().unwrap().get(st)? {
+        FileState::Translated { guest } => Some(guest.clone()),
         _ => None,
     }
 }
@@ -468,7 +472,7 @@ pub fn note_mapped(host: &Path, guest: &str) {
         set_state(
             st,
             FileState::Translated {
-                guest: guest.to_string(),
+                guest: guest.into(),
             },
         );
     }
@@ -534,7 +538,9 @@ pub(crate) fn fork_restore(r: &mut crate::sys::fork_state::Reader) {
             mtime_ns: r.i64(),
         };
         let s = match r.u32() {
-            0 => FileState::Translated { guest: r.str() },
+            0 => FileState::Translated {
+                guest: r.str().into(),
+            },
             1 => FileState::HasTranslation(r.path()),
             2 => FileState::Identity,
             _ => FileState::Other,
