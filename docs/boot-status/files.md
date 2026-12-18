@@ -2,6 +2,26 @@
 
 [Boot timeline](timeline.md)
 
+## App data setup
+
+In four diagnostic boots at 2faa1d2bd, the driver took 27.8 and 29.4 ms
+from the SystemServer main thread’s `IInstalld.createAppDataBatched`
+request to the reply on first boot. On the target thread, 130 mkdirat,
+130 fchmodat and 130 fchownat calls took 14.8 and 15.7 ms combined.
+Two restarts took 9.4 and 12.7 ms for the batch, including 4.0 and
+5.1 ms for 296 newfstatat calls. The syscall timings include instrumentation.
+
+For chmod and chown, a pinned descriptor now supplies the identity and
+file type already checked under the inode lock. Path fallbacks still
+recheck the inode. A temporary release test alternated 260 mode and
+owner records on one directory fd per batch. Median thread CPU fell
+from 2.878 to 2.823 ms in 24 alternating pairs (20 lower).
+
+In 16 serial Binder-traced boots against 2faa1d2bd, median batch latency
+was 27.24 vs 27.51 ms on first boot and 13.28 vs 12.86 ms on restart.
+Median boot time was 1.886 vs 1.910 s and 1.619 vs 1.625 s respectively
+(four samples per build per mode). These runs show no clear boot gain.
+
 ## File opens
 
 Four diagnostic boots at 9cfb23272 sampled the SystemServer main thread

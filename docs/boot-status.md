@@ -9,6 +9,11 @@ and completion markers.
 
 ## Latest check · 2026-12-18
 
+[App data setup](boot-status/files.md#app-data-setup) reuses the locked
+inode identity for chmod and chown on pinned descriptors. A batch of
+260 metadata records used 1.9% less thread CPU. Boot time did not improve
+in 16 Binder-traced runs.
+
 [Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) reuse
 one control mapping per request. Thread CPU for 2,166 repeated pins fell
 from 8.40 to 4.18 ms. In 32 boots, median restart time rose from 1.575 to

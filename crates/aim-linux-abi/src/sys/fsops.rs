@@ -1101,8 +1101,9 @@ fn fchmodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         if changed < 0 {
             return -(errno::last() as i64);
         }
-        attrs::record_checked(
+        attrs::record_mutation(
             host,
+            stat,
             || resolved.guest.clone(),
             Attr {
                 mode: Some(mode),
@@ -1237,8 +1238,9 @@ fn chmod_fd_private(
         if unsafe { libc::fchmod(fd, host_mode(mode, stat.st_mode)) } < 0 {
             return -(errno::last() as i64);
         }
-        attrs::record_checked(
+        attrs::record_mutation(
             Host::Fd(fd),
+            stat,
             || guest.clone(),
             Attr {
                 mode: Some(mode),
@@ -1335,7 +1337,7 @@ fn fchownat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         if let Err(error) = kill_file_capabilities(host, &stat) {
             return error;
         }
-        attrs::record_checked(host, || resolved.guest.clone(), change)
+        attrs::record_mutation(host, stat, || resolved.guest.clone(), change)
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64))
     })
@@ -1444,7 +1446,7 @@ fn fchown_fd_as(a: [u64; 6], id: &super::cred::Identity, allow_path: bool) -> i6
         if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
             return error;
         }
-        attrs::record_checked(Host::Fd(fd), || guest.clone(), change)
+        attrs::record_mutation(Host::Fd(fd), stat, || guest.clone(), change)
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64))
     })
@@ -2622,8 +2624,9 @@ mod tests {
                 if unsafe { libc::fchmod(raw, host_mode(mode, stat.st_mode)) } < 0 {
                     return -(errno::last() as i64);
                 }
-                attrs::record_checked(
+                attrs::record_mutation(
                     host,
+                    stat,
                     || resolved.guest.clone(),
                     Attr {
                         mode: Some(mode),

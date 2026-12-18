@@ -755,6 +755,23 @@ pub fn record_checked(
     record_inode(host, host_stat(host)?, guest, a, true)
 }
 
+/// A pinned fd retains its identity and file type across chmod and chown.
+/// A path can change underneath us, so look it up again as usual.
+pub(super) fn record_mutation(
+    host: Host,
+    stat: &libc::stat,
+    guest: impl FnOnce() -> String,
+    change: Attr,
+) -> Result<(), crate::errno::Errno> {
+    if !matches!(host, Host::Fd(_)) {
+        return record_checked(host, guest, change);
+    }
+    if !recording() {
+        return Ok(());
+    }
+    record_inode(host, *stat, guest, change, true)
+}
+
 /// [`record_checked`]: `a` over what the inode has recorded, or with
 /// `merge` false, as all it has (a new inode has nothing to keep).
 fn record_inode(

@@ -181,6 +181,13 @@ flowchart TD
   `epoll_pwait`, read eight bytes and woke the waiting main thread via
   futex. Correlate thread IDs, descriptors and wakeups before attributing
   a wait to this branch.
+* **App data** — During package setup, SystemServer calls
+  `IInstalld.createAppDataBatched` (transaction 5 on the pinned interface).
+  Match the caller PID and main TID to the target PID and TID in the
+  Binder trace. Other threads submit separate batches. On the target,
+  [mkdirat, fchmodat and fchownat](../crates/aim-linux-abi/src/sys/fsops.rs)
+  create directories and set [inode metadata](../crates/aim-linux-abi/src/sys/attrs.rs).
+  Existing directories mainly require stat checks.
 * **Connectivity** — SystemServer waits for the connectivity worker to
   finish permission monitoring setup. Its BPF map updates are distinct
   from the program loader at V. [Worker measurements](boot-status/timeline.md)
