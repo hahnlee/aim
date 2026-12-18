@@ -250,6 +250,30 @@ static void seals_across_scm_rights(void) {
   close(sv[0]);
 }
 
+// Executable conversion must preserve the entire object, including holes
+// between views and data outside the mapped range.
+static void partial_exec_conversion(void) {
+  int fd = memfd_create("partial", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ftruncate(fd, 3 * PAGE) == 0);
+  CHECK(pwrite(fd, "A", 1, 0) == 1);
+  CHECK(pwrite(fd, "Z", 1, 2 * PAGE) == 1);
+  char* mid = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+  CHECK(mid != MAP_FAILED);
+  if (mid == MAP_FAILED) {
+    close(fd);
+    return;
+  }
+  mid[0] = 'M';
+  CHECK(mprotect(mid, PAGE, PROT_READ | PROT_EXEC) == 0);
+  char c;
+  CHECK(pread(fd, &c, 1, 0) == 1 && c == 'A');
+  CHECK(pread(fd, &c, 1, 2 * PAGE) == 1 && c == 'Z');
+  CHECK(mid[0] == 'M');
+  CHECK(pwrite(fd, "X", 1, PAGE) == 1 && mid[0] == 'X');
+  munmap(mid, PAGE);
+  close(fd);
+}
+
 // What a write seal does to mappings (mm/memfd.c, mm/mmap.c): a read-only
 // shared view of a sealed memfd can never be made writable, and any shared
 // view of a writable fd, even read-only, may be written, so it keeps
@@ -619,6 +643,7 @@ int main(int argc, char** argv) {
   RUN(seals_across_dup);
   RUN(seals_across_fork);
   RUN(seals_across_scm_rights);
+  RUN(partial_exec_conversion);
   RUN(seals_and_views);
   RUN(views_in_other_processes);
   RUN(seal_races_mmap);

@@ -1062,7 +1062,13 @@ fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
                     )
                 };
                 if n <= 0 {
-                    break;
+                    let error = if n == 0 { errno::EIO } else { errno::last() };
+                    if error == errno::EINTR {
+                        continue;
+                    }
+                    // No guest view has been remapped yet.
+                    unsafe { libc::munmap(base as *mut _, size as usize) };
+                    return Err(-(error as i64));
                 }
                 done += n as u64;
             }
@@ -1261,8 +1267,31 @@ pub fn before_exec_protect(lo: u64, hi: u64) -> Result<(), i64> {
         .filter(|k| with(|m| m.contains_key(k)))
         .collect();
     for k in keys {
+        // mprotect supplies no fd. A live description still exposes bytes
+        // outside the current views, so migrate the whole object. Recheck
+        // the pinned identity since a descriptor can be reused after lookup.
+        let mut source = None;
+        for (fd, _) in fdtab::fds_where(|kind| matches!(kind, Kind::Memfd(key) if *key == k)) {
+            let pin = match fdtab::pin_guest(fd) {
+                Ok(pin) => pin,
+                Err(errno::EBADF) => continue,
+                Err(e) => return Err(-(e as i64)),
+            };
+            if !matches!(pin.kind(), Some(Kind::Memfd(key)) if *key == k) {
+                continue;
+            }
+            // SAFETY: pin retains this description through conversion.
+            let flags = unsafe { libc::fcntl(pin.descriptor().as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(-(errno::last() as i64));
+            }
+            if flags & libc::O_ACCMODE != libc::O_WRONLY {
+                source = Some(pin);
+                break;
+            }
+        }
         let _guard = state_lock()?;
-        convert(k, None, 0)?;
+        convert(k, source.as_ref().map(|p| p.descriptor().as_raw_fd()), 0)?;
     }
     Ok(())
 }
