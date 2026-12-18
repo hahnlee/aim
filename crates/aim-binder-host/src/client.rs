@@ -271,7 +271,6 @@ pub struct Client {
 }
 
 impl Client {
-    #[cfg(test)]
     pub(crate) fn from_service_port(service: Port) -> Self {
         Self {
             service,

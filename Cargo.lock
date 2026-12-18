@@ -210,6 +210,7 @@ dependencies = [
 name = "aim-host-display"
 version = "0.1.0"
 dependencies = [
+ "aim-binder-host",
  "aim-hostcall",
  "aim-paths",
  "aim-storage",
@@ -221,6 +222,7 @@ dependencies = [
 name = "aim-host-gpu"
 version = "0.1.0"
 dependencies = [
+ "aim-binder-host",
  "aim-host-display",
  "aim-hostcall",
  "aim-paths",

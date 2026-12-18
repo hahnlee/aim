@@ -53,6 +53,9 @@ pub fn daemon() -> Node {
     for dir in [
         "tools/gpu-study",
         "crates/aim-host-gpu",
+        "crates/aim-binder-host",
+        "crates/aim-binder-driver",
+        "crates/aim-storage",
         "crates/aim-hostcall",
         "crates/aim-sync-file",
         "crates/aim-paths",

@@ -7,7 +7,7 @@
 //! texture keeps the buffer, until the image is destroyed.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::BorrowedFd;
 
 use aim_hostcall::gpu::ImportBuffer;
 
@@ -136,14 +136,6 @@ static UNMAP: Deallocator = Deallocator {
 /// for the image until Metal releases it.
 #[cfg(feature = "gpu-study")]
 pub unsafe fn import_fd(a: &mut ImportBuffer, fd: BorrowedFd<'_>) -> i64 {
-    let mut stat = std::mem::MaybeUninit::uninit();
-    // SAFETY: fstat initializes stat on success.
-    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0
-        || unsafe { stat.assume_init() }.st_size < a.length as i64
-        || a.length > i64::MAX as u64
-    {
-        return EINVAL;
-    }
     a.address = 0;
     import(a, Some(fd))
 }
@@ -179,19 +171,7 @@ fn import(a: &mut ImportBuffer, fd: Option<BorrowedFd<'_>>) -> i64 {
         let length = a.length as usize;
         let (address, deallocator) = if let Some(fd) = fd {
             // SAFETY: a new shared view of the validated file range.
-            let addr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    length,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd.as_raw_fd(),
-                    0,
-                )
-            };
-            if addr == libc::MAP_FAILED {
-                return None;
-            }
+            let addr = aim_binder_host::memfd::map_graphics(fd, length, true).ok()?;
             (addr, &raw const UNMAP)
         } else {
             (a.address as Id, std::ptr::null())

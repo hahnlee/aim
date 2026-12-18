@@ -6,12 +6,14 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-At c52ad5571 three serial headless pairs reached `sys.boot_completed=1`
-with odsign verified and DATA detached after each stop. From guest-init,
-fresh DATA took 2.938, 1.947 and 1.838 s (median **1.947 s**). Restarts
-took 1.553, 1.565 and 1.626 s (median **1.565 s**). Zygote started at
-1.531, 0.646 and 0.613 s on fresh DATA. These are absolute timings
-without a paired baseline.
+With daemon memfds and native graphics imports, 16 serial headless boots
+reached `sys.boot_completed=1`, verified odsign and detached DATA. Against
+70ca4e156 with the same GPU bundle (ABBA twice, four runs per condition),
+median guest-init time fell from 1.857 to **1.805 s** on fresh DATA and
+from 1.517 to **1.497 s** on restart. Fresh DATA varied from 1.772 to
+2.091 s with the change. Median CPU time of surviving guest-init, linux-run
+and aim-logd processes at the LMKD boot-complete notification was 5.91 to
+5.66 CPU seconds fresh and 4.79 to 4.49 on restart.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.
@@ -23,7 +25,8 @@ ring across AIM processes and checks APFS generations.
 With the Binder host, memfd data uses 2 MiB Mach entries. Shared memory
 holds inode metadata, seals and open offsets. A socket endpoint keeps
 each description alive across fork, Binder and SCM_RIGHTS. Reopens get
-independent offsets. Shrink clears discarded bytes and whole shared pages
+independent offsets. The GPU daemon and display map the same Mach entries
+through the endpoint’s guest-init peer. Shrink clears discarded bytes and whole shared pages
 past EOF raise SIGBUS until regrowth. Standalone runs without a host still
 use temporary files and local Mach objects for executable views.
 

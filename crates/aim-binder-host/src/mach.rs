@@ -291,6 +291,14 @@ pub(crate) fn share_pages(addr: u64, len: u64, prot: i32) -> Result<Port, Kern> 
 /// Map a memory entry read-only (current and maximum protection) over
 /// `[addr, addr+len)`, replacing what is there.
 pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
+    map_buffer(entry, addr, len, false)
+}
+pub(crate) fn map_buffer(entry: Port, addr: u64, len: u64, write: bool) -> Result<(), Kern> {
+    let prot = if write {
+        VM_PROT_READ | VM_PROT_WRITE
+    } else {
+        VM_PROT_READ
+    };
     let mut at = addr;
     // SAFETY: the caller owns the target range.
     check(unsafe {
@@ -303,8 +311,8 @@ pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
             entry,
             0,
             0,
-            VM_PROT_READ,
-            VM_PROT_READ,
+            prot,
+            prot,
             VM_INHERIT_NONE,
         )
     })
