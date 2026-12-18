@@ -222,12 +222,13 @@ impl DataMount {
     /// the files the template's owners wrote at its first boot did. A boot
     /// that stops part way places the rest at the next. Returns how many
     /// files and directories it moved.
-    pub fn place_template(&self) -> Result<usize, String> {
+    pub fn place_template(&self, config: Option<&str>) -> Result<usize, String> {
         let staged = self.layout.data.join(data::TEMPLATE_FILES);
         if !staged.exists() {
             return Ok(0);
         }
         let failed = |e: std::io::Error| format!("data template: {e}");
+        select_parser_cache(&staged, config).map_err(failed)?;
         let moved = place(&staged, &self.layout.data).map_err(failed)?;
         std::fs::remove_dir_all(&staged).map_err(failed)?;
         Ok(moved)
@@ -262,6 +263,27 @@ impl DataMount {
         }
         Ok(())
     }
+}
+
+// Discard unmatched parcels before adopting any of the template's files.
+// A missing marker (including an interrupted placement) is a cache miss.
+fn select_parser_cache(staged: &std::path::Path, config: Option<&str>) -> std::io::Result<()> {
+    let marker = staged.join(data::PARSER_CONFIG);
+    let saved = match std::fs::read_to_string(&marker) {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if saved.is_none() || saved.as_deref() != config {
+        match std::fs::remove_dir_all(staged.join(data::PARSER_CACHE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            result => result?,
+        }
+    }
+    if saved.is_some() {
+        std::fs::remove_file(marker)?;
+    }
+    Ok(())
 }
 
 /// Moves what `from` holds into `to`, merging into the directories `to`
@@ -410,6 +432,34 @@ mod tests {
         std::fs::create_dir_all(dir.join("derived/system")).unwrap();
         mount("derived").claim_ce_protection().unwrap();
         mount("derived").claim_ce_protection().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parser_cache_requires_matching_locale_and_density() {
+        let dir = std::env::temp_dir().join(format!("aim-parser-{}", std::process::id()));
+        let cache = dir.join(data::PARSER_CACHE);
+        let marker = dir.join(data::PARSER_CONFIG);
+        let config =
+            |locale: &str, dpi: &str| data::parser_config(Some(locale.into()), Some(dpi.into()));
+        let saved = config("ko-KR", "320").unwrap();
+        for (runtime, keep) in [
+            (config("ko-KR", "320"), true),
+            (config("en-US", "320"), false),
+            (config("ko-KR", "160"), false),
+            (config("", "320"), false),
+            (config("ko-KR", "0"), false),
+            (None, false),
+        ] {
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("parcel"), "package").unwrap();
+            std::fs::write(&marker, &saved).unwrap();
+            select_parser_cache(&dir, runtime.as_deref()).unwrap();
+            assert_eq!(cache.join("parcel").exists(), keep);
+            assert!(!marker.exists());
+            select_parser_cache(&dir, runtime.as_deref()).unwrap();
+            assert!(!cache.exists());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

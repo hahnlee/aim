@@ -6,13 +6,15 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-On AIM's slotless image, init leaves the A/B update verifier inactive.
-Across three serial headless pairs on disposable DATA with host caches
-intact, the median interval from odsign verification to Zygote start
-fell from 16.6 to 6.1 ms on first boot and 15.6 to 5.7 ms on restart.
-All six boots verified successfully. Median guest-init to
-`sys.boot_completed=1` was 1.965 s on first boot (previously 1.964 s)
-and 1.522 s on restart (previously 1.544 s).
+Fresh DATA can reuse the template's PMS parser cache for a matching
+image, SKU, locale and density. Across three serial headless pairs
+(ko-KR, 320 dpi, host caches intact), median first-boot PMS time fell
+from 225 to 153 ms and system package scanning from 123 to 60 ms.
+Median guest-init to `sys.boot_completed=1` was 1.855 s on first boot
+(previously 1.965 s) and 1.510 s on restart (previously 1.522 s).
+First boots ranged from 1.839 to 2.073 s. All six verified odsign.
+All 286 template parcels matched by hash after each first boot and
+each pair returned the same 243 package names and UIDs.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.
