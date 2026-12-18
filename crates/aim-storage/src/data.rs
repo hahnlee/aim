@@ -33,7 +33,7 @@
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::disk::{self, Attach};
 
@@ -281,12 +281,22 @@ fn copy_template(template: &Path, image: &Path) -> Result<(), String> {
     fs::rename(&part, image).map_err(|e| format!("{}: {e}", image.display()))
 }
 
+/// Boundaries of a successful split attach. Combined recovery commands
+/// cannot distinguish device attachment from mounting.
+pub struct AttachTiming {
+    pub start: Instant,
+    pub attached: Instant,
+    pub mounted: Instant,
+}
+
 /// Mount the single APFS volume once diskutil attaches the device.
 /// Keep the combined command for recovery and older layouts.
-fn attach_volume(image: &Path, dir: &Path) -> Result<String, String> {
+fn attach_volume(image: &Path, dir: &Path) -> Result<(String, Option<AttachTiming>), String> {
     let how = Attach::data(dir);
+    let start = Instant::now();
     let attempt = match disk::attach(image, Attach::default()) {
         Ok(device) => {
+            let attached = Instant::now();
             if let Err(error) = disk::mount_data(image, &device, dir) {
                 // Never eject a reused device number or a foreign mount.
                 let current = disk::attachments_of(image)?;
@@ -297,9 +307,16 @@ fn attach_volume(image: &Path, dir: &Path) -> Result<String, String> {
                 }
                 disk::detach(&device, PATIENCE).map_err(|e| format!("{error}; detach: {e}"))?;
                 eprintln!("aim-storage: {error}; retrying with diskutil");
-                disk::attach(image, how)
+                disk::attach(image, how).map(|device| (device, None))
             } else {
-                Ok(device)
+                Ok((
+                    device,
+                    Some(AttachTiming {
+                        start,
+                        attached,
+                        mounted: Instant::now(),
+                    }),
+                ))
             }
         }
         Err(error) => Err(error),
@@ -307,7 +324,7 @@ fn attach_volume(image: &Path, dir: &Path) -> Result<String, String> {
     attempt.or_else(|first| {
         // A volume a crash left inconsistent: repair it, then retry.
         repair(image).map_err(|e| format!("{first}; repair: {e}"))?;
-        disk::attach(image, how)
+        disk::attach(image, how).map(|device| (device, None))
     })
 }
 
@@ -315,6 +332,14 @@ impl DataImage {
     /// Attaches the image of `dir` at `dir`, making it first if needed: a
     /// copy of `template` where there is one, or an empty image.
     pub fn attach(dir: &Path, template: Option<&Path>) -> Result<Self, String> {
+        Self::attach_timed(dir, template).map(|(image, _)| image)
+    }
+
+    /// Like attach, with phase boundaries for the boot trace.
+    pub fn attach_timed(
+        dir: &Path,
+        template: Option<&Path>,
+    ) -> Result<(Self, Option<AttachTiming>), String> {
         let dir = mount_point(dir)?;
         let image = image_of(&dir);
         let ceiling = ceiling(&image)?;
@@ -336,7 +361,7 @@ impl DataImage {
         }
         detach_image(&dir, Leftover::Stale)?;
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let device = attach_volume(&image, &dir)?;
+        let (device, mut timing) = attach_volume(&image, &dir)?;
         // Own the attachment before any further fallible operation.
         let mut attached = Self {
             dir,
@@ -349,10 +374,11 @@ impl DataImage {
         if disk::capacity(&attached.dir).is_some_and(|size| size < ceiling) {
             disk::detach(attached.device.as_ref().unwrap(), PATIENCE)?;
             attached.device = None;
+            timing = None;
             disk::resize(&attached.image, ceiling)?;
             attached.device = Some(disk::attach(&attached.image, Attach::data(&attached.dir))?);
         }
-        Ok(attached)
+        Ok((attached, timing))
     }
 
     /// The mount point: the data directory.

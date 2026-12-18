@@ -27,6 +27,18 @@ TRACE = "\n".join("\t".join(map(str, line)) for line in [
 
 
 class CriticalPath(unittest.TestCase):
+    def test_data_phases_belong_to_the_reported_attach(self):
+        trace = boot_trace.Trace(boot_trace.parse(
+            "0\t500\tdata-phases\tmount\t\n"
+            "500\t200500\tdata-attach\tdata image attach\t\n"
+            "500\t10500\tdata-phases\ttemplate\t\n"
+            "10500\t20500\tdata-phases\tprepare\t\n"
+            "20500\t180500\tdata-phases\tdiskutil\t\n"
+            "180500\t200500\tdata-phases\tmount\t\n"))
+        self.assertEqual(boot_trace.data_summary(trace, 210000),
+                         "DATA attach 200.0 ms, no recorded init wait "
+                         "(template 10.0 ms, prepare 10.0 ms, diskutil 160.0 ms, mount 20.0 ms)")
+
     def test_data_worker_and_init_wait_are_separate(self):
         trace = boot_trace.Trace(boot_trace.parse(
             "500\t280500\tdata-attach\tdata image attach\t\n"

@@ -6,12 +6,11 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-DATA template selection and Android properties share one host SKU
-discovery per boot unless the bootloader supplies the SKU. In five
-alternating headless pairs on fresh DATA, median attach time fell from
-257 to 252 ms and init wait from 81 to 77 ms. Guest-init to
-`sys.boot_completed=1` was effectively flat (1.881 vs 1.884 s),
-with one 2.255 s candidate boot. All ten boots verified odsign.
+Three serial headless pairs on disposable DATA reached boot completion
+in a median 1.919 s on fresh DATA and 1.520 s on restart. All six
+verified odsign. The DATA worker took 249 vs 201 ms. Template selection
+including host SKU discovery took 55 vs 0 ms, diskutil 179 vs 184 ms,
+and APFS mounting 14 vs 19 ms. Init waited 83 vs 23 ms.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.
