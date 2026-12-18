@@ -44,6 +44,22 @@ impl DataMount {
         named: Option<String>,
         epoch: Instant,
     ) -> Result<Self, String> {
+        Self::start_with_sku(
+            layout,
+            dir,
+            userdata,
+            move || named.or_else(|| crate::sku::host().map(str::to_string)),
+            epoch,
+        )
+    }
+
+    pub(crate) fn start_with_sku(
+        layout: Layout,
+        dir: Option<PathBuf>,
+        userdata: Option<PathBuf>,
+        sku: impl FnOnce() -> Option<String> + Send + 'static,
+        epoch: Instant,
+    ) -> Result<Self, String> {
         let image = layout.image.clone();
         let pending = dir
             .map(|dir| {
@@ -55,7 +71,7 @@ impl DataMount {
                             .filter(|_| !data::image_of(&dir).exists())
                             .and_then(|userdata| {
                                 let identity = read_tree_identity(&image).ok().flatten();
-                                let sku = named.or_else(|| crate::sku::host().map(str::to_string));
+                                let sku = sku();
                                 data::template(&userdata, identity.as_deref(), sku.as_deref())
                             });
                         let image = DataImage::attach(&dir, template.as_deref())?;
