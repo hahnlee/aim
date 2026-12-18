@@ -317,6 +317,36 @@ pub fn inherit(parent: &Path, child: &Path) -> io::Result<()> {
     }
 }
 
+/// Inheritance for a private staged tree with no nested policy roots.
+/// Use only while the destination directory's policy is stable.
+pub struct TreeInheritance(Option<Vec<u8>>);
+
+impl TreeInheritance {
+    pub fn from_parent(parent: &Path) -> io::Result<Self> {
+        Ok(Self(context(parent)?))
+    }
+
+    /// Every descendant inherits the same policy. Only the policy is shared:
+    /// store generates a new nonce for each inode, including directories.
+    pub fn apply(&self, entry: &fs::DirEntry) -> io::Result<usize> {
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_file() || kind.is_dir() || kind.is_symlink() {
+            match &self.0 {
+                Some(context) => store(&path, context)?,
+                None => withdraw(&path)?,
+            }
+        }
+        let mut count = 1;
+        if kind.is_dir() {
+            for child in fs::read_dir(path)? {
+                count += self.apply(&child?)?;
+            }
+        }
+        Ok(count)
+    }
+}
+
 /// `fscrypt_prepare_new_inode` for an inode a host-side owner made without
 /// the syscall layer: `path`, unless it has a
 /// policy, takes its directory's, after the directories above it made with

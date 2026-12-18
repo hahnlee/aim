@@ -291,6 +291,7 @@ fn select_parser_cache(staged: &std::path::Path, config: Option<&str>) -> std::i
 /// is in `to` has them; a boot that stops part way adopts what is left
 /// again at the next.
 fn place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+    let inheritance = aim_storage::fscrypt::TreeInheritance::from_parent(to)?;
     let mut moved = 0;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -300,24 +301,11 @@ fn place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize>
         {
             moved += place(&source, &target)?;
         } else {
-            moved += adopt(to, &source)?;
+            moved += inheritance.apply(&entry)?;
             std::fs::rename(&source, &target)?;
         }
     }
     Ok(moved)
-}
-
-/// `entry`, to be moved into `dir`, and what it holds take the policies
-/// they would have had if made there.
-fn adopt(dir: &std::path::Path, entry: &std::path::Path) -> std::io::Result<usize> {
-    aim_storage::fscrypt::inherit(dir, entry)?;
-    let mut adopted = 1;
-    if std::fs::symlink_metadata(entry)?.is_dir() {
-        for child in std::fs::read_dir(entry)? {
-            adopted += adopt(entry, &child?.path())?;
-        }
-    }
-    Ok(adopted)
 }
 
 impl Drop for DataMount {
@@ -508,6 +496,12 @@ mod tests {
             assert_eq!(placed[..24], context[..24], "{path}");
             assert_ne!(placed[24..], context[24..], "{path}: its own nonce");
         }
+        let users = policy("data/system/users").unwrap();
+        assert_ne!(users[24..], policy("data/system/users/0").unwrap()[24..]);
+        assert_ne!(
+            users[24..],
+            policy("data/system/packages.xml").unwrap()[24..]
+        );
         // /data/app has no policy here, so neither has what moved into it.
         assert_eq!(policy("data/app/~~a/pkg-b/base.apk"), None);
         assert!(volume.join("data/app/~~a/pkg-b/oat").is_dir());
