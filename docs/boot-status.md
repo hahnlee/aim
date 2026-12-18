@@ -4,9 +4,6 @@ The default image boots Android 16 through the original SystemServer and
 PackageManagerService, reaches `sys.boot_completed=1` and launches Settings.
 Device and per-app Mac windows use the same SystemServer boot.
 
-[Role startup and native wait diagrams](boot-status/role-startup.md) trace
-the user 0 role decision and the main thread wake through ForegroundThread.
-
 ## Latest check · 2026-12-18
 
 Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
