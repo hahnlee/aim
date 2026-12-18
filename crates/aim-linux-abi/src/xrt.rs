@@ -407,7 +407,13 @@ pub fn exec_source(fd: i32, off: u64) -> ExecSource {
             {
                 return ExecSource::Shared;
             }
-            let sites = sites_of(fd, &st, 0, st.size);
+            // A descriptor received without an open record can refer to an
+            // entire APK. Probe its header before allocating for the whole file.
+            let sites = if s.is_none() && is_elf_fd(fd) == Some(false) {
+                None
+            } else {
+                sites_of(fd, &st, 0, st.size)
+            };
             set_state(
                 st,
                 match (&s, &sites) {

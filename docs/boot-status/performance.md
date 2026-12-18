@@ -22,6 +22,16 @@ medians were 1.808 vs 1.802 s with empty DATA and 1.469 vs 1.461 s on
 restart. Only 15 of 32 pairs were faster. Summed CPU including children
 was lower in 20 pairs. The local savings have no clear boot-time effect.
 
+When no open record exists, executable mapping checks the first 20 bytes
+before reading a whole file for ELF analysis. A definite non-AArch64
+result goes straight to archive lookup. A short or failed probe keeps
+the previous path. In 16 alternating pairs on a 128 MiB sparse non-ELF
+file against 24b763b2e, median source selection took 9,969 vs 40 µs and
+peak test process footprint was 130 vs 2 MiB. The NDK APK test compares
+the same library's sites on both standalone and embedded descriptors.
+Four diagnostic boots did not encounter this path. All 32 separate
+headless boots completed, with no boot speedup attributed to this change.
+
 ## Verity identity batches
 
 Fork admission and bulk unmap transfer the existing 80-byte frames in

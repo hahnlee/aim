@@ -102,6 +102,8 @@ Each calling thread now retains one request buffer up to 32 KiB.
 
 The [APK reader](boot-status/performance.md#apk-member-index) probes the
 22-byte ZIP footer first and retains eight bytes per directory entry.
+When an executable mapping arrives without an open record, the loader
+checks the ELF header before allocating for the entire file.
 Private executable mappings read into their fresh writable pages before
 rewriting. The loader, archive reader and copied-page refill reuse the
 owned output of an exact read. Protected reads authenticate before copyout. See the
