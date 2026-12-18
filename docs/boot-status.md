@@ -6,25 +6,26 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-[Kernel control descriptors](boot-status/files.md#kernel-file-lookups)
-pin the parent for O_PATH. Control values, modes, owners and groups
-live with cgroup membership in a per-boot shared memory table. Each open has its own offset.
-Proc and sysfs snapshots no longer use a temporary file pool. They use
-shared memory, including replies shared across fork. The proc memory
-identity and position and the mappable SELinux status page also live there. Signal descriptors
-share their masks through an atomic word in shared memory. Fresh and repeat
-headless boots verified odsign before the eventfd change. Shared atomic
-eventfd counters defer read notifications until the first blocking reader or readiness observer. Inotify watches share a
-per-runtime mutation ring across processes and check APFS generations.
-The memfd seal and mapping lock lives in the runtime shared table.
-Executable memfds use fork-shared Mach memory entries. With a readable
-descriptor, mprotect preserves unmapped bytes. Fixed-size data memfds
-reuse shared RW ranges via Mach remap. The Binder host shares read-only or
-writable Mach entries for page-aligned fixed-size memfds, checking access
-and write seals on each writable grant.
-On a cache miss, fixed-size non-executable memfds up to 1 MiB with
-WRITE and EXEC sealed use anonymous Mach pages for read-only mappings. The file
-still supplies the initial bytes, cache refills and FD transfer.
+At c52ad5571 three serial headless pairs reached `sys.boot_completed=1`
+with odsign verified and DATA detached after each stop. From guest-init,
+fresh DATA took 2.938, 1.947 and 1.838 s (median **1.947 s**). Restarts
+took 1.553, 1.565 and 1.626 s (median **1.565 s**). Zygote started at
+1.531, 0.646 and 0.613 s on fresh DATA. These are absolute timings
+without a paired baseline.
+
+[Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
+membership and the memfd seal lock use per-runtime shared memory.
+Proc and sysfs snapshots, proc memory offsets, SELinux status and signal
+masks use shared objects. Eventfd defers socket read notifications until
+a blocking reader or readiness observer arrives. Inotify shares a mutation
+ring across AIM processes and checks APFS generations.
+
+Executable memfds use fork-shared Mach objects. Fixed-size data mappings
+reuse shared ranges via Mach remap or receive Mach entries from the Binder
+host. On cache miss, non-executable fixed-size objects up to 1 MiB with
+WRITE and EXEC sealed use anonymous snapshots. Files still supply initial
+bytes, cache refills, mutable data and FD transfer.
+
 With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
