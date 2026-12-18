@@ -6,6 +6,8 @@ use std::fs;
 
 const INPUT: &str = "system/etc/init/hw/init.rc";
 const SHA256: &str = "133923deca1bb776b83856eba406441849fb1903f8aa2f96940183ae976e205d";
+const SELF_TEST: &str =
+    "service boringssl_self_test_apex64 /apex/com.android.conscrypt/bin/boringssl_self_test64\n";
 const SNAPSHOT: &str = "    exec_start apexd-snapshotde\n";
 const RESTORED: &str = "    restorecon --recursive --skip-ce /data\n";
 const APEX: &str = "\n    perform_apex_config\n";
@@ -23,7 +25,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 10,
+        recipe: 11,
         action: Action::InitRc,
         boot: true,
     }
@@ -129,6 +131,18 @@ fn generate(original: &str) -> Result<String, String> {
         .replacen(APEX, &format!("{APEX}    start bpfloader\n"), 1)
         .replacen(block, "", 1)
         .replacen(RESTORED, &format!("{RESTORED}\n{block}"), 1)
+        // snapshotde publishes apexd.status=ready on this 64-bit image.
+        // Join at the original Conscrypt self-test trigger.
+        .replacen(
+            "    start odsign\n",
+            "    start odsign\n    start boringssl_self_test_apex64\n",
+            1,
+        )
+        .replacen(
+            SELF_TEST,
+            &format!("{SELF_TEST}    disabled\n    oneshot\n"),
+            1,
+        )
         .replacen(LOAD, WAIT, 1))
 }
 
@@ -138,7 +152,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let output = aim_paths::out().join("init-rc/init.rc");
     fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
-    log.line("init: overlap mainline flags and SDK derivation with media setup, user storage and classpath generation, ART flags with classpath generation, BPF loading with post-APEX setup");
+    log.line("init: overlap mainline flags and SDK derivation with media setup, user storage and classpath generation, ART flags with classpath generation, BPF loading with post-APEX setup, Conscrypt self-test with odsign");
     Ok(())
 }
 
@@ -176,6 +190,8 @@ mod tests {
             "    load_exports /data/system/environ/classpath\n",
             "    wait_for_prop init.svc.art_boot stopped\n",
             "    start odsign\n",
+            "    start boringssl_self_test_apex64\n",
+            "    wait_for_prop odsign.key.done 1\n",
             "on load-bpf-programs\n",
             WAIT,
             "    start netd\n",
@@ -187,6 +203,15 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing or out of order: {step}"))
                 .1;
         }
+        assert!(generated.contains(&format!(
+            "{SELF_TEST}    disabled\n    oneshot\n    reboot_on_failure reboot,boringssl-self-check-failed\n"
+        )));
+        let checks =
+            fs::read_to_string(repo("image/system/etc/init/hw/init.boringssl.zygote64.rc"))
+                .unwrap();
+        assert!(checks.contains("    exec_start boringssl_self_test64\n"));
+        assert!(checks.contains("    wait_for_prop init.svc.boringssl_self_test_apex64 stopped\n"));
+        assert!(!checks.contains("exec_start boringssl_self_test_apex64"));
         assert!(!generated.contains("/system/bin/vdc "));
         let calls: Vec<_> = generated
             .lines()

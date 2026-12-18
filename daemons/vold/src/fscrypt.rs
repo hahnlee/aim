@@ -561,7 +561,7 @@ impl<K: Keystore, I: Ioctl> FsCrypt<K, I> {
         )))
     }
 
-    fn load_all_de_keys(&mut self) -> io::Result<()> {
+    fn load_all_de_keys(&mut self, created_user0: bool) -> io::Result<()> {
         let dir = self.user_keys().join("de");
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
@@ -574,6 +574,11 @@ impl<K: Keystore, I: Ioctl> FsCrypt<K, I> {
             else {
                 continue;
             };
+            // create_de_key already installed this exact entry in this call.
+            // Always reopen pre-existing keys, including on a repeated init.
+            if created_user0 && name == "0" {
+                continue;
+            }
             let key = match self.storage.retrieve_key(&entry.path(), &EMPTY_AUTH) {
                 Ok(key) => key,
                 // Probably a partially removed user.
@@ -599,13 +604,14 @@ impl<K: Keystore, I: Ioctl> FsCrypt<K, I> {
         for dir in [keys.clone(), keys.join("ce"), keys.join("de")] {
             prepare_root_dir(&dir)?;
         }
-        if !self.de_key_path(0).exists() {
+        let created_user0 = !self.de_key_path(0).try_exists()?;
+        if created_user0 {
             self.create_de_key(0, false)?;
         }
         if !self.ce_key_exists(0) {
             self.create_ce_key(0, false)?;
         }
-        self.load_all_de_keys()
+        self.load_all_de_keys(created_user0)
     }
 
     /// fscrypt_create_user_keys.
