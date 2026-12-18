@@ -1214,6 +1214,57 @@ pub enum Shared {
     File(Option<(Key, StateLock)>),
 }
 
+/// Reuse a live shared file mapping without a second vnode mmap. The
+/// mapping-change lock keeps the checked source stable through remap.
+fn alias_data(k: Key, off: u64, len: u64) -> Option<u64> {
+    use super::arena;
+    use crate::patch::vm::{VM_FLAGS_ANYWHERE, mach_vm_remap, task};
+    const VM_INHERIT_SHARE: u32 = 0;
+    let src = with(|m| {
+        m.get(&k)?.views.iter().find_map(|&(base, size, offset)| {
+            let delta = off.checked_sub(offset)?;
+            (delta.checked_add(len)? <= size).then_some(base + delta)
+        })
+    })?;
+    let region = vmmap::region_at(src)?;
+    let rw = libc::PROT_READ | libc::PROT_WRITE;
+    if !region.shared
+        || region.start > src
+        || region.end < src + len
+        || region.prot != rw as u32
+        || region.offset + (src - region.start) != off
+        || region.file.as_ref().map(|(_, st)| (st.dev, st.ino)) != Some(k)
+    {
+        return None;
+    }
+    let _placing = arena::placing();
+    let (mut target, mut current, mut maximum) = (arena::LO, 0, 0);
+    // SAFETY: a fresh, non-overwriting alias of the verified shared range.
+    let kr = unsafe {
+        mach_vm_remap(
+            task(),
+            &mut target,
+            len,
+            0,
+            VM_FLAGS_ANYWHERE,
+            task(),
+            src,
+            0,
+            &mut current,
+            &mut maximum,
+            VM_INHERIT_SHARE,
+        )
+    };
+    if kr != 0 {
+        return None;
+    }
+    if !arena::contains(target, len) || current != rw || maximum != region.usage.max_prot as i32 {
+        aim_binder_host::mach::unmap(target, len);
+        return None;
+    }
+    Some(target)
+}
+
 /// mmap(MAP_SHARED) of `fd`: the host mapping of the file itself is right
 /// unless it is a memfd mapped executable or converted already.
 pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64) -> Shared {
@@ -1229,7 +1280,8 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
     // A shared view of a description open for writing may be written
     // (`VM_MAYWRITE`), whatever its protection now.
     // SAFETY: plain fcntl.
-    if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDWR {
+    let writable = unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDWR;
+    if writable {
         note_viewer(k, fd);
     }
     let seals = read_seals(fd);
@@ -1238,6 +1290,20 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
     }
     let anon = with(|m| m.get(&k).and_then(|f| f.anon));
     if anon.is_none() && prot & libc::PROT_EXEC == 0 {
+        let fixed_size = F_SEAL_SHRINK | F_SEAL_GROW;
+        if writable
+            && !fixed
+            && addr == super::arena::LO
+            && prot == (libc::PROT_READ | libc::PROT_WRITE)
+            && seals & fixed_size == fixed_size
+            && off
+                .checked_add(len)
+                .is_some_and(|end| end <= st.st_size as u64)
+            && let Some(target) = alias_data(k, off, len)
+        {
+            note_view(k, target, len, off);
+            return Shared::Done(target as i64);
+        }
         return Shared::File(Some((k, guard)));
     }
     let (base, size) = match convert(k, Some(fd), off + len) {
@@ -1496,6 +1562,41 @@ mod tests {
     fn unmap(start: u64, len: u64) {
         let ctx = unsafe { std::mem::zeroed() };
         assert_eq!(super::super::mem::munmap(&ctx, [start, len, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn fixed_data_alias_survives_original_unmap() {
+        if fdtab::isolated_kernel_test(
+            "sys::memfd::tests::fixed_data_alias_survives_original_unmap",
+        ) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let fd = create("fixed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        assert_eq!(unsafe { libc::ftruncate(fd, (2 * PAGE) as i64) }, 0);
+        assert_eq!(add_seals(fd, F_SEAL_SHRINK | F_SEAL_GROW), 0);
+        let first = super::super::mem::mmap([0, 2 * PAGE, 3, 1, fd as u64, 0]);
+        assert!(first > 0);
+        let Shared::Done(second) = map_shared(fd, super::super::arena::LO, PAGE, 3, false, PAGE)
+        else {
+            panic!("expected Mach alias")
+        };
+        assert!(second > 0);
+        unsafe {
+            (second as *mut u8).write(42);
+        }
+        assert_eq!(unsafe { ((first as u64 + PAGE) as *const u8).read() }, 42);
+        unmap(first as u64, 2 * PAGE);
+        assert_eq!(add_seals(fd, F_SEAL_WRITE), -(libc::EBUSY as i64));
+        let mut b = 0u8;
+        assert_eq!(
+            unsafe { libc::pread(fd, (&raw mut b).cast(), 1, PAGE as i64) },
+            1
+        );
+        assert_eq!(b, 42);
+        unmap(second as u64, PAGE);
+        assert_eq!(add_seals(fd, F_SEAL_WRITE), 0);
+        close(fd);
     }
 
     #[test]

@@ -197,6 +197,37 @@ static int recv_fd(int sock) {
   return fd;
 }
 
+static void fixed_data_across_scm_rights(void) {
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    close(sv[0]);
+    int fd = recv_fd(sv[1]);
+    if (fd < 0) _exit(1);
+    char* all = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char* tail = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+    if (all == MAP_FAILED || tail == MAP_FAILED || tail[0] != 'P') _exit(2);
+    tail[0] = 'C';
+    if (all[PAGE] != 'C' || munmap(all, 2 * PAGE)) _exit(3);
+    close(fd);
+    tail[1] = '!';
+    _exit(0);
+  }
+  close(sv[1]);
+  int fd = memfd_create("fixed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, 2 * PAGE) == 0);
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) == 0);
+  CHECK(pwrite(fd, "P", 1, PAGE) == 1);
+  CHECK(send_fd(sv[0], fd) == 0);
+  close(sv[0]);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  char data[2];
+  CHECK(pread(fd, data, 2, PAGE) == 2 && !memcmp(data, "C!", 2));
+  close(fd);
+}
+
 // The child learns of the memfds only through the socket, after the fork:
 // a read-only one sealed against writes, and one it seals itself.
 static void seals_across_scm_rights(void) {
@@ -655,6 +686,7 @@ int main(int argc, char** argv) {
   RUN(seals_across_dup);
   RUN(seals_across_fork);
   RUN(seals_across_scm_rights);
+  RUN(fixed_data_across_scm_rights);
   RUN(partial_exec_conversion);
   RUN(seals_and_views);
   RUN(views_in_other_processes);
