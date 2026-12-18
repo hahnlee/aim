@@ -9,12 +9,13 @@ and completion markers.
 
 ## Latest check · 2026-12-19
 
-With host binaries warmed up, 64 serial headless boots against 5fa5fd07c
-showed median guest-init time moving from 2.003 to **1.990 s** with
-empty DATA and from 1.633 to **1.644 s** on restart. In eight more
-pairs using identical DATA clones, footprint 60 seconds after boot fell by
-**749 MiB** and cumulative CPU by **5.6%**. See the
-[comparison and sampling limits](boot-status/performance.md#native-runtime-comparison).
+The loader maps argument and environment pages from the shared process
+record with explicit Mach sharing. Against 25c6c6f1c, median guest-init
+time fell from 2.013 to **1.751 s** with empty DATA and from 1.647 to
+**1.428 s** on restart. All 32 pairs improved after warming the host
+binaries. On identical DATA clones, 60-second footprint rose by 41 MiB.
+See [process record measurements](boot-status/performance.md#process-record-mapping)
+and the [earlier CPU and memory comparison](boot-status/performance.md#native-runtime-comparison).
 
 [App data setup](boot-status/files.md#app-data-setup) reuses resolved
 parent paths for mkdirat, short stack buffers for lstat and pinned inode
@@ -25,6 +26,21 @@ use one mount snapshot for FUSE and kernel filesystem selection.
 a control mapping per request. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
 can synchronize with peers waiting in kevent on host-only buffers.
 Proc maps and smaps write headers into the [report buffer](boot-status/performance.md#mapping-reports).
+
+Native reboot re-execs guest-init with the same PID. Its namespace
+watcher now releases the old table on exec or exit. A guest Linux init
+keeps its namespace across ordinary exec. Ten consecutive Android
+reboots reached boot completion with distinct boot IDs on one init PID.
+
+Mount changes replace the path map atomically. Readers already holding a
+descriptor keep their complete snapshot. In 48 serial headless boots
+bpfloader exited successfully and odsign verification passed every time.
+
+Guest-init reads APEX metadata and Mac settings before joining host
+discovery. In 32 alternating boots against b0802f763, preparation fell
+from 82.68 to 80.60 ms fresh and 95.07 to 92.46 ms on restart (15/16
+pairs faster). Full boot medians were mixed at 1.930 vs 1.948 s fresh
+and 1.600 vs 1.597 s on restart.
 
 Guest-init queries display density in parallel with runtime and property
 area setup. The property preparation interval fell by about 4 ms in

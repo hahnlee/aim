@@ -48,10 +48,13 @@ flowchart TD
     Sup --> Display["start_display"]
     G --> Disk["DataMount::start_with_sku"]
     G --> Density["CoreGraphics display density"]
+    G --> SKU["Sensor and camera SKU discovery when needed"]
     G --> Layout["Runtime layout and property areas"]
+    Layout --> Inputs["Read APEX manifests and Mac settings"]
+    SKU --> Props
     Density --> Props["Publish initial properties"]
-    Layout --> Props
-    Props --> RC["APEX list and init scripts"]
+    Inputs --> Props
+    Props --> RC["Publish APEX list and load init scripts"]
     RC --> Owners["POSIX and PTY owners"]
     Owners --> Wait["wait_for_display"]
     Display --> Wait
@@ -75,6 +78,11 @@ flowchart TD
   at F. The `prepare` lane measures intervals between marks, so
   `display server up` only includes the remaining wait at that point.
 
+On native reboot, guest-init execs its replacement with the same PID.
+The watcher observes NOTE_EXEC, retires old namespace members and releases
+the lock before the replacement sweeps the runtime. A standalone Linux
+init watcher observes only NOTE_EXIT.
+
 ## I and F · Init, service launch and storage
 
 [Boot::run](../crates/aim-guest-init/src/boot.rs) drives the action queue.
@@ -89,7 +97,9 @@ flowchart TD
     Queue --> Cmd["Execute one command"]
     Cmd --> FS["Filesystem or property operation"]
     Cmd --> Launch["Service start or exec"]
-    Launch --> Guest["linux-run · original Android executable"]
+    Launch --> Stack["linux-run · load ELF and build initial stack"]
+    Stack --> Record["Share argv and environment pages with the process record"]
+    Record --> Guest["Enter original Android executable"]
     Launch --> Native["Image-selected native executable"]
     Guest -.-> Events["Property requests and child changes"]
     Native -.-> Events

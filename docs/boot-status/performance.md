@@ -2,6 +2,51 @@
 
 [Boot status](../boot-status.md)
 
+## Process record mapping
+
+Every loaded program exposes its live argument and environment strings
+through shared process record pages. The arena uses MAP_SHARED, so the
+loader can pass VM_INHERIT_SHARE directly to mach_vm_remap. Previously
+it queried PROC_PIDREGIONINFO for the source, including resident page
+accounting for the large arena, to recover the same inheritance. General
+mremap still handles mixed inheritance region by region.
+
+In four diagnostic boots per build, median elapsed time for this remap
+fell from 6,559 µs (695 calls) to 3 µs (694 calls). The release comparison
+below used separate, uninstrumented builds and the same Android image.
+The baseline includes the watcher and atomic path map fixes (2cc0d6092).
+After a warm-up per host build, each ABBA block ran serially. Each new
+volume was immediately restarted with the same build.
+
+| Guest-init marker or interval | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Empty DATA to Zygote | 703 ms | 611 ms | 16/16 |
+| Empty DATA to boot completion | 1.973 s | 1.764 s | 16/16 |
+| Restart to Zygote | 541 ms | 452 ms | 16/16 |
+| Restart to boot completion | 1.660 s | 1.435 s | 16/16 |
+| Cloned DATA to boot completion | 1.658 s | 1.495 s | 8/8 |
+
+On restart the Zygote-to-SystemServer interval fell from 458 to 360 ms.
+The launch command through the LMKD marker took 1.731 vs 1.485 s.
+Across eight additional pairs cloned from the same stopped volume,
+60-second live CPU time was 52.24 vs 52.04 s and footprint was 4,355
+vs 4,400 MiB (149 vs 151 processes). The live process sets varied.
+These measurements establish a startup gain without a consistent
+60-second resource reduction.
+
+A second series against 25c6c6f1c included both fixes and reversed
+the order to BAAB. Median empty-DATA boot went from 2.013 to 1.751 s
+and restart from 1.647 to 1.428 s. All 32 pairs improved. The 16 new
+restarts ranged from 1.400 to 1.478 s. From launch to LMKD notification,
+restart took 1.724 vs 1.479 s. At that marker the median sum of live
+CPU time and reported child CPU time was 5.61 vs 5.16 s on restart.
+
+Eight matched clone pairs in this series took 1.643 vs 1.483 s. At
+60 seconds the median live count was 151 on both builds, CPU time
+53.07 vs 52.51 s and physical footprint 4,370 vs 4,412 MiB. The
+increase in footprint appeared in seven pairs. A sub-1.5 s restart
+is not guaranteed: two clone runs in the first series exceeded it.
+
 ## Native runtime comparison
 
 On 2026-12-19, release builds 5fa5fd07c and 4c31169cd ran serially on
