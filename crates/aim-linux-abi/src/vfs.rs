@@ -1142,6 +1142,7 @@ struct Table {
     has_fuse: OnceLock<bool>,
     by_prefix: OnceLock<[Vec<usize>; 64]>,
     attr_roots: OnceLock<Vec<usize>>,
+    canonical: OnceLock<Vec<OnceLock<bool>>>,
     generation: u64,
 }
 impl MountTable {
@@ -1152,6 +1153,7 @@ impl MountTable {
             has_fuse: OnceLock::new(),
             by_prefix: OnceLock::new(),
             attr_roots: OnceLock::new(),
+            canonical: OnceLock::new(),
             generation: 0,
         }))
     }
@@ -1170,6 +1172,7 @@ impl Table {
         self.has_fuse = OnceLock::new();
         self.by_prefix = OnceLock::new();
         self.attr_roots = OnceLock::new();
+        self.canonical = OnceLock::new();
         self.generation += 1;
     }
 }
@@ -1185,6 +1188,18 @@ impl MountsRead<'_> {
                 .map(|m| !hidden(&table.mounts, m))
                 .collect()
         })[index]
+    }
+    fn attr_roots(&self) -> &[usize] {
+        // Prefer the shortest host root, then the shortest guest alias.
+        // Stable ordering keeps the original table's tie break.
+        self.0.attr_roots.get_or_init(|| {
+            let mut roots: Vec<_> = (0..self.len()).filter(|&i| !self[i].own).collect();
+            roots.sort_by_key(|&i| {
+                let m = &self[i];
+                (m.host.as_os_str().len(), m.guest.len())
+            });
+            roots
+        })
     }
     fn generation(&self) -> u64 {
         self.0.generation
@@ -2159,6 +2174,10 @@ fn hidden(mounts: &[Mount], m: &Mount) -> bool {
 /// the deepest one not hidden. `mounts` is ordered longest mount point
 /// first, the latest first among equal ones.
 fn holder<'a, 'p>(mounts: &'a MountsRead<'_>, guest: &'p str) -> Option<(&'a Mount, &'p str)> {
+    holder_index(mounts, guest).map(|(i, rest)| (&mounts[i], rest))
+}
+
+fn holder_index<'p>(mounts: &MountsRead<'_>, guest: &'p str) -> Option<(usize, &'p str)> {
     // Index the first two bytes of the top component. Collisions keep
     // mount precedence and below() still checks the full path boundary.
     fn bucket(path: &str) -> usize {
@@ -2186,7 +2205,7 @@ fn holder<'a, 'p>(mounts: &'a MountsRead<'_>, guest: &'p str) -> Option<(&'a Mou
     }
     groups[bucket(guest)].iter().find_map(|&index| {
         let mount = &mounts[index];
-        Some((mount, below(&mount.guest, guest)?))
+        Some((index, below(&mount.guest, guest)?))
     })
 }
 
@@ -2243,23 +2262,43 @@ fn strip_host_prefix<'p>(path: &'p Path, prefix: &Path) -> Option<&'p Path> {
     path.strip_prefix(prefix).ok()
 }
 
-pub fn attr_key(guest: &str) -> String {
+pub fn attr_key(guest: &str) -> Cow<'_, str> {
     if !guest.starts_with('/') {
-        return guest.to_string();
+        return Cow::Borrowed(guest);
     }
+    let v = vfs();
+    let device = HOST_DEVICES.contains(&guest) || guest.starts_with("/dev/pts/");
+    let mounts = v.mounts.read();
+    let roots = mounts.attr_roots();
+    // A path map entry is itself a candidate for every descendant.
+    // Only an earlier root containing the entry can beat it. Cache that
+    // decision until the mount table changes, never the file's attributes.
+    if !device
+        && let Some((i, rest)) = holder_index(&mounts, guest)
+        && !mounts[i].own
+        && !rest.starts_with('/')
+        && *mounts
+            .0
+            .canonical
+            .get_or_init(|| (0..mounts.len()).map(|_| OnceLock::new()).collect())[i]
+            .get_or_init(|| {
+                roots
+                    .iter()
+                    .find(|&&j| strip_host_prefix(&mounts[i].host, &mounts[j].host).is_some())
+                    == Some(&i)
+            })
+    {
+        return Cow::Borrowed(guest);
+    }
+    drop(mounts);
+    Cow::Owned(mapped_attr_key(guest))
+}
+
+fn mapped_attr_key(guest: &str) -> String {
     let (host, _) = lookup(guest);
     let v = vfs();
     let mounts = v.mounts.read();
-    // Prefer the shortest host root, then the shortest guest alias.
-    // Stable ordering keeps the original table's tie break.
-    let roots = mounts.0.attr_roots.get_or_init(|| {
-        let mut roots: Vec<_> = (0..mounts.len()).filter(|&i| !mounts[i].own).collect();
-        roots.sort_by_key(|&i| {
-            let m = &mounts[i];
-            (m.host.as_os_str().len(), m.guest.len())
-        });
-        roots
-    });
+    let roots = mounts.attr_roots();
     let area = roots.iter().find_map(|&i| {
         let m = &mounts[i];
         Some((m, strip_host_prefix(&host, &m.host)?))

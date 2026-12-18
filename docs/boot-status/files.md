@@ -65,6 +65,14 @@ alone accounts for only a fraction of a millisecond across five clients.
 
 ### Directory search
 
+Each mount table remembers which path map entries already give the
+canonical guest name for ownership checks. Bind aliases and private
+mounts still resolve through the host path. A mount change invalidates
+the decision. The owner and mode still follow the current inode and
+metadata generation. In 12 alternating release comparisons, 10,000 key
+lookups across five DATA paths including a user alias took a median
+0.75 ms versus 2.98 ms with full resolution.
+
 A path walk uses the directory type it just checked when either
 `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH` permits traversal regardless of
 owner and mode. Other callers still check guest permissions. Mount tables

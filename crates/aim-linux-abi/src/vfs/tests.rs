@@ -1201,6 +1201,29 @@ fn own_mounts_shadow_the_map_until_unmounted() {
 }
 
 #[test]
+fn attribute_keys_follow_aliases_and_overmounts() {
+    let (_view, dir) = test_view();
+    let guest = "/data/data/p";
+    assert!(matches!(attr_key(guest), Cow::Borrowed(_)));
+    for path in [
+        "/data",
+        guest,
+        "/data/user/0/p",
+        "/data_mirror/data_ce/null/0/p",
+        "/data_mirror/data_de/null/p",
+        "/dev/urandom",
+    ] {
+        assert_eq!(attr_key(path), mapped_attr_key(path), "{path}");
+    }
+    let tmp = dir.join("attr-cover");
+    std::fs::create_dir_all(&tmp).unwrap();
+    add_mount("/data/data", tmp.clone(), Area::Writable, "tmpfs", "tmpfs").unwrap();
+    assert_eq!(attr_key(guest), format!("{}/p", tmp.display()));
+    assert!(remove_mount("/data/data").unwrap());
+    assert_eq!(attr_key(guest), guest);
+}
+
+#[test]
 fn a_mount_hides_the_older_ones_below_it() {
     let (_view, dir) = test_view();
     let (data, tmp) = (dir.join("data"), dir.join("hide"));
