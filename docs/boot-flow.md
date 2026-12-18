@@ -215,6 +215,7 @@ from the calling thread. These paths recur across services.
 | Ashmem ioctl | [ashmem::ioctl](../crates/aim-linux-abi/src/sys/ashmem.rs) → pin using the mapping from [Region::from_stat and Region::access](../crates/aim-ashmem/src/lib.rs) | Request code, region size and pin range |
 | File access | [Filesystem dispatch](../crates/aim-linux-abi/src/sys/fs.rs) → [open_mount](../crates/aim-linux-abi/src/vfs.rs) for ordinary opens → FUSE, kernel filesystem or host file | Descriptor kind, bytes, host I/O and CPU |
 | Private executable mmap requiring a copy | [mmap_kernel → populate](../crates/aim-linux-abi/src/sys/mem.rs) → [VerifiedSource::fill_mapping](../crates/aim-linux-abi/src/sys/verified_source.rs) → rewrite → final protections | File range, anonymous tail and process footprint |
+| POSIX record locks | [Client::lock](../crates/aim-linux-abi/src/sys/posix_locks.rs) → [controller](../crates/aim-storage/src/posix_broker.rs) → [holder](../crates/aim-storage/src/posix_control.rs) → Darwin fcntl | Command, lock type, owner and cancellation |
 | Looper wait | [epoll_pwait](../crates/aim-linux-abi/src/sys/epoll.rs) → host kevent → event read → callback | Ready descriptor and producer timestamp |
 | ART synchronization | [membarrier](../crates/aim-linux-abi/src/sys/mem.rs) → peer synchronization | Barrier mode and running versus parked peers |
 

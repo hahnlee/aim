@@ -87,6 +87,9 @@ median CPU seconds of surviving guest-init, linux-run and aim-logd processes
 were 5.570 / 5.720 / **5.135** fresh and 4.215 / 4.910 / **4.055** on
 restart. These exclude exited processes. All builds used the same GPU daemon.
 
+POSIX lock holders handle [nonblocking requests](boot-status/performance.md#record-locks)
+on their receive thread. Conflicting blocking locks retain cancellable workers.
+
 Process record lookups use the PID index. Guest [memory reports](boot-status/files.md#memory-reports)
 exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.

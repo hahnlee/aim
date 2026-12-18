@@ -146,6 +146,19 @@ Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
 125 ms, then 253 vs 248 ms in the following 900 ms. Boot time showed
 no clear improvement. The median paired difference was +5 ms.
 
+## Record locks
+
+The client reuses the fstat result for both file size and inode identity.
+Unlock does not need a blocking wait. The native holder runs GETLK and
+SETLK inline. SETLKW acquisitions still run separately so that the holder
+can process unlocks and cancellation while waiting for another owner.
+
+Across 12 alternating pairs of arm64 guest processes, median elapsed time
+for 2,000 cycles of SETLK read lock, GETLK write query and SETLK unlock
+fell from 207.44 to 130.97 ms. Calling thread CPU fell from 40.24 to
+24.88 ms. Each guest used one descriptor and reported the median of
+three batches. Both measures improved in all pairs.
+
 ## File mappings
 
 Private mappings replace the old file record under one lock and take
