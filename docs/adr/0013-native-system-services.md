@@ -185,7 +185,7 @@ The migration's state and conformance results are in
   wrongly), recorded as a `replace` in `image/overlay.toml`. The jar's
   oat files name its entries by CRC; the `oat` node compiles them for the
   edited jar, as it compiles the image's other oat files with code (ADR
-  0012, decision 4), with the original's `speed-profile` and its profile
+  0012, decision 4), with `speed` and the original profile
   converted to the edited jar's checksums. Without them system_server
   verified services.jar at run time and a cold Settings start after boot
   timed out. It is the

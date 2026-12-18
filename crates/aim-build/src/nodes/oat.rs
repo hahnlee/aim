@@ -6,14 +6,14 @@
 //! checksums, so ART rejects the code of every original odex whose
 //! compiler filter depends on it (all but `verify`), and system_server and
 //! a few apps would run their code interpreted. Each of those is compiled
-//! again the way the original was, as its header records: its compiler
-//! filter, class loader context and boot class path, its profile
+//! again using the original header for its class loader context,
+//! boot class path and default filter. Keep its profile
 //! (`<jar>.prof` for `speed-profile`) and its app image where the original
 //! ships one. `verify` oat files stay: their vdex is still used.
 //!
-//! services.jar is the `system-server` node's edited jar; its profile names
-//! the original's dex checksums, so it goes through profman's text form to
-//! name the edited one's.
+//! Compile the edited services.jar with speed. Its profile still guides
+//! layout. Round-trip it through profman's text form to replace the
+//! original dex checksums with those of the edited jar.
 //!
 //! The device's own jar (the `device-services` node) follows services.jar
 //! on the system server class path, before the APEXes' jars, so it is
@@ -76,7 +76,7 @@ pub fn node() -> Node {
         inputs: Vec::new(),
         outputs: vec![out()],
         tools: Vec::new(),
-        recipe: 4,
+        recipe: 5,
         action: Action::Oat,
         boot: true,
     }
@@ -97,6 +97,16 @@ struct Job {
 }
 
 impl Job {
+    // Keep the input filter for profile conversion, even when compiling
+    // all methods of the system server jar.
+    fn compiler_filter(&self) -> &str {
+        if self.dex == SERVICES {
+            "speed"
+        } else {
+            &self.filter
+        }
+    }
+
     fn stem(&self) -> &str {
         let name = self.odex.rsplit('/').next().unwrap();
         name.strip_suffix(".odex").unwrap()
@@ -259,9 +269,9 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
             match (image.join(&guest[1..]).is_file(), produced.is_file()) {
                 (true, true) => write!(
                     entries,
-                    "\n[[replace]]\npath = \"{guest}\"\nsource = \"{}\"\nreason = \"compiled again ({}, as the original) for the ART exception's runtime and boot image, whose checksums the original's code names\"\n",
+                    "\n[[replace]]\npath = \"{guest}\"\nsource = \"{}\"\nreason = \"compiled again ({}) for the ART exception's runtime and boot image, whose checksums the original's code names\"\n",
                     relative(&out.join("root").join(&guest[1..])),
-                    job.filter
+                    job.compiler_filter()
                 )
                 .unwrap(),
                 (true, false) => return Err(format!("dex2oat wrote no {guest}")),
@@ -269,7 +279,7 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
                     entries,
                     "\n[[add]]\npath = \"{guest}\"\nsource = \"{}\"\nreason = \"the device's own code compiled ({})\"\n",
                     relative(&out.join("root").join(&guest[1..])),
-                    job.filter
+                    job.compiler_filter()
                 )
                 .unwrap(),
                 (false, _) => {}
@@ -312,7 +322,7 @@ fn compile(
     let mut args = vec![
         format!("--dex-file={}", job.dex),
         format!("--dex-location={}", job.dex),
-        format!("--compiler-filter={}", job.filter),
+        format!("--compiler-filter={}", job.compiler_filter()),
         format!("--class-loader-context={}", job.context),
         "--runtime-arg".into(),
         format!("-Xbootclasspath:{}", job.bcp),

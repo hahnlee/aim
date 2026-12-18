@@ -134,6 +134,19 @@ pairs of stopped clones reduced median preload from 270 to 240 ms
 (faster in all six) and boot completion from 2.618 to 2.577 s (four
 faster). The full boot delta includes variation outside preload.
 
+### Boot image compilation
+
+Six alternating pairs per comparison used the same host binaries and
+separately warmed clones of one disposable DATA image (2026-12-18).
+With `speed` on both the primary boot image and services.jar, boot fell
+from 1.638 to 1.603 s against `speed-profile` (five wins, median paired
+gain 30 ms). Zygote preload fell from 186 to 173 ms and package manager
+startup from 153 to 131 ms. Guest-init CPU through 3.45 s rose from
+1.627 to 1.669 s, excluding children. The derived shadow grew from
+296 to 534 MiB. Compiling only services.jar gave 1.626 vs 1.629 s for
+the original filters. Compiling only the primary image gave 1.622 vs
+1.607 s for both.
+
 ### From package readiness to ActivityManager readiness
 
 On d5b6098f6 the SystemServer main thread spent 88–90 ms of CPU in

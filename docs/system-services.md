@@ -136,7 +136,7 @@ this classification.
    dex checksums and the jar's CRC are recomputed and nothing else changes
    (`aim_android_image::system_server`, the `system-server` node, ADR 0013
    "Steps"). The `oat` node compiles the jar's `services.{odex,vdex,art}`
-   again with the rebuilt dex2oat64 (`speed-profile` as the original, its
+   again with the rebuilt dex2oat64 (`speed` with the original
    profile converted to the edited jar, against the regenerated boot
    image): the image's name the jar's entries by CRC, and without matching
    ones system_server verifies all of services.jar at run time (ANRs, and

@@ -56,7 +56,7 @@ keeps exiting and init restarts it every 5 s.
 | system_aconfigd_mainline_init | exit 1 | "aconfigd_mainline is enabled, skipping mainline init" |
 | derive_sdk, derive_classpath, art_boot, logd-reinit, update_verifier | exit 0 | |
 | usbd | exit 0 | no USB HAL |
-| odsign | exits 0 | its keystore key initializes (#200); odrefresh accepts the shipped system preopts after correcting the product's GC property, creates cache metadata on fresh data without dex2oat, and finds it valid on later boots; verification succeeds (#2418, #2432) |
+| odsign | stopped after verification (SIGKILL) | its keystore key initializes (#200); odrefresh accepts the shipped system preopts after correcting the product's GC property, creates cache metadata on fresh data without dex2oat, and finds it valid on later boots; verification succeeds (#2418, #2432) |
 | misctrl | exit 1 | no `/misc` partition |
 | exec `recovery-refresh` | exit 254 | no pstore |
 | exec `chattr +F /data/media` | exit 1 | `FS_IOC_SETFLAGS` with casefold is EOPNOTSUPP: `/data` has no casefold |

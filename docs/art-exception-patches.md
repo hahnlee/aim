@@ -400,11 +400,14 @@ cargo aim build boot-image
 ```
 
 - **Primary boot image:** the boot class path recorded in the original
-  `boot.oat` (14 jars: the ART module's, the framework's and core-icu4j), as
-  odrefresh compiles it: multi-image, `speed-profile` with both boot image
+  `boot.oat` (14 jars including the ART module, framework and core-icu4j).
+  Use multi-image compilation with `speed`, retaining both boot image
   profiles (`/apex/com.android.art/etc/boot-image.prof`,
   `/system/etc/boot-image.prof`), both `dirty-image-objects` lists,
   `/system/etc/preloaded-classes`, `--base=0x70000000`, lz4 images.
+  The build limits dex2oat to `-Xmx768m` so its double-sized region space
+  fits alongside the expanded primary image when compiling extensions
+  ([#3284](https://github.com/hahnlee/aim/issues/3284)).
 - **Mainline extension:** every `boot-<jar>.art` the original ships beyond
   the primary (here `framework-adservices`), with the jars its original oat
   file holds (here all 31 mainline BCP jars, one image), `verify` without a
@@ -438,7 +441,8 @@ accepted and there was no code. The 29 with code (`speed`, `speed-profile`)
 are compiled again by the `oat` node, as each original's header records
 (compiler filter, class loader context without its checksums, boot class
 path, `<jar>.prof`, app image), against the regenerated boot image. services.jar
-is the `system-server` node's edited jar; profman turns its profile into text
+uses `speed` even though its original records `speed-profile`.
+For this `system-server` output, profman turns the original profile into text
 and back against the edited jar. The node writes `target/aim/oat/overlay.toml`,
 which `image/overlay.toml` includes; the image's dexoptanalyzer then answers
 "no dexopt needed" for them (the originals: "dex2oat for filter"). The

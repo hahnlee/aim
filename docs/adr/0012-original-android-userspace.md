@@ -74,13 +74,16 @@ programs, and implement only what lies below it.
      `__PAGEZERO`), but ART stores managed references as absolute 32-bit
      addresses. `libart` (with its compiler and dex2oat) is therefore built
      from AOSP source with the base-relative compressed-reference patches, as
-     Android ELF. The boot image is regenerated with it. The patch series, its
+     Android ELF. The regenerated primary boot image uses `speed` to compile
+     more framework code ahead of time, keeping the original profiles for
+     image layout. Mainline extensions retain `verify`. The patch series, its
      build and the boot image plan are in `docs/art-exception-patches.md`.
      An oat file with code is valid only for the boot image and runtime it
      was compiled against, so ART rejects the code of the image's other
      compiled oat files too (29 of 168: the system_server class path,
      `org.apache.http.legacy` and six `speed` apps); the `oat` node
-     compiles those again as each original's header records, into an
+     uses each original header except for the services.jar filter
+     (`speed` for full AOT coverage). It writes an
      overlay manifest `image/overlay.toml` includes. The `verify` ones stay:
      their vdex is used as it is. The runtime still differs from the
      original's in one respect: without userfaultfd it uses the copying

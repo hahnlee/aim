@@ -891,8 +891,8 @@ reason = "the ART exception: compiles for the replaced libart's reference encodi
 # rebuilt dex2oat64 on the syscall layer. The original's code and image data
 # hold absolute 32-bit references and the original runtime's Thread layout,
 # so none of its files works with the ART exception. Same boot class path,
-# profiles, compiler filters and base address as the original; the
-# arm64/*.vdex symlinks stay and resolve to the replaced vdex files.
+# profiles and base address. The primary uses speed for wider AOT coverage.
+# Extensions retain verify. The arm64/*.vdex links resolve to the new files.
 
 [[replace]]
 path = "/system/framework/arm64/boot-apache-xml.art"
@@ -1147,8 +1147,8 @@ reason = "lmkd kills by PSI and memcg pressure, which Darwin does not report; th
 # The image's oat files with compiled code (speed and speed-profile: the
 # system_server class path, org.apache.http.legacy and a few apps), compiled
 # again by the `oat` node of `cargo aim` for the ART exception's runtime and
-# regenerated boot image, as each original's header records (filter, class
-# loader context, profile, app image). ART rejects the originals' code.
+# regenerated boot image. Keep the original profiles and class loader
+# contexts. Compile services.jar with speed and retain other filters.
 
 [[include]]
 source = "target/aim/oat/overlay.toml"
