@@ -71,7 +71,11 @@ APFS clone of the same stopped contents raised median mount time from
 cloning remains useful for fixed-input comparisons.
 
 [boot-trace.py](../../tools/boot-trace.py) reports the DATA worker's
-duration and init's recorded wait separately. In six repeat boots of
+duration and init's recorded wait separately. For normal split attachments
+it also reports template selection (including SKU discovery), preparation
+(locking, cloning if needed and stale attachment cleanup), diskutil device
+attachment and APFS mounting with validation. Combined recovery commands,
+resizes and older traces retain the total and wait only. In six repeat boots of
 a9a324f11 on clones of one stopped image, the medians were 277 and
 18 ms. Zygote started at 773 ms and boot completed at 2.051 s.
 Directory and fscrypt setup and verity startup follow the wait.

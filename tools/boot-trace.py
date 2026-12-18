@@ -188,7 +188,11 @@ def data_summary(trace, before):
                      and e.start <= attach.end <= e.end <= before), None)
         blocked = (f"init waited {(wait.end - wait.start) / 1000:.1f} ms"
                    if wait else "no recorded init wait")
-        return f"DATA attach {(attach.end - attach.start) / 1000:.1f} ms, {blocked}"
+        phases = [f"{e.what} {(e.end - e.start) / 1000:.1f} ms"
+                  for e in trace.lanes.get("data-phases", [])
+                  if attach.start <= e.start <= e.end <= attach.end]
+        detail = " (" + ", ".join(phases) + ")" if phases else ""
+        return f"DATA attach {(attach.end - attach.start) / 1000:.1f} ms, {blocked}{detail}"
 
 
 def print_path(trace, target, to):

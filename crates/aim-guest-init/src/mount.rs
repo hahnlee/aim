@@ -74,7 +74,8 @@ impl DataMount {
                                 let sku = sku();
                                 data::template(&userdata, identity.as_deref(), sku.as_deref())
                             });
-                        let image = DataImage::attach(&dir, template.as_deref())?;
+                        let selected = Instant::now();
+                        let (image, timing) = DataImage::attach_timed(&dir, template.as_deref())?;
                         let finished = Instant::now();
                         boot_trace::between(
                             "data-attach",
@@ -83,6 +84,16 @@ impl DataMount {
                             started,
                             finished,
                         );
+                        if let Some(t) = timing {
+                            for (phase, start, end) in [
+                                ("template", started, selected),
+                                ("prepare", selected, t.start),
+                                ("diskutil", t.start, t.attached),
+                                ("mount", t.attached, t.mounted),
+                            ] {
+                                boot_trace::between("data-phases", phase, "", start, end);
+                            }
+                        }
                         Ok((image, finished))
                     })
                     .map_err(|e| format!("data image: {e}"))
