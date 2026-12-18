@@ -63,7 +63,9 @@ no longer creates a scratch directory for descriptor state.
 
 Boot-scoped shared memory holds credentials, process pages, mount
 journals, socket identities, fscrypt key membership and eBPF objects
-and attachments. Android still sees bpffs pin inodes. Ashmem and dma-buf
+and attachments. Android still sees bpffs pin inodes. Each open
+[BPF description](boot-status/performance.md#bpf-map-access) keeps its
+access mode and reuses the first validated map. Ashmem and dma-buf
 descriptors use anonymous shared memory with private metadata outside
 the guest mapping range. DATA retains encryption policy and volume secrets.
 

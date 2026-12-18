@@ -2,6 +2,42 @@
 
 [Boot status](../boot-status.md)
 
+## BPF map access
+
+An open description retains the object ID, access mode and first validated
+map. Dup shares it. Descriptor import recovers identity and access from
+the inherited handle. The fork receipt stores no map pointer. Updates
+still check the shared freeze bit and operations still lock the map.
+
+Across 16 alternating pairs against 2f45bb5fd, the median cost per array
+lookup over 20,000 calls fell from 1,438 to 86 ns on the creation fd
+and from 15,635 to 86 ns on a reopened pin. All pairs improved. In 64
+serial boots, guest-init medians were 1.877 vs 1.856 s with empty DATA
+and 1.500 vs 1.501 s on restart. SystemServer retired fewer instructions
+at completion in 25 of 32 pairs. Median init waits for bpf.progs_loaded
+were only 4–5 µs on both builds.
+
+With both archive changes included, 12 alternating pairs of clones of
+one stopped DATA volume against 6c7459cb4 gave guest-init medians of
+1.505 and 1.507 s. Median paired SystemServer CPU changes were −47 ms
+one second after completion and −239 ms at 60 s. At 60 s the live tree
+used 22 MiB less summed footprint and 0.38 s less CPU by median paired
+difference. Including exited children changed the CPU delta to +0.53 s.
+At 10 s it was +1.07 s. These runs do not demonstrate a consistent
+whole-boot or total CPU reduction.
+
+In a separate 14-pair comparison of BPF changes alone against 2f45bb5fd,
+median paired total CPU changes were +69 ms at boot completion, −219 ms
+at one second, −347 ms at three seconds and +350 ms at ten seconds.
+At ten seconds SystemServer used 201 ms less CPU and 2.87 MiB less
+footprint, while the tree used 28 MiB more. The process mix at completion
+varied even on clones. These are snapshots of overlapping startup work.
+
+Reversing the starting order in 12 more clone pairs, total CPU fell by
+38 ms at completion and 345 ms one second later by median paired
+difference. SystemServer instruction counts at completion fell in all
+12 pairs. The lower CPU cost at one second reproduced in both orders.
+
 ## APK member index
 
 Native library lookup checks the final 22 bytes before searching the ZIP

@@ -429,7 +429,7 @@ fn changes(
     {
         e.observe(fd);
     }
-    if matches!(kind, Some(Kind::Bpf)) {
+    if matches!(kind, Some(Kind::Bpf(_))) {
         return Vec::new();
     }
     let mut v = Vec::new();
@@ -745,7 +745,7 @@ fn cleared_edges(include: impl Fn(i32) -> bool) -> Result<ClearedEdges, i32> {
                 || i.disabled
                 || !i.current(fd)
                 || !fdtab::visible(fd)
-                || matches!(fdtab::get(fd), Some(Kind::Signal(_) | Kind::Bpf))
+                || matches!(fdtab::get(fd), Some(Kind::Signal(_) | Kind::Bpf(_)))
             {
                 continue;
             }
@@ -940,10 +940,10 @@ fn control(epfd: i32, op: u64, fd: i32, ev: impl FnOnce() -> Result<[u64; 2], i3
     }
     let kind = fdtab::get(fd);
     // Only map descriptors implement bpf_map_poll.
-    let map = matches!(kind, Some(Kind::Bpf)) && super::bpf::poll(fd).is_some();
+    let map = matches!(kind, Some(Kind::Bpf(_))) && super::bpf::poll(fd).is_some();
     if matches!(kind.as_ref(), Some(super::fdtab::Kind::ProcMem(_)))
         || super::control::shared(kind.as_ref())
-        || !map && matches!(kind, Some(Kind::Bpf))
+        || !map && matches!(kind, Some(Kind::Bpf(_)))
         || !map && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
     {
         return -(EPERM as i64);
@@ -1255,7 +1255,7 @@ fn polled_maps(ep: &Epoll) -> Vec<(i32, u32)> {
     interests
         .into_iter()
         .filter_map(|(fd, i)| {
-            if !matches!(fdtab::get(fd), Some(Kind::Bpf)) {
+            if !matches!(fdtab::get(fd), Some(Kind::Bpf(_))) {
                 return None;
             }
             let events = super::bpf::poll(fd)? & (i.events | EPOLLERR | EPOLLHUP);

@@ -293,10 +293,10 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
             }
             Some(vec![(PAGE, PAGE)])
         }
-        Some(super::fdtab::Kind::Bpf) if a[1] == 0 || a[5] & (PAGE - 1) != 0 => {
+        Some(super::fdtab::Kind::Bpf(_)) if a[1] == 0 || a[5] & (PAGE - 1) != 0 => {
             return -(EINVAL as i64);
         }
-        Some(super::fdtab::Kind::Bpf) => match super::bpf::mmap_pieces(
+        Some(super::fdtab::Kind::Bpf(_)) => match super::bpf::mmap_pieces(
             held.descriptor().as_raw_fd(),
             a[5],
             page_up(a[1]),
