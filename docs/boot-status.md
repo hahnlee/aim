@@ -7,8 +7,8 @@ recorded [separately](boot-status/app-startup.md).
 
 ## Latest check · 2026-12-18
 
-Six alternating pairs of serial restarts used separate disposable DATA
-clones after warm-up. The original SystemServer set `sys.boot_completed=1`
+At ce3c2f03a, six alternating pairs of serial restarts used separate
+disposable DATA clones after warm-up. The original SystemServer set `sys.boot_completed=1`
 at a median **1.589 s** from guest-init (1.581–1.654 s), versus
 1.600 s before reusing canonical mount paths for permission lookups.
 Only three pairs improved. Zygote started at 497 ms. Guest-init CPU
@@ -21,6 +21,9 @@ BPF and odsign verification passed. ActivityManager sometimes dropped
 the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
+The subsequent [regular file open change](boot-status/files.md#file-opens)
+reduced CPU in isolated tests. Its boot comparison stopped after three
+complete pairs, so the median above remains the last full measurement.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).

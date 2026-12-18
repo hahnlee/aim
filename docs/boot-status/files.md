@@ -25,12 +25,16 @@ Across processes, `openat` used 910–932 ms for about 16,270 calls.
 160–163 ms. These totals include timer overhead and overlapping work.
 Successful opens under /system and /apex together accounted for 323–328 ms.
 
-On writable mounts the pre-open translation lookup now uses the raw
-host stat from the permission check. Guest ownership and mode apply to a
-copy. The opened descriptor still gets its own stat. In 16 alternating
-pairs against b98860fed, median guest process CPU for 1,000 read-only
-open/close cycles on a 512-byte DATA file fell from 13.44 to 12.86 ms,
-lower in 14 pairs. Each guest ran a warm-up and five measured batches.
+A regular open on a writable mount can reuse the final path lookup
+when the host parent matches the searched directory and its creation
+counter stays quiet through open. Ownership checks and translation
+share the raw stat. The descriptor has its own stat for verity. A change
+in device, inode or ctime triggers a permission check on that descriptor.
+With the original bionic, 300 read-only open/close pairs across 300
+mode-0444 files on a writable mount took 3.405 vs 3.235 ms of median
+process CPU as uid 10111 and 3.059 vs 2.886 ms as root against ce3c2f03a.
+The new build used less CPU in 15 and 16 of 16 alternating trials,
+respectively. Each process ran one warm-up and five measured batches.
 
 On the read-only image, regular-file admission and the translation check
 reuse the path walk's original host stat. In 12 alternating pairs of standalone guests, median process

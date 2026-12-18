@@ -3278,6 +3278,18 @@ pub(crate) fn resolve_for_stat(
     follow_last: bool,
     check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<(Resolved, Option<libc::stat>), Errno> {
+    resolve_for_open(dirfd, path, follow_last, check, &mut |_| {})
+}
+
+/// Sample the searched directory before the final writable inode lookup.
+/// A link may restart the walk, so only the last sample can be used.
+pub(crate) fn resolve_for_open(
+    dirfd: i32,
+    path: &[u8],
+    follow_last: bool,
+    check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
+    before: &mut dyn FnMut(Option<&libc::stat>),
+) -> Result<(Resolved, Option<libc::stat>), Errno> {
     let mut stat = None;
     let resolved = resolve_inner(
         dirfd,
@@ -3285,7 +3297,7 @@ pub(crate) fn resolve_for_stat(
         follow_last,
         true,
         false,
-        Some(&mut stat),
+        Some((&mut stat, before)),
         check,
     )?;
     Ok((resolved, stat))
@@ -3449,7 +3461,7 @@ fn resolve_inner(
     follow_last: bool,
     relative_base: bool,
     new: bool,
-    last: Option<&mut Option<libc::stat>>,
+    mut last: Option<(&mut Option<libc::stat>, &mut dyn FnMut(Option<&libc::stat>))>,
     mut check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<Resolved, Errno> {
     refresh_fuse_mounts()?;
@@ -3552,11 +3564,17 @@ fn resolve_inner(
         }
         fuse_walk = None;
         let area = lookup_into(done.host_path(), &mut host);
+        if is_last
+            && area == Area::Writable
+            && let Some((_, before)) = &mut last
+        {
+            before(directory.as_ref());
+        }
         let (target, stat) = link_target(&host, area);
         let Some(mut target) = target else {
             if is_last {
                 if area == Area::Writable
-                    && let Some(out) = last
+                    && let Some((out, _)) = last
                 {
                     *out = stat;
                 }

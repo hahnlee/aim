@@ -229,10 +229,15 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     let search = |directory: &str, known: Option<&libc::stat>| {
         attrs::search(directory, id, attrs::FS, known)
     };
+    let mut sampled = None;
     let r = if flags & O_CREAT != 0 {
         vfs::resolve_checked_new(dirfd, path, follow, search).map(|r| (r, None))
     } else {
-        vfs::resolve_for_stat(dirfd, path, follow, search)
+        vfs::resolve_for_open(dirfd, path, follow, search, &mut |directory| {
+            sampled = directory
+                .filter(|_| flags & (O_TRUNC | O_PATH) == 0 && attrs::recording())
+                .and_then(|dir| Some((dir.st_dev, dir.st_ino, attrs::Quiet::of(dir)?)));
+        })
     };
     let (r, walked) = match r {
         Ok(r) => r,
@@ -404,14 +409,24 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                 Ok(parent)
             }
         });
-        // Sample the directory before the target so the same lstat can
-        // classify the file and supply its mode inside the quiet interval.
-        let quiet = if parent.is_ok() && flags & (O_CREAT | O_TRUNC) == 0 {
-            attrs::Quiet::of(&stat)
+        // A bind mount may change the host parent at the last component.
+        // Reuse the walk only if the same directory stayed quiet through
+        // the lookup. Check again after opening before publishing the fd.
+        let (quiet, target) = if parent.is_ok()
+            && let Some((dev, ino, quiet)) = sampled
+            && (dev, ino) == (stat.st_dev, stat.st_ino)
+            && walked.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)
+            && quiet.kept()
+        {
+            (Some(quiet), walked)
         } else {
-            None
+            let quiet = if parent.is_ok() && flags & (O_CREAT | O_TRUNC) == 0 {
+                attrs::Quiet::of(&stat)
+            } else {
+                None
+            };
+            (quiet, attrs::host_stat(attrs_host(&r)).ok())
         };
-        let target = attrs::host_stat(attrs_host(&r)).ok();
         // Do not hold a directory lock across a blocking FIFO/device open.
         if target
             .as_ref()
@@ -585,6 +600,23 @@ fn openat_host(
                     return -(error as i64);
                 }
             };
+        // Quiet covers creation, not rename or chmod. If the regular
+        // file changed since the walk, check the actual open description.
+        if let Some(old) = permission_stat
+            && old.st_mode & libc::S_IFMT == libc::S_IFREG
+            && (old.st_dev, old.st_ino, old.st_ctime, old.st_ctime_nsec)
+                != (
+                    opened.st_dev,
+                    opened.st_ino,
+                    opened.st_ctime,
+                    opened.st_ctime_nsec,
+                )
+            && let Err(error) = check_open(attrs::Host::Fd(fd), &r.guest, flags, id, opened)
+        {
+            // SAFETY: the descriptor is still unpublished.
+            unsafe { libc::close(fd) };
+            return -(error as i64);
+        }
         if flags & O_TRUNC != 0 {
             let writable_anchor = if flags & O_ACCMODE == 0 {
                 match aim_storage::private_fd::PrivateFile::allocate(|| {
@@ -703,6 +735,16 @@ fn open_permissions(
         Some(stat) => *stat,
         None => attrs::host_stat(attrs_host(r))?,
     };
+    check_open(attrs_host(r), &r.guest, flags, id, stat)
+}
+
+fn check_open(
+    host: attrs::Host<'_>,
+    path: &str,
+    flags: u64,
+    id: &super::cred::Identity,
+    stat: libc::stat,
+) -> Result<libc::stat, errno::Errno> {
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Err(errno::EEXIST);
     }
@@ -731,7 +773,7 @@ fn open_permissions(
         return Ok(stat);
     }
     let mut guest = stat;
-    attrs::apply(attrs_host(r), || r.guest.clone(), &mut guest);
+    attrs::apply(host, || path.to_owned(), &mut guest);
     if attrs::permits(&guest, want, id, attrs::FS) {
         Ok(stat)
     } else {
