@@ -2,26 +2,6 @@
 
 [Boot status](../boot-status.md)
 
-## Executable mapping identity
-
-Private executable mappings without write permission reuse mmap's fstat
-before ashmem or DMA metadata changes the visible inode. Writable copies
-still check the file after population. Against 2e3fc8037, median thread
-CPU for 1,000 private RX map, header read and unmap cycles on the first
-page of system/lib64/libc++.so fell from 3.888 to 3.681 ms across 24
-alternating pairs (23 improved).
-
-With the public exec_source signature preserved, four additional pairs
-gave 1.744 vs 1.765 s on empty DATA (two improved) and 1.429 vs 1.411 s
-on restart (four improved). Completion footprint was higher in all eight
-pairs by a median 10 MiB on empty DATA and 13 MiB on restart.
-
-The initial implementation gave mixed results over 32 serial boots.
-On 16 additional boots from clones of one DATA image, child CPU at 60 s
-clustered around 4–5 s or 32–37 s with both binaries. The higher group
-included six control runs and three candidate runs. This imbalance
-precludes attributing the aggregate CPU or footprint difference to mmap.
-
 ## Translation index fields
 
 Entry lookup borrows the digest and summary while the mapped index or

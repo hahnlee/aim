@@ -391,12 +391,7 @@ fn archive_sites(fd: i32, st: &FileStat, off: u64) -> Option<Arc<Sites>> {
 
 /// How an executable private mapping of `fd` at file offset `off` is made.
 pub fn exec_source(fd: i32, off: u64) -> ExecSource {
-    exec_source_known(fd, off, None)
-}
-
-/// A supplied identity must describe the pinned host file behind the mapping.
-pub(crate) fn exec_source_known(fd: i32, off: u64, known: Option<FileStat>) -> ExecSource {
-    let Some(st) = known.or_else(|| FileStat::of_fd(fd).ok().map(|(st, _)| st)) else {
+    let Ok((st, _)) = FileStat::of_fd(fd) else {
         return ExecSource::LoadTime(None);
     };
     match state(&st) {

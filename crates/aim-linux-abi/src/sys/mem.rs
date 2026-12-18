@@ -549,17 +549,11 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     }
     // The pinned backing file is the same for both device checks and
     // the private mapping decision. Query it once per mmap.
-    let mut exec_stat = None;
     let file = if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
         let mut st = match super::attrs::host_stat(super::attrs::Host::Fd(fd)) {
             Ok(st) => st,
             Err(error) => return -(error as i64),
         };
-        // Translation keys use the backing inode before device metadata
-        // replaces it. Writable copies recheck after population.
-        if prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC {
-            exec_stat = Some(crate::cache::FileStat::from_libc(&st));
-        }
         if let Err(e) = super::ashmem::describe(fd, &mut st) {
             return e;
         }
@@ -651,7 +645,7 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
         }
     } else if kind == MAP_PRIVATE {
         let source = if !anon && exec && !writable {
-            Some(xrt::exec_source_known(fd, off, exec_stat))
+            Some(xrt::exec_source(fd, off))
         } else {
             None
         };
