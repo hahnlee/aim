@@ -304,13 +304,19 @@ impl<S> Ioctl<S> {
 
 impl Ioctl {
     pub fn encode(&self) -> Vec<u8> {
-        self.encode_reserved(self.reserved.iter().copied())
+        self.encode_into(Vec::new(), self.reserved.iter().copied())
     }
 
-    pub(crate) fn encode_reserved(&self, reserved: impl ExactSizeIterator<Item = u32>) -> Vec<u8> {
+    pub(crate) fn encode_into(
+        &self,
+        mut data: Vec<u8>,
+        reserved: impl ExactSizeIterator<Item = u32>,
+    ) -> Vec<u8> {
         let segments: usize = self.segments.iter().map(|(_, b)| 12 + b.len()).sum();
         let fds = 8 * self.fds.len() + 4 * reserved.len();
-        let mut w = Writer::with_capacity(28 + self.arg.len() + segments + fds);
+        data.clear();
+        data.reserve(28 + self.arg.len() + segments + fds);
+        let mut w = Writer(data);
         w.u32(IOCTL_VERSION).u32(self.cmd).bytes(&self.arg);
         w.u32(self.segments.len() as u32);
         for (addr, bytes) in &self.segments {
@@ -495,6 +501,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Ioctl::decode(&io.encode()).unwrap(), io);
+        let previous = vec![0xff; 512];
+        let storage = previous.as_ptr();
+        let encoded = io.encode_into(previous, io.reserved.iter().copied());
+        assert_eq!(encoded.as_ptr(), storage);
+        assert_eq!(encoded, io.encode());
+        let empty = Ioctl::default();
+        assert_eq!(
+            empty.encode_into(encoded, std::iter::empty()),
+            empty.encode()
+        );
         let mut reply = IoctlReply {
             installs: vec![9],
             file_classes: vec![crate::socket_scm::CLASS],

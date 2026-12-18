@@ -91,6 +91,7 @@ const RESERVED_FD_BASE: i32 = 64;
 
 struct ThreadState {
     buf: Buffer,
+    request: Vec<u8>,
     reply: Port,
     /// Thread port by file port.
     threads: HashMap<Port, Port>,
@@ -223,6 +224,7 @@ fn with_thread<R>(f: impl FnOnce(&mut ThreadState) -> R) -> Result<R, Errno> {
             let reply = mach::new_port(false).map_err(|_| errno::ENOMEM)?;
             *t = Some(ThreadState {
                 buf: Buffer::default(),
+                request: Vec::new(),
                 reply,
                 threads: HashMap::new(),
                 reserved: Placeholders::default(),
@@ -940,19 +942,27 @@ impl BinderFile {
                     io.grow = t.reserved.fds.len() >= reserve;
                 }
                 let port = self.thread_port(t, tid)?;
+                let reserved = if reads {
+                    t.reserved.fds.as_slice()
+                } else {
+                    &[]
+                };
                 let msg = Msg {
                     id: wire::IOCTL,
                     ports,
-                    data: if reads {
-                        io.encode_reserved(t.reserved.fds.iter().map(|&fd| fd as u32))
-                    } else {
-                        io.encode()
-                    },
+                    data: io.encode_into(
+                        std::mem::take(&mut t.request),
+                        reserved.iter().map(|&fd| fd as u32),
+                    ),
                 };
                 let r = match mach::call_thread(&mut t.buf, port, t.reply, &msg) {
                     Ok(r) if r.id == wire::REPLY => r,
                     _ => return Err(EIO),
                 };
+                // Keep one inline request per thread, never a large out-of-line parcel.
+                if msg.data.capacity() <= mach::INLINE_MAX {
+                    t.request = msg.data;
+                }
                 let reply = match IoctlReply::decode_with_arg(&r.data, io.arg) {
                     Ok(reply) => reply,
                     Err(error) => {

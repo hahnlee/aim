@@ -52,13 +52,13 @@ restart. These exclude exited processes. All builds used the same GPU daemon.
 
 Process record lookups use the PID index. Guest [memory reports](boot-status/files.md#memory-reports)
 exclude the runtime's own kernel tables. Binder reads encode reserved
-descriptors directly from thread placeholders and reuse the request argument
-buffer for reply copyout. Against abb6672bd, 24 alternating pairs of
-20,000 small calls measured median p50 of 10.21 vs 10.08 µs and process
-CPU per call of 13.75 vs 13.47 µs. In 16 serial boots (four samples per
-condition), median guest-init time was 2.140 vs 2.000 s fresh and 1.673 vs
-1.583 s on restart. Timing already differed before Zygote started, so
-these boot differences cannot be attributed solely to buffer reuse.
+descriptors directly and reuse the request argument for reply copyout.
+Each calling thread now retains one request buffer up to 32 KiB.
+Against ab183a0ba, 24 alternating pairs of 20,000 small calls measured
+median p50 of 10.12 vs 10.08 µs and p90 of 12.335 vs 12.040 µs.
+In 16 serial boots (four samples per condition), median guest-init time
+was 1.980 vs 1.996 s fresh and 1.711 vs 1.604 s on restart. Variation
+before Zygote limits attribution to Binder.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.
