@@ -17,8 +17,9 @@ for permission checks. File and directory creation reuse the initial child
 stat for mode and policy inheritance, then recheck identity under the lock.
 Path operations retain separate symlink handling.
 
-When pinning a registered Binder FD, the ABI skips host type and FUSE
-marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
+Registered regular files retain their checked type across borrowed I/O.
+When pinning these files or Binder sockets, the ABI skips host type and
+FUSE marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
 calls on the same process and Binder port can share a private duplicate.
 The last caller releases it, even after a concurrent guest close.
 

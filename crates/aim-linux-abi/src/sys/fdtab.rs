@@ -981,10 +981,10 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     let mut fuse = None;
     let descriptor = aim_storage::private_fd::PrivateFd::allocate(|| {
         require_guest_visible(fd).map_err(std::io::Error::from_raw_os_error)?;
-        // A registered Binder socket already has its owner. Keep the duplicate
+        // Binder sockets and verified regular files have known types. Keep the duplicate
         // through blocking IPC, but skip host type discovery under lifecycle.
         kind = get(fd);
-        if !matches!(kind, Some(Kind::Binder(_))) {
+        if !matches!(kind, Some(Kind::Binder(_) | Kind::Regular(_))) {
             let mut stat: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(fd, &mut stat) } < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -1149,7 +1149,12 @@ pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         drop(borrow);
         return pin_guest(fd);
     }
-    let access = if cached != 0 && kind.is_none() {
+    // Regular descriptions are checked at open, import and exec restore.
+    // The borrow prevents replacement until this operation returns.
+    let access = if kind.is_some() {
+        clear_regular_access(fd);
+        None
+    } else if cached != 0 {
         Some(cached as i32 - 1)
     } else {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -1160,25 +1165,20 @@ pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
             drop(borrow);
             return pin_guest(fd);
         }
-        if kind.is_some() {
-            clear_regular_access(fd);
-            None
-        } else {
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 {
-                return Err(crate::errno::last());
-            }
-            let access = flags & libc::O_ACCMODE;
-            // Serialize cache publication with Linux owner installation.
-            let table = TABLE.read();
-            if table.contains_key(&fd) {
-                drop(table);
-                drop(borrow);
-                return pin_guest(fd);
-            }
-            REGULAR_ACCESS[fd as usize].store(access as u8 + 1, Ordering::Relaxed);
-            Some(access)
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(crate::errno::last());
         }
+        let access = flags & libc::O_ACCMODE;
+        // Serialize cache publication with Linux owner installation.
+        let table = TABLE.read();
+        if table.contains_key(&fd) {
+            drop(table);
+            drop(borrow);
+            return pin_guest(fd);
+        }
+        REGULAR_ACCESS[fd as usize].store(access as u8 + 1, Ordering::Relaxed);
+        Some(access)
     };
     Ok(Pinned {
         source: fd,
