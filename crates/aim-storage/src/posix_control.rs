@@ -360,7 +360,7 @@ fn send(
 }
 // XNU proc_info_private.h: PROC_PIDUNIQIDENTIFIERINFO(17), API struct
 // proc_uniqidentifierinfo(56), p_uniqueid at16 and p_idversion at32.
-fn process_generation(pid: i32) -> io::Result<(u64, u32)> {
+pub(crate) fn process_generation(pid: i32) -> io::Result<(u64, u32)> {
     let mut bytes = [0u8; 56];
     let size = unsafe { libc::proc_pidinfo(pid, 17, 0, bytes.as_mut_ptr().cast(), 56) };
     if size <= 0 {

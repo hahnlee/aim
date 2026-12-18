@@ -9,6 +9,8 @@ use std::{
     path::Path,
 };
 
+mod inode_lock;
+pub use inode_lock::InodeLock;
 mod table;
 use table::Directory;
 pub use table::{Creations, InodeState, MemfdLock, Notifications};

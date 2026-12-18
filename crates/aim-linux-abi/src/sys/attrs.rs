@@ -614,64 +614,6 @@ pub(super) fn host_stat(host: Host) -> Result<libc::stat, crate::errno::Errno> {
     }
 }
 
-/// The inode locks this process holds, by (device, inode): a lock byte is
-/// held by the process's one open lock file, so its threads exclude each
-/// other here.
-static LOCKED: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
-static UNLOCKED: std::sync::Condvar = std::sync::Condvar::new();
-
-/// `<runtime>/inode-locks/<device>`, made and opened once per process and
-/// device: an inode's lock is the byte at its inode number, an
-/// open-file-description lock, so another process's excludes this one's
-/// and goes with that process. A failed open (no free descriptor, say) is
-/// tried again by the next lock.
-fn inode_lock_file(
-    device: i32,
-) -> Result<std::sync::Arc<aim_storage::private_fd::PrivateFile>, crate::errno::Errno> {
-    use std::sync::Arc;
-    static FILES: Mutex<Vec<(i32, Arc<aim_storage::private_fd::PrivateFile>)>> =
-        Mutex::new(Vec::new());
-    let mut files = FILES.lock().unwrap();
-    if let Some((_, file)) = files.iter().find(|(known, _)| *known == device) {
-        return Ok(file.clone());
-    }
-    let directory = vfs::runtime_dir()
-        .ok_or(crate::errno::EIO)?
-        .join("inode-locks");
-    let file = aim_storage::private_fd::PrivateFile::allocate(|| {
-        std::fs::create_dir_all(&directory)?;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(format!("{:x}", device as u32)))
-    })
-    .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
-    let file = Arc::new(file);
-    files.push((device, file.clone()));
-    Ok(file)
-}
-
-/// Takes (F_WRLCK) or drops (F_UNLCK) the lock byte of inode `inode`.
-fn inode_lock_byte(fd: i32, inode: u64, kind: i16) -> Result<(), crate::errno::Errno> {
-    let mut range: libc::flock = unsafe { std::mem::zeroed() };
-    range.l_type = kind;
-    range.l_whence = libc::SEEK_SET as i16;
-    range.l_start = i64::try_from(inode).map_err(|_| crate::errno::from_darwin(libc::EOVERFLOW))?;
-    range.l_len = 1;
-    loop {
-        // SAFETY: fcntl with a flock on our stack.
-        if unsafe { libc::fcntl(fd, super::fs::DARWIN_F_OFD_SETLKW, &range) } == 0 {
-            return Ok(());
-        }
-        let error = crate::errno::last();
-        if error != crate::errno::EINTR {
-            return Err(error);
-        }
-    }
-}
-
 /// Serialize metadata on the actual inode across guest processes and bind aliases.
 /// Same-thread nested recording shares the already-held lock.
 pub fn with_inode_lock<T>(
@@ -716,39 +658,22 @@ fn lock_current_inode<T>(
         return action(initial);
     }
     let _own = super::fork::spawn::own_fds();
-    use std::os::fd::AsRawFd;
-    let file = inode_lock_file(key.0)?;
-    {
-        let mut locked = LOCKED.lock().unwrap();
-        while locked.contains(&key) {
-            locked = UNLOCKED.wait(locked).unwrap();
-        }
-        locked.push(key);
-    }
-    struct Held<'a>((i32, u64), &'a aim_storage::private_fd::PrivateFile, bool);
-    impl Drop for Held<'_> {
+    let _lock = inode_state()?
+        .lock(key.0, key.1)
+        .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
+    struct Held((i32, u64));
+    impl Drop for Held {
         fn drop(&mut self) {
             HELD_INODE_LOCKS.with(|held| held.borrow_mut().retain(|key| *key != self.0));
-            if self.2
-                && let Err(error) = inode_lock_byte(self.1.as_raw_fd(), self.0.1, libc::F_UNLCK)
-            {
-                crate::diag!("inode unlock: errno {error}");
-            }
-            LOCKED.lock().unwrap().retain(|key| *key != self.0);
-            UNLOCKED.notify_all();
         }
     }
-    let mut held = Held(key, &file, false);
-    inode_lock_byte(file.as_raw_fd(), key.1, libc::F_WRLCK)?;
-    held.2 = true;
     let actual = host_stat(host)?;
     if (actual.st_dev, actual.st_ino) != key {
         return Err(crate::errno::from_darwin(libc::ESTALE));
     }
     HELD_INODE_LOCKS.with(|held| held.borrow_mut().push(key));
-    let result = action(actual);
-    drop(held);
-    result
+    let _held = Held(key);
+    action(actual)
 }
 
 use aim_storage::kernfs::{Creations, InodeState};
@@ -1555,8 +1480,6 @@ mod tests {
         std::fs::remove_dir_all(root.join("data/created-once")).unwrap();
     }
 
-    /// A process's threads share its lock file, so they exclude each other
-    /// on the same inode and not on another one.
     #[test]
     fn recording_rechecks_the_inode_after_locking() {
         let (_guard, root) = crate::vfs::test_view();
@@ -1619,28 +1542,6 @@ mod tests {
         for path in paths {
             std::fs::remove_file(path.to_str().unwrap()).unwrap();
         }
-    }
-
-    #[test]
-    fn an_inode_lock_tries_its_directory_again_after_a_failure() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::attrs::tests::an_inode_lock_tries_its_directory_again_after_a_failure",
-        ) {
-            return;
-        }
-        let (_guard, root) = crate::vfs::test_view();
-        let directory = vfs::runtime_dir().unwrap().join("inode-locks");
-        let _ = std::fs::remove_dir_all(&directory);
-        // A file where the directory goes: the first lock cannot open it.
-        std::fs::write(&directory, b"").unwrap();
-        let file = root.join("inode-lock-retry");
-        std::fs::write(&file, b"").unwrap();
-        let host = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
-        let stat = host_stat(Host::Path(&host)).unwrap();
-        assert!(with_inode_lock(Host::Path(&host), &stat, || Ok(())).is_err());
-        std::fs::remove_file(&directory).unwrap();
-        assert_eq!(with_inode_lock(Host::Path(&host), &stat, || Ok(7)), Ok(7));
-        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
