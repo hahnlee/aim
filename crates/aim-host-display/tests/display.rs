@@ -1,5 +1,5 @@
 //! The display server end to end, from the host side of the module: a
-//! buffer in a file (as a memfd is on the host) is imported, presented and
+//! buffer in anonymous shared memory is imported, presented and
 //! captured back, vsync events arrive at the display's rate while enabled
 //! and stop while disabled, present fences signal on the display's vsync
 //! timeline, and a frame of layers (window mode's present) is shown once
@@ -221,8 +221,20 @@ fn presents_a_buffer_and_delivers_vsync() {
     assert!(info.vsync_period_ns > 1_000_000, "{info:?}");
     vsync_stops(&events);
 
-    // A buffer: RGBA rows of STRIDE bytes in a page-sized file.
-    let file = dir.join("buffer");
+    // Transfer the anonymous object before drawing. A snapshot at import
+    // would miss every pixel written before the acquire fence signals.
+    let name = std::ffi::CString::new(format!("/aim-display-{}", std::process::id())).unwrap();
+    let raw = unsafe {
+        libc::shm_open(
+            name.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+            0o600,
+        )
+    };
+    assert!(raw >= 0);
+    let buffer = unsafe { OwnedFd::from_raw_fd(raw) };
+    assert_eq!(unsafe { libc::shm_unlink(name.as_ptr()) }, 0);
+    assert_eq!(unsafe { libc::ftruncate(raw, PAGE as i64) }, 0);
     let mut data = vec![0u8; PAGE as usize];
     for y in 0..H {
         for x in 0..W {
@@ -230,8 +242,6 @@ fn presents_a_buffer_and_delivers_vsync() {
             data[at..at + 4].copy_from_slice(&pixel(x, y));
         }
     }
-    std::fs::write(&file, &data).unwrap();
-    let buffer = std::fs::File::open(&file).unwrap();
     let mut import = Import {
         fd: buffer.as_raw_fd(),
         format: 1,
@@ -252,6 +262,21 @@ fn presents_a_buffer_and_delivers_vsync() {
         !aim_sync_file::wait(shown.as_fd(), 0),
         "shown before its content"
     );
+    let pixels = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            PAGE as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            raw,
+            0,
+        )
+    };
+    assert_ne!(pixels, libc::MAP_FAILED);
+    // SAFETY: the full page is mapped writable and the GPU is fenced.
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), pixels.cast(), data.len()) };
+    assert_eq!(unsafe { libc::munmap(pixels, PAGE as usize) }, 0);
+    drop(buffer);
     let ready = aim_sync_file::monotonic_ns();
     content.signal(1);
     let Some(timestamp_ns) = shown_at(&shown, pid) else {
