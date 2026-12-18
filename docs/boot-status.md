@@ -6,6 +6,10 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
+Guest-init and Linux processes share the inode metadata generation and
+directory creation counters in the runtime kernfs mapping. Inode exclusion
+still uses per-device open-file-description locks.
+
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. Path operations retain separate symlink handling.
 

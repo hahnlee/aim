@@ -11,7 +11,7 @@ use std::{
 
 mod table;
 use table::Directory;
-pub use table::{MemfdLock, Notifications};
+pub use table::{Creations, InodeState, MemfdLock, Notifications};
 
 pub fn retire(runtime: &Path) -> io::Result<()> {
     table::retire(runtime)
@@ -182,6 +182,7 @@ mod tests {
 
     #[test]
     fn independent_process_updates_shared_controls() {
+        use std::sync::atomic::Ordering::SeqCst;
         let root = std::env::temp_dir().join(format!("aim-control-ipc-{}", std::process::id()));
         let path = root.join("kernfs/proc/sys/testing");
         if let Some(parent) =
@@ -189,6 +190,10 @@ mod tests {
         {
             let path = std::env::temp_dir()
                 .join(format!("aim-control-ipc-{parent}/kernfs/proc/sys/testing"));
+            let root = std::env::temp_dir().join(format!("aim-control-ipc-{parent}"));
+            let state = InodeState::open(&root).unwrap();
+            assert_eq!(state.epoch().fetch_add(1, SeqCst), 7);
+            state.creations(1, 42).begun.fetch_add(1, SeqCst);
             assert_eq!(read(&path).unwrap(), b"initial");
             change(
                 &path,
@@ -203,6 +208,8 @@ mod tests {
         }
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         assert!(create(&path, 0o640, b"initial").unwrap());
+        let state = InodeState::open(&root).unwrap();
+        state.epoch().store(7, SeqCst);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -213,6 +220,9 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+        assert_eq!(state.epoch().load(SeqCst), 8);
+        assert_eq!(state.creations(1, 42).begun.load(SeqCst), 1);
+        assert_eq!(state.creations(1, 42).ended.load(SeqCst), 0);
         assert_eq!(attrs(&path).unwrap().gid, Some(81));
         assert_eq!(read(&path).unwrap(), vec![9; 65516]);
         assert_eq!(
