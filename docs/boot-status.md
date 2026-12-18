@@ -6,13 +6,13 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-On fresh DATA, vold installs the newly created user 0 DE key once.
-The Conscrypt self-test runs alongside odsign. With redundant truncation
-removed for exclusively created files, three serial headless first boots
-on fresh DATA reached `sys.boot_completed=1` in 1.937–2.559 s from
-guest-init (median 1.964 s, previously 1.924 s). Restarts took 1.544 s
-at median (previously 1.550 s). Host caches stayed intact. Mainline
-aconfigd took 116 vs 114 ms on fresh DATA, with no demonstrated speedup.
+On AIM's slotless image, init leaves the A/B update verifier inactive.
+Across three serial headless pairs on disposable DATA with host caches
+intact, the median interval from odsign verification to Zygote start
+fell from 16.6 to 6.1 ms on first boot and 15.6 to 5.7 ms on restart.
+All six boots verified successfully. Median guest-init to
+`sys.boot_completed=1` was 1.965 s on first boot (previously 1.964 s)
+and 1.522 s on restart (previously 1.544 s).
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.

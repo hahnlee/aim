@@ -159,6 +159,27 @@ fn a_boot_without_installkey_s_vdc_ends_there() {
     );
 }
 
+#[test]
+fn slotted_image_verifies_before_zygote() {
+    let Some(image) = derived_image() else { return };
+    let root = common::temp_dir("boot-slot");
+    let mut boot =
+        Boot::prepare(BootOptions::new(image, root.join("data"), RunMode::DryRun)).unwrap();
+    boot.properties()
+        .borrow_mut()
+        .init_set("ro.boot.slot_suffix", "_a");
+    let report = boot.run();
+    assert!(report.fatal.is_none(), "{:?}", report.fatal);
+    let order: Vec<_> = boot
+        .executor
+        .launches
+        .iter()
+        .map(|launch| launch.spec.service.as_str())
+        .filter(|s| matches!(*s, "odsign" | "update_verifier" | "statsd" | "zygote"))
+        .collect();
+    assert_eq!(order, ["odsign", "update_verifier", "statsd", "zygote"]);
+}
+
 /// The full boot of the derived image as a dry run. Prints the statistics.
 #[test]
 fn real_image_dry_run_boot() {
@@ -223,7 +244,7 @@ fn real_image_dry_run_boot() {
         "mainline_aconfigd_socket_service",
         "odsign",
         "netd",
-        "update_verifier",
+        "zygote",
     ];
     let order = boot
         .executor
@@ -233,6 +254,7 @@ fn real_image_dry_run_boot() {
         .filter(|s| expected.contains(s))
         .collect::<Vec<_>>();
     assert_eq!(order, expected);
+    assert!(!launched.contains("update_verifier"));
     // Roles: no ueventd process; apexd only serves apexservice.
     assert!(!launched.contains("ueventd"));
     assert!(!launched.contains("apexd-bootstrap"));
