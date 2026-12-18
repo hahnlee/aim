@@ -2,6 +2,21 @@
 
 [Boot status](../boot-status.md)
 
+## Memfd shared views
+
+The source consists of shared Mach entries. Views request shared
+inheritance directly. To check write access, the runtime reads current
+protection with a basic Mach region query and verifies that the returned
+range contains the source address.
+
+In 12 alternating pairs on a populated 2 MiB memfd, median thread CPU
+for 2,000 one-byte positional writes fell from 8.485 to 5.720 ms. For
+500 shared 16 KiB mappings with access and unmap it fell from 3.505 to
+2.363 ms. Both improved in every pair. Against e9e862406, four pairs
+per boot mode gave mixed median boot times (1.764 vs 1.783 s fresh,
+1.428 vs 1.411 s restart). Live process CPU at the LMKD marker fell
+in all eight pairs (5.186 vs 5.149 s fresh, 4.366 vs 4.321 s restart).
+
 ## Process record mapping
 
 Every loaded program exposes its live argument and environment strings

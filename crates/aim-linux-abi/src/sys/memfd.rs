@@ -637,6 +637,13 @@ pub fn anon_name(addr: u64) -> Option<String> {
 
 const EXTENT: u64 = aim_binder_host::wire::MEMFD_EXTENT_SIZE;
 
+// Only the current protection matters here. The Mach basic region
+// query avoids walking resident pages across the entire source extent.
+fn source_writable(base: u64) -> bool {
+    crate::patch::vm::region(base)
+        .is_some_and(|(lo, hi, prot, _)| lo <= base && base < hi && prot & libc::PROT_WRITE != 0)
+}
+
 // Map the daemon's entries into one contiguous source. An extent keeps
 // its identity across independent growth in different processes.
 fn distributed_range(fd: i32, size: u64) -> Result<u64, i64> {
@@ -684,7 +691,7 @@ fn distributed_range(fd: i32, size: u64) -> Result<u64, i64> {
 // including aliases inherited by fork children.
 fn grow(k: Key, fd: i32, old: (u64, u64), end: u64) -> Result<(u64, u64), i64> {
     let end = if end <= old.1 {
-        if vmmap::info_at(old.0).is_some_and(|r| r.prot & 2 != 0)
+        if source_writable(old.0)
             || access_flags(fd) & libc::O_ACCMODE != libc::O_RDWR
             || write_sealed(fd)
         {
@@ -874,7 +881,7 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
             Err(e) => return Some(e),
         }
     };
-    if let Err(e) = super::mem::remap_shared(target, base + off, len) {
+    if let Err(e) = super::mem::remap_known_shared(target, base + off, len) {
         return Some(e);
     }
     drop(source_guard);
@@ -957,7 +964,7 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
     if n == 0 {
         return Some(0);
     }
-    if write && vmmap::info_at(base).is_none_or(|r| r.prot & 2 == 0) {
+    if write && !source_writable(base) {
         return Some(-(EPERM as i64));
     }
     // SAFETY: inside the memfd's memory and the guest buffer.
@@ -1154,6 +1161,7 @@ mod tests {
         let k = key(fd).unwrap();
         let at = super::super::mem::mmap([0, PAGE, 3, 1, fd as u64, 0]);
         assert!(at > 0);
+        assert!(vmmap::info_at(at as u64).unwrap().shared);
         // SAFETY: the writable mapping outlives its last descriptor.
         unsafe { (at as *mut u8).write(42) };
         close(fd);

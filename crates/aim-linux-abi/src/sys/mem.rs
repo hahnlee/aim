@@ -1090,10 +1090,9 @@ fn remap_alias(dst: u64, src: u64, len: u64, inheritance: u32) -> Result<(), i64
     Ok(())
 }
 
-/// The process record arena is MAP_SHARED throughout. Asking Darwin for
-/// resident page counts on the entire arena just to infer inheritance is
-/// expensive even when argv occupies a single page.
-pub(super) fn remap_record_pages(dst: u64, src: u64, len: u64) -> Result<(), i64> {
+/// The caller owns the source and knows every region inherits shared.
+/// Avoid collecting resident page counts just to recover inheritance.
+pub(super) fn remap_known_shared(dst: u64, src: u64, len: u64) -> Result<(), i64> {
     remap_alias(dst, src, len, VM_INHERIT_SHARE)
 }
 
@@ -2360,7 +2359,7 @@ mod tests {
             assert_ne!(src, libc::MAP_FAILED);
             let dst = arena::map_anon(PAGE, rw).unwrap();
             assert!(!vmmap::info_at(dst).unwrap().shared);
-            remap_record_pages(dst, src as u64, PAGE).unwrap();
+            remap_known_shared(dst, src as u64, PAGE).unwrap();
             assert!(vmmap::info_at(dst).unwrap().shared);
             (dst as *mut u8).write_volatile(42);
             assert_eq!(src.cast::<u8>().read_volatile(), 42);
