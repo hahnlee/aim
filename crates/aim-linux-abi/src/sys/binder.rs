@@ -825,7 +825,11 @@ mod close_alias_tests {
         let duplicate = fs::dup([fd as u64, 0, 0, 0, 0, 0]);
         assert!(duplicate >= 0);
         let duplicate = duplicate as i32;
-        let pin = fdtab::pin_guest(duplicate).unwrap();
+        let pin = fdtab::pin_binder_ioctl(duplicate).unwrap();
+        let second = std::thread::spawn(move || fdtab::pin_binder_ioctl(fd).unwrap())
+            .join()
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&pin, &second));
         let pinned = pin.descriptor().as_raw_fd();
         assert!(fdtab::is_hidden(pinned));
         assert_eq!(lookup(pinned).unwrap().fd, pinned);
@@ -859,6 +863,9 @@ mod close_alias_tests {
         assert_eq!(byte, b'x');
         assert_eq!(lookup(pinned).unwrap().port, 0);
         drop(pin);
+        assert!(lookup(pinned).is_some());
+        drop(second);
+        assert!(lookup(pinned).is_none());
         if replacement.as_raw_fd() != fd {
             assert_eq!(unsafe { libc::close(fd) }, 0);
         }

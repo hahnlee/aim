@@ -945,6 +945,33 @@ impl Drop for Pinned {
     }
 }
 
+/// Overlapping Binder calls may share the hidden socket. Only callers keep
+/// it alive, so the last return still closes it before fork acknowledgement.
+pub(super) fn pin_binder_ioctl(fd: i32) -> Result<Arc<Pinned>, crate::errno::Errno> {
+    use std::sync::Weak;
+    static LAST: Mutex<Option<(u32, u32, Weak<Pinned>)>> = Mutex::new(None);
+    let pid = std::process::id();
+    if let Some(_borrow) = try_borrow(fd) {
+        require_guest_visible(fd)?;
+        if let Some(Kind::Binder(file)) = get(fd)
+            && let Ok(last) = LAST.try_lock()
+            && let Some((owner, port, weak)) = last.as_ref()
+            && *owner == pid
+            && *port == file.port
+            && let Some(pin) = weak.upgrade()
+        {
+            return Ok(pin);
+        }
+    }
+    let pin = Arc::new(pin_guest(fd)?);
+    if let Some(Kind::Binder(file)) = pin.kind()
+        && let Ok(mut last) = LAST.try_lock()
+    {
+        *last = Some((pid, file.port, Arc::downgrade(&pin)));
+    }
+    Ok(pin)
+}
+
 pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     use std::os::fd::FromRawFd;
     install_storage_registrar().map_err(|_| crate::errno::EIO)?;
@@ -954,34 +981,37 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     let mut fuse = None;
     let descriptor = aim_storage::private_fd::PrivateFd::allocate(|| {
         require_guest_visible(fd).map_err(std::io::Error::from_raw_os_error)?;
-        // One fstat decides which owner may adopt the fd: this runs under
-        // the lifecycle lock every pin of the process takes.
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut stat) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let ty = stat.st_mode & libc::S_IFMT;
-        let is_socket = ty == libc::S_IFSOCK;
-        match ty {
-            libc::S_IFSOCK => super::net::adopt(fd),
-            libc::S_IFDIR => {
-                super::dir::adopt_directory(fd).map_err(std::io::Error::from_raw_os_error)?
-            }
-            _ => {}
-        }
+        // A registered Binder socket already has its owner. Keep the duplicate
+        // through blocking IPC, but skip host type discovery under lifecycle.
         kind = get(fd);
-        fuse = super::fuse_client::get(fd);
-        // The private duplicate shares this socket's FUSE marker.
-        let marker = if is_socket && fuse.is_none() {
-            super::fuse::marker(fd)
-        } else {
-            None
-        };
-        inherited_file = marker == Some(super::fuse::FILE_MARKER);
-        socket_allowed = is_socket
-            && matches!(kind, None | Some(Kind::Sock(_)))
-            && marker != Some(super::fuse::DEVICE_MARKER)
-            && fuse.is_none();
+        if !matches!(kind, Some(Kind::Binder(_))) {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut stat) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let ty = stat.st_mode & libc::S_IFMT;
+            let is_socket = ty == libc::S_IFSOCK;
+            if kind.is_none() && (is_socket || ty == libc::S_IFDIR) {
+                if is_socket {
+                    super::net::adopt(fd);
+                } else {
+                    super::dir::adopt_directory(fd).map_err(std::io::Error::from_raw_os_error)?;
+                }
+                kind = get(fd);
+            }
+            fuse = super::fuse_client::get(fd);
+            // The private duplicate shares this socket's FUSE marker.
+            let marker = if is_socket && fuse.is_none() {
+                super::fuse::marker(fd)
+            } else {
+                None
+            };
+            inherited_file = marker == Some(super::fuse::FILE_MARKER);
+            socket_allowed = is_socket
+                && matches!(kind, None | Some(Kind::Sock(_)))
+                && marker != Some(super::fuse::DEVICE_MARKER)
+                && fuse.is_none();
+        }
         // Straight into the hidden range, so that hiding moves nothing.
         let held = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, hidden_base()) };
         if held < 0 {

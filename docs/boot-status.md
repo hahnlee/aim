@@ -6,6 +6,11 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
+When pinning a registered Binder FD, the ABI skips host type and FUSE
+marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
+calls on the same process and Binder port can share a private duplicate.
+The last caller releases it, even after a concurrent guest close.
+
 With daemon memfds and native graphics imports, 16 serial headless boots
 reached `sys.boot_completed=1`, verified odsign and detached DATA. Against
 70ca4e156 with the same GPU bundle (ABBA twice, four runs per condition),
