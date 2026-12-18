@@ -1985,7 +1985,12 @@ fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     stat_fd_kernel(fd)
 }
 pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
-    if let Some(host) = super::control::path(fd) {
+    if let Some(reference) = fdtab::path_reference(fd).filter(|r| r.is_control()) {
+        return reference
+            .stat(fd)
+            .map_err(|e| -(super::control::error(e) as i64));
+    }
+    if let Some(host) = super::control::path(fd).map_err(|e| -(e as i64))? {
         return super::control::stat(&host).map_err(|e| -(e as i64));
     }
     if let Some(reference) = fdtab::character_reference(fd) {

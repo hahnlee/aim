@@ -19,19 +19,22 @@ fn parts(path: &Path) -> io::Result<(CString, CString)> {
     ))
 }
 fn get(dir: &CString, name: &CString) -> io::Result<Vec<u8>> {
+    read_attribute(|buf, size| unsafe {
+        libc::getxattr(
+            dir.as_ptr(),
+            name.as_ptr(),
+            buf,
+            size,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    })
+}
+
+fn read_attribute(mut read: impl FnMut(*mut libc::c_void, usize) -> isize) -> io::Result<Vec<u8>> {
     let mut b = vec![0; 256];
     loop {
-        // SAFETY: both names and the result buffer are valid throughout.
-        let n = unsafe {
-            libc::getxattr(
-                dir.as_ptr(),
-                name.as_ptr(),
-                b.as_mut_ptr().cast(),
-                b.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            )
-        };
+        let n = read(b.as_mut_ptr().cast(), b.len());
         if n >= 0 {
             b.truncate(n as usize);
             return Ok(b);
@@ -78,7 +81,10 @@ pub fn create(path: &Path, mode: u32, value: impl AsRef<[u8]>) -> io::Result<boo
 }
 fn load(path: &Path) -> io::Result<(GuestInode, Vec<u8>)> {
     let (dir, name) = parts(path)?;
-    let mut bytes = get(&dir, &name)?;
+    decode(get(&dir, &name)?)
+}
+
+fn decode(mut bytes: Vec<u8>) -> io::Result<(GuestInode, Vec<u8>)> {
     let attrs = bytes
         .get(..20)
         .and_then(guest_inode::decode)
@@ -92,6 +98,33 @@ pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     String::from_utf8(read(path)?).map_err(|_| io::ErrorKind::InvalidData.into())
 }
+/// Stat a virtual control relative to its pinned directory, even after rename.
+pub fn stat_at(fd: i32, name: &OsStr) -> io::Result<libc::stat> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let key = CString::new([PREFIX, name.as_bytes()].concat())?;
+    let bytes =
+        read_attribute(|buf, size| unsafe { libc::fgetxattr(fd, key.as_ptr(), buf, size, 0, 0) })?;
+    let (attr, value) = decode(bytes)?;
+    Ok(control_stat(st, name, attr, value.len()))
+}
+
+pub fn control_stat(mut st: libc::stat, name: &OsStr, attr: GuestInode, len: usize) -> libc::stat {
+    st.st_ino = ino(st.st_ino, name);
+    st.st_mode = libc::S_IFREG | attr.mode.unwrap_or(0o644) as u16;
+    st.st_uid = attr.uid.unwrap_or(0);
+    st.st_gid = attr.gid.unwrap_or(0);
+    st.st_nlink = 1;
+    st.st_size = len as i64;
+    st.st_blocks = 0;
+    st
+}
+
 pub fn metadata(path: &Path) -> io::Result<(GuestInode, usize)> {
     let (a, b) = load(path)?;
     Ok((a, b.len()))

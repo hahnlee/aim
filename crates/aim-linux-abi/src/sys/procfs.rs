@@ -71,6 +71,7 @@ fn stack() -> Option<StackInfo> {
 /// so its hidden fds go before the child inherits the fd table.
 pub(super) fn fork_prepare() {
     POOL.drain();
+    CONTROL_WRITERS.drain();
 }
 
 pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
@@ -115,7 +116,7 @@ pub(super) fn fd_guest_path_known(
     fd: i32,
     known: Option<(&FileStat, &Path)>,
 ) -> Result<String, Errno> {
-    if let Some(host) = super::control::path(fd) {
+    if let Some(host) = super::control::path(fd)? {
         return vfs::guest_path_of_host(&host).ok_or(ENOENT);
     }
     if let Some(Kind::TracePipe(open)) = fdtab::get(fd) {
@@ -161,7 +162,7 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
     if let Some(Kind::TracePipe(open)) = fdtab::get(fd) {
         return Some(open.path.clone());
     }
-    if super::control::path(fd).is_some() || fdtab::character_reference(fd).is_some() {
+    if fdtab::path_reference(fd).is_some() || super::control::path(fd).transpose().is_some() {
         return fd_guest_path(fd).ok();
     }
     if let Some((inode, _)) = super::net::proc_socket_identity(fd) {
@@ -1679,6 +1680,24 @@ fn proc_entry(canon: &str) -> Option<i32> {
 /// (#446). A fork child does not get them ([`fork_save`]).
 static POOL: Pool = Pool(Mutex::new(Vec::new()));
 const POOL_MAX: usize = 8;
+// A control's value lives on its directory. Keep empty write-only
+// carriers separate from content fds, whose access mode is read-write.
+static CONTROL_WRITERS: Pool = Pool(Mutex::new(Vec::new()));
+
+pub(super) fn reuse_control(flags: i32) -> Option<i32> {
+    // Match the flags scratch_fd actually applies when reopening a carrier.
+    let open = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_SYMLINK);
+    if open & !libc::O_CLOEXEC != libc::O_WRONLY {
+        return None;
+    }
+    CONTROL_WRITERS.take(open & libc::O_CLOEXEC != 0, |_| true)
+}
+
+pub(super) fn recycle_control(fd: i32) {
+    if unsafe { libc::fcntl(fd, libc::F_GETFL) } == libc::O_WRONLY {
+        CONTROL_WRITERS.recycle_if(fd, |size| size == 0);
+    }
+}
 
 struct Pool(Mutex<Vec<i32>>);
 
@@ -1743,6 +1762,12 @@ fn write_contents(fd: i32, data: &[u8]) -> Result<(), Errno> {
 impl Pool {
     /// A pooled file holding `data`, on the lowest free fd.
     fn reuse(&self, data: &[u8], cloexec: bool) -> Option<i32> {
+        self.take(cloexec, |h| {
+            write_contents(h, data).is_ok() && unsafe { libc::ftruncate(h, data.len() as i64) } == 0
+        })
+    }
+
+    fn take(&self, cloexec: bool, prepare: impl FnOnce(i32) -> bool) -> Option<i32> {
         let h = self.0.lock().unwrap().pop()?;
         let cmd = if cloexec {
             libc::F_DUPFD_CLOEXEC
@@ -1753,8 +1778,7 @@ impl Pool {
         // O_APPEND) are the last user's, so they are cleared.
         let fd = unsafe {
             if libc::fcntl(h, libc::F_SETFL, 0) < 0
-                || write_contents(h, data).is_err()
-                || libc::ftruncate(h, data.len() as i64) < 0
+                || !prepare(h)
                 || libc::lseek(h, 0, libc::SEEK_SET) < 0
             {
                 -1
@@ -1771,6 +1795,10 @@ impl Pool {
     /// The guest is closing content fd `fd`: its file goes back to the pool
     /// unless another fd, a process, a message or a mapping still refers to it.
     fn recycle(&self, fd: i32) {
+        self.recycle_if(fd, |_| true);
+    }
+
+    fn recycle_if(&self, fd: i32, accept: impl FnOnce(i64) -> bool) {
         let mut pool = self.0.lock().unwrap();
         if pool.len() >= POOL_MAX {
             return;
@@ -1778,6 +1806,9 @@ impl Pool {
         let Some((_, stat)) = super::private_offset::unshared_vnode(fd) else {
             return;
         };
+        if !accept(stat.vst_size) {
+            return;
+        }
         let id = (stat.vst_dev as i32 as u64, stat.vst_ino);
         if MAPPED.lock().unwrap().contains(&id) {
             return;
@@ -1813,8 +1844,10 @@ fn file_id(fd: i32) -> Option<(u64, u64)> {
 
 /// `fd` is being mapped.
 pub fn on_mmap(fd: i32) {
-    if matches!(fdtab::get(fd), Some(Kind::Content | Kind::Knob(_)))
-        && let Some(id) = file_id(fd)
+    if matches!(
+        fdtab::get(fd),
+        Some(Kind::Content | Kind::Knob(_) | Kind::Cgroup(_))
+    ) && let Some(id) = file_id(fd)
     {
         MAPPED.lock().unwrap().push(id);
     }
@@ -2118,13 +2151,12 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
         if !fdtab::visible(n) {
             return Some(-(ENOENT as i64));
         }
-        if let Some(reference) = fdtab::character_reference(n) {
-            if let Err(error) = reference.stat(n) {
-                return Some(
-                    -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64),
-                );
-            }
-            let path = std::ffi::CString::new(reference.guest).ok()?;
+        if fdtab::path_reference(n).is_some() {
+            let guest = match fd_guest_path(n) {
+                Ok(path) => path,
+                Err(e) => return Some(-(e as i64)),
+            };
+            let path = std::ffi::CString::new(guest).ok()?;
             return Some(super::fs::openat_as(
                 [
                     vfs::LINUX_AT_FDCWD as u64,

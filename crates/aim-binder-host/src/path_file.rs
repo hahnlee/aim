@@ -19,7 +19,7 @@ static REGISTRY: LazyLock<Mutex<HashMap<(u64, u64), Weak<Owner>>>> =
     LazyLock::new(Default::default);
 pub struct Owner {
     backing: OwnedFd,
-    reference: Option<CharacterReference>,
+    reference: Option<PathReference>,
     flags: u32,
     server: UnixDatagram,
 }
@@ -29,25 +29,32 @@ pub struct Capability {
 }
 pub struct Adopted {
     pub backing: OwnedFd,
-    pub reference: Option<CharacterReference>,
+    pub reference: Option<PathReference>,
     pub flags: u32,
     pub proof: Arc<OwnedFd>,
 }
-/// A devfs character inode reached relative to a directory, never by opening
-/// the device. Generation and birth time distinguish reused PTY allocations.
+/// A character device or kernfs node pinned through its parent directory.
+/// The reference travels alongside that directory on descriptor transfer.
 #[derive(Clone)]
-pub struct CharacterReference {
+pub struct PathReference {
+    control: bool,
     name: std::ffi::CString,
     pub guest: String,
     identity: aim_storage::inode_lease::Identity,
 }
-impl CharacterReference {
-    pub fn capture(directory: RawFd, name: &std::ffi::CStr, guest: String) -> io::Result<Self> {
-        if name.to_bytes().is_empty() || name.to_bytes().contains(&b'/') {
+impl PathReference {
+    pub fn capture_node(
+        directory: RawFd,
+        name: &std::ffi::CStr,
+        guest: String,
+        control: bool,
+    ) -> io::Result<Self> {
+        if matches!(name.to_bytes(), b"" | b"." | b"..") || name.to_bytes().contains(&b'/') {
             return Err(error(libc::EINVAL));
         }
-        let stat = Self::lookup(directory, name)?;
+        let stat = Self::lookup(directory, name, control)?;
         Ok(Self {
+            control,
             name: name.into(),
             guest,
             identity: Self::identity(&stat),
@@ -62,7 +69,17 @@ impl CharacterReference {
             birth_nanoseconds: stat.st_birthtime_nsec,
         }
     }
-    fn lookup(directory: RawFd, name: &std::ffi::CStr) -> io::Result<libc::stat> {
+    pub fn is_control(&self) -> bool {
+        self.control
+    }
+    fn lookup(directory: RawFd, name: &std::ffi::CStr, control: bool) -> io::Result<libc::stat> {
+        if control {
+            use std::os::unix::ffi::OsStrExt;
+            return aim_storage::kernfs::stat_at(
+                directory,
+                std::ffi::OsStr::from_bytes(name.to_bytes()),
+            );
+        }
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe {
             libc::fstatat(
@@ -81,7 +98,7 @@ impl CharacterReference {
         Ok(stat)
     }
     pub fn stat(&self, directory: RawFd) -> io::Result<libc::stat> {
-        let stat = Self::lookup(directory, &self.name)?;
+        let stat = Self::lookup(directory, &self.name, self.control)?;
         if Self::identity(&stat) != self.identity {
             return Err(error(libc::ESTALE));
         }
@@ -107,13 +124,20 @@ impl CharacterReference {
         writer.bytes(self.name.to_bytes());
         writer.bytes(self.guest.as_bytes());
         writer.bytes(&self.identity.to_bytes());
+        if self.control {
+            writer.u32(1);
+        }
         writer.0
     }
     pub fn decode(bytes: &[u8]) -> io::Result<Self> {
         let mut reader = crate::wire::Reader::new(bytes);
         let mut decode = || {
             let name = reader.bytes()?;
-            if name.is_empty() || name.contains(&b'/') || name.contains(&0) || name.len() > 255 {
+            if matches!(name, b"" | b"." | b"..")
+                || name.contains(&b'/')
+                || name.contains(&0)
+                || name.len() > 255
+            {
                 return Err(crate::wire::EPROTO);
             }
             let name = std::ffi::CString::new(name).map_err(|_| crate::wire::EPROTO)?;
@@ -128,10 +152,13 @@ impl CharacterReference {
             }
             let identity = aim_storage::inode_lease::Identity::from_bytes(reader.bytes()?)
                 .map_err(|_| crate::wire::EPROTO)?;
-            if reader.remaining() != 0 {
-                return Err(crate::wire::EPROTO);
-            }
+            let control = match reader.remaining() {
+                0 => false,
+                4 if reader.u32()? == 1 => true,
+                _ => return Err(crate::wire::EPROTO),
+            };
             Ok(Self {
+                control,
                 name,
                 guest,
                 identity,
@@ -162,7 +189,7 @@ pub fn create(backing: OwnedFd, flags: u32) -> io::Result<Capability> {
 pub fn create_reference(
     backing: OwnedFd,
     flags: u32,
-    reference: Option<CharacterReference>,
+    reference: Option<PathReference>,
 ) -> io::Result<Capability> {
     if !valid_flags(flags) || (reference.is_some() && flags & 0x4000 != 0) {
         return Err(error(libc::EINVAL));
@@ -322,7 +349,7 @@ pub fn unwrap(carrier: BorrowedFd<'_>) -> io::Result<Adopted> {
     let backing = backing.ok_or_else(|| error(libc::EPROTO))?;
     actual_path(backing.as_raw_fd())?;
     let reference = (n > 12)
-        .then(|| CharacterReference::decode(&response[12..n]))
+        .then(|| PathReference::decode(&response[12..n]))
         .transpose()?;
     if let Some(reference) = &reference {
         reference.stat(backing.as_raw_fd())?;
@@ -356,6 +383,38 @@ mod tests {
         (path, unsafe { OwnedFd::from_raw_fd(fd) })
     }
     #[test]
+    fn control_transfer_pins_the_parent_and_preserves_virtual_stat() {
+        let (dir, parent) = directory();
+        aim_storage::kernfs::create(&dir.join("tasks"), 0o600, b"1\n").unwrap();
+        let reference = PathReference::capture_node(
+            parent.as_raw_fd(),
+            c"tasks",
+            "/dev/cpuset/tasks".into(),
+            true,
+        )
+        .unwrap();
+        let original = reference.stat(parent.as_raw_fd()).unwrap();
+        let capability = create_reference(parent, O_PATH, Some(reference)).unwrap();
+        let adopted = unwrap(capability.carrier.as_fd()).unwrap();
+        let node = adopted.reference.unwrap();
+        assert!(node.is_control());
+        let renamed = dir.with_extension("renamed");
+        std::fs::rename(&dir, &renamed).unwrap();
+        let stat = node.stat(adopted.backing.as_raw_fd()).unwrap();
+        assert_eq!(stat.st_ino, original.st_ino);
+        assert_eq!(stat.st_mode, libc::S_IFREG | 0o600);
+        assert_eq!(stat.st_size, 2);
+        assert_eq!(
+            node.host(adopted.backing.as_raw_fd()).unwrap().as_bytes(),
+            std::fs::canonicalize(&renamed)
+                .unwrap()
+                .join("tasks")
+                .as_os_str()
+                .as_encoded_bytes()
+        );
+        std::fs::remove_dir(renamed).unwrap();
+    }
+    #[test]
     fn character_reference_transfer_carries_only_a_directory_and_checks_allocation_identity() {
         let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         assert!(master >= 0);
@@ -377,7 +436,8 @@ mod tests {
         assert!(directory >= 0);
         let directory = unsafe { OwnedFd::from_raw_fd(directory) };
         let reference =
-            CharacterReference::capture(directory.as_raw_fd(), &name, "/dev/pts/0".into()).unwrap();
+            PathReference::capture_node(directory.as_raw_fd(), &name, "/dev/pts/0".into(), false)
+                .unwrap();
         let original = reference.stat(directory.as_raw_fd()).unwrap();
         let capability = create_reference(directory, O_PATH, Some(reference)).unwrap();
         let adopted = unwrap(capability.carrier.as_fd()).unwrap();
@@ -403,7 +463,7 @@ mod tests {
             Some(libc::ESTALE)
         );
         let bytes = reference.encode();
-        assert!(CharacterReference::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(PathReference::decode(&bytes[..bytes.len() - 1]).is_err());
     }
     #[test]
     fn carrier_preserves_real_path_and_arm64_flags_without_classifying_native_watchers() {

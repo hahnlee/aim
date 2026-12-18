@@ -133,6 +133,20 @@ medians were 3.540 and 3.477 ms (six faster).
 
 ### Kernel file lookups
 
+Path-only opens of directory-backed cgroup, proc and sys controls use
+the same path reference transport as devpts. The host fd pins the parent
+directory. The reference identifies the virtual child by name and inode
+identity across dup, fork, exec and descriptor transfer. It never opens
+a scratch file. A stale reference cannot serve as a directory fd.
+Independent [control timestamps](https://github.com/hahnlee/aim/issues/3304)
+are unsupported.
+
+Plain write-only kernel controls reuse up to eight empty, unshared,
+unmapped descriptors per process. Each open resets the offset and sets
+the new owner tag and close-on-exec flag. Fork preparation drains the
+pool. One instrumented fresh/restart pair logged 431/488 control file
+creation attempts versus 490/716 before reuse. Counts vary with workload.
+
 Directory checks reuse the current walk's kernfs stat and omit sysfs
 listings. Opening a proc file canonicalizes its name once. Kernel file
 writes gather the caller's buffers directly into the request.

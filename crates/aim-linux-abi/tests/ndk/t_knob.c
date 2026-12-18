@@ -22,6 +22,12 @@ static int slurp(const char* path, char* buf, size_t size) {
 }
 
 static void publication_limit(void) {
+  int control = open("/proc/sys/kernel/panic_on_oops", O_PATH | O_CLOEXEC);
+  CHECK(control >= 0);
+  struct stat node;
+  CHECK(fstat(control, &node) == 0 && S_ISREG(node.st_mode));
+  CHECK(fchdir(control) == -1 && errno == ENOTDIR);
+  CHECK(close(control) == 0);
   const char* status = "/proc/self/status";
   int fd = open(status, O_RDONLY | O_CLOEXEC);
   CHECK(fd >= 0);

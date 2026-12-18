@@ -40,7 +40,7 @@ pub fn file_class(fd: i32) -> Result<u32, i32> {
 pub(super) fn create_path(
     fd: i32,
     flags: u32,
-    reference: Option<&aim_binder_host::path_file::CharacterReference>,
+    reference: Option<&aim_binder_host::path_file::PathReference>,
 ) -> Result<std::os::fd::OwnedFd, i32> {
     let client = CLIENT.lock().unwrap();
     client

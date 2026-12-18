@@ -27,19 +27,17 @@ pub(super) fn error(e: std::io::Error) -> Errno {
 pub(super) fn stat(host: &Path) -> Result<libc::stat, Errno> {
     let parent = host.parent().ok_or(errno::ENOENT)?;
     let dir = CString::new(parent.as_os_str().as_bytes()).map_err(|_| errno::EINVAL)?;
-    let mut st = attrs::host_stat(attrs::Host::Path(&dir))?;
+    let st = attrs::host_stat(attrs::Host::Path(&dir))?;
     if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(errno::ENOTDIR);
     }
     let (attr, len) = kernfs::metadata(host).map_err(error)?;
-    st.st_ino = kernfs::ino(st.st_ino, host.file_name().ok_or(errno::ENOENT)?);
-    st.st_mode = libc::S_IFREG | attr.mode.unwrap_or(0o644) as u16;
-    st.st_uid = attr.uid.unwrap_or(0);
-    st.st_gid = attr.gid.unwrap_or(0);
-    st.st_nlink = 1;
-    st.st_size = len as i64;
-    st.st_blocks = 0;
-    Ok(st)
+    Ok(kernfs::control_stat(
+        st,
+        host.file_name().ok_or(errno::ENOENT)?,
+        attr,
+        len,
+    ))
 }
 pub(super) fn resolved(r: &vfs::Resolved) -> Option<&Path> {
     if r.area != vfs::Area::Kernfs && vfs::cgroup(&r.guest).is_none() {
@@ -48,8 +46,11 @@ pub(super) fn resolved(r: &vfs::Resolved) -> Option<&Path> {
     let host = Path::new(OsStr::from_bytes(r.host.as_bytes()));
     kernfs::attrs(host).ok().map(|_| host)
 }
-pub(super) fn path(fd: i32) -> Option<PathBuf> {
-    match fdtab::get(fd)? {
+pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
+    let Some(kind) = fdtab::get(fd) else {
+        return Ok(None);
+    };
+    Ok(match kind {
         Kind::Cgroup(open) => Some(open.host()),
         Kind::Knob(k) => match &*k {
             Knob::Control(p) => Some(p.clone()),
@@ -58,9 +59,16 @@ pub(super) fn path(fd: i32) -> Option<PathBuf> {
         Kind::Kmsg(open) if matches!(*open, super::kmsg::Open::Proc) => {
             Some(vfs::lookup("/proc/kmsg").0)
         }
-        Kind::Path(_) => tag(fd),
+        Kind::Path(path) => match &path.reference {
+            Some(reference) if reference.is_control() => {
+                // A stale reference must never fall through to the backing directory.
+                let host = reference.host(fd).map_err(error)?;
+                Some(PathBuf::from(OsStr::from_bytes(host.as_bytes())))
+            }
+            _ => None,
+        },
         _ => None,
-    }
+    })
 }
 
 const TAG: &std::ffi::CStr = c"dev.aim.control-owner";
@@ -70,7 +78,14 @@ pub(super) fn tag(fd: i32) -> Option<PathBuf> {
     (n > 0).then(|| PathBuf::from(OsStr::from_bytes(&b[..n as usize])))
 }
 pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
-    let fd = vfs::unnamed_control(super::fs::open_flags_to_host(flags))?;
+    if flags & super::fs::O_PATH != 0 {
+        return fdtab::PathDescription::open_control(host, flags);
+    }
+    let mode = super::fs::open_flags_to_host(flags);
+    let fd = match super::procfs::reuse_control(mode) {
+        Some(fd) => fd,
+        None => vfs::unnamed_control(mode)?,
+    };
     let b = host.as_os_str().as_bytes();
     // The tag is private to the runtime. An inherited descriptor can
     // recover its control after exec without a host pathname.
@@ -78,9 +93,6 @@ pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
         let e = errno::last();
         unsafe { libc::close(fd) };
         return Err(e);
-    }
-    if flags & super::fs::O_PATH != 0 {
-        fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
     }
     Ok(fd)
 }
@@ -173,5 +185,51 @@ pub(super) fn adopt(fd: i32) {
             Kind::Knob(Arc::new(Knob::Control(host)))
         };
         fdtab::insert(fd, kind);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_reuse_preserves_aliases_and_resets_position_and_tag() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::control::tests::control_reuse_preserves_aliases_and_resets_position_and_tag",
+        ) {
+            return;
+        }
+        let first = Path::new("first");
+        let second = Path::new("second");
+        let fd = open(first, 1) as i32;
+        assert!(fd >= 0);
+        // SAFETY: the isolated test owns these descriptors.
+        unsafe {
+            let alias = libc::dup(fd);
+            assert!(alias >= 0);
+            fdtab::on_dup(fd, alias);
+            fdtab::on_close(fd);
+            libc::close(fd);
+            assert!(super::super::procfs::reuse_control(libc::O_WRONLY).is_none());
+            assert_eq!(tag(alias).as_deref(), Some(first));
+            assert_eq!(libc::lseek(alias, 5, libc::SEEK_SET), 5);
+            let mut old: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(alias, &mut old), 0);
+            fdtab::on_close(alias);
+            libc::close(alias);
+            assert!(super::super::procfs::reuse_control(libc::O_RDONLY).is_none());
+            let next = open(second, 1 | super::super::fs::O_CLOEXEC) as i32;
+            assert!(next >= 0);
+            let mut new: libc::stat = std::mem::zeroed();
+            assert_eq!(libc::fstat(next, &mut new), 0);
+            assert_eq!(old.st_ino, new.st_ino);
+            assert_eq!(tag(next).as_deref(), Some(second));
+            assert_eq!(libc::lseek(next, 0, libc::SEEK_CUR), 0);
+            assert_eq!(libc::fcntl(next, libc::F_GETFD), libc::FD_CLOEXEC);
+            fdtab::on_close(next);
+            libc::close(next);
+            super::super::procfs::fork_prepare();
+            assert!(super::super::procfs::reuse_control(libc::O_WRONLY).is_none());
+        }
     }
 }

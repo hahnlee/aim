@@ -442,7 +442,7 @@ impl Client {
         &self,
         fd: i32,
         flags: u32,
-        reference: Option<&crate::path_file::CharacterReference>,
+        reference: Option<&crate::path_file::PathReference>,
     ) -> Result<std::os::fd::OwnedFd, Errno> {
         use std::os::fd::FromRawFd;
         let port = mach::fd_to_port(fd).ok_or(errno::EBADF)?;

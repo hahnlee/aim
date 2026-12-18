@@ -3084,7 +3084,7 @@ fn guest_path_of_fd(fd: i32) -> Result<(String, bool), Errno> {
         }
         return Ok((file.guest.clone(), false));
     }
-    if crate::sys::fdtab::character_reference(fd).is_some() {
+    if crate::sys::fdtab::path_reference(fd).is_some() {
         return Err(errno::ENOTDIR);
     }
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };

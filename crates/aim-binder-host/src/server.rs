@@ -108,7 +108,7 @@ fn create_path_fileport(
     let fd = mach::port_to_fd(port).ok_or(errno::EBADF)?;
     let backing = unsafe { OwnedFd::from_raw_fd(fd) };
     let reference = (!reference.is_empty())
-        .then(|| crate::path_file::CharacterReference::decode(reference))
+        .then(|| crate::path_file::PathReference::decode(reference))
         .transpose()
         .map_err(path_creation_errno)?;
     let capability = crate::path_file::create_reference(backing, flags, reference)

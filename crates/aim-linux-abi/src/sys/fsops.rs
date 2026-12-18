@@ -750,7 +750,7 @@ pub(super) fn inode_mutation(
 // the allocation identity again under the inode lock before using its name.
 fn character_mutation(
     fd: i32,
-    reference: &aim_binder_host::path_file::CharacterReference,
+    reference: &aim_binder_host::path_file::PathReference,
     change: impl FnOnce(Host, &libc::stat) -> i64,
 ) -> i64 {
     let failure = |error: std::io::Error| {
@@ -1117,7 +1117,11 @@ fn chmod_fd_private(
     if !magic_link && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
-    if let Some(host) = super::control::path(fd) {
+    if let Some(host) = super::control::path(fd).transpose() {
+        let host = match host {
+            Ok(host) => host,
+            Err(e) => return -(e as i64),
+        };
         return chmod_control(&host, mode, id);
     }
     // `anon_inode_setattr`: a bpf object's inode takes no attributes.
@@ -1314,7 +1318,11 @@ fn fchown_fd_as(a: [u64; 6], id: &super::cred::Identity, allow_path: bool) -> i6
     if !allow_path && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
-    if let Some(host) = super::control::path(fd) {
+    if let Some(host) = super::control::path(fd).transpose() {
+        let host = match host {
+            Ok(host) => host,
+            Err(e) => return -(e as i64),
+        };
         return change_control(&host, |st| chown_change(st, a[1], a[2], id));
     }
     if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
@@ -1816,6 +1824,15 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
             Err(error) => return -(error as i64),
         };
         let dirfd = pin.descriptor().as_raw_fd();
+        // A virtual control has no independently settable host timestamps.
+        // Never pass the parent directory to futimens.
+        if super::fdtab::path_reference(dirfd).is_some_and(|r| r.is_control()) {
+            return if ts.iter().all(|t| t.tv_nsec == libc::UTIME_OMIT) {
+                0
+            } else {
+                -(crate::errno::EOPNOTSUPP as i64)
+            };
+        }
         if let Some(reference) = super::fdtab::character_reference(dirfd) {
             return character_mutation(dirfd, &reference, |host, stat| {
                 if ts.iter().all(|time| time.tv_nsec == libc::UTIME_OMIT) {

@@ -6,15 +6,21 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-Three serial headless pairs on disposable DATA reached boot completion
-in a median 1.802 s on fresh DATA and 1.514 s on restart. All six
-verified odsign. With one v2 template, DATA attachment overlaps SKU
+[Kernel control O_PATH opens](boot-status/files.md#kernel-file-lookups)
+now pin the parent and carry the child identity without a scratch file.
+Fresh and repeat headless boots reached completion and verified odsign. With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
 
 Early monotonic logcat in two separate fresh/restart pairs put odsign
 key setup at 45–46/5–6 ms and subsequent verification and signing at
-71–80/46 ms. The latter includes two odrefresh runs on fresh DATA.
+71–80/46 ms. Staging ART cache-info.xml alone shifted the
+second odrefresh run to restart. The trace tool now flags ART cache
+removal in odsign logs. Across three odrefresh launches per probe,
+native fork launch to child readiness took 1.2–1.9 ms and in-place exec
+through the start of descriptor closing took 0.7–1.1 ms. The first ART
+version log followed that exec marker by 16–31 ms. ELF interpreter
+validation now shares one file size lookup across both bounds checks.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.

@@ -93,7 +93,7 @@ impl Drop for PathProof {
 
 pub struct PathDescription {
     pub flags: u64,
-    pub reference: Option<aim_binder_host::path_file::CharacterReference>,
+    pub reference: Option<aim_binder_host::path_file::PathReference>,
     proof: Mutex<Option<Arc<PathProof>>>,
 }
 impl PathDescription {
@@ -108,8 +108,28 @@ impl PathDescription {
         resolved: &crate::vfs::Resolved,
         flags: u64,
     ) -> Result<i32, crate::errno::Errno> {
+        Self::open_node(
+            resolved.host.as_bytes(),
+            resolved.guest.clone(),
+            flags,
+            false,
+        )
+    }
+    pub(super) fn open_control(
+        host: &std::path::Path,
+        flags: u64,
+    ) -> Result<i32, crate::errno::Errno> {
+        use std::os::unix::ffi::OsStrExt;
+        let guest = crate::vfs::guest_path_of_host(host).ok_or(crate::errno::ENOENT)?;
+        Self::open_node(host.as_os_str().as_bytes(), guest, flags, true)
+    }
+    fn open_node(
+        bytes: &[u8],
+        guest: String,
+        flags: u64,
+        control: bool,
+    ) -> Result<i32, crate::errno::Errno> {
         use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-        let bytes = resolved.host.as_bytes();
         let split = bytes
             .iter()
             .rposition(|&byte| byte == b'/')
@@ -127,10 +147,11 @@ impl PathDescription {
             return Err(crate::errno::last());
         }
         let directory = unsafe { OwnedFd::from_raw_fd(raw) };
-        let reference = aim_binder_host::path_file::CharacterReference::capture(
+        let reference = aim_binder_host::path_file::PathReference::capture_node(
             directory.as_raw_fd(),
             &name,
-            resolved.guest.clone(),
+            guest,
+            control,
         )
         .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
         if flags & super::fs::O_CLOEXEC == 0 && unsafe { libc::fcntl(raw, libc::F_SETFD, 0) } < 0 {
@@ -149,9 +170,11 @@ impl PathDescription {
     }
 }
 
-pub(crate) fn character_reference(
-    fd: i32,
-) -> Option<aim_binder_host::path_file::CharacterReference> {
+pub(crate) fn character_reference(fd: i32) -> Option<aim_binder_host::path_file::PathReference> {
+    path_reference(fd).filter(|r| !r.is_control())
+}
+
+pub(crate) fn path_reference(fd: i32) -> Option<aim_binder_host::path_file::PathReference> {
     match get(fd) {
         Some(Kind::Path(path)) => path.reference.clone(),
         _ => None,
@@ -1319,7 +1342,10 @@ pub fn on_close(fd: i32) {
     }
     match get(fd) {
         None => return,
-        Some(Kind::Knob(k)) if matches!(&*k, super::knob::Knob::Control(_)) => {}
+        Some(Kind::Knob(k)) if matches!(&*k, super::knob::Knob::Control(_)) => {
+            super::procfs::recycle_control(fd)
+        }
+        Some(Kind::Cgroup(_)) => super::procfs::recycle_control(fd),
         Some(Kind::Content | Kind::Knob(_)) => super::procfs::recycle(fd),
         Some(_) => {}
     }
@@ -1759,7 +1785,7 @@ pub(crate) fn restore_regular_exec(text: &str) -> Result<(), crate::errno::Errno
                 return Err(crate::errno::EINVAL);
             }
             let reference = (bytes.len() > 8)
-                .then(|| aim_binder_host::path_file::CharacterReference::decode(&bytes[8..]))
+                .then(|| aim_binder_host::path_file::PathReference::decode(&bytes[8..]))
                 .transpose()
                 .map_err(|error| {
                     crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
@@ -2362,11 +2388,11 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
             10 => {
                 let flags = r.u64();
                 let reference =
-                    r.opt(|r| aim_binder_host::path_file::CharacterReference::decode(&r.bytes()));
+                    r.opt(|r| aim_binder_host::path_file::PathReference::decode(&r.bytes()));
                 let reference = match reference.transpose() {
                     Ok(reference) => reference,
                     Err(error) => {
-                        eprintln!("character path fork restore: {error}");
+                        eprintln!("path reference fork restore: {error}");
                         r.invalidate();
                         return (fd, None);
                     }
