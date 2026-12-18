@@ -60,6 +60,40 @@ checks, 2,728 and 2,699 synchronized through the wait word. In six
 separate uninstrumented pairs guest-init CPU through 3.45 s was 1,402
 vs 1,435 ms (three lower).
 
+## SystemServer main-thread ioctls
+
+In the [four syscall samples](files.md#file-opens), BINDER_WRITE_READ
+used 5.3–6.3 ms of CPU and 72–144 ms elapsed. ASHMEM_PIN used
+14.7–16.5 ms of CPU in 2,162–2,166 calls.
+
+Four separate headless Binder traces at 1eb895fef followed synchronous
+transactions from the SystemServer main thread through the end of trace
+collection shortly after boot. Summed request-to-reply time was 20–25 ms
+for IServiceManager (292–296 calls), 15–26 ms for IIdmap2 (85–86) and
+13–32 ms for IInstalld (7). First boots also spent 15–17 ms on a single
+IKeystoreMaintenance call. Driver delivery accounted for under 0.04 ms
+per boot for IIdmap2 and IInstalld individually. This leaves target wake,
+service work and nested calls in the measured interval. These traces
+have different endpoints from the syscall samples and cannot be added.
+
+### Ashmem control mapping
+
+Each ioctl retains the mapping from descriptor identification. Pin
+operations check ranges under the update lock and skip
+allocation for an already pinned region. In a temporary release
+test, 2,166 whole-region pins on a mapped 4 KiB read-only region took
+8.40 vs 4.18 ms of median thread CPU against 1eb895fef (16 alternating
+pairs after warmup, all lower). This measures the ioctl handler without
+the syscall entry path.
+
+Across two serial headless runs with opposite build orders (32 boots,
+eight per build per mode), median time to boot completion rose from
+1.927 to 2.082 s on first boot and 1.575 to 1.622 s on restart. Both
+runs favored the baseline in both modes. On restart, median time to
+`sys.system_server.start_count` rose from 943 to 991 ms. The remaining
+interval was 626 vs 629 ms. The change is retained for its measured
+handler CPU reduction. The cause of the earlier delay is unresolved.
+
 ## Binder worker CPU
 
 One diagnostic boot sampled 55,296 completed receive iterations in the

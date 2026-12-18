@@ -198,6 +198,7 @@ from the calling thread. These paths recur across services.
 | Guest operation | Native path | Evidence to correlate |
 | --- | --- | --- |
 | Binder ioctl | [BinderFile::ioctl_reserving](../crates/aim-binder-host/src/client.rs) → Mach request → [Worker::call and Call::run](../crates/aim-binder-host/src/server.rs) → driver dispatch or park → answer | Caller, transaction, server thread and reply |
+| Ashmem ioctl | [ashmem::ioctl](../crates/aim-linux-abi/src/sys/ashmem.rs) → pin using the mapping from [Region::from_stat and Region::access](../crates/aim-ashmem/src/lib.rs) | Request code, region size and pin range |
 | File access | [Filesystem dispatch](../crates/aim-linux-abi/src/sys/fs.rs) → [open_mount](../crates/aim-linux-abi/src/vfs.rs) for ordinary opens → FUSE, kernel filesystem or host file | Descriptor kind, bytes, host I/O and CPU |
 | Looper wait | [epoll_pwait](../crates/aim-linux-abi/src/sys/epoll.rs) → host kevent → event read → callback | Ready descriptor and producer timestamp |
 | ART synchronization | [membarrier](../crates/aim-linux-abi/src/sys/mem.rs) → peer synchronization | Barrier mode and running versus parked peers |

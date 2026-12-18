@@ -9,6 +9,11 @@ and completion markers.
 
 ## Latest check · 2026-12-18
 
+[Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) reuse
+one control mapping per request. Thread CPU for 2,166 repeated pins fell
+from 8.40 to 4.18 ms. In 32 boots, median restart time rose from 1.575 to
+1.622 s, with most of the difference before the SystemServer start marker.
+
 [File opens](boot-status/files.md#file-opens) now use one mount snapshot
 for FUSE and kernel filesystem selection. Isolated lookup CPU fell from
 36.7 to 13.3 ns. Full boot results varied by launch mode.
