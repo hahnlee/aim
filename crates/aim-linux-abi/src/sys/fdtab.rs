@@ -48,6 +48,8 @@ pub enum Kind {
     /// A synthesized kernel file: an unlinked file holding its contents
     /// (`procfs::content_fd`).
     Content,
+    /// Read-only procfs snapshot in a shared open description.
+    Snapshot(Arc<str>),
     /// An empty tracefs event stream, backed by a datagram receive queue.
     TracePipe(Arc<super::tracefs::Open>),
     ProcMem(super::proc_mem::Open),
@@ -1599,6 +1601,7 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::Memfd(_)
             | Kind::Path(_)
             | Kind::Content
+            | Kind::Snapshot(_)
             | Kind::TracePipe(_)
             | Kind::ProcMem(_)
             | Kind::Knob(_)
@@ -2193,6 +2196,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Kmsg(a) => Arc::as_ptr(a) as *const (),
             Kind::Cgroup(a) => Arc::as_ptr(a) as *const (),
             Kind::PidFd(a) => Arc::as_ptr(a) as *const (),
+            Kind::Snapshot(a) => Arc::as_ptr(a) as *const (),
             Kind::Knob(a) => Arc::as_ptr(a) as *const (),
             Kind::TracePipe(a) => Arc::as_ptr(a) as *const (),
             Kind::Memfd(_)
@@ -2318,6 +2322,10 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(21);
                 pidfd.save(w);
             }
+            Kind::Snapshot(name) => {
+                w.u32(23);
+                w.str(name);
+            }
             Kind::Content | Kind::Evdev(_) | Kind::Binder(_) => unreachable!(),
         }
     });
@@ -2371,6 +2379,7 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                     return (fd, None);
                 }
             },
+            23 => Kind::Snapshot(r.str().into()),
             21 => Kind::PidFd(super::wait::PidFd::load(r)),
             14 => Kind::Kmsg(Arc::new(super::kmsg::Open::restore(r.bool()))),
             // A group removed since keeps its open files as plain ones.

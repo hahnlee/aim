@@ -760,7 +760,11 @@ pub fn open_noexec(write: bool, cloexec: bool) -> i64 {
         Err(error) => return -(error as i64),
     };
     if !write {
-        return super::procfs::content_fd(format!("{scope}\n").as_bytes(), cloexec);
+        return super::control::snapshot(
+            NOEXEC_SYSCTL,
+            format!("{scope}\n").as_bytes(),
+            if cloexec { super::fs::O_CLOEXEC } else { 0 },
+        );
     }
     super::knob::open(
         format!("{scope}\n").as_bytes(),

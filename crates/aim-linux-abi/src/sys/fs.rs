@@ -1243,6 +1243,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
             super::knob::Knob::Control(p) => Some(super::control::io(fd, p, iov, None, false)),
             _ => None,
         },
+        Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
         Kind::TracePipe(_) | Kind::Content | Kind::Random | Kind::Ashmem => None,
         Kind::Memfd(_) => {
             let mut total = 0i64;
@@ -1312,6 +1313,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         | Kind::Binder(_)
         | Kind::Bpf => Some(-(EINVAL as i64)),
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
+        Kind::Snapshot(_) => Some(-(EBADF as i64)),
         Kind::Content => None,
         Kind::Knob(k) => Some(super::knob::write(fd, &k, iov)),
         Kind::Random => Some(super::random::write(iov)),
@@ -1369,6 +1371,12 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         }
         Kind::Dir(_) if !write => Some(-EISDIR),
         Kind::Binder(_) => Some(-(EINVAL as i64)),
+        Kind::Snapshot(_) if write => Some(-(EBADF as i64)),
+        Kind::Snapshot(_) => Some(super::control::snapshot_read(
+            fd,
+            &one(buf, len),
+            Some(pos as u64),
+        )),
         Kind::Content => None,
         Kind::Knob(k) if matches!(&*k, super::knob::Knob::Control(_)) => {
             let super::knob::Knob::Control(p) = &*k else {
@@ -1816,6 +1824,9 @@ pub fn lseek(a: [u64; 6]) -> i64 {
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
+    if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
+        return super::control::seek(pin.descriptor().as_raw_fd(), None, a[1] as i64, a[2] as i32);
+    }
     if let Some(Kind::Knob(k)) = pin.kind()
         && let super::knob::Knob::Control(path) = &**k
     {
@@ -1991,6 +2002,9 @@ fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     stat_fd_kernel(fd)
 }
 pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
+    if matches!(fdtab::get(fd), Some(Kind::Snapshot(_))) {
+        return super::control::snapshot_stat(fd).map_err(|e| -(e as i64));
+    }
     if let Some(reference) = fdtab::path_reference(fd).filter(|r| r.is_control()) {
         return reference
             .stat(fd)
@@ -2435,6 +2449,16 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
     a[0] = pin.descriptor().as_raw_fd() as u64;
     if let Some(file) = super::fuse_client::get(a[0] as i32) {
         return put_fuse_statfs(&file.route, a[1]);
+    }
+    if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
+        let stat = LinuxStatfs {
+            f_type: 0x9fa0,
+            f_bsize: 4096,
+            f_namelen: 255,
+            f_frsize: 4096,
+            ..Default::default()
+        };
+        return put_user_struct(&stat, a[1]);
     }
     if super::control::shared(pin.kind()) {
         let Some(host) = user_try!(super::control::path(a[0] as i32)) else {

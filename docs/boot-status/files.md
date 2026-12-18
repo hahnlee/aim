@@ -149,6 +149,13 @@ The control value and permissions still belong to the directory.
 The runtime supplies file readiness because Darwin cannot poll a shared
 memory descriptor directly.
 
+Ordinary read-only proc snapshots, including maps, status, mount and
+network tables, store immutable bytes after the shared description.
+Aliases share the offset. Positional reads leave it unchanged, and
+reopening the proc fd generates a new snapshot. The guest cannot map
+the private header. Special handlers such as proc memory, writable
+transactions and mapped SELinux status retain their own backing.
+
 Directory checks reuse the current walk's kernfs stat and omit sysfs
 listings. Opening a proc file canonicalizes its name once. Kernel file
 writes gather the caller's buffers directly into the request.

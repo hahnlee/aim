@@ -1,8 +1,7 @@
 //! `/proc` and `/sys`, synthesized from Darwin state (after FreeBSD's
 //! linprocfs/linsysfs, BSD-2-Clause).
 //!
-//! - Files are generated when opened and handed to the guest as an unlinked
-//!   temporary file, so reads, seeks and fstat behave like a regular file.
+//! - Read-only proc files are generated at open as shared memory snapshots.
 //! - Directories are directory streams with fixed entries (see `dir`).
 //! - Values init wrote under `<runtime>/kernfs/...`
 //!   (`docs/guest-init-contract.md` section 7) take precedence over the
@@ -115,6 +114,9 @@ pub(super) fn fd_guest_path_known(
     fd: i32,
     known: Option<(&FileStat, &Path)>,
 ) -> Result<String, Errno> {
+    if let Some(Kind::Snapshot(name)) = fdtab::get(fd) {
+        return Ok(name.to_string());
+    }
     if let Some(host) = super::control::path(fd)? {
         return vfs::guest_path_of_host(&host).ok_or(ENOENT);
     }
@@ -161,7 +163,10 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
     if let Some(Kind::TracePipe(open)) = fdtab::get(fd) {
         return Some(open.path.clone());
     }
-    if fdtab::path_reference(fd).is_some() || super::control::path(fd).transpose().is_some() {
+    if matches!(fdtab::get(fd), Some(Kind::Snapshot(_)))
+        || fdtab::path_reference(fd).is_some()
+        || super::control::path(fd).transpose().is_some()
+    {
         return fd_guest_path(fd).ok();
     }
     if let Some((inode, _)) = super::net::proc_socket_identity(fd) {
@@ -2022,6 +2027,13 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     let cloexec = flags & O_CLOEXEC != 0;
     let write = flags & O_ACCMODE != 0;
     let canon = canonical(guest);
+    let snapshot = |data: &[u8], cloexec: bool| {
+        if canon.starts_with("/proc/") && flags & super::fs::O_PATH == 0 {
+            super::control::snapshot(&canon, data, flags)
+        } else {
+            content_fd(data, cloexec)
+        }
+    };
     if canon == super::memfd::NOEXEC_SYSCTL {
         return Some(super::memfd::open_noexec(write, cloexec));
     }
@@ -2058,7 +2070,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
         return Some(if write {
             super::knob::open(&value, cloexec, super::knob::Knob::TimerSlack(p, tid))
         } else {
-            content_fd(&value, cloexec)
+            snapshot(&value, cloexec)
         });
     }
     // A process's oom_score_adj is its own value, not a recorded file.
@@ -2191,7 +2203,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 return Some(-(EACCES as i64));
             }
             match process_mount_points(host_pid) {
-                Ok(points) => content_fd(
+                Ok(points) => snapshot(
                     if info {
                         mountinfo(points)
                     } else {
@@ -2213,7 +2225,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 super::net::proc_table(&kind)
             };
             match table {
-                Ok(bytes) => content_fd(&bytes, cloexec),
+                Ok(bytes) => snapshot(&bytes, cloexec),
                 Err(error) => -(error as i64),
             }
         }
@@ -2227,7 +2239,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 // under kernfs like init's writes, or refuse.
                 return Some(record_write(guest, flags));
             }
-            content_fd(&data, cloexec)
+            snapshot(&data, cloexec)
         }
         Some(Node::Dir(list)) => dir_fd(&canon, list, cloexec),
         Some(Node::Denied(_)) => -(EACCES as i64),
@@ -2243,7 +2255,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                     return Some(-(EACCES as i64));
                 }
                 match process_mount_points(host_pid) {
-                    Ok(points) => content_fd(
+                    Ok(points) => snapshot(
                         if info {
                             mountinfo(points)
                         } else {
@@ -2258,7 +2270,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 dir_fd(&canonical(&target), list, cloexec)
             } else if let Some(Node::File(data)) = linked.filter(|_| !write) {
                 // /proc/mounts -> self/mounts.
-                content_fd(&data, cloexec)
+                snapshot(&data, cloexec)
             } else {
                 let r = match vfs::resolve(vfs::LINUX_AT_FDCWD, target.as_bytes(), true) {
                     Ok(r) => r,
@@ -2806,8 +2818,14 @@ mod tests {
                 crate::sys::shared_files::opened(super::open(path, 0, libc::O_RDONLY).unwrap());
             assert!(fd >= 0, "{path}: errno {}", -fd);
             let mut bytes = vec![0u8; 65536];
-            let length =
-                unsafe { libc::pread(fd as i32, bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+            let length = crate::sys::fs::pread64([
+                fd as u64,
+                bytes.as_mut_ptr() as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+            ]);
             assert!(length >= 0);
             bytes.truncate(length as usize);
             assert_eq!(crate::sys::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
