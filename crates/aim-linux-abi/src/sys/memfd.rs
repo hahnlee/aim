@@ -52,7 +52,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -403,32 +403,12 @@ fn note_viewer(k: Key, fd: i32) {
 
 /// The inode lock is separate from guest flock and record locks. Keep it
 /// through mmap, not just its seal check, as Linux's i_mmap_writable does.
-pub struct StateLock(OwnedFd);
-
-impl Drop for StateLock {
-    fn drop(&mut self) {
-        fdtab::unhide(self.0.as_raw_fd());
-    }
-}
+pub type StateLock = aim_storage::kernfs::MemfdLock;
 
 fn state_lock() -> Result<StateLock, i64> {
-    let _own = super::fork::spawn::own_fds();
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir().join(".state-lock"))
-        .map_err(|e| -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64))?;
-    let file = StateLock(unsafe { OwnedFd::from_raw_fd(fdtab::hide(file.into_raw_fd())) });
-    loop {
-        if unsafe { libc::flock(file.0.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        if errno::last() != errno::EINTR {
-            return Err(-(errno::last() as i64));
-        }
-    }
+    let root = crate::vfs::runtime_dir().ok_or(-(errno::ENODEV as i64))?;
+    StateLock::acquire(root)
+        .map_err(|e| -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64))
 }
 
 /// chmod and F_ADD_SEALS share the inode's seal/mode critical section.

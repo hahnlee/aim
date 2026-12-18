@@ -35,6 +35,7 @@ struct Entry {
 #[repr(C)]
 struct Table {
     writer: AtomicI32,
+    memfd_owner: AtomicI32,
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
@@ -473,16 +474,7 @@ impl Notifications {
     }
     pub fn lock(&self) -> NotificationGuard<'_> {
         let owner = unsafe { &(*self.ptr()).owner };
-        let pid = unsafe { libc::getpid() };
-        while let Err(other) = owner.compare_exchange(0, pid, Acquire, Acquire) {
-            if other != pid
-                && unsafe { libc::kill(other, 0) } < 0
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                let _ = owner.compare_exchange(other, 0, Release, Acquire);
-            }
-            std::thread::yield_now();
-        }
+        acquire(owner);
         NotificationGuard(self)
     }
 }
@@ -534,5 +526,35 @@ impl NotificationGuard<'_> {
             }
         }
         true
+    }
+}
+
+fn acquire(owner: &AtomicI32) {
+    let pid = unsafe { libc::getpid() };
+    while let Err(other) = owner.compare_exchange(0, pid, Acquire, Acquire) {
+        if other != pid
+            && unsafe { libc::kill(other, 0) } < 0
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            let _ = owner.compare_exchange(other, 0, Release, Acquire);
+        }
+        std::thread::yield_now();
+    }
+}
+
+pub struct MemfdLock(Arc<Region>);
+impl MemfdLock {
+    fn owner(&self) -> &AtomicI32 {
+        unsafe { &(*(self.0.0 as *const Table)).memfd_owner }
+    }
+    pub fn acquire(root: &Path) -> io::Result<Self> {
+        let lock = Self(mapping(Identity::from_stat(&stat(root)?).to_bytes(), true)?);
+        acquire(lock.owner());
+        Ok(lock)
+    }
+}
+impl Drop for MemfdLock {
+    fn drop(&mut self) {
+        self.owner().store(0, Release);
     }
 }

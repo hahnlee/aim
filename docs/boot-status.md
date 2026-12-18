@@ -16,6 +16,7 @@ share their masks through an atomic word in shared memory. Fresh and repeat
 headless boots verified odsign before the eventfd change. Shared atomic
 eventfd counters defer read notifications until the first blocking reader or readiness observer. Inotify watches share a
 per-runtime mutation ring across processes and check APFS generations.
+The memfd seal and mapping lock lives in the runtime shared table.
 Executable memfds use fork-shared Mach memory entries. With a readable
 descriptor, mprotect preserves unmapped bytes. Fixed-size data memfds
 reuse shared RW ranges via Mach remap. The Binder host shares read-only or

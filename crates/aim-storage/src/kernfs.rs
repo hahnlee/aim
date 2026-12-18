@@ -11,7 +11,7 @@ use std::{
 
 mod table;
 use table::Directory;
-pub use table::Notifications;
+pub use table::{MemfdLock, Notifications};
 
 pub fn retire(runtime: &Path) -> io::Result<()> {
     table::retire(runtime)
