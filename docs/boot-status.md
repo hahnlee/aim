@@ -118,6 +118,10 @@ masks use shared objects. Eventfd uses a shared counter and an anonymous pipe fo
 kqueue notifications. Read notifications start on first observation. Inotify shares a mutation
 ring across AIM processes and checks APFS generations.
 
+[Write protection checks](boot-status/performance.md#write-protection-checks)
+use Mach basic region information when one writable-capable region covers
+the request. Across 48 boots the overall effect was inconclusive.
+
 Each memfd inode owns its 2 MiB Mach entries directly. Shared views
 inherit sharing explicitly and source write checks query only basic Mach
 region information. See [memfd measurements](boot-status/performance.md#memfd-shared-views). Shared memory

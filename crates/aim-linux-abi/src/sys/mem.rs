@@ -962,6 +962,7 @@ fn mprotect_owned(a: [u64; 6]) -> i64 {
     // Check VM_MAYWRITE before executable/JIT replacement can raise the
     // host maximum protection of a read-only shared mapping.
     if prot & PROT_WRITE != 0
+        && !patch::vm::permits_write(addr, addr + len)
         && vmmap::infos(addr, addr + len)
             .any(|r| r.shared && r.max_prot & libc::PROT_WRITE as u32 == 0)
     {

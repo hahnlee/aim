@@ -2,6 +2,21 @@
 
 [Boot status](../boot-status.md)
 
+## Write protection checks
+
+For mprotect adding write permission, one Mach region whose maximum
+protection includes write can establish eligibility for the entire range.
+Other requests still check shared mappings individually. A regression test
+places a sealed memfd after a writable page and checks EACCES across both.
+
+On the first 16 KiB of a populated 16 MiB private anonymous mapping,
+median thread CPU for 1,000 repeated writable requests fell from 6.700
+to 0.748 ms across 12 pairs. Alternating read-only and writable permissions
+for 1,000 cycles took 1.954 vs 2.050 ms. Against 569f5567a, 48 serial
+headless boots with reversed order in the second half gave 1.751 vs
+1.748 s fresh and 1.428 vs 1.434 s on restart. Of 12 pairs per mode,
+six fresh starts and five restarts improved.
+
 ## Memfd shared views
 
 The source consists of shared Mach entries. Views request shared
