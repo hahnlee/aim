@@ -134,6 +134,17 @@ pairs of stopped clones reduced median preload from 270 to 240 ms
 (faster in all six) and boot completion from 2.618 to 2.577 s (four
 faster). The full boot delta includes variation outside preload.
 
+### ART region release
+
+In six alternating pairs against e4af06903, batching adjacent free
+regions reduced median boot from 1.626 to 1.608 s (six wins, median
+paired gain 24 ms). Zygote CPU through 3.45 s fell from 526 to 489 ms,
+excluding children. Separate traces of the Zygote main thread between
+preload end and SystemServer run counted 16,392 `MADV_DONTNEED` calls
+before batching, 4,193 after batching free regions and 95 after also
+batching full clears. Time inside the calls fell from 11.06 to 3.41 to
+1.15 ms. All three traces requested about 4.31 GiB across multiple GCs.
+
 ### Boot image compilation
 
 Six alternating pairs per comparison used the same host binaries and

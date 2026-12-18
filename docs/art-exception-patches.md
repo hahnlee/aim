@@ -35,8 +35,8 @@ nterp rewrites in `crates/art-bootstrap/src/runtime_art/nterp.rs` and the
 `ImageWriter::IsInBootImage` rewrite in `runtime_art/dex2oat.rs` (removed;
 see git history).
 
-The new series is 8 patches, 4,710 lines as files (+1,541 / -348 changed
-lines, 320 hunks), against 9,771 lines for the 184 Darwin patches. It contains
+The new series is 9 patches, 4,742 lines as files (+1,556 / -350 changed
+lines, 322 hunks), against 9,771 lines for the 184 Darwin patches. It contains
 no Darwin, Mach or Apple code.
 
 ## How the window works
@@ -121,6 +121,7 @@ subtrees. The files of the patches are disjoint.
 | `0006-arm64-codegen-heap-base.patch` | 1,434 | +574 -95 | Optimizing arm64 code generator; the shared `ReferenceCodegenARM64` helper |
 | `0007-arm64-intrinsics-heap-base.patch` | 993 | +205 -109 | arm64 intrinsics |
 | `0008-arm64-jni-and-baseline-heap-base.patch` | 246 | +94 -12 | JNI compiler and the baseline (fast) compiler |
+| `0009-release-contiguous-free-regions.patch` | 32 | +15 -2 | Batch the concurrent copying collector’s free-region discard calls |
 
 ### Hunks
 
@@ -273,6 +274,17 @@ and `NormalizeMethodPointer` (32-bit logical `ArtMethod*` at frame build), the
 arm64 `TestMarkBit` decodes before reading the lock word; the baseline
 compiler (`fast_compiler_arm64.cc`) decodes receivers, field holders and
 checkcast objects and uses 64-bit root literals.
+
+**0009 — concurrent copying collector**. During eager release,
+`RegionSpace::ReleaseFreeRegions` holds the region lock and passes one
+range per contiguous run of free regions to `madvise(MADV_DONTNEED)`.
+A live region or a gap in the address space ends the run. A full
+`RegionSpace::Clear` resets every region's metadata and then zeroes and
+protects the contiguous span once under the same lock. The final region
+tracks any reduction of the growth limit. The collector
+chooses when to release memory and which regions are free as before.
+Keep the integer result for the existing failure check. Converting it to
+`bool` lost [the error value −1](https://github.com/hahnlee/aim/issues/3285).
 
 Not ported, although they came with (a) patches: the X0 jobject-return hunks of
 0095 (upstream Android already returns 64-bit jobjects in the same register),

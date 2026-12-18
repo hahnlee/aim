@@ -845,7 +845,7 @@ reason = "bionic queries canonical image paths and the possible and online CPU c
 [[replace]]
 path = "/apex/com.android.art/lib64/libart.so"
 source = "target/aim/art/stripped/lib64/libart.so"
-reason = "the ART exception: heap references are offsets in a window above 4 GiB, since macOS maps nothing below"
+reason = "the ART exception: heap references are offsets in a window above 4 GiB, since macOS maps nothing below. Return adjacent free GC regions to the kernel in one call (ADR 0012)"
 
 [[replace]]
 path = "/apex/com.android.art/lib64/libartbase.so"

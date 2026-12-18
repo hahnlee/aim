@@ -74,7 +74,9 @@ programs, and implement only what lies below it.
      `__PAGEZERO`), but ART stores managed references as absolute 32-bit
      addresses. `libart` (with its compiler and dex2oat) is therefore built
      from AOSP source with the base-relative compressed-reference patches, as
-     Android ELF. The regenerated primary boot image uses `speed` to compile
+     Android ELF. The copying collector batches adjacent free regions in
+     one discard per run under its region lock, preserving the release
+     policy and ranges. The regenerated primary boot image uses `speed` to compile
      more framework code ahead of time, keeping the original profiles for
      image layout. Mainline extensions retain `verify`. The patch series, its
      build and the boot image plan are in `docs/art-exception-patches.md`.
