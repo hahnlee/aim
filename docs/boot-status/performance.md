@@ -2,6 +2,24 @@
 
 [Boot status](../boot-status.md)
 
+## Verity identity batches
+
+Fork admission and bulk unmap transfer the existing 80-byte frames in
+bounded groups. The receiver checks peer liveness on each read, rejects
+descriptors and duplicate identities, validates every frame and stops at
+the advertised count before the handoff. A split frame can span reads.
+
+Against 01ec9b0a3, eight alternating pairs per DATA state with temporary
+timing around the fork lease request reduced the median of per-boot
+Zygote medians from 319 to 78 µs with empty DATA and 350 to 81 µs on
+restart. All 16 pairs improved. The median batch contained 90 identities.
+
+In 64 separate uninstrumented headless boots, median guest-init time
+moved from 1.850 to 1.825 s with empty DATA (9/16 pairs improved) and
+1.483 to 1.474 s on restart (10/16). At completion, summed CPU time
+including children moved from 6.189 to 6.218 s and 5.353 to 5.266 s.
+The lease improvement was more consistent than the end-to-end change.
+
 ## Executable module lifetimes
 
 [Executable module diagnostics](https://github.com/hahnlee/aim/issues/3328)

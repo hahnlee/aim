@@ -75,7 +75,8 @@ Lease pipes carry no data and need no nonblocking setup. The owner checks
 pipe identities only on writer import. Final close signals EOF to the owner.
 The three fs-verity listeners block on connections and a shared shutdown
 socket. Idle SCM channels wait for a full request or EOF. Authentication
-and response deadlines are unchanged.
+and response deadlines are unchanged. [Fork and unmap requests](boot-status/performance.md#verity-identity-batches)
+transfer up to 128 fs-verity frames at a time on the same authenticated stream.
 
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. File and directory creation reuse the initial child
