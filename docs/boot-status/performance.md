@@ -2,6 +2,56 @@
 
 [Boot status](../boot-status.md)
 
+## Native runtime comparison
+
+On 2026-12-19, release builds 5fa5fd07c and 4c31169cd ran serially on
+the same Mac and Android 16 image. After warming each host runtime,
+the order alternated ABBA. Each fresh start used a new DATA volume,
+immediately restarted with the same build. A separate series cloned one
+stopped volume before every start. All 80 headless runs reached
+`sys.boot_completed=1`, passed odsign verification and detached DATA.
+
+| Median from guest-init to boot property | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Empty DATA | 2.003 s | 1.990 s | 11/16 |
+| Restart | 1.633 s | 1.644 s | 8/16 |
+| Identical DATA clones | 1.713 s | 1.696 s | 5/8 |
+
+No consistent boot speedup. Property preparation was shorter in all 32
+fresh/restart pairs, but only by 2–3 ms at the median.
+
+At 60 s after LMKD boot completion, the median live process count in
+the cloned runs was 150 for both builds. The sample sums Darwin
+`proc_pid_rusage` counters over the live aimctl process tree. CPU is
+cumulative user plus system time excluding exited children. Summed
+physical footprint is not a measurement of free memory on the Mac.
+
+| Median at 60 s | Before | After | Lower pairs |
+| --- | ---: | ---: | ---: |
+| Physical footprint | 5,220 MiB | 4,472 MiB | 8/8 |
+| CPU time | 71.17 s | 67.18 s | 7/8 |
+| Retired instructions | 450.4 billion | 432.0 billion | 8/8 |
+| Package idle wakeups | 51,099 | 28,242 | 8/8 |
+
+At the LMKD marker footprint first rose from 1,237 to 1,389 MiB on
+clones. Matching WebView zygote PIDs showed 4 vs 158 MiB then, and
+430 vs 157 MiB one second later. The entire tree at one second used
+3,254 vs 2,868 MiB. At 60 s WebView zygote and the WebView APK process
+each accounted for about 273 MiB of the reduction. CPU time fell from
+1.93 to 0.66 s for the lock holder and 5.58 to 4.69 s for guest-init.
+
+One additional 10-minute run per build used the same clone, new build
+first. Between minutes 5 and 10, guest-init averaged 2.031% vs 0.471%
+of one CPU core and 562.8 vs 57.6 package idle wakeups per second
+(baseline vs new). At 10 minutes the full process tree used 5,057 vs
+4,469 MiB across 151 vs 152 live processes. These are single observations.
+
+A separate smoke check rebuilt after the procfs test change in a90c73489.
+The first launch of that host build took 2.672 s on empty DATA, including
+1.452 s to Zygote. Four more empty volumes on the same build gave a
+1.974 s median. The paired measurements above exclude first launch of
+each host build. They include first boot of Android on empty DATA.
+
 ## Private executable mappings
 
 For copied mappings the host reads the file range directly into the new
@@ -175,6 +225,17 @@ pairs. Checking the proof once during transfer reduced median elapsed time
 from 654 to 576 µs. The 512-byte read phase was more variable (4.25 vs
 4.38 ms). The probe also verified offsets, writer exclusion during enable,
 and an I/O error for a corrupt proof.
+
+Truncation skips mode publication on files without set-ID bits.
+Across 12 alternating pairs, CPU for 1,000 unprivileged size changes
+fell from 28.65 to 15.48 ms.
+
+Single-buffer regular file reads use Darwin read or pread after the
+existing offset and verity checks. In 12 alternating pairs of 32,768
+cached 4 KiB reads, host thread CPU per call fell from 410 to 372 ns
+sequentially and 346 to 307 ns at a fixed offset. In 16 serial boots
+against 8ba6793df, median guest-init time was 1.943 vs 1.907 s fresh
+and 1.645 vs 1.677 s on restart. Overall boot impact is inconclusive.
 
 ## Mapping reports
 

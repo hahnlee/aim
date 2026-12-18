@@ -9,39 +9,22 @@ and completion markers.
 
 ## Latest check · 2026-12-19
 
-Proc maps and smaps format headers into the final report buffer. Unnamed
-regions need no split list. See [memory measurements](boot-status/performance.md#mapping-reports).
+With host binaries warmed up, 64 serial headless boots against 5fa5fd07c
+showed median guest-init time moving from 2.003 to **1.990 s** with
+empty DATA and from 1.633 to **1.644 s** on restart. In eight more
+pairs using identical DATA clones, footprint 60 seconds after boot fell by
+**749 MiB** and cumulative CPU by **5.6%**. See the
+[comparison and sampling limits](boot-status/performance.md#native-runtime-comparison).
 
-[Path lookup](boot-status/files.md#app-data-setup) uses stack storage
-for short host paths during lstat. CPU for 296 newfstatat calls fell
-by 0.5%. Across 32 traced boots, median first boot was 2.090 vs 1.912 s.
-Restart results varied with run order.
-
-[App data setup](boot-status/files.md#app-data-setup) reuses the resolved
-parent path after mkdirat when its mapping matches. Creating 130 directories
-used 6.8% less thread CPU. In 16 traced boots the install batch latency
-was nearly unchanged and median boot time increased.
-
-Chmod and chown reuse the locked
-inode identity on pinned descriptors. A batch of
-260 metadata records used 1.9% less thread CPU. Boot time did not improve
-in 16 Binder-traced runs.
+[App data setup](boot-status/files.md#app-data-setup) reuses resolved
+parent paths for mkdirat, short stack buffers for lstat and pinned inode
+identities for chmod and chown. [File opens](boot-status/files.md#file-opens)
+use one mount snapshot for FUSE and kernel filesystem selection.
 
 [Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) reuse
-one control mapping per request. Thread CPU for 2,166 repeated pins fell
-from 8.40 to 4.18 ms. In 32 boots, median restart time rose from 1.575 to
-1.622 s, with most of the difference before the SystemServer start marker.
-
-[File opens](boot-status/files.md#file-opens) now use one mount snapshot
-for FUSE and kernel filesystem selection. Isolated lookup CPU fell from
-36.7 to 13.3 ns. Full boot results varied by launch mode.
-
-Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
-can now synchronize with peers waiting in kevent on host-only buffers.
-Across 16 serial boots with the same single-buffer read path in both builds,
-median guest-init time was 2.069 vs 2.145 s fresh and 1.629 vs 1.664 s on
-restart. Median surviving-process CPU seconds were 5.405 vs 5.325 and
-4.02 vs 3.97 respectively. The faster barrier did not shorten these boots.
+a control mapping per request. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
+can synchronize with peers waiting in kevent on host-only buffers.
+Proc maps and smaps write headers into the [report buffer](boot-status/performance.md#mapping-reports).
 
 Guest-init queries display density in parallel with runtime and property
 area setup. The property preparation interval fell by about 4 ms in
@@ -85,15 +68,6 @@ FUSE marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
 calls on the same process and Binder port can share a private duplicate.
 The last caller releases it, even after a concurrent guest close.
 
-In 24 serial headless boots (ABCCBA twice, fresh DATA then restart per
-build), all runs reached `sys.boot_completed=1`, verified odsign and detached
-DATA. Median guest-init times before shared-memory migration, after migration
-and after record-lock optimization were 1.835 / 1.979 / **1.984 s** fresh
-and 1.468 / 1.758 / **1.653 s** on restart. At LMKD boot completion the
-median CPU seconds of surviving guest-init, linux-run and aim-logd processes
-were 5.570 / 5.720 / **5.135** fresh and 4.215 / 4.910 / **4.055** on
-restart. These exclude exited processes. All builds used the same GPU daemon.
-
 POSIX lock holders handle [nonblocking requests](boot-status/performance.md#record-locks)
 on their receive thread. Conflicting blocking locks retain cancellable workers.
 
@@ -114,19 +88,12 @@ ELF analysis skips four-word groups with no matching instruction family.
 The [load-time patcher](boot-status/performance.md#branch-islands) checks
 branch reach before creating writable and executable views of a stub island.
 
-DATA writes check the writer lease before charging space and check the
-verity proof once after revalidating the pinned inode. Other metadata
+[DATA reads](boot-status/performance.md#data-writes) with one buffer use
+Darwin read or pread after offset and verity checks. Writes check the
+writer lease before charging space and check the verity proof once after
+revalidating the pinned inode. Other metadata
 mutations retain their own proof checks. Truncation still removes file
 capabilities but skips mode publication when no set-ID bits are present.
-Across 12 alternating pairs, CPU for 1,000 unprivileged size changes
-fell from 28.65 to 15.48 ms.
-
-Single-buffer regular file reads use Darwin read or pread after the
-existing offset and verity checks. In 12 alternating pairs of 32,768
-cached 4 KiB reads, host thread CPU per call fell from 410 to 372 ns
-sequentially and 346 to 307 ns at a fixed offset. In 16 serial boots
-against 8ba6793df, median guest-init time was 1.943 vs 1.907 s fresh
-and 1.645 vs 1.677 s on restart. Overall boot impact is inconclusive.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.
@@ -163,24 +130,11 @@ standalone App Host removal.
 Settings resumed and rendered in both fullscreen and freeform. The
 `activity` and `package` services were present and `aim.app_host` was absent.
 
-At ce3c2f03a, six alternating pairs of serial restarts used separate
-disposable DATA clones after warm-up. The original SystemServer set `sys.boot_completed=1`
-at a median **1.589 s** from guest-init (1.581–1.654 s), versus
-1.600 s before reusing canonical mount paths for permission lookups.
-Only three pairs improved. Zygote started at 497 ms. Guest-init CPU
-through 3.45 s was 1.664 s, excluding children (previously 1.663 s).
-One restart logged the known [GMS crash](https://github.com/hahnlee/aim/issues/3258)
-after boot. The app run logged
-[aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
-and detached normally.
-BPF and odsign verification passed. ActivityManager sometimes dropped
-the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
-
-Settings, Clock, Contacts, Files and Calendar rendered.
-The subsequent [regular file open change](boot-status/files.md#file-opens)
-reduced CPU in isolated tests. Its boot comparison stopped after three
-complete pairs, so the median above remains the last full measurement.
+Settings, Clock, Contacts, Files and Calendar rendered in earlier checks.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
+Known intermittent failures include a [GMS crash](https://github.com/hahnlee/aim/issues/3258),
+[aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
+and ActivityManager dropping the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).
 Use `aimctl start --android-logd` for Android logd.
