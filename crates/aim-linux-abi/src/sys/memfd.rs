@@ -1652,6 +1652,45 @@ mod tests {
     }
 
     #[test]
+    fn sealed_reader_has_anonymous_pages() {
+        const TEST: &str = "sys::memfd::tests::sealed_reader_has_anonymous_pages";
+        if fdtab::isolated_kernel_test(TEST) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let name = format!("dev.aim.test.sealed.{}", std::process::id());
+        let _server = aim_binder_host::server::Server::start(&name).unwrap();
+        super::super::binder::init(&name).unwrap();
+        let fd = create("sealed", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
+        assert_eq!(unsafe { libc::ftruncate(fd, (2 * PAGE) as i64) }, 0);
+        assert_eq!(
+            unsafe { libc::pwrite(fd, b"abc".as_ptr().cast(), 3, PAGE as i64) },
+            3
+        );
+        assert_eq!(add_seals(fd, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE), 0);
+        let Shared::Done(at) = map_shared(
+            fd,
+            super::super::arena::LO,
+            PAGE,
+            libc::PROT_READ,
+            false,
+            PAGE,
+        ) else {
+            panic!("missing entry")
+        };
+        assert!(at > 0);
+        close(fd);
+        let region = vmmap::region_at(at as u64).unwrap();
+        assert!(region.file.is_none());
+        assert_eq!(region.usage.max_prot & libc::PROT_WRITE as u32, 0);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(at as *const u8, 4) },
+            b"abc\0"
+        );
+        unmap(at as u64, PAGE);
+    }
+
+    #[test]
     fn fixed_reader_uses_shared_memory_entry() {
         const TEST: &str = "sys::memfd::tests::fixed_reader_uses_shared_memory_entry";
         const CHILD: &str = "memfd-reader-client";

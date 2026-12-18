@@ -119,6 +119,39 @@ fn create_path_fileport(
     Ok((vec![(port, mach::MOVE_SEND)], out.0))
 }
 
+/// Populate a private Mach object before distributing its read-only right.
+/// The file remains the recovery source when the bounded cache evicts it.
+fn sealed_entry(fd: i32, len: u64) -> Result<Port, Errno> {
+    let (writer, base) = mach::new_shared_memory(len).map_err(|_| errno::ENOMEM)?;
+    mach::release_send(writer);
+    let result = (|| {
+        let mut offset = 0;
+        while offset < len {
+            // SAFETY: only the broker can access this fresh allocation.
+            let count = unsafe {
+                libc::pread(
+                    fd,
+                    (base + offset) as *mut _,
+                    (len - offset) as usize,
+                    offset as i64,
+                )
+            };
+            if count < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            if count <= 0 {
+                return Err(5);
+            }
+            offset += count as u64;
+        }
+        mach::share_read_only(base, len).map_err(|_| errno::ENOMEM)
+    })();
+    mach::unmap(base, len);
+    result
+}
+
 /// The service thread owns these rights. Eviction leaves existing guest
 /// mappings alive. A fileport proves access on every lookup, even a hit.
 fn memfd_entry(
@@ -151,16 +184,20 @@ fn memfd_entry(
     }
     let identity = crate::regular_file::identity_from_stat(&st).map_err(|_| errno::EINVAL)?;
     let len = st.st_size as u64;
+    let sealed = |attr: &std::ffi::CStr| -> Result<bool, Errno> {
+        // SAFETY: query the attribute length on the retained description.
+        match unsafe { libc::fgetxattr(raw, attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } {
+            1 => Ok(true),
+            -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR) => {
+                Ok(false)
+            }
+            _ => Err(errno::EINVAL),
+        }
+    };
     // A later WRITE or FUTURE_WRITE seal must revoke new grants even
     // when an earlier caller populated the writable cache.
-    if writable {
-        for attr in [c"dev.aim.memfd.seal.8", c"dev.aim.memfd.seal.10"] {
-            if unsafe { libc::fgetxattr(raw, attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0
-                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR)
-            {
-                return Err(errno::EPERM);
-            }
-        }
+    if writable && (sealed(c"dev.aim.memfd.seal.8")? || sealed(c"dev.aim.memfd.seal.10")?) {
+        return Err(errno::EPERM);
     }
     let port = if let Some((_, _, _, right)) = entries
         .iter()
@@ -169,30 +206,41 @@ fn memfd_entry(
         right.as_port()
     } else {
         // F_SEAL_SHRINK and F_SEAL_GROW make the entry extent stable.
-        for attr in [c"dev.aim.memfd.seal.2", c"dev.aim.memfd.seal.4"] {
-            if unsafe { libc::fgetxattr(raw, attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } != 1 {
-                return Err(errno::EINVAL);
+        if !sealed(c"dev.aim.memfd.seal.2")? || !sealed(c"dev.aim.memfd.seal.4")? {
+            return Err(errno::EINVAL);
+        }
+        // Bound anonymous storage to 64 MiB across the 64 cached rights.
+        // Only non-executable objects with locked mode can use a reader
+        // that cannot later acquire execute permission. EXEC on an
+        // executable file can imply WRITE despite live writable views.
+        let immutable = !writable
+            && len <= 1024 * 1024
+            && sealed(c"dev.aim.memfd.seal.8")?
+            && st.st_mode & 0o111 == 0
+            && sealed(c"dev.aim.memfd.seal.20")?;
+        let port = if immutable {
+            sealed_entry(raw, len)?
+        } else {
+            // Share the vnode pages directly, including changes made through
+            // writable mappings that predate F_SEAL_FUTURE_WRITE.
+            let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len as usize,
+                    prot,
+                    libc::MAP_SHARED,
+                    raw,
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return Err(errno::ENOMEM);
             }
-        }
-        // Share the vnode pages directly, including changes made through
-        // writable mappings that predate F_SEAL_FUTURE_WRITE.
-        let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len as usize,
-                prot,
-                libc::MAP_SHARED,
-                raw,
-                0,
-            )
+            let entry = mach::share_pages(base as u64, len, prot);
+            mach::unmap(base as u64, len);
+            entry.map_err(|_| errno::ENOMEM)?
         };
-        if base == libc::MAP_FAILED {
-            return Err(errno::ENOMEM);
-        }
-        let entry = mach::share_pages(base as u64, len, prot);
-        mach::unmap(base as u64, len);
-        let port = entry.map_err(|_| errno::ENOMEM)?;
         if entries.len() == 64 {
             entries.pop_front();
         }

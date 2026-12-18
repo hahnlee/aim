@@ -20,7 +20,9 @@ descriptor, mprotect preserves unmapped bytes. Fixed-size data memfds
 reuse shared RW ranges via Mach remap. The Binder host shares read-only or
 writable Mach entries for page-aligned fixed-size memfds, checking access
 and write seals on each writable grant.
-Their pages and FD transfer remain file-backed.
+On a cache miss, fixed-size non-executable memfds up to 1 MiB with
+WRITE and EXEC sealed use anonymous Mach pages for read-only mappings. The file
+still supplies the initial bytes, cache refills and FD transfer.
 With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
