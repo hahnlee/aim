@@ -249,22 +249,22 @@ pub const TIMERFD_EXPIRY: u64 = 1 << 62;
 /// Changes to the shared open description can advance a deadline even
 /// when the process setting it exits before the timer fires.
 pub(super) fn watch_timer(fd: i32) -> Result<(), i32> {
-    watch_write(fd, TIMERFD_EXPIRY)
+    watch_change(fd, TIMERFD_EXPIRY, libc::EVFILT_READ, 0)
 }
 
 const CLOCK_CHANGE: u64 = 1 << 61;
 
 pub(super) fn watch_clock(fd: i32) -> Result<(), i32> {
-    watch_write(fd, CLOCK_CHANGE)
+    watch_change(fd, CLOCK_CHANGE, libc::EVFILT_VNODE, libc::NOTE_WRITE)
 }
 
-fn watch_write(fd: i32, udata: u64) -> Result<(), i32> {
+fn watch_change(fd: i32, udata: u64, filter: i16, fflags: u32) -> Result<(), i32> {
     let kq = timer_kq(-1).ok_or(crate::errno::EIO)?;
     let change = libc::kevent64_s {
         ident: fd as u64,
-        filter: libc::EVFILT_VNODE,
+        filter,
         flags: libc::EV_ADD | libc::EV_CLEAR,
-        fflags: libc::NOTE_WRITE,
+        fflags,
         data: 0,
         udata,
         ext: [0, 0],

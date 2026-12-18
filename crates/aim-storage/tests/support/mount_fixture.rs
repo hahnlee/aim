@@ -1,27 +1,20 @@
-// Corrupt an existing fixture's committed copy while its owner is stopped.
+// Inspect or corrupt a committed receipt while the fixture owner is stopped.
+pub fn snapshot(table: &std::path::Path, pid: i32) -> std::io::Result<[u8; 2044]> {
+    aim_storage::process_namespace::mount_table(table, false)?
+        .access(None, false, |b| {
+            Ok((b[..4] == pid.to_le_bytes()).then_some(*b))
+        })?
+        .ok_or(std::io::ErrorKind::NotFound.into())
+}
 pub fn overwrite(table: &std::path::Path, pid: i32, text: impl AsRef<[u8]>) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(table.join(".mount-namespaces"))?;
-    file.lock()?;
-    for offset in (0..file.metadata()?.len()).step_by(4096) {
-        let mut word = [0; 8];
-        file.read_exact_at(&mut word, offset)?;
-        let active = u64::from_ne_bytes(word);
-        if !(1..=2).contains(&active) {
-            continue;
-        }
-        let at = offset + 8 + (active - 1) * 2044;
-        let mut key = [0; 4];
-        file.read_exact_at(&mut key, at)?;
-        if key == pid.to_le_bytes() {
-            let text = text.as_ref();
-            assert!(text.len() <= 2036);
-            file.write_all_at(&(text.len() as u32).to_le_bytes(), at + 4)?;
-            return file.write_all_at(text, at + 8);
-        }
-    }
-    Err(std::io::ErrorKind::NotFound.into())
+    let mut bytes = snapshot(table, pid)?;
+    let text = text.as_ref();
+    assert!(text.len() <= 2036);
+    bytes[4..8].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    bytes[8..8 + text.len()].copy_from_slice(text);
+    aim_storage::process_namespace::mount_table(table, false)?
+        .access(Some(&bytes), false, |b| {
+            Ok((b[..4] == pid.to_le_bytes()).then_some(()))
+        })?
+        .ok_or(std::io::ErrorKind::NotFound.into())
 }

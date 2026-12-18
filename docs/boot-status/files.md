@@ -261,6 +261,14 @@ five apps with 82 native forks and no fallback.
 
 ## Memory reports
 
+The guest VM walk pins registered kernfs tables and omits regions within
+their host address ranges from maps, smaps and smaps_rollup. Guest aliases
+such as mapped argument pages remain visible. In two diagnostic boots,
+SystemServer scanned about 170,000 pages in each of two sparse kernel
+tables before reaching the resident limits. Page accounting took 44.0 and
+44.7 ms with the tables visible, and 6.1 and 6.0 ms after excluding them.
+The first diagnostic also recorded slow individual ranges.
+
 One diagnostic boot per binary against 5cbe90286 recorded one
 `/proc/<pid>/smaps` open before boot completion. It used 52.25 vs
 46.10 ms of thread CPU. Walking the mappings took 14.21 vs 14.05 ms,
@@ -318,10 +326,9 @@ standalone pairs measured median process CPU of 9.92 vs 10.07 ms for
 smaps (9 faster) and 9.68 vs 9.82 ms for smaps_rollup (10 faster).
 Each process ran a warm-up and five measured reads per report.
 
-Large reports split at the mapping boundary nearest half the candidate
-pages. Each side needs at least 4,096 pages. Each half can split once
-more with 8,192 pages on both sides. The caller joins all workers before
-returning results in mapping order. A failed spawn scans its slice serially.
+Large reports group mappings into batches at VMA boundaries. Up to
+four workers including the caller take the largest remaining batches first.
+The caller joins all workers and emits results in address order.
 
 In three alternating diagnostic pairs against 2ffe4fee4, SystemServer's
 page scan took 7.21 vs 11.19 ms and full `smaps` generation took 17.42 vs

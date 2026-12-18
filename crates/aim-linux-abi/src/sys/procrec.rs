@@ -26,7 +26,7 @@
 //! pages (`fork::spawn`) and the child maps its copy from its own record.
 
 use aim_storage::process_record::Record;
-use std::os::unix::fs::FileExt as _;
+
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, AtomicU64, Ordering::*};
 
 use super::procfs::StackInfo;
@@ -138,31 +138,25 @@ pub fn init(s: &StackInfo) {
     let Ok(record) = Record::reserve(dir, STRINGS + (hi - lo)) else {
         return;
     };
-    let offset = record.offset();
+
     let strings: &[u8] = if hi > lo {
         // SAFETY: the string pages are this process's stack.
         unsafe { std::slice::from_raw_parts(lo as *const u8, (hi - lo) as usize) }
     } else {
         &[]
     };
-    if record.file.write_all_at(strings, offset + STRINGS).is_err() {
+    if record.write(STRINGS, strings).is_err() {
         return;
     }
-    let fd = std::os::fd::AsRawFd::as_raw_fd(&record.file);
-    // SAFETY: a fresh shared mapping of the record's table.
-    let table = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            TABLE,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd,
-            offset as i64,
-        )
+    let Some(addr) = crate::patch::vm::alias(
+        record.address(),
+        STRINGS,
+        None,
+        libc::PROT_READ | libc::PROT_WRITE,
+    ) else {
+        return;
     };
-    if table == libc::MAP_FAILED {
-        return;
-    }
+    let table = addr as *mut Table;
     // SAFETY: just mapped, for the life of the record.
     let t = unsafe { &*(table as *const Table) };
     let h = &t.header;
@@ -184,22 +178,13 @@ pub fn init(s: &StackInfo) {
     let old = OWN.swap(table.cast(), AcqRel);
     if !old.is_null() {
         // SAFETY: the previous program's table, no longer reachable.
-        unsafe { libc::munmap(old.cast(), TABLE) };
+        unsafe { libc::munmap(old.cast(), STRINGS as usize) };
     }
     super::thread::publish_threads();
     // SAFETY: replacing the string pages of our own stack with the same
     // bytes, from the record; no other thread runs yet.
-    let mapped = hi == lo
-        || unsafe {
-            libc::mmap(
-                lo as *mut _,
-                (hi - lo) as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                fd,
-                (offset + STRINGS) as i64,
-            )
-        } != libc::MAP_FAILED;
+    let mapped =
+        hi == lo || super::mem::remap_shared(lo, record.address() + STRINGS, hi - lo).is_ok();
     if mapped {
         MAPPED[0].store(lo, Relaxed);
         MAPPED[1].store(hi, Relaxed);
@@ -285,7 +270,7 @@ pub fn set_oom_of(pid: i32, values: [i32; 2]) -> bool {
     let mut b = [0u8; 8];
     b[..4].copy_from_slice(&values[0].to_le_bytes());
     b[4..].copy_from_slice(&values[1].to_le_bytes());
-    f.file.write_all_at(&b, f.offset() + OOM_AT).is_ok()
+    f.write(OOM_AT, &b).is_ok()
 }
 
 /// Record that this process dies of Linux signal `sig`, which Darwin
@@ -436,8 +421,9 @@ fn read_at(f: &Record, off: u64, len: usize) -> Vec<u8> {
         return Vec::new();
     }
     let mut v = vec![0u8; len];
-    let n = crate::errno::retry_io(|| f.file.read_at(&mut v, f.offset() + off)).unwrap_or(0);
-    v.truncate(n);
+    if f.read(off, &mut v).is_err() {
+        v.clear();
+    }
     v
 }
 

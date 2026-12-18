@@ -75,7 +75,8 @@ poll with no events and as a second edge to an edge-triggered one (#2711).
 epoll_ctl accepts a bpf map fd (#3054): a ring buffer reports EPOLLIN while
 its producer position is ahead of its consumer's, another map EPOLLERR, read on
 each wait as no knote fires for them; a program fd stays EPERM. Poll and select
-still report a map file's host readiness.
+use the same map readiness. Reopened maps use the existing bpffs inode
+for Darwin OFD locks. The map data stays in the shared arena.
 A pidfd's state is its open file's (the fd table's), so a dup, dup3 or
 F_DUPFD copy, and a fork child's copy of either, is the same pidfd for
 pidfd_send_signal, waitid(P_PIDFD) and poll/epoll, sharing one reap watch
@@ -113,12 +114,10 @@ host tty's owner and O_ASYNC are always the layer's, never Darwin's TIOCSPGRP
 or its foreground-group SIGIO (#2945). eventfd, timerfd, signalfd, epoll, pidfd,
 regular files and memfds keep their owner in the layer and, as on Linux, never
 signal it (#2858, #2859, #2860). The owner, the signal and a layer-kept O_ASYNC
-are a record in a private file that a fork child shares, so an F_SETOWN,
-F_SETSIG or F_SETFL in either reaches both; each event is signalled once, by
-the process holding a POSIX record lock on that file, and another takes the
-lock once that process stops watching (clears O_ASYNC, hands the owner to
-Darwin), closes the file or exits; changes to the record hold a second lock
-on it, so concurrent ones from two processes are not lost (#2861). Inherited
+share a double-buffered record in anonymous memory. A process-generation
+lock serializes publication and a separate election selects one sender.
+The winner resigns on close or when it stops watching. Another holder can
+reclaim the election after process death or host exec (#2861). Inherited
 inotify holders register late O_ASYNC changes through their process agents,
 using the setter's descriptor number for si_fd even after dup (#2953). An exec
 that runs linux-run again carries the record and the registration of each fd

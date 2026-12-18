@@ -1,7 +1,5 @@
-//! CLONE_FILES across Darwin processes. A private unlinked file owns
-//! the membership and serializes updates. Record locks are per process,
-//! disappear on death/exec and are never inherited by a fork child.
-//! Byte 0 is the transaction lock, byte pid+2 identifies a live member.
+//! CLONE_FILES and epoll groups use anonymous shared memory. Membership
+//! and transaction ownership expire on process exit or host exec.
 //! Process agents apply changes to their own guest slots before reply.
 use super::{fdtab, fs, ptrace};
 use crate::errno::{self, Errno};
@@ -20,38 +18,105 @@ fn pid() -> i32 {
     unsafe { libc::getpid() }
 }
 
-fn lock(fd: i32, start: i64, len: i64, op: i32, kind: i16) -> Result<libc::flock, Errno> {
-    let mut range = libc::flock {
-        l_start: start,
-        l_len: len,
-        l_pid: 0,
-        l_type: kind,
-        l_whence: libc::SEEK_SET as i16,
-    };
-    loop {
-        // SAFETY: a private file and a valid range for the fcntl operation.
-        if unsafe { libc::fcntl(fd, op, &mut range) } == 0 {
-            return Ok(range);
+use aim_storage::kernfs::ProcessLock;
+use std::{os::fd::IntoRawFd, sync::atomic::AtomicUsize};
+
+#[repr(C)]
+struct Group {
+    transaction: ProcessLock,
+    used: AtomicUsize,
+    members: [ProcessLock; 16384],
+}
+
+fn host(e: std::io::Error) -> Errno {
+    errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))
+}
+fn create_group() -> Result<i32, Errno> {
+    Ok(fdtab::hide(
+        super::shared_object::create(size_of::<Group>())?.into_raw_fd(),
+    ))
+}
+struct Mapping(*mut Group);
+impl Mapping {
+    fn new(fd: i32) -> Result<Self, Errno> {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size_of::<Group>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(errno::last());
         }
-        let error = errno::last();
-        if error != errno::EINTR {
-            return Err(error);
+        Ok(Self(ptr.cast()))
+    }
+}
+impl std::ops::Deref for Mapping {
+    type Target = Group;
+    fn deref(&self) -> &Group {
+        // Only internal zero-initialized shared descriptors are mapped.
+        unsafe { &*self.0 }
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.0.cast(), size_of::<Group>());
         }
     }
 }
-
-fn owner(fd: i32, start: i64, len: i64) -> Result<Option<i32>, Errno> {
-    let range = lock(fd, start, len, libc::F_GETLK, libc::F_WRLCK)?;
-    Ok((range.l_type != libc::F_UNLCK).then_some(range.l_pid))
+impl Group {
+    fn members(&self) -> &[ProcessLock] {
+        &self.members[..self.used.load(SeqCst)]
+    }
+    fn join(&self) -> Result<(), Errno> {
+        for entry in self.members() {
+            if entry.owner().map_err(host)? == Some(pid()) {
+                return Ok(());
+            }
+        }
+        for (index, entry) in self.members.iter().enumerate() {
+            if entry.elect().map_err(host)? {
+                self.used.fetch_max(index + 1, SeqCst);
+                return Ok(());
+            }
+        }
+        Err(errno::ENOSPC)
+    }
+    fn leave(&self) -> Result<(), Errno> {
+        for entry in self.members() {
+            entry.resign().map_err(host)?;
+        }
+        Ok(())
+    }
+    fn has(&self, peer: Option<i32>) -> Result<bool, Errno> {
+        for entry in self.members() {
+            if let Some(id) = entry.owner().map_err(host)?
+                && id != pid()
+                && peer.is_none_or(|p| p == id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    fn begin(&self) -> Result<(), Errno> {
+        while !self.transaction.elect().map_err(host)? {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        Ok(())
+    }
 }
 
 fn join(fd: i32) -> Result<(), Errno> {
-    // SAFETY: only the clone handover may carry this descriptor across exec.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return Err(errno::last());
     }
-    lock(fd, pid() as i64 + 2, 1, libc::F_SETLK, libc::F_WRLCK)?;
-    Ok(())
+    Mapping::new(fd)?.join()
 }
 
 pub(super) fn child(fd: Option<i32>) -> Result<(), Errno> {
@@ -68,13 +133,16 @@ pub(super) fn child(fd: Option<i32>) -> Result<(), Errno> {
 fn detach() -> Result<(), Errno> {
     let fd = FILE.swap(-1, SeqCst);
     if fd >= 0 {
+        let group = Mapping::new(fd)?;
+        group.transaction.resign().map_err(host)?;
+        group.leave()?;
         fdtab::close_fork_private(fd)?;
     }
     Ok(())
 }
 
 // An epoll inherited without CLONE_FILES shares only its open description.
-// Its lock file is independent of both processes' descriptor tables.
+// Its group is independent of both processes' descriptor tables.
 pub(super) struct Queue {
     fd: i32,
     id: u64,
@@ -83,7 +151,7 @@ pub(super) struct Queue {
 
 impl Queue {
     pub(super) fn create(id: u64) -> Result<Arc<Self>, Errno> {
-        let fd = fdtab::hide(crate::vfs::unnamed_file("linux-abi-epoll")?);
+        let fd = create_group()?;
         let queue = Self::load(fd, id);
         queue.join()?;
         Ok(queue)
@@ -110,7 +178,7 @@ impl Queue {
     }
 
     pub(super) fn has_peers(&self) -> Result<bool, Errno> {
-        Ok(owner(self.fd, 2, 0)?.is_some())
+        Mapping::new(self.fd)?.has(None)
     }
 
     pub(super) fn authorize(&self, peer: i32) -> Result<(), Errno> {
@@ -127,10 +195,13 @@ impl Queue {
         }
         let mut txn = Transaction {
             file: -1,
+            group: None,
             process: pid(),
             queue: Some(self.clone()),
         };
-        lock(self.fd, 0, 1, libc::F_SETLKW, libc::F_WRLCK)?;
+        let group = Mapping::new(self.fd)?;
+        group.begin()?;
+        txn.group = Some(group);
         txn.file = self.fd;
         Ok(txn)
     }
@@ -138,6 +209,9 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
+        if let Err(e) = Mapping::new(self.fd).and_then(|g| g.leave()) {
+            crate::diag!("epoll group leave: errno {e}");
+        }
         if let Err(error) = fdtab::close_fork_private(self.fd) {
             crate::diag!("epoll group close: errno {error}");
         }
@@ -147,16 +221,18 @@ impl Drop for Queue {
 pub(super) struct Transaction {
     queue: Option<Arc<Queue>>,
     file: i32,
+    group: Option<Mapping>,
     process: i32,
 }
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        // The child never owns the parent's record lock.
+        // The child never owns the parent's transaction.
         if self.process == pid() {
             if self.file >= 0
                 && (self.queue.is_some() || FILE.load(SeqCst) == self.file)
-                && let Err(e) = lock(self.file, 0, 1, libc::F_SETLK, libc::F_UNLCK)
+                && let Some(group) = &self.group
+                && let Err(e) = group.transaction.resign().map_err(host)
             {
                 crate::diag!("shared descriptor unlock: errno {e}");
             }
@@ -179,13 +255,14 @@ pub(super) fn begin(create: bool) -> Result<Option<Transaction>, Errno> {
     let mut txn = Transaction {
         queue: None,
         file: -1,
+        group: None,
         process: pid(),
     };
     if !active() {
         if !create {
             return Ok(None);
         }
-        let fd = fdtab::hide(crate::vfs::unnamed_file("linux-abi-files")?);
+        let fd = create_group()?;
         if let Err(error) = join(fd) {
             fdtab::close_fork_private(fd)?;
             return Err(error);
@@ -193,9 +270,11 @@ pub(super) fn begin(create: bool) -> Result<Option<Transaction>, Errno> {
         FILE.store(fd, SeqCst);
     }
     let fd = FILE.load(SeqCst);
-    lock(fd, 0, 1, libc::F_SETLKW, libc::F_WRLCK)?;
+    let group = Mapping::new(fd)?;
+    group.begin()?;
     txn.file = fd;
-    if !create && owner(fd, 2, 0)?.is_none() {
+    txn.group = Some(group);
+    if !create && !txn.group.as_ref().unwrap().has(None)? {
         detach()?;
         return Ok(None);
     }
@@ -247,23 +326,12 @@ impl Transaction {
         &self,
         mut apply: impl FnMut(i32) -> Result<(), Errno>,
     ) -> Result<(), Errno> {
-        // F_GETLK omits our own locks and need not return the lowest one.
-        let mut ranges = vec![(2, i32::MAX as i64 + 3)];
-        while let Some((lo, hi)) = ranges.pop() {
-            if lo >= hi {
-                continue;
-            }
-            let Some(peer) = owner(self.file, lo, hi - lo)? else {
-                continue;
-            };
-            let slot = peer as i64 + 2;
-            if !(lo..hi).contains(&slot) {
-                return Err(errno::EIO);
-            }
-            ranges.push((lo, slot));
-            ranges.push((slot + 1, hi));
-            if let Err(error) = apply(peer)
-                && owner(self.file, slot, 1)? == Some(peer)
+        let group = self.group.as_ref().unwrap();
+        for member in group.members() {
+            if let Some(peer) = member.owner().map_err(host)?
+                && peer != pid()
+                && let Err(error) = apply(peer)
+                && member.owner().map_err(host)? == Some(peer)
             {
                 return Err(error);
             }
@@ -297,11 +365,11 @@ pub(crate) fn authorize(peer: i32) -> Result<(), Errno> {
 }
 
 fn authorize_on(fd: i32, peer: i32) -> Result<(), Errno> {
-    if fd < 0
-        || peer <= 0
-        || owner(fd, 0, 1)? != Some(peer)
-        || owner(fd, peer as i64 + 2, 1)? != Some(peer)
-    {
+    if fd < 0 || peer <= 0 || peer == pid() {
+        return Err(errno::EPERM);
+    }
+    let group = Mapping::new(fd)?;
+    if group.transaction.owner().map_err(host)? != Some(peer) || !group.has(Some(peer))? {
         return Err(errno::EPERM);
     }
     Ok(())

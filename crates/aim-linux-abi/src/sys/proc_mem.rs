@@ -327,7 +327,15 @@ mod tests {
 
     #[test]
     fn forced_private_access_preserves_protections_and_file_contents() {
-        let fd = crate::vfs::unnamed_file("proc-mem-test").unwrap();
+        use std::os::fd::IntoRawFd;
+        let dir = aim_paths::Scratch::new("proc-mem");
+        let fd = std::fs::File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(dir.join("original"))
+            .unwrap()
+            .into_raw_fd();
         assert_eq!(
             unsafe { libc::pwrite(fd, b"original".as_ptr().cast(), 8, 0) },
             8

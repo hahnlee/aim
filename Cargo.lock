@@ -90,6 +90,7 @@ dependencies = [
 name = "aim-ashmem"
 version = "0.1.0"
 dependencies = [
+ "aim-storage",
  "libc",
 ]
 

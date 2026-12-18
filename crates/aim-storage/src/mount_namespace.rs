@@ -1,9 +1,9 @@
 //! Shared mount namespace generation journal (#1158). Mutations are serialized
 //! by the shared index. Each namespace publishes one atomic generation.
+#[cfg(test)]
+use std::io::Write;
 use std::{
-    fs,
-    io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    fs, io,
     path::{Path, PathBuf},
 };
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,51 +22,29 @@ pub struct Namespace {
     runtime: PathBuf,
     id: String,
 }
+use crate::{
+    kernfs::InodeState,
+    shared_table::{Kind, MemoryStripe, Records},
+};
 pub struct Generation {
+    _region: InodeState,
     offset: usize,
-    address: *mut std::sync::atomic::AtomicU64,
+    address: *const std::sync::atomic::AtomicU64,
 }
 unsafe impl Send for Generation {}
 unsafe impl Sync for Generation {}
 impl Generation {
-    fn open(path: &Path) -> io::Result<Self> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
-        file.set_len(crate::shared_table::PAGE as u64)?;
-        Self::map(&file, 0)
-    }
     fn counter(&self) -> &std::sync::atomic::AtomicU64 {
         // SAFETY: the offset selects an aligned atomic within the live mapping.
         unsafe { &*self.address.add(self.offset) }
     }
-    fn map(file: &fs::File, offset: u64) -> io::Result<Self> {
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                crate::shared_table::PAGE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                offset as i64,
-            )
-        };
-        if address == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            address: address.cast(),
-            offset: 0,
-        })
-    }
-
-    /// All namespaces in one runtime share a propagation journal.
     pub fn propagation(runtime: &Path) -> io::Result<Self> {
-        Self::open(&runtime.join("fuse-mounts.generation"))
+        let state = InodeState::open(runtime)?;
+        Ok(Self {
+            address: state.propagation(),
+            offset: 0,
+            _region: state,
+        })
     }
 
     /// Called under the journal lock before publishing a new table.
@@ -78,13 +56,6 @@ impl Generation {
 
     pub fn current(&self) -> u64 {
         self.counter().load(std::sync::atomic::Ordering::Acquire)
-    }
-}
-impl Drop for Generation {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.address.cast(), crate::shared_table::PAGE);
-        }
     }
 }
 impl Namespace {
@@ -105,9 +76,6 @@ impl Namespace {
     }
     pub fn generation(&self) -> io::Result<Generation> {
         Ok(Journal::lock(self)?.page)
-    }
-    fn directory(&self) -> PathBuf {
-        self.runtime.join("mount-namespaces")
     }
     fn read_unlocked(&self, journal: &Journal) -> io::Result<State> {
         let bytes = journal.read()?;

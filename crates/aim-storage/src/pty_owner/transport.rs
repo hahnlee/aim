@@ -2,7 +2,7 @@
 use super::{Endpoint, Pair, Readiness, Side};
 use crate::{
     posix_control::{SendRight, authenticate_actor, task},
-    private_fd::{PrivateFd, pipe},
+    private_fd::PrivateFd,
     process_namespace::ProcessIdentity,
 };
 use std::{
@@ -70,6 +70,15 @@ impl Drop for Port {
         }
     }
 }
+fn nonblocking_pipe() -> io::Result<(PrivateFd, PrivateFd)> {
+    let pair = crate::private_fd::pipe()?;
+    for fd in [&pair.0, &pair.1] {
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(pair)
+}
 struct Notification {
     read: PrivateFd,
     write: PrivateFd,
@@ -77,7 +86,7 @@ struct Notification {
 }
 impl Notification {
     fn new() -> io::Result<Self> {
-        let (read, write) = pipe()?;
+        let (read, write) = nonblocking_pipe()?;
         Ok(Self {
             read,
             write,
@@ -370,7 +379,7 @@ impl Registry {
     fn carrier(&mut self, right: &SendRight) -> io::Result<PrivateFd> {
         self.description(right)?;
         self.ensure_bridge()?;
-        let (reader, writer) = pipe()?;
+        let (reader, writer) = nonblocking_pipe()?;
         let key =
             crate::pipe_identity::key(writer.as_raw_fd())?.ok_or_else(|| error(libc::EPROTO))?;
         if crate::pipe_identity::info(reader.as_raw_fd())? != (key.1, key.0) {

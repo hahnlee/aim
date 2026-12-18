@@ -362,7 +362,7 @@ mod tests {
         none(read.as_raw_fd());
         drop((read, write));
         // Device nodes whose host files are regular: ashmem and dma-buf.
-        let region = aim_ashmem::read_only_region(b"region").unwrap();
+        let region = aim_ashmem::read_only_region(b"region",0).unwrap();
         none(region.as_raw_fd());
         let heap = super::super::dma_heap::open("/dev/dma_heap/system", 0).unwrap();
         none(heap as i32);

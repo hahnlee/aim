@@ -579,6 +579,11 @@ pub fn real_uid_of(pid: i32) -> Option<u32> {
     identity_of(pid).map(|id| id.uid[0])
 }
 
+pub(super) fn child_uid(pid: i32) -> Option<u32> {
+    let text = process_identity::exit_record(BY_PID.get()?, pid).ok()??;
+    Some(Identity::parse(&text).ok()?.uid[0])
+}
+
 /// The credentials of process `pid` of the namespace, for a permission
 /// check: a pid with no entry is root.
 fn target(pid: i32) -> Identity {

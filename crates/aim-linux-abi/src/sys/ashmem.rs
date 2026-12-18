@@ -1,29 +1,10 @@
-//! `/dev/ashmem`, Android's anonymous shared memory device (#195), over an
-//! unlinked host file like a memfd: read, fstat, `MAP_SHARED` mappings,
-//! fork, dup and descriptor passing work natively and across processes.
-//!
-//! Every process holding the fd (by fork, binder or `SCM_RIGHTS`) sees the
-//! region's state, because it lives with the file:
-//! - the file carries marker flags ([`MARK`]) that fstat reports at no
-//!   cost, so an ashmem fd is recognized wherever it arrives, and fstat
-//!   shows the character device libcutils' `ashmem_valid` expects;
-//! - the size is the file's size;
-//! - the name, protection mask, whether it was mapped and the unpinned
-//!   ranges are in an extended attribute.
-//!
-//! Unpinned pages are never purged: PIN reports ASHMEM_NOT_PURGED.
-//!
-//! As the driver's file has no write, writes through the fd fail with
-//! EINVAL, and a mapping is named in `/proc/self/maps` as the shmem file
-//! the driver maps is (`ashmem_mmap`).
-
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, OnceLock};
-
+//! Anonymous ashmem regions. The trailing control pages never enter a
+//! guest mapping. A process lock serializes size, protection and pin changes.
 use crate::errno::{self, EINVAL, EPERM};
-
-/// `st_flags` of an ashmem file (both set; guest files never have them).
-use aim_ashmem::{MARK, State, XATTR};
+use aim_ashmem::{Region, State};
+use std::os::fd::IntoRawFd;
+use std::sync::OnceLock;
+const MARK: u32 = libc::UF_NODUMP | libc::UF_OPAQUE;
 /// The device number fstat reports (misc major 10).
 const RDEV: i32 = (10 << 24) | 58;
 const PAGE: u64 = 16384;
@@ -60,23 +41,12 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
     if !is_device(guest) {
         return None;
     }
-    let mut tmpl = std::env::temp_dir()
-        .join("linux-abi-ashmem.XXXXXX")
-        .into_os_string()
-        .into_encoded_bytes();
-    tmpl.push(0);
-    // SAFETY: mkstemp fills in the template; the name is removed at once.
+    let file = match aim_ashmem::create() {
+        Ok(f) => f,
+        Err(e) => return Some(error(e)),
+    };
+    let fd = file.into_raw_fd();
     Some(unsafe {
-        let fd = libc::mkstemp(tmpl.as_mut_ptr().cast());
-        if fd < 0 {
-            return Some(-(errno::last() as i64));
-        }
-        libc::unlink(tmpl.as_ptr().cast());
-        if libc::fchflags(fd, MARK) < 0 {
-            let e = errno::last();
-            libc::close(fd);
-            return Some(-(e as i64));
-        }
         super::fdtab::set_flags(fd, false, flags & O_CLOEXEC != 0);
         // Recorded once published: a region that never reached the guest
         // leaves no entry behind its closed fd.
@@ -94,15 +64,29 @@ fn marked(st: &libc::stat) -> bool {
     st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink == 0 && st.st_flags & MARK == MARK
 }
 
+fn error(e: std::io::Error) -> i64 {
+    -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64)
+}
+pub(super) fn describe(fd: i32, st: &mut libc::stat) -> Result<(), i64> {
+    if let Some(region) = Region::from_stat(fd, st) {
+        let (id, region) = region.map_err(error)?;
+        let state = region.state().map_err(error)?;
+        st.st_size = state.size as i64;
+        st.st_flags = MARK;
+        st.st_mode = libc::S_IFREG | 0o600;
+        st.st_ino = id;
+    }
+    Ok(())
+}
 fn stat_of(fd: i32) -> Option<libc::stat> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    (unsafe { libc::fstat(fd, &mut st) } == 0 && marked(&st)).then_some(st)
+    let mut st = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    describe(fd, &mut st).ok()?;
+    marked(&st).then_some(st)
 }
 
-/// The filesystem the device node is on: that of the region files, so the
-/// node and every region fd agree, as on Linux, where both are the node
-/// (Chromium's ashmem check compares their `st_dev`).
 fn node_dev() -> i32 {
     static DEV: OnceLock<i32> = OnceLock::new();
     *DEV.get_or_init(|| {
@@ -158,146 +142,118 @@ pub fn adopt(fd: i32) {
     }
 }
 
-/// The names of the regions this process mapped, by (device, inode): a
-/// region's name is fixed once it is mapped.
-static MAPPED: LazyLock<Mutex<HashMap<(u64, u64), Vec<u8>>>> = LazyLock::new(Default::default);
-
-/// Regions are not seen unmapping: past this many names, those of regions
-/// no longer mapped are dropped.
-const MAPPED_KEPT: usize = 1024;
-
-fn record_mapped(key: (u64, u64), name: Vec<u8>) {
-    let mut names = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    if names.len() >= MAPPED_KEPT && !names.contains_key(&key) {
-        let live: std::collections::HashSet<(u64, u64)> = super::vmmap::regions(0, u64::MAX)
-            .filter_map(|r| r.file.map(|(_, st)| (st.dev, st.ino)))
-            .collect();
-        names.retain(|k, _| live.contains(k));
+pub(super) fn mapping_name(fd: i32, st: &libc::stat) -> Option<String> {
+    if !marked(st) {
+        return None;
     }
-    names.insert(key, name);
-}
-
-/// `/dev/ashmem/<name> (deleted)` for a mapping of a region in
-/// `/proc/self/maps`: the driver maps a shmem file named `dev/ashmem/<name>`,
-/// or `dev/ashmem` for a region without a name.
-pub fn map_name(dev: u64, ino: u64) -> Option<String> {
-    let names = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    let name = names.get(&(dev, ino))?;
+    let name = Region::open(fd).ok()?.state().ok()?.name;
     Some(if name.is_empty() {
         "/dev/ashmem (deleted)".into()
     } else {
-        format!("/dev/ashmem/{} (deleted)", String::from_utf8_lossy(name))
+        format!("/dev/ashmem/{} (deleted)", String::from_utf8_lossy(&name))
     })
 }
-
-pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
-    let names = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    w.seq(names.iter(), |w, ((d, i), name)| {
-        w.u64(*d);
-        w.u64(*i);
-        w.bytes(name);
-    });
+fn update(fd: i32, f: impl FnOnce(&mut State) -> i64) -> i64 {
+    Region::open(fd)
+        .and_then(|r| r.access(|s, _| Ok(f(s))))
+        .unwrap_or_else(error)
 }
-
-pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
-    let v = r.seq(|r| ((r.u64(), r.u64()), r.bytes()));
-    *MAPPED.lock().unwrap_or_else(|e| e.into_inner()) = v.into_iter().collect();
+pub(super) fn seek(fd: i32, offset: i64, whence: i32) -> i64 {
+    Region::open(fd)
+        .and_then(|r| {
+            r.access(|s, pos| {
+                let base = match whence {
+                    libc::SEEK_SET => 0,
+                    libc::SEEK_CUR => *pos,
+                    libc::SEEK_END => s.size,
+                    _ => return Ok(-(EINVAL as i64)),
+                };
+                let Some(next) = base
+                    .checked_add_signed(offset)
+                    .filter(|v| *v <= i64::MAX as u64)
+                else {
+                    return Ok(-(EINVAL as i64));
+                };
+                *pos = next;
+                Ok(next as i64)
+            })
+        })
+        .unwrap_or_else(error)
 }
-
-/// This process's last copy of each region's state, by (device, inode),
-/// with the file's ctime when it was read or written; the lock serializes
-/// the process's read-modify-writes. Writing the attribute moves the
-/// ctime, so while it is unchanged the copy is current, and the read (7 us
-/// of host kernel time) is skipped (#504). Like the read-modify-write
-/// itself, this is not atomic across processes.
-static STATES: LazyLock<Mutex<HashMap<(u64, u64), Known>>> = LazyLock::new(Default::default);
-
-/// A state and the ctime its file had then.
-type Known = (Ctime, State);
-type Ctime = (i64, i64);
-
-fn ctime(st: &libc::stat) -> Ctime {
-    (st.st_ctime, st.st_ctime_nsec)
-}
-
-fn load(fd: i32) -> State {
-    let mut buf = vec![0u8; 4096];
-    // SAFETY: reading our attribute into a local buffer.
-    let n =
-        unsafe { libc::fgetxattr(fd, XATTR.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
-    if n <= 0 {
-        return State::default();
+pub(super) fn read(fd: i32, iov: &[libc::iovec], offset: Option<i64>) -> i64 {
+    if offset.is_some_and(|v| v < 0) {
+        return -(EINVAL as i64);
     }
-    State::decode(&buf[..n as usize]).unwrap_or_default()
+    Region::open(fd)
+        .and_then(|r| {
+            r.access(|s, pos| {
+                let mut at = offset.map_or(*pos, |p| p as u64);
+                let mut total = 0;
+                'vectors: for v in iov {
+                    let n = v.iov_len.min(s.size.saturating_sub(at) as usize);
+                    if n == 0 {
+                        continue;
+                    }
+                    let base = at & !(PAGE - 1);
+                    let delta = (at - base) as usize;
+                    let view = aim_storage::shm::View::map(fd, base, n + delta)?;
+                    let mut copied = 0;
+                    while copied < n {
+                        let chunk = (n - copied).min(64 * 1024);
+                        if let Err(e) = unsafe {
+                            super::user_memory::copy_bytes(
+                                view.ptr().add(delta + copied),
+                                v.iov_base.cast::<u8>().wrapping_add(copied),
+                                chunk,
+                            )
+                        } {
+                            if total == 0 {
+                                return Ok(-(e as i64));
+                            }
+                            break 'vectors;
+                        }
+                        copied += chunk;
+                        at += chunk as u64;
+                        total += chunk as i64;
+                    }
+                }
+                if offset.is_none() {
+                    *pos = at
+                }
+                Ok(total)
+            })
+        })
+        .unwrap_or_else(error)
 }
-
-fn store(fd: i32, s: &State) -> i64 {
-    let v = s.encode();
-    // SAFETY: writing our attribute from a local buffer.
-    let r = unsafe { libc::fsetxattr(fd, XATTR.as_ptr(), v.as_ptr().cast(), v.len(), 0, 0) };
-    if r < 0 { -(errno::last() as i64) } else { 0 }
-}
-
-/// Change the state of region `fd`, whose fstat is `st`.
-fn update(fd: i32, st: &libc::stat, f: impl FnOnce(&mut State) -> i64) -> i64 {
-    let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
-    // Regions are not seen closing; dropping the copies only costs reads.
-    if states.len() > 1024 {
-        states.clear();
-    }
-    let key = (st.st_dev as u32 as u64, st.st_ino);
-    let mut s = match states.get(&key) {
-        Some((t, s)) if *t == ctime(st) => s.clone(),
-        _ => load(fd),
-    };
-    let before = s.clone();
-    let r = f(&mut s);
-    // Unchanged (a PIN of pinned pages, say): no write, which costs a
-    // security check besides the attribute (#446).
-    if r < 0 || s == before {
-        states.insert(key, (ctime(st), before));
-        return r;
-    }
-    let e = store(fd, &s);
-    let mut now: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    if e == 0 && unsafe { libc::fstat(fd, &mut now) } == 0 {
-        states.insert(key, (ctime(&now), s));
-    } else {
-        states.remove(&key);
-    }
-    if e < 0 { e } else { r }
-}
-
 fn page_up(n: u64) -> u64 {
     n.div_ceil(PAGE) * PAGE
 }
 
 /// mmap of an ashmem fd: Linux's checks, and the region counts as mapped
 /// (its name and size are fixed from then on). None: not ashmem or fine.
-pub fn before_mmap(fd: i32, st: &libc::stat, len: u64, prot: u64) -> Option<i64> {
+pub fn before_mmap(fd: i32, st: &libc::stat, len: u64, prot: u64, off: u64) -> Option<i64> {
     if !marked(st) {
         return None;
     }
-    let mut name = Vec::new();
-    let r = update(fd, st, |s| {
-        if st.st_size == 0 {
+
+    let r = update(fd, |s| {
+        if s.size == 0 {
             return -(EINVAL as i64);
         }
         if prot as u32 & PROT_MASK & !s.prot != 0 {
             return -(EPERM as i64);
         }
-        if page_up(len) > page_up(st.st_size as u64) {
+        if off.checked_add(len).is_none_or(|end| end > page_up(s.size)) {
             return -(EINVAL as i64);
         }
         s.mapped = true;
-        name = s.name.clone();
+
         0
     });
     if r < 0 {
         return Some(r);
     }
-    record_mapped((st.st_dev as u32 as u64, st.st_ino), name);
+
     None
 }
 
@@ -331,7 +287,7 @@ fn pin(fd: i32, st: &libc::stat, req: u64, arg: u64) -> i64 {
     let size = st.st_size as u64;
     // SAFETY: guest struct ashmem_pin { u32 offset, len; }.
     let [off, len] = user_read!(arg, [u32; 2]).map(|v| v as u64);
-    update(fd, st, |s| {
+    update(fd, |s| {
         if !s.mapped {
             return -(EINVAL as i64);
         }
@@ -371,7 +327,7 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             // SAFETY: guest buffer of up to ASHMEM_NAME_LEN bytes.
             let name = user_try!(crate::sys::user_memory::read_exact(arg, NAME_LEN));
             let len = name.iter().position(|&c| c == 0).unwrap_or(NAME_LEN - 1);
-            update(fd, &st, |s| {
+            update(fd, |s| {
                 if s.mapped {
                     return -(EINVAL as i64);
                 }
@@ -380,7 +336,10 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             })
         }
         GET_NAME => {
-            let s = load(fd);
+            let s = match Region::open(fd).and_then(|r| r.state()) {
+                Ok(s) => s,
+                Err(e) => return Some(error(e)),
+            };
             let name: &[u8] = if s.name.is_empty() {
                 b"dev/ashmem"
             } else {
@@ -399,15 +358,15 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             }
             0
         }
-        SET_SIZE => update(fd, &st, |s| {
+        SET_SIZE => update(fd, |s| {
             if s.mapped {
                 return -(EINVAL as i64);
             }
-            // SAFETY: resizing our own file.
-            errno::check(unsafe { libc::ftruncate(fd, arg as i64) } as i64)
+            s.size = arg;
+            0
         }),
         GET_SIZE => st.st_size,
-        SET_PROT_MASK => update(fd, &st, |s| {
+        SET_PROT_MASK => update(fd, |s| {
             // Bits can only be removed.
             if arg as u32 & !s.prot != 0 || arg > PROT_MASK as u64 {
                 return -(EINVAL as i64);
@@ -415,7 +374,7 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             s.prot = arg as u32;
             0
         }),
-        GET_PROT_MASK => load(fd).prot as i64,
+        GET_PROT_MASK => update(fd, |s| s.prot as i64),
         PIN | UNPIN | GET_PIN_STATUS => pin(fd, &st, req, arg),
         // Nothing is ever purged, so there is nothing to purge.
         PURGE_ALL_CACHES => 0,
@@ -433,7 +392,7 @@ mod tests {
     use super::*;
 
     fn check_mmap(fd: i32, len: u64, prot: u64) -> Option<i64> {
-        before_mmap(fd, &stat_of(fd).unwrap(), len, prot)
+        before_mmap(fd, &stat_of(fd).unwrap(), len, prot, 0)
     }
 
     fn region() -> i32 {
@@ -443,7 +402,7 @@ mod tests {
     #[test]
     fn native_immutable_region_obeys_guest_ashmem_contract() {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::FileExt;
+
         let bytes = vec![0x73; 65536];
         let file = aim_ashmem::immutable_blob(&bytes).unwrap();
         let fd = file.as_raw_fd();
@@ -458,7 +417,11 @@ mod tests {
         assert_eq!(check_mmap(fd, bytes.len() as u64, 1), None);
         assert_eq!(ioctl(fd, SET_SIZE, 1), Some(-(EINVAL as i64)));
         let mut read = vec![0; bytes.len()];
-        file.read_exact_at(&mut read, 0).unwrap();
+        let view = aim_storage::shm::View::map(fd, 0, bytes.len()).unwrap();
+        unsafe {
+            view.ptr()
+                .copy_to_nonoverlapping(read.as_mut_ptr(), bytes.len());
+        }
         assert_eq!(read, bytes);
     }
 
@@ -467,9 +430,9 @@ mod tests {
     #[test]
     fn native_read_only_region_shows_owner_writes() {
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::FileExt;
-        let file = aim_ashmem::read_only_region(b"generations").unwrap();
-        file.set_len(4096).unwrap();
+
+        let file = aim_ashmem::read_only_region(b"generations", 4096).unwrap();
+
         let fd = file.as_raw_fd();
         let mut st = stat_of(fd).unwrap();
         assert!(as_device(&mut st));
@@ -488,7 +451,8 @@ mod tests {
             )
         };
         assert_ne!(base, libc::MAP_FAILED);
-        file.write_all_at(&7i32.to_le_bytes(), 8).unwrap();
+        let owner = aim_storage::shm::View::map(fd, 0, 4096).unwrap();
+        unsafe { owner.ptr().cast::<i32>().add(2).write_volatile(7) };
         // SAFETY: inside the mapping.
         assert_eq!(unsafe { base.cast::<i32>().add(2).read_volatile() }, 7);
         assert_eq!(ioctl(fd, PIN, [0u32, 0].as_ptr() as u64), Some(NOT_PURGED));
@@ -499,6 +463,7 @@ mod tests {
     #[test]
     fn state_round_trips() {
         let s = State {
+            size: 4096,
             prot: 5,
             mapped: true,
             unpinned: vec![(0, 1), (4, 4)],
@@ -523,9 +488,7 @@ mod tests {
         assert!(open("/dev/ashmem0123-abcd", 0).is_some());
         assert!(open("/dev/ashmemx", 0).is_none());
         let fd = region();
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: fstat into a local buffer.
-        assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
+        let mut st = stat_of(fd).unwrap();
         assert!(as_device(&mut st));
         assert_eq!(st.st_mode, libc::S_IFCHR | 0o666);
         let node = stat("/dev/ashmem").unwrap();
@@ -577,10 +540,16 @@ mod tests {
         assert_eq!(check_mmap(fd, 2 * PAGE, 3), None);
         let all = [0u32, 0];
         assert_eq!(ioctl(fd, UNPIN, all.as_ptr() as u64), Some(0));
-        // Another process pins the first page: it writes the attribute.
-        let mut s = load(fd);
-        change_ranges(&mut s.unpinned, 0, 0, false);
-        assert_eq!(store(fd, &s), 0);
+        let alias = unsafe { libc::dup(fd) };
+        assert!(alias >= 0);
+        assert_eq!(
+            update(alias, |s| {
+                change_ranges(&mut s.unpinned, 0, 0, false);
+                0
+            }),
+            0
+        );
+        unsafe { libc::close(alias) };
         let first = [0u32, PAGE as u32];
         assert_eq!(
             ioctl(fd, GET_PIN_STATUS, first.as_ptr() as u64),

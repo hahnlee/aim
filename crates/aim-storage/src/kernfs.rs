@@ -10,12 +10,16 @@ use std::{
 };
 
 mod inode_lock;
-pub use inode_lock::InodeLock;
-mod table;
+pub use inode_lock::{InodeLock, ProcessLock};
+pub(crate) mod table;
 use table::Directory;
-pub use table::{Creations, InodeState, LeaseLock, MemfdLock, Notifications};
+pub use table::{Creations, InodeState, LeaseLock, MemfdLock, Notifications, kernel_mappings};
 
 pub fn retire(runtime: &Path) -> io::Result<()> {
+    let processes = runtime.join("identity/by-pid");
+    if processes.try_exists()? {
+        table::retire(&processes)?;
+    }
     table::retire(runtime)
 }
 

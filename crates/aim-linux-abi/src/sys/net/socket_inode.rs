@@ -28,21 +28,19 @@ impl Drop for Private {
         drop(file);
     }
 }
-type Locked = aim_storage::socket_inode::Table<Private>;
+type Locked = aim_storage::socket_inode::Table;
 impl AsRawFd for Private {
     fn as_raw_fd(&self) -> i32 {
         self.file().as_raw_fd()
     }
 }
 fn directory() -> PathBuf {
-    vfs::runtime_dir()
-        .map(|path| path.join("socket-inodes"))
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("aim-socket-inodes-{}", unsafe { libc::getuid() }))
-        })
+    vfs::runtime_dir().map(PathBuf::from).unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("aim-socket-inodes-{}", unsafe { libc::getuid() }))
+    })
 }
 fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<Locked, Errno> {
-    Locked::lock(&directory(), receipt, Private::new).map_err(io_error)
+    Locked::lock(&directory(), receipt).map_err(io_error)
 }
 pub(crate) fn final_receipt(fd: i32, socket: &Sock) -> Option<aim_storage::socket_inode::Receipt> {
     let receipt = (*socket.inode_allocation.lock().unwrap())?;
@@ -441,12 +439,7 @@ mod creator_tests {
             -(errno::EPERM as i64)
         );
         let mut table = lock(receipt).unwrap();
-        let hidden = table.as_raw_fd();
-        assert!(fdtab::is_hidden(hidden));
-        assert_eq!(
-            super::super::super::fs::close([hidden as u64, 0, 0, 0, 0, 0]),
-            -(errno::EBADF as i64)
-        );
+        assert!(!directory().join("socket-inodes/records.map").exists());
         assert!(
             write(
                 &mut table,
@@ -459,12 +452,6 @@ mod creator_tests {
             .is_err()
         );
         drop(table);
-        // A parallel test may take the freed number and hide it again; a
-        // leaked entry is one that stays hidden while the number is closed.
-        assert!((0..1000).any(|_| {
-            std::thread::yield_now();
-            !fdtab::is_hidden(hidden) || unsafe { libc::fcntl(hidden, libc::F_GETFD) } >= 0
-        }));
         assert_eq!(stat(socket.as_raw_fd()).unwrap().unwrap().st_uid, 0);
         assert!(aim_storage::socket_inode::identity(-1).is_err());
         fdtab::withdraw_guest(socket.as_raw_fd()).unwrap();

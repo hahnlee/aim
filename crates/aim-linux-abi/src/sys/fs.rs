@@ -1235,7 +1235,8 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::TracePipe(_) if iov.iter().all(|v| v.iov_len == 0) => Some(0),
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
         Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
-        Kind::TracePipe(_) | Kind::Random | Kind::Ashmem => None,
+        Kind::TracePipe(_) | Kind::Random => None,
+        Kind::Ashmem => Some(super::ashmem::read(fd, iov, None)),
         Kind::Memory(_) => {
             let mut total = 0i64;
             for v in iov {
@@ -1377,7 +1378,7 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         Kind::Random if write => Some(super::random::write(&one(buf, len))),
         Kind::Random => None,
         Kind::Ashmem if write => Some(-(EINVAL as i64)),
-        Kind::Ashmem => None,
+        Kind::Ashmem => Some(super::ashmem::read(fd, &one(buf, len), Some(pos))),
         // devkmsg's reads and writes take no position.
         Kind::Kmsg(open) if write => Some(super::kmsg::write(&open, &one(buf, len))),
         Kind::Kmsg(open) => Some(super::kmsg::read(fd, &open, &one(buf, len))),
@@ -1806,6 +1807,9 @@ pub fn lseek(a: [u64; 6]) -> i64 {
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
+    if matches!(pin.kind(), Some(Kind::Ashmem)) {
+        return super::ashmem::seek(pin.descriptor().as_raw_fd(), a[1] as i64, a[2] as i32);
+    }
     if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
         return super::control::seek(pin.descriptor().as_raw_fd(), None, a[1] as i64, a[2] as i32);
     }
@@ -1881,6 +1885,9 @@ fn lseek_kernel(a: [u64; 6]) -> i64 {
     }
     if super::proxy_file::is_proxy(a[0] as i32) {
         return super::proxy_file::seek(a[0] as i32, a[1] as i64, a[2] as u32);
+    }
+    if let Some(result) = super::dma_heap::seek(a[0] as i32, a[1] as i64, a[2] as i32) {
+        return result;
     }
     // SEEK_SET/CUR/END agree; Linux SEEK_DATA/HOLE are 3/4, Darwin 4/3.
     let whence = match a[2] {
@@ -1977,6 +1984,14 @@ fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     let pin = fdtab::pin_guest_io(fd).map_err(|error| -(error as i64))?;
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
+    if matches!(pin.kind(), Some(Kind::Bpf)) {
+        let obj = super::bpf::backing(fd).ok_or(-(EBADF as i64))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_ino = obj.id() as u64;
+        st.st_mode = 0o600;
+        st.st_nlink = 1;
+        return Ok(st);
+    }
     // A borrowed plain regular file has no typed or FUSE owner. Its
     // backing inode can still carry an ashmem or DMA heap marker.
     if pin.regular_access().is_some() {
@@ -2054,6 +2069,10 @@ fn stat_host_fd(fd: i32) -> Result<libc::stat, i64> {
     // SAFETY: stat buffer on our stack.
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
         return Err(-(errno::last() as i64));
+    }
+    super::ashmem::describe(fd, &mut st)?;
+    if super::dma_heap::describe(fd, &mut st) && super::dma_heap::is_buffer(&st) {
+        return Ok(st);
     }
     if super::ashmem::as_device(&mut st) || super::dma_heap::as_device(&mut st) {
         return Ok(st);
@@ -3104,6 +3123,9 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             F_DUPFD => dup_from(fd, arg as i32, false),
             F_DUPFD_CLOEXEC => dup_from(fd, arg as i32, true),
             F_GETFL => {
+                if matches!(fdtab::get(fd), Some(Kind::Bpf)) {
+                    return super::bpf::access_of(fd) as i64;
+                }
                 let r = libc::fcntl(fd, libc::F_GETFL);
                 if r < 0 {
                     -(errno::last() as i64)

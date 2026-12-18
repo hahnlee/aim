@@ -43,6 +43,106 @@ struct Table {
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
+    records: [Arena; 9],
+    keyring: crate::fscrypt::Keyring,
+    mount_ids: AtomicU64,
+    propagation: AtomicU64,
+    pages_len: AtomicU64,
+    pages: Pages,
+}
+
+const PAGE_BYTES: usize = 2 << 30;
+#[repr(C, align(16384))]
+struct Pages(std::cell::UnsafeCell<[u8; PAGE_BYTES]>);
+
+// Only the published prefix of each arena is touched.
+pub(crate) const CAPACITY: usize = 64 * 1024 * 1024;
+#[repr(C)]
+struct Arena {
+    lock: super::ProcessLock,
+    waiting: AtomicU32,
+    len: AtomicU64,
+    data: Payload,
+}
+#[repr(C, align(16384))]
+struct Payload(std::cell::UnsafeCell<[u8; CAPACITY]>);
+pub(crate) enum Kind {
+    Sockets,
+    Credentials,
+    ProcIndex,
+    Mounts,
+    NamespaceIndex,
+    Journal,
+    Groups,
+    Bpf,
+    Hooks,
+}
+pub(crate) struct Records {
+    region: Arc<Region>,
+    index: usize,
+    pid: u32,
+}
+impl Records {
+    pub(crate) fn open(dir: &Path, kind: Kind, create: bool) -> io::Result<Self> {
+        let st = stat(dir)?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Self::new(Identity::from_stat(&st), kind, create)
+    }
+    pub(crate) fn new(id: Identity, kind: Kind, create: bool) -> io::Result<Self> {
+        Self::acquire(mapping(id.to_bytes(), create)?, kind)
+    }
+    pub(crate) fn sibling(&self, kind: Kind) -> io::Result<Self> {
+        Self::acquire(self.region.clone(), kind)
+    }
+    fn acquire(region: Arc<Region>, kind: Kind) -> io::Result<Self> {
+        let mut result = Self {
+            region,
+            index: kind as usize,
+            pid: 0,
+        };
+        let arena = result.arena();
+        arena.lock.acquire_record(&arena.waiting)?;
+        result.pid = std::process::id();
+        Ok(result)
+    }
+    pub(crate) fn pin(&self) -> InodeState {
+        InodeState(self.region.clone())
+    }
+    pub(crate) fn pages(&self) -> (*mut u8, &AtomicU64) {
+        assert_eq!(self.index, Kind::ProcIndex as usize);
+        let table = self.region.0 as *const Table;
+        unsafe { ((*table).pages.0.get().cast(), &(*table).pages_len) }
+    }
+    pub(crate) fn pages_capacity(&self) -> u64 {
+        PAGE_BYTES as u64
+    }
+    fn arena(&self) -> &Arena {
+        // The Arc pins the mapping. Payload access requires the process lock.
+        unsafe { &(*((self.region.0) as *const Table)).records[self.index] }
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.arena().len.load(Acquire) as usize
+    }
+    pub(crate) fn grow(&self, len: usize) -> io::Result<()> {
+        if len > CAPACITY {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        self.arena().len.store(len as u64, Release);
+        Ok(())
+    }
+    pub(crate) fn data(&self) -> *mut u8 {
+        self.arena().data.0.get().cast()
+    }
+}
+impl Drop for Records {
+    fn drop(&mut self) {
+        if self.pid == std::process::id() {
+            let arena = self.arena();
+            arena.lock.release_record(&arena.waiting);
+        }
+    }
 }
 
 struct Region(usize);
@@ -64,6 +164,22 @@ struct Mapping {
     name: CString,
 }
 static MAPS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
+/// Pin the runtime's kernel tables during a guest VM walk. Aliases mapped
+/// elsewhere (including guest stack pages) remain guest-visible.
+pub fn kernel_mappings() -> impl Fn(u64, u64) -> bool {
+    let regions: Vec<_> = MAPS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.region.clone())
+        .collect();
+    move |start, end| {
+        regions
+            .iter()
+            .any(|r| start >= r.0 as u64 && end <= (r.0 + LEN) as u64)
+    }
+}
+
 extern "C" fn cleanup() {
     let Ok(maps) = MAPS.try_lock() else { return };
     for map in maps.iter() {
@@ -591,6 +707,25 @@ pub struct Creations {
 }
 
 impl InodeState {
+    pub(crate) fn process_index(&self) -> io::Result<Records> {
+        Records::acquire(self.0.clone(), Kind::ProcIndex)
+    }
+    pub(crate) fn existing(root: &Path) -> io::Result<Self> {
+        Ok(Self(mapping(
+            Identity::from_stat(&stat(root)?).to_bytes(),
+            false,
+        )?))
+    }
+    pub(crate) fn keyring(&self) -> &crate::fscrypt::Keyring {
+        unsafe { &(*(self.0.0 as *const Table)).keyring }
+    }
+    pub(crate) fn mount_ids(&self) -> &AtomicU64 {
+        unsafe { &(*(self.0.0 as *const Table)).mount_ids }
+    }
+    pub(crate) fn propagation(&self) -> &AtomicU64 {
+        unsafe { &(*(self.0.0 as *const Table)).propagation }
+    }
+
     pub fn open(root: &Path) -> io::Result<Self> {
         Ok(Self(mapping(
             Identity::from_stat(&stat(root)?).to_bytes(),

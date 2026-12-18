@@ -2,7 +2,7 @@
 //! Writers hold the index lock and fill the inactive extent before publishing
 //! the generation. Growth leaves the active extent intact even on interruption.
 use super::*;
-use std::os::unix::fs::FileExt;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PAGE: usize = crate::shared_table::PAGE;
@@ -22,51 +22,39 @@ struct Slot {
 const _: () = assert!(size_of::<Slot>() == 512);
 
 pub(super) struct Journal {
-    _lock: fs::File,
-    data: fs::File,
+    _lock: Records,
+    data: Records,
     pub page: Generation,
-}
-
-fn open(path: PathBuf) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
 }
 
 impl Journal {
     pub fn lock(owner: &Namespace) -> io::Result<Self> {
-        let dir = owner.directory();
-        fs::create_dir_all(&dir)?;
-        let index = open(dir.join("index"))?;
-        while unsafe { libc::flock(index.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
+        let index = match Records::open(owner.runtime(), Kind::NamespaceIndex, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(owner.runtime())?;
+                Records::open(owner.runtime(), Kind::NamespaceIndex, true)?
             }
-        }
-        let data = open(dir.join("journal"))?;
-        let len = index.metadata()?.len();
-        if len % PAGE as u64 != 0 {
-            return Err(protocol());
-        }
+            result => result?,
+        };
+        let data = index.sibling(Kind::Journal)?;
+        let len = index.len();
         let name = owner.id.as_bytes();
         if name.len() > 448 {
             return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
         }
         for offset in (0..=len).step_by(PAGE) {
             if offset == len {
-                index.set_len(len.checked_add(PAGE as u64).ok_or_else(protocol)?)?;
+                index.grow(len + PAGE)?;
             }
-            let mut page = Generation::map(&index, offset)?;
+            let mut page = Generation {
+                address: unsafe { index.data().add(offset).cast() },
+                offset: 0,
+                _region: index.pin(),
+            };
             for i in 0..PAGE / size_of::<Slot>() {
                 // SAFETY: aligned, zero-filled page. Only the index lock holder
                 // initializes names. Concurrent readers access generation only.
-                let ptr = unsafe { page.address.cast::<Slot>().add(i) };
+                let ptr = unsafe { page.address.cast_mut().cast::<Slot>().add(i) };
                 let slot = unsafe { &*ptr };
                 let n = slot.ready.load(Ordering::Acquire) as usize;
                 if n == 0 {
@@ -107,12 +95,18 @@ impl Journal {
         let len = bank.length.load(Ordering::Relaxed);
         let at = bank.start.load(Ordering::Relaxed);
         if len > bank.capacity.load(Ordering::Relaxed)
-            || at.checked_add(len).ok_or_else(protocol)? > self.data.metadata()?.len()
+            || at.checked_add(len).ok_or_else(protocol)? > self.data.len() as u64
         {
             return Err(protocol());
         }
         let mut bytes = vec![0; len as usize];
-        self.data.read_exact_at(&mut bytes, at)?;
+        // The journal lock protects this extent until the copy finishes.
+        unsafe {
+            self.data
+                .data()
+                .add(at as usize)
+                .copy_to_nonoverlapping(bytes.as_mut_ptr(), len as usize);
+        }
         Ok(bytes)
     }
 
@@ -124,15 +118,27 @@ impl Journal {
         let bank = self.bank(generation);
         let len = bytes.len() as u64;
         if bank.capacity.load(Ordering::Acquire) < len {
-            let at = self.data.metadata()?.len();
+            let at = self.data.len() as u64;
             let cap = len.checked_next_power_of_two().ok_or_else(protocol)?;
             self.data
-                .set_len(at.checked_add(cap).ok_or_else(protocol)?)?;
+                .grow(at.checked_add(cap).ok_or_else(protocol)? as usize)?;
             bank.start.store(at, Ordering::Relaxed);
             bank.capacity.store(cap, Ordering::Release);
         }
-        self.data
-            .write_all_at(bytes, bank.start.load(Ordering::Relaxed))?;
+        let start = bank.start.load(Ordering::Relaxed) as usize;
+        if start
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > self.data.len())
+        {
+            return Err(protocol());
+        }
+        // Only the inactive extent is overwritten before publication.
+        unsafe {
+            self.data
+                .data()
+                .add(start)
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
         bank.length.store(len, Ordering::Relaxed);
         self.page.counter().store(generation, Ordering::Release);
         Ok(())
@@ -160,9 +166,9 @@ mod tests {
         journal.publish(1, b"old").unwrap();
         journal.publish(2, &[1; 40000]).unwrap();
         journal.publish(3, &[2; 60000]).unwrap();
-        let size = journal.data.metadata().unwrap().len();
+        let size = journal.data.len();
         journal.publish(4, &[3; 50000]).unwrap();
-        assert_eq!(journal.data.metadata().unwrap().len(), size);
+        assert_eq!(journal.data.len(), size);
         assert_eq!(page.current(), 4);
         assert_eq!(journal.read().unwrap(), vec![3; 50000]);
         assert!(journal.publish(4, b"stale").is_err());

@@ -452,15 +452,19 @@ impl Description {
         }
         let Some(metadata) = enabled else {
             let result = unsafe {
-                match (position, write) {
-                    (Some(position), true) => {
+                match (position, write, iov) {
+                    (Some(at), false, [buf]) => {
+                        libc::pread(fd.as_raw_fd(), buf.iov_base, buf.iov_len, at)
+                    }
+                    (None, false, [buf]) => libc::read(fd.as_raw_fd(), buf.iov_base, buf.iov_len),
+                    (Some(position), true, _) => {
                         libc::pwritev(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32, position)
                     }
-                    (Some(position), false) => {
+                    (Some(position), false, _) => {
                         libc::preadv(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32, position)
                     }
-                    (None, true) => libc::writev(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
-                    (None, false) => libc::readv(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
+                    (None, true, _) => libc::writev(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
+                    (None, false, _) => libc::readv(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
                 }
             };
             return if result < 0 {
@@ -745,6 +749,30 @@ mod offset_tests {
         assert!(matches!(admission.begin_enable(), Err(Error::Linux(26))));
         drop(lease);
         let _enable = admission.begin_enable().unwrap();
+    }
+
+    #[test]
+    fn single_buffer_reads_share_position_except_for_pread() {
+        let (_view, root) = vfs::test_view();
+        let path = root.join("data/single-buffer");
+        std::fs::write(&path, b"abcde").unwrap();
+        let file = File::open(path).unwrap();
+        let duplicate = file.try_clone().unwrap();
+        let store = Store::new(&root.join("single-proofs"), &root.join("single-locks")).unwrap();
+        let desc = Description::new(file.as_fd(), 0, Arc::new(store)).unwrap();
+        let read = |file: &File, at| {
+            let mut buf = [0u8; 3];
+            let iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let n = desc.rw(file.as_fd(), &[iov], at, false);
+            (n, buf)
+        };
+        assert_eq!(read(&file, None), (3, *b"abc"));
+        assert_eq!(read(&duplicate, Some(1)), (3, *b"bcd"));
+        assert_eq!(read(&duplicate, None), (2, *b"de\0"));
+        assert_eq!(read(&file, None), (0, [0; 3]));
     }
 
     #[test]

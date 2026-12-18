@@ -304,18 +304,28 @@ impl<S> Ioctl<S> {
 
 impl Ioctl {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_into(Vec::new(), self.reserved.iter().copied())
+    }
+
+    pub(crate) fn encode_into(
+        &self,
+        mut data: Vec<u8>,
+        reserved: impl ExactSizeIterator<Item = u32>,
+    ) -> Vec<u8> {
         let segments: usize = self.segments.iter().map(|(_, b)| 12 + b.len()).sum();
-        let fds = 8 * self.fds.len() + 4 * self.reserved.len();
-        let mut w = Writer::with_capacity(28 + self.arg.len() + segments + fds);
+        let fds = 8 * self.fds.len() + 4 * reserved.len();
+        data.clear();
+        data.reserve(28 + self.arg.len() + segments + fds);
+        let mut w = Writer(data);
         w.u32(IOCTL_VERSION).u32(self.cmd).bytes(&self.arg);
         w.u32(self.segments.len() as u32);
         for (addr, bytes) in &self.segments {
             w.u64(*addr).bytes(bytes);
         }
         w.files(&self.fds, &self.file_classes, &self.regular, &self.sockets);
-        w.u32(self.reserved.len() as u32);
-        for fd in &self.reserved {
-            w.u32(*fd);
+        w.u32(reserved.len() as u32);
+        for fd in reserved {
+            w.u32(fd);
         }
         w.u32(self.grow as u32);
         w.0
@@ -428,13 +438,21 @@ impl IoctlReply {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, Errno> {
+        Self::decode_with_arg(b, Vec::new())
+    }
+
+    // The request has been sent. Reuse its argument allocation for copyout.
+    pub(crate) fn decode_with_arg(b: &[u8], mut arg: Vec<u8>) -> Result<Self, Errno> {
         let mut r = Reader::new(b);
         if r.u32()? != IOCTL_VERSION {
             return Err(EPROTO);
         }
+        let status = r.i32()?;
+        arg.clear();
+        arg.extend_from_slice(r.bytes()?);
         let mut rep = IoctlReply {
-            status: r.i32()?,
-            arg: r.bytes()?.to_vec(),
+            status,
+            arg,
             writes: r.segments()?,
             ..Default::default()
         };
@@ -483,6 +501,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Ioctl::decode(&io.encode()).unwrap(), io);
+        let previous = vec![0xff; 512];
+        let storage = previous.as_ptr();
+        let encoded = io.encode_into(previous, io.reserved.iter().copied());
+        assert_eq!(encoded.as_ptr(), storage);
+        assert_eq!(encoded, io.encode());
+        let empty = Ioctl::default();
+        assert_eq!(
+            empty.encode_into(encoded, std::iter::empty()),
+            empty.encode()
+        );
         let mut reply = IoctlReply {
             installs: vec![9],
             file_classes: vec![crate::socket_scm::CLASS],
@@ -598,6 +626,10 @@ mod tests {
             deliveries: vec![(0x4000, 123)],
         };
         assert_eq!(IoctlReply::decode(&rep.encode()).unwrap(), rep);
+        let storage = io.arg.as_ptr();
+        let reused = IoctlReply::decode_with_arg(&rep.encode(), io.arg).unwrap();
+        assert_eq!(reused.arg.as_ptr(), storage);
+        assert_eq!(reused, rep);
         assert_eq!(Ioctl::decode(&[1, 2]), Err(EPROTO));
     }
     #[test]

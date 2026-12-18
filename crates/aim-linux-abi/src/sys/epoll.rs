@@ -421,16 +421,17 @@ fn changes(
     old: Option<&Interest>,
     new: Option<&Interest>,
 ) -> Vec<libc::kevent> {
-    // A bpf map's file is regular, which a knote always finds readable:
-    // its knotes stay disabled, dropping with the fd, and its readiness is
-    // the map's poll, read each wait ([`polled_maps`]).
+    // Shared memory descriptors cannot carry knotes. polled_maps checks
+    // the live map on each wait and Interest::current rejects reused slots.
     let kind = fdtab::get(fd);
     if let Some(Kind::Event(e)) = &kind
         && new.is_some_and(Interest::wants_read)
     {
         e.observe(fd);
     }
-    let map = matches!(kind, Some(Kind::Bpf));
+    if matches!(kind, Some(Kind::Bpf)) {
+        return Vec::new();
+    }
     let mut v = Vec::new();
     for (filter, want) in [
         (
@@ -445,7 +446,7 @@ fn changes(
         if let Some(n) = new.filter(|n| want(n)) {
             let hangup = filter == libc::EVFILT_READ && n.hangup_only();
             let mut f = libc::EV_ADD;
-            f |= if n.disabled || map || filter == libc::EVFILT_READ && !n.wants_read() && !hangup {
+            f |= if n.disabled || filter == libc::EVFILT_READ && !n.wants_read() && !hangup {
                 libc::EV_DISABLE
             } else {
                 libc::EV_ENABLE
@@ -938,10 +939,11 @@ fn control(epfd: i32, op: u64, fd: i32, ev: impl FnOnce() -> Result<[u64; 2], i3
         return -(EINVAL as i64);
     }
     let kind = fdtab::get(fd);
-    // A bpf object's file is regular; a map's polls (`bpf_map_poll`).
+    // Only map descriptors implement bpf_map_poll.
     let map = matches!(kind, Some(Kind::Bpf)) && super::bpf::poll(fd).is_some();
     if matches!(kind.as_ref(), Some(super::fdtab::Kind::ProcMem(_)))
         || super::control::shared(kind.as_ref())
+        || !map && matches!(kind, Some(Kind::Bpf))
         || !map && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
     {
         return -(EPERM as i64);
@@ -1533,7 +1535,11 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         // must take the table transaction before reading their local kqueue.
         let shared = ep.group.get().is_some() || super::shared_files::active();
         let (n, woke) = if !shared && polling.is_none() {
-            let n = fetch_events(wait.as_ref());
+            let n = if ms == 0 {
+                fetch_events(wait.as_ref())
+            } else {
+                super::thread::host_wait(|| fetch_events(wait.as_ref()))
+            };
             (n, n != 0)
         } else {
             let mut fds = [

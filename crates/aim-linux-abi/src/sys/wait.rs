@@ -117,7 +117,7 @@ const REAPED_KEPT: usize = 32;
 fn reaped(pid: i32) {
     let child = (
         pid,
-        super::signal::sender_uid(pid),
+        super::cred::child_uid(pid).unwrap_or_else(|| super::signal::sender_uid(pid)),
         super::procrec::fatal_of(pid),
     );
     {
@@ -137,7 +137,7 @@ pub(super) fn sigchld_info(pid: i32, code: i32, status: i32) -> (i32, u32, i32, 
     // The record goes after the entry: read first, it was there while the
     // entry is.
     let fatal = super::procrec::fatal_of(pid);
-    let (uid, fatal) = match super::cred::real_uid_of(pid) {
+    let (uid, fatal) = match super::cred::child_uid(pid).or_else(|| super::cred::real_uid_of(pid)) {
         Some(uid) => (uid, fatal),
         None => {
             let mut r = REAPED_CHILDREN.lock().unwrap();
@@ -423,7 +423,8 @@ pub fn waitid(a: [u64; 6]) -> i64 {
         (
             info.si_pid,
             child_info(info.si_pid, info.si_code, info.si_status),
-            super::signal::sender_uid(info.si_pid),
+            super::cred::child_uid(info.si_pid)
+                .unwrap_or_else(|| super::signal::sender_uid(info.si_pid)),
         )
     });
     if info.si_pid != 0 && ended && options & WNOWAIT == 0 {

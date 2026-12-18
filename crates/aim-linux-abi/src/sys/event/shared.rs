@@ -1,153 +1,162 @@
-//! After fork the socket still conveys readiness. Its token and the
-//! deadline must change under the same lock in every process.
+//! Deadlines live in anonymous shared memory. A reverse datagram wakes
+//! every holder's kqueue without making the guest end readable.
 use super::{Base, MutexGuard, Ordering, TimerFd, TimerState};
 use crate::errno::{self, Errno};
-use std::ops::{Deref, DerefMut};
+use aim_storage::kernfs::{InodeLock, ProcessLock};
+use std::{
+    ops::{Deref, DerefMut},
+    os::fd::IntoRawFd,
+    sync::atomic::{
+        AtomicU32, AtomicU64,
+        Ordering::{Acquire, Release},
+    },
+};
 
-type Words = [u64; 3];
-
-fn store(fd: i32, s: &TimerState) -> Result<(), Errno> {
-    let words: Words = [
-        s.next,
-        s.interval,
-        u64::from(s.clock.index())
+#[repr(C)]
+struct Page {
+    lock: ProcessLock,
+    active: AtomicU32,
+    banks: [[AtomicU64; 3]; 2],
+}
+impl Page {
+    fn store(&self, s: &TimerState) {
+        let bits = u64::from(s.clock.index())
             | (s.token as u64) << 8
             | (s.cancel_on_set as u64) << 9
-            | (s.canceled as u64) << 10,
-    ];
-    loop {
-        // SAFETY: a complete initialized record at offset zero.
-        let n = unsafe { libc::pwrite(fd, words.as_ptr().cast(), size_of::<Words>(), 0) };
-        if n >= 0 {
-            return if n as usize == size_of::<Words>() {
-                Ok(())
-            } else {
-                Err(errno::EIO)
-            };
+            | (s.canceled as u64) << 10;
+        let next = 1 - self.active.load(Acquire);
+        for (word, value) in self.banks[next as usize]
+            .iter()
+            .zip([s.next, s.interval, bits])
+        {
+            word.store(value, Ordering::Relaxed);
         }
-        let e = errno::last();
-        if e != errno::EINTR {
-            return Err(e);
+        self.active.store(next, Release);
+    }
+    fn load(&self) -> TimerState {
+        let [next, interval, bits] = self.banks[self.active.load(Acquire) as usize]
+            .each_ref()
+            .map(|v| v.load(Ordering::Relaxed));
+        TimerState {
+            next,
+            interval,
+            clock: Base::from_index((bits & 255) as u32),
+            token: bits & 256 != 0,
+            cancel_on_set: bits & 512 != 0,
+            canceled: bits & 1024 != 0,
         }
     }
 }
-
-fn load(fd: i32) -> Result<TimerState, Errno> {
-    let mut words: Words = [0; 3];
-    loop {
-        // SAFETY: the entire output record is writable.
-        let n = unsafe { libc::pread(fd, words.as_mut_ptr().cast(), size_of::<Words>(), 0) };
-        if n >= 0 {
-            if n as usize != size_of::<Words>() {
-                return Err(errno::EIO);
-            }
-            break;
+pub(super) struct Mapping(usize);
+impl Mapping {
+    fn map(fd: i32) -> Result<Self, Errno> {
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size_of::<Page>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(errno::last());
         }
-        let e = errno::last();
-        if e != errno::EINTR {
-            return Err(e);
+        Ok(Self(p as usize))
+    }
+    fn page(&self) -> &Page {
+        // A new region is zeroed and all shared fields are atomic.
+        unsafe { &*(self.0 as *const Page) }
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.0 as *mut _, size_of::<Page>());
         }
     }
-    let [next, interval, bits] = words;
-    Ok(TimerState {
-        next,
-        interval,
-        clock: Base::from_index((bits & 255) as u32),
-        token: bits & 256 != 0,
-        cancel_on_set: bits & 512 != 0,
-        canceled: bits & 1024 != 0,
-    })
 }
 
 pub(super) struct Guard<'a> {
     state: MutexGuard<'a, TimerState>,
-    fd: i32,
+    shared: Option<(&'a Page, InodeLock<'a>)>,
 }
-
 impl Deref for Guard<'_> {
     type Target = TimerState;
     fn deref(&self) -> &TimerState {
         &self.state
     }
 }
-
 impl DerefMut for Guard<'_> {
     fn deref_mut(&mut self) -> &mut TimerState {
         &mut self.state
     }
 }
-
 impl Guard<'_> {
-    // Only changes write the file. A read-only scan must not trigger a
-    // new NOTE_WRITE on every timer queue.
-    pub(super) fn commit(self) -> Result<(), Errno> {
-        if self.fd >= 0 {
-            store(self.fd, &self.state)?;
+    pub(super) fn commit(self) {
+        if let Some((page, _)) = &self.shared {
+            page.store(&self.state)
         }
+    }
+    pub(super) fn changed(self, fd: i32, peer: i32) -> Result<(), Errno> {
+        if self.shared.is_some() {
+            // Leave one datagram queued for every EV_CLEAR subscriber.
+            // Replacing it under the lock generates a fresh edge. A woken
+            // holder cannot load the record until publication completes.
+            super::drain(peer);
+            if !super::send_record(fd, 1) {
+                return Err(errno::last());
+            }
+        }
+        self.commit();
         Ok(())
     }
 }
-
-impl Drop for Guard<'_> {
-    fn drop(&mut self) {
-        if self.fd >= 0
-            && let Err(e) = record_lock(self.fd, libc::F_UNLCK)
-        {
-            crate::diag!("timerfd unlock: errno {e}");
-        }
-    }
-}
-
 impl TimerFd {
     pub(super) fn locked(&self) -> Result<Guard<'_>, Errno> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let fd = self.shared.load(Ordering::Relaxed);
-        if fd >= 0 {
-            record_lock(fd, libc::F_WRLCK)?;
-        }
-        let mut guard = Guard { state, fd };
-        if fd >= 0 {
-            *guard = load(fd)?;
-        }
-        Ok(guard)
+        let shared = if fd >= 0 {
+            if self.mapping.get().is_none() {
+                let _ = self.mapping.set(Mapping::map(fd)?);
+            }
+            let page = self.mapping.get().unwrap().page();
+            let lock = page
+                .lock
+                .lock()
+                .map_err(|e| errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
+            *state = page.load();
+            Some((page, lock))
+        } else {
+            None
+        };
+        Ok(Guard { state, shared })
     }
-
     pub(in crate::sys) fn share(&self) -> Result<i32, Errno> {
         let state = self.state.lock().unwrap();
         let fd = self.shared.load(Ordering::Relaxed);
         if fd >= 0 {
             return Ok(fd);
         }
-        let fd = lock_file()?;
-        if let Err(e) = store(fd, &state).and_then(|_| crate::sys::park::watch_timer(fd)) {
-            drop(state);
-            super::close_peer(&std::sync::atomic::AtomicI32::new(fd));
-            return Err(e);
-        }
-        self.shared.store(fd, Ordering::Relaxed);
-        Ok(fd)
-    }
-}
-
-/// Takes (F_WRLCK) or drops (F_UNLCK) this process's lock on all of `fd`.
-fn record_lock(fd: i32, kind: i16) -> Result<(), crate::errno::Errno> {
-    // SAFETY: a zeroed flock is a valid whole-file range.
-    let mut range: libc::flock = unsafe { std::mem::zeroed() };
-    range.l_type = kind;
-    range.l_whence = libc::SEEK_SET as i16;
-    loop {
-        // SAFETY: fcntl with a flock on our stack.
-        if unsafe { libc::fcntl(fd, libc::F_SETLKW, &range) } == 0 {
-            return Ok(());
-        }
-        match errno::last() {
-            errno::EINTR => continue,
-            error => return Err(error),
+        let file = super::super::shared_object::create(size_of::<Page>())?;
+        let fd = super::fdtab::hide(file.into_raw_fd());
+        let init = Mapping::map(fd).and_then(|map| {
+            map.page().store(&state);
+            crate::sys::park::watch_timer(self.peer.load(Ordering::Relaxed))?;
+            Ok(map)
+        });
+        match init {
+            Ok(map) => {
+                let _ = self.mapping.set(map);
+                self.shared.store(fd, Ordering::Relaxed);
+                Ok(fd)
+            }
+            Err(e) => {
+                drop(state);
+                super::close_peer(&std::sync::atomic::AtomicI32::new(fd));
+                Err(e)
+            }
         }
     }
-}
-
-/// A new unlinked file for shared timer state, hidden.
-fn lock_file() -> Result<i32, crate::errno::Errno> {
-    Ok(super::fdtab::hide(crate::vfs::unnamed_file("linux-abi-timerfd")?))
 }
