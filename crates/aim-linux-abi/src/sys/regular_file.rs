@@ -146,7 +146,9 @@ impl Description {
         admission.writer_lease().map(Some).map_err(core)
     }
 
-    pub fn check_write(&self) -> Result<(), Errno> {
+    // Reject invalid modes and expired leases before reserving space.
+    // transfer checks the proof once, after revalidating the pinned inode.
+    pub(super) fn check_writer(&self) -> Result<(), Errno> {
         if !matches!(self.flags & 3, 1 | 2) {
             return Err(errno::EBADF);
         }
@@ -154,7 +156,11 @@ impl Description {
             .as_ref()
             .ok_or(errno::EBADF)?
             .check_live()
-            .map_err(io)?;
+            .map_err(io)
+    }
+
+    pub fn check_write(&self) -> Result<(), Errno> {
+        self.check_writer()?;
         if self.store.lookup(self.identity).map_err(core)?.is_some() {
             return Err(errno::EPERM);
         }

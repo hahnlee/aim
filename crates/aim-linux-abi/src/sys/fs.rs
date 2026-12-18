@@ -1065,7 +1065,7 @@ fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
-        if let Err(error) = description.check_write() {
+        if let Err(error) = description.check_writer() {
             return Some(-(error as i64));
         }
         let iov = match charge_iov(actual, iov) {
@@ -1118,7 +1118,7 @@ fn special_pio(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> Option<i
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
         if write {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return Some(-(error as i64));
             }
         }
@@ -1645,7 +1645,7 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
     // atomically, as the host's append writes do.
     if write && pos != -1 && flags & RWF_NOAPPEND == 0 && appends(actual) {
         if let Some(Kind::Regular(description)) = pin.kind() {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return -(error as i64);
             }
             let vectors = match charge_iov(actual, vectors) {
@@ -1719,7 +1719,7 @@ fn synced(fd: i32, result: i64, flags: u32) -> i64 {
 fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool) -> i64 {
     if let Some(Kind::Regular(description)) = pin.kind() {
         if write {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return -(error as i64);
             }
         }

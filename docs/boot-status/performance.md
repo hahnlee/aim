@@ -168,6 +168,14 @@ Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
 125 ms, then 253 vs 248 ms in the following 900 ms. Boot time showed
 no clear improvement. The median paired difference was +5 ms.
 
+## DATA writes
+
+The regular-file owner probe wrote 1 MiB in 8 KiB chunks in 16 alternating
+pairs. Checking the proof once during transfer reduced median elapsed time
+from 654 to 576 µs. The 512-byte read phase was more variable (4.25 vs
+4.38 ms). The probe also verified offsets, writer exclusion during enable,
+and an I/O error for a corrupt proof.
+
 ## Mapping reports
 
 In 12 alternating pairs an arm64 process split 2,048 anonymous pages

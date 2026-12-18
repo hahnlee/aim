@@ -114,6 +114,10 @@ ELF analysis skips four-word groups with no matching instruction family.
 The [load-time patcher](boot-status/performance.md#branch-islands) checks
 branch reach before creating writable and executable views of a stub island.
 
+DATA writes check the writer lease before charging space and check the
+verity proof once after revalidating the pinned inode. Other metadata
+mutations retain their own proof checks.
+
 Single-buffer regular file reads use Darwin read or pread after the
 existing offset and verity checks. In 12 alternating pairs of 32,768
 cached 4 KiB reads, host thread CPU per call fell from 410 to 372 ns
