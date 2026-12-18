@@ -244,6 +244,7 @@ def framework_summary(trace, lines):
                    for e in reversed(trace.lanes.get("svc/odsign", []))
                    if e.end <= boot.start and e.what.startswith("start pid ")), None)
     signing = {}
+    art_cache_removed = False
     previous = role_ms = None
     times = {}
     reasons = set()
@@ -261,6 +262,8 @@ def framework_summary(trace, lines):
             continue
         writer, tag, message = match.groups()
         if writer == odsign and tag == "odsign":
+            if re.fullmatch(r"Removed [1-9]\d* entries from /data/misc/apexdata/com\.android\.art/dalvik-cache", message):
+                art_cache_removed = True
             if stamp := re.match(r"^\s*(\d+)\.(\d{3})\s", line):
                 signing.setdefault(message, int(stamp[1]) * 1000 + int(stamp[2]))
         elif tag.startswith("boot_progress_") and message.isdecimal():
@@ -290,6 +293,8 @@ def framework_summary(trace, lines):
     ]:
         if start in signing and end in signing and signing[end] >= signing[start]:
             result.append(f"odsign {label} {signing[end] - signing[start]} ms")
+    if art_cache_removed:
+        result.append("odsign removed ART cache entries; check the next boot for regeneration")
     if role_ms is not None:
         result.append(f"user 0 RoleService to SupervisionService {role_ms} ms")
     return result or [f"No matching boot markers for system_server PID {pid}"]
