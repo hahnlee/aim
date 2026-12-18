@@ -12,7 +12,7 @@ use std::{
     sync::{
         Arc, Mutex, Once,
         atomic::{
-            AtomicI32, AtomicU32,
+            AtomicI32, AtomicU32, AtomicU64,
             Ordering::{Acquire, Release},
         },
     },
@@ -36,6 +36,8 @@ struct Entry {
 struct Table {
     writer: AtomicI32,
     memfd_owner: AtomicI32,
+    inode_epoch: AtomicU64,
+    creations: [Creations; CREATION_SLOTS],
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
@@ -556,5 +558,38 @@ impl MemfdLock {
 impl Drop for MemfdLock {
     fn drop(&mut self) {
         self.owner().store(0, Release);
+    }
+}
+
+const CREATION_SLOTS: usize = 4096;
+
+/// Shared by guest-init and the syscall layer for the runtime's lifetime.
+pub struct InodeState(Arc<Region>);
+
+#[repr(C)]
+pub struct Creations {
+    pub begun: AtomicU32,
+    pub ended: AtomicU32,
+}
+
+impl InodeState {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        Ok(Self(mapping(
+            Identity::from_stat(&stat(root)?).to_bytes(),
+            true,
+        )?))
+    }
+
+    pub fn epoch(&self) -> &AtomicU64 {
+        // SAFETY: the region owns the mapping and the field is atomic.
+        unsafe { &(*(self.0.0 as *const Table)).inode_epoch }
+    }
+
+    pub fn creations(&self, device: i32, inode: u64) -> &Creations {
+        // Collisions only cause an opener to take the directory lock.
+        let slot =
+            (inode ^ (device as u32 as u64).wrapping_mul(0x9e3779b9)) as usize % CREATION_SLOTS;
+        // SAFETY: as for epoch, both counters are atomic.
+        unsafe { &(*(self.0.0 as *const Table)).creations[slot] }
     }
 }

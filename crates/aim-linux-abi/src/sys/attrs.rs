@@ -751,64 +751,20 @@ fn lock_current_inode<T>(
     result
 }
 
-/// The creations begun and ended in the directories whose inode numbers
-/// share a slot of `<runtime>/inode-creations/<device>`, mapped once per
-/// process and device and shared by every process: an open of an existing
-/// file goes without its directory's lock while none is in progress there
-/// ([`Quiet`]). A creator that dies mid-creation leaves its slot's
-/// directories to the lock.
-#[repr(C)]
-struct Creations {
-    begun: AtomicU32,
-    ended: AtomicU32,
+use aim_storage::kernfs::{Creations, InodeState};
+
+fn inode_state() -> Result<&'static InodeState, crate::errno::Errno> {
+    static STATE: OnceLock<InodeState> = OnceLock::new();
+    if let Some(state) = STATE.get() {
+        return Ok(state);
+    }
+    let state = InodeState::open(vfs::runtime_dir().ok_or(crate::errno::EIO)?)
+        .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    Ok(STATE.get_or_init(|| state))
 }
-const CREATION_SLOTS: usize = 2048;
 
 fn creations(stat: &libc::stat) -> Result<&'static Creations, crate::errno::Errno> {
-    static MAPPED: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
-    let mut mapped = MAPPED.lock().unwrap();
-    let base = match mapped.iter().find(|(device, _)| *device == stat.st_dev) {
-        Some(&(_, base)) => base,
-        None => {
-            use std::os::fd::AsRawFd;
-            let len = CREATION_SLOTS * std::mem::size_of::<Creations>();
-            let directory = vfs::runtime_dir()
-                .ok_or(crate::errno::EIO)?
-                .join("inode-creations");
-            let file = aim_storage::private_fd::PrivateFile::allocate(|| {
-                std::fs::create_dir_all(&directory)?;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(directory.join(format!("{:x}", stat.st_dev as u32)))?;
-                file.set_len(len as u64)?;
-                Ok(file)
-            })
-            .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
-            let prot = libc::PROT_READ | libc::PROT_WRITE;
-            // SAFETY: a shared mapping of the whole file, kept for the process.
-            let address = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    prot,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if address == libc::MAP_FAILED {
-                return Err(crate::errno::last());
-            }
-            mapped.push((stat.st_dev, address as usize));
-            address as usize
-        }
-    };
-    let slot = stat.st_ino as usize % CREATION_SLOTS;
-    // SAFETY: a slot of the mapping above, which lives as long as the process.
-    Ok(unsafe { &*((base as *const Creations).add(slot)) })
+    Ok(inode_state()?.creations(stat.st_dev, stat.st_ino))
 }
 
 /// [`with_inode_lock`] on directory `host` for an open that may create an
@@ -911,35 +867,8 @@ pub fn record(host: Host, guest: impl FnOnce() -> String, a: Attr) {
     }
 }
 
-// Shared metadata generation (`<runtime>/inode-mode-epoch`, one native u64
-// that guest-init's recordings move too): ordinary writes need no stat or
-// xattr read, and table lookups no stat of the table.
 fn mode_epoch() -> Result<&'static AtomicU64, crate::errno::Errno> {
-    static EPOCH: OnceLock<Result<usize, crate::errno::Errno>> = OnceLock::new();
-    let address = EPOCH.get_or_init(|| {
-        use std::os::fd::AsRawFd;
-        let file = aim_storage::private_fd::PrivateFile::allocate(|| {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(vfs::runtime_dir().unwrap().join("inode-mode-epoch"))?;
-            file.set_len(8)?;
-            Ok(file)
-        })
-        .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
-        let prot = libc::PROT_READ | libc::PROT_WRITE;
-        let fd = file.as_raw_fd();
-        // SAFETY: the shared file holds one aligned atomic for this process's lifetime.
-        let address = unsafe { libc::mmap(std::ptr::null_mut(), 8, prot, libc::MAP_SHARED, fd, 0) };
-        if address == libc::MAP_FAILED {
-            return Err(crate::errno::last());
-        }
-        Ok(address as usize)
-    });
-    let address = *address.as_ref().map_err(|e| *e)?;
-    Ok(unsafe { &*(address as *const AtomicU64) })
+    Ok(inode_state()?.epoch())
 }
 static WRITE_MODES: [AtomicU64; super::fdtab::SLOW_FDS] =
     [const { AtomicU64::new(0) }; super::fdtab::SLOW_FDS];
