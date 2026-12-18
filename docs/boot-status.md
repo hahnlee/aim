@@ -50,6 +50,11 @@ median CPU seconds of surviving guest-init, linux-run and aim-logd processes
 were 5.570 / 5.720 / **5.135** fresh and 4.215 / 4.910 / **4.055** on
 restart. These exclude exited processes. All builds used the same GPU daemon.
 
+Process record lookup, publication and retirement now use the PID index
+to skip unrelated payloads. In a separate 16-boot crossover, median
+guest-init time moved from 2.093 to 2.079 s fresh and 1.649 to 1.612 s
+on restart (four samples per condition).
+
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.
 Proc and sysfs snapshots, proc memory offsets, SELinux status and signal

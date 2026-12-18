@@ -110,7 +110,12 @@ impl Record {
 
         let mut index = index(dir, false)?;
         let entry = index
-            .access(None, false, |b| Ok((key(b) == pid).then_some(*b)))?
+            .find(
+                Some(pid),
+                None,
+                false,
+                |b| Ok((key(b) == pid).then_some(*b)),
+            )?
             .ok_or(io::ErrorKind::NotFound)?;
         let size = index.0.pages().1.load(Acquire);
         if length(&entry) > capacity(&entry)
@@ -182,7 +187,7 @@ impl Record {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut index = MemoryStripe(pin.process_index()?);
-        if let Some(mut old) = index.access(Some(&self.entry), false, |b| {
+        if let Some(mut old) = index.find(Some(pid), Some(&self.entry), false, |b| {
             Ok((key(b) == pid).then_some(*b))
         })? {
             old[..4].fill(0);
@@ -202,7 +207,14 @@ pub fn retire(dir: &Path, pid: i32) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    let Some(mut entry) = index.access(None, false, |b| Ok((key(b) == pid).then_some(*b)))? else {
+    let Some(mut entry) =
+        index.find(
+            Some(pid),
+            None,
+            false,
+            |b| Ok((key(b) == pid).then_some(*b)),
+        )?
+    else {
         return Ok(());
     };
     let next = if pid == std::process::id() as i32 {
@@ -213,7 +225,9 @@ pub fn retire(dir: &Path, pid: i32) -> io::Result<()> {
         return Ok(());
     };
     entry[..4].copy_from_slice(&next.to_le_bytes());
-    index.access(Some(&entry), false, |b| Ok((key(b) == pid).then_some(())))?;
+    index.find(Some(pid), Some(&entry), false, |b| {
+        Ok((key(b) == pid).then_some(()))
+    })?;
     Ok(())
 }
 
