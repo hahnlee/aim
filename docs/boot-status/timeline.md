@@ -158,6 +158,15 @@ startup from 153 to 131 ms. Guest-init CPU through 3.45 s rose from
 the original filters. Compiling only the primary image gave 1.622 vs
 1.607 s for both.
 
+Two ART runtime trials against 169d72c10 retained the default build.
+Each used six alternating pairs after warm-up. Inlining ARM64 LSE
+atomics measured 1.600 vs 1.602 s, with two [delayed Home binds](https://github.com/hahnlee/aim/issues/3286)
+in the control. Raising file read-ahead from 128 KiB to 2 MiB measured
+1.598 vs 1.595 s. Separate Zygote and SystemServer main-thread traces
+showed 231 vs 2,786 `MADV_WILLNEED` calls for about 344 MiB in both
+builds. Combined syscall time stayed at 9.8 ms. One candidate logged
+a [GMS unstable abort](https://github.com/hahnlee/aim/issues/3287).
+
 ### From package readiness to ActivityManager readiness
 
 On d5b6098f6 the SystemServer main thread spent 88–90 ms of CPU in
