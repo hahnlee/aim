@@ -1,11 +1,6 @@
 //! Socket inode allocation shared by native init and the Linux syscall owner.
-use crate::shared_table::Stripe;
-use std::{
-    fs::File,
-    io,
-    os::fd::{AsRawFd, RawFd},
-    path::Path,
-};
+use crate::shared_table::{Kind, MemoryStripe, Records};
+use std::{io, os::fd::RawFd, path::Path};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub inode: u64,
@@ -135,22 +130,22 @@ fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
 const BLOCK: usize = 252;
 const PAYLOAD: usize = BLOCK - 56;
 
-/// One growable mapping per runtime, keyed by the full allocation receipt.
-/// flock releases on process death. The active word commits a complete copy
-/// so an interrupted writer never exposes a partially updated owner.
-pub struct Table<H: AsRawFd> {
-    stripe: Stripe<H, BLOCK>,
+/// Each receipt selects one allocation, even when Darwin reuses a socket address.
+pub struct Table {
+    stripe: MemoryStripe<BLOCK>,
     receipt: Receipt,
 }
-impl<H: AsRawFd> AsRawFd for Table<H> {
-    fn as_raw_fd(&self) -> RawFd {
-        self.stripe.as_raw_fd()
-    }
-}
-impl<H: AsRawFd> Table<H> {
-    pub fn lock(dir: &Path, receipt: Receipt, wrap: impl FnOnce(File) -> H) -> io::Result<Self> {
+impl Table {
+    pub fn lock(dir: &Path, receipt: Receipt) -> io::Result<Self> {
+        let records = match Records::open(dir, Kind::Sockets, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir)?;
+                Records::open(dir, Kind::Sockets, true)?
+            }
+            result => result?,
+        };
         Ok(Self {
-            stripe: Stripe::lock(dir, wrap)?,
+            stripe: MemoryStripe(records),
             receipt,
         })
     }
@@ -256,8 +251,8 @@ impl<H: AsRawFd> Table<H> {
 /// Binding a pathname with another owner does not change this sockfs inode.
 pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Result<Receipt> {
     let receipt = Receipt::mint(fd)?;
-    let dir = runtime.join("socket-inodes");
-    Table::lock(&dir, receipt, |f| f)?.write(Record {
+    let dir = runtime;
+    Table::lock(&dir, receipt)?.write(Record {
         uid: fsuid,
         gid: fsgid,
         mode: 0o777,
@@ -268,18 +263,18 @@ pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicU64, Ordering};
     #[test]
     fn shared_stripe_grows_and_ignores_uncommitted_copy() {
-        use std::os::unix::fs::FileExt;
         let root = std::env::temp_dir().join(format!("aim-socket-growth-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut receipt = Receipt::mint(socket.as_raw_fd()).unwrap();
         for n in 0..=128u8 {
             receipt.generation[0] = n;
-            Table::lock(&root, receipt, |f| f)
+            Table::lock(&root, receipt)
                 .unwrap()
                 .write(Record {
                     uid: n.into(),
@@ -288,13 +283,13 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         receipt.generation[0] = 0;
-        let mut table = Table::lock(&root, receipt, |f| f).unwrap();
+        let mut table = Table::lock(&root, receipt).unwrap();
         // Simulate death after partially filling the inactive copy.
-        table.stripe.file.write_all_at(&[0xff; 32], 260).unwrap();
+        table.stripe.corrupt_inactive(0);
         drop(table);
-        let mut table = Table::lock(&root, receipt, |f| f).unwrap();
+        let mut table = Table::lock(&root, receipt).unwrap();
         assert_eq!(table.read().unwrap().unwrap().uid, 0);
         table
             .write(Record {
@@ -306,7 +301,7 @@ mod tests {
         drop(table);
         for n in 0..=128u8 {
             receipt.generation[0] = n;
-            let record = Table::lock(&root, receipt, |f| f)
+            let record = Table::lock(&root, receipt)
                 .unwrap()
                 .read()
                 .unwrap()
@@ -314,7 +309,7 @@ mod tests {
             assert_eq!(record.uid, if n == 0 { 999 } else { n.into() });
         }
         receipt.generation[0] = 0;
-        let mut first = Table::lock(&root, receipt, |f| f).unwrap();
+        let mut first = Table::lock(&root, receipt).unwrap();
         let groups = "group/한글\n".repeat(90);
         first.publish_groups(&groups).unwrap();
         assert_eq!(first.groups().unwrap(), groups);
@@ -329,7 +324,7 @@ mod tests {
         drop(first);
         receipt.generation[0] = 128;
         assert_eq!(
-            Table::lock(&root, receipt, |f| f)
+            Table::lock(&root, receipt)
                 .unwrap()
                 .read()
                 .unwrap()
@@ -340,7 +335,7 @@ mod tests {
         receipt.generation[3] ^= 1;
         for n in 129..=512u16 {
             receipt.generation[1..3].copy_from_slice(&n.to_le_bytes());
-            let mut table = Table::lock(&root, receipt, |f| f).unwrap();
+            let mut table = Table::lock(&root, receipt).unwrap();
             table
                 .write(Record {
                     uid: 123,
@@ -348,10 +343,7 @@ mod tests {
                     mode: 0o600,
                 })
                 .unwrap();
-            assert_eq!(
-                table.stripe.file.metadata().unwrap().len(),
-                5 * crate::shared_table::PAGE as u64
-            );
+            assert_eq!(table.stripe.0.len(), 5 * crate::shared_table::PAGE);
             table.remove().unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -382,10 +374,10 @@ mod tests {
         assert_eq!(Receipt::from_bytes(&receipt.to_bytes()).unwrap(), receipt);
         receipt.validate(source.as_raw_fd()).unwrap();
         assert!(receipt.validate(peer.as_raw_fd()).is_err());
-        let dir = root.join("socket-inodes");
+        let dir = root.clone();
         let mut collision = receipt;
         collision.generation[15] ^= 1;
-        let mut table = Table::lock(&dir, collision, |f| f).unwrap();
+        let mut table = Table::lock(&dir, collision).unwrap();
         assert!(table.read().unwrap().is_none());
         table
             .write(Record {
@@ -395,11 +387,7 @@ mod tests {
             })
             .unwrap();
         drop(table);
-        let record = Table::lock(&dir, receipt, |f| f)
-            .unwrap()
-            .read()
-            .unwrap()
-            .unwrap();
+        let record = Table::lock(&dir, receipt).unwrap().read().unwrap().unwrap();
         let bytes = encode(receipt, record);
         assert_eq!(record.uid, unsafe { libc::getuid() });
         let other = Receipt::mint(peer.as_raw_fd()).unwrap();

@@ -20,6 +20,7 @@ pub mod system;
 pub mod translation_cache;
 
 pub mod boot_id;
+pub mod shm;
 pub mod mount_namespace;
 pub mod process_identity;
 pub mod process_namespace;

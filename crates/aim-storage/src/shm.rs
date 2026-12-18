@@ -1,0 +1,85 @@
+//! Darwin anonymous memory. The kernel retains the generated name in
+//! PROC_PIDFDPSHMINFO across dup, fork and descriptor transfer after unlink.
+use std::{ffi::CString, fs::File, io, os::fd::FromRawFd};
+
+pub fn create(prefix: &str, len: u64) -> io::Result<File> {
+    let length = i64::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let nonce = unsafe { (libc::arc4random() as u64) << 32 | libc::arc4random() as u64 };
+    let name = CString::new(format!("/{prefix}-{nonce:016x}"))?;
+    let fd = unsafe {
+        libc::shm_open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if unsafe { libc::shm_unlink(name.as_ptr()) } < 0 || unsafe { libc::ftruncate(fd, length) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+#[repr(C)]
+struct Info {
+    file: [u64; 3],
+    stat: libc::vinfo_stat,
+    address: u64,
+    name: [u8; 1024],
+}
+pub fn name(fd: i32) -> Option<String> {
+    let mut info: Info = unsafe { std::mem::zeroed() };
+    let size = size_of::<Info>() as i32;
+    if unsafe { libc::proc_pidfdinfo(libc::getpid(), fd, 5, (&mut info as *mut Info).cast(), size) }
+        != size
+    {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&info.name)
+        .ok()?
+        .to_str()
+        .ok()?;
+    Some(name.to_owned())
+}
+pub fn identity(fd: i32, prefix: &str) -> Option<u64> {
+    let name = name(fd)?;
+    let nonce = name
+        .strip_prefix('/')?
+        .strip_prefix(prefix)?
+        .strip_prefix('-')?;
+    (nonce.len() == 16)
+        .then(|| u64::from_str_radix(nonce, 16).ok())
+        .flatten()
+}
+pub struct View(*mut u8, usize);
+impl View {
+    pub fn map(fd: i32, off: u64, len: usize) -> io::Result<Self> {
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                off as i64,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(p.cast(), len))
+    }
+    pub fn ptr(&self) -> *mut u8 {
+        self.0
+    }
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.0.cast(), self.1);
+        }
+    }
+}

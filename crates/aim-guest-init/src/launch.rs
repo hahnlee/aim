@@ -1045,7 +1045,7 @@ mod tests {
             launcher.mount_children.insert(pid, process);
             aim_storage::process_namespace::register_mount_namespace(&table, process, "owned")
                 .unwrap();
-            let receipt = table.join(".mount-namespaces");
+
             match mode {
                 "reused" | "foreign" => super::mount_fixture::overwrite(
                     &table,
@@ -1063,7 +1063,7 @@ mod tests {
                 }
                 _ => {}
             }
-            let before = fs::read(&receipt).unwrap();
+            let before = super::mount_fixture::snapshot(&table, process.host_pid).unwrap();
             if mode == "drop" {
                 drop(launcher);
             } else {
@@ -1102,7 +1102,11 @@ mod tests {
                 assert!(launcher.mount_children.is_empty());
             }
             if matches!(mode, "reused" | "foreign" | "malformed") {
-                assert_eq!(fs::read(&receipt).unwrap(), before, "{mode}");
+                assert_eq!(
+                    super::mount_fixture::snapshot(&table, process.host_pid).unwrap(),
+                    before,
+                    "{mode}"
+                );
             } else {
                 assert!(
                     aim_storage::process_namespace::mount_registrations(&table)
@@ -1399,12 +1403,11 @@ mod tests {
         let identity = aim_storage::socket_inode::identity(fd.as_raw_fd()).unwrap();
         assert_eq!(receipt.identity, identity);
         receipt.validate(fd.as_raw_fd()).unwrap();
-        let owner =
-            aim_storage::socket_inode::Table::lock(&dir.join("socket-inodes"), receipt, |f| f)
-                .unwrap()
-                .read()
-                .unwrap()
-                .unwrap();
+        let owner = aim_storage::socket_inode::Table::lock(&dir, receipt)
+            .unwrap()
+            .read()
+            .unwrap()
+            .unwrap();
         assert_eq!((owner.uid, owner.gid, owner.mode), (0, 0, 0o777));
         let path_owner = crate::guest_inode::read(&spec.host_path).unwrap().unwrap();
         assert_eq!(

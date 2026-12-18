@@ -611,7 +611,7 @@ fn identity_files_inherited_env_and_fds_reach_the_guest() {
         let mut pid = [0; 4];
         observer.read_exact(&mut pid)?;
         let entry = table.join(i32::from_ne_bytes(pid).to_string());
-        let text = std::fs::read_to_string(&entry);
+        let text = aim_storage::process_identity::with_entry(&entry, str::to_owned);
         // Release even if reading failed, so the guest can reap its child.
         observer.write_all(b"g")?;
         Ok((entry, text))
@@ -660,7 +660,9 @@ fn identity_files_inherited_env_and_fds_reach_the_guest() {
         "entry {text:?}"
     );
     assert_eq!(
-        std::fs::metadata(&entry).unwrap_err().kind(),
+        aim_storage::process_identity::with_entry(&entry, |_| ())
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::NotFound,
         "entry removed at exit: {}",
         entry.display()

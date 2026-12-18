@@ -59,7 +59,7 @@ pub enum Kind {
     SyncFile,
     /// `/dev/random` or `/dev/urandom` open for writing (`random`).
     Random,
-    /// An ashmem region (`ashmem`): read and mapped through its host file,
+    /// An ashmem region (`ashmem`): read and mapped through shared memory,
     /// never written (the driver has no write).
     Ashmem,
     /// A binder device file; the daemon holds its state.
@@ -71,7 +71,7 @@ pub enum Kind {
     /// A pidfd (`wait`): a kqueue.
     PidFd(Arc<super::wait::PidFd>),
     /// A bpf map, program or type information (`bpf`): an anon inode,
-    /// which its object file stands for, with no read, write or seek.
+    /// with no read, write or seek.
     Bpf,
 }
 

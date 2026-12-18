@@ -6,8 +6,7 @@
 //! read. Attached cgroup create/bind programs run in the socket owner;
 //! traffic counters are filled there too. Other hooks remain #2268.
 //!
-//! Every map and program is a file in the boot's runtime directory
-//! (`<runtime>/bpf-objects`); a pin is an empty file of its own in the bpffs
+//! Maps and programs live in boot-owned shared memory. A pin is an empty inode in the bpffs
 //! area of the path map that names it in a host attribute the guest cannot
 //! set (`bpf_object::pin`), and `BPF_OBJ_GET` opens the object it names, so
 //! any process that holds the fd (by fork, SCM_RIGHTS or binder) reaches the
@@ -25,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -35,7 +34,7 @@ use crate::errno::{self, E2BIG, EBADF, EEXIST, EFAULT, EINVAL, ENOENT, EPERM};
 use crate::vfs::{self, LINUX_AT_FDCWD};
 use aim_storage::bpf_object::*;
 use aim_storage::private_fd::PrivateFile;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 
 mod sock_create;
 pub(crate) use sock_create::check as socket_create;
@@ -56,110 +55,63 @@ const BTF_LOAD: u64 = 18;
 const MAP_FREEZE: u64 = 22;
 const LINK_CREATE: u64 = 28;
 
-/// Maps mapped into this process, by file.
-static MAPPED: Mutex<Option<HashMap<(u64, u64), Map>>> = Mutex::new(None);
-
-/// Where the object files of this boot live.
+// Object ids are scoped to the boot. Retain the arena while Map pointers live.
+static MAPPED: Mutex<Option<HashMap<u64, (Map, Object)>>> = Mutex::new(None);
 pub(super) fn objects_dir() -> PathBuf {
-    let dir = match vfs::runtime_dir() {
-        Some(r) => r.join(OBJECTS),
-        None => std::env::temp_dir().join(format!("linux-abi-bpf-{}", unsafe { libc::getpid() })),
-    };
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    vfs::runtime_dir().map(|r| r.to_owned()).unwrap_or_else(|| {
+        let dir = std::env::temp_dir().join(format!("linux-abi-bpf-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
 }
-
-/// A new object file of `data_len` bytes plus the header; returns its fd,
-/// open for `access` (`O_RDONLY`, `O_WRONLY` or `O_RDWR`).
-fn create_object(mut header: Header, data_len: usize, initial: Option<&[u8]>, access: i32) -> i64 {
-    let Ok(tmpl) = CString::new(objects_dir().join("obj.XXXXXX").as_os_str().as_bytes()) else {
-        return -(EINVAL as i64);
-    };
-    let mut tmpl = tmpl.into_bytes_with_nul();
-    let mut created = false;
-    let file = match PrivateFile::allocate(|| {
-        let fd = unsafe { libc::mkstemp(tmpl.as_mut_ptr().cast()) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        created = true;
-        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
-    }) {
-        Ok(file) => file,
-        Err(error) => {
-            if created {
-                unsafe {
-                    libc::unlink(tmpl.as_ptr().cast());
-                }
-            }
-            return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-        }
-    };
-    let object = std::path::Path::new(std::ffi::OsStr::from_bytes(&tmpl[..tmpl.len() - 1]));
-    let result = (|| {
-        let fd = file.as_raw_fd();
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-            || unsafe { libc::fchflags(fd, MARK) } < 0
-        {
-            return Err(errno::last());
-        }
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut stat) } < 0 {
-            return Err(errno::last());
-        }
-        header.id = stat.st_ino as u32;
-        header.data_len = data_len as u64;
-        let length = data_len
-            .checked_add(HEADER)
-            .filter(|length| *length <= i64::MAX as usize)
-            .ok_or(E2BIG)?;
-        if unsafe { libc::ftruncate(fd, length as i64) } < 0 {
-            return Err(errno::last());
-        }
-        let count =
-            unsafe { libc::pwrite(fd, (&raw const header).cast(), HEADER, data_len as i64) };
-        if count != HEADER as isize {
-            return Err(if count < 0 { errno::last() } else { errno::EIO });
-        }
-        if let Some(bytes) = initial {
-            let count = unsafe { libc::pwrite(fd, bytes.as_ptr().cast(), bytes.len(), 0) };
-            if count != bytes.len() as isize {
-                return Err(if count < 0 { errno::last() } else { errno::EIO });
-            }
-        }
-        if access == libc::O_RDWR {
-            return Ok(publish_object(fd));
-        }
-        let narrowed = PrivateFile::allocate(|| open_object(object, access)).map_err(io_errno)?;
-        Ok(publish_object(narrowed.as_raw_fd()))
-    })();
-    let result = result.unwrap_or_else(|error| -(error as i64));
-    if result < 0 {
-        unsafe {
-            libc::unlink(tmpl.as_ptr().cast());
-        }
+fn create_object(header: Header, data_len: usize, initial: Option<&[u8]>, access: i32) -> i64 {
+    let result = Object::create(&objects_dir(), header, data_len, initial)
+        .and_then(|obj| PrivateFile::allocate(|| description(obj.id(), access)));
+    match result {
+        Ok(file) => publish_object(file.as_raw_fd()),
+        Err(e) => -(io_errno(e) as i64),
     }
-    result
 }
-
 fn io_errno(error: std::io::Error) -> errno::Errno {
     errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
 }
 
-/// Object file `path`, opened for `access`.
-fn open_object(path: &std::path::Path, access: i32) -> std::io::Result<std::fs::File> {
-    std::fs::File::options()
-        .read(access != libc::O_WRONLY)
-        .write(access != libc::O_RDONLY)
-        .open(path)
+// Darwin retains the anonymous description name across SCM_RIGHTS and exec.
+// Its access mode belongs to the description, independent of the shared map.
+fn description(id: u32, access: i32) -> std::io::Result<std::fs::File> {
+    aim_storage::shm::create(&format!("bp{access}{id:08x}"), 1)
 }
-
-/// The access (`O_RDONLY`, `O_WRONLY`, `O_RDWR`) of object fd `fd`: what
-/// the kernel keeps as the file's `f_mode`.
-fn access_of(fd: i32) -> i32 {
-    (unsafe { libc::fcntl(fd, libc::F_GETFL) }) & libc::O_ACCMODE
+fn token(fd: i32) -> Option<(u32, i32)> {
+    let mut st = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    if st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_size == 0 {
+        let id = pin_id(fd)?;
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        return (flags >= 0 && flags & libc::O_EVTONLY == 0)
+            .then_some((id, flags & libc::O_ACCMODE));
+    }
+    if st.st_mode & libc::S_IFMT != 0 {
+        return None;
+    }
+    let name = aim_storage::shm::name(fd)?;
+    let key = name.strip_prefix("/bp")?.split_once('-')?.0;
+    if key.len() != 9 || !key.is_ascii() {
+        return None;
+    }
+    let access = key[..1].parse().ok()?;
+    if !matches!(access, libc::O_RDONLY | libc::O_WRONLY | libc::O_RDWR) {
+        return None;
+    }
+    Some((u32::from_str_radix(&key[1..], 16).ok()?, access))
 }
-
+pub(super) fn backing(fd: i32) -> Option<Object> {
+    Object::get(&objects_dir(), token(fd)?.0).ok()
+}
+pub(super) fn access_of(fd: i32) -> i32 {
+    token(fd).map_or(-1, |x| x.1)
+}
 /// `bpf_get_file_flag`: the access `BPF_F_RDONLY` or `BPF_F_WRONLY` asks.
 fn file_access(flags: u32) -> Result<i32, i64> {
     match flags & (F_RDONLY | F_WRONLY) {
@@ -169,10 +121,6 @@ fn file_access(flags: u32) -> Result<i32, i64> {
         _ => Err(-(EINVAL as i64)),
     }
 }
-/// `st_flags` of an object file: neither ashmem's, a memfd's nor a
-/// dma-buf's, which all have UF_NODUMP.
-const MARK: u32 = libc::UF_HIDDEN | libc::UF_OPAQUE;
-
 /// Duplicate a fully initialized private description into a new guest
 /// slot, an object's (`fdtab::Kind::Bpf`) before the guest can reach it.
 fn publish_object(private: i32) -> i64 {
@@ -200,29 +148,9 @@ fn publish_object_with(private: i32, publish: impl FnOnce(i32) -> Result<(), err
 /// An object's fd that arrived (by exec, binder or `SCM_RIGHTS`) as a
 /// plain fd.
 pub(super) fn adopt(fd: i32) {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    if unsafe { libc::fstat(fd, &mut st) } == 0
-        && st.st_mode & libc::S_IFMT == libc::S_IFREG
-        && st.st_flags & (MARK | libc::UF_NODUMP) == MARK
-        && is_object(fd)
-    {
+    if is_object(fd) {
         fdtab::insert(fd, fdtab::Kind::Bpf);
     }
-}
-
-/// Whether `region` maps an object file.
-pub(super) fn maps_object(region: &super::vmmap::Region) -> bool {
-    use std::os::{darwin::fs::MetadataExt as _, unix::fs::MetadataExt};
-    let Some((path, st)) = &region.file else {
-        return false;
-    };
-    std::fs::metadata(path).is_ok_and(|m| {
-        m.is_file()
-            && m.dev() == st.dev
-            && m.ino() == st.ino
-            && m.st_flags() & (MARK | libc::UF_NODUMP) == MARK
-    })
 }
 
 /// `BPF_F_MMAPABLE`.
@@ -316,96 +244,38 @@ pub(super) fn poll(fd: i32) -> Option<u32> {
 
 /// The header of object file `fd`, if it is one.
 fn read_header(fd: i32) -> Option<(Header, libc::stat)> {
+    let obj = backing(fd)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_size as usize) < HEADER {
-        return None;
-    }
-    // SAFETY: a zeroed header, then filled from the file.
-    let mut h: Header = unsafe { std::mem::zeroed() };
-    let at = st.st_size - HEADER as i64;
-    // A write-only object fd reads through the object's own file.
-    let reader = if access_of(fd) == libc::O_WRONLY {
-        Some(open_object(&objects_dir().join(object_name(fd)?), libc::O_RDONLY).ok()?)
-    } else {
-        None
-    };
-    let from = reader.as_ref().map_or(fd, |file| file.as_raw_fd());
-    // SAFETY: reading into the local header.
-    if unsafe { libc::pread(from, (&raw mut h).cast(), HEADER, at) } != HEADER as isize
-        || h.magic != MAGIC
-    {
-        return None;
-    }
-    Some((h, st))
+    st.st_size = obj.size() as i64;
+    st.st_ino = obj.id() as u64;
+    Some((obj.header()?, st))
 }
-
 /// The mapping lives for the process. Release the fd before guest
 /// memory access or waiting for the shared map lock.
 fn with_map<R>(fd: i32, f: impl FnOnce(&Map, i32) -> Result<R, i64>) -> Result<R, i64> {
-    let (map, access) =
-        fdtab::with_bpf_fd(fd, |raw| (mapped(raw), access_of(raw))).map_err(|e| -(e as i64))?;
-    f(&map?, access)
+    let (map, access) = fdtab::with_bpf_fd(fd, |raw| {
+        let (id, access) = token(raw).ok_or(-(EBADF as i64))?;
+        let obj = Object::get(&objects_dir(), id).map_err(|e| -(io_errno(e) as i64))?;
+        Ok::<_, i64>((mapped_object(obj)?, access))
+    })
+    .map_err(|e| -(e as i64))??;
+    f(&map, access)
 }
 
 /// The map behind `fd`, mapped into this process once.
 fn mapped(fd: i32) -> Result<Map, i64> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return Err(-(EBADF as i64));
-    }
-    // Object files are never removed during a boot, so a mapped one is
-    // known by its inode alone.
-    let key = (st.st_dev as u32 as u64, st.st_ino);
+    mapped_object(backing(fd).ok_or(-(EBADF as i64))?)
+}
+fn mapped_object(obj: Object) -> Result<Map, i64> {
     let mut g = MAPPED.lock().unwrap();
     let maps = g.get_or_insert_with(HashMap::new);
-    let map = match maps.entry(key) {
-        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-        std::collections::hash_map::Entry::Vacant(e) => {
-            let (h, st) = read_header(fd).ok_or(-(EBADF as i64))?;
-            if h.kind != KIND_MAP {
-                return Err(-(EINVAL as i64));
-            }
-            let len = st.st_size as usize;
-            // The layer reads and writes the map whatever `fd`'s access.
-            let writable = if access_of(fd) == libc::O_RDWR {
-                None
-            } else {
-                let name = object_name(fd).ok_or(-(EBADF as i64))?;
-                Some(
-                    open_object(&objects_dir().join(name), libc::O_RDWR)
-                        .map_err(|e| -(io_errno(e) as i64))?,
-                )
-            };
-            // SAFETY: a shared mapping of the whole object file.
-            let base = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    writable.as_ref().map_or(fd, |file| file.as_raw_fd()),
-                    0,
-                )
-            };
-            if base == libc::MAP_FAILED {
-                return Err(-(errno::last() as i64));
-            }
-            // The layer reaches the elements its header lays out: only
-            // inside the file.
-            // SAFETY: the mapping of the whole file, kept for the process.
-            let Some(map) = (unsafe { Map::from_raw(base as u64, len) }) else {
-                // SAFETY: the mapping made above.
-                unsafe { libc::munmap(base, len) };
-                return Err(-(EINVAL as i64));
-            };
-            e.insert(map)
-        }
-    };
-    Ok(*map)
+    if let Some((map, _)) = maps.get(&obj.address()) {
+        return Ok(*map);
+    }
+    let map = unsafe { Map::from_raw(obj.address(), obj.size()) }.ok_or(-(EINVAL as i64))?;
+    maps.insert(obj.address(), (map, obj));
+    Ok(map)
 }
-
 /// A map as the kernel's programs reach it: what `bpf_map_lookup_elem`
 /// and `bpf_map_update_elem` do from a program, for the effects the layer
 /// provides in their place (`net::traffic`). Programs write frozen maps,
@@ -413,17 +283,19 @@ fn mapped(fd: i32) -> Result<Map, i64> {
 #[derive(Clone, Copy)]
 pub(super) struct Kernel(Map);
 
+// SAFETY: MAPPED pins each extent. Kernel accesses values only under the shared map lock.
+unsafe impl Sync for Kernel {}
 impl Kernel {
     /// The map pinned at guest `path`, if there is one.
     pub(super) fn pinned(path: &[u8]) -> Option<Kernel> {
         let r = vfs::resolve(LINUX_AT_FDCWD, path, true).ok()?;
         let host = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
         let path = object(host, &objects_dir()).ok()?;
-        let file = PrivateFile::allocate(|| open_object(&path, libc::O_RDWR)).ok()?;
-        Kernel::of(file.as_raw_fd())
+        mapped_object(Object::by_key(&path).ok()?).ok().map(Kernel)
     }
 
     /// The map behind `fd`, if it is one.
+    #[cfg(test)]
     pub(super) fn of(fd: i32) -> Option<Kernel> {
         mapped(fd).ok().map(Kernel)
     }
@@ -512,7 +384,7 @@ fn map_create(attr: &[u32]) -> i64 {
         id: 0,
         lock: AtomicU64::new(0),
         count: AtomicU32::new(0),
-        frozen: 0,
+        frozen: AtomicU32::new(0),
         name,
         data_len: 0,
         _pad: [0; 40],
@@ -642,7 +514,7 @@ fn btf_load(btf: u64, size: u32) -> i64 {
         id: 0,
         lock: AtomicU64::new(0),
         count: AtomicU32::new(0),
-        frozen: 0,
+        frozen: AtomicU32::new(0),
         name: [0; 16],
         data_len: 0,
         _pad: [0; 40],
@@ -679,7 +551,7 @@ fn prog_load(a: &[u32]) -> i64 {
         id: 0,
         lock: AtomicU64::new(0),
         count: AtomicU32::new(0),
-        frozen: 0,
+        frozen: AtomicU32::new(0),
         name,
         data_len: 0,
         _pad: pad,
@@ -707,53 +579,13 @@ fn object_path(fd: i32) -> Option<CString> {
             return CString::new(&buf[..n]).ok();
         }
     }
-    // Darwin may cache the last hard-link name on the vnode. Unpin/detach
-    // can remove or replace that name while the boot-owned object still lives.
-    for entry in std::fs::read_dir(objects_dir()).ok()? {
-        let entry = entry.ok()?;
-        let metadata = entry.metadata().ok()?;
-        if metadata.ino() == stat.st_ino && metadata.dev() == stat.st_dev as u32 as u64 {
-            return CString::new(entry.path().as_os_str().as_bytes()).ok();
-        }
-    }
     None
 }
-
-/// Whether `fd` is an object's (a map's, program's or type
-/// information's): a file the objects directory names, where all of an
-/// object's names are. Linux's are anon inodes, on no mount a path is on,
-/// that no open reopens (an inode's default `no_open_fops`: ENXIO).
 pub(crate) fn is_object(fd: i32) -> bool {
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&buf[..n]));
-    objects_dir()
-        .canonicalize()
-        .is_ok_and(|dir| path.starts_with(dir))
+    token(fd).is_some()
 }
-
-/// The name in the objects directory of the object behind `fd` (a
-/// program's attachments are other names of its file).
 fn object_name(fd: i32) -> Option<std::ffi::OsString> {
-    use std::os::unix::fs::MetadataExt;
-    let path = object_path(fd)?;
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()));
-    let (dev, ino) = std::fs::metadata(path).map(|m| (m.dev(), m.ino())).ok()?;
-    let same = |name: &std::ffi::OsStr| {
-        std::fs::metadata(objects_dir().join(name)).is_ok_and(|m| m.dev() == dev && m.ino() == ino)
-    };
-    if let Some(name) = path.file_name().filter(|name| same(name)) {
-        return Some(name.to_os_string());
-    }
-    std::fs::read_dir(objects_dir())
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name())
-        .find(|name| same(name))
+    Some(backing(fd)?.key().into())
 }
 
 /// `BPF_F_RDONLY`, `BPF_F_WRONLY`, `BPF_F_PATH_FD`.
@@ -900,24 +732,26 @@ fn obj_get(path: u64, file_flags: u32, path_fd: u32) -> i64 {
         return -(errno::EACCES as i64);
     }
     let host = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
-    let (file, path) = match object(host, &objects_dir()).and_then(|path| {
-        PrivateFile::allocate(|| open_object(&path, access)).map(|file| (file, path))
+    // Android uses OFD byte-range locks on reopened map descriptors.
+    // Keep the existing bpffs pin open for that kernel-managed lifetime.
+    // Map contents and headers never reside in the pin.
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = match PrivateFile::allocate(|| {
+        std::fs::File::options()
+            .read(access != libc::O_WRONLY)
+            .write(access != libc::O_RDONLY)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(host)
     }) {
-        Ok(opened) => opened,
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-            return -(errno::EACCES as i64);
-        }
-        Err(error) => return -(io_errno(error) as i64),
+        Ok(f) => f,
+        Err(e) => return -(io_errno(e) as i64),
     };
-    match read_header(file.as_raw_fd()) {
-        Some((h, _)) if h.kind == KIND_MAP || access == libc::O_RDWR => {
-            publish_object(file.as_raw_fd())
-        }
-        // `bpf_prog_new_fd`: a program's fd is read-write whatever the
-        // flags asked: of the object opened, not what the path names by now.
-        Some(_) => match PrivateFile::allocate(|| open_object(&path, libc::O_RDWR)) {
-            Ok(file) => publish_object(file.as_raw_fd()),
-            Err(error) => -(io_errno(error) as i64),
+    let fd = file.as_raw_fd();
+    match read_header(fd) {
+        Some((h, _)) if h.kind == KIND_MAP || access == libc::O_RDWR => publish_object(fd),
+        Some((h, _)) => match PrivateFile::allocate(|| description(h.id, libc::O_RDWR)) {
+            Ok(f) => publish_object(f.as_raw_fd()),
+            Err(e) => -(io_errno(e) as i64),
         },
         None => -(errno::EACCES as i64),
     }
@@ -1037,17 +871,17 @@ pub fn bpf(a: [u64; 6]) -> i64 {
                 // `map_freeze` needs a writable fd, which a frozen map
                 // has not (`map_get_sys_perms`).
                 Some((h, _))
-                    if h.kind == KIND_MAP && (access_of(fd) == libc::O_RDONLY || h.frozen != 0) =>
+                    if h.kind == KIND_MAP
+                        && (access_of(fd) == libc::O_RDONLY
+                            || h.frozen.load(std::sync::atomic::Ordering::Acquire) != 0) =>
                 {
                     -(EPERM as i64)
                 }
-                Some((h, st)) if h.kind == KIND_MAP => {
-                    let one = 1u32.to_ne_bytes();
-                    let at =
-                        st.st_size - HEADER as i64 + std::mem::offset_of!(Header, frozen) as i64;
-                    // SAFETY: writing the frozen flag of the object's header.
-                    errno::check(unsafe { libc::pwrite(fd, one.as_ptr().cast(), 4, at) } as i64)
-                        .min(0)
+                Some((h, _)) if h.kind == KIND_MAP => {
+                    let Some(obj) = backing(fd) else {
+                        return -(EBADF as i64);
+                    };
+                    if obj.freeze() { 0 } else { -(EPERM as i64) }
                 }
                 _ => -(EBADF as i64),
             }
@@ -1299,6 +1133,20 @@ mod tests {
         for (flags, path_fd) in [(F_RDONLY | F_WRONLY, 0), (1 << 20, 0), (0, 5)] {
             assert_eq!(get(c"/sys/fs/bpf/map", flags, path_fd), -(EINVAL as i64));
         }
+        // Android locks the map id on a reopened description. A separate
+        // open conflicts until the first description closes.
+        let first = get(c"/sys/fs/bpf/map", 0, 0);
+        let second = get(c"/sys/fs/bpf/map", 0, 0);
+        let lock = |fd: i64| {
+            let request = [1u64, backing(fd as i32).unwrap().id() as u64, 1, 0];
+            super::super::fs::fcntl([fd as u64, 37, request.as_ptr() as u64, 0, 0, 0])
+        };
+        assert_eq!(lock(first), 0);
+        assert_eq!(lock(second), -(errno::EAGAIN as i64));
+        shut(first);
+        assert_eq!(lock(second), 0);
+        shut(second);
+        assert!(!objects_dir().join("bpf-objects").exists());
         // The access asked is the fd's: `map_get_sys_perms`.
         let (key, mut value) = (0u32.to_ne_bytes(), [0u8; 8]);
         let read = get(c"/sys/fs/bpf/map", F_RDONLY, 0);
@@ -1565,16 +1413,10 @@ mod tests {
         create[..5].copy_from_slice(&[ARRAY, 4, 8, 2, 0]);
         let fd = call(MAP_CREATE, &mut create);
         assert!(fd >= 0);
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::fstat(fd as i32, &mut stat) }, 0);
-        let entries =
-            stat.st_size - HEADER as i64 + std::mem::offset_of!(Header, max_entries) as i64;
-        let many = (1u32 << 30).to_ne_bytes();
-        // SAFETY: writing the map's entry count in its header.
-        assert_eq!(
-            unsafe { libc::pwrite(fd as i32, many.as_ptr().cast(), 4, entries) },
-            4
-        );
+        let obj = backing(fd as i32).unwrap();
+        unsafe {
+            (*(obj.header_address() as *mut Header)).max_entries = 1 << 30;
+        }
         assert_eq!(mapped(fd as i32).err(), Some(-(EINVAL as i64)));
         let (key, mut value) = ((1u32 << 29).to_ne_bytes(), [0u8; 8]);
         assert_eq!(
@@ -1619,11 +1461,8 @@ mod tests {
         // A position page of the ring buffer, as its producer and consumer
         // write them.
         let position = |page: i64, value: u64| {
-            // SAFETY: a local value written to the object file.
-            let written = unsafe {
-                libc::pwrite(rb as i32, (&raw const value).cast(), 8, page * PAGE as i64)
-            };
-            assert_eq!(written, 8);
+            let obj = backing(rb as i32).unwrap();
+            unsafe { ((obj.address() + page as u64 * PAGE as u64) as *mut u64).write(value) };
         };
         assert_eq!(ctl(1, program, 1), -(EPERM as i64));
         assert_eq!(ctl(1, rb, 0x41), 0);
@@ -1811,10 +1650,9 @@ mod tests {
         assert_eq!(mem::mmap([0, 4 * page, 1, 1, rb, page]), -(EINVAL as i64));
         let mark = 0x5au8;
         // SAFETY: the first byte of the ring buffer's data.
-        assert_eq!(
-            unsafe { libc::pwrite(rb as i32, (&raw const mark).cast(), 1, 2 * PAGE as i64) },
-            1
-        );
+        unsafe {
+            ((backing(rb as i32).unwrap().address() + 2 * PAGE as u64) as *mut u8).write(mark)
+        };
         let producer = mem::mmap([0, 3 * page, 1, 1, rb, page]);
         assert!(producer > 0, "{producer}");
         // SAFETY: the data's two mappings.

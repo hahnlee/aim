@@ -12,12 +12,23 @@ device and inode keys in that mapping. Waiters reclaim abandoned locks
 after checking the Darwin PID and exec generation. Each of 256 buckets
 can hold 64 distinct active keys before returning ENOLCK.
 
+Shared timerfd deadlines, asynchronous I/O ownership, epoll groups and
+CLONE_FILES membership use anonymous shared memory. Timer updates wake
+kqueues over the reverse direction of the readiness socket. Guest-init
+no longer creates a scratch directory for descriptor state.
+
+Boot-scoped shared memory holds credentials, process pages, mount
+journals, socket identities, fscrypt key membership and eBPF objects
+and attachments. Android still sees bpffs pin inodes. Ashmem and dma-buf
+descriptors use anonymous shared memory with private metadata outside
+the guest mapping range. DATA retains encryption policy and volume secrets.
+
 DATA file offsets, fs-verity admission and enable operations use separate
 keys in the shared lease table. Concurrent enable attempts return EBUSY.
 The native fs-verity owner issues anonymous pipes for writers and writer
 denials. Conflict checks scan only claims for the same inode identity.
-The owner checks kernel pipe identities only on writer import. The last
-close across FD transfers signals EOF to the owner.
+Lease pipes carry no data and need no nonblocking setup. The owner checks
+pipe identities only on writer import. Final close signals EOF to the owner.
 
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. File and directory creation reuse the initial child
@@ -30,14 +41,14 @@ FUSE marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
 calls on the same process and Binder port can share a private duplicate.
 The last caller releases it, even after a concurrent guest close.
 
-With daemon memfds and native graphics imports, 16 serial headless boots
-reached `sys.boot_completed=1`, verified odsign and detached DATA. Against
-70ca4e156 with the same GPU bundle (ABBA twice, four runs per condition),
-median guest-init time fell from 1.857 to **1.805 s** on fresh DATA and
-from 1.517 to **1.497 s** on restart. Fresh DATA varied from 1.772 to
-2.091 s with the change. Median CPU time of surviving guest-init, linux-run
-and aim-logd processes at the LMKD boot-complete notification was 5.91 to
-5.66 CPU seconds fresh and 4.79 to 4.49 on restart.
+In 24 serial headless boots (ABCCBA twice, fresh DATA then restart per
+build), all runs reached `sys.boot_completed=1`, verified odsign and detached
+DATA. Median guest-init times before shared-memory migration, after migration
+and after record-lock optimization were 1.835 / 1.979 / **1.984 s** fresh
+and 1.468 / 1.758 / **1.653 s** on restart. At LMKD boot completion the
+median CPU seconds of surviving guest-init, linux-run and aim-logd processes
+were 5.570 / 5.720 / **5.135** fresh and 4.215 / 4.910 / **4.055** on
+restart. These exclude exited processes. All builds used the same GPU daemon.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.

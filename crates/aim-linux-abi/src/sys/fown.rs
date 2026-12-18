@@ -82,106 +82,103 @@ struct Record {
     flags: u32,
 }
 
-/// The record of an owner shared by the processes that hold its file (a
-/// fork child, an exec'd image): a private unlinked file each of them
-/// reads and writes, as Linux's one `struct file` keeps `f_owner`. The
-/// O_ASYNC election ([`Fown::won`]) takes its lock on the same file.
-struct Shared(i32);
+use aim_storage::kernfs::ProcessLock;
+use std::{
+    os::fd::IntoRawFd,
+    sync::{
+        OnceLock,
+        atomic::{
+            AtomicU32,
+            Ordering::{Acquire, Release},
+        },
+    },
+};
 
+// A killed writer leaves the previous bank published. The process lock
+// excludes readers while the inactive bank is reused.
+#[repr(C)]
+struct Page {
+    change: ProcessLock,
+    election: ProcessLock,
+    active: AtomicU32,
+    banks: [std::cell::UnsafeCell<Record>; 2],
+}
+
+struct Shared(i32, OnceLock<usize>);
+fn host(e: std::io::Error) -> Errno {
+    errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))
+}
 impl Shared {
-    fn new() -> Result<Shared, Errno> {
-        let fd = crate::vfs::unnamed_file("linux-abi-fown")?;
-        // SAFETY: our new file's descriptor.
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        Ok(Shared(super::fdtab::hide(fd)))
+    fn new() -> Result<Self, Errno> {
+        let fd = super::shared_object::create(size_of::<Page>())?;
+        Ok(Self(super::fdtab::hide(fd.into_raw_fd()), OnceLock::new()))
     }
-
+    // Caller holds the local State mutex or exclusively owns this descriptor.
+    fn page(&self) -> Result<&Page, Errno> {
+        if self.1.get().is_none() {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size_of::<Page>(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    self.0,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(errno::last());
+            }
+            if self.1.set(ptr as usize).is_err() {
+                unsafe {
+                    libc::munmap(ptr, size_of::<Page>());
+                }
+            }
+        }
+        // The zero-filled region has valid integer fields and lives until Drop.
+        Ok(unsafe { &*(*self.1.get().unwrap() as *const Page) })
+    }
+    fn access(&self, change: Option<impl FnOnce(&mut Record)>) -> Result<Record, Errno> {
+        let page = self.page()?;
+        let _guard = page.change.lock().map_err(host)?;
+        let active = (page.active.load(Acquire) & 1) as usize;
+        // The process lock protects both banks across fork and exec.
+        let mut record = unsafe { *page.banks[active].get() };
+        if let Some(change) = change {
+            change(&mut record);
+            unsafe { *page.banks[1 - active].get() = record };
+            page.active.store((1 - active) as u32, Release);
+        }
+        Ok(record)
+    }
     fn read(&self) -> Result<Record, Errno> {
-        let mut v = [0i32; 6];
-        // SAFETY: reads into a local array.
-        let n = unsafe { libc::pread(self.0, v.as_mut_ptr().cast(), 24, 0) };
-        if n != 24 {
-            return Err(if n < 0 { errno::last() } else { errno::EIO });
-        }
-        let [kind, pid, signum, uid, euid, flags] = v;
-        Ok(Record {
-            owner: Owner {
-                kind,
-                pid,
-                signum,
-                uid: uid as u32,
-                euid: euid as u32,
-            },
-            flags: flags as u32,
-        })
+        self.access(None::<fn(&mut Record)>)
     }
-
-    fn write(&self, r: &Record) -> Result<(), Errno> {
-        let o = r.owner;
-        let v = [
-            o.kind,
-            o.pid,
-            o.signum,
-            o.uid as i32,
-            o.euid as i32,
-            r.flags as i32,
-        ];
-        // SAFETY: writes a local array.
-        if unsafe { libc::pwrite(self.0, v.as_ptr().cast(), 24, 0) } != 24 {
-            return Err(errno::last());
-        }
-        Ok(())
-    }
-
-    /// A POSIX record lock request on byte `at` of the file.
-    fn lock(&self, at: i64, kind: i16, wait: bool) -> i32 {
-        // SAFETY: an all-zero flock is valid.
-        let mut range: libc::flock = unsafe { std::mem::zeroed() };
-        range.l_type = kind;
-        range.l_whence = libc::SEEK_SET as i16;
-        range.l_start = at;
-        range.l_len = 1;
-        let cmd = if wait { libc::F_SETLKW } else { libc::F_SETLK };
-        // SAFETY: a lock request on our private file.
-        unsafe { libc::fcntl(self.0, cmd, &range) }
-    }
-
-    /// Whether this process signals the event at hand: the one that holds,
-    /// or now takes, an exclusive POSIX record lock on the file's byte
-    /// [`ELECTION`]. Darwin gives it to one process at a time and drops it
-    /// when that process closes the file or exits, and a process that
-    /// stops watching gives it up ([`Shared::abstain`]), so another holder
-    /// takes over.
     fn won(&self) -> bool {
-        if self.lock(ELECTION, libc::F_WRLCK, false) == 0 {
-            return true;
-        }
-        let error = errno::last();
-        if error == errno::EAGAIN || error == errno::EACCES {
-            return false;
-        }
-        // Signalling twice is safer than not at all.
-        crate::diag!("O_ASYNC election: errno {error}");
-        true
+        self.page()
+            .and_then(|p| p.election.elect().map_err(host))
+            .unwrap_or_else(|e| {
+                crate::diag!("O_ASYNC election: errno {e}");
+                false
+            })
     }
-
     fn abstain(&self) {
-        if self.lock(ELECTION, libc::F_UNLCK, false) < 0 {
-            crate::diag!("O_ASYNC election: unlock errno {}", errno::last());
+        if self.1.get().is_some()
+            && let Err(e) = self.page().and_then(|p| p.election.resign().map_err(host))
+        {
+            crate::diag!("O_ASYNC resignation: errno {e}");
         }
     }
 }
-
-/// The record file's byte whose lock elects the process that signals.
-const ELECTION: i64 = 0;
-/// The record file's byte whose lock serializes changes to the record
-/// between the processes holding it.
-const CHANGE: i64 = 1;
-
 impl Drop for Shared {
     fn drop(&mut self) {
+        self.abstain();
+        if let Some(&ptr) = self.1.get() {
+            unsafe {
+                libc::munmap(ptr as *mut _, size_of::<Page>());
+            }
+        }
         super::fdtab::unhide(self.0);
-        // SAFETY: our private file.
         unsafe { libc::close(self.0) };
     }
 }
@@ -234,7 +231,7 @@ impl Fown {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shared.is_none() {
             let shared = Shared::new()?;
-            shared.write(&state.local)?;
+            shared.access(Some(|r: &mut Record| *r = state.local))?;
             state.shared = Some(shared);
         }
         Ok(())
@@ -246,19 +243,7 @@ impl Fown {
         self.share()?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let shared = state.shared.as_ref().unwrap();
-        // Another holder's change between the read and the write would be
-        // lost; this process's threads wait on the state's lock.
-        if shared.lock(CHANGE, libc::F_WRLCK, true) < 0 {
-            return Err(errno::last());
-        }
-        let changed = shared.read().and_then(|mut record| {
-            change(&mut record);
-            shared.write(&record).map(|()| record)
-        });
-        if shared.lock(CHANGE, libc::F_UNLCK, false) < 0 {
-            return Err(errno::last());
-        }
-        state.local = changed?;
+        state.local = shared.access(Some(change))?;
         Ok(())
     }
 
@@ -427,7 +412,7 @@ impl Fown {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(errno::last());
         }
-        let shared = Shared(super::fdtab::hide(fd));
+        let shared = Shared(super::fdtab::hide(fd), OnceLock::new());
         let local = shared.read()?;
         Ok(Fown {
             state: Mutex::new(State {
@@ -452,7 +437,7 @@ impl Fown {
         Fown {
             state: Mutex::new(State {
                 local,
-                shared: r.opt(|r| Shared(r.i32())),
+                shared: r.opt(|r| Shared(r.i32(), OnceLock::new())),
             }),
         }
     }

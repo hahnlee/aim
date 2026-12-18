@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 
 use crate::sys::{
-    ashmem, attrs, cgroup, copies, cred, fdtab, mem, memfd, misc, process, procfs, pstate, ptrace,
+    attrs, cgroup, copies, cred, fdtab, mem, memfd, misc, process, procfs, pstate, ptrace,
     selinuxfs, signal, sync_file, thread, wait,
 };
 
@@ -256,7 +256,7 @@ pub fn save_process(w: &mut Writer) {
     mem::fork_save(w);
     copies::fork_save(w);
     memfd::fork_save(w);
-    ashmem::fork_save(w);
+
     attrs::fork_save(w);
     selinuxfs::fork_save(w);
 }
@@ -314,7 +314,7 @@ pub fn restore(r: &mut Reader) -> bool {
     r.stage("memfd");
     memfd::fork_restore(r);
     r.stage("ashmem");
-    ashmem::fork_restore(r);
+
     r.stage("attrs");
     attrs::fork_restore(r);
     r.stage("selinuxfs");

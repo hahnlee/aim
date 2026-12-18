@@ -211,7 +211,7 @@ rlimit	13	40	40
   state with Linux permission rules. Peers read the updated shared record.
 - **Children.** A forked child inherits the in-process state
   (`docs/fork.md`). The parent publishes the child's credentials in
-  `by-pid/.credentials` before releasing it. The child publishes on
+  the shared credential table before releasing it. The child publishes on
   startup, after exec and when its credentials change. Each record names
   the Darwin PID and its exact start time. Under the table lock, writers
   fill inactive copies and publish the header last. Readers validate the
@@ -226,18 +226,20 @@ rlimit	13	40	40
   - An entry written by the layer also carries saved ids (`suid`, `sgid`)
     that differ from the effective ones; the permission checks between
     processes (`kill`, `setpriority`, the scheduler calls) read them.
-  - Mount namespace registrations share `by-pid/.mount-namespaces`. A
-    4 KiB slot contains two copies and an atomic selector. Registration
+  - Mount namespace registrations live in shared memory. A compact index
+    publishes the PID and active copy selector in one atomic word. The
+    two payload copies live separately from the index. Registration
     and retirement lock the table itself. The embedded PID must match
     the slot key, and retirement must match the exact host start time.
     The resident checks the table for surviving workers after shutdown.
-    Namespace journals share a boot-scoped index and payload file. Writers
+    Namespace journals share a boot-scoped shared index and memory arena. Writers
     fill the inactive extent before switching the mapped generation. Each
     source and parent pair has a stable ID in the propagation table.
     Use a single build for all participants in a running session.
-  - Process records share `by-pid/.proc-index` and `by-pid/.proc-pages`.
-    Readers lock the index through the last positional read. Exec publishes
-    a different extent after mapping it. Retired extents are cleared before
+  - Process records share a memory index and sparse page arena.
+    Readers hold the index lock through their last memory copy. Exec reserves
+    a private extent, releases the index lock for mapping and initialization,
+    then reacquires it to publish the new extent. Retired extents are cleared before
     reuse, and self-retired pages wait for Darwin to confirm exit.
     Each process maps its own thread table
     (tid, host thread id, `comm`) and the stack pages that hold its
@@ -367,11 +369,9 @@ filesystem's device). Every change of the keyring or the table drops
 the roots whose inode is gone, as does removing a root while a key is
 absent. The secret is written to `secret.next` and linked into place, so
 it is whole or absent; a secret of another size fails guest-init.
-`<runtime>/fscrypt-keyring` (mode 0600, replaced by a rename under
-a lock on `fscrypt-state`, as the table is), empty at each boot, holds the
-added keys' specifiers and users, never a key; the page
-`<runtime>/fscrypt-state` holds a generation, bumped by each change, and
-the number of keys the roots name that are absent.
+A boot-scoped shared keyring publishes key specifiers and users in two
+banks under a process lock. Its generation and missing-key count change
+with the active bank. The keyring starts empty and stores no raw keys.
 
 ## 7. `/proc` and `/sys` values: `<runtime>/kernfs`
 

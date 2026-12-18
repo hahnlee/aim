@@ -364,18 +364,13 @@ fn entry_lock(table: &Path) -> io::Result<crate::private_fd::PrivateFile> {
 }
 // One table per boot. The separate key lets readers reject a corrupt binding
 // instead of treating it as an absent receipt and inheriting from a parent.
-type MountTable = crate::shared_table::Stripe<crate::private_fd::PrivateFile, 2044>;
-fn mount_table(table: &Path, create: bool) -> io::Result<MountTable> {
-    use std::os::unix::fs::OpenOptionsExt;
-    MountTable::from_file(crate::private_fd::PrivateFile::allocate(|| {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(table.join(".mount-namespaces"))
-    })?)
+/// Raw slots are shared by the namespace owner and receipt validators.
+pub fn mount_table(
+    table: &Path,
+    create: bool,
+) -> io::Result<crate::shared_table::MemoryStripe<2044>> {
+    use crate::shared_table::{Kind, MemoryStripe, Records};
+    Ok(MemoryStripe(Records::open(table, Kind::Mounts, create)?))
 }
 fn mount_record(bytes: &[u8; 2044]) -> io::Result<(ProcessIdentity, &str)> {
     let bad = || io::Error::from_raw_os_error(libc::EPROTO);
@@ -420,7 +415,7 @@ pub fn register_mount_namespace(
     record[..4].copy_from_slice(&process.host_pid.to_le_bytes());
     record[4..8].copy_from_slice(&(text.len() as u32).to_le_bytes());
     record[8..8 + text.len()].copy_from_slice(text.as_bytes());
-    records.access(Some(&record), false, |b| {
+    records.find(Some(process.host_pid), Some(&record), false, |b| {
         Ok((b[..4] == record[..4]).then_some(()))
     })?;
     Ok(())
@@ -430,7 +425,7 @@ pub fn retire_mount_namespace(table: &Path, process: ProcessIdentity) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    records.access(None, true, |b| {
+    records.find(Some(process.host_pid), None, true, |b| {
         if b[..4] != process.host_pid.to_le_bytes() {
             return Ok(None);
         }
@@ -443,7 +438,7 @@ pub fn retire_mount_namespace(table: &Path, process: ProcessIdentity) -> io::Res
 }
 pub fn mount_namespace_of(table: &Path, process: ProcessIdentity) -> io::Result<String> {
     mount_table(table, false)?
-        .access(None, false, |b| {
+        .find(Some(process.host_pid), None, false, |b| {
             if b[..4] != process.host_pid.to_le_bytes() {
                 return Ok(None);
             }
@@ -616,14 +611,10 @@ mod tests {
         let receipt = table.join(".mount-namespaces");
         register_mount_namespace(&table, process, "owned").unwrap();
         let target = table.join("foreign");
-        fs::rename(&receipt, &target).unwrap();
+        fs::write(&target, b"foreign").unwrap();
         std::os::unix::fs::symlink(&target, &receipt).unwrap();
-        assert_eq!(
-            retire_mount_namespace(&table, process)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ELOOP)
-        );
+        retire_mount_namespace(&table, process).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"foreign");
         assert!(
             fs::symlink_metadata(&receipt)
                 .unwrap()
@@ -631,7 +622,7 @@ mod tests {
                 .is_symlink()
         );
         fs::remove_file(&receipt).unwrap();
-        fs::rename(&target, &receipt).unwrap();
+
         retire_mount_namespace(&table, process).unwrap();
         retire_mount_namespace(&table, process).unwrap();
         assert!(mount_registrations(&table).unwrap().is_empty());
@@ -797,6 +788,7 @@ pub fn signal_from_host(host: i32) -> i32 {
 
 #[cfg(test)]
 mod mount_fixture {
+    use crate as aim_storage;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../aim-storage/tests/support/mount_fixture.rs"

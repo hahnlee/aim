@@ -160,6 +160,7 @@ struct TimerState {
 }
 
 pub struct TimerFd {
+    mapping: OnceLock<shared::Mapping>,
     shared: AtomicI32,
     peer: AtomicI32,
     base: Base,
@@ -206,10 +207,8 @@ fn rearm() {
         };
         if d.passed() {
             s.token = send_record(t.peer.load(Ordering::Relaxed), 1);
-            if s.token
-                && let Err(e) = s.commit()
-            {
-                crate::diag!("timerfd expiry: errno {e}");
+            if s.token {
+                s.commit();
             }
             continue;
         }
@@ -254,9 +253,7 @@ pub(super) fn clock_was_set() {
             if !s.token {
                 s.token = send_record(t.peer.load(Ordering::Relaxed), 1);
             }
-            if let Err(e) = s.commit() {
-                crate::diag!("timerfd cancellation: errno {e}");
-            }
+            s.commit();
         }
     }
     drop(g);
@@ -380,7 +377,7 @@ fn register(t: &Arc<TimerFd>) {
 }
 
 // The public end alone looks like a datagram socket. Keep the peer and
-// the lock file private on both sides of a CLONE_FILES transfer.
+// the shared state private on both sides of a CLONE_FILES transfer.
 const COUNTER: u32 = 1;
 const SEMAPHORE: u32 = 2;
 const TIMER: u32 = 3;
@@ -417,7 +414,7 @@ pub(super) fn import(tag: u32, files: Vec<std::os::fd::OwnedFd>) -> Result<Kind,
         return EventFd::map(peer, tag == SEMAPHORE, shared).map(Kind::Event);
     }
     let t = Arc::new(TimerFd::new(peer, Base::from_index(tag - TIMER), shared));
-    super::park::watch_timer(shared)?;
+    super::park::watch_timer(peer)?;
     register(&t);
     rearm();
     Ok(Kind::Timer(t))
@@ -476,7 +473,7 @@ fn restore_timers() -> Result<(), i32> {
     for t in timers {
         let fd = t.shared.load(Ordering::Relaxed);
         if fd >= 0 {
-            super::park::watch_timer(fd)?;
+            super::park::watch_timer(t.peer.load(Ordering::Relaxed))?;
         }
     }
     rearm();
@@ -496,6 +493,7 @@ pub fn after_fork_child() -> Result<(), i32> {
 impl TimerFd {
     fn new(peer: i32, base: Base, shared: i32) -> Self {
         Self {
+            mapping: OnceLock::new(),
             shared: AtomicI32::new(shared),
             peer: AtomicI32::new(peer),
             base,
@@ -539,7 +537,7 @@ impl TimerFd {
             Self::take_expirations(&mut s, now);
             drain(fd);
             s.token = false;
-            user_try!(s.commit());
+            user_try!(s.changed(fd, self.peer.load(Ordering::Relaxed)));
             rearm();
             return Some(-(ECANCELED as i64));
         }
@@ -547,7 +545,7 @@ impl TimerFd {
         if n > 0 {
             drain(fd);
             s.token = false;
-            user_try!(s.commit());
+            user_try!(s.changed(fd, self.peer.load(Ordering::Relaxed)));
             rearm();
             // SAFETY: guest buffer of at least 8 bytes.
             user_write!(buf, u64, n);
@@ -651,7 +649,7 @@ pub fn timerfd_settime(a: [u64; 6]) -> i64 {
     };
     drain(fd);
     s.token = false;
-    user_try!(s.commit());
+    user_try!(s.changed(fd, t.peer.load(Ordering::Relaxed)));
     rearm();
     0
 }

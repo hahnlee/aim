@@ -374,49 +374,55 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
 /// VM_MAYWRITE, a mapping made without write never gains it.
 fn mmap_object(a: [u64; 6], pieces: &[(u64, u64)], status: bool) -> i64 {
     let len = page_up(a[1]);
-    let base = match pieces {
-        [(offset, _)] => mmap_owned([a[0], a[1], a[2], a[3], a[4], *offset]),
-        _ => mmap_owned([
+    if !status {
+        let Some(obj) = super::bpf::backing(a[4] as i32) else {
+            return -(errno::EBADF as i64);
+        };
+        let base = mmap_owned([
             a[0],
             len,
             0,
             (a[3] & !MAP_TYPE) | MAP_PRIVATE | MAP_ANONYMOUS,
             u64::MAX,
             0,
-        ]),
-    };
-    if base < 0 {
-        return base;
-    }
-    if pieces.len() > 1 {
+        ]);
+        if base < 0 {
+            return base;
+        }
         let mut at = base as u64;
-        for &(offset, n) in pieces {
-            let placed = mmap_owned([
-                at,
-                n,
-                a[2],
-                (a[3] & !MAP_FIXED_NOREPLACE) | MAP_FIXED,
-                a[4],
-                offset,
-            ]);
-            if placed < 0 {
+        for &(off, n) in pieces {
+            if off + n > (obj.size() - aim_storage::bpf_object::HEADER) as u64
+                || remap_shared(at, obj.address() + off, n).is_err()
+                || unsafe {
+                    mach_vm_protect(
+                        task(),
+                        at,
+                        n,
+                        1,
+                        (a[2] as i32 & libc::PROT_WRITE) | libc::PROT_READ,
+                    )
+                } != 0
+                || unsafe { mach_vm_protect(task(), at, n, 0, a[2] as i32) } != 0
+            {
                 window::unmap(base as u64, len);
-                return placed;
+                return -(ENOMEM as i64);
             }
             at += n;
         }
+        copies::note_file(
+            base as u64,
+            len,
+            Default::default(),
+            "anon_inode:bpf-map".into(),
+            a[5],
+            (0, obj.id() as u64),
+        );
+        return base;
     }
-    if a[2] & PROT_WRITE == 0 {
-        let most = if status {
-            libc::PROT_READ
-        } else {
-            libc::PROT_READ | libc::PROT_EXEC
-        };
-        // SAFETY: the maximum protection of the mapping made above.
-        if unsafe { mach_vm_protect(task(), base as u64, len, 1, most) } != 0 {
-            window::unmap(base as u64, len);
-            return -(ENOMEM as i64);
-        }
+    let base = mmap_owned([a[0], a[1], a[2], a[3], a[4], PAGE]);
+    if base >= 0 && unsafe { mach_vm_protect(task(), base as u64, len, 1, libc::PROT_READ) } != 0 {
+        window::unmap(base as u64, len);
+        return -(ENOMEM as i64);
     }
     base
 }
@@ -549,11 +555,15 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     // The pinned backing file is the same for both device checks and
     // the private mapping decision. Query it once per mmap.
     let file = if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
-        let st = match super::attrs::host_stat(super::attrs::Host::Fd(fd)) {
+        let mut st = match super::attrs::host_stat(super::attrs::Host::Fd(fd)) {
             Ok(st) => st,
             Err(error) => return -(error as i64),
         };
-        if let Some(e) = super::ashmem::before_mmap(fd, &st, len, prot)
+        if let Err(e) = super::ashmem::describe(fd, &mut st) {
+            return e;
+        }
+        super::dma_heap::describe(fd, &mut st);
+        if let Some(e) = super::ashmem::before_mmap(fd, &st, len, prot, off)
             .or_else(|| super::dma_heap::before_mmap(&st, len, off))
         {
             return e;
@@ -758,7 +768,19 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
         }
     }
     super::fuse_cache::forget(base, len);
-    if noted
+    if let Some(st) = &file
+        && let Some(name) =
+            super::ashmem::mapping_name(fd, st).or_else(|| super::dma_heap::link_name(fd, st))
+    {
+        copies::note_file(
+            base,
+            len,
+            Default::default(),
+            name,
+            off,
+            (st.st_dev as u64, st.st_ino),
+        );
+    } else if noted
         && let Some(st) = &file
         && let Some(host) = xrt::fd_path(fd)
     {
@@ -1830,11 +1852,11 @@ fn mremap_inner(a: [u64; 6]) -> i64 {
     if flags & MREMAP_DONTUNMAP != 0 && old_len != new_len {
         return -(EINVAL as i64);
     }
-    let Some(region) = vmmap::region_at(old).filter(|r| r.start <= old) else {
+    let Some(_region) = vmmap::region_at(old).filter(|r| r.start <= old) else {
         return -(libc::EFAULT as i64);
     };
     // `vma_to_resize`: a bpf object's mapping (VM_DONTEXPAND) never grows.
-    if new_len > old_len && super::bpf::maps_object(&region) {
+    if new_len > old_len && copies::find(old).is_some_and(|(c, _)| c.host.as_os_str().is_empty()) {
         return -(libc::EFAULT as i64);
     }
     let keep_old = flags & MREMAP_DONTUNMAP != 0;

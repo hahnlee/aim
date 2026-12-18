@@ -1701,49 +1701,6 @@ pub(crate) fn data_pending() -> bool {
     false
 }
 
-/// A new file of the layer's own with no name, its descriptor: made as
-/// `<prefix>.XXXXXX` and removed at once, in `<runtime>/scratch` (which
-/// nothing else fills, so a name is found and removed quickly), or in
-/// `$TMPDIR` without a runtime directory.
-pub(crate) fn unnamed_file(prefix: &str) -> Result<i32, Errno> {
-    static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
-    let directory = match (SCRATCH.get(), runtime_dir()) {
-        (Some(scratch), _) => scratch.clone(),
-        (None, Some(runtime)) => {
-            let scratch = runtime.join("scratch");
-            make_scratch(&scratch)
-                .map_err(|error| errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
-            SCRATCH.get_or_init(|| scratch).clone()
-        }
-        (None, None) => std::env::temp_dir(),
-    };
-    let mut template = directory
-        .join(format!("{prefix}.XXXXXX"))
-        .into_os_string()
-        .into_vec();
-    template.push(0);
-    // SAFETY: mkstemp fills in the template; the name goes at once.
-    let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
-    if fd < 0 {
-        return Err(errno::last());
-    }
-    // SAFETY: the name mkstemp just made.
-    unsafe { libc::unlink(template.as_ptr().cast()) };
-    Ok(fd)
-}
-
-/// The scratch directory of a runtime guest-init did not prepare it in:
-/// the layer's own (0700) whatever the umask a guest thread has set,
-/// which is the process's.
-fn make_scratch(scratch: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    match std::fs::DirBuilder::new().mode(0o700).create(scratch) {
-        Ok(()) => std::fs::set_permissions(scratch, std::fs::Permissions::from_mode(0o700)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 /// A mount as `/proc/mounts` lists it.
 pub struct MountPoint {
     pub id: u64,

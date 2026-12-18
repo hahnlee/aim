@@ -1,13 +1,13 @@
 //! Boot-scoped credentials. A live entry names one Darwin process incarnation.
 //! Init service links remain readable until a process publishes its own record.
-use crate::{private_fd::PrivateFile, process_namespace::ProcessIdentity, shared_table::Stripe};
+use crate::{
+    process_namespace::ProcessIdentity,
+    shared_table::{Kind, MemoryStripe, Records},
+};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::OpenOptionsExt,
-    },
+    os::fd::AsFd,
     path::Path,
 };
 
@@ -17,18 +17,9 @@ const SIZE: usize = 1020;
 // interrupted write cannot mix old and new supplementary groups.
 const HEADER: usize = 32;
 const PAYLOAD: usize = SIZE - HEADER;
-const NAME: &str = ".credentials";
-type Table = Stripe<PrivateFile, SIZE>;
+type Table = MemoryStripe<SIZE>;
 fn open(dir: &Path, create: bool) -> io::Result<Table> {
-    Table::from_file(PrivateFile::allocate(|| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(NAME))
-    })?)
+    Ok(MemoryStripe(Records::open(dir, Kind::Credentials, create)?))
 }
 fn identity(bytes: &[u8; SIZE]) -> ProcessIdentity {
     ProcessIdentity {
@@ -45,7 +36,7 @@ fn key(b: &[u8; SIZE]) -> i32 {
 }
 fn reclaim(table: &mut Table, pid: i32, keep: Option<&[u8]>) -> io::Result<()> {
     while table
-        .access(None, true, |b| {
+        .find(Some(-pid), None, true, |b| {
             Ok((key(b) == -pid && Some(&b[24..32]) != keep).then_some(()))
         })?
         .is_some()
@@ -53,7 +44,7 @@ fn reclaim(table: &mut Table, pid: i32, keep: Option<&[u8]>) -> io::Result<()> {
     Ok(())
 }
 fn retire(table: &mut Table, pid: i32) -> io::Result<()> {
-    table.access(None, true, |b| Ok((key(b) == pid).then_some(())))?;
+    table.find(Some(pid), None, true, |b| Ok((key(b) == pid).then_some(())))?;
     reclaim(table, pid, None)
 }
 fn unlink(path: &Path) -> io::Result<()> {
@@ -84,7 +75,7 @@ pub fn publish(dir: &Path, pid: i32, text: &str) -> io::Result<()> {
             table.access::<()>(Some(&part), false, |_| Ok(None))?;
         }
     }
-    let old = table.access(Some(&record), false, |b| {
+    let old = table.find(Some(pid), Some(&record), false, |b| {
         Ok((key(b) == pid).then(|| (identity(b), length(b))))
     })?;
     if old.is_none_or(|(previous, _)| previous != actor) {
@@ -118,23 +109,35 @@ pub fn forget(dir: &Path, pid: i32) -> io::Result<()> {
     }
 }
 pub fn lookup(dir: &Path, pid: i32) -> io::Result<Option<String>> {
+    lookup_record(dir, pid, false)
+}
+/// Only for wait status, never permission checks. Darwin may already have
+/// removed a reaped child when its parent collects the final credentials.
+pub fn exit_record(dir: &Path, pid: i32) -> io::Result<Option<String>> {
+    lookup_record(dir, pid, true)
+}
+fn lookup_record(dir: &Path, pid: i32, exited: bool) -> io::Result<Option<String>> {
     let mut table = match open(dir, false) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let Some(record) = table.access(None, false, |b| Ok((key(b) == pid).then(|| *b)))? else {
+    let Some(record) = table.find(Some(pid), None, false, |b| Ok((key(b) == pid).then(|| *b)))?
+    else {
         return Ok(None);
     };
-    if ProcessIdentity::running_strict(pid)? != identity(&record) {
-        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    match ProcessIdentity::running_strict(pid) {
+        Ok(actor) if actor == identity(&record) => {}
+        Ok(_) => return Err(io::Error::from_raw_os_error(libc::ESRCH)),
+        Err(e) if exited && e.raw_os_error() == Some(libc::ESRCH) => {}
+        Err(e) => return Err(e),
     }
     let len = length(&record);
     let mut text = record[HEADER..HEADER + len.min(PAYLOAD)].to_vec();
     let invalid = || io::Error::from_raw_os_error(libc::EIO);
     if len > PAYLOAD {
         let mut parts = std::collections::BTreeMap::new();
-        table.access::<()>(None, false, |b| {
+        table.find::<()>(Some(-pid), None, false, |b| {
             if key(b) == -pid && b[4..20] == record[4..20] && b[24..32] == record[24..32] {
                 if parts.insert(length(b), b[HEADER..].to_vec()).is_some() {
                     return Err(invalid());
@@ -156,21 +159,9 @@ pub fn lookup(dir: &Path, pid: i32) -> io::Result<Option<String>> {
 }
 /// Watchers retain a directory descriptor even when its path is replaced.
 pub fn entries(directory: &File) -> io::Result<Vec<ProcessIdentity>> {
-    let file = PrivateFile::allocate(|| {
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                c".credentials".as_ptr(),
-                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { File::from_raw_fd(fd) })
-    });
-    let mut table = match file {
-        Ok(f) => Table::from_file(f)?,
+    let id = crate::inode_lease::Identity::from_fd(directory.as_fd())?;
+    let mut table: Table = match Records::new(id, Kind::Credentials, false) {
+        Ok(records) => MemoryStripe(records),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };

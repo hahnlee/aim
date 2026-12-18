@@ -550,7 +550,21 @@ fn host_poll(
 
         if matches!(
             pin.as_ref().and_then(|p| p.kind()),
-            Some(super::fdtab::Kind::Memory(_) | super::fdtab::Kind::ProcMem(_))
+            Some(super::fdtab::Kind::Bpf)
+        ) {
+            let events = super::bpf::poll(p.fd)
+                .map_or(POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM, |v| v as i16);
+            controls.push((i, p.fd, events & (p.events | POLLERR | POLLHUP)));
+            p.fd = -1;
+            continue;
+        }
+        if matches!(
+            pin.as_ref().and_then(|p| p.kind()),
+            Some(
+                super::fdtab::Kind::Ashmem
+                    | super::fdtab::Kind::Memory(_)
+                    | super::fdtab::Kind::ProcMem(_)
+            )
         ) || super::control::shared(pin.as_ref().and_then(|p| p.kind()))
         {
             controls.push((

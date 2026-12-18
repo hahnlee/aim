@@ -420,9 +420,7 @@ pub(crate) fn pipe() -> io::Result<(PrivateFd, PrivateFd)> {
             .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
             .collect::<Vec<_>>();
         for fd in &fds {
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-                || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
-            {
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
                 return Err(io::Error::last_os_error());
             }
         }

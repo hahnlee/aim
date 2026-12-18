@@ -174,7 +174,9 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
         return Some(p);
     }
     // The translation lookup and the special inode checks share one fstat.
-    let (key, st) = crate::cache::FileStat::of_fd(fd).ok()?;
+    let (key, mut st) = crate::cache::FileStat::of_fd(fd).ok()?;
+    super::ashmem::describe(fd, &mut st).ok()?;
+    super::dma_heap::describe(fd, &mut st);
     if let Some(n) = super::ashmem::link_name(&st) {
         return Some(n);
     }
@@ -690,14 +692,9 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
         // A host file outside the guest's view (linux-run, dyld, host
         // libraries, the process record) reads as anonymous memory: its
         // path is the Mac's, not a file of the guest.
-        let shmem_file = r
-            .file
-            .as_ref()
-            .and_then(|(_, st)| super::ashmem::map_name(st.dev, st.ino));
-        let mut shmem = shmem_file.is_some();
+        let mut shmem = false;
         let guest_file = r.file.as_ref().and_then(|(path, st)| {
-            shmem_file
-                .or_else(|| crate::xrt::original_guest_path_for(st))
+            crate::xrt::original_guest_path_for(st)
                 .or_else(|| paths.as_ref().and_then(|view| view.guest_path(path)))
                 .map(|n| (n, st.dev, st.ino))
         });
@@ -712,6 +709,7 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
             offset = off;
             dev = c.dev;
             ino = c.ino;
+            shmem = c.host.as_os_str().is_empty();
             name = c.guest;
         } else if r.start < stack.hi && stack.lo < r.end && prot != 0 {
             name = "[stack]".into();

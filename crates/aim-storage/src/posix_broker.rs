@@ -1693,6 +1693,7 @@ mod standalone_tests {
 
 #[cfg(test)]
 mod mount_fixture {
+    use crate as aim_storage;
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../aim-storage/tests/support/mount_fixture.rs"

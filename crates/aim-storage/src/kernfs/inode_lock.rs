@@ -18,7 +18,7 @@ struct Slot {
 
 #[repr(C)]
 pub(super) struct Bucket {
-    gate: AtomicU64,
+    gate: ProcessLock,
     used: AtomicU32,
     slots: [Slot; 64],
 }
@@ -59,14 +59,123 @@ fn gone(id: u64) -> io::Result<bool> {
     }
 }
 
-impl Bucket {
+const WAIT_SHARED: u32 = 3;
+const NO_ERRNO: u32 = 0x0100_0000;
+const WAKE_ALL: u32 = 0x100;
+unsafe extern "C" {
+    fn __ulock_wait2(
+        op: u32,
+        addr: *mut libc::c_void,
+        value: u64,
+        timeout: u64,
+        value2: u64,
+    ) -> i32;
+    fn __ulock_wake(op: u32, addr: *mut libc::c_void, value: u64) -> i32;
+}
+
+/// Zero-initialized process ownership for shared kernel records.
+#[repr(transparent)]
+pub struct ProcessLock(AtomicU64);
+impl ProcessLock {
+    pub fn lock(&self) -> io::Result<InodeLock<'_>> {
+        self.enter(current()?)
+    }
+
+    pub fn owner(&self) -> io::Result<Option<i32>> {
+        loop {
+            let id = self.0.load(Acquire);
+            if id == 0 {
+                return Ok(None);
+            }
+            if id == current()? || !gone(id)? {
+                return Ok(Some(id as i32));
+            }
+            let _ = self.0.compare_exchange(id, 0, Release, Relaxed);
+        }
+    }
+
+    pub fn elect(&self) -> io::Result<bool> {
+        let me = current()?;
+        loop {
+            let id = self.0.load(Acquire);
+            if id == me {
+                return Ok(true);
+            }
+            if id != 0 && !gone(id)? {
+                return Ok(false);
+            }
+            if self.0.compare_exchange(id, me, Acquire, Relaxed).is_ok() {
+                return Ok(true);
+            }
+        }
+    }
+
+    pub fn resign(&self) -> io::Result<()> {
+        let _ = self.0.compare_exchange(current()?, 0, Release, Relaxed);
+        Ok(())
+    }
+
+    // A record transaction can span VM operations. Park contenders on a
+    // process-shared word, with a bounded wait to recover a dead owner.
+    pub(super) fn acquire_record(&self, waiting: &AtomicU32) -> io::Result<()> {
+        let me = current()?;
+        let mut spins = 0;
+        loop {
+            let Err(holder) = self.0.compare_exchange(0, me, Acquire, Relaxed) else {
+                return Ok(());
+            };
+            if spins < 8 {
+                spins += 1;
+                std::hint::spin_loop();
+                continue;
+            }
+            waiting.swap(1, std::sync::atomic::Ordering::SeqCst);
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) != holder {
+                continue;
+            }
+            // A release before the syscall changes the comparison word.
+            let result = unsafe {
+                __ulock_wait2(
+                    WAIT_SHARED | NO_ERRNO,
+                    waiting.as_ptr().cast(),
+                    1,
+                    1_000_000,
+                    0,
+                )
+            };
+            if result < 0 && !matches!(-result, libc::EINTR | libc::EAGAIN | libc::ETIMEDOUT) {
+                return Err(io::Error::from_raw_os_error(-result));
+            }
+            if result == -libc::ETIMEDOUT
+                && holder != me
+                && self.0.load(Acquire) == holder
+                && gone(holder)?
+            {
+                let _ = self.0.compare_exchange(holder, 0, Release, Relaxed);
+            }
+        }
+    }
+    pub(super) fn release_record(&self, waiting: &AtomicU32) {
+        self.0.store(0, Release);
+        if waiting.swap(0, std::sync::atomic::Ordering::SeqCst) != 0 {
+            // A waiter that has not entered the kernel observes zero.
+            unsafe {
+                __ulock_wake(
+                    WAIT_SHARED | NO_ERRNO | WAKE_ALL,
+                    waiting.as_ptr().cast(),
+                    0,
+                );
+            }
+        }
+    }
+
     fn enter(&self, me: u64) -> io::Result<InodeLock<'_>> {
         let mut misses = 0u32;
         loop {
-            match self.gate.compare_exchange(0, me, Acquire, Relaxed) {
-                Ok(_) => return Ok(InodeLock(&self.gate)),
+            match self.0.compare_exchange(0, me, Acquire, Relaxed) {
+                Ok(_) => return Ok(InodeLock(&self.0)),
                 Err(id) if id != me && misses % 64 == 63 && gone(id)? => {
-                    let _ = self.gate.compare_exchange(id, 0, Release, Relaxed);
+                    let _ = self.0.compare_exchange(id, 0, Release, Relaxed);
                 }
                 _ => {}
             }
@@ -74,7 +183,8 @@ impl Bucket {
             std::thread::yield_now();
         }
     }
-
+}
+impl Bucket {
     pub(super) fn lock(&self, device: i32, inode: u64) -> io::Result<InodeLock<'_>> {
         let index = self.claim(device, inode, true)?;
         Ok(InodeLock(&self.slots[index].owner))
@@ -88,7 +198,7 @@ impl Bucket {
         let me = current()?;
         let mut misses = 0u32;
         'retry: loop {
-            let gate = self.enter(me)?;
+            let gate = self.gate.enter(me)?;
             let mut free = None;
             let used = self.used.load(Relaxed) as usize;
             for (index, slot) in self.slots[..used].iter().enumerate() {
@@ -186,7 +296,7 @@ mod tests {
     fn old_exec_generation_is_reclaimed() {
         let bucket: Bucket = unsafe { std::mem::zeroed() };
         let stale = current().unwrap() ^ (1 << 32);
-        bucket.gate.store(stale, Release);
+        bucket.gate.0.store(stale, Release);
         bucket.used.store(1, Relaxed);
         bucket.slots[0].owner.store(stale, Release);
         let _held = bucket.lock(0, 0).unwrap();

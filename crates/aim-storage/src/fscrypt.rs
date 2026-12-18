@@ -4,13 +4,12 @@
 //!
 //! guest-init prepares them when it mounts the data directory
 //! ([`Owner::prepare`]): the keyring is empty at every boot, as a mounted
-//! filesystem's is, and lives in the runtime directory; the table
+//! filesystem's is, and lives in shared memory; the table
 //! `policies` of policy roots and the per-volume `secret` persist with the
 //! data. The locator `<runtime>/fscrypt-root` names the persistent
 //! directory, as `fs-verity-root` names the verity store. A change of the
-//! keyring or the table is serialized by `flock` on the keyring's lock file
-//! and replaces the file by a rename, so a writer killed mid-way leaves the
-//! previous one whole.
+//! keyring or the table holds the process lock. A generation selects the
+//! committed keyring bank. Persistent policy changes use atomic rename.
 //!
 //! The keyring keeps key specifiers and, for v2 keys, the users who added
 //! them; never a raw key. The data stays plaintext on the host (ADR 0016,
@@ -18,7 +17,7 @@
 //!
 //! A policy root is an inode with a policy whose parent has none: a
 //! directory given a policy, or an encrypted inode moved or linked out of
-//! its tree. Each change publishes, in the shared page `fscrypt-state`, a
+//! its tree. Each change publishes, in shared memory, a
 //! generation and how many keys the roots name are absent: while none is,
 //! no directory is locked and lookups need not ask (the steady state once
 //! user 0 is unlocked). A boot drops the roots that are gone, such as the
@@ -26,7 +25,7 @@
 
 use std::ffi::{CStr, OsStr};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -39,9 +38,6 @@ use sha2::{Digest, Sha512};
 use crate::private_fd::PrivateFile;
 
 const LOCATOR: &str = "fscrypt-root";
-const KEYRING: &str = "fscrypt-keyring";
-const KEYRING_NEXT: &str = "fscrypt-keyring.next";
-const STATE: &str = "fscrypt-state";
 const TABLE: &str = "policies";
 const TABLE_NEXT: &str = "policies.next";
 const CE_PROTECTOR: &str = "ce-protector";
@@ -57,7 +53,7 @@ const WHOLE_VERSION: u32 = 1;
 const SECRET: &str = "secret";
 const SECRET_NEXT: &str = "secret.next";
 const MAGIC: &[u8] = b"AIMFSCRYPT01\0";
-const PAGE: usize = 4096;
+
 /// The host attribute holding an inode's `struct fscrypt_context`.
 pub const CONTEXT: &CStr = c"dev.aim.fscrypt-context";
 /// A context's nonce, and the policy flags `supported` checks.
@@ -164,28 +160,62 @@ struct Root {
     inode: u64,
 }
 
+const BANK_SIZE: usize = 4 << 20;
+#[repr(C)]
+pub(crate) struct Keyring {
+    lock: crate::kernfs::ProcessLock,
+    // Low bit means at least one policy lacks a key. Bit one selects the bank.
+    generation: AtomicU64,
+    lengths: [AtomicU64; 2],
+    banks: [std::cell::UnsafeCell<[u8; BANK_SIZE]>; 2],
+}
+impl Keyring {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+    fn active(&self) -> usize {
+        ((self.generation() >> 1) & 1) as usize
+    }
+    fn reset(&self) -> io::Result<()> {
+        let _guard = self.lock.lock()?;
+        self.lengths[0].store(0, Ordering::Relaxed);
+        self.generation.store(0, Ordering::Release);
+        Ok(())
+    }
+    fn entries(&self, _guard: &crate::kernfs::InodeLock<'_>) -> io::Result<Vec<Entry>> {
+        let index = self.active();
+        let n = self.lengths[index].load(Ordering::Relaxed) as usize;
+        if n > BANK_SIZE {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // A reader holds the process lock until decoding is complete.
+        let bytes = unsafe { std::slice::from_raw_parts(self.banks[index].get().cast::<u8>(), n) };
+        read(std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?)
+    }
+    fn stage(&self, text: &str, _guard: &crate::kernfs::InodeLock<'_>) -> io::Result<()> {
+        if text.len() > BANK_SIZE {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        let index = 1 - self.active();
+        unsafe {
+            self.banks[index]
+                .get()
+                .cast::<u8>()
+                .copy_from_nonoverlapping(text.as_ptr(), text.len());
+        }
+        self.lengths[index].store(text.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+}
 pub struct Owner {
     table: PathBuf,
-    keyring: PathBuf,
-    runtime: PathBuf,
+    region: crate::kernfs::InodeState,
     device: u64,
     secret: [u8; 32],
     fsid: libc::fsid_t,
-    /// The shared page: the generation, then the number of absent keys.
-    state: *const [AtomicU64; 2],
     /// The keyring's specifiers as this process last read them, with the
     /// generation then.
     added: Mutex<(u64, Vec<String>)>,
-}
-
-// SAFETY: the page is shared memory read and written only atomically.
-unsafe impl Send for Owner {}
-unsafe impl Sync for Owner {}
-
-impl Drop for Owner {
-    fn drop(&mut self) {
-        unsafe { libc::munmap(self.state as *mut _, PAGE) };
-    }
 }
 
 /// The policy part of a context (`struct fscrypt_policy_v1/v2`), or None
@@ -485,15 +515,12 @@ impl Owner {
         read_secret(&secret)?;
         let mut locator = MAGIC.to_vec();
         locator.extend_from_slice(dir.as_os_str().as_bytes());
-        for (name, bytes) in [
-            (KEYRING, &b""[..]),
-            (STATE, &[0; PAGE]),
-            (LOCATOR, &locator),
-        ] {
-            let path = runtime.join(name);
-            fs::write(&path, bytes)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        }
+        crate::kernfs::InodeState::open(runtime)?
+            .keyring()
+            .reset()?;
+        let path = runtime.join(LOCATOR);
+        fs::write(&path, locator)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let owner =
             Self::locate(runtime)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         owner.change(|_, _| Ok(()))
@@ -518,28 +545,13 @@ impl Owner {
         if unsafe { libc::statfs(path.as_ptr(), &mut fsid) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let page = open(&runtime.join(STATE), false)?;
-        let state = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                PAGE,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                page.as_raw_fd(),
-                0,
-            )
-        };
-        if state == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
         Ok(Some(Self {
             table: dir.join(TABLE),
-            keyring: runtime.join(KEYRING),
-            runtime: runtime.to_path_buf(),
+            region: crate::kernfs::InodeState::existing(runtime)?,
             device: fs::symlink_metadata(dir)?.dev(),
             secret,
             fsid: fsid.f_fsid,
-            state: state.cast(),
+
             added: Mutex::new((0, Vec::new())),
         }))
     }
@@ -556,7 +568,7 @@ impl Owner {
     /// ends between making the first encrypted directory and recording its
     /// policy is not taken for one from before file-based encryption.
     pub fn encrypt(&self) -> io::Result<()> {
-        let _lock = Lock::exclusive(open(&self.runtime.join(STATE), false)?)?;
+        let _lock = self.region.keyring().lock.lock()?;
         if self.has_policies()? {
             return Ok(());
         }
@@ -719,15 +731,16 @@ impl Owner {
     /// Whether a key some policy root names is absent: until one is, no
     /// directory is locked.
     pub fn locking(&self) -> bool {
-        unsafe { (*self.state)[1].load(Ordering::Acquire) != 0 }
+        self.region.keyring().generation() & 1 != 0
     }
 
     /// Whether the key is in the keyring, for any user.
     pub fn has_key(&self, spec: Spec) -> io::Result<bool> {
-        let generation = unsafe { (*self.state)[0].load(Ordering::Acquire) };
+        let generation = self.region.keyring().generation();
         let mut added = self.added.lock().unwrap();
         if added.0 != generation {
-            let specs = read(&mut open(&self.keyring, false)?)?;
+            let ring = self.region.keyring();
+            let specs = ring.entries(&ring.lock.lock()?)?;
             *added = (
                 generation,
                 specs.into_iter().map(|entry| entry.spec).collect(),
@@ -804,9 +817,10 @@ impl Owner {
 
     /// The key's state for `user`; None when it is not in the keyring.
     pub fn key_status(&self, spec: Spec, user: u32) -> io::Result<Option<Status>> {
-        let mut file = open(&self.keyring, false)?;
+        let ring = self.region.keyring();
         let spec = spec.encode();
-        Ok(read(&mut file)?
+        Ok(ring
+            .entries(&ring.lock.lock()?)?
             .into_iter()
             .find(|entry| entry.spec == spec)
             .map(|entry| {
@@ -826,8 +840,9 @@ impl Owner {
         &self,
         apply: impl FnOnce(&mut Vec<Entry>, &mut Vec<Root>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let _lock = Lock::exclusive(open(&self.runtime.join(STATE), false)?)?;
-        let mut entries = read(&mut open(&self.keyring, false)?)?;
+        let _lock = self.region.keyring().lock.lock()?;
+        let ring = self.region.keyring();
+        let mut entries = ring.entries(&_lock)?;
         let keys = entries.clone();
         let before = self.roots()?;
         let mut roots = Vec::new();
@@ -837,29 +852,26 @@ impl Owner {
             }
         }
         let result = apply(&mut entries, &mut roots)?;
-        if entries != keys {
-            let text: String = entries
-                .iter()
-                .map(|entry| {
-                    let mut line = entry.spec.clone();
-                    for user in entry.users.iter().flatten() {
-                        line.push_str(&format!(" {user}"));
-                    }
-                    line + "\n"
-                })
-                .collect();
-            replace(&self.runtime.join(KEYRING_NEXT), &self.keyring, &text)?;
+        if entries == keys && roots == before && ring.generation() != 0 {
+            return Ok(result);
         }
+        let text: String = entries
+            .iter()
+            .map(|entry| {
+                let mut line = entry.spec.clone();
+                for user in entry.users.iter().flatten() {
+                    line.push_str(&format!(" {user}"));
+                }
+                line + "\n"
+            })
+            .collect();
+        ring.stage(&text, &_lock)?;
         if roots != before {
             let text: String = roots
                 .iter()
                 .map(|root| format!("{} {}\n", root.spec, root.inode))
                 .collect();
             replace(&self.table.with_file_name(TABLE_NEXT), &self.table, &text)?;
-        }
-        let state = unsafe { &*self.state };
-        if entries == keys && roots == before && state[0].load(Ordering::Acquire) != 0 {
-            return Ok(result);
         }
         let mut absent: Vec<&String> = roots
             .iter()
@@ -868,8 +880,8 @@ impl Owner {
             .collect();
         absent.sort();
         absent.dedup();
-        state[1].store(absent.len() as u64, Ordering::Release);
-        state[0].fetch_add(1, Ordering::AcqRel);
+        let next = (ring.generation() & !1).wrapping_add(2) | u64::from(!absent.is_empty());
+        ring.generation.store(next, Ordering::Release);
         Ok(result)
     }
 
@@ -969,10 +981,7 @@ fn live(root: &Root, mut fsid: libc::fsid_t) -> io::Result<bool> {
 
 /// One line per key: its encoded specifier, then for a v2 key ('i') the
 /// uids that added it.
-fn read(file: &mut PrivateFile) -> io::Result<Vec<Entry>> {
-    let mut text = String::new();
-    file.seek(SeekFrom::Start(0))?;
-    file.read_to_string(&mut text)?;
+fn read(text: &str) -> io::Result<Vec<Entry>> {
     text.lines()
         .map(|line| {
             let mut fields = line.split(' ');
@@ -1000,29 +1009,6 @@ fn open(path: &Path, create: bool) -> io::Result<PrivateFile> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
     })
-}
-
-// Keep the open description alive through the final rename and state update.
-struct Lock(PrivateFile);
-
-impl Lock {
-    fn exclusive(file: PrivateFile) -> io::Result<Self> {
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(Self(file));
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
 }
 
 fn hmac(key: &[u8], message: &[&[u8]]) -> [u8; 64] {
@@ -1076,20 +1062,14 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         Owner::prepare(&runtime, &data).unwrap();
         let owner = Owner::locate(&runtime).unwrap().unwrap();
-        let probe = open(&runtime.join(STATE), false).unwrap();
-        let try_lock = || {
-            // SAFETY: the probe is a separate live open description.
-            if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error().kind())
-            }
-        };
-        let during = owner.change(|_, _| Ok(try_lock())).unwrap();
-        let after = try_lock();
+        let probe = Owner::locate(&runtime).unwrap().unwrap();
+        let during = owner
+            .change(|_, _| probe.region.keyring().lock.owner())
+            .unwrap();
+        let after = probe.region.keyring().lock.owner().unwrap();
         fs::remove_dir_all(dir).unwrap();
-        assert_eq!(during, Err(io::ErrorKind::WouldBlock));
-        assert_eq!(after, Ok(()));
+        assert_eq!(during, Some(std::process::id() as i32));
+        assert_eq!(after, None);
     }
 
     /// The users of keys are the syscall layer's tests (`sys/fscrypt.rs`).
@@ -1100,7 +1080,11 @@ mod tests {
         fs::create_dir_all(&runtime).unwrap();
         fs::create_dir_all(data.join("root")).unwrap();
         Owner::prepare(&runtime, &data).unwrap();
-        for name in [KEYRING, LOCATOR, STATE] {
+        for name in ["fscrypt-keyring", "fscrypt-state"] {
+            assert!(!runtime.join(name).exists());
+        }
+        {
+            let name = LOCATOR;
             let mode = fs::metadata(runtime.join(name))
                 .unwrap()
                 .permissions()
@@ -1142,10 +1126,10 @@ mod tests {
         assert!(owner.locking());
         // A root removed during the boot (as init removes the previous
         // boot's /data/per_boot) is dropped, and with it the absent key.
-        let generation = unsafe { (*owner.state)[0].load(Ordering::Acquire) };
+        let generation = owner.region.keyring().generation();
         owner.removed(inode + 1).unwrap();
         assert_eq!(
-            unsafe { (*owner.state)[0].load(Ordering::Acquire) },
+            owner.region.keyring().generation(),
             generation
         );
         fs::remove_dir(&root).unwrap();
@@ -1237,9 +1221,10 @@ mod tests {
         let owner = Owner::locate(&dir).unwrap().unwrap();
         let v2 = Spec::Identifier([7; 16]);
         owner.add_key(v2, Some(1000)).unwrap();
-        // What a writer killed before its rename leaves: a partial next
-        // keyring, which readers never see and the next change replaces.
-        fs::write(dir.join(KEYRING_NEXT), b"i07070707 10").unwrap();
+        // A killed writer left bytes in the inactive bank without committing.
+        let ring = owner.region.keyring();
+        ring.stage("i07070707 10", &ring.lock.lock().unwrap())
+            .unwrap();
         let status = owner.key_status(v2, 1000).unwrap().unwrap();
         assert_eq!((status.users, status.added_by_self), (1, true));
         owner.add_key(v2, Some(1001)).unwrap();
