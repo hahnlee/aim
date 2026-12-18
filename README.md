@@ -18,6 +18,6 @@ Use `cargo aim boot --windows` for individual app windows. For a
 [headless boot](docs/boot-status.md#how-to-reproduce), use disposable data.
 `cargo aim status` explains stale build inputs. `cargo aim test` runs unit tests.
 
-[Boot status](docs/boot-status.md) · [Architecture](ARCHITECTURE.md) ·
+[Boot flow](docs/boot-flow.md) · [Boot status](docs/boot-status.md) · [Architecture](ARCHITECTURE.md) ·
 [Guides](docs/README.md) · [Contributing](CONTRIBUTING.md) ·
 [Agent instructions](AGENTS.md) · [Licensing](LICENSING.md)

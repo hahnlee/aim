@@ -693,11 +693,13 @@ impl Worker {
         reply.host_pid = 0;
         reply.guest_pid = 0;
         let result = (|| -> io::Result<()> {
-            let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
-            unsafe {
-                libc::sigemptyset(&mut signals);
-                libc::sigaddset(&mut signals, libc::SIGUSR1);
-                libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+            if frame.operation == Operation::Wait {
+                let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::sigemptyset(&mut signals);
+                    libc::sigaddset(&mut signals, libc::SIGUSR1);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+                }
             }
             let mut state = self.state.lock().unwrap();
             let active = state
@@ -922,6 +924,14 @@ pub fn serve(name: &str, controller: ProcessIdentity) -> io::Result<()> {
         ) {
             let reserved = worker.reserve(frame);
             match reserved {
+                // GETLK and SETLK never sleep on a conflicting lock. Complete
+                // them in receive order while blocking waits remain cancellable.
+                Ok(file) if frame.operation != Operation::Wait => {
+                    let reply = worker.run(frame, file);
+                    if let Err(error) = send(reply_port, 0, reply, None, true) {
+                        eprintln!("native POSIX holder reply: {error}");
+                    }
+                }
                 Ok(file) => {
                     let active_worker = worker.clone();
                     if let Err(error) = std::thread::Builder::new()

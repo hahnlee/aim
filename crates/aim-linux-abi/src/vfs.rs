@@ -975,6 +975,36 @@ pub fn fuse_route(guest: &str) -> Option<FuseRoute> {
         return None;
     }
     let (mount, rest) = holder(&mounts, guest)?;
+    relative_route(mount, rest)
+}
+
+pub(crate) enum OpenMount {
+    Fuse(FuseRoute),
+    Cgroup,
+    Bpf,
+    Other,
+}
+
+/// Resolve the route and kernel filesystem against one mount snapshot.
+pub(crate) fn open_mount(guest: &str) -> OpenMount {
+    let mounts = vfs().mounts.read();
+    let Some((mount, rest)) = holder(&mounts, guest) else {
+        return OpenMount::Other;
+    };
+    if let Some(route) = relative_route(mount, rest) {
+        return OpenMount::Fuse(route);
+    }
+    match mount.fstype.as_deref() {
+        Some("bpf") => OpenMount::Bpf,
+        Some("cgroup2") => OpenMount::Cgroup,
+        Some(t) if aim_storage::cgroup_v1::Controller::from_map_kind(t).is_some() => {
+            OpenMount::Cgroup
+        }
+        _ => OpenMount::Other,
+    }
+}
+
+fn relative_route(mount: &Mount, rest: &str) -> Option<FuseRoute> {
     let mut route = mount.fuse.clone()?;
     route.relative = if rest.is_empty() {
         route.relative
@@ -3152,8 +3182,23 @@ fn image_node(host: &OsStr) -> Option<ImageNode> {
 /// its own.
 fn link_target(host: &Path, area: Area) -> ImageNode {
     let node = |host: &Path| {
-        let Ok(name) = CString::new(host.as_os_str().as_bytes()) else {
-            return (None, None);
+        // Most walks fit the host path and its terminator on the stack.
+        // Keep the full path for longer names and reject embedded NULs.
+        let bytes = host.as_os_str().as_bytes();
+        let mut buf = [0u8; 256];
+        let owned;
+        let name = if bytes.len() < buf.len() {
+            buf[..bytes.len()].copy_from_slice(bytes);
+            let Ok(name) = std::ffi::CStr::from_bytes_with_nul(&buf[..=bytes.len()]) else {
+                return (None, None);
+            };
+            name
+        } else {
+            let Ok(path) = CString::new(bytes) else {
+                return (None, None);
+            };
+            owned = path;
+            owned.as_c_str()
         };
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::lstat(name.as_ptr(), &mut stat) } < 0 {

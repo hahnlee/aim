@@ -17,6 +17,7 @@ fn fuse_lookup_tracks_mount_shadow_and_removal() {
     )
     .unwrap();
     assert_eq!(super::fuse_route(path).unwrap().relative, "file");
+    assert!(matches!(open_mount(path), OpenMount::Fuse(r) if r.relative == "file"));
     super::add_mount(
         "/route-test",
         dir.to_owned(),
@@ -26,10 +27,28 @@ fn fuse_lookup_tracks_mount_shadow_and_removal() {
     )
     .unwrap();
     assert!(super::fuse_route(path).is_none());
+    assert!(matches!(open_mount(path), OpenMount::Other));
     assert!(super::remove_mount("/route-test").unwrap());
+    assert!(matches!(open_mount(path), OpenMount::Fuse(r) if r.default_permissions));
     assert!(super::fuse_route(path).unwrap().default_permissions);
     assert!(super::remove_mount("/route-test").unwrap());
     assert!(super::fuse_route(path).is_none());
+}
+
+#[test]
+fn open_follows_the_top_kernel_mount() {
+    let (_view, dir) = test_view();
+    let path = "/open-mount/file";
+    for kind in ["bpf", "cgroup2", "cgroup:cpuset"] {
+        add_mount("/open-mount", dir.to_owned(), Area::Writable, kind, kind).unwrap();
+        if kind == "bpf" {
+            assert!(matches!(open_mount(path), OpenMount::Bpf));
+        } else {
+            assert!(matches!(open_mount(path), OpenMount::Cgroup));
+        }
+        assert!(matches!(open_mount("/open-mounts/file"), OpenMount::Other));
+        assert!(remove_mount("/open-mount").unwrap());
+    }
 }
 
 /// The table's visibility of each mount and its generation follow
@@ -1223,4 +1242,21 @@ fn root_search_detects_a_covering_mount_and_its_removal() {
     assert!(holder(&mounts.read(), "/").is_some());
     mounts.write().pop();
     assert!(holder(&mounts.read(), "/").is_none());
+}
+
+#[test]
+fn link_lookup_preserves_full_paths_across_buffer_boundary() {
+    let (_view, dir) = test_view();
+    let base = dir.join("link-boundary");
+    std::fs::create_dir_all(&base).unwrap();
+    for len in [240, 255, 256, 257] {
+        let path = base.join("x".repeat(len - base.as_os_str().len() - 1));
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        assert_eq!(link_target(&path, Area::Writable).0, Some("target".into()));
+        let mut invalid = path.into_os_string();
+        invalid.push("\0suffix");
+        let (link, stat) = link_target(Path::new(&invalid), Area::Writable);
+        assert!(link.is_none() && stat.is_none());
+    }
+    std::fs::remove_dir_all(base).unwrap();
 }

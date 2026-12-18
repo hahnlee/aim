@@ -759,6 +759,16 @@ impl Boot {
             })
             .transpose()
             .map_err(|e| format!("host SKU: {e}"))?;
+        // CoreGraphics display discovery is independent of property area
+        // creation and of the sensor and camera snapshot used by the SKU.
+        let display = (options.mode == RunMode::Run)
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("host-density".into())
+                    .spawn(aim_host_display::density::main_display)
+            })
+            .transpose()
+            .map_err(|e| format!("host density: {e}"))?;
         let data_mount = Rc::new(RefCell::new(data_mount));
         let linux_run_binary = options.linux_run.clone().unwrap_or_else(default_linux_run);
         let linux_run_options = match options.mode {
@@ -850,10 +860,7 @@ impl Boot {
             RunMode::DryRun => heap_properties(info)?,
             RunMode::Run => mapped_properties(&layout.properties_dir(), info)?,
         };
-        let density = match options.mode {
-            RunMode::Run => aim_host_display::density::main_display(),
-            RunMode::DryRun => None,
-        };
+        let density = display.and_then(|worker| worker.join().expect("host display discovery"));
         let build_incremental = aim_android_image::identity::read_derived_identity(image.root())?
             .map(|identity| format!("aim.{identity}"));
         let sku = host_sku

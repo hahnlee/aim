@@ -2,6 +2,90 @@
 
 [Boot status](../boot-status.md)
 
+## Native runtime comparison
+
+On 2026-12-19, release builds 5fa5fd07c and 4c31169cd ran serially on
+the same Mac and Android 16 image. After warming each host runtime,
+the order alternated ABBA. Each fresh start used a new DATA volume,
+immediately restarted with the same build. A separate series cloned one
+stopped volume before every start. All 80 headless runs reached
+`sys.boot_completed=1`, passed odsign verification and detached DATA.
+
+| Median from guest-init to boot property | Before | After | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Empty DATA | 2.003 s | 1.990 s | 11/16 |
+| Restart | 1.633 s | 1.644 s | 8/16 |
+| Identical DATA clones | 1.713 s | 1.696 s | 5/8 |
+
+No consistent boot speedup. Property preparation was shorter in all 32
+fresh/restart pairs, but only by 2–3 ms at the median.
+
+At 60 s after LMKD boot completion, the median live process count in
+the cloned runs was 150 for both builds. The sample sums Darwin
+`proc_pid_rusage` counters over the live aimctl process tree. CPU is
+cumulative user plus system time excluding exited children. Summed
+physical footprint is not a measurement of free memory on the Mac.
+
+| Median at 60 s | Before | After | Lower pairs |
+| --- | ---: | ---: | ---: |
+| Physical footprint | 5,220 MiB | 4,472 MiB | 8/8 |
+| CPU time | 71.17 s | 67.18 s | 7/8 |
+| Retired instructions | 450.4 billion | 432.0 billion | 8/8 |
+| Package idle wakeups | 51,099 | 28,242 | 8/8 |
+
+At the LMKD marker footprint first rose from 1,237 to 1,389 MiB on
+clones. Matching WebView zygote PIDs showed 4 vs 158 MiB then, and
+430 vs 157 MiB one second later. The entire tree at one second used
+3,254 vs 2,868 MiB. At 60 s WebView zygote and the WebView APK process
+each accounted for about 273 MiB of the reduction. CPU time fell from
+1.93 to 0.66 s for the lock holder and 5.58 to 4.69 s for guest-init.
+
+One additional 10-minute run per build used the same clone, new build
+first. Between minutes 5 and 10, guest-init averaged 2.031% vs 0.471%
+of one CPU core and 562.8 vs 57.6 package idle wakeups per second
+(baseline vs new). At 10 minutes the full process tree used 5,057 vs
+4,469 MiB across 151 vs 152 live processes. These are single observations.
+
+A separate smoke check rebuilt after the procfs test change in a90c73489.
+The first launch of that host build took 2.672 s on empty DATA, including
+1.452 s to Zygote. Four more empty volumes on the same build gave a
+1.974 s median. The paired measurements above exclude first launch of
+each host build. They include first boot of Android on empty DATA.
+
+## Private executable mappings
+
+For copied mappings the host reads the file range directly into the new
+writable mapping. Only a successful read proceeds to rewriting. EOF padding
+stays zero. A protected read authenticates the range before copying it.
+The separate fault-driven verity path is unchanged.
+
+In serial headless boots from clones of the same stopped DATA, the Darwin
+physical footprint of `webview_zygote` fell from 432.4 to 159.7 MiB
+(peak 432.7 to 160.0 MiB). The old process retained 272.5 MiB of empty
+large malloc regions. This is one process, not a system-wide RSS sum.
+
+## ELF analysis
+
+The translator filters groups of four A64 words using the bits common to
+each family, then classifies candidate words and the tail individually.
+The pinned Trichrome arm64 member produced identical site records for all
+9,241 locations. Across 12 alternating pairs, median thread CPU for analysis
+fell from 37.12 to 14.13 ms, excluding file reads, hashing and patching.
+A cache hit bypasses analysis entirely.
+
+## Branch islands
+
+Darwin may place an anonymous mapping far from its hint. The patcher checks
+the address before creating an alias and tries the low end of the branch
+window if the hints near the image fail. Unreachable sites still trap.
+
+In 12 alternating pairs from a stopped DATA clone, median CPU used by
+`webview_zygote` by ten seconds after boot fell from 137 to 61 ms,
+and retired instructions from 1.46 to 0.59 billion. The footprint stayed
+near 160 MiB. In an isolated rewrite of 9,241 Trichrome sites with both
+sides reserved beyond branch range, CPU fell from 45.62 to 11.97 ms.
+With space beside the image the same test took 2.83 and 2.84 ms.
+
 ## Syscall dispatch
 
 The Rust dispatcher samples an atomic socket-close generation on entry
@@ -60,6 +144,40 @@ checks, 2,728 and 2,699 synchronized through the wait word. In six
 separate uninstrumented pairs guest-init CPU through 3.45 s was 1,402
 vs 1,435 ms (three lower).
 
+## SystemServer main-thread ioctls
+
+In the [four syscall samples](files.md#file-opens), BINDER_WRITE_READ
+used 5.3–6.3 ms of CPU and 72–144 ms elapsed. ASHMEM_PIN used
+14.7–16.5 ms of CPU in 2,162–2,166 calls.
+
+Four separate headless Binder traces at 1eb895fef followed synchronous
+transactions from the SystemServer main thread through the end of trace
+collection shortly after boot. Summed request-to-reply time was 20–25 ms
+for IServiceManager (292–296 calls), 15–26 ms for IIdmap2 (85–86) and
+13–32 ms for IInstalld (7). First boots also spent 15–17 ms on a single
+IKeystoreMaintenance call. Driver delivery accounted for under 0.04 ms
+per boot for IIdmap2 and IInstalld individually. This leaves target wake,
+service work and nested calls in the measured interval. These traces
+have different endpoints from the syscall samples and cannot be added.
+
+### Ashmem control mapping
+
+Each ioctl retains the mapping from descriptor identification. Pin
+operations check ranges under the update lock and skip
+allocation for an already pinned region. In a temporary release
+test, 2,166 whole-region pins on a mapped 4 KiB read-only region took
+8.40 vs 4.18 ms of median thread CPU against 1eb895fef (16 alternating
+pairs after warmup, all lower). This measures the ioctl handler without
+the syscall entry path.
+
+Across two serial headless runs with opposite build orders (32 boots,
+eight per build per mode), median time to boot completion rose from
+1.927 to 2.082 s on first boot and 1.575 to 1.622 s on restart. Both
+runs favored the baseline in both modes. On restart, median time to
+`sys.system_server.start_count` rose from 943 to 991 ms. The remaining
+interval was 626 vs 629 ms. The change is retained for its measured
+handler CPU reduction. The cause of the earlier delay is unresolved.
+
 ## Binder worker CPU
 
 One diagnostic boot sampled 55,296 completed receive iterations in the
@@ -99,6 +217,56 @@ Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
 463 ms (11 pairs lower). Through estimated boot completion it was 126 vs
 125 ms, then 253 vs 248 ms in the following 900 ms. Boot time showed
 no clear improvement. The median paired difference was +5 ms.
+
+## DATA writes
+
+The regular-file owner probe wrote 1 MiB in 8 KiB chunks in 16 alternating
+pairs. Checking the proof once during transfer reduced median elapsed time
+from 654 to 576 µs. The 512-byte read phase was more variable (4.25 vs
+4.38 ms). The probe also verified offsets, writer exclusion during enable,
+and an I/O error for a corrupt proof.
+
+Truncation skips mode publication on files without set-ID bits.
+Across 12 alternating pairs, CPU for 1,000 unprivileged size changes
+fell from 28.65 to 15.48 ms.
+
+Single-buffer regular file reads use Darwin read or pread after the
+existing offset and verity checks. In 12 alternating pairs of 32,768
+cached 4 KiB reads, host thread CPU per call fell from 410 to 372 ns
+sequentially and 346 to 307 ns at a fixed offset. In 16 serial boots
+against 8ba6793df, median guest-init time was 1.943 vs 1.907 s fresh
+and 1.645 vs 1.677 s on restart. Overall boot impact is inconclusive.
+
+## Mapping reports
+
+In 12 alternating pairs an arm64 process split 2,048 anonymous pages
+into alternating read-only and writable regions. Each process read
+maps, smaps and smaps_rollup in three batches. Writing VMA headers
+directly to the report and skipping empty splits reduced Darwin peak
+physical footprint from 8.74 to 8.52 MiB (all pairs). The CPU difference
+was small and varied between runs.
+
+## Guest descriptor enumeration
+
+A sticky bit for each 256-slot chunk avoids scanning all 65,536 slots
+for each listing. A private descriptor is never listed. In 12 alternating
+pairs with a guest descriptor duplicated at or above 768, median thread
+CPU for 2,000 complete `/proc/self/fd` listings fell from 55.38 to
+22.12 ms. The same processes took 66.07 and 66.16 ms for 30,000
+dup/close pairs. Each guest ran four batches.
+
+## Record locks
+
+The client reuses the fstat result for both file size and inode identity.
+Unlock does not need a blocking wait. The native holder runs GETLK and
+SETLK inline. SETLKW acquisitions still run separately so that the holder
+can process unlocks and cancellation while waiting for another owner.
+
+Across 12 alternating pairs of arm64 guest processes, median elapsed time
+for 2,000 cycles of SETLK read lock, GETLK write query and SETLK unlock
+fell from 207.44 to 130.97 ms. Calling thread CPU fell from 40.24 to
+24.88 ms. Each guest used one descriptor and reported the median of
+three batches. Both measures improved in all pairs.
 
 ## File mappings
 

@@ -608,7 +608,15 @@ mod tests {
             assert!(opened >= 0);
             fdtab::publish_guest(opened as i32).unwrap();
             let mut bytes = vec![0; 8192];
-            let size = unsafe { libc::read(opened as i32, bytes.as_mut_ptr().cast(), bytes.len()) };
+            // The host descriptor carries the snapshot. Linux read supplies its contents.
+            let size = super::super::super::fs::read([
+                opened as u64,
+                bytes.as_mut_ptr() as u64,
+                bytes.len() as u64,
+                0,
+                0,
+                0,
+            ]);
             assert!(size > 0);
             bytes.truncate(size as usize);
             assert!(String::from_utf8(bytes).unwrap().contains(&token));

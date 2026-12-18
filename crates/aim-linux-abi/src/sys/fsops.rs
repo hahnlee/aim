@@ -48,6 +48,30 @@ fn resolve_w_bytes(dirfd: u64, p: &[u8], follow: bool) -> Result<Resolved, i64> 
     Ok(r)
 }
 
+/// The creation walk already followed parent symlinks. Reuse that path
+/// only when the guest parent maps to the actual host parent. Mount roots
+/// and translated fscrypt names can require a separate walk.
+fn mkdir_parent(r: &Resolved) -> Option<(std::ffi::CString, libc::stat)> {
+    if !attrs::recording() {
+        return None;
+    }
+    let (name, _) = r.guest.rsplit_once('/')?;
+    let name = if name.is_empty() { "/" } else { name };
+    let (mapped, _) = vfs::lookup(name);
+    let child = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
+    if child.parent()? != mapped {
+        return None;
+    }
+    let path = std::ffi::CString::new(mapped.as_os_str().as_bytes()).ok()?;
+    let host = Host::Path(&path);
+    let mut stat = attrs::host_stat(host).ok()?;
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return None;
+    }
+    attrs::apply(host, || name.to_owned(), &mut stat);
+    Some((path, stat))
+}
+
 pub fn mkdirat(a: [u64; 6]) -> i64 {
     match resolve_new(a[0], a[1]) {
         Ok(r) => {
@@ -75,10 +99,11 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
                 let host = Host::Path(&r.host);
                 // The host's group and other bits (its umask applied), the
                 // owner bits and S_ISVTX the guest asked for.
+                let parent = mkdir_parent(&r);
                 if let Err(error) = attrs::created_with(
                     host,
                     || r.guest.clone(),
-                    None,
+                    parent.as_ref().map(|(path, stat)| (path.as_c_str(), stat)),
                     |made| {
                         Some(
                             (made as u32 & (0o077 | libc::S_ISGID as u32))
@@ -1101,8 +1126,9 @@ fn fchmodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         if changed < 0 {
             return -(errno::last() as i64);
         }
-        attrs::record_checked(
+        attrs::record_mutation(
             host,
+            stat,
             || resolved.guest.clone(),
             Attr {
                 mode: Some(mode),
@@ -1237,8 +1263,9 @@ fn chmod_fd_private(
         if unsafe { libc::fchmod(fd, host_mode(mode, stat.st_mode)) } < 0 {
             return -(errno::last() as i64);
         }
-        attrs::record_checked(
+        attrs::record_mutation(
             Host::Fd(fd),
+            stat,
             || guest.clone(),
             Attr {
                 mode: Some(mode),
@@ -1335,7 +1362,7 @@ fn fchownat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         if let Err(error) = kill_file_capabilities(host, &stat) {
             return error;
         }
-        attrs::record_checked(host, || resolved.guest.clone(), change)
+        attrs::record_mutation(host, stat, || resolved.guest.clone(), change)
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64))
     })
@@ -1444,7 +1471,7 @@ fn fchown_fd_as(a: [u64; 6], id: &super::cred::Identity, allow_path: bool) -> i6
         if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
             return error;
         }
-        attrs::record_checked(Host::Fd(fd), || guest.clone(), change)
+        attrs::record_mutation(Host::Fd(fd), stat, || guest.clone(), change)
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64))
     })
@@ -1499,31 +1526,7 @@ fn truncate_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         }
         let result =
             errno::check(unsafe { libc::ftruncate(anchor.as_raw_fd(), a[1] as i64) } as i64);
-        if result == 0 {
-            if let Err(error) = kill_file_capabilities(host, &stat) {
-                return error;
-            }
-        }
-        if result == 0 && id.cap_eff & (1 << 4) == 0 {
-            let mut mode = stat.st_mode as u32 & 0o7777;
-            mode &= !(libc::S_ISUID as u32);
-            if mode & 0o010 != 0
-                || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid)
-            {
-                mode &= !(libc::S_ISGID as u32);
-            }
-            if let Err(error) = attrs::record_checked(
-                host,
-                || resolved.guest.clone(),
-                Attr {
-                    mode: Some(mode),
-                    ..Default::default()
-                },
-            ) {
-                return -(error as i64);
-            }
-        }
-        result
+        finish_truncate(result, host, &resolved.guest, stat, id)
     })
 }
 pub fn ftruncate(a: [u64; 6]) -> i64 {
@@ -1580,32 +1583,42 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             Err(error) => return -(error as i64),
         };
         let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
-        if result == 0 {
-            if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
-                return error;
-            }
-        }
-        if result == 0 && id.cap_eff & (1 << 4) == 0 {
-            let mut mode = stat.st_mode as u32 & 0o7777;
-            mode &= !(libc::S_ISUID as u32);
-            if mode & 0o010 != 0
-                || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid)
-            {
-                mode &= !(libc::S_ISGID as u32);
-            }
-            if let Err(error) = attrs::record_checked(
-                Host::Fd(fd),
-                || guest.clone(),
-                Attr {
-                    mode: Some(mode),
-                    ..Default::default()
-                },
-            ) {
-                return -(error as i64);
-            }
-        }
-        result
+        finish_truncate(result, Host::Fd(fd), &guest, stat, id)
     })
+}
+
+fn finish_truncate(
+    result: i64,
+    host: Host,
+    guest: &str,
+    stat: &libc::stat,
+    id: &super::cred::Identity,
+) -> i64 {
+    if result != 0 {
+        return result;
+    }
+    if let Err(error) = kill_file_capabilities(host, stat) {
+        return error;
+    }
+    // Without set-id bits there is no mode change to publish. In particular
+    // do not invalidate every writer's cached mode for a plain size change.
+    if id.cap_eff & (1 << 4) != 0 || stat.st_mode & 0o6000 == 0 {
+        return 0;
+    }
+    let mut mode = stat.st_mode as u32 & 0o7777 & !(libc::S_ISUID as u32);
+    if mode & 0o010 != 0 || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid) {
+        mode &= !(libc::S_ISGID as u32);
+    }
+    attrs::record_mutation(
+        host,
+        stat,
+        || guest.to_owned(),
+        Attr {
+            mode: Some(mode),
+            ..Default::default()
+        },
+    )
+    .map_or_else(|error| -(error as i64), |()| 0)
 }
 
 fn mutation_admission(
@@ -2622,8 +2635,9 @@ mod tests {
                 if unsafe { libc::fchmod(raw, host_mode(mode, stat.st_mode)) } < 0 {
                     return -(errno::last() as i64);
                 }
-                attrs::record_checked(
+                attrs::record_mutation(
                     host,
+                    stat,
                     || resolved.guest.clone(),
                     Attr {
                         mode: Some(mode),
@@ -2958,6 +2972,12 @@ mod tests {
             ]),
             0
         );
+        let linked = c(&format!("{alias}/linked-dir"));
+        assert_eq!(mkdirat([AT, linked.as_ptr() as u64, 0o700, 0, 0, 0]), 0);
+        assert_eq!(
+            owner(&format!("{base}/linked-dir")),
+            (uid, inherited, 0o2700)
+        );
         create(&format!("{alias}/through-link"));
         assert_eq!(owner(&format!("{base}/through-link")).1, inherited);
         // Non-setgid parent creation continues to use the creator's fs gid.
@@ -2975,6 +2995,12 @@ mod tests {
         )
         .unwrap();
         chmod(&base, 0o2750);
+        let bound = c(&format!("{bind_alias}/bound-dir"));
+        assert_eq!(mkdirat([AT, bound.as_ptr() as u64, 0o700, 0, 0, 0]), 0);
+        assert_eq!(
+            owner(&format!("{base}/bound-dir")),
+            (uid, inherited, 0o2700)
+        );
         create(&format!("{bind_alias}/through-bind"));
         assert_eq!(owner(&format!("{base}/through-bind")).1, inherited);
         assert!(vfs::remove_mount(&bind_alias).unwrap());

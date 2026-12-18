@@ -153,10 +153,12 @@ pub(super) fn mapping_name(fd: i32, st: &libc::stat) -> Option<String> {
         format!("/dev/ashmem/{} (deleted)", String::from_utf8_lossy(&name))
     })
 }
+fn access(region: &Region, f: impl FnOnce(&mut State) -> i64) -> i64 {
+    region.access(|s, _| Ok(f(s))).unwrap_or_else(error)
+}
+
 fn update(fd: i32, f: impl FnOnce(&mut State) -> i64) -> i64 {
-    Region::open(fd)
-        .and_then(|r| r.access(|s, _| Ok(f(s))))
-        .unwrap_or_else(error)
+    Region::open(fd).map_or_else(error, |r| access(&r, f))
 }
 pub(super) fn seek(fd: i32, offset: i64, whence: i32) -> i64 {
     Region::open(fd)
@@ -283,11 +285,11 @@ fn change_ranges(v: &mut Vec<(u64, u64)>, a: u64, b: u64, add: bool) {
     *v = out;
 }
 
-fn pin(fd: i32, st: &libc::stat, req: u64, arg: u64) -> i64 {
-    let size = st.st_size as u64;
+fn pin(region: &Region, req: u64, arg: u64) -> i64 {
     // SAFETY: guest struct ashmem_pin { u32 offset, len; }.
     let [off, len] = user_read!(arg, [u32; 2]).map(|v| v as u64);
-    update(fd, |s| {
+    access(region, |s| {
+        let size = s.size;
         if !s.mapped {
             return -(EINVAL as i64);
         }
@@ -302,7 +304,9 @@ fn pin(fd: i32, st: &libc::stat, req: u64, arg: u64) -> i64 {
         let (a, b) = (off / PAGE, (off + len) / PAGE - 1);
         match req {
             PIN => {
-                change_ranges(&mut s.unpinned, a, b, false);
+                if !s.unpinned.is_empty() {
+                    change_ranges(&mut s.unpinned, a, b, false);
+                }
                 NOT_PURGED
             }
             UNPIN => {
@@ -321,13 +325,22 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
     if (req >> 8) & 0xff != 0x77 {
         return None;
     }
-    let st = stat_of(fd)?;
+    // Keep the control mapping used to identify the region for the
+    // whole request. Read size and pin ranges under the same lock.
+    let mut st = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    let (id, region) = match Region::from_stat(fd, &st)? {
+        Ok(pair) => pair,
+        Err(e) => return Some(error(e)),
+    };
     Some(match req {
         SET_NAME => {
             // SAFETY: guest buffer of up to ASHMEM_NAME_LEN bytes.
             let name = user_try!(crate::sys::user_memory::read_exact(arg, NAME_LEN));
             let len = name.iter().position(|&c| c == 0).unwrap_or(NAME_LEN - 1);
-            update(fd, |s| {
+            access(&region, |s| {
                 if s.mapped {
                     return -(EINVAL as i64);
                 }
@@ -336,7 +349,7 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             })
         }
         GET_NAME => {
-            let s = match Region::open(fd).and_then(|r| r.state()) {
+            let s = match region.state() {
                 Ok(s) => s,
                 Err(e) => return Some(error(e)),
             };
@@ -358,15 +371,15 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             }
             0
         }
-        SET_SIZE => update(fd, |s| {
+        SET_SIZE => access(&region, |s| {
             if s.mapped {
                 return -(EINVAL as i64);
             }
             s.size = arg;
             0
         }),
-        GET_SIZE => st.st_size,
-        SET_PROT_MASK => update(fd, |s| {
+        GET_SIZE => access(&region, |s| s.size as i64),
+        SET_PROT_MASK => access(&region, |s| {
             // Bits can only be removed.
             if arg as u32 & !s.prot != 0 || arg > PROT_MASK as u64 {
                 return -(EINVAL as i64);
@@ -374,13 +387,13 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             s.prot = arg as u32;
             0
         }),
-        GET_PROT_MASK => update(fd, |s| s.prot as i64),
-        PIN | UNPIN | GET_PIN_STATUS => pin(fd, &st, req, arg),
+        GET_PROT_MASK => access(&region, |s| s.prot as i64),
+        PIN | UNPIN | GET_PIN_STATUS => pin(&region, req, arg),
         // Nothing is ever purged, so there is nothing to purge.
         PURGE_ALL_CACHES => 0,
         GET_FILE_ID => {
             // SAFETY: guest unsigned long.
-            user_write!(arg, u64, st.st_ino);
+            user_write!(arg, u64, id);
             0
         }
         _ => -(libc::ENOTTY as i64),
@@ -455,7 +468,16 @@ mod tests {
         unsafe { owner.ptr().cast::<i32>().add(2).write_volatile(7) };
         // SAFETY: inside the mapping.
         assert_eq!(unsafe { base.cast::<i32>().add(2).read_volatile() }, 7);
-        assert_eq!(ioctl(fd, PIN, [0u32, 0].as_ptr() as u64), Some(NOT_PURGED));
+        let all = [0u32, 0];
+        for _ in 0..2 {
+            assert_eq!(ioctl(fd, PIN, all.as_ptr() as u64), Some(NOT_PURGED));
+        }
+        // The trailer and spare capacity are outside the logical region.
+        let outside = [PAGE as u32, PAGE as u32];
+        assert_eq!(
+            ioctl(fd, PIN, outside.as_ptr() as u64),
+            Some(-(EINVAL as i64))
+        );
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(base, 4096) };
     }

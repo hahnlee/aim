@@ -262,7 +262,8 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
             None => -(crate::errno::ENODEV as i64),
         };
     }
-    if let Some(route) = vfs::fuse_route(&r.guest) {
+    let mount = vfs::open_mount(&r.guest);
+    if let vfs::OpenMount::Fuse(route) = mount {
         return match super::fuse_client::open_fd(route, r.guest.clone(), flags as u32, mode as u32)
         {
             Ok(fd) => {
@@ -292,10 +293,7 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // The kernel log is a character device on Linux: O_TRUNC leaves it.
     // A cgroup hierarchy's files are the kernel's (kernfs): none can be
     // made, and O_TRUNC leaves a control file.
-    let fstype = vfs::fstype(&r.guest);
-    let cgroup = fstype.as_deref().is_some_and(|t| {
-        t == "cgroup2" || aim_storage::cgroup_v1::Controller::from_map_kind(t).is_some()
-    });
+    let cgroup = matches!(mount, vfs::OpenMount::Cgroup);
     if cgroup && let Some(host) = super::control::resolved(&r) {
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
             return -(errno::EEXIST as i64);
@@ -333,7 +331,7 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // bpffs has no `create` (BPF_OBJ_PIN makes its files), and a pin opens
     // as no file (bpffs_obj_open; bpffs_map_open without a printer): EIO,
     // after `may_open`'s checks.
-    if fstype.as_deref() == Some("bpf") && flags & O_PATH == 0 {
+    if matches!(mount, vfs::OpenMount::Bpf) && flags & O_PATH == 0 {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } != 0 {
             if flags & O_CREAT != 0 {
@@ -1067,7 +1065,7 @@ fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
-        if let Err(error) = description.check_write() {
+        if let Err(error) = description.check_writer() {
             return Some(-(error as i64));
         }
         let iov = match charge_iov(actual, iov) {
@@ -1120,7 +1118,7 @@ fn special_pio(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> Option<i
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
         if write {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return Some(-(error as i64));
             }
         }
@@ -1647,7 +1645,7 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
     // atomically, as the host's append writes do.
     if write && pos != -1 && flags & RWF_NOAPPEND == 0 && appends(actual) {
         if let Some(Kind::Regular(description)) = pin.kind() {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return -(error as i64);
             }
             let vectors = match charge_iov(actual, vectors) {
@@ -1721,7 +1719,7 @@ fn synced(fd: i32, result: i64, flags: u32) -> i64 {
 fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool) -> i64 {
     if let Some(Kind::Regular(description)) = pin.kind() {
         if write {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return -(error as i64);
             }
         }

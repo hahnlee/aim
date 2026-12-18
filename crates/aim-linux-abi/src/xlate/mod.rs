@@ -314,31 +314,35 @@ pub fn analyze(elf: &Elf) -> Analysis {
     let mut data_excluded = 0;
     let mut outside_code = 0;
     for p in &exec {
-        let start = (p.p_vaddr + 3) & !3;
-        let end = p.p_vaddr.saturating_add(p.p_filesz);
-        let mut v = start;
-        while v + 4 <= end {
-            let off = v - p.p_vaddr + p.p_offset;
-            let Some(w) = elf::u32_at(b, off as usize) else {
-                break;
-            };
-            if let Some((kind, rt)) = a64::classify(w) {
-                if !code.contains(v) {
-                    outside_code += 1;
-                } else if data.contains(v) {
-                    data_excluded += 1;
-                } else {
-                    sites.push(Site {
-                        vaddr: v,
-                        offset: off,
-                        kind,
-                        rt,
-                        ambiguous: method != Method::SectionsAndEvidence || !evidence.contains(v),
-                    });
-                }
+        let skip = p.p_vaddr.wrapping_neg() & 3;
+        let Some(start) = p.p_offset.checked_add(skip) else {
+            continue;
+        };
+        let Some(bytes) = b.get(start as usize..) else {
+            continue;
+        };
+        let len = p
+            .p_filesz
+            .min(u64::MAX - p.p_vaddr)
+            .saturating_sub(skip)
+            .min(bytes.len() as u64);
+        a64::scan(&bytes[..len as usize], |delta, kind, rt| {
+            let v = p.p_vaddr + skip + delta as u64;
+            let off = start + delta as u64;
+            if !code.contains(v) {
+                outside_code += 1;
+            } else if data.contains(v) {
+                data_excluded += 1;
+            } else {
+                sites.push(Site {
+                    vaddr: v,
+                    offset: off,
+                    kind,
+                    rt,
+                    ambiguous: method != Method::SectionsAndEvidence || !evidence.contains(v),
+                });
             }
-            v += 4;
-        }
+        });
     }
     sites.sort_unstable_by_key(|s| s.vaddr);
     sites.dedup_by_key(|s| s.vaddr);

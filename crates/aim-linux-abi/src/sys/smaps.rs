@@ -422,7 +422,7 @@ pub(super) fn smaps(rollup: bool) -> String {
 }
 
 fn put_vma(out: &mut String, v: &Vma, s: &Stats) {
-    out.push_str(&v.line);
+    v.write_header(out);
     put(out, "Size:", v.region.end - v.region.start);
     put(out, "KernelPageSize:", PAGE);
     put(out, "MMUPageSize:", PAGE);
@@ -439,7 +439,7 @@ fn format_rollup(lo: u64, hi: u64, all: &[Stats]) -> String {
         total.add(s);
     }
     let mut out = format!("{lo:08x}-{hi:08x} ---p 00000000 00:00 0");
-    procfs::push_name(&mut out, "[rollup]");
+    procfs::push_name(&mut out, 0, "[rollup]");
     out.push('\n');
     put_stats(&mut out, &total, true);
     out
@@ -473,17 +473,11 @@ mod tests {
             file: None,
             usage,
         };
-        let mut line = format!(
-            "{:08x}-{:08x} rw-p 00000000 00:00 0",
-            region.start, region.end
-        );
-        if !name.is_empty() {
-            procfs::push_name(&mut line, name);
-        }
-        line.push('\n');
         Vma {
             region,
-            line,
+            offset: 0,
+            dev: 0,
+            ino: 0,
             name: name.into(),
             file: false,
             shmem: false,
@@ -598,6 +592,9 @@ mod tests {
                 " ".repeat(34)
             )
         );
+        let mut repeated = text.clone();
+        put_vma(&mut repeated, &v, &s);
+        assert_eq!(repeated, text.repeat(2));
         assert_eq!(lines[1], "Size:                 64 kB");
         assert_eq!(lines[2], "KernelPageSize:       16 kB");
         assert_eq!(lines[3], "MMUPageSize:          16 kB");

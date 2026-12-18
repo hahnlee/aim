@@ -176,7 +176,7 @@ impl Client {
         {
             return Err(errno::EBADF);
         }
-        let key = Identity::from_fd(fd).map_err(io)?;
+        let key = Identity::from_stat(&stat);
         // A close must not retire this ticket between lookup and dispatch. Do
         // not hold admission while waiting: another thread may unlock or close.
         let mut tickets = self.tickets.lock().unwrap();
@@ -184,8 +184,8 @@ impl Client {
         let mut frame = Frame::new(
             match cmd {
                 5 => Operation::Get,
-                6 => Operation::Set,
-                _ => Operation::Wait,
+                7 if range.kind != 2 => Operation::Wait,
+                _ => Operation::Set,
             },
             self.request()?,
         );

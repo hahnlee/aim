@@ -2,7 +2,67 @@
 
 [Boot timeline](timeline.md)
 
+## App data setup
+
+In four diagnostic boots at 2faa1d2bd, the driver took 27.8 and 29.4 ms
+from the SystemServer main thread’s `IInstalld.createAppDataBatched`
+request to the reply on first boot. On the target thread, 130 mkdirat,
+130 fchmodat and 130 fchownat calls took 14.8 and 15.7 ms combined.
+Two restarts took 9.4 and 12.7 ms for the batch, including 4.0 and
+5.1 ms for 296 newfstatat calls. The syscall timings include instrumentation.
+
+In a separate release test at 718a15350, 296 newfstatat calls on 37
+repeated writable paths spent a median 1.691 ms walking paths and
+0.250 ms resolving final metadata. These are elapsed times on synthetic
+paths. Using a stack buffer for host paths under 256 bytes reduced
+median thread CPU from 1.975 to 1.965 ms (20 of 24 alternating pairs
+lower). Both paths include diagnostic timers.
+
+Across 32 Binder-traced boots with reversed build orders (eight per
+mode per build), median first boot was 2.090 vs 1.912 s. The interval
+from Zygote running to the SystemServer start marker was 550 vs 424 ms,
+before the app data batch. Restart was 1.636 vs 1.614 s overall but the
+second series favored the baseline. Median restart batch latency was
+12.91 vs 12.86 ms. The isolated stat result cannot explain the full
+boot difference.
+
+After mkdirat, guest ownership and fscrypt inheritance can use a fresh
+stat of the parent when its mount mapping agrees with the resolved child.
+In a temporary release test against baeb44459, creating 130 directories
+under one parent took 8.305 vs 7.743 ms of median thread CPU (19 of 20
+alternating pairs lower after warmup). Cleanup was outside the timed batch.
+In 16 serial Binder-traced boots, median createAppDataBatched latency
+was 28.38 vs 28.40 ms on first boot and 13.06 vs 13.09 ms on restart.
+Median boot times were 1.933 vs 2.039 s and 1.607 vs 1.652 s respectively
+(four samples per build per mode).
+
+For chmod and chown, a pinned descriptor now supplies the identity and
+file type already checked under the inode lock. Path fallbacks still
+recheck the inode. A temporary release test alternated 260 mode and
+owner records on one directory fd per batch. Median thread CPU fell
+from 2.878 to 2.823 ms in 24 alternating pairs (20 lower).
+
+In 16 serial Binder-traced boots against 2faa1d2bd, median batch latency
+was 27.24 vs 27.51 ms on first boot and 13.28 vs 12.86 ms on restart.
+Median boot time was 1.886 vs 1.910 s and 1.619 vs 1.625 s respectively
+(four samples per build per mode). These runs show no clear boot gain.
+
 ## File opens
+
+Four diagnostic boots at 9cfb23272 sampled the SystemServer main thread
+from its start-count property through the last complete syscall batch
+before boot completion (78–143 ms of the tail missing). In those samples,
+`openat` led syscall CPU at 31.8–39.1 ms for 695–777 opens. `ioctl` used
+23.4–26.7 ms of CPU over 91–166 ms elapsed. These include timer overhead
+and exclude work on other threads.
+
+Ordinary open now selects the FUSE route or kernel filesystem from one
+mount snapshot. In a temporary release test on a tmpfs mount without FUSE,
+50,000 lookups per batch took a median 36.7 vs 13.3 ns of thread CPU per
+lookup in 16 alternating pairs, all lower. This isolates routing only.
+Across 16 serial headless boots (four per build per mode), median boot
+time was 2.015 vs 1.946 s on first boot and 1.600 vs 1.667 s on restart.
+The full-boot effect is inconclusive.
 
 For an existing file, effective DAC capabilities can settle the requested
 read and write checks before loading guest ownership and mode. Truncation

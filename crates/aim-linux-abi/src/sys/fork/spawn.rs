@@ -1191,6 +1191,10 @@ mod namespace_receipt_tests {
                 .unwrap();
         aim_storage::process_namespace::InitRegistration::register(&table, actual, namespace.id())
             .unwrap();
+        // As in guest-init, the namespace owner must create the mount
+        // table before the short-lived parent publishes its child.
+        aim_storage::process_namespace::register_mount_namespace(&table, actual, namespace.id())
+            .unwrap();
         let output = root.join("executed");
         let marker = format!(
             "PREBOUND_NAMESPACE={}|{}|{}|{}",
