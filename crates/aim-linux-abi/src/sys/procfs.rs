@@ -66,12 +66,6 @@ fn stack() -> Option<StackInfo> {
 
 /// Fork: the main thread's stack areas (the child's memory has them at
 /// the same addresses).
-/// Fork, before the child is spawned: the pool stays with this process,
-/// so its hidden fds go before the child inherits the fd table.
-pub(super) fn fork_prepare() {
-    POOL.drain();
-}
-
 pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
     w.opt(stack(), |w, s| {
         for v in [
@@ -1678,158 +1672,6 @@ fn proc_entry(canon: &str) -> Option<i32> {
         .ok()
 }
 
-/// Files of content fds the guest closed while nothing else referred to
-/// them, kept as hidden fds for the next content fd: creating and removing
-/// a file takes over 100 µs of kernel time on a Mac, rewriting one a few
-/// (#446). A fork child does not get them ([`fork_save`]).
-static POOL: Pool = Pool(Mutex::new(Vec::new()));
-const POOL_MAX: usize = 8;
-
-struct Pool(Mutex<Vec<i32>>);
-
-/// A file holding `data`, positioned at 0. Closing it gives the file back
-/// to the pool ([`recycle`]).
-pub(super) fn content_fd(data: &[u8], cloexec: bool) -> i64 {
-    content_fd_unpublished(data, cloexec, Kind::Content)
-}
-
-/// Install the final kind before openat publishes the descriptor under
-/// the shared file table and lifecycle locks.
-pub(super) fn content_fd_unpublished(data: &[u8], cloexec: bool, kind: Kind) -> i64 {
-    let fd = match POOL.reuse(data, cloexec) {
-        Some(fd) => fd,
-        None => match fresh(data) {
-            Ok(fd) => {
-                fdtab::set_flags(fd, false, cloexec);
-                fd
-            }
-            Err(e) => return e,
-        },
-    };
-    fdtab::insert(fd, kind);
-    fd as i64
-}
-
-/// A new unlinked file holding `data`.
-fn fresh(data: &[u8]) -> Result<i32, i64> {
-    let fd = crate::vfs::unnamed_file("linux-abi-proc").map_err(|error| -(error as i64))?;
-    // mkstemp returns an empty file at offset zero. pwrite leaves it there.
-    if let Err(error) = write_contents(fd, data) {
-        // SAFETY: the fresh descriptor has not been published.
-        unsafe { libc::close(fd) };
-        return Err(-(error as i64));
-    }
-    Ok(fd)
-}
-
-fn write_contents(fd: i32, data: &[u8]) -> Result<(), Errno> {
-    let mut off = 0;
-    // SAFETY: writing our own file from a local buffer.
-    unsafe {
-        while off < data.len() {
-            let n = libc::pwrite(
-                fd,
-                data[off..].as_ptr().cast(),
-                data.len() - off,
-                off as i64,
-            );
-            if n < 0 {
-                return Err(errno::last());
-            }
-            if n == 0 {
-                return Err(errno::EIO);
-            }
-            off += n as usize;
-        }
-    }
-    Ok(())
-}
-
-impl Pool {
-    /// A pooled file holding `data`, on the lowest free fd.
-    fn reuse(&self, data: &[u8], cloexec: bool) -> Option<i32> {
-        let h = self.0.lock().unwrap().pop()?;
-        let cmd = if cloexec {
-            libc::F_DUPFD_CLOEXEC
-        } else {
-            libc::F_DUPFD
-        };
-        // SAFETY: plain fcntls on our hidden fd; its status flags (O_NONBLOCK,
-        // O_APPEND) are the last user's, so they are cleared.
-        let fd = unsafe {
-            if libc::fcntl(h, libc::F_SETFL, 0) < 0
-                || write_contents(h, data).is_err()
-                || libc::ftruncate(h, data.len() as i64) < 0
-                || libc::lseek(h, 0, libc::SEEK_SET) < 0
-            {
-                -1
-            } else {
-                libc::fcntl(h, cmd, 0)
-            }
-        };
-        fdtab::unhide(h);
-        // SAFETY: our hidden fd; `fd`, if any, keeps the file open.
-        unsafe { libc::close(h) };
-        (fd >= 0).then_some(fd)
-    }
-
-    /// The guest is closing content fd `fd`: its file goes back to the pool
-    /// unless another fd, a process, a message or a mapping still refers to it.
-    fn recycle(&self, fd: i32) {
-        let mut pool = self.0.lock().unwrap();
-        if pool.len() >= POOL_MAX {
-            return;
-        }
-        let Some((_, stat)) = super::private_offset::unshared_vnode(fd) else {
-            return;
-        };
-        let id = (stat.vst_dev as i32 as u64, stat.vst_ino);
-        if MAPPED.lock().unwrap().contains(&id) {
-            return;
-        }
-        // SAFETY: duplicating the guest's fd before it closes it.
-        let h = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, fdtab::hidden_base()) };
-        if h >= 0 {
-            fdtab::keep_hidden(h);
-            pool.push(h);
-        }
-    }
-
-    /// Close the pooled files.
-    fn drain(&self) {
-        for h in self.0.lock().unwrap().drain(..) {
-            fdtab::unhide(h);
-            // SAFETY: our hidden fd.
-            unsafe { libc::close(h) };
-        }
-    }
-}
-
-/// Content files that were mapped, by (dev, ino): a mapping holds the file
-/// without an fd (libselinux maps `/sys/fs/selinux/status`), so they never
-/// go back to the pool.
-static MAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-
-fn file_id(fd: i32) -> Option<(u64, u64)> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino))
-}
-
-/// `fd` is being mapped.
-pub fn on_mmap(fd: i32) {
-    if matches!(fdtab::get(fd), Some(Kind::Content))
-        && let Some(id) = file_id(fd)
-    {
-        MAPPED.lock().unwrap().push(id);
-    }
-}
-
-/// The guest is closing content fd `fd` ([`Pool::recycle`]).
-pub fn recycle(fd: i32) {
-    POOL.recycle(fd);
-}
-
 /// A directory fd for a synthesized directory.
 fn dir_fd(guest: &str, list: Vec<Entry>, cloexec: bool) -> i64 {
     let mut list = list;
@@ -2027,15 +1869,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     let cloexec = flags & O_CLOEXEC != 0;
     let write = flags & O_ACCMODE != 0;
     let canon = canonical(guest);
-    let snapshot = |data: &[u8], cloexec: bool| {
-        if (canon.starts_with("/proc/") || canon.starts_with("/sys/"))
-            && flags & super::fs::O_PATH == 0
-        {
-            super::control::snapshot(&canon, data, flags)
-        } else {
-            content_fd(data, cloexec)
-        }
-    };
+    let snapshot = |data: &[u8]| super::control::snapshot(&canon, data, flags);
     if canon == super::memfd::NOEXEC_SYSCTL {
         return Some(super::memfd::open_noexec(flags));
     }
@@ -2077,7 +1911,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 Some(super::knob::Knob::TimerSlack(p, tid)),
             )
         } else {
-            snapshot(&value, cloexec)
+            snapshot(&value)
         });
     }
     // A process's oom_score_adj is its own value, not a recorded file.
@@ -2220,7 +2054,6 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                         mounts(points)
                     }
                     .as_bytes(),
-                    cloexec,
                 ),
                 Err(error) => -(error as i64),
             }
@@ -2235,7 +2068,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 super::net::proc_table(&kind)
             };
             match table {
-                Ok(bytes) => snapshot(&bytes, cloexec),
+                Ok(bytes) => snapshot(&bytes),
                 Err(error) => -(error as i64),
             }
         }
@@ -2249,7 +2082,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 // under kernfs like init's writes, or refuse.
                 return Some(record_write(guest, flags));
             }
-            snapshot(&data, cloexec)
+            snapshot(&data)
         }
         Some(Node::Dir(list)) => dir_fd(&canon, list, cloexec),
         Some(Node::Denied(_)) => -(EACCES as i64),
@@ -2272,7 +2105,6 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                             mounts(points)
                         }
                         .as_bytes(),
-                        cloexec,
                     ),
                     Err(error) => -(error as i64),
                 }
@@ -2280,7 +2112,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                 dir_fd(&canonical(&target), list, cloexec)
             } else if let Some(Node::File(data)) = linked.filter(|_| !write) {
                 // /proc/mounts -> self/mounts.
-                snapshot(&data, cloexec)
+                snapshot(&data)
             } else {
                 let r = match vfs::resolve(vfs::LINUX_AT_FDCWD, target.as_bytes(), true) {
                     Ok(r) => r,
@@ -2977,80 +2809,6 @@ mod tests {
             assert_eq!(st.st_mode, libc::S_IFDIR | 0o555, "{path}");
         }
         super::super::fd_visibility::withdraw(fd).unwrap();
-    }
-
-    fn read_all(fd: i32) -> Vec<u8> {
-        let mut b = vec![0u8; 64];
-        // SAFETY: a local buffer.
-        let n = unsafe { libc::pread(fd, b.as_mut_ptr().cast(), b.len(), 0) };
-        b.truncate(n.max(0) as usize);
-        b
-    }
-
-    #[test]
-    fn content_write_reports_a_failed_descriptor() {
-        assert_eq!(super::write_contents(-1, b"data"), Err(crate::errno::EBADF));
-    }
-
-    #[test]
-    fn a_closed_content_file_is_reused_only_when_nothing_else_holds_it() {
-        // Its own process: a child another test spawns or forks meanwhile
-        // inherits the file and rightly keeps it out of the pool.
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::procfs::tests::a_closed_content_file_is_reused_only_when_nothing_else_holds_it",
-        ) {
-            return;
-        }
-        let pool = super::Pool(std::sync::Mutex::new(Vec::new()));
-        let ino = |fd: i32| {
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            // SAFETY: a local buffer.
-            unsafe { libc::fstat(fd, &mut st) };
-            st.st_ino
-        };
-        // SAFETY: plain fd calls on our own fds.
-        let close = |fd: i32| unsafe { libc::close(fd) };
-        let a = super::fresh(b"a longer first content\n").unwrap();
-        let first = ino(a);
-        // SAFETY: plain dup of our fd.
-        let dup = unsafe { libc::dup(a) };
-        // Still held by `dup`: not pooled.
-        pool.recycle(a);
-        close(a);
-        assert!(pool.reuse(b"b\n", true).is_none());
-        assert_eq!(read_all(dup), b"a longer first content\n");
-        // The last fd: pooled and reused, holding exactly its new contents,
-        // at offset 0, visible and not close-on-exec as asked.
-        // SAFETY: set the previous user's status flags and position.
-        unsafe {
-            assert_eq!(
-                libc::fcntl(dup, libc::F_SETFL, libc::O_APPEND | libc::O_NONBLOCK),
-                0
-            );
-            assert_eq!(libc::lseek(dup, 3, libc::SEEK_SET), 3);
-        }
-        pool.recycle(dup);
-        close(dup);
-        let c = pool.reuse(b"c\n", false).unwrap();
-        assert_eq!(ino(c), first);
-        assert_eq!(read_all(c), b"c\n");
-        // SAFETY: plain fcntl/lseek on our fd.
-        unsafe {
-            assert_eq!(libc::lseek(c, 0, libc::SEEK_CUR), 0);
-            assert_eq!(libc::fcntl(c, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
-            assert_eq!(
-                libc::fcntl(c, libc::F_GETFL) & (libc::O_APPEND | libc::O_NONBLOCK),
-                0
-            );
-        }
-        assert!(!crate::sys::fdtab::is_hidden(c));
-        // A mapped one is not reused: the mapping still shows its contents.
-        crate::sys::fdtab::insert(c, crate::sys::fdtab::Kind::Content);
-        super::on_mmap(c);
-        crate::sys::fdtab::on_close(c);
-        pool.recycle(c);
-        close(c);
-        assert!(pool.reuse(b"d\n", true).is_none());
     }
 
     #[test]

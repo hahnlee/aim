@@ -748,7 +748,8 @@ mod publication_tests {
         assert!(ashmem >= 0, "ashmem {ashmem}");
         let pidfd = super::super::wait::open_pidfd(unsafe { libc::getpid() }, false);
         assert!(pidfd >= 0, "pidfd {pidfd}");
-        let content = super::super::procfs::content_fd(b"native content", true);
+        let content =
+            super::super::control::snapshot("/proc/self/status", b"native content", O_CLOEXEC);
         assert!(content >= 0);
         assert!(!fdtab::visible(content as i32));
         // A sibling guessing the number cannot close a pending open.

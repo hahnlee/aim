@@ -375,9 +375,11 @@ mod tests {
         let buffer = u32::from_le_bytes(allocation[8..12].try_into().unwrap()) as i32;
         none(buffer);
         // A synthesized /proc file, and a sysfs directory with a host tree.
-        let content =
-            super::super::shared_files::opened(super::super::procfs::content_fd(b"status", true))
-                as i32;
+        let content = super::super::shared_files::opened(super::super::control::snapshot(
+            "/proc/self/status",
+            b"status",
+            0,
+        )) as i32;
         none(content);
         let sys = view.join("fileattr-sys");
         std::fs::create_dir_all(sys.join("fs")).unwrap();

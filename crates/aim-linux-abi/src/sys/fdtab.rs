@@ -45,9 +45,6 @@ pub enum Kind {
     /// A directory stream: host entries read once, or a synthesized
     /// `/proc`/`/sys` directory.
     Dir(Arc<Mutex<super::dir::DirStream>>),
-    /// A synthesized kernel file: an unlinked file holding its contents
-    /// (`procfs::content_fd`).
-    Content,
     /// Synthetic file snapshot and optional transaction owner in a shared open description.
     Snapshot(Arc<str>),
     /// An empty tracefs event stream, backed by a datagram receive queue.
@@ -1342,10 +1339,8 @@ pub fn on_close(fd: i32) {
     if super::fuse_device::is_device(fd) {
         set_slow(fd, false);
     }
-    match get(fd) {
-        None => return,
-        Some(Kind::Content) => super::procfs::recycle(fd),
-        Some(_) => {}
+    if get(fd).is_none() {
+        return;
     }
     set_slow(fd, true);
     let previous = TABLE.write().remove(&fd);
@@ -1599,7 +1594,6 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::Dir(_)
             | Kind::Memfd(_)
             | Kind::Path(_)
-            | Kind::Content
             | Kind::Snapshot(_)
             | Kind::TracePipe(_)
             | Kind::ProcMem(_)
@@ -2163,8 +2157,8 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
 
 /// Fork: every fd's kind, with fds that share an object (dup'ed ones)
 /// sharing it again in the child, and the layer's hidden fds. The fds
-/// themselves are inherited. Knobs retain their typed owners. Content,
-/// evdev and binder fds stay plain fds: a content file is the parent's to reuse,
+/// themselves are inherited. Knobs retain their typed owners.
+/// Evdev and binder fds stay plain fds because
 /// an input device is opened again, and a binder file is the parent's
 /// process of the driver.
 pub(super) fn fork_save_slots(w: &mut super::fork_state::Writer, slots: &[i32]) {
@@ -2206,7 +2200,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             | Kind::ProxyFile
             | Kind::ProcMem(_)
             | Kind::Path(_) => std::ptr::null(),
-            Kind::Content | Kind::Evdev(_) | Kind::Binder(_) => continue,
+            Kind::Evdev(_) | Kind::Binder(_) => continue,
         };
         let (i, new) = match objects.iter().position(|&o| !p.is_null() && o == p) {
             Some(i) => (i, false),
@@ -2325,7 +2319,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(23);
                 w.str(name);
             }
-            Kind::Content | Kind::Evdev(_) | Kind::Binder(_) => unreachable!(),
+            Kind::Evdev(_) | Kind::Binder(_) => unreachable!(),
         }
     });
 }

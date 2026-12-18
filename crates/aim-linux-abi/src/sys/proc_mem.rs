@@ -327,9 +327,11 @@ mod tests {
 
     #[test]
     fn forced_private_access_preserves_protections_and_file_contents() {
-        let fd =
-            super::super::procfs::content_fd_unpublished(b"original", true, fdtab::Kind::Content)
-                as i32;
+        let fd = crate::vfs::unnamed_file("proc-mem-test").unwrap();
+        assert_eq!(
+            unsafe { libc::pwrite(fd, b"original".as_ptr().cast(), 8, 0) },
+            8
+        );
         assert!(fd >= 0);
         assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
         let address = unsafe {

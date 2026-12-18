@@ -545,7 +545,6 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     // The pinned backing file is the same for both device checks and
     // the private mapping decision. Query it once per mmap.
     let file = if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
-        super::procfs::on_mmap(fd);
         let st = match super::attrs::host_stat(super::attrs::Host::Fd(fd)) {
             Ok(st) => st,
             Err(error) => return -(error as i64),

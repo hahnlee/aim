@@ -278,7 +278,6 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         return Err(errno::from_darwin(err));
     }
     // Neither process may refill a pooled proc file the other inherited.
-    procfs::fork_prepare();
     // SAFETY: every other host thread acknowledged a private wait with
     // signals blocked and no runtime locks. The child discards its copies.
     let pid = unsafe { libc::fork() };

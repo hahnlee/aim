@@ -1248,7 +1248,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::TracePipe(_) if iov.iter().all(|v| v.iov_len == 0) => Some(0),
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
         Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
-        Kind::TracePipe(_) | Kind::Content | Kind::Random | Kind::Ashmem => None,
+        Kind::TracePipe(_) | Kind::Random | Kind::Ashmem => None,
         Kind::Memfd(_) => {
             let mut total = 0i64;
             for v in iov {
@@ -1318,7 +1318,6 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         | Kind::Bpf => Some(-(EINVAL as i64)),
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
         Kind::Snapshot(_) => Some(super::control::snapshot_write(fd, iov)),
-        Kind::Content => None,
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, true)),
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
@@ -1381,7 +1380,6 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
             &one(buf, len),
             Some(pos as u64),
         )),
-        Kind::Content => None,
         Kind::Control(p) => Some(super::control::io(
             fd,
             &p,
@@ -1753,7 +1751,7 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
-    let plain = matches!(pin.kind(), None | Some(Kind::Content) | Some(Kind::Random))
+    let plain = matches!(pin.kind(), None | Some(Kind::Random))
         && super::fuse_client::get(actual).is_none()
         && !super::fuse_device::is_device(actual);
     let vectors = if write && plain {
