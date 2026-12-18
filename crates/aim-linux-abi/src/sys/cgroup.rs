@@ -586,7 +586,7 @@ pub(super) fn remove(guest: &str, host: &Path, directory: bool) -> Option<i64> {
     if host == root || !cgroup_v1::children(host).is_empty() || populated(&root, host) {
         return Some(-(EBUSY as i64));
     }
-    Some(match std::fs::remove_dir_all(host) {
+    Some(match aim_storage::kernfs::remove_group(host) {
         Ok(()) => 0,
         Err(e) => -(crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64),
     })

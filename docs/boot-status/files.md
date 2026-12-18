@@ -145,7 +145,14 @@ Read and write opens use an immediately unlinked POSIX shared memory
 object per open description. It carries the control path, access flags
 and offset across dup, fork, exec and descriptor passing. Independent
 opens have separate positions. Guest mappings cannot access this page.
-The control value and permissions still belong to the directory.
+A separate per-boot POSIX shared memory table holds control values,
+UIDs, GIDs and modes. Keys include the directory identity and control
+name. Rename preserves the key. Cgroup removal frees its slots.
+The table reserves 16,384 slots with a 65,516-byte value limit. Small
+records stay inline. Larger values use sparse, double-buffered storage.
+The creator unlinks the table at exit and runtime cleanup retires a
+previous boot's name after a crash. Cgroup membership still uses the
+hierarchy directory attribute.
 The runtime supplies file readiness because Darwin cannot poll a shared
 memory descriptor directly.
 

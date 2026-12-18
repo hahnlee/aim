@@ -7,7 +7,8 @@ Device and per-app Mac windows use the same SystemServer boot.
 ## Latest check · 2026-12-18
 
 [Kernel control descriptors](boot-status/files.md#kernel-file-lookups)
-pin the parent for O_PATH and use shared memory for read/write opens.
+pin the parent for O_PATH. Control values, modes, owners and groups
+live in a per-boot shared memory table. Each open has its own offset.
 Ordinary proc and sysfs snapshots and their write handlers also use
 shared memory, including replies shared across fork. Signal descriptors
 share their masks through an atomic word in shared memory. Fresh and repeat

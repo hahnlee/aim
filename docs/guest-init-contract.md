@@ -376,8 +376,9 @@ the number of keys the roots name that are absent.
 ## 7. `/proc` and `/sys` values: `<runtime>/kernfs`
 
 init's `write`, `copy`, `copy_per_line`, `hostname` and `domainname` to
-`/proc/...` or `/sys/...` store values and guest permissions as extended
-attributes on the corresponding parent under `<runtime>/kernfs`.
+`/proc/...` or `/sys/...` store values and guest permissions in a per-boot
+POSIX shared memory table. Each key combines the identity of the parent
+directory under `<runtime>/kernfs` with the control name.
 Guest directory listings and stat synthesize the control files.
 Host kernel settings are unchanged. The layer's `/proc` and `/sys`
 emulation must return the recorded value for a path it serves. It may accept
@@ -409,8 +410,8 @@ made with the descriptor's mode and owner, then the hierarchy's root group
 legacy cpuset). init's `mkdir` there makes a group with its control files,
 `write` and `copy` set a control file as the kernel does (or fail as it
 does: no file can be made, the root cpuset's masks are read-only), and
-`rmdir` removes an empty group. Both cgroup versions store controls on each group
-directory and membership on the hierarchy root (see [cgroups](cgroups.md)).
+`rmdir` removes an empty group. Both cgroup versions use the same shared table
+for group controls and store membership on the hierarchy root (see [cgroups](cgroups.md)).
 
 The cgroup v2 hierarchy (`Cgroups2` in `cgroups.json`) is the one
 exception: zygote aborts a fork when `createProcessGroup` cannot make

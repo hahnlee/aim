@@ -497,7 +497,8 @@ impl FsOps {
             return Err(failed(cgroup_v1::EBUSY));
         }
         if self.apply {
-            fs::remove_dir_all(&resolved.host).map_err(|e| format!("{verb}() failed: {e}"))?;
+            aim_storage::kernfs::remove_group(&resolved.host)
+                .map_err(|e| format!("{verb}() failed: {e}"))?;
         }
         Ok(Effect::Applied(format!("{verb} {}", resolved.guest)))
     }
