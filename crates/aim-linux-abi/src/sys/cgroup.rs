@@ -186,6 +186,7 @@ fn checked_state(root: &Path) -> Result<Membership, Errno> {
 /// Runs `f` on the membership of the hierarchy at `root` under its lock,
 /// with exited tasks dropped, and writes back what changed.
 fn transact<R>(
+    controller: Option<Controller>,
     root: &Path,
     f: impl FnOnce(&mut Membership) -> Result<R, Errno>,
 ) -> Result<R, Errno> {
@@ -199,9 +200,15 @@ fn transact<R>(
     let r = f(&mut m)?;
     let new = m.text();
     if new != text {
-        host::update(root, &old, &m, None)?;
+        let apply = |from, to| {
+            if host::affects_policy(controller) {
+                host::update(root, from, to, None)?;
+            }
+            Ok::<_, Errno>(())
+        };
+        apply(&old, &m)?;
         if let Err(error) = state::replace(&file, new.as_bytes()) {
-            host::update(root, &m, &old, None)?;
+            apply(&m, &old)?;
             return Err(error);
         }
     }
@@ -381,7 +388,7 @@ fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
         .iter()
         .map(|pid| Ok((*pid, start_of(*pid).ok_or(ESRCH)?)))
         .collect::<Result<Vec<_>, Errno>>()?;
-    transact(&open.root, |m| {
+    transact(open.controller, &open.root, |m| {
         if open.controller.is_none() {
             // cgroup_procs_write_permission uses the opener's credentials
             // at the common ancestor, not the migrating process's uid.
@@ -444,7 +451,7 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
         File::Events | File::Controllers => Err(EACCES),
         // cgroup_release_agent_write: the agent runs with every capability.
         File::ReleaseAgent if !super::cred::capable(CAP_SYS_ADMIN) => Err(EPERM),
-        file => transact(&open.root, |m| {
+        file => transact(open.controller, &open.root, |m| {
             let path = open.dir.join(&open.name);
             let before = aim_storage::kernfs::read(&path).map_err(io_error)?;
             let effective = match file {
@@ -470,8 +477,7 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
             )?;
             let affects_policy = matches!(
                 file,
-                File::Cpus
-                    | File::Shares
+                File::Shares
                     | File::Idle
                     | File::UclampMin
                     | File::UclampMax
@@ -634,7 +640,7 @@ pub(super) fn rename(old_guest: &str, old: &Path, new_guest: &str, new: &Path) -
         cgroup_v1::group_path(old, &root),
         cgroup_v1::group_path(new, &root),
     );
-    let result = transact(&root, |m| {
+    let result = transact(controller, &root, |m| {
         std::fs::rename(old, new)
             .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
         for (.., g) in m.processes.iter_mut().chain(m.threads.iter_mut()) {
@@ -697,9 +703,9 @@ pub fn thread_gone(tid: i32) {
 pub fn exec_reset() {
     let pid = me();
     let other = |t: i32| t != pid && super::thread::owner(t) == pid;
-    for (_, root) in hierarchies() {
+    for (controller, root) in hierarchies() {
         if snapshot(&root).threads.iter().any(|(t, ..)| other(*t)) {
-            let _ = transact(&root, |m| {
+            let _ = transact(controller, &root, |m| {
                 m.threads.retain(|(t, ..)| !other(*t));
                 Ok(())
             });
@@ -735,7 +741,7 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
         let Some((_, group)) = groups.iter().find(|(name, _)| name == controller_name(c)) else {
             continue;
         };
-        if let Err(error) = transact(&root, |m| {
+        if let Err(error) = transact(c, &root, |m| {
             m.processes.retain(|(p, ..)| *p != pid);
             m.threads.retain(|(t, ..)| super::thread::owner(*t) != pid);
             m.processes.push((pid, start, group.clone()));

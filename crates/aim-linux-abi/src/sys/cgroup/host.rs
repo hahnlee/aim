@@ -101,9 +101,16 @@ fn constrain(p: &mut Policy, c: Controller, dir: &Path, root: &Path) -> Result<(
     Ok(())
 }
 
+// Only these controllers feed constrain(). Cpuset tracks placement and
+// the unified hierarchy has no enabled controllers.
+pub(super) fn affects_policy(controller: Option<Controller>) -> bool {
+    matches!(controller, Some(Controller::Cpu | Controller::Blkio))
+}
+
 pub(super) fn policies(root: &Path, m: &Membership, pid: i32) -> Result<Vec<(i32, Policy)>, Errno> {
     let hierarchies: Vec<_> = vfs::cgroup_v1_hierarchies()
         .into_iter()
+        .filter(|(c, _)| affects_policy(Some(*c)))
         .map(|(c, r)| {
             let state = if r == root {
                 m.clone()
