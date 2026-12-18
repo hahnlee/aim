@@ -11,6 +11,21 @@ request to the reply on first boot. On the target thread, 130 mkdirat,
 Two restarts took 9.4 and 12.7 ms for the batch, including 4.0 and
 5.1 ms for 296 newfstatat calls. The syscall timings include instrumentation.
 
+In a separate release test at 718a15350, 296 newfstatat calls on 37
+repeated writable paths spent a median 1.691 ms walking paths and
+0.250 ms resolving final metadata. These are elapsed times on synthetic
+paths. Using a stack buffer for host paths under 256 bytes reduced
+median thread CPU from 1.975 to 1.965 ms (20 of 24 alternating pairs
+lower). Both paths include diagnostic timers.
+
+Across 32 Binder-traced boots with reversed build orders (eight per
+mode per build), median first boot was 2.090 vs 1.912 s. The interval
+from Zygote running to the SystemServer start marker was 550 vs 424 ms,
+before the app data batch. Restart was 1.636 vs 1.614 s overall but the
+second series favored the baseline. Median restart batch latency was
+12.91 vs 12.86 ms. The isolated stat result cannot explain the full
+boot difference.
+
 After mkdirat, guest ownership and fscrypt inheritance can use a fresh
 stat of the parent when its mount mapping agrees with the resolved child.
 In a temporary release test against baeb44459, creating 130 directories

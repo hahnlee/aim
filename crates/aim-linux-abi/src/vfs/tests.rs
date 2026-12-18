@@ -1243,3 +1243,20 @@ fn root_search_detects_a_covering_mount_and_its_removal() {
     mounts.write().pop();
     assert!(holder(&mounts.read(), "/").is_none());
 }
+
+#[test]
+fn link_lookup_preserves_full_paths_across_buffer_boundary() {
+    let (_view, dir) = test_view();
+    let base = dir.join("link-boundary");
+    std::fs::create_dir_all(&base).unwrap();
+    for len in [240, 255, 256, 257] {
+        let path = base.join("x".repeat(len - base.as_os_str().len() - 1));
+        std::os::unix::fs::symlink("target", &path).unwrap();
+        assert_eq!(link_target(&path, Area::Writable).0, Some("target".into()));
+        let mut invalid = path.into_os_string();
+        invalid.push("\0suffix");
+        let (link, stat) = link_target(Path::new(&invalid), Area::Writable);
+        assert!(link.is_none() && stat.is_none());
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}

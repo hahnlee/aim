@@ -191,7 +191,10 @@ flowchart TD
   the host parent and reads its current directory metadata. On mismatch
   or failed validation, `created_with` walks the parent again before
   inheriting group and encryption policy. Existing directories mainly
-  require stat checks.
+  require stat checks. For `newfstatat`, [resolve_for_stat](../crates/aim-linux-abi/src/vfs.rs)
+  checks directory search access and follows links. The last eligible
+  stat feeds [stat_resolved_known](../crates/aim-linux-abi/src/sys/fs.rs)
+  before applying guest ownership and mode.
 * **Connectivity** — SystemServer waits for the connectivity worker to
   finish permission monitoring setup. Its BPF map updates are distinct
   from the program loader at V. [Worker measurements](boot-status/timeline.md)

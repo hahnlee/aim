@@ -9,6 +9,11 @@ and completion markers.
 
 ## Latest check · 2026-12-18
 
+[Path lookup](boot-status/files.md#app-data-setup) uses stack storage
+for short host paths during lstat. CPU for 296 newfstatat calls fell
+by 0.5%. Across 32 traced boots, median first boot was 2.090 vs 1.912 s.
+Restart results varied with run order.
+
 [App data setup](boot-status/files.md#app-data-setup) reuses the resolved
 parent path after mkdirat when its mapping matches. Creating 130 directories
 used 6.8% less thread CPU. In 16 traced boots the install batch latency
