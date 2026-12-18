@@ -14,7 +14,10 @@ use std::{
     ffi::{CString, OsStr},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI32, AtomicI64, Ordering::Relaxed},
+    },
 };
 
 pub(super) fn error(e: std::io::Error) -> Errno {
@@ -71,30 +74,167 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
     })
 }
 
-const TAG: &std::ffi::CStr = c"dev.aim.control-owner";
-pub(super) fn tag(fd: i32) -> Option<PathBuf> {
-    let mut b = [0u8; libc::PATH_MAX as usize];
-    let n = unsafe { libc::fgetxattr(fd, TAG.as_ptr(), b.as_mut_ptr().cast(), b.len(), 0, 0) };
-    (n > 0).then(|| PathBuf::from(OsStr::from_bytes(&b[..n as usize])))
+// The Darwin shared-memory object is the open description. Its last
+// descriptor releases it, including after fork, exec or SCM_RIGHTS.
+const MAGIC: u64 = u64::from_le_bytes(*b"AIMctl01");
+const PAGE: usize = 16384;
+const _: () = assert!(std::mem::size_of::<Header>() <= PAGE);
+#[repr(C)]
+struct Header {
+    magic: u64,
+    offset: AtomicI64,
+    flags: AtomicI32,
+    length: u32,
+    path: [u8; libc::PATH_MAX as usize],
 }
+
+struct Mapping(*mut Header);
+impl Mapping {
+    fn map(fd: i32) -> Result<Self, Errno> {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(errno::last());
+        }
+        Ok(Self(ptr.cast()))
+    }
+    fn header(&self) -> &Header {
+        // SAFETY: the mapping owns a full page until Drop.
+        unsafe { &*self.0 }
+    }
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.0.cast(), PAGE);
+        }
+    }
+}
+
+fn tag(fd: i32) -> Option<PathBuf> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0
+        || st.st_mode & libc::S_IFMT != 0
+        || st.st_size != PAGE as i64
+    {
+        return None;
+    }
+    let map = Mapping::map(fd).ok()?;
+    let h = map.header();
+    if h.magic != MAGIC {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(
+        h.path.get(..h.length as usize)?,
+    )))
+}
+
+pub(super) fn shared(kind: Option<&Kind>) -> bool {
+    match kind {
+        Some(Kind::Cgroup(_)) => true,
+        Some(Kind::Knob(k)) => matches!(**k, Knob::Control(_)),
+        Some(Kind::Kmsg(k)) => matches!(**k, super::kmsg::Open::Proc),
+        _ => false,
+    }
+}
+
 pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
+    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
     if flags & super::fs::O_PATH != 0 {
         return fdtab::PathDescription::open_control(host, flags);
     }
-    let mode = super::fs::open_flags_to_host(flags);
-    let fd = match super::procfs::reuse_control(mode) {
-        Some(fd) => fd,
-        None => vfs::unnamed_control(mode)?,
-    };
-    let b = host.as_os_str().as_bytes();
-    // The tag is private to the runtime. An inherited descriptor can
-    // recover its control after exec without a host pathname.
-    if unsafe { libc::fsetxattr(fd, TAG.as_ptr(), b.as_ptr().cast(), b.len(), 0, 0) } != 0 {
-        let e = errno::last();
-        unsafe { libc::close(fd) };
-        return Err(e);
+    let bytes = host.as_os_str().as_bytes();
+    if bytes.len() >= libc::PATH_MAX as usize {
+        return Err(errno::from_darwin(libc::ENAMETOOLONG));
     }
-    Ok(fd)
+    let nonce = unsafe { libc::arc4random() as u64 | ((libc::arc4random() as u64) << 32) };
+    let name = CString::new(format!("/aimctl-{nonce:016x}")).unwrap();
+    let fd = unsafe {
+        libc::shm_open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(errno::last());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::shm_unlink(name.as_ptr()) } < 0
+        || unsafe { libc::ftruncate(fd, PAGE as i64) } < 0
+    {
+        return Err(errno::last());
+    }
+    let map = Mapping::map(fd)?;
+    // SAFETY: newly created zeroed memory, not yet published.
+    let h = unsafe { &mut *map.0 };
+    h.magic = MAGIC;
+    h.flags.store(super::fs::open_flags_to_host(flags), Relaxed);
+    h.length = bytes.len() as u32;
+    h.path[..bytes.len()].copy_from_slice(bytes);
+    let cloexec = if flags & super::fs::O_CLOEXEC != 0 {
+        libc::FD_CLOEXEC
+    } else {
+        0
+    };
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, cloexec) } < 0 {
+        return Err(errno::last());
+    }
+    Ok(owned.into_raw_fd())
+}
+
+pub(super) fn flags(fd: i32, set: Option<i32>) -> Result<i32, Errno> {
+    let map = Mapping::map(fd)?;
+    let field = &map.header().flags;
+    if let Some(value) = set {
+        let mask = libc::O_APPEND | libc::O_NONBLOCK | libc::O_ASYNC;
+        field.store((field.load(Relaxed) & !mask) | (value & mask), Relaxed);
+    }
+    Ok(field.load(Relaxed))
+}
+
+/// Positional I/O never moves the shared open description.
+pub(super) fn at_offset(fd: i32, pos: Option<u64>, op: impl FnOnce(u64) -> i64) -> i64 {
+    if let Some(at) = pos {
+        return op(at);
+    }
+    let map = user_try!(Mapping::map(fd));
+    let field = &map.header().offset;
+    let n = op(field.load(Relaxed) as u64);
+    if n > 0 {
+        field.fetch_add(n, Relaxed);
+    }
+    n
+}
+
+pub(super) fn seek(fd: i32, path: Option<&Path>, offset: i64, whence: i32) -> i64 {
+    let map = user_try!(Mapping::map(fd));
+    let field = &map.header().offset;
+    let base = match (whence, path) {
+        (libc::SEEK_SET, _) => 0,
+        (libc::SEEK_CUR, _) => {
+            return field
+                .try_update(Relaxed, Relaxed, |old| {
+                    old.checked_add(offset).filter(|n| *n >= 0)
+                })
+                .map_or(-(errno::EINVAL as i64), |old| old + offset);
+        }
+        (libc::SEEK_END, Some(path)) => user_try!(stat(path)).st_size,
+        _ => return -(errno::EINVAL as i64),
+    };
+    let Some(next) = base.checked_add(offset).filter(|n| *n >= 0) else {
+        return -(errno::EINVAL as i64);
+    };
+    field.store(next, Relaxed);
+    next
 }
 pub(super) fn open(host: &Path, flags: u64) -> i64 {
     if flags & 0o40000 != 0 {
@@ -110,33 +250,33 @@ pub(super) fn open(host: &Path, flags: u64) -> i64 {
     fd as i64
 }
 pub(super) fn allowed(fd: i32, write: bool) -> bool {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    flags >= 0
-        && flags & libc::O_ACCMODE
-            != if write {
-                libc::O_RDONLY
-            } else {
-                libc::O_WRONLY
-            }
+    flags(fd, None).is_ok_and(|mode| permits(mode, write))
+}
+fn permits(flags: i32, write: bool) -> bool {
+    flags & libc::O_ACCMODE
+        != if write {
+            libc::O_RDONLY
+        } else {
+            libc::O_WRONLY
+        }
 }
 pub(super) fn io(fd: i32, path: &Path, iov: &[libc::iovec], pos: Option<u64>, write: bool) -> i64 {
-    if !allowed(fd, write) {
+    let map = user_try!(Mapping::map(fd));
+    let h = map.header();
+    if !permits(h.flags.load(Relaxed), write) {
         return -(errno::EBADF as i64);
     }
     let mut bytes = match kernfs::read(path) {
         Ok(b) => b,
         Err(e) => return -(error(e) as i64),
     };
-    let at = if write && unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND != 0 {
+    let append = write && h.flags.load(Relaxed) & libc::O_APPEND != 0;
+    let at = if append {
         bytes.len()
     } else if let Some(pos) = pos {
         pos as usize
     } else {
-        let off = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
-        if off < 0 {
-            return -(errno::last() as i64);
-        }
-        off as usize
+        h.offset.load(Relaxed) as usize
     };
     let n = if write {
         let input = user_try!(super::user_memory::gather(iov));
@@ -158,8 +298,12 @@ pub(super) fn io(fd: i32, path: &Path, iov: &[libc::iovec], pos: Option<u64>, wr
             bytes.get(at..).unwrap_or_default()
         ))
     };
-    if pos.is_none() && n > 0 && unsafe { libc::lseek(fd, (at + n) as i64, libc::SEEK_SET) } < 0 {
-        return -(errno::last() as i64);
+    if pos.is_none() && n > 0 {
+        if append {
+            h.offset.store((at + n) as i64, Relaxed);
+        } else {
+            h.offset.fetch_add(n as i64, Relaxed);
+        }
     }
     n as i64
 }
@@ -185,51 +329,5 @@ pub(super) fn adopt(fd: i32) {
             Kind::Knob(Arc::new(Knob::Control(host)))
         };
         fdtab::insert(fd, kind);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_reuse_preserves_aliases_and_resets_position_and_tag() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::control::tests::control_reuse_preserves_aliases_and_resets_position_and_tag",
-        ) {
-            return;
-        }
-        let first = Path::new("first");
-        let second = Path::new("second");
-        let fd = open(first, 1) as i32;
-        assert!(fd >= 0);
-        // SAFETY: the isolated test owns these descriptors.
-        unsafe {
-            let alias = libc::dup(fd);
-            assert!(alias >= 0);
-            fdtab::on_dup(fd, alias);
-            fdtab::on_close(fd);
-            libc::close(fd);
-            assert!(super::super::procfs::reuse_control(libc::O_WRONLY).is_none());
-            assert_eq!(tag(alias).as_deref(), Some(first));
-            assert_eq!(libc::lseek(alias, 5, libc::SEEK_SET), 5);
-            let mut old: libc::stat = std::mem::zeroed();
-            assert_eq!(libc::fstat(alias, &mut old), 0);
-            fdtab::on_close(alias);
-            libc::close(alias);
-            assert!(super::super::procfs::reuse_control(libc::O_RDONLY).is_none());
-            let next = open(second, 1 | super::super::fs::O_CLOEXEC) as i32;
-            assert!(next >= 0);
-            let mut new: libc::stat = std::mem::zeroed();
-            assert_eq!(libc::fstat(next, &mut new), 0);
-            assert_eq!(old.st_ino, new.st_ino);
-            assert_eq!(tag(next).as_deref(), Some(second));
-            assert_eq!(libc::lseek(next, 0, libc::SEEK_CUR), 0);
-            assert_eq!(libc::fcntl(next, libc::F_GETFD), libc::FD_CLOEXEC);
-            fdtab::on_close(next);
-            libc::close(next);
-            super::super::procfs::fork_prepare();
-            assert!(super::super::procfs::reuse_control(libc::O_WRONLY).is_none());
-        }
     }
 }

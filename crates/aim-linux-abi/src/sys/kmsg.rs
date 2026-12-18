@@ -698,7 +698,10 @@ fn parse_prefix(line: &[u8]) -> (u32, u32, &[u8]) {
 /// read/readv: `devkmsg_read` (one record) or `kmsg_read`.
 pub fn read(fd: i32, open: &Open, iov: &[libc::iovec]) -> i64 {
     let len: usize = iov.iter().map(|v| v.iov_len).sum();
-    let nonblock = fdtab::nonblocking(fd);
+    let nonblock = match open {
+        Open::Proc => user_try!(super::control::flags(fd, None)) & libc::O_NONBLOCK != 0,
+        Open::Dev(_) => fdtab::nonblocking(fd),
+    };
     let result = with_ring(|ring| match open {
         Open::Dev(_) => dev_read(ring, fd, iov, len, nonblock),
         Open::Proc => {

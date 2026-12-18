@@ -1342,10 +1342,7 @@ pub fn on_close(fd: i32) {
     }
     match get(fd) {
         None => return,
-        Some(Kind::Knob(k)) if matches!(&*k, super::knob::Knob::Control(_)) => {
-            super::procfs::recycle_control(fd)
-        }
-        Some(Kind::Cgroup(_)) => super::procfs::recycle_control(fd),
+        Some(Kind::Knob(k)) if matches!(&*k, super::knob::Knob::Control(_)) => {}
         Some(Kind::Content | Kind::Knob(_)) => super::procfs::recycle(fd),
         Some(_) => {}
     }

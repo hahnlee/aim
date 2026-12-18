@@ -141,11 +141,13 @@ a scratch file. A stale reference cannot serve as a directory fd.
 Independent [control timestamps](https://github.com/hahnlee/aim/issues/3304)
 are unsupported.
 
-Plain write-only kernel controls reuse up to eight empty, unshared,
-unmapped descriptors per process. Each open resets the offset and sets
-the new owner tag and close-on-exec flag. Fork preparation drains the
-pool. One instrumented fresh/restart pair logged 431/488 control file
-creation attempts versus 490/716 before reuse. Counts vary with workload.
+Read and write opens use an immediately unlinked POSIX shared memory
+object per open description. It carries the control path, access flags
+and offset across dup, fork, exec and descriptor passing. Independent
+opens have separate positions. Guest mappings cannot access this page.
+The control value and permissions still belong to the directory.
+The runtime supplies file readiness because Darwin cannot poll a shared
+memory descriptor directly.
 
 Directory checks reuse the current walk's kernfs stat and omit sysfs
 listings. Opening a proc file canonicalizes its name once. Kernel file

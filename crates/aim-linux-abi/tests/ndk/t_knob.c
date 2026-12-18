@@ -5,6 +5,9 @@
 #include <sys/epoll.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/statfs.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -49,6 +52,71 @@ static void publication_limit(void) {
   CHECK(read(slot, &byte, 1) == 1);
   CHECK(close(slot) == 0);
   CHECK(close(fd) == 0);
+}
+
+static const char* program;
+
+static void shared_control(void) {
+  const char* path = "/proc/sys/kernel/panic_on_oops";
+  int fd = open(path, O_RDWR | O_CLOEXEC);
+  int other = open(path, O_RDONLY);
+  CHECK(fd >= 0 && other >= 0);
+  int alias = dup(fd);
+  CHECK(alias >= 0 && fcntl(alias, F_GETFD) == 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+  struct statfs stats;
+  CHECK(fstatfs(other, &stats) == 0);
+  CHECK((fcntl(other, F_GETFL) & O_ACCMODE) == O_RDONLY);
+  CHECK(write(other, "1", 1) == -1 && errno == EBADF);
+  CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENODEV);
+  struct pollfd pollfd = {fd, POLLIN | POLLOUT, 0};
+  CHECK(poll(&pollfd, 1, 0) == 1 && pollfd.revents == (POLLIN | POLLOUT));
+  CHECK(lseek(fd, 0, SEEK_SET) == 0);
+  FORK_OR_SKIP(child);
+  if (!child) {
+    if (fcntl(alias, F_SETFL, O_NONBLOCK) || lseek(alias, 3, SEEK_SET) != 3) _exit(1);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 3 && lseek(other, 0, SEEK_CUR) == 0);
+  CHECK((fcntl(fd, F_GETFL) & O_NONBLOCK) && !(fcntl(other, F_GETFL) & O_NONBLOCK));
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  int reopened = open(link, O_RDONLY);
+  CHECK(reopened >= 0 && lseek(reopened, 0, SEEK_CUR) == 0);
+  CHECK(write(reopened, "1", 1) == -1 && errno == EBADF);
+  close(reopened);
+  int pair[2];
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0);
+  char byte = 'x';
+  struct iovec io = { &byte, 1 };
+  char buf[CMSG_SPACE(sizeof(int))] = {0};
+  struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = buf, .msg_controllen = sizeof buf};
+  struct cmsghdr* c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  CHECK(sendmsg(pair[0], &msg, 0) == 1);
+  CHECK(recvmsg(pair[1], &msg, 0) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+  int received;
+  memcpy(&received, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof received);
+  CHECK(lseek(received, 1, SEEK_CUR) == 4 && lseek(fd, 0, SEEK_CUR) == 4);
+  close(received);
+  close(pair[0]);
+  close(pair[1]);
+  FORK_OR_SKIP(exec_child);
+  if (!exec_child) {
+    char number[32];
+    snprintf(number, sizeof number, "%d", alias);
+    execl(program, program, "control", number, (char*)NULL);
+    _exit(2);
+  }
+  CHECK(waitpid(exec_child, &status, 0) == exec_child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 5);
+  close(alias);
+  close(other);
+  close(fd);
 }
 
 static void ipv6_sysctl(void) {
@@ -178,8 +246,12 @@ static void tracefs_instances(void) {
   CHECK(open(stream, O_RDONLY) == -1 && errno == ENOENT);
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+  if (argc == 3 && !strcmp(argv[1], "control"))
+    return lseek(atoi(argv[2]), 1, SEEK_CUR) == 5 ? 0 : 3;
+  program = argv[0];
   RUN(publication_limit);
+  RUN(shared_control);
   RUN(tracefs_instances);
   RUN(ipv6_sysctl);
   RUN(selinux_transaction);

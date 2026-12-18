@@ -6,8 +6,8 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-[Kernel control O_PATH opens](boot-status/files.md#kernel-file-lookups)
-now pin the parent and carry the child identity without a scratch file.
+[Kernel control descriptors](boot-status/files.md#kernel-file-lookups)
+pin the parent for O_PATH and use shared memory for read/write opens.
 Fresh and repeat headless boots reached completion and verified odsign. With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.

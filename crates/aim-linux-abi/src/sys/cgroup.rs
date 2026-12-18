@@ -48,7 +48,7 @@ pub struct Open {
     file: File,
     name: String,
     opener: super::cred::Identity,
-    pos: Mutex<u64>,
+    io: Mutex<()>,
 }
 
 impl Open {
@@ -74,7 +74,7 @@ impl Open {
             file,
             name,
             opener,
-            pos: Mutex::new(0),
+            io: Mutex::new(()),
         })
     }
 }
@@ -510,46 +510,26 @@ fn scatter(iov: &[libc::iovec], bytes: &[u8]) -> Result<usize, i32> {
 }
 
 /// A read at `pos` (the file's position when None).
-pub fn read(open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
-    let bytes = match content(open) {
-        Ok(b) => b,
-        Err(e) => return -(e as i64),
-    };
-    let mut cur = open.pos.lock().unwrap();
-    let at = pos.unwrap_or(*cur).min(bytes.len() as u64) as usize;
-    let n = user_try!(scatter(iov, &bytes[at..]));
-    if pos.is_none() {
-        *cur = (at + n) as u64;
-    }
-    n as i64
+pub fn read(fd: i32, open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
+    let bytes = user_try!(content(open));
+    let _guard = open.io.lock().unwrap();
+    super::control::at_offset(fd, pos, |at| {
+        let at = at.min(bytes.len() as u64) as usize;
+        user_try!(scatter(iov, &bytes[at..])) as i64
+    })
 }
 
-/// A write at `pos` (the file's position when None): each one is a value
-/// of its own (`cgroup_file_write`).
-pub fn write(open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
+/// Each write is a value of its own (`cgroup_file_write`).
+pub fn write(fd: i32, open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
     let input = user_try!(gather(iov));
-    let mut cur = open.pos.lock().unwrap();
-    let offset = pos.unwrap_or(*cur);
-    let r = write_at(open, &input, offset);
-    if r > 0 && pos.is_none() {
-        *cur += r as u64;
-    }
-    r
+    let _guard = open.io.lock().unwrap();
+    super::control::at_offset(fd, pos, |offset| write_at(open, &input, offset))
 }
 
 /// `seq_lseek`: SEEK_SET and SEEK_CUR.
-pub fn lseek(open: &Open, offset: i64, whence: i32) -> i64 {
-    let mut cur = open.pos.lock().unwrap();
-    let new = match whence {
-        libc::SEEK_SET => offset,
-        libc::SEEK_CUR => *cur as i64 + offset,
-        _ => return -(EINVAL as i64),
-    };
-    if new < 0 {
-        return -(EINVAL as i64);
-    }
-    *cur = new as u64;
-    new
+pub fn lseek(fd: i32, open: &Open, offset: i64, whence: i32) -> i64 {
+    let _guard = open.io.lock().unwrap();
+    super::control::seek(fd, None, offset, whence)
 }
 
 /// Makes `fd`, a file `open` just opened at `host` in the hierarchy of
@@ -767,14 +747,12 @@ pub fn refresh_own() -> Result<(), Errno> {
     host::refresh(&host::policies(&root, &state, me())?)
 }
 
-/// Fork of an open control file: what it is, its opener's uid and
-/// position.
+/// Fork carries the opener's credentials. The inherited descriptor owns the offset.
 pub(super) fn save_open(w: &mut super::fork_state::Writer, open: &Open) {
     w.str(controller_name(open.controller));
     w.path(&open.root);
     w.path(&open.dir.join(&open.name));
     w.str(&open.opener.to_text());
-    w.u64(*open.pos.lock().unwrap());
 }
 
 pub(super) fn restore_open(r: &mut super::fork_state::Reader) -> Option<Arc<Open>> {
@@ -787,9 +765,7 @@ pub(super) fn restore_open(r: &mut super::fork_state::Reader) -> Option<Arc<Open
     let root = r.path();
     let host = r.path();
     let opener = super::cred::Identity::parse(&r.str()).ok()?;
-    let pos = r.u64();
     let open = Open::new(controller, root, &host, opener)?;
-    *open.pos.lock().unwrap() = pos;
     Some(Arc::new(open))
 }
 
