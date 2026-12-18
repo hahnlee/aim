@@ -54,8 +54,10 @@ or mask change, not after a read.
 A poll of an epoll fd, or a nested epoll, sees only the process's signals. Waits
 read the mask when they look, as a blocked read does whenever a signal is sent
 to the process. Fork and host exec give each process its own readiness under the
-same fds, and the mask is the open file's: an update in one process is the
-others'. Host checks only; no guest boot (2026-11-04).
+same fds. Each process maps the same anonymous POSIX shared memory object
+and reads or updates its atomic 64-bit mask without file I/O. The final
+mapping and descriptor release the object. The guest CLONE_FILES test
+checks mask updates across processes and independent pending signals.
 Poll, select and epoll ask a descriptor only for the events its Linux `_poll`
 reports (#2667): a timerfd is POLLIN alone, once expired, never writable as its
 socket is; an eventfd is POLLIN|POLLOUT without POLLRDNORM/POLLWRNORM, with

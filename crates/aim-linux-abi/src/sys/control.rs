@@ -213,7 +213,7 @@ pub(super) fn transaction(guest: &str, data: &[u8], flags: u64, owner: Option<Kn
 }
 
 fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> Result<i32, Errno> {
-    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, IntoRawFd};
     let size = data.map_or(0, |bytes| bytes.len());
     let mut writer = super::fork_state::Writer::default();
     if let Some(k) = owner {
@@ -225,24 +225,8 @@ fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> 
     if bytes.len() >= libc::PATH_MAX as usize {
         return Err(errno::from_darwin(libc::ENAMETOOLONG));
     }
-    let nonce = unsafe { libc::arc4random() as u64 | ((libc::arc4random() as u64) << 32) };
-    let name = CString::new(format!("/aimctl-{nonce:016x}")).unwrap();
-    let fd = unsafe {
-        libc::shm_open(
-            name.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        )
-    };
-    if fd < 0 {
-        return Err(errno::last());
-    }
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    if unsafe { libc::shm_unlink(name.as_ptr()) } < 0
-        || unsafe { libc::ftruncate(fd, len as i64) } < 0
-    {
-        return Err(errno::last());
-    }
+    let owned = super::shared_object::create(len)?;
+    let fd = owned.as_raw_fd();
     let map = Mapping::extent(fd, len)?;
     // SAFETY: newly created zeroed memory, not yet published.
     let h = unsafe { &mut *map.0 };

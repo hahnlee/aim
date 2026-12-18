@@ -113,6 +113,7 @@ mod ptrace;
 mod random;
 mod selinuxfs;
 mod shared_files;
+mod shared_object;
 mod sharedfile;
 mod sigframe;
 mod signal;
