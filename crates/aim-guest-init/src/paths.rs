@@ -557,6 +557,7 @@ impl Layout {
         // A SIGKILLed boot's watcher is still killing its processes, which
         // would otherwise run beside this boot's.
         aim_storage::process_namespace::wait_for_watcher(&self.identity_dir().join("by-pid"))?;
+        aim_storage::kernfs::retire(&self.runtime)?;
         let swept = self.runtime.with_file_name(format!(".{name}.swept"));
         fs::create_dir_all(&swept)?;
         let stamp = std::time::SystemTime::now()
@@ -699,6 +700,7 @@ impl Drop for Sweep {
 // Darwin checks the parent directory on unlink. A file can have another
 // name outside the retired tree, so never change its permissions.
 fn remove_runtime(path: &Path) -> io::Result<()> {
+    aim_storage::kernfs::retire(path)?;
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             allow_directory_removal(path)?;

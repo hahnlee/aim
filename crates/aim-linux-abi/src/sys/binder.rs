@@ -40,13 +40,59 @@ pub fn file_class(fd: i32) -> Result<u32, i32> {
 pub(super) fn create_path(
     fd: i32,
     flags: u32,
-    reference: Option<&aim_binder_host::path_file::CharacterReference>,
+    reference: Option<&aim_binder_host::path_file::PathReference>,
 ) -> Result<std::os::fd::OwnedFd, i32> {
     let client = CLIENT.lock().unwrap();
     client
         .as_ref()
         .ok_or(crate::errno::ENODEV)?
         .create_path(fd, flags, reference)
+}
+
+pub(super) fn memfd_open(
+    id: i32,
+    fd: Option<i32>,
+    data: Vec<u8>,
+) -> Result<Vec<std::os::fd::OwnedFd>, i32> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or(ENODEV)?
+        .memfd_open(id, fd, data)
+}
+pub(super) fn truncate_memfd(fd: i32, len: u64) -> Result<(), i32> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or(ENODEV)?
+        .truncate_memfd(fd, len)
+}
+
+pub(super) fn memfd_extent(
+    fd: i32,
+    offset: u64,
+) -> Result<(aim_binder_host::mach::Port, bool), i32> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or(ENODEV)?
+        .memfd_extent(fd, offset)
+}
+
+pub(super) fn memfd_entry(
+    fd: i32,
+    size: u64,
+    writable: bool,
+) -> Option<aim_binder_host::mach::Port> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()?
+        .memfd_entry(fd, size, writable)
+        .ok()
 }
 
 /// The files whose pages the daemon's process shares (`sharedfile`); none

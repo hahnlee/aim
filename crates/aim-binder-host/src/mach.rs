@@ -206,16 +206,43 @@ const VM_INHERIT_NONE: u32 = 2;
 /// Fresh shared memory of `len` bytes, mapped read-write here. Returns the
 /// memory entry (a send right) and the local address.
 pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
+    named_memory(len, 0, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE)
+}
+
+/// A fork-shared object for dual RW and RX mappings. The initial mapping
+/// is writable, with execute only in its maximum protection.
+pub fn new_executable_memory(len: u64, hint: u64) -> Result<u64, Kern> {
+    let (entry, addr) = named_memory(
+        len,
+        hint,
+        VM_PROT_READ | VM_PROT_WRITE | libc::PROT_EXEC,
+        VM_INHERIT_SHARE,
+    )?;
+    // The mapping now owns a reference to the object.
+    release_send(entry);
+    Ok(addr)
+}
+
+pub(crate) fn executable_entry(len: u64) -> Result<(Port, u64), Kern> {
+    named_memory(
+        len,
+        0,
+        VM_PROT_READ | VM_PROT_WRITE | libc::PROT_EXEC,
+        VM_INHERIT_NONE,
+    )
+}
+
+fn named_memory(len: u64, hint: u64, maximum: i32, inheritance: u32) -> Result<(Port, u64), Kern> {
     let mut size = len;
     let mut entry = NULL;
-    let mut addr = 0u64;
+    let mut addr = hint;
     // SAFETY: creating and mapping a named entry in our own task.
     unsafe {
         check(mach_make_memory_entry_64(
             task(),
             &mut size,
             0,
-            MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE,
+            MAP_MEM_NAMED_CREATE | maximum,
             &mut entry,
             NULL,
         ))?;
@@ -229,8 +256,8 @@ pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
             0,
             0,
             VM_PROT_READ | VM_PROT_WRITE,
-            VM_PROT_READ | VM_PROT_WRITE,
-            VM_INHERIT_NONE,
+            maximum,
+            inheritance,
         )) {
             release_send(entry);
             return Err(kr);
@@ -242,6 +269,10 @@ pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
 /// A read-only memory entry of `[addr, addr+len)`, which this task maps
 /// shared: the same pages, for other tasks to map.
 pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
+    share_pages(addr, len, VM_PROT_READ)
+}
+
+pub(crate) fn share_pages(addr: u64, len: u64, prot: i32) -> Result<Port, Kern> {
     let (mut size, mut entry) = (len, NULL);
     // SAFETY: making an entry of our own mapping.
     check(unsafe {
@@ -249,7 +280,7 @@ pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
             task(),
             &mut size,
             addr,
-            MAP_MEM_VM_SHARE | VM_PROT_READ,
+            MAP_MEM_VM_SHARE | prot,
             &mut entry,
             NULL,
         )
@@ -260,6 +291,14 @@ pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
 /// Map a memory entry read-only (current and maximum protection) over
 /// `[addr, addr+len)`, replacing what is there.
 pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
+    map_buffer(entry, addr, len, false)
+}
+pub(crate) fn map_buffer(entry: Port, addr: u64, len: u64, write: bool) -> Result<(), Kern> {
+    let prot = if write {
+        VM_PROT_READ | VM_PROT_WRITE
+    } else {
+        VM_PROT_READ
+    };
     let mut at = addr;
     // SAFETY: the caller owns the target range.
     check(unsafe {
@@ -272,8 +311,8 @@ pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
             entry,
             0,
             0,
-            VM_PROT_READ,
-            VM_PROT_READ,
+            prot,
+            prot,
             VM_INHERIT_NONE,
         )
     })
@@ -474,6 +513,15 @@ fn receive_options() -> i32 {
 }
 
 fn exchange(buf: &mut Buffer, port: Port, options: i32, size: u32) -> Result<(), Kern> {
+    exchange_timed(buf, port, options, size, 0)
+}
+fn exchange_timed(
+    buf: &mut Buffer,
+    port: Port,
+    options: i32,
+    size: u32,
+    timeout: u32,
+) -> Result<(), Kern> {
     // SAFETY: the buffer fits the optional outgoing message and any reply.
     check(unsafe {
         mach_msg(
@@ -482,7 +530,7 @@ fn exchange(buf: &mut Buffer, port: Port, options: i32, size: u32) -> Result<(),
             size,
             BUFFER as u32,
             port,
-            0,
+            timeout,
             NULL,
         )
     })
@@ -568,7 +616,7 @@ pub(crate) fn receive_thread<'a>(
     port: Port,
     answer: Option<(Port, &Msg)>,
 ) -> Result<ThreadMessage<'a>, Kern> {
-    receive_after_reply(buf, port, answer, RCV_MSG)?;
+    receive_after_reply(buf, port, answer, RCV_MSG, 0)?;
     Ok(decode_message(buf.bytes()))
 }
 
@@ -577,8 +625,15 @@ pub(crate) fn receive_control(
     buf: &mut Buffer,
     port: Port,
     answer: Option<(Port, &Msg)>,
+    timeout: u32,
 ) -> Result<Received, Kern> {
-    receive_after_reply(buf, port, answer, receive_options())?;
+    receive_after_reply(
+        buf,
+        port,
+        answer,
+        receive_options() | if timeout > 0 { 0x100 } else { 0 },
+        timeout,
+    )?;
     Ok(decode(buf))
 }
 
@@ -587,6 +642,7 @@ fn receive_after_reply(
     port: Port,
     mut answer: Option<(Port, &Msg)>,
     receive: i32,
+    timeout: u32,
 ) -> Result<(), Kern> {
     loop {
         let (options, size) = match answer {
@@ -596,7 +652,7 @@ fn receive_after_reply(
             ),
             None => (receive, 0),
         };
-        if let Err(kr) = exchange(buf, port, options, size) {
+        if let Err(kr) = exchange_timed(buf, port, options, size, timeout) {
             if kr & SEND_ERROR_MASK == SEND_ERROR
                 && let Some((to, _)) = answer.take()
             {
@@ -642,6 +698,103 @@ pub fn reply_bounded(buf: &mut Buffer, to: Port, msg: &Msg, timeout_ms: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Growing an object by appending an entry must preserve the first
+    /// entry's aliases. Removing a writer alone cannot revoke those aliases.
+    #[test]
+    fn adjacent_entries_keep_shared_offsets_and_separate_protections() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let len = 2 * page;
+        let rw = VM_PROT_READ | VM_PROT_WRITE;
+        let rx = VM_PROT_READ | libc::PROT_EXEC;
+        let (reservation, base) = new_shared_memory(4 * len).unwrap();
+        release_send(reservation);
+        let reader = base + 2 * len;
+        let mut alias = 0;
+        for i in 0..2 {
+            let (port, source) = named_memory(len, 0, rw | rx, VM_INHERIT_SHARE).unwrap();
+            for (mut at, prot) in [(base + i * len, rw), (reader + i * len, rx)] {
+                // SAFETY: both target ranges belong to this test's reservation.
+                check(unsafe {
+                    mach_vm_map(
+                        task(),
+                        &mut at,
+                        len,
+                        0,
+                        VM_FLAGS_FIXED_OVERWRITE,
+                        port,
+                        0,
+                        0,
+                        prot,
+                        prot,
+                        VM_INHERIT_SHARE,
+                    )
+                })
+                .unwrap();
+            }
+            if i == 0 {
+                // SAFETY: the second page is within the retained entry.
+                check(unsafe {
+                    mach_vm_map(
+                        task(),
+                        &mut alias,
+                        page,
+                        0,
+                        VM_FLAGS_ANYWHERE,
+                        port,
+                        page,
+                        0,
+                        VM_PROT_READ,
+                        VM_PROT_READ,
+                        VM_INHERIT_SHARE,
+                    )
+                })
+                .unwrap();
+            }
+            unmap(source, len);
+            release_send(port);
+            // SAFETY: the writable and executable views cover the same entry.
+            unsafe { ((base + i * len + page) as *mut u8).write_volatile(41 + i as u8) };
+        }
+        // SAFETY: the reader cannot exceed its RX maximum protection.
+        assert_eq!(
+            unsafe { libc::mprotect(reader as *mut _, page as usize, rw) },
+            -1
+        );
+        // SAFETY: the child only accesses inherited shared memory and calls
+        // _exit. It never runs the test harness or takes a userspace lock.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                ((base + page) as *mut u8).write_volatile(77);
+                ((base + len) as *mut u8).write_volatile(88);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        loop {
+            let result = unsafe { libc::waitpid(child, &mut status, 0) };
+            if result == child {
+                break;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+        }
+        assert_eq!(status, 0);
+        unmap(base, 2 * len);
+        // SAFETY: only the writers were removed. Both read views remain live.
+        unsafe {
+            assert_eq!((alias as *const u8).read_volatile(), 77);
+            assert_eq!(((reader + page) as *const u8).read_volatile(), 77);
+            assert_eq!(((reader + len) as *const u8).read_volatile(), 88);
+            assert_eq!(((reader + len + page) as *const u8).read_volatile(), 42);
+        }
+        unmap(reader, 2 * len);
+        unmap(alias, page);
+    }
 
     #[test]
     fn thread_messages_borrow_only_inline_bytes_and_control_keeps_the_sender() {

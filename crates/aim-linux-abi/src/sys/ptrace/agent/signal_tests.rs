@@ -228,7 +228,10 @@ fn scheduling_setup_survives_signal_storm() {
     }];
     for path in [root.clone(), state.clone()] {
         contended(&path, || {
-            assert_eq!(cgroup::write(&open, &iov, Some(0)), value.len() as i64)
+            assert_eq!(
+                cgroup::write(file.as_raw_fd(), &open, &iov, Some(0)),
+                value.len() as i64
+            )
         });
     }
 

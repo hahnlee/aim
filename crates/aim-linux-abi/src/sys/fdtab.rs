@@ -3,7 +3,7 @@
 //!
 //! Every guest fd is a real host fd, so dup, fork, close-on-exec and
 //! descriptor passing keep working. Some need Linux semantics on top: an
-//! eventfd is a datagram socketpair carrying counter records, a SEQPACKET
+//! eventfd uses a socketpair for readiness and a shared counter, a SEQPACKET
 //! socket is a framed stream socket, epoll and inotify are kqueues. Those
 //! fds are listed here and have their [`SLOW`] byte set, so the lean path in
 //! `trampoline.S` sends read, write, pread, pwrite and close on them to Rust.
@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use super::{epoll, evdev, event, inotify, knob, memfd, net, random, sync_file};
+use super::{epoll, evdev, event, inotify, memfd, net, random, sync_file};
 
 /// Guest fds below this have a byte in [`SLOW`]; the lean path sends larger
 /// fds to Rust.
@@ -40,19 +40,19 @@ pub enum Kind {
     Signal(Arc<super::signalfd::SignalFd>),
     Sock(Arc<net::Sock>),
     Epoll(Arc<epoll::Epoll>),
+    Memory(Arc<memfd::native::Open>),
     Memfd(memfd::Key),
     Inotify(Arc<inotify::Inotify>),
     /// A directory stream: host entries read once, or a synthesized
     /// `/proc`/`/sys` directory.
     Dir(Arc<Mutex<super::dir::DirStream>>),
-    /// A synthesized kernel file: an unlinked file holding its contents
-    /// (`procfs::content_fd`).
-    Content,
+    /// Synthetic file snapshot and optional transaction owner in a shared open description.
+    Snapshot(Arc<str>),
     /// An empty tracefs event stream, backed by a datagram receive queue.
     TracePipe(Arc<super::tracefs::Open>),
     ProcMem(super::proc_mem::Open),
-    /// A kernel file whose writes act (`knob`); also a content file.
-    Knob(Arc<knob::Knob>),
+    /// A stored kernfs control.
+    Control(Arc<std::path::PathBuf>),
     /// An open evdev device (`/dev/input/eventN`).
     Evdev(Arc<evdev::Evdev>),
     /// A fence (`sync_file`); its state is the host socket's.
@@ -93,7 +93,7 @@ impl Drop for PathProof {
 
 pub struct PathDescription {
     pub flags: u64,
-    pub reference: Option<aim_binder_host::path_file::CharacterReference>,
+    pub reference: Option<aim_binder_host::path_file::PathReference>,
     proof: Mutex<Option<Arc<PathProof>>>,
 }
 impl PathDescription {
@@ -108,8 +108,28 @@ impl PathDescription {
         resolved: &crate::vfs::Resolved,
         flags: u64,
     ) -> Result<i32, crate::errno::Errno> {
+        Self::open_node(
+            resolved.host.as_bytes(),
+            resolved.guest.clone(),
+            flags,
+            false,
+        )
+    }
+    pub(super) fn open_control(
+        host: &std::path::Path,
+        flags: u64,
+    ) -> Result<i32, crate::errno::Errno> {
+        use std::os::unix::ffi::OsStrExt;
+        let guest = crate::vfs::guest_path_of_host(host).ok_or(crate::errno::ENOENT)?;
+        Self::open_node(host.as_os_str().as_bytes(), guest, flags, true)
+    }
+    fn open_node(
+        bytes: &[u8],
+        guest: String,
+        flags: u64,
+        control: bool,
+    ) -> Result<i32, crate::errno::Errno> {
         use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-        let bytes = resolved.host.as_bytes();
         let split = bytes
             .iter()
             .rposition(|&byte| byte == b'/')
@@ -127,10 +147,11 @@ impl PathDescription {
             return Err(crate::errno::last());
         }
         let directory = unsafe { OwnedFd::from_raw_fd(raw) };
-        let reference = aim_binder_host::path_file::CharacterReference::capture(
+        let reference = aim_binder_host::path_file::PathReference::capture_node(
             directory.as_raw_fd(),
             &name,
-            resolved.guest.clone(),
+            guest,
+            control,
         )
         .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
         if flags & super::fs::O_CLOEXEC == 0 && unsafe { libc::fcntl(raw, libc::F_SETFD, 0) } < 0 {
@@ -149,9 +170,11 @@ impl PathDescription {
     }
 }
 
-pub(crate) fn character_reference(
-    fd: i32,
-) -> Option<aim_binder_host::path_file::CharacterReference> {
+pub(crate) fn character_reference(fd: i32) -> Option<aim_binder_host::path_file::PathReference> {
+    path_reference(fd).filter(|r| !r.is_control())
+}
+
+pub(crate) fn path_reference(fd: i32) -> Option<aim_binder_host::path_file::PathReference> {
     match get(fd) {
         Some(Kind::Path(path)) => path.reference.clone(),
         _ => None,
@@ -706,8 +729,8 @@ pub(crate) fn lifecycle() -> Lifecycle {
     Lifecycle { guard: Some(guard) }
 }
 fn retire(kind: Option<Kind>) {
-    if let Some(Kind::Memfd(k)) = &kind
-        && memfd::closed(*k)
+    if let Some(k) = kind.as_ref().and_then(memfd::kind_key)
+        && memfd::closed(k)
     {
         if RETIRED.with(|owners| owners.borrow().is_some()) {
             RECLAIM_MEMFDS.set(true);
@@ -1281,9 +1304,11 @@ pub fn withdraw_guest(fd: i32) -> Result<(), crate::errno::Errno> {
 }
 
 pub fn insert(fd: i32, kind: Kind) {
-    let key = match &kind {
-        Kind::Memfd(key) => Some(*key),
-        _ => None,
+    let key = memfd::kind_key(&kind);
+    let native = if let Kind::Memory(o) = &kind {
+        Some(o.clone())
+    } else {
+        None
     };
     let install = || {
         let mut table = TABLE.write();
@@ -1291,7 +1316,7 @@ pub fn insert(fd: i32, kind: Kind) {
         table.insert(fd, kind)
     };
     let previous = match key {
-        Some(key) => memfd::install(fd, key, install),
+        Some(key) => memfd::install(fd, key, native, install),
         None => install(),
     };
     set_slow(fd, true);
@@ -1317,14 +1342,14 @@ pub fn on_close(fd: i32) {
     if super::fuse_device::is_device(fd) {
         set_slow(fd, false);
     }
-    match get(fd) {
-        None => return,
-        Some(Kind::Knob(k)) if matches!(&*k, super::knob::Knob::Control(_)) => {}
-        Some(Kind::Content | Kind::Knob(_)) => super::procfs::recycle(fd),
-        Some(_) => {}
+    if get(fd).is_none() {
+        return;
     }
     set_slow(fd, true);
     let previous = TABLE.write().remove(&fd);
+    if let Some(Kind::Event(e)) = &previous {
+        e.release_alias(fd);
+    }
     retire(previous);
 }
 
@@ -1423,10 +1448,19 @@ fn refresh_visible_capability_snapshot(
             Err(crate::errno::EBADF) => continue,
             Err(error) => return Err(error),
         };
-        if classify(held.descriptor().as_raw_fd())? != aim_binder_host::proxy_file::CLASS {
-            continue;
-        }
-        held.kind = Some(Kind::ProxyFile);
+        let raw = held.descriptor().as_raw_fd();
+        let kind = match classify(raw)? {
+            aim_binder_host::proxy_file::CLASS => Kind::ProxyFile,
+            0 if super::binder::connected() && matches!(held.kind(), Some(Kind::Sock(_))) => {
+                match memfd::native::resolve(raw) {
+                    Ok(o) => Kind::Memory(o),
+                    Err(crate::errno::EBADF) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => continue,
+        };
+        held.kind = Some(kind.clone());
         held.socket_allowed = false;
         let _guard = lifecycle();
         if !visible(fd) {
@@ -1437,7 +1471,7 @@ fn refresh_visible_capability_snapshot(
         {
             continue;
         }
-        insert(fd, Kind::ProxyFile);
+        insert(fd, kind);
         publish_guest(fd)?;
     }
     Ok(())
@@ -1498,6 +1532,14 @@ pub(super) fn adopt_untyped(fd: i32) {
     }
     super::proc_mem::adopt(fd);
     if super::proc_mem::is_mem(fd) {
+        return;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0
+        && st.st_mode & libc::S_IFMT == libc::S_IFSOCK
+        && let Ok(o) = memfd::native::resolve(fd)
+    {
+        insert(fd, Kind::Memory(o));
         return;
     }
     net::adopt(fd);
@@ -1562,6 +1604,7 @@ pub fn open_fds() -> Vec<i32> {
 pub fn anon_name(fd: i32) -> Option<String> {
     Some(
         match get(fd)? {
+            Kind::Memory(o) => return Some(format!("/memfd:{} (deleted)", o.name())),
             Kind::Regular(_) | Kind::Pty(_) => return None,
             Kind::Event(_) => "anon_inode:[eventfd]",
             Kind::Timer(_) => "anon_inode:[timerfd]",
@@ -1575,10 +1618,10 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::Dir(_)
             | Kind::Memfd(_)
             | Kind::Path(_)
-            | Kind::Content
+            | Kind::Snapshot(_)
             | Kind::TracePipe(_)
             | Kind::ProcMem(_)
-            | Kind::Knob(_)
+            | Kind::Control(_)
             | Kind::Random
             | Kind::Ashmem
             | Kind::Bpf
@@ -1759,7 +1802,7 @@ pub(crate) fn restore_regular_exec(text: &str) -> Result<(), crate::errno::Errno
                 return Err(crate::errno::EINVAL);
             }
             let reference = (bytes.len() > 8)
-                .then(|| aim_binder_host::path_file::CharacterReference::decode(&bytes[8..]))
+                .then(|| aim_binder_host::path_file::PathReference::decode(&bytes[8..]))
                 .transpose()
                 .map_err(|error| {
                     crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
@@ -2138,8 +2181,8 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
 
 /// Fork: every fd's kind, with fds that share an object (dup'ed ones)
 /// sharing it again in the child, and the layer's hidden fds. The fds
-/// themselves are inherited. Knobs retain their typed owners. Content,
-/// evdev and binder fds stay plain fds: a content file is the parent's to reuse,
+/// themselves are inherited. Knobs retain their typed owners.
+/// Evdev and binder fds stay plain fds because
 /// an input device is opened again, and a binder file is the parent's
 /// process of the driver.
 pub(super) fn fork_save_slots(w: &mut super::fork_state::Writer, slots: &[i32]) {
@@ -2170,8 +2213,10 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Kmsg(a) => Arc::as_ptr(a) as *const (),
             Kind::Cgroup(a) => Arc::as_ptr(a) as *const (),
             Kind::PidFd(a) => Arc::as_ptr(a) as *const (),
-            Kind::Knob(a) => Arc::as_ptr(a) as *const (),
+            Kind::Snapshot(a) => Arc::as_ptr(a) as *const (),
+            Kind::Control(a) => Arc::as_ptr(a) as *const (),
             Kind::TracePipe(a) => Arc::as_ptr(a) as *const (),
+            Kind::Memory(o) => Arc::as_ptr(o).cast(),
             Kind::Memfd(_)
             | Kind::SyncFile
             | Kind::Random
@@ -2180,7 +2225,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             | Kind::ProxyFile
             | Kind::ProcMem(_)
             | Kind::Path(_) => std::ptr::null(),
-            Kind::Content | Kind::Evdev(_) | Kind::Binder(_) => continue,
+            Kind::Evdev(_) | Kind::Binder(_) => continue,
         };
         let (i, new) = match objects.iter().position(|&o| !p.is_null() && o == p) {
             Some(i) => (i, false),
@@ -2257,6 +2302,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(5);
                 super::dir::save(&d.lock().unwrap(), w);
             }
+            Kind::Memory(_) => w.u32(28),
             Kind::Memfd(k) => {
                 w.u32(6);
                 w.u64(k.0);
@@ -2283,9 +2329,9 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(14);
                 w.bool(matches!(**open, super::kmsg::Open::Proc));
             }
-            Kind::Knob(owner) => {
+            Kind::Control(owner) => {
                 w.u32(17);
-                knob::save(owner, w);
+                w.path(owner);
             }
             Kind::Cgroup(open) => {
                 w.u32(15);
@@ -2295,7 +2341,11 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(21);
                 pidfd.save(w);
             }
-            Kind::Content | Kind::Evdev(_) | Kind::Binder(_) => unreachable!(),
+            Kind::Snapshot(name) => {
+                w.u32(23);
+                w.str(name);
+            }
+            Kind::Evdev(_) | Kind::Binder(_) => unreachable!(),
         }
     });
 }
@@ -2310,7 +2360,10 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
             return (fd, objects.get(i).cloned());
         }
         let k = match r.u32() {
-            0 => Kind::Event(event::load_event(r)),
+            0 => match event::load_event(r) {
+                Some(e) => Kind::Event(e),
+                None => return (fd, None),
+            },
             1 => Kind::Timer(event::load_timer(r)),
             2 => Kind::Sock(net::load_sock(r)),
             3 => Kind::Epoll(epoll::load(r)),
@@ -2348,6 +2401,7 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                     return (fd, None);
                 }
             },
+            23 => Kind::Snapshot(r.str().into()),
             21 => Kind::PidFd(super::wait::PidFd::load(r)),
             14 => Kind::Kmsg(Arc::new(super::kmsg::Open::restore(r.bool()))),
             // A group removed since keeps its open files as plain ones.
@@ -2355,18 +2409,15 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                 Some(open) => Kind::Cgroup(open),
                 None => return (fd, None),
             },
-            17 => match knob::load(r) {
-                Some(owner) => Kind::Knob(owner),
-                None => return (fd, None),
-            },
+            17 => Kind::Control(Arc::new(r.path())),
             10 => {
                 let flags = r.u64();
                 let reference =
-                    r.opt(|r| aim_binder_host::path_file::CharacterReference::decode(&r.bytes()));
+                    r.opt(|r| aim_binder_host::path_file::PathReference::decode(&r.bytes()));
                 let reference = match reference.transpose() {
                     Ok(reference) => reference,
                     Err(error) => {
-                        eprintln!("character path fork restore: {error}");
+                        eprintln!("path reference fork restore: {error}");
                         r.invalidate();
                         return (fd, None);
                     }
@@ -2408,6 +2459,13 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                     }
                 }
             }
+            28 => match memfd::native::resolve(fd) {
+                Ok(o) => Kind::Memory(o),
+                Err(e) => {
+                    r.fail_descriptor("memfd", fd, e);
+                    return (fd, None);
+                }
+            },
             _ => Kind::Memfd((r.u64(), r.u64())),
         };
         objects.push(k.clone());

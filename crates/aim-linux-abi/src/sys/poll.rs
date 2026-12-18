@@ -489,7 +489,83 @@ impl Drop for WaitMask {
     }
 }
 
-fn host_poll(fds: &mut [libc::pollfd], ms: i32, mask: &WaitMask) -> i64 {
+pub(super) fn poll_events(
+    fds: &mut [libc::pollfd],
+    ms: i32,
+    writer: impl Fn(usize, i32) -> Option<i32>,
+) -> i32 {
+    let mut split = Vec::new();
+    let mut host = Vec::new();
+    for (i, p) in fds.iter().enumerate() {
+        let writes = p.events & (POLLOUT | POLLWRNORM);
+        if writes != 0
+            && let Some(fd) = writer(i, p.fd)
+        {
+            if host.is_empty() {
+                host.extend_from_slice(fds);
+            }
+            host[i].events &= !writes;
+            split.push(i);
+            host.push(libc::pollfd {
+                fd,
+                events: writes,
+                revents: 0,
+            });
+        }
+    }
+    if split.is_empty() {
+        return unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, ms) };
+    }
+    let n = unsafe { libc::poll(host.as_mut_ptr(), host.len() as u32, ms) };
+    if n <= 0 {
+        for p in fds {
+            p.revents = 0;
+        }
+        return n;
+    }
+    for (p, h) in fds.iter_mut().zip(&host) {
+        p.revents = h.revents;
+    }
+    for (i, w) in split.into_iter().zip(&host[fds.len()..]) {
+        fds[i].revents |= w.revents;
+    }
+    fds.iter().filter(|p| p.revents != 0).count() as i32
+}
+
+fn host_poll(
+    fds: &mut [libc::pollfd],
+    ms: i32,
+    mask: &WaitMask,
+    pins: &[Option<super::fdtab::Pinned>],
+) -> i64 {
+    // Darwin cannot poll a POSIX shared memory descriptor. These controls
+    // have ordinary file readiness, including for a zero-event wait.
+    let mut controls = Vec::new();
+    for (i, (p, pin)) in fds.iter_mut().zip(pins).enumerate() {
+        if p.events & POLLIN != 0
+            && let Some(super::fdtab::Kind::Event(e)) = pin.as_ref().and_then(|p| p.kind())
+        {
+            e.observe(p.fd);
+        }
+
+        if matches!(
+            pin.as_ref().and_then(|p| p.kind()),
+            Some(super::fdtab::Kind::Memory(_) | super::fdtab::Kind::ProcMem(_))
+        ) || super::control::shared(pin.as_ref().and_then(|p| p.kind()))
+        {
+            controls.push((
+                i,
+                p.fd,
+                p.events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM),
+            ));
+            p.fd = -1;
+        }
+    }
+    let ready = controls
+        .iter()
+        .filter(|(_, _, events)| *events != 0)
+        .count() as i64;
+    let ms = if ready > 0 { 0 } else { ms };
     let pending = ms != 0 && mask.pending();
     // SAFETY: a pollfd array we own.
     let fuse_ready = fds.iter().any(|descriptor| {
@@ -497,18 +573,27 @@ fn host_poll(fds: &mut [libc::pollfd], ms: i32, mask: &WaitMask) -> i64 {
             events.is_ok_and(|events| events & (descriptor.events | POLLERR | POLLHUP) != 0)
         })
     });
-    let n = unsafe {
-        libc::poll(
-            fds.as_mut_ptr(),
-            fds.len() as u32,
-            if fuse_ready || pending { 0 } else { ms },
-        )
-    };
+    let n = poll_events(
+        fds,
+        if fuse_ready || pending { 0 } else { ms },
+        |i, _| match pins.get(i).and_then(Option::as_ref).and_then(|p| p.kind()) {
+            Some(super::fdtab::Kind::Event(e)) => Some(e.writer()),
+            _ => None,
+        },
+    );
     let err = errno::last();
+    for (i, fd, events) in controls {
+        fds[i].fd = fd;
+        fds[i].revents = events;
+    }
     if n == 0 && pending && !fuse_ready {
         return -(crate::errno::EINTR as i64);
     }
-    if n < 0 { -(err as i64) } else { n as i64 }
+    if n < 0 {
+        -(err as i64)
+    } else {
+        n as i64 + ready
+    }
 }
 #[cfg(test)]
 thread_local! {pub(super) static BEFORE_WAIT:std::cell::RefCell<Option<Box<dyn FnOnce()>>>=const{std::cell::RefCell::new(None)};}
@@ -705,7 +790,7 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         } else {
             None
         };
-        let n = host_poll(&mut host, timeout, &mask);
+        let n = host_poll(&mut host, timeout, &mask, &pins);
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -894,7 +979,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         } else {
             None
         };
-        let n = host_poll(&mut host, timeout, &mask);
+        let n = host_poll(&mut host, timeout, &mask, &pins);
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {

@@ -1707,17 +1707,11 @@ pub(super) fn wake_readers() {
 /// unless `nonblock`. The wait does not make the mask routable here, as
 /// another process may change it meanwhile: any signal sent to the process
 /// wakes it to read the mask again (`signalfd_dequeue`).
-pub(super) fn read_signal(
-    mask: impl Fn() -> Result<u64, crate::errno::Errno>,
-    nonblock: bool,
-) -> Result<Siginfo, i64> {
+pub(super) fn read_signal(mask: impl Fn() -> u64, nonblock: bool) -> Result<Siginfo, i64> {
     let th = current();
     th.sig.reading.store(true, SeqCst);
     let result = loop {
-        let set = match mask() {
-            Ok(set) => set,
-            Err(error) => break Err(-(error as i64)),
-        };
+        let set = mask();
         if let Some(info) = dequeue(th, set) {
             break Ok(info);
         }

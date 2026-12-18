@@ -271,7 +271,6 @@ pub struct Client {
 }
 
 impl Client {
-    #[cfg(test)]
     pub(crate) fn from_service_port(service: Port) -> Self {
         Self {
             service,
@@ -442,7 +441,7 @@ impl Client {
         &self,
         fd: i32,
         flags: u32,
-        reference: Option<&crate::path_file::CharacterReference>,
+        reference: Option<&crate::path_file::PathReference>,
     ) -> Result<std::os::fd::OwnedFd, Errno> {
         use std::os::fd::FromRawFd;
         let port = mach::fd_to_port(fd).ok_or(errno::EBADF)?;
@@ -520,6 +519,114 @@ impl Client {
         let result = with_thread(|t| call(t, self.service, &msg));
         mach::release_send(port);
         status(&result??)?.u32()
+    }
+
+    pub fn memfd_open(
+        &self,
+        id: i32,
+        fd: Option<i32>,
+        data: Vec<u8>,
+    ) -> Result<Vec<std::os::fd::OwnedFd>, Errno> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let file = fd
+            .map(|fd| {
+                mach::fd_to_port(fd)
+                    .map(crate::regular_scm::FilePort::new)
+                    .ok_or(errno::EBADF)
+            })
+            .transpose()?;
+        let msg = Msg {
+            id,
+            ports: file
+                .iter()
+                .map(|f| (f.as_port(), mach::COPY_SEND))
+                .collect(),
+            data,
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let rights: Vec<_> = reply
+            .ports
+            .iter()
+            .copied()
+            .map(crate::regular_scm::FilePort::new)
+            .collect();
+        status(&reply)?;
+        if reply.data.len() != 4 || rights.len() != if id == wire::MEMFD_RESOLVE { 2 } else { 3 } {
+            return Err(wire::EPROTO);
+        }
+        rights
+            .iter()
+            .map(|p| {
+                mach::port_to_fd(p.as_port())
+                    .map(|raw| unsafe { OwnedFd::from_raw_fd(raw) })
+                    .ok_or(errno::EBADF)
+            })
+            .collect()
+    }
+
+    pub fn truncate_memfd(&self, fd: i32, len: u64) -> Result<(), Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: wire::MEMFD_TRUNCATE,
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: len.to_le_bytes().to_vec(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        for &port in &reply.ports {
+            mach::release_send(port);
+        }
+        status(&reply)?;
+        if reply.data.len() != 4 || !reply.ports.is_empty() {
+            return Err(wire::EPROTO);
+        }
+        Ok(())
+    }
+
+    /// Request a shared executable extent. A fileport authenticates the
+    /// description independently for every request, including cache hits.
+    pub fn memfd_extent(&self, fd: i32, offset: u64) -> Result<(mach::Port, bool), Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: wire::MEMFD_EXTENT,
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: offset.to_le_bytes().to_vec(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let result = status(&reply);
+        if result.is_err() || reply.data.len() != 5 || reply.ports.len() != 1 || reply.data[4] > 1 {
+            for &port in &reply.ports {
+                mach::release_send(port);
+            }
+            return Err(result.err().unwrap_or(wire::EPROTO));
+        }
+        Ok((reply.ports[0], reply.data[4] == 1))
+    }
+
+    /// Returns a shared memfd entry. The caller owns the send right.
+    pub fn memfd_entry(&self, fd: i32, size: u64, writable: bool) -> Result<mach::Port, Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: if writable {
+                wire::MEMFD_WRITER
+            } else {
+                wire::MEMFD_READER
+            },
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: Vec::new(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let result = status(&reply);
+        if result.is_err()
+            || reply.data.len() != 12
+            || reply.data[4..] != size.to_le_bytes()
+            || reply.ports.len() != 1
+        {
+            for port in &reply.ports {
+                mach::release_send(*port);
+            }
+            return Err(result.err().unwrap_or(wire::EPROTO));
+        }
+        Ok(reply.ports[0])
     }
 
     pub fn connect(name: &str) -> Option<Self> {

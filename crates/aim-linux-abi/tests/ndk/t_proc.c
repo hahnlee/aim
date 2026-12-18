@@ -2,6 +2,8 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/uio.h>
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
@@ -35,6 +37,45 @@ static ssize_t slurp(const char* path, char* buf, size_t cap) {
 }
 
 static char big[1 << 20];
+
+static void shared_snapshot(void) {
+  int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  CHECK(fd >= 0);
+  struct stat st;
+  CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 8);
+  CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+  CHECK(write(fd, "x", 1) == -1 && errno == EBADF);
+  CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENODEV);
+  struct pollfd p = {fd, POLLIN, 0};
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+  char expected[8], actual[8];
+  CHECK(pread(fd, expected, sizeof expected, 0) == sizeof expected);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+  int alias = dup(fd);
+  CHECK(alias >= 0);
+  struct iovec iov[] = {{actual, 2}, {actual + 2, 2}};
+  CHECK(readv(alias, iov, 2) == 4);
+  CHECK(read(fd, actual + 4, 4) == 4 && !memcmp(actual, expected, sizeof actual));
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  int other = open(link, O_RDONLY);
+  CHECK(other >= 0 && lseek(other, 0, SEEK_CUR) == 0);
+  close(other);
+  FORK_OR_SKIP(child);
+  if (child == 0) {
+    char number[32];
+    snprintf(number, sizeof number, "%d", alias);
+    execl(self_path, self_path, "snapshot", number, (char*)NULL);
+    _exit(2);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 9);
+  CHECK(lseek(fd, -1, SEEK_END) == st.st_size - 1 && read(alias, actual, 8) == 1);
+  CHECK(read(fd, actual, 8) == 0);
+  close(alias);
+  close(fd);
+}
 
 static void maps_and_main_stack(void) {
   CHECK(slurp("/proc/self/maps", big, sizeof big) > 0);
@@ -480,9 +521,10 @@ static void threads_and_names(void) {
   // A value written for a thread (task profiles' timer slack) is kept, and
   // the thread stays out of /proc's list of processes.
   snprintf(path, sizeof path, "/proc/%d/timerslack_ns", worker_tid);
-  int slack = open(path, O_WRONLY | O_CLOEXEC);
+  int slack = open(path, O_RDWR | O_CLOEXEC);
   CHECK(slack >= 0 && write(slack, "72500", 5) == 5);
   CHECK(write(slack, "-1", 2) == -1 && errno == EINVAL);
+  CHECK(read(slack, big, sizeof big) == 6 && !memcmp(big, "72500\n", 6));
   CHECK(slurp(path, big, sizeof big) > 0 && !strcmp(big, "72500\n"));
   CHECK(prctl(PR_GET_TIMERSLACK) == 61234);
   CHECK(prctl(PR_SET_TIMERSLACK, 0UL) == 0);
@@ -567,9 +609,12 @@ static void selinuxfs_and_tracing(void) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 3 && !strcmp(argv[1], "snapshot"))
+    return lseek(atoi(argv[2]), 1, SEEK_CUR) == 9 ? 0 : 1;
   args = argv;
   nargs = argc;
   snprintf(self_path, sizeof self_path, "%s", argv[0]);
+  RUN(shared_snapshot);
   RUN(maps_and_main_stack);
   RUN(status_stat_cmdline);
   RUN(smaps);

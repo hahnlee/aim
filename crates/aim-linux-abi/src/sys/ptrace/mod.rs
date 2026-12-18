@@ -330,6 +330,14 @@ pub(super) fn pidfd(
     call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
 }
 
+pub(super) fn memfd_revalidate(pid: i32, k: super::memfd::Key) -> Result<(), i32> {
+    let req = request(agent::MEMFD_REVALIDATE, |w| {
+        w.u64(k.0);
+        w.u64(k.1);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
 pub(super) fn file_change(pid: i32, change: [i32; 3]) -> Result<(), crate::errno::Errno> {
     let req = request(agent::FILE_CHANGE, |w| {
         for v in change {

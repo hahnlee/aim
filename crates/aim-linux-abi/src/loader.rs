@@ -630,7 +630,8 @@ pub(crate) fn interpreter_errno(host: &CStr) -> Result<Option<String>, crate::er
         .e_phoff
         .checked_add(parsed.e_phnum as u64 * 56)
         .ok_or(crate::errno::ENOEXEC)?;
-    if end > source.len()? {
+    let size = source.len()?;
+    if end > size {
         return Err(crate::errno::ENOEXEC);
     }
     let phdrs = read_phdrs(&source, &parsed)?;
@@ -638,7 +639,6 @@ pub(crate) fn interpreter_errno(host: &CStr) -> Result<Option<String>, crate::er
     let Some(interp) = phdrs.iter().find(|p| p.p_type == PT_INTERP) else {
         return Ok(None);
     };
-    let size = source.len()?;
     if interp
         .p_offset
         .checked_add(interp.p_filesz)

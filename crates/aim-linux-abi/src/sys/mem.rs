@@ -94,6 +94,10 @@ fn trace_stats(what: &str, addr: u64, len: u64, stats: &patch::PatchStats) {
 
 /// Fill `[b, b+len)` from `fd` at `off`.
 fn populate(b: u64, len: u64, fd: i32, off: u64) -> Result<(), i64> {
+    if super::memfd::native::get(fd).is_some() {
+        let n = super::memfd::rw(fd, b, len as usize, Some(off as i64), false).ok_or(-5i64)?;
+        return if n < 0 { Err(n) } else { Ok(()) };
+    }
     use std::os::fd::BorrowedFd;
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     let description =
@@ -274,10 +278,26 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
     if matches!(held.kind(), Some(super::fdtab::Kind::Path(_))) {
         return -(crate::errno::EBADF as i64);
     }
-    if matches!(held.kind(), Some(super::fdtab::Kind::ProcMem(_))) {
+    let status = matches!(held.kind(),Some(super::fdtab::Kind::Snapshot(name)) if name.as_ref() == super::selinuxfs::STATUS);
+    if !status && super::control::shared(held.kind())
+        || matches!(held.kind(), Some(super::fdtab::Kind::ProcMem(_)))
+    {
         return -(crate::errno::ENODEV as i64);
     }
     let object = match held.kind() {
+        _ if status => {
+            if a[5] != 0
+                || a[1] == 0
+                || a[1] > PAGE
+                || !matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE)
+            {
+                return -(EINVAL as i64);
+            }
+            if a[2] & !PROT_READ != 0 {
+                return -(errno::EACCES as i64);
+            }
+            Some(vec![(PAGE, PAGE)])
+        }
         Some(super::fdtab::Kind::Bpf) if a[1] == 0 || a[5] & (PAGE - 1) != 0 => {
             return -(EINVAL as i64);
         }
@@ -321,7 +341,7 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
     let _mapping = super::memfd::mapping_change();
     a[4] = held.descriptor().as_raw_fd() as u64;
     let result = match (object, regular) {
-        (Some(pieces), _) => mmap_object(a, &pieces),
+        (Some(pieces), _) => mmap_object(a, &pieces, status),
         (None, Some(description)) => mmap_regular(a, held, description),
         (None, None) => mmap_owned(a),
     };
@@ -352,7 +372,7 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
 /// mmap of a bpf object (`a[4]`, its host fd): its `pieces`, one after the
 /// other, over a reservation of the whole range. As `bpf_map_mmap` clears
 /// VM_MAYWRITE, a mapping made without write never gains it.
-fn mmap_object(a: [u64; 6], pieces: &[(u64, u64)]) -> i64 {
+fn mmap_object(a: [u64; 6], pieces: &[(u64, u64)], status: bool) -> i64 {
     let len = page_up(a[1]);
     let base = match pieces {
         [(offset, _)] => mmap_owned([a[0], a[1], a[2], a[3], a[4], *offset]),
@@ -387,7 +407,11 @@ fn mmap_object(a: [u64; 6], pieces: &[(u64, u64)]) -> i64 {
         }
     }
     if a[2] & PROT_WRITE == 0 {
-        let most = (libc::PROT_READ | libc::PROT_EXEC) as i32;
+        let most = if status {
+            libc::PROT_READ
+        } else {
+            libc::PROT_READ | libc::PROT_EXEC
+        };
         // SAFETY: the maximum protection of the mapping made above.
         if unsafe { mach_vm_protect(task(), base as u64, len, 1, most) } != 0 {
             window::unmap(base as u64, len);
@@ -525,7 +549,6 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     // The pinned backing file is the same for both device checks and
     // the private mapping decision. Query it once per mmap.
     let file = if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
-        super::procfs::on_mmap(fd);
         let st = match super::attrs::host_stat(super::attrs::Host::Fd(fd)) {
             Ok(st) => st,
             Err(error) => return -(error as i64),
@@ -915,6 +938,9 @@ pub fn mprotect(a: [u64; 6]) -> i64 {
     }
     let result = mprotect_owned(a);
     if result == 0 {
+        if let Err(e) = super::memfd::eof::changed_protection(addr, addr + len, host_prot(a[2])) {
+            return -(e as i64);
+        }
         vm_account::with(|s| s.protect(addr, addr + len, writable));
     }
     result

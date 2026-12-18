@@ -201,7 +201,7 @@ first boot for every owner but PMS):
 | EntropyMixer | `system/entropy.dat` | the random seed |
 | keystore2 | `misc/keystore/` | keys and per-user super keys |
 | LockSettings, gatekeeper, recoverable keystore | `system_de/0/spblob/`, `system/locksettings.db`, `system/recoverablekeystore.db` | the user's synthetic password and its keys |
-| odsign | `misc/odsign/` | its signing key's certificate |
+| odsign | `misc/odsign/` and ART's `cache-info.xml` | the signing key is per-device. Without its signed manifest, odsign removed the staged metadata and odrefresh regenerated it on restart. |
 | bootstat | `misc/bootstat/` | the factory reset time is the device's first boot |
 | AccountManager, usage stats, app ops, jobs, notifications, dropbox, logs | their files | per-device history |
 | Apps | their data directories | GMS and GSF create device identifiers there |

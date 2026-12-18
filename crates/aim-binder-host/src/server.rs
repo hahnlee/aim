@@ -108,7 +108,7 @@ fn create_path_fileport(
     let fd = mach::port_to_fd(port).ok_or(errno::EBADF)?;
     let backing = unsafe { OwnedFd::from_raw_fd(fd) };
     let reference = (!reference.is_empty())
-        .then(|| crate::path_file::CharacterReference::decode(reference))
+        .then(|| crate::path_file::PathReference::decode(reference))
         .transpose()
         .map_err(path_creation_errno)?;
     let capability = crate::path_file::create_reference(backing, flags, reference)
@@ -117,6 +117,142 @@ fn create_path_fileport(
     let mut out = Writer::default();
     out.u32(crate::path_file::CLASS);
     Ok((vec![(port, mach::MOVE_SEND)], out.0))
+}
+
+/// Populate a private Mach object before distributing its read-only right.
+/// The file remains the recovery source when the bounded cache evicts it.
+fn sealed_entry(fd: i32, len: u64) -> Result<Port, Errno> {
+    let (writer, base) = mach::new_shared_memory(len).map_err(|_| errno::ENOMEM)?;
+    mach::release_send(writer);
+    let result = (|| {
+        let mut offset = 0;
+        while offset < len {
+            // SAFETY: only the broker can access this fresh allocation.
+            let count = unsafe {
+                libc::pread(
+                    fd,
+                    (base + offset) as *mut _,
+                    (len - offset) as usize,
+                    offset as i64,
+                )
+            };
+            if count < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            if count <= 0 {
+                return Err(5);
+            }
+            offset += count as u64;
+        }
+        mach::share_read_only(base, len).map_err(|_| errno::ENOMEM)
+    })();
+    mach::unmap(base, len);
+    result
+}
+
+/// The service thread owns these rights. Eviction leaves existing guest
+/// mappings alive. A fileport proves access on every lookup, even a hit.
+fn memfd_entry(
+    req: &Received,
+    entries: &mut std::collections::VecDeque<([u8; 36], u64, bool, crate::regular_scm::FilePort)>,
+) -> Result<ControlReply, Errno> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    if req.ports.len() != 1 || !req.data.is_empty() {
+        return Err(wire::EPROTO);
+    }
+    let raw = mach::port_to_fd(req.ports[0]).ok_or(errno::EBADF)?;
+    // SAFETY: fileport_makefd returns a new descriptor.
+    let _fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_WRONLY {
+        return Err(errno::EBADF);
+    }
+    let writable = req.id == wire::MEMFD_WRITER;
+    if writable && flags & libc::O_ACCMODE != libc::O_RDWR {
+        return Err(errno::EBADF);
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw, &mut st) } != 0
+        || st.st_size <= 0
+        || st.st_size % 16384 != 0
+        || st.st_flags & (libc::UF_NODUMP | libc::UF_HIDDEN | libc::UF_OPAQUE)
+            != libc::UF_NODUMP | libc::UF_HIDDEN
+    {
+        return Err(errno::EINVAL);
+    }
+    let identity = crate::regular_file::identity_from_stat(&st).map_err(|_| errno::EINVAL)?;
+    let len = st.st_size as u64;
+    let sealed = |attr: &std::ffi::CStr| -> Result<bool, Errno> {
+        // SAFETY: query the attribute length on the retained description.
+        match unsafe { libc::fgetxattr(raw, attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } {
+            1 => Ok(true),
+            -1 if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR) => {
+                Ok(false)
+            }
+            _ => Err(errno::EINVAL),
+        }
+    };
+    // A later WRITE or FUTURE_WRITE seal must revoke new grants even
+    // when an earlier caller populated the writable cache.
+    if writable && (sealed(c"dev.aim.memfd.seal.8")? || sealed(c"dev.aim.memfd.seal.10")?) {
+        return Err(errno::EPERM);
+    }
+    let port = if let Some((_, _, _, right)) = entries
+        .iter()
+        .find(|(id, size, write, _)| *id == identity && *size == len && *write == writable)
+    {
+        right.as_port()
+    } else {
+        // F_SEAL_SHRINK and F_SEAL_GROW make the entry extent stable.
+        if !sealed(c"dev.aim.memfd.seal.2")? || !sealed(c"dev.aim.memfd.seal.4")? {
+            return Err(errno::EINVAL);
+        }
+        // Bound anonymous storage to 64 MiB across the 64 cached rights.
+        // Only non-executable objects with locked mode can use a reader
+        // that cannot later acquire execute permission. EXEC on an
+        // executable file can imply WRITE despite live writable views.
+        let immutable = !writable
+            && len <= 1024 * 1024
+            && sealed(c"dev.aim.memfd.seal.8")?
+            && st.st_mode & 0o111 == 0
+            && sealed(c"dev.aim.memfd.seal.20")?;
+        let port = if immutable {
+            sealed_entry(raw, len)?
+        } else {
+            // Share the vnode pages directly, including changes made through
+            // writable mappings that predate F_SEAL_FUTURE_WRITE.
+            let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len as usize,
+                    prot,
+                    libc::MAP_SHARED,
+                    raw,
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                return Err(errno::ENOMEM);
+            }
+            let entry = mach::share_pages(base as u64, len, prot);
+            mach::unmap(base as u64, len);
+            entry.map_err(|_| errno::ENOMEM)?
+        };
+        if entries.len() == 64 {
+            entries.pop_front();
+        }
+        entries.push_back((
+            identity,
+            len,
+            writable,
+            crate::regular_scm::FilePort::new(port),
+        ));
+        port
+    };
+    Ok((vec![(port, mach::COPY_SEND)], len.to_le_bytes().to_vec()))
 }
 
 fn scm_control(req: &mach::Received) -> Result<crate::regular_scm::ReplyGuard, Errno> {
@@ -490,7 +626,7 @@ impl OpenFile {
 }
 
 /// Ports to send back, and payload after the status word.
-type ControlReply = (Vec<(Port, u32)>, Vec<u8>);
+pub(crate) type ControlReply = (Vec<(Port, u32)>, Vec<u8>);
 
 pub struct Server {
     socket_service: crate::socket_scm::Service,
@@ -572,13 +708,23 @@ impl Server {
 
     fn control_loop(self: Arc<Self>) {
         let mut buf = Buffer::default();
+        let mut entries = std::collections::VecDeque::new();
+        let mut extents: HashMap<[u8; 36], crate::memfd::Executable> = HashMap::new();
+        let mut last_reap = std::time::Instant::now();
+        let mut descriptions = crate::memfd::open::Registry::default();
         let mut drain: Option<(Port, Msg)> = None;
         loop {
+            if descriptions.active() && last_reap.elapsed().as_secs() >= 1 {
+                descriptions.reap();
+                extents.retain(|_, entry| entry.live());
+                last_reap = std::time::Instant::now();
+            }
             let reply = drain.take();
             let Ok(req) = mach::receive_control(
                 &mut buf,
                 self.set,
                 reply.as_ref().map(|(to, msg)| (*to, msg)),
+                if descriptions.active() { 1000 } else { 0 },
             ) else {
                 continue;
             };
@@ -639,6 +785,21 @@ impl Server {
                 }
             } else if req.local == self.service && req.id == wire::INHERIT {
                 self.inherit(&req)
+            } else if req.local == self.service
+                && matches!(req.id, wire::MEMFD_READER | wire::MEMFD_WRITER)
+            {
+                memfd_entry(&req, &mut entries)
+            } else if req.local == self.service
+                && matches!(req.id, wire::MEMFD_EXTENT | wire::MEMFD_TRUNCATE)
+            {
+                crate::memfd::executable_extent(&req, &descriptions, &mut extents)
+            } else if req.local == self.service
+                && matches!(
+                    req.id,
+                    wire::MEMFD_CREATE | wire::MEMFD_REOPEN | wire::MEMFD_RESOLVE
+                )
+            {
+                descriptions.handle(&req)
             } else if req.local == self.service && req.id == wire::FILES {
                 self.shared_files(&req)
             } else if req.local == self.service {
@@ -675,6 +836,7 @@ impl Server {
                 drain = Some((req.reply, msg));
             } else {
                 mach::reply(&mut buf, req.reply, &msg);
+                descriptions.sent();
             }
         }
     }

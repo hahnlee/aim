@@ -133,6 +133,40 @@ medians were 3.540 and 3.477 ms (six faster).
 
 ### Kernel file lookups
 
+Path-only opens of directory-backed cgroup, proc and sys controls use
+the same path reference transport as devpts. The host fd pins the parent
+directory. The reference identifies the virtual child by name and inode
+identity across dup, fork, exec and descriptor transfer. It never opens
+a scratch file. A stale reference cannot serve as a directory fd.
+Independent [control timestamps](https://github.com/hahnlee/aim/issues/3304)
+are unsupported.
+
+Read and write opens use an immediately unlinked POSIX shared memory
+object per open description. It carries the control path, access flags
+and offset across dup, fork, exec and descriptor passing. Independent
+opens have separate positions. Guest mappings cannot access this page.
+A separate per-boot POSIX shared memory table holds control values,
+UIDs, GIDs and modes. Keys include the directory identity and control
+name. Rename preserves the key. Cgroup removal frees its slots.
+The table reserves 16,384 slots with a 65,516-byte value limit. Small
+records stay inline. Larger values use sparse, double-buffered storage.
+The creator unlinks the table at exit and runtime cleanup retires a
+previous boot's name after a crash. Cgroup membership shares the table. Writers publish a bank of chunks
+with one final header update. Internal records never appear in directory listings.
+The runtime supplies file readiness because Darwin cannot poll a shared
+memory descriptor directly.
+
+Ordinary proc and sysfs opens store the serialized write handler, if any,
+and immutable initial contents after the private shared header. Aliases
+share the offset. Positional reads leave it unchanged, and reopening a
+proc fd generates a new snapshot. Writes to comm, oom_score_adj, SELinux
+attributes, uevent and FUSE abort act on the original target.
+Timer slack, IPv6 numeric controls and memfd_noexec publish a scalar
+reply. SELinux access publishes the fixed decision. Each reply resets
+the shared position, so aliases can read it across fork without
+truncating or rewriting a temporary file. Proc memory and the mappable
+SELinux status page retain separate backing.
+
 Directory checks reuse the current walk's kernfs stat and omit sysfs
 listings. Opening a proc file canonicalizes its name once. Kernel file
 writes gather the caller's buffers directly into the request.

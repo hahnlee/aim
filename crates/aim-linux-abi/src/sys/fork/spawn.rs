@@ -743,7 +743,6 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
     let own = OWN_FDS.write();
     let fd_guard = fdtab::lifecycle();
     let files = fdtab::fork_guest_snapshot().map_err(|error| -(error as i64))?;
-    super::super::procfs::fork_prepare();
     state::save_files(&mut w, &mount_text, &files.slots);
     crate::sys::epoll::save_edges(&mut w).map_err(|error| -(error as i64))?;
     let diag = crate::diag::log_fd();

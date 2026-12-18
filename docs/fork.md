@@ -576,8 +576,9 @@ zero. Open and accept check capacity before creating or truncating a file
 or accepting a connection. [Concurrent allocation](https://github.com/hahnlee/aim/issues/3141)
 can still take the last slot between that check and publication.
 
-For eventfd and timerfd, the transfer includes the private socket peer
-and lock file. Each process watches the same timer state. The test races
+An eventfd transfers its private pipe writer and the shared memory
+containing its counter and read generation. A timerfd transfers its
+private socket peer and the lock file holding its shared timer state. The test races
 16 counter allocations per process, reads the other process's counters,
 checks semaphore mode and consumes a timer after its creator exits.
 It also checks a new memfd, Unix sockets, socketpair and accept4.

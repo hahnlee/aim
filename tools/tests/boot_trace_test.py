@@ -27,6 +27,18 @@ TRACE = "\n".join("\t".join(map(str, line)) for line in [
 
 
 class CriticalPath(unittest.TestCase):
+    def test_odsign_cache_removal_requires_matching_pid_and_art_directory(self):
+        trace = boot_trace.Trace(boot_trace.parse(
+            "0\t0\tsvc/odsign\tstart pid 7\tlane:init\n"
+            "500000\t500000\tpid/9\tset sys.boot_completed=1\t\n"))
+        line = ("1.987 7 7 I odsign : Removed 2 entries from "
+                "/data/misc/apexdata/com.android.art/dalvik-cache")
+        unrelated = [line.replace("7 7", "8 8"), line + "-other",
+                     line.replace("2 entries", "0 entries")]
+        self.assertIn("No matching", boot_trace.framework_summary(trace, unrelated)[0])
+        self.assertEqual(boot_trace.framework_summary(trace, [line, line]),
+                         ["odsign removed ART cache entries; check the next boot for regeneration"])
+
     def test_odsign_monotonic_markers_match_service_pid(self):
         trace = boot_trace.Trace(boot_trace.parse(
             "0\t0\tsvc/odsign\tstart pid 7\tlane:init\n"

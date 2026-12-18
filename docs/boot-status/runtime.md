@@ -54,15 +54,19 @@ or mask change, not after a read.
 A poll of an epoll fd, or a nested epoll, sees only the process's signals. Waits
 read the mask when they look, as a blocked read does whenever a signal is sent
 to the process. Fork and host exec give each process its own readiness under the
-same fds, and the mask is the open file's: an update in one process is the
-others'. Host checks only; no guest boot (2026-11-04).
+same fds. Each process maps the same anonymous POSIX shared memory object
+and reads or updates its atomic 64-bit mask without file I/O. The final
+mapping and descriptor release the object. The guest CLONE_FILES test
+checks mask updates across processes and independent pending signals.
 Poll, select and epoll ask a descriptor only for the events its Linux `_poll`
 reports (#2667): a timerfd is POLLIN alone, once expired, never writable as its
 socket is; an eventfd is POLLIN|POLLOUT without POLLRDNORM/POLLWRNORM, with
 POLLOUT cleared only at a count of ULLONG_MAX - 1, and writes blocking (EAGAIN
 if non-blocking) where they would take the count past it (#2698), woken by any
-read without touching POLLOUT (#2712), one lock across the processes a fork
-shares it with; an epoll, inotify or pidfd (each a
+read without touching POLLOUT (#2712). The counter is an atomic 64-bit
+word in anonymous shared memory. Darwin kqueue watches the two ends of an
+anonymous pipe. Each duplicated slot gets its own write filter on demand. Overflowing writers wait on a shared read generation with
+Darwin ulock, including across fork. An epoll, inotify or pidfd (each a
 kqueue) is POLLIN|POLLRDNORM, so a write event asked of one is not ready instead
 of POLLNVAL/EBADF, and epoll_ctl accepts EPOLLOUT on it; a pidfd adds POLLHUP
 once its process is reaped (#2699), which a hidden reap-watch kqueue
@@ -135,7 +139,13 @@ vnode notes when it fires and drop POLLIN|POLLRDNORM for notes that decode to
 nothing, so a level-triggered wait on it sleeps; an event equal to the last
 queued one is merged into it, and past 16384 queued events
 (/proc/sys/fs/inotify/max_queued_events) one IN_Q_OVERFLOW (wd -1) is queued
-(#2670). Every other epoll interest also reports
+(#2670). Directory watches share a 16,384-record ring of creates, links, removals
+and ordinary renames across AIM processes until kqueue wakes the reader. A matching APFS generation delta
+lets the reader refresh only affected names and pair moves by cookie.
+External changes, generation mismatches, unavailable counters, oversized
+batches and the first notification after watch reconstruction use a directory
+diff. That path can miss transient names and reports moves as deletion and
+creation. Every other epoll interest also reports
 EPOLLERR|EPOLLHUP, events=0 included (#2701), though only at EOF, not on a
 full buffer; one left with no event keeps a
 knote, so closing its fd still removes it (#2700). A socket's pending error

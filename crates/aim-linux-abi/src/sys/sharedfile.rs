@@ -75,15 +75,23 @@ pub fn map(
     if off.checked_add(len)? > size {
         return None;
     }
+    Some(map_entry(entry, addr, len, prot, fixed, off))
+}
+
+pub(super) fn map_entry(
+    entry: Port,
+    addr: u64,
+    len: u64,
+    prot: i32,
+    fixed: bool,
+    off: u64,
+) -> Result<u64, i64> {
     let mut at = if fixed {
         addr
     } else {
-        match super::mem::allocate(len) {
-            Ok(a) => a,
-            Err(e) => return Some(Err(e)),
-        }
+        super::mem::allocate(len)?
     };
-    // SAFETY: mapping init's memory entry over guest range we own.
+    // SAFETY: mapping a shared memory entry over guest range we own.
     let kr = unsafe {
         mach_vm_map(
             task(),
@@ -95,16 +103,16 @@ pub fn map(
             off,
             0,
             prot,
-            VM_PROT_READ,
+            VM_PROT_READ | (prot & libc::PROT_WRITE),
             VM_INHERIT_SHARE,
         )
     };
     if kr == 0 {
-        return Some(Ok(at));
+        return Ok(at);
     }
     if !fixed {
         // SAFETY: the placeholder we allocated above.
         unsafe { libc::munmap(at as *mut _, len as usize) };
     }
-    Some(Err(-(ENOMEM as i64)))
+    Err(-(ENOMEM as i64))
 }

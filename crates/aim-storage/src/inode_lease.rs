@@ -33,7 +33,7 @@ impl Identity {
         }
         Ok(Self::from_stat(&stat))
     }
-    fn from_stat(stat: &libc::stat) -> Self {
+    pub(crate) fn from_stat(stat: &libc::stat) -> Self {
         Self {
             dev: stat.st_dev as u32 as u64,
             ino: stat.st_ino,

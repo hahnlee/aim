@@ -68,7 +68,9 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
             let want = a[2] as u32 & 0o7777;
             let mode = host_mode(want, libc::S_IFDIR);
             // SAFETY: host path.
-            let res = errno::check(unsafe { libc::mkdir(r.host.as_ptr(), mode) } as i64);
+            let res = errno::check(super::inotify::direct::create(&r.host, true, || unsafe {
+                libc::mkdir(r.host.as_ptr(), mode)
+            }) as i64);
             if res == 0 {
                 let host = Host::Path(&r.host);
                 // The host's group and other bits (its umask applied), the
@@ -380,13 +382,14 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                 Err(error) => return -(error as i64),
             };
             // SAFETY: resolved host path.
-            let result = unsafe {
-                if a[2] & AT_REMOVEDIR != 0 {
-                    libc::rmdir(r.host.as_ptr())
-                } else {
-                    libc::unlink(r.host.as_ptr())
-                }
-            };
+            let result =
+                super::inotify::direct::delete(&r.host, a[2] & AT_REMOVEDIR != 0, || unsafe {
+                    if a[2] & AT_REMOVEDIR != 0 {
+                        libc::rmdir(r.host.as_ptr())
+                    } else {
+                        libc::unlink(r.host.as_ptr())
+                    }
+                });
             if result == 0 {
                 return super::fscrypt::removed(root)
                     .map(|_| 0)
@@ -431,7 +434,9 @@ pub fn symlinkat(a: [u64; 6]) -> i64 {
                     .unwrap_or_else(|error| -(error as i64));
             }
             // SAFETY: host path.
-            let res = errno::check(unsafe { libc::symlink(t.as_ptr(), r.host.as_ptr()) } as i64);
+            let res = errno::check(super::inotify::direct::create(&r.host, false, || unsafe {
+                libc::symlink(t.as_ptr(), r.host.as_ptr())
+            }) as i64);
             if res == 0 {
                 if let Err(error) = attrs::created(Host::Path(&r.host), || r.guest.clone(), None) {
                     return -(error as i64);
@@ -561,7 +566,9 @@ pub fn linkat(a: [u64; 6]) -> i64 {
             if let Err(error) = super::fscrypt::link(Host::Path(&old.host), &new.host) {
                 return -(error as i64);
             }
-            errno::check(unsafe { libc::link(old.host.as_ptr(), new.host.as_ptr()) } as i64)
+            errno::check(super::inotify::direct::create(&new.host, false, || unsafe {
+                libc::link(old.host.as_ptr(), new.host.as_ptr())
+            }) as i64)
         }
         (None, None) => unreachable!(),
     }
@@ -649,7 +656,12 @@ pub fn renameat2(a: [u64; 6]) -> i64 {
         0
     };
     // SAFETY: host paths.
-    let r = unsafe { libc::renamex_np(old.host.as_ptr(), new.host.as_ptr(), hflags) };
+    let op = || unsafe { libc::renamex_np(old.host.as_ptr(), new.host.as_ptr(), hflags) };
+    let r = if hflags == libc::RENAME_SWAP {
+        op()
+    } else {
+        super::inotify::direct::rename(&old.host, &new.host, op)
+    };
     if r < 0 {
         let e = errno::last();
         return if e == libc::EXDEV {
@@ -750,7 +762,7 @@ pub(super) fn inode_mutation(
 // the allocation identity again under the inode lock before using its name.
 fn character_mutation(
     fd: i32,
-    reference: &aim_binder_host::path_file::CharacterReference,
+    reference: &aim_binder_host::path_file::PathReference,
     change: impl FnOnce(Host, &libc::stat) -> i64,
 ) -> i64 {
     let failure = |error: std::io::Error| {
@@ -1114,10 +1126,32 @@ fn chmod_fd_private(
     magic_link: bool,
 ) -> i64 {
     let fd = pin.descriptor().as_raw_fd();
+    if let Some(o) = memfd::native::get(fd) {
+        let _g = match memfd::lock_mode(fd) {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        let stat = o.stat();
+        let mode = match chmod_mode(&stat, mode & 0o7777, id) {
+            Ok(mode) => mode,
+            Err(e) => return e,
+        };
+        if memfd::chmod_sealed(fd, stat.st_mode as u32, mode) {
+            return -EPERM;
+        }
+        o.inode
+            .mode
+            .store(mode & 0o7777, std::sync::atomic::Ordering::SeqCst);
+        return 0;
+    }
     if !magic_link && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
-    if let Some(host) = super::control::path(fd) {
+    if let Some(host) = super::control::path(fd).transpose() {
+        let host = match host {
+            Ok(host) => host,
+            Err(e) => return -(e as i64),
+        };
         return chmod_control(&host, mode, id);
     }
     // `anon_inode_setattr`: a bpf object's inode takes no attributes.
@@ -1314,7 +1348,11 @@ fn fchown_fd_as(a: [u64; 6], id: &super::cred::Identity, allow_path: bool) -> i6
     if !allow_path && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
-    if let Some(host) = super::control::path(fd) {
+    if let Some(host) = super::control::path(fd).transpose() {
+        let host = match host {
+            Ok(host) => host,
+            Err(e) => return -(e as i64),
+        };
         return change_control(&host, |st| chown_change(st, a[1], a[2], id));
     }
     if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
@@ -1513,6 +1551,9 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64));
     }
+    if let Some(o) = memfd::native::get(fd) {
+        return memfd::truncate(fd, len, o.key());
+    }
     let guest = fd_guest(fd).unwrap_or_default();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -1531,10 +1572,14 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             Ok(value) => value,
             Err(error) => return -(error as i64),
         };
-        if memfd::resize_sealed(fd, len as u64) {
-            return -EPERM;
-        }
-        let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
+        let result = if let Some(super::fdtab::Kind::Memfd(k)) = pinned.kind() {
+            memfd::truncate(fd, len, *k)
+        } else {
+            if memfd::resize_sealed(fd, len as u64) {
+                return -EPERM;
+            }
+            errno::check(unsafe { libc::ftruncate(fd, len) } as i64)
+        };
         if result == 0 {
             if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
                 return error;
@@ -1610,6 +1655,18 @@ pub fn fallocate(a: [u64; 6]) -> i64 {
         || matches!(pinned.kind(),Some(super::fdtab::Kind::ProcMem(open))if !matches!(open.mode,1|2))
     {
         return -(crate::errno::EBADF as i64);
+    }
+    if let Some(o) = memfd::native::get(fd) {
+        if o.access() == 0 {
+            return -(crate::errno::EBADF as i64);
+        }
+        let Some(end) = off.checked_add(len) else {
+            return -EFBIG;
+        };
+        return match mode {
+            0 | 1 | 3 => memfd::native::allocate(fd, &o, mode, off as u64, end as u64),
+            _ => -EOPNOTSUPP,
+        };
     }
     // `vfs_fallocate`: nor does it allocate.
     if matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf)) {
@@ -1816,6 +1873,15 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
             Err(error) => return -(error as i64),
         };
         let dirfd = pin.descriptor().as_raw_fd();
+        // A virtual control has no independently settable host timestamps.
+        // Never pass the parent directory to futimens.
+        if super::fdtab::path_reference(dirfd).is_some_and(|r| r.is_control()) {
+            return if ts.iter().all(|t| t.tv_nsec == libc::UTIME_OMIT) {
+                0
+            } else {
+                -(crate::errno::EOPNOTSUPP as i64)
+            };
+        }
         if let Some(reference) = super::fdtab::character_reference(dirfd) {
             return character_mutation(dirfd, &reference, |host, stat| {
                 if ts.iter().all(|time| time.tv_nsec == libc::UTIME_OMIT) {

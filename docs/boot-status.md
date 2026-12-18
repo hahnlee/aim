@@ -6,15 +6,43 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-Three serial headless pairs on disposable DATA reached boot completion
-in a median 1.802 s on fresh DATA and 1.514 s on restart. All six
-verified odsign. With one v2 template, DATA attachment overlaps SKU
+With daemon memfds and native graphics imports, 16 serial headless boots
+reached `sys.boot_completed=1`, verified odsign and detached DATA. Against
+70ca4e156 with the same GPU bundle (ABBA twice, four runs per condition),
+median guest-init time fell from 1.857 to **1.805 s** on fresh DATA and
+from 1.517 to **1.497 s** on restart. Fresh DATA varied from 1.772 to
+2.091 s with the change. Median CPU time of surviving guest-init, linux-run
+and aim-logd processes at the LMKD boot-complete notification was 5.91 to
+5.66 CPU seconds fresh and 4.79 to 4.49 on restart.
+
+[Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
+membership and the memfd seal lock use per-runtime shared memory.
+Proc and sysfs snapshots, proc memory offsets, SELinux status and signal
+masks use shared objects. Eventfd uses a shared counter and an anonymous pipe for
+kqueue notifications. Read notifications start on first observation. Inotify shares a mutation
+ring across AIM processes and checks APFS generations.
+
+With the Binder host, memfd data uses 2 MiB Mach entries. Shared memory
+holds inode metadata, seals and open offsets. A socket endpoint keeps
+each description alive across fork, Binder and SCM_RIGHTS. Reopens get
+independent offsets. The GPU daemon and display map the same Mach entries
+through the endpoint’s guest-init peer. Shrink clears discarded bytes and whole shared pages
+past EOF raise SIGBUS until regrowth. Standalone runs without a host still
+use temporary files and local Mach objects for executable views.
+
+With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
 
 Early monotonic logcat in two separate fresh/restart pairs put odsign
 key setup at 45–46/5–6 ms and subsequent verification and signing at
-71–80/46 ms. The latter includes two odrefresh runs on fresh DATA.
+71–80/46 ms. Staging ART cache-info.xml alone shifted the
+second odrefresh run to restart. The trace tool now flags ART cache
+removal in odsign logs. Across three odrefresh launches per probe,
+native fork launch to child readiness took 1.2–1.9 ms and in-place exec
+through the start of descriptor closing took 0.7–1.1 ms. The first ART
+version log followed that exec marker by 16–31 ms. ELF interpreter
+validation now shares one file size lookup across both bounds checks.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.

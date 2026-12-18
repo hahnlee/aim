@@ -557,15 +557,22 @@ fn openat_host(
     // Only an exclusive creation proves the file started empty. A lookup
     // alone can race a rename. Never truncate a concurrent writer's data
     // after publishing a newly created inode.
-    let fresh = creating && flags & O_TRUNC != 0 && hflags & libc::O_CREAT != 0;
+    let fresh = creating
+        && (flags & O_TRUNC != 0 || super::inotify::direct::active())
+        && hflags & libc::O_CREAT != 0;
     let extra = if fresh { libc::O_EXCL } else { 0 };
     // SAFETY: host path from the resolver.
-    let fd = unsafe {
+    let op = || unsafe {
         libc::open(
             r.host.as_ptr(),
             (hflags & !libc::O_TRUNC) | extra,
             host_create_mode as libc::c_uint,
         )
+    };
+    let fd = if fresh {
+        super::inotify::direct::create(&r.host, false, op)
+    } else {
+        op()
     };
     if fd < 0 && fresh && flags & O_EXCL == 0 && errno::last() == errno::EEXIST {
         // Recheck permissions on the winning file without assigning it
@@ -1231,7 +1238,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::Evdev(_) => super::evdev::read(fd, buf, len),
         Kind::Kmsg(open) => Some(super::kmsg::read(fd, &open, iov)),
         Kind::Cgroup(_) if !super::control::allowed(fd, false) => Some(-(EBADF as i64)),
-        Kind::Cgroup(open) => Some(super::cgroup::read(&open, iov, None)),
+        Kind::Cgroup(open) => Some(super::cgroup::read(fd, &open, iov, None)),
         Kind::Sock(_) => net::read_pinned(pin, iov),
         Kind::Dir(_) => Some(-EISDIR),
         // `bpf_dummy_read`; type information has no read.
@@ -1239,12 +1246,10 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
             Some(-(EINVAL as i64))
         }
         Kind::TracePipe(_) if iov.iter().all(|v| v.iov_len == 0) => Some(0),
-        Kind::Knob(k) => match &*k {
-            super::knob::Knob::Control(p) => Some(super::control::io(fd, p, iov, None, false)),
-            _ => None,
-        },
-        Kind::TracePipe(_) | Kind::Content | Kind::Random | Kind::Ashmem => None,
-        Kind::Memfd(_) => {
+        Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
+        Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
+        Kind::TracePipe(_) | Kind::Random | Kind::Ashmem => None,
+        Kind::Memory(_) | Kind::Memfd(_) => {
             let mut total = 0i64;
             for v in iov {
                 match memfd::rw(fd, v.iov_base as u64, v.iov_len, None, false)? {
@@ -1302,7 +1307,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         Kind::Evdev(_) => super::evdev::write(fd, buf, len),
         Kind::Kmsg(open) => Some(super::kmsg::write(&open, iov)),
         Kind::Cgroup(_) if !super::control::allowed(fd, true) => Some(-(EBADF as i64)),
-        Kind::Cgroup(open) => Some(super::cgroup::write(&open, iov, None)),
+        Kind::Cgroup(open) => Some(super::cgroup::write(fd, &open, iov, None)),
         Kind::Dir(_) => Some(-(EBADF as i64)),
         // `bpf_dummy_write`; type information has no write.
         Kind::Epoll(_)
@@ -1312,12 +1317,12 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         | Kind::Binder(_)
         | Kind::Bpf => Some(-(EINVAL as i64)),
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
-        Kind::Content => None,
-        Kind::Knob(k) => Some(super::knob::write(fd, &k, iov)),
+        Kind::Snapshot(_) => Some(super::control::snapshot_write(fd, iov)),
+        Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, true)),
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
         Kind::Ashmem => Some(-(EINVAL as i64)),
-        Kind::Memfd(_) => {
+        Kind::Memory(_) | Kind::Memfd(_) => {
             if memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
@@ -1361,7 +1366,7 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         )),
         Kind::Path(_) => Some(-(EBADF as i64)),
         Kind::ProxyFile => Some(super::proxy_file::rw(fd, &one(buf, len), Some(pos), write)),
-        Kind::Memfd(_) => {
+        Kind::Memory(_) | Kind::Memfd(_) => {
             if write && memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
@@ -1369,23 +1374,18 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         }
         Kind::Dir(_) if !write => Some(-EISDIR),
         Kind::Binder(_) => Some(-(EINVAL as i64)),
-        Kind::Content => None,
-        Kind::Knob(k) if matches!(&*k, super::knob::Knob::Control(_)) => {
-            let super::knob::Knob::Control(p) = &*k else {
-                unreachable!()
-            };
-            Some(super::control::io(
-                fd,
-                p,
-                &one(buf, len),
-                Some(pos as u64),
-                write,
-            ))
-        }
-        Kind::Knob(k) if write => Some(super::knob::write(fd, &k, &one(buf, len))),
-        // SAFETY: guest buffer.
-        Kind::Knob(_) => Some(errno::check(
-            unsafe { libc::pread(fd, buf as *mut _, len, pos) } as i64,
+        Kind::Snapshot(_) if write => Some(super::control::snapshot_write(fd, &one(buf, len))),
+        Kind::Snapshot(_) => Some(super::control::snapshot_read(
+            fd,
+            &one(buf, len),
+            Some(pos as u64),
+        )),
+        Kind::Control(p) => Some(super::control::io(
+            fd,
+            &p,
+            &one(buf, len),
+            Some(pos as u64),
+            write,
         )),
         Kind::Random if write => Some(super::random::write(&one(buf, len))),
         Kind::Random => None,
@@ -1396,11 +1396,17 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         Kind::Kmsg(open) => Some(super::kmsg::read(fd, &open, &one(buf, len))),
         Kind::Cgroup(_) if !super::control::allowed(fd, write) => Some(-(EBADF as i64)),
         Kind::Cgroup(open) if write => Some(super::cgroup::write(
+            fd,
             &open,
             &one(buf, len),
             Some(pos as u64),
         )),
-        Kind::Cgroup(open) => Some(super::cgroup::read(&open, &one(buf, len), Some(pos as u64))),
+        Kind::Cgroup(open) => Some(super::cgroup::read(
+            fd,
+            &open,
+            &one(buf, len),
+            Some(pos as u64),
+        )),
         _ => Some(-ESPIPE),
     }
 }
@@ -1465,6 +1471,9 @@ fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno>
     }
     if !write && matches!(pin.kind(), Some(Kind::Dir(_))) {
         return Err(EISDIR as errno::Errno);
+    }
+    if matches!(pin.kind(), Some(Kind::Event(_))) {
+        return Ok(());
     }
     if let Some(Kind::ProcMem(open)) = pin.kind() {
         let mode = open.mode;
@@ -1745,7 +1754,7 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
-    let plain = matches!(pin.kind(), None | Some(Kind::Content) | Some(Kind::Random))
+    let plain = matches!(pin.kind(), None | Some(Kind::Random))
         && super::fuse_client::get(actual).is_none()
         && !super::fuse_device::is_device(actual);
     let vectors = if write && plain {
@@ -1810,20 +1819,16 @@ pub fn lseek(a: [u64; 6]) -> i64 {
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
-    if a[2] == libc::SEEK_END as u64
-        && let Some(Kind::Knob(k)) = pin.kind()
-        && let super::knob::Knob::Control(path) = &**k
-    {
-        let size = match super::control::stat(path) {
-            Ok(st) => st.st_size,
-            Err(e) => return -(e as i64),
-        };
-        let Some(offset) = size.checked_add(a[1] as i64) else {
-            return -(EINVAL as i64);
-        };
-        return errno::check(unsafe {
-            libc::lseek(pin.descriptor().as_raw_fd(), offset, libc::SEEK_SET)
-        });
+    if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
+        return super::control::seek(pin.descriptor().as_raw_fd(), None, a[1] as i64, a[2] as i32);
+    }
+    if let Some(Kind::Control(path)) = pin.kind() {
+        return super::control::seek(
+            pin.descriptor().as_raw_fd(),
+            Some(path),
+            a[1] as i64,
+            a[2] as i32,
+        );
     }
     if let Some(Kind::Regular(description)) = pin.kind() {
         let whence = match a[2] as i32 {
@@ -1851,11 +1856,19 @@ pub fn lseek(a: [u64; 6]) -> i64 {
     if let Some(Kind::Bpf) = pin.kind() {
         return -ESPIPE;
     }
+    if let Some(Kind::Memory(o)) = pin.kind() {
+        return o.seek(a[1] as i64, a[2] as i32);
+    }
     if let Some(Kind::ProcMem(_)) = pin.kind() {
         return super::proc_mem::seek(pin.descriptor().as_raw_fd(), a[1] as i64, a[2] as i32);
     }
     if let Some(Kind::Cgroup(open)) = pin.kind() {
-        return super::cgroup::lseek(&open, a[1] as i64, a[2] as i32);
+        return super::cgroup::lseek(
+            pin.descriptor().as_raw_fd(),
+            &open,
+            a[1] as i64,
+            a[2] as i32,
+        );
     }
     if let Some(Kind::Kmsg(open)) = pin.kind() {
         return super::kmsg::lseek(
@@ -1985,7 +1998,18 @@ fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     stat_fd_kernel(fd)
 }
 pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
-    if let Some(host) = super::control::path(fd) {
+    if let Some(o) = memfd::native::get(fd) {
+        return Ok(o.stat());
+    }
+    if matches!(fdtab::get(fd), Some(Kind::Snapshot(_))) {
+        return super::control::snapshot_stat(fd).map_err(|e| -(e as i64));
+    }
+    if let Some(reference) = fdtab::path_reference(fd).filter(|r| r.is_control()) {
+        return reference
+            .stat(fd)
+            .map_err(|e| -(super::control::error(e) as i64));
+    }
+    if let Some(host) = super::control::path(fd).map_err(|e| -(e as i64))? {
         return super::control::stat(&host).map_err(|e| -(e as i64));
     }
     if let Some(reference) = fdtab::character_reference(fd) {
@@ -2424,6 +2448,40 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
     a[0] = pin.descriptor().as_raw_fd() as u64;
     if let Some(file) = super::fuse_client::get(a[0] as i32) {
         return put_fuse_statfs(&file.route, a[1]);
+    }
+    if let Some(Kind::Snapshot(name)) = pin.kind() {
+        let stat = LinuxStatfs {
+            f_type: super::selinuxfs::statfs_magic(name).unwrap_or(if name.starts_with("/sys/") {
+                0x62656572
+            } else {
+                0x9fa0
+            }) as _,
+            f_bsize: 4096,
+            f_namelen: 255,
+            f_frsize: 4096,
+            ..Default::default()
+        };
+        return put_user_struct(&stat, a[1]);
+    }
+    if super::control::shared(pin.kind()) {
+        let Some(host) = user_try!(super::control::path(a[0] as i32)) else {
+            return -(errno::ENOENT as i64);
+        };
+        let Some(parent) = host.parent() else {
+            return -(errno::ENOENT as i64);
+        };
+        let Ok(dir) = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()) else {
+            return -(EINVAL as i64);
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(dir.as_ptr(), &mut st) } < 0 {
+            return -(errno::last() as i64);
+        }
+        space::adjust(&mut st);
+        let magic = vfs::guest_path_of_host(&host)
+            .and_then(|p| vfs::fstype(&p))
+            .and_then(|t| kernel_fs_magic(&t));
+        return put_statfs_as(&st, magic.unwrap_or(EXT4_SUPER_MAGIC), a[1]);
     }
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: local buffer.
@@ -2995,6 +3053,19 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             return -(EBADF as i64);
         }
     }
+    if (super::control::shared(pin.kind()) || matches!(pin.kind(), Some(Kind::ProcMem(_))))
+        && matches!(cmd, F_GETFL | F_SETFL)
+    {
+        return super::control::flags(fd, (cmd == F_SETFL).then(|| open_flags_to_host(arg)))
+            .map(|flags| {
+                if cmd == F_GETFL {
+                    open_flags_from_host(flags) as i64
+                } else {
+                    0
+                }
+            })
+            .unwrap_or_else(|e| -(e as i64));
+    }
     if super::fuse_client::get(fd).is_some() && matches!(cmd, F_GETFL | F_SETFL) {
         return super::fuse::description_flags(fd, (cmd == F_SETFL).then_some(arg as u32))
             .map(|flags| if cmd == F_GETFL { flags as i64 } else { 0 })
@@ -3051,8 +3122,14 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
                     -(errno::last() as i64)
                 } else {
                     let mut flags = open_flags_from_host(r);
+                    if matches!(fdtab::get(fd), Some(Kind::Event(_))) {
+                        flags = (flags & !O_ACCMODE) | 2;
+                    }
                     if let Some(Kind::Regular(description)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | (description.flags & O_ACCMODE);
+                    }
+                    if let Some(o) = memfd::native::get(fd) {
+                        flags = (flags & !O_ACCMODE) | o.access() as u64 | 0x8000;
                     }
                     if let Some(Kind::ProcMem(open)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | open.mode as u64;

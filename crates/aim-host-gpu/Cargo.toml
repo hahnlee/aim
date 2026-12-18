@@ -7,6 +7,7 @@ publish = false
 description = "Host-call module for the guest GLES driver: EGL and OpenGL ES forwarded to ANGLE on Metal"
 
 [dependencies]
+aim-binder-host = { path = "../aim-binder-host" }
 aim-hostcall.workspace = true
 aim-sync-file.workspace = true
 libc.workspace = true

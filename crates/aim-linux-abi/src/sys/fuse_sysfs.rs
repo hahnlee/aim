@@ -145,9 +145,10 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
     if super::cred::current().uid[3] != 0 {
         return Some(-(crate::errno::EACCES as i64));
     }
-    Some(super::knob::open(
+    Some(super::control::transaction(
+        guest,
         &[],
-        flags & 0o2000000 != 0,
-        super::knob::Knob::FuseAbort(key),
+        flags,
+        Some(super::knob::Knob::FuseAbort(key)),
     ))
 }
