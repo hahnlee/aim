@@ -21,6 +21,8 @@ and the [earlier CPU and memory comparison](boot-status/performance.md#native-ru
 parent paths for mkdirat, short stack buffers for lstat and pinned inode
 identities for chmod and chown. [File opens](boot-status/files.md#file-opens)
 use one mount snapshot for FUSE and kernel filesystem selection.
+The loader reads [translation index fields](boot-status/performance.md#translation-index-fields)
+directly from the mapped index or link target.
 
 [Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) reuse
 a control mapping per request. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
