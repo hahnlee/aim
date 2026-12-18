@@ -12,6 +12,10 @@ verified odsign. With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
 
+Early monotonic logcat in two separate fresh/restart pairs put odsign
+key setup at 45–46/5–6 ms and subsequent verification and signing at
+71–80/46 ms. The latter includes two odrefresh runs on fresh DATA.
+
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.
 Settings resumed and rendered in both fullscreen and freeform. The

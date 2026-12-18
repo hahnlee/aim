@@ -27,6 +27,23 @@ TRACE = "\n".join("\t".join(map(str, line)) for line in [
 
 
 class CriticalPath(unittest.TestCase):
+    def test_odsign_monotonic_markers_match_service_pid(self):
+        trace = boot_trace.Trace(boot_trace.parse(
+            "0\t0\tsvc/odsign\tstart pid 7\tlane:init\n"
+            "500000\t500000\tpid/9\tset sys.boot_completed=1\t\n"))
+        lines = [
+            "1.990 7 7 I odsign : Trying to retrieve existing HMAC key...",
+            "1.991 8 8 I odsign : Initialized Keystore key.",
+            "1.995 7 7 I odsign : Existing keystore key not found or invalid, creating new key",
+            "2.035 7 7 I odsign : Initialized Keystore key.",
+            "2.105 7 7 I odsign : On-device signing done.",
+        ]
+        self.assertEqual(boot_trace.framework_summary(trace, lines), [
+            "odsign key setup 45 ms", "odsign new keystore key to ready 40 ms",
+            "odsign verification and signing 70 ms"])
+        self.assertEqual(boot_trace.framework_summary(trace, lines[3:]),
+                         ["odsign verification and signing 70 ms"])
+
     def test_data_phases_belong_to_the_reported_attach(self):
         trace = boot_trace.Trace(boot_trace.parse(
             "0\t500\tdata-phases\tmount\t\n"
