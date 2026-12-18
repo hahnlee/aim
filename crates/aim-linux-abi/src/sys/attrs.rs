@@ -357,7 +357,7 @@ pub(super) fn allocated_character(host: Host, attributes: Attr) -> Result<(), cr
     if stat.st_mode & libc::S_IFMT != libc::S_IFCHR {
         return Err(crate::errno::EINVAL);
     }
-    with_inode_lock(host, &stat, || {
+    lock_current_inode(host, (stat.st_dev, stat.st_ino), || {
         table_record_key(&device_key(&stat), attributes)
     })
 }
@@ -687,6 +687,16 @@ pub fn with_inode_lock<T>(
     if (actual.st_dev, actual.st_ino) != key {
         return Err(crate::errno::from_darwin(libc::ESTALE));
     }
+    lock_current_inode(host, key, action)
+}
+
+/// The caller just inspected this host inode with recording enabled.
+/// Revalidate after waiting for the lock, when the path may have changed.
+fn lock_current_inode<T>(
+    host: Host,
+    key: (i32, u64),
+    action: impl FnOnce() -> Result<T, crate::errno::Errno>,
+) -> Result<T, crate::errno::Errno> {
     if HELD_INODE_LOCKS.with(|held| held.borrow().contains(&key)) {
         return action();
     }
@@ -859,7 +869,7 @@ fn record_inode(
     }
     let epoch = mode_epoch()?;
     let stat = host_stat(host)?;
-    let result = with_inode_lock(host, &stat, || {
+    let result = lock_current_inode(host, (stat.st_dev, stat.st_ino), || {
         if stat.st_mode & libc::S_IFMT == libc::S_IFCHR {
             let previous = table_lookup_key(&device_key(&stat));
             if previous != Attr::default() {
@@ -1603,6 +1613,22 @@ mod tests {
 
     /// A process's threads share its lock file, so they exclude each other
     /// on the same inode and not on another one.
+    #[test]
+    fn recording_rechecks_the_inode_after_locking() {
+        let (_guard, root) = crate::vfs::test_view();
+        let path = root.join("inode-lock-replaced");
+        let replacement = root.join("inode-lock-new");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::write(&replacement, b"").unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let host = Host::Path(&name);
+        let stat = host_stat(host).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let result = lock_current_inode(host, (stat.st_dev, stat.st_ino), || Ok(()));
+        assert_eq!(result, Err(crate::errno::from_darwin(libc::ESTALE)));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn inode_locks_exclude_this_process_s_threads_by_inode() {
         use std::sync::mpsc;
