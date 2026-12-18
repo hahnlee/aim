@@ -1,16 +1,14 @@
 //! inotify over kqueue EVFILT_VNODE.
 //!
 //! An inotify fd is a kqueue with one vnode knote per watch. Directory
-//! watches keep a snapshot of their entries; a vnode event rescans the
-//! directory and turns the differences into IN_CREATE, IN_DELETE and (for
-//! entries whose size or mtime changed) IN_MODIFY + IN_CLOSE_WRITE. A
+//! watches consume named local mutations when the vnode generation matches.
+//! Other changes use a snapshot diff. A
 //! write into a file changes nothing of its directory's vnode on Darwin,
 //! so a directory watch that asks for IN_MODIFY or IN_CLOSE_WRITE also has
 //! a knote on each regular file in it, which reports them for that entry.
 //! A file watch reports IN_MODIFY/IN_CLOSE_WRITE on writes. Self events
 //! (IN_ATTRIB, IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED) come from the
-//! knote. Rename pairing (IN_MOVED_FROM/TO cookies) is not reported: a
-//! rename inside a watched directory shows as delete + create.
+//! knote. Local renames carry paired move cookies.
 //!
 //! Events are decoded into a queue when read or polled; while the queue
 //! is not empty, a user event keeps the kqueue readable. A vnode note may
@@ -23,6 +21,7 @@
 //! on all of them (the inotify's own kqueue cannot be waited on for that: a
 //! nested kqueue that is already readable does not report another note).
 
+pub(super) mod direct;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, Weak};
@@ -83,6 +82,9 @@ struct Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
+        if self.dir.is_some() {
+            direct::unregister(self.fd);
+        }
         for fd in std::iter::once(self.fd).chain(self.entries.values().copied()) {
             if let Err(error) = fdtab::close_fork_private(fd) {
                 crate::diag!("inotify private watch close: errno {error}");
@@ -272,35 +274,39 @@ fn sync_entries(kq: i32, wd: i32, w: &mut Watch, mirror: Option<i32>) {
         }
         keep
     });
-    for name in files.keys() {
-        if w.entries.contains_key(*name) {
-            continue;
-        }
-        let mut path = w.host.as_bytes().to_vec();
-        path.push(b'/');
-        path.extend_from_slice(name);
-        let Ok(path) = CString::new(path) else {
-            continue;
-        };
-        // SAFETY: an event-only open of the entry.
-        let efd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        if efd < 0 {
-            continue;
-        }
-        if register_note(kq, efd, entry_udata(wd, efd), mirror) {
-            w.entries.insert((*name).clone(), efd);
-        } else {
-            // SAFETY: our entry fd.
-            unsafe { libc::close(efd) };
-        }
+    let missing: Vec<_> = files
+        .keys()
+        .filter(|n| !w.entries.contains_key(**n))
+        .map(|n| (**n).clone())
+        .collect();
+    for name in missing {
+        watch_entry(kq, wd, w, mirror, &name);
     }
 }
-
+fn watch_entry(kq: i32, wd: i32, w: &mut Watch, mirror: Option<i32>, name: &[u8]) {
+    let mut path = w.host.as_bytes().to_vec();
+    path.push(b'/');
+    path.extend_from_slice(name);
+    let Ok(path) = CString::new(path) else {
+        return;
+    };
+    // SAFETY: an event-only open of the entry.
+    let efd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if efd < 0 {
+        return;
+    }
+    if register_note(kq, efd, entry_udata(wd, efd), mirror) {
+        w.entries.insert(name.to_vec(), efd);
+    } else {
+        // SAFETY: our entry fd.
+        unsafe { libc::close(efd) };
+    }
+}
 /// Keep the kqueue readable while decoded events wait in the queue.
 fn signal_pending(kq: i32, on: bool) -> bool {
     let k = libc::kevent {
@@ -416,7 +422,10 @@ pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
         return -(errno::last() as i64);
     }
     s.next_wd += 1;
-    let dir = is_dir.then(|| snapshot(&r.host));
+    let dir = is_dir.then(|| {
+        direct::register(wfd, &r.host, false);
+        snapshot(&r.host)
+    });
     let mut w = Watch {
         fd: wfd,
         dev_ino,
@@ -473,7 +482,10 @@ pub(super) fn install_watch(
     if !register(fd, wd, raw, mirror) {
         return Err(errno::last());
     }
-    let dir = (st.st_mode & libc::S_IFMT == libc::S_IFDIR).then(|| snapshot(&host));
+    let dir = (st.st_mode & libc::S_IFMT == libc::S_IFDIR).then(|| {
+        direct::register(raw, &host, false);
+        snapshot(&host)
+    });
     let mut w = Watch {
         fd: file.into_raw_fd(),
         dev_ino,
@@ -531,61 +543,110 @@ fn decode(fd: i32, s: &mut State, wd: i32, notes: u32) {
         return;
     };
     let mut out = Vec::new();
+    let mut touched = None;
     let dir_flag = if w.dir.is_some() { IN_ISDIR } else { 0 };
     if let Some(old) = &mut w.dir {
         if notes & (libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_ATTRIB) != 0 {
-            let new = snapshot(&w.host);
-            for (name, e) in &new {
-                let isdir = if e.3 { IN_ISDIR } else { 0 };
-                match old.get(name) {
-                    None => {
-                        out.push((IN_CREATE | isdir, name.clone()));
-                        // Written before its knote could see it.
-                        if !e.3 && e.1 > 0 {
-                            out.push((IN_MODIFY, name.clone()));
-                            out.push((IN_CLOSE_WRITE, name.clone()));
+            if let Some(changes) = direct::take(w.fd) {
+                use std::os::unix::ffi::OsStrExt;
+                use std::os::unix::fs::MetadataExt;
+                let base = std::path::Path::new(std::ffi::OsStr::from_bytes(w.host.as_bytes()));
+                let mut names = HashMap::new();
+                for c in changes {
+                    names.insert(c.name.clone(), c.mask);
+                    out.push((c.mask, c.name, c.cookie));
+                }
+                for (name, last) in &names {
+                    old.remove(name);
+                    if let Ok(m) = base
+                        .join(std::ffi::OsStr::from_bytes(name))
+                        .symlink_metadata()
+                    {
+                        old.insert(
+                            name.clone(),
+                            (
+                                m.ino(),
+                                m.size() as i64,
+                                m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+                                m.is_dir(),
+                            ),
+                        );
+                        if m.is_file() && m.len() > 0 && last & IN_CREATE != 0 {
+                            out.push((IN_MODIFY, name.clone(), 0));
+                            out.push((IN_CLOSE_WRITE, name.clone(), 0));
                         }
                     }
-                    Some(o) if o.0 == e.0 && (o.1, o.2) != (e.1, e.2) && !e.3 => {
-                        out.push((IN_MODIFY, name.clone()));
-                        out.push((IN_CLOSE_WRITE, name.clone()));
-                    }
-                    Some(o) if o.0 != e.0 => {
-                        out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone()));
-                        out.push((IN_CREATE | isdir, name.clone()));
-                    }
-                    _ => {}
                 }
-            }
-            for (name, o) in old.iter() {
-                if !new.contains_key(name) {
-                    out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone()));
+                touched = Some(names);
+            } else {
+                let new = snapshot(&w.host);
+                for (name, e) in &new {
+                    let isdir = if e.3 { IN_ISDIR } else { 0 };
+                    match old.get(name) {
+                        None => {
+                            out.push((IN_CREATE | isdir, name.clone(), 0));
+                            // Written before its knote could see it.
+                            if !e.3 && e.1 > 0 {
+                                out.push((IN_MODIFY, name.clone(), 0));
+                                out.push((IN_CLOSE_WRITE, name.clone(), 0));
+                            }
+                        }
+                        Some(o) if o.0 == e.0 && (o.1, o.2) != (e.1, e.2) && !e.3 => {
+                            out.push((IN_MODIFY, name.clone(), 0));
+                            out.push((IN_CLOSE_WRITE, name.clone(), 0));
+                        }
+                        Some(o) if o.0 != e.0 => {
+                            out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone(), 0));
+                            out.push((IN_CREATE | isdir, name.clone(), 0));
+                        }
+                        _ => {}
+                    }
                 }
+                for (name, o) in old.iter() {
+                    if !new.contains_key(name) {
+                        out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone(), 0));
+                    }
+                }
+                *old = new;
             }
-            *old = new;
         }
     } else if notes & (libc::NOTE_WRITE | libc::NOTE_EXTEND) != 0 {
-        out.push((IN_MODIFY, Vec::new()));
-        out.push((IN_CLOSE_WRITE, Vec::new()));
+        out.push((IN_MODIFY, Vec::new(), 0));
+        out.push((IN_CLOSE_WRITE, Vec::new(), 0));
     }
-    if w.dir.is_some() {
+    if let Some(names) = touched {
+        if w.mask & (IN_MODIFY | IN_CLOSE_WRITE) != 0 {
+            for name in names.into_keys() {
+                if let Some(entry) = w.entries.remove(&name) {
+                    if let Err(error) = fdtab::close_fork_private(entry) {
+                        crate::diag!("inotify private entry close: errno {error}");
+                    }
+                }
+                if w.dir.as_ref().unwrap().get(&name).is_some_and(|e| !e.3) {
+                    watch_entry(fd, wd, w, mirror, &name);
+                }
+            }
+        }
+    } else if w.dir.is_some() {
         sync_entries(fd, wd, w, mirror);
     }
     if notes & libc::NOTE_ATTRIB != 0 {
-        out.push((IN_ATTRIB | dir_flag, Vec::new()));
+        out.push((IN_ATTRIB | dir_flag, Vec::new(), 0));
     }
     if notes & libc::NOTE_RENAME != 0 {
-        out.push((IN_MOVE_SELF | dir_flag, Vec::new()));
+        out.push((IN_MOVE_SELF | dir_flag, Vec::new(), 0));
     }
     let gone = notes & (libc::NOTE_DELETE | libc::NOTE_REVOKE) != 0;
     if gone {
-        out.push((IN_DELETE_SELF | dir_flag, Vec::new()));
+        out.push((IN_DELETE_SELF | dir_flag, Vec::new(), 0));
     }
     let mask = w.mask;
     let mut fired = false;
-    for (m, name) in out {
+    for (m, name, cookie) in out {
         if m & mask & IN_ALL_EVENTS != 0 {
-            s.push(event(wd, m, &name));
+            let mut e = event(wd, m, &name);
+            e[8..12].copy_from_slice(&cookie.to_ne_bytes());
+            s.push(e);
             fired = true;
         }
     }
@@ -1097,6 +1158,9 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
             }),
             entries: r.seq(|r| (r.bytes(), r.i32())).into_iter().collect(),
         };
+        if watch.dir.is_some() {
+            direct::register(fd, &watch.host, true);
+        }
         (wd, watch)
     });
     let next_wd = r.i32();

@@ -68,7 +68,9 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
             let want = a[2] as u32 & 0o7777;
             let mode = host_mode(want, libc::S_IFDIR);
             // SAFETY: host path.
-            let res = errno::check(unsafe { libc::mkdir(r.host.as_ptr(), mode) } as i64);
+            let res = errno::check(super::inotify::direct::create(&r.host, true, || unsafe {
+                libc::mkdir(r.host.as_ptr(), mode)
+            }) as i64);
             if res == 0 {
                 let host = Host::Path(&r.host);
                 // The host's group and other bits (its umask applied), the
@@ -380,13 +382,14 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                 Err(error) => return -(error as i64),
             };
             // SAFETY: resolved host path.
-            let result = unsafe {
-                if a[2] & AT_REMOVEDIR != 0 {
-                    libc::rmdir(r.host.as_ptr())
-                } else {
-                    libc::unlink(r.host.as_ptr())
-                }
-            };
+            let result =
+                super::inotify::direct::delete(&r.host, a[2] & AT_REMOVEDIR != 0, || unsafe {
+                    if a[2] & AT_REMOVEDIR != 0 {
+                        libc::rmdir(r.host.as_ptr())
+                    } else {
+                        libc::unlink(r.host.as_ptr())
+                    }
+                });
             if result == 0 {
                 return super::fscrypt::removed(root)
                     .map(|_| 0)
@@ -431,7 +434,9 @@ pub fn symlinkat(a: [u64; 6]) -> i64 {
                     .unwrap_or_else(|error| -(error as i64));
             }
             // SAFETY: host path.
-            let res = errno::check(unsafe { libc::symlink(t.as_ptr(), r.host.as_ptr()) } as i64);
+            let res = errno::check(super::inotify::direct::create(&r.host, false, || unsafe {
+                libc::symlink(t.as_ptr(), r.host.as_ptr())
+            }) as i64);
             if res == 0 {
                 if let Err(error) = attrs::created(Host::Path(&r.host), || r.guest.clone(), None) {
                     return -(error as i64);
@@ -561,7 +566,9 @@ pub fn linkat(a: [u64; 6]) -> i64 {
             if let Err(error) = super::fscrypt::link(Host::Path(&old.host), &new.host) {
                 return -(error as i64);
             }
-            errno::check(unsafe { libc::link(old.host.as_ptr(), new.host.as_ptr()) } as i64)
+            errno::check(super::inotify::direct::create(&new.host, false, || unsafe {
+                libc::link(old.host.as_ptr(), new.host.as_ptr())
+            }) as i64)
         }
         (None, None) => unreachable!(),
     }
@@ -649,7 +656,12 @@ pub fn renameat2(a: [u64; 6]) -> i64 {
         0
     };
     // SAFETY: host paths.
-    let r = unsafe { libc::renamex_np(old.host.as_ptr(), new.host.as_ptr(), hflags) };
+    let op = || unsafe { libc::renamex_np(old.host.as_ptr(), new.host.as_ptr(), hflags) };
+    let r = if hflags == libc::RENAME_SWAP {
+        op()
+    } else {
+        super::inotify::direct::rename(&old.host, &new.host, op)
+    };
     if r < 0 {
         let e = errno::last();
         return if e == libc::EXDEV {

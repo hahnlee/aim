@@ -557,15 +557,22 @@ fn openat_host(
     // Only an exclusive creation proves the file started empty. A lookup
     // alone can race a rename. Never truncate a concurrent writer's data
     // after publishing a newly created inode.
-    let fresh = creating && flags & O_TRUNC != 0 && hflags & libc::O_CREAT != 0;
+    let fresh = creating
+        && (flags & O_TRUNC != 0 || super::inotify::direct::active())
+        && hflags & libc::O_CREAT != 0;
     let extra = if fresh { libc::O_EXCL } else { 0 };
     // SAFETY: host path from the resolver.
-    let fd = unsafe {
+    let op = || unsafe {
         libc::open(
             r.host.as_ptr(),
             (hflags & !libc::O_TRUNC) | extra,
             host_create_mode as libc::c_uint,
         )
+    };
+    let fd = if fresh {
+        super::inotify::direct::create(&r.host, false, op)
+    } else {
+        op()
     };
     if fd < 0 && fresh && flags & O_EXCL == 0 && errno::last() == errno::EEXIST {
         // Recheck permissions on the winning file without assigning it

@@ -506,6 +506,38 @@ static void tmpfile_and_linkat(void) {
   close(dfd);
 }
 
+// No entry survives until read, so a directory snapshot alone loses the batch.
+static void inotify_transient(void) {
+  CHECK(mkdir(p("batch"), 0700) == 0);
+  int in = inotify_init1(IN_NONBLOCK);
+  int wd = inotify_add_watch(in, p("batch"), IN_CREATE | IN_DELETE | IN_MOVE);
+  CHECK(wd > 0);
+  CHECK(mkdir(p("batch/a"), 0700) == 0);
+  CHECK(rename(p("batch/a"), p("batch/b")) == 0);
+  CHECK(rmdir(p("batch/b")) == 0);
+  char buf[4096];
+  ssize_t n = read(in, buf, sizeof buf);
+  size_t off = 0;
+  unsigned cookie = 0;
+  unsigned masks[] = {IN_CREATE, IN_MOVED_FROM, IN_MOVED_TO, IN_DELETE};
+  for (int i = 0; i < 4; ++i) {
+    if (n <= 0 || off + sizeof(struct inotify_event) > (size_t)n) {
+      CHECK(0);
+      break;
+    }
+    struct inotify_event* e = (struct inotify_event*)(buf + off);
+    CHECK(e->wd == wd && e->mask == (masks[i] | IN_ISDIR));
+    CHECK(e->len && !strcmp(e->name, i < 2 ? "a" : "b"));
+    if (i == 1) cookie = e->cookie;
+    if (i == 2) CHECK(cookie && e->cookie == cookie);
+    off += sizeof(*e) + e->len;
+  }
+  CHECK(n > 0 && off == (size_t)n);
+  CHECK(read(in, buf, sizeof buf) == -1 && errno == EAGAIN);
+  close(in);
+  CHECK(rmdir(p("batch")) == 0);
+}
+
 static void inotify_dir(void) {
   mkdir(p("watch"), 0755);
   int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -629,6 +661,7 @@ int main(int argc, char** argv) {
   RUN(memfd_and_seals);
   RUN(tmpfile_and_linkat);
   RUN(inotify_dir);
+  RUN(inotify_transient);
   RUN(inotify_unwatched_changes);
   RUN(inotify_write_into_entry);
   DONE();
