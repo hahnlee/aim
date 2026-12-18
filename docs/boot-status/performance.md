@@ -2,6 +2,26 @@
 
 [Boot status](../boot-status.md)
 
+## APK member index
+
+Native library lookup checks the final 22 bytes before searching the ZIP
+comment window. ZIP32 local offsets and stored lengths occupy eight bytes
+per entry. Empty and compressed entries still delimit the preceding member.
+Address arithmetic widens to 64 bits before adding the local header.
+
+Across 245 image APKs with 168,041 entries, requested reads fell from
+25,417,493 to 15,333,648 bytes and combined index capacities from
+4,032,984 to 1,344,328 bytes. With the files open and one warm-up per
+build, median elapsed time per pass fell from 1.740 to 1.258 ms in 16
+alternating pairs, all faster. These totals describe the corpus, not
+simultaneously resident memory. Four separate diagnostic boots through
+ten seconds after completion recorded 96 archive scans and 423,876 entries.
+
+In 64 uninstrumented serial headless boots against 6c7459cb4, guest-init
+medians were 1.808 vs 1.802 s with empty DATA and 1.469 vs 1.461 s on
+restart. Only 15 of 32 pairs were faster. Summed CPU including children
+was lower in 20 pairs. The local savings have no clear boot-time effect.
+
 ## Verity identity batches
 
 Fork admission and bulk unmap transfer the existing 80-byte frames in

@@ -6,35 +6,39 @@
 //! headers (APPNOTE.TXT sections 4.3.6, 4.3.7, 4.3.12, 4.3.16; Zip64 is not
 //! read, as APKs do not use it).
 
-/// A member: where its local header is, and its size and method.
+/// Keep ZIP32 offsets and lengths at their on-disk width. Compressed and
+/// empty members delimit the previous entry but contain no mappable bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Member {
-    header: u64,
-    size: u64,
-    stored: bool,
+    header: u32,
+    stored_len: u32,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as u64)
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u64> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as u64)
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
 /// The members of a zip file of `size` bytes, sorted by header offset.
 /// `read(offset, len)` reads that much of the file.
 pub fn members(size: u64, read: impl Fn(u64, usize) -> Option<Vec<u8>>) -> Option<Vec<Member>> {
-    // The end record is the last 22 bytes plus a comment of up to 64 KiB.
-    let tail_len = size.min(22 + 0xffff);
-    let tail = read(size - tail_len, tail_len as usize)?;
+    // An uncommented ZIP ends with the fixed record. Only search the full
+    // comment window when the last 22 bytes do not start with its signature.
+    let mut tail = read(size.checked_sub(22)?, 22)?;
+    if !tail.starts_with(b"PK\x05\x06") {
+        let len = size.min(22 + 0xffff);
+        tail = read(size - len, len as usize)?;
+    }
     let end = (0..=tail.len().checked_sub(22)?)
         .rev()
         .find(|&i| tail[i..i + 4] == *b"PK\x05\x06")?;
     let count = u16_at(&tail, end + 10)? as usize;
     let dir_len = u32_at(&tail, end + 12)?;
     let dir_at = u32_at(&tail, end + 16)?;
-    let dir = read(dir_at, dir_len as usize)?;
+    let dir = read(u64::from(dir_at), dir_len as usize)?;
     let mut out = Vec::with_capacity(count);
     let mut at = 0;
     for _ in 0..count {
@@ -42,8 +46,11 @@ pub fn members(size: u64, read: impl Fn(u64, usize) -> Option<Vec<u8>>) -> Optio
             return None;
         }
         out.push(Member {
-            stored: u16_at(&dir, at + 10)? == 0,
-            size: u32_at(&dir, at + 20)?,
+            stored_len: if u16_at(&dir, at + 10)? == 0 {
+                u32_at(&dir, at + 20)?
+            } else {
+                0
+            },
             header: u32_at(&dir, at + 42)?,
         });
         at += 46
@@ -61,18 +68,20 @@ pub fn stored_at(
     read: impl Fn(u64, usize) -> Option<Vec<u8>>,
 ) -> Option<(u64, u64)> {
     let i = members
-        .partition_point(|m| m.header <= off)
+        .partition_point(|m| u64::from(m.header) <= off)
         .checked_sub(1)?;
     let m = members[i];
-    if !m.stored {
+    if m.stored_len == 0 {
         return None;
     }
-    let local = read(m.header, 30)?;
+    let header = u64::from(m.header);
+    let local = read(header, 30)?;
     if local[..4] != *b"PK\x03\x04" {
         return None;
     }
-    let start = m.header + 30 + u16_at(&local, 26)? + u16_at(&local, 28)?;
-    (start <= off && off < start + m.size).then_some((start, m.size))
+    let start = header + 30 + u16_at(&local, 26)? + u16_at(&local, 28)?;
+    let len = u64::from(m.stored_len);
+    (start <= off && off < start + len).then_some((start, len))
 }
 
 #[cfg(test)]
@@ -118,6 +127,47 @@ mod tests {
         out.extend_from_slice(&3u16.to_le_bytes());
         out.extend_from_slice(b"end");
         out
+    }
+
+    #[test]
+    fn comment_window_is_read_only_when_needed() {
+        let mut z = zip(&[("a", b"bytes", true)], 0);
+        z.truncate(z.len() - 5);
+        let mut expected = None;
+        for comment in [0, 3, u16::MAX] {
+            let mut bytes = z.clone();
+            bytes.extend_from_slice(&comment.to_le_bytes());
+            bytes.extend(std::iter::repeat_n(0, comment as usize));
+            let reads = std::cell::RefCell::new(Vec::new());
+            let members = members(bytes.len() as u64, |at, len| {
+                reads.borrow_mut().push(len);
+                bytes
+                    .get(at as usize..at as usize + len)
+                    .map(<[u8]>::to_vec)
+            })
+            .unwrap();
+            assert_eq!(reads.borrow()[0], 22);
+            assert_eq!(reads.borrow().len(), if comment == 0 { 2 } else { 3 });
+            assert_eq!(&members, expected.get_or_insert_with(|| members.clone()));
+        }
+        assert!(members(21, |_, _| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn local_data_can_cross_the_zip32_offset_limit() {
+        let m = Member {
+            header: u32::MAX - 10,
+            stored_len: 4,
+        };
+        let start = u64::from(m.header) + 30;
+        let local = |at, len| {
+            assert_eq!(at, u64::from(m.header));
+            let mut header = vec![0; len];
+            header[..4].copy_from_slice(b"PK\x03\x04");
+            Some(header)
+        };
+        assert_eq!(stored_at(&[m], start + 3, local), Some((start, 4)));
+        assert_eq!(stored_at(&[m], start + 4, local), None);
     }
 
     #[test]
