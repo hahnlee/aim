@@ -18,7 +18,15 @@ In 64 separate uninstrumented headless boots, median guest-init time
 moved from 1.850 to 1.825 s with empty DATA (9/16 pairs improved) and
 1.483 to 1.474 s on restart (10/16). At completion, summed CPU time
 including children moved from 6.189 to 6.218 s and 5.353 to 5.266 s.
-The lease improvement was more consistent than the end-to-end change.
+A second build comparison (32 boots) gave 1.809 vs 1.822 s with empty
+DATA and 1.445 vs 1.434 s on restart. The lease improvement was more
+consistent than the end-to-end change.
+
+On 12 pairs of identical DATA clones, median paired changes at 60 s
+were −3.04 CPU seconds including children and −14.5 MiB summed
+footprint. Child CPU exceeded 30 s in nine control runs and five
+candidate runs. Median live-process CPU rose from 75.8 to 80.6 s.
+This workload mix does not establish a system-wide CPU or memory gain.
 
 ## Executable module lifetimes
 
