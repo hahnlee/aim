@@ -3,6 +3,8 @@
 // processes by fork and SCM_RIGHTS. Seals belong to the memfd, not to the
 // fd or the process.
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/capability.h>
 #include <sys/mman.h>
@@ -281,6 +283,44 @@ static void seals_across_scm_rights(void) {
   close(sv[0]);
 }
 
+static sigjmp_buf fault_return;
+static volatile sig_atomic_t fault_code;
+static void catch_fault(int sig, siginfo_t* info, void* context) {
+  fault_code = info->si_code;
+  siglongjmp(fault_return, sig);
+}
+
+static int read_fault(volatile char* p) {
+  struct sigaction sa = {.sa_sigaction = catch_fault, .sa_flags = SA_SIGINFO};
+  struct sigaction old_bus, old_segv;
+  sigaction(SIGBUS, &sa, &old_bus);
+  sigaction(SIGSEGV, &sa, &old_segv);
+  int sig = sigsetjmp(fault_return, 1);
+  if (!sig) (void)*p;
+  sigaction(SIGBUS, &old_bus, NULL);
+  sigaction(SIGSEGV, &old_segv, NULL);
+  return sig;
+}
+
+static void executable_eof(void) {
+  int fd = memfd_create("eof", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE + 1) == 0);
+  char* x = mmap(NULL, 3 * PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(x != MAP_FAILED);
+  CHECK(x[PAGE] == 0 && read_fault(x + 2 * PAGE) == SIGBUS && fault_code == BUS_ADRERR);
+  CHECK(ftruncate(fd, PAGE) == 0);
+  CHECK(read_fault(x + PAGE) == SIGBUS && fault_code == BUS_ADRERR);
+  CHECK(mprotect(x + PAGE, PAGE, PROT_NONE) == 0);
+  CHECK(read_fault(x + PAGE) == SIGSEGV && fault_code == SEGV_ACCERR);
+  CHECK(mprotect(x + PAGE, PAGE, PROT_READ) == 0 && read_fault(x + PAGE) == SIGBUS);
+  CHECK(pwrite(fd, "x", 1, PAGE) == 1 && x[PAGE] == 'x');
+  CHECK(read_fault(x + 2 * PAGE) == SIGBUS);
+  CHECK(ftruncate(fd, 3 * PAGE) == 0 && x[2 * PAGE] == 0);
+  CHECK(ftruncate(fd, 0) == 0 && read_fault(x) == SIGBUS);
+  CHECK(munmap(x, 3 * PAGE) == 0);
+  close(fd);
+}
+
 // The recipient already exists when the sender creates the executable
 // object. It extends the object beyond a broker extent, then exits.
 static void executable_transfer(void) {
@@ -322,10 +362,12 @@ static void executable_transfer(void) {
   CHECK(pread(fd, &c, 1, tail) == 1 && c == 'Z');
   FORK_OR_SKIP(shrinker);
   if (shrinker == 0) {
-    if (ftruncate(fd, 0) || ftruncate(fd, tail + PAGE)) _exit(7);
+    if (ftruncate(fd, 0)) _exit(7);
     _exit(0);
   }
   CHECK(waitpid(shrinker, &status, 0) == shrinker && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(read_fault(x) == SIGBUS && fault_code == BUS_ADRERR);
+  CHECK(ftruncate(fd, tail + PAGE) == 0);
   CHECK(x[0] == 0 && pread(fd, &c, 1, tail) == 1 && c == 0);
   CHECK(munmap(x, PAGE) == 0);
   close(fd);
@@ -822,6 +864,7 @@ int main(int argc, char** argv) {
   RUN(seals_across_fork);
   RUN(seals_across_scm_rights);
   RUN(fixed_data_across_scm_rights);
+  RUN(executable_eof);
   RUN(executable_growth);
   RUN(partial_exec_conversion);
   RUN(seals_and_views);

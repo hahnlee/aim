@@ -82,6 +82,7 @@ pub const F_SEAL_EXEC: u32 = 0x20;
 const F_ALL_SEALS: u32 = 0x3f;
 
 const PAGE: u64 = 16384;
+pub(super) mod eof;
 
 /// `st_flags` of a memfd file (both set). Ashmem's mark has UF_OPAQUE
 /// instead of UF_HIDDEN; guest files have neither.
@@ -116,6 +117,7 @@ struct Memfd {
     /// The file's path once this process put its [`VIEW_ATTR`] on it (a
     /// fork child puts its own there by it).
     viewer: Option<PathBuf>,
+    eof: Vec<eof::Guard>,
     orphaned: bool,
 }
 
@@ -126,6 +128,7 @@ impl Memfd {
             anon: None,
             views: Vec::new(),
             viewer: None,
+            eof: Vec::new(),
             orphaned: false,
         }
     }
@@ -835,11 +838,20 @@ pub(super) fn truncate(fd: i32, len: i64, k: Key) -> i64 {
         return -(EPERM as i64);
     }
     if len < st.st_size && distributed(fd) {
-        return super::binder::truncate_memfd(fd, len as u64).map_or_else(|e| -(e as i64), |()| 0);
+        if let Err(e) = super::binder::truncate_memfd(fd, len as u64) {
+            return -(e as i64);
+        }
+        return eof::resized(k, fd, len as u64).map_or_else(|e| -(e as i64), |()| 0);
     }
     let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
     if result == 0 && len < st.st_size {
         discard_tail(k, len as u64);
+    }
+    if result == 0
+        && len != st.st_size
+        && let Err(e) = eof::resized(k, fd, len as u64)
+    {
+        return -(e as i64);
     }
     result
 }
@@ -900,6 +912,10 @@ pub fn reopen(fd: i32, host_flags: i32) -> Option<i64> {
         }
     } else if truncating {
         discard_tail(key_of(&st), 0);
+    }
+    if truncating && let Err(e) = eof::resized(key_of(&st), new, 0) {
+        unsafe { libc::close(new) };
+        return Some(-(e as i64));
     }
     drop(_guard);
     drop(_seals);
@@ -1315,7 +1331,9 @@ fn remove_views(m: &mut HashMap<Key, Memfd>, lo: u64, hi: u64) -> bool {
         return false;
     }
     let mut last = false;
+    let mut changed = false;
     for f in m.values_mut() {
+        changed |= !eof::cut(&mut f.eof, lo, hi).is_empty();
         if !f.views.iter().any(|&(b, n, _)| b < hi && lo < b + n) {
             continue;
         }
@@ -1333,6 +1351,9 @@ fn remove_views(m: &mut HashMap<Key, Memfd>, lo: u64, hi: u64) -> bool {
             }
         }
         last |= f.orphaned && f.views.is_empty();
+    }
+    if changed {
+        eof::publish(m);
     }
     last
 }
@@ -1370,7 +1391,32 @@ pub fn note_alias(from: u64, to: u64, len: u64) {
                 (lo < hi).then(|| (k, to + (lo - from), hi - lo, off + (lo - start)))
             })
             .collect();
+        let guards: Vec<_> = m
+            .iter()
+            .flat_map(|(&k, f)| {
+                f.eof.iter().filter_map(move |r| {
+                    let lo = from.max(r.lo);
+                    let hi = (from + len).min(r.hi);
+                    (lo < hi).then(|| {
+                        (
+                            k,
+                            eof::Guard {
+                                lo: to + (lo - from),
+                                hi: to + (hi - from),
+                                prot: r.prot,
+                            },
+                        )
+                    })
+                })
+            })
+            .collect();
         let replaced = remove_views(m, to, to + len);
+        if !guards.is_empty() {
+            for (k, r) in guards {
+                m.get_mut(&k).unwrap().eof.push(r);
+            }
+            eof::publish(m);
+        }
         for (k, start, len, off) in aliases {
             m.get_mut(&k).unwrap().views.push((start, len, off));
         }
@@ -1528,6 +1574,11 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
         return Shared::Done(-(errno::last() as i64));
     }
     seal_view(fd, target, len, prot);
+    if off + len > st.st_size as u64
+        && let Err(e) = eof::refresh(k, st.st_size as u64)
+    {
+        return Shared::Done(-(e as i64));
+    }
     Shared::Done(target as i64)
 }
 
@@ -1659,6 +1710,9 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
             if libc::ftruncate(fd, (at + n) as i64) < 0 {
                 return Some(-(errno::last() as i64));
             }
+            if let Err(e) = eof::resized(k, fd, at + n) {
+                return Some(-(e as i64));
+            }
         }
         if pos.is_none() {
             libc::lseek(fd, (at + n) as i64, libc::SEEK_SET);
@@ -1731,8 +1785,10 @@ pub(super) fn exec_reset() -> Result<(), errno::Errno> {
                 retire_viewer(f)?;
             }
             f.views.clear();
+            f.eof.clear();
         }
         m.retain(|_, f| !f.orphaned);
+        eof::publish(m);
         Ok(())
     })
 }
@@ -1755,6 +1811,11 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
             w.u64(v.1);
             w.u64(v.2);
         });
+        w.seq(f.eof.iter(), |w, g| {
+            w.u64(g.lo);
+            w.u64(g.hi);
+            w.i32(g.prot);
+        });
         w.opt(f.viewer.as_ref(), |w, p| w.str(&p.to_string_lossy()));
     });
 }
@@ -1767,18 +1828,27 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
                 name: r.str(),
                 anon: r.opt(|r| (r.u64(), r.u64())),
                 views: r.seq(|r| (r.u64(), r.u64(), r.u64())),
+                eof: r.seq(|r| eof::Guard {
+                    lo: r.u64(),
+                    hi: r.u64(),
+                    prot: r.i32(),
+                }),
                 viewer: r.opt(|r| PathBuf::from(r.str())),
                 // fdtab restores next; each inherited descriptor clears this.
                 orphaned: true,
             },
         )
     });
-    with(|m| m.extend(v));
+    with(|m| {
+        m.extend(v);
+        eof::publish(m);
+    });
 }
 
 /// The child has its parent's shared views, so it puts its own
 /// [`VIEW_ATTR`] on the files the parent had put its on.
 pub(super) fn after_fork_child() -> Result<(), errno::Errno> {
+    eof::child();
     with(|m| {
         for f in m.values_mut() {
             if f.viewer.is_none() {

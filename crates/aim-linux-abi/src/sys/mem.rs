@@ -934,6 +934,9 @@ pub fn mprotect(a: [u64; 6]) -> i64 {
     }
     let result = mprotect_owned(a);
     if result == 0 {
+        if let Err(e) = super::memfd::eof::changed_protection(addr, addr + len, host_prot(a[2])) {
+            return -(e as i64);
+        }
         vm_account::with(|s| s.protect(addr, addr + len, writable));
     }
     result

@@ -23,7 +23,8 @@ ring across AIM processes and checks APFS generations.
 The Binder host distributes 2 MiB Mach entries for writable executable
 memfds. A receiver can attach after conversion and both sides can grow
 the object after fork. Shrinking clears discarded bytes across shared
-entries. Existing aliases beyond EOF still need fault enforcement.
+entries. Converted shared views fault with SIGBUS on whole pages beyond
+EOF and regain their requested protections when the file grows.
 Standalone runs use local Mach objects. Fixed-size data mappings reuse
 shared pages or sealed snapshots. APFS still supplies descriptor identity,
 seals, length, initial bytes and ordinary mutable data.

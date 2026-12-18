@@ -56,6 +56,7 @@ pub(super) const EPOLL_ARM: u32 = 35;
 pub(super) const INOTIFY_ASYNC: u32 = 36;
 
 pub(super) const TIMER_SLACK: u32 = 37;
+pub(super) const MEMFD_REVALIDATE: u32 = 38;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -628,6 +629,13 @@ pub(super) fn signals_answered() {
 fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
     use crate::errno::{EINVAL, EIO, ENOENT, EPERM, ESRCH};
     match op {
+        MEMFD_REVALIDATE => {
+            let k = (r.u64(), r.u64());
+            if !r.ok() || !crate::sys::pidns::contains(peer) {
+                return err(EPERM);
+            }
+            crate::sys::memfd::eof::revalidate(k).map_or_else(err, |()| reply(0, |_| {}))
+        }
         CONSUMED => {
             let fd = r.i32();
             let events = r.bytes();
