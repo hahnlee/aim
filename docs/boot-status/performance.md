@@ -41,7 +41,17 @@ copying the path, before filesystem lookup. Median times across runs
 For private expedited membarrier, a parked guest thread can synchronize
 through its wait word. A successful compare-exchange acquires the park
 entry and releases to the exit swap, including through a wake. This leaves
-the wake token intact. Running peers and SYNC_CORE still use Mach.
+the wake token intact. A blocking epoll kevent with host-only buffers also
+publishes a wait word. The peer acquires the barrier through an exit swap
+before copying events to guest memory. Running peers and SYNC_CORE still
+use Mach.
+
+In four instrumented boots, alternating the kevent shortcut across calls
+within each process gave median SystemServer peer walk times of 80.4 µs
+without it (421 calls) and 15.7 µs with it (423 calls). The latter avoided
+a median 65 Mach state queries. These samples cover private memory barriers
+with more than 25 thread table entries, including work after boot until
+shutdown. They measure the walk, not the full syscall or role service.
 
 In two diagnostic boot pairs against 6141ca81e, the SystemServer main
 thread spent 9.13 and 9.49 ms on private barriers between PMS and AMS

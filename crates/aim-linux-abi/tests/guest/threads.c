@@ -21,6 +21,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -240,6 +242,44 @@ static void *ponger(void *arg) {
     futex(&pong, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
   }
   return NULL;
+}
+
+struct epoll_peer {
+  int ep;
+  atomic_int entered;
+  int result;
+};
+
+static void *wait_for_edge(void *arg) {
+  struct epoll_peer *peer = arg;
+  struct epoll_event event;
+  atomic_store(&peer->entered, 1);
+  int n = epoll_wait(peer->ep, &event, 1, 3000);
+  peer->result = n == 1 && event.data.u64 == 42 && (event.events & EPOLLIN);
+  return NULL;
+}
+
+static void test_barrier_epoll(void) {
+  const char *t = "barrier_epoll";
+  struct epoll_peer peer = {.ep = epoll_create1(0)};
+  int fd = eventfd(0, EFD_NONBLOCK);
+  struct epoll_event event = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 42};
+  CHECK(t, fd >= 0 && epoll_ctl(peer.ep, EPOLL_CTL_ADD, fd, &event) == 0, "setup");
+  CHECK(t, syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0, "register");
+  pthread_t waiter;
+  CHECK(t, pthread_create(&waiter, NULL, wait_for_edge, &peer) == 0, "thread");
+  while (!atomic_load(&peer.entered)) sched_yield();
+  usleep(10000);
+  int failed = 0;
+  for (int i = 0; i < 32; i++)
+    failed |= syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) != 0;
+  uint64_t one = 1;
+  failed |= write(fd, &one, sizeof(one)) != sizeof(one);
+  pthread_join(waiter, NULL);
+  int again = epoll_wait(peer.ep, &event, 1, 0);
+  close(fd);
+  close(peer.ep);
+  CHECK(t, !failed && peer.result && again == 0, "one-shot delivery across barriers");
 }
 
 static void test_futex(void) {
@@ -1285,6 +1325,7 @@ static const struct test tests[] = {
     {"syscall_cost", test_syscall_cost},
     {"create_join_detach", test_create_join_detach},
     {"mutex_condvar", test_mutex_condvar},
+    {"barrier_epoll", test_barrier_epoll},
     {"futex", test_futex},
     {"shared_futex", test_shared_futex},
     {"pthread_kill_sa_onstack", test_pthread_kill_onstack},

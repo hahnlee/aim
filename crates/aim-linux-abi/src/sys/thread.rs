@@ -83,6 +83,7 @@ pub struct Thread {
     ctx: *mut GuestContext,
     pub sig: ThreadSignals,
     pub park: Parker,
+    host_wait: AtomicBool,
     pub(super) fork_wait: fork_wait::Wait,
     clear_child_tid: AtomicU64,
     robust_list: AtomicU64,
@@ -136,6 +137,7 @@ impl Thread {
             ctx,
             sig: ThreadSignals::new(mask),
             park: Parker::default(),
+            host_wait: AtomicBool::new(false),
             fork_wait: fork_wait::Wait::default(),
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
@@ -415,7 +417,17 @@ fn host_running(port: libc::mach_port_t) -> Option<bool> {
     }
 }
 
-/// For a memory-only barrier, first try synchronizing through the parker.
+/// Publish a wait that accesses only host buffers. The exit swap acquires
+/// every intervening barrier before the next guest memory access.
+pub(super) fn host_wait<R>(wait: impl FnOnce() -> R) -> R {
+    let Some(th) = current() else { return wait() };
+    th.host_wait.store(true, SeqCst);
+    let result = wait();
+    th.host_wait.swap(false, SeqCst);
+    result
+}
+
+/// For a memory-only barrier, first try synchronizing through a wait word.
 /// Call `f` with the Mach port of every remaining guest peer that is
 /// running (on a core or waiting for one), under the table lock, so none
 /// can finish exiting meanwhile. A thread whose state cannot be read
@@ -424,7 +436,15 @@ pub fn each_running_other(sync_core: bool, mut f: impl FnMut(libc::mach_port_t))
     with_table(|t| {
         for th in t.values() {
             let p = th.pthread.load(SeqCst);
-            if p == 0 || is_current(th) || (!sync_core && th.park.barrier_if_parked()) {
+            if p == 0
+                || is_current(th)
+                || (!sync_core
+                    && (th.park.barrier_if_parked()
+                        || th
+                            .host_wait
+                            .compare_exchange(true, true, SeqCst, SeqCst)
+                            .is_ok()))
+            {
                 continue;
             }
             // SAFETY: the table lock pins the pthread.

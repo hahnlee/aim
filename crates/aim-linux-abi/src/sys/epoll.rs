@@ -1535,7 +1535,11 @@ fn wait(epfd: i32, events: u64, maxevents: i32, timeout: Option<libc::timespec>,
         // must take the table transaction before reading their local kqueue.
         let shared = ep.group.get().is_some() || super::shared_files::active();
         let (n, woke) = if !shared && polling.is_none() {
-            let n = fetch_events(wait.as_ref());
+            let n = if ms == 0 {
+                fetch_events(wait.as_ref())
+            } else {
+                super::thread::host_wait(|| fetch_events(wait.as_ref()))
+            };
             (n, n != 0)
         } else {
             let mut fds = [

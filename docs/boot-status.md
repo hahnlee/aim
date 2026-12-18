@@ -4,7 +4,17 @@ The default image boots Android 16 through the original SystemServer and
 PackageManagerService, reaches `sys.boot_completed=1` and launches Settings.
 Device and per-app Mac windows use the same SystemServer boot.
 
+[Role startup and native wait diagrams](boot-status/role-startup.md) trace
+the user 0 role decision and the main thread wake through ForegroundThread.
+
 ## Latest check · 2026-12-18
+
+Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
+can now synchronize with peers waiting in kevent on host-only buffers.
+Across 16 serial boots with the same single-buffer read path in both builds,
+median guest-init time was 2.069 vs 2.145 s fresh and 1.629 vs 1.664 s on
+restart. Median surviving-process CPU seconds were 5.405 vs 5.325 and
+4.02 vs 3.97 respectively. The faster barrier did not shorten these boots.
 
 Guest-init and Linux processes share the inode metadata generation and
 directory creation counters in the runtime kernfs mapping. Inode locks use exact
@@ -54,11 +64,13 @@ Process record lookups use the PID index. Guest [memory reports](boot-status/fil
 exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
 Each calling thread now retains one request buffer up to 32 KiB.
-Against ab183a0ba, 24 alternating pairs of 20,000 small calls measured
-median p50 of 10.12 vs 10.08 µs and p90 of 12.335 vs 12.040 µs.
-In 16 serial boots (four samples per condition), median guest-init time
-was 1.980 vs 1.996 s fresh and 1.711 vs 1.604 s on restart. Variation
-before Zygote limits attribution to Binder.
+
+Single-buffer regular file reads use Darwin read or pread after the
+existing offset and verity checks. In 12 alternating pairs of 32,768
+cached 4 KiB reads, host thread CPU per call fell from 410 to 372 ns
+sequentially and 346 to 307 ns at a fixed offset. In 16 serial boots
+against 8ba6793df, median guest-init time was 1.943 vs 1.907 s fresh
+and 1.645 vs 1.677 s on restart. Overall boot impact is inconclusive.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.
