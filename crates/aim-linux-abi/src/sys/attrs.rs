@@ -749,22 +749,22 @@ pub fn record_checked(
     guest: impl FnOnce() -> String,
     a: Attr,
 ) -> Result<(), crate::errno::Errno> {
-    record_inode(host, guest, a, true)
+    if !recording() {
+        return Ok(());
+    }
+    record_inode(host, host_stat(host)?, guest, a, true)
 }
 
 /// [`record_checked`]: `a` over what the inode has recorded, or with
 /// `merge` false, as all it has (a new inode has nothing to keep).
 fn record_inode(
     host: Host,
+    stat: libc::stat,
     guest: impl FnOnce() -> String,
     a: Attr,
     merge: bool,
 ) -> Result<(), crate::errno::Errno> {
-    if !recording() {
-        return Ok(());
-    }
     let epoch = mode_epoch()?;
-    let stat = host_stat(host)?;
     let result = lock_current_inode(host, stat, |_| {
         if stat.st_mode & libc::S_IFMT == libc::S_IFCHR {
             let previous = table_lookup_key(&device_key(&stat));
@@ -879,47 +879,56 @@ pub fn created(
     guest: impl FnOnce() -> String,
     mode: Option<u32>,
 ) -> Result<(), crate::errno::Errno> {
+    created_with(host, guest, None, |_| mode)
+}
+
+/// Use the same child identity for mode derivation, inheritance and the
+/// lock's post-acquisition identity check.
+pub(super) fn created_with(
+    host: Host,
+    guest: impl FnOnce() -> String,
+    checked_parent: Option<(&CStr, &libc::stat)>,
+    mode: impl FnOnce(u16) -> Option<u32>,
+) -> Result<(), crate::errno::Errno> {
     if !recording() {
         return Ok(());
     }
     let guest = guest();
-    let parent_name = guest
-        .rsplit_once('/')
-        .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
-        .ok_or(crate::errno::EINVAL)?;
-    let parent = vfs::resolve(vfs::LINUX_AT_FDCWD, parent_name.as_bytes(), true)?;
-    let mut parent_stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(parent.host.as_ptr(), &mut parent_stat) } < 0 {
-        return Err(crate::errno::last());
-    }
-    apply(
-        Host::Path(&parent.host),
-        || parent.guest.clone(),
-        &mut parent_stat,
-    );
-    created_in(host, guest, mode, &parent.host, &parent_stat)
-}
+    let resolved;
+    let mut parent_stat_buf: libc::stat;
+    let (parent, parent_stat) = if let Some(pair) = checked_parent {
+        pair
+    } else {
+        let parent_name = guest
+            .rsplit_once('/')
+            .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
+            .ok_or(crate::errno::EINVAL)?;
+        resolved = vfs::resolve(vfs::LINUX_AT_FDCWD, parent_name.as_bytes(), true)?;
 
-/// Record a new inode using the directory checked for creation.
-pub(super) fn created_in(
-    host: Host,
-    guest: String,
-    mode: Option<u32>,
-    parent: &CStr,
-    parent_stat: &libc::stat,
-) -> Result<(), crate::errno::Errno> {
+        parent_stat_buf = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(resolved.host.as_ptr(), &mut parent_stat_buf) } < 0 {
+            return Err(crate::errno::last());
+        }
+        apply(
+            Host::Path(&resolved.host),
+            || resolved.guest.clone(),
+            &mut parent_stat_buf,
+        );
+        (resolved.host.as_c_str(), &parent_stat_buf)
+    };
+    let child = host_stat(host)?;
+    let mut mode = mode(child.st_mode);
     let (uid, mut gid) = ids(FS);
-    super::fscrypt::inherit(Host::Path(parent), parent_stat.st_dev, host)?;
-    let mut mode = mode;
+    super::fscrypt::inherit(Host::Path(parent), parent_stat.st_dev, host, child.st_mode)?;
     if parent_stat.st_mode & libc::S_ISGID != 0 {
         gid = parent_stat.st_gid;
-        let child = host_stat(host)?;
         if child.st_mode & libc::S_IFMT == libc::S_IFDIR {
             mode = Some(mode.unwrap_or(child.st_mode as u32 & 0o7777) | libc::S_ISGID as u32);
         }
     }
     record_inode(
         host,
+        child,
         || guest,
         Attr {
             uid: Some(uid),
@@ -1464,6 +1473,17 @@ mod tests {
                 gid: Some(1077),
                 mode: Some(0o2000 | (0o751 & !umask)),
             })
+        );
+        let sticky = guest("created-once/sticky");
+        assert_eq!(
+            super::super::fsops::mkdirat([at, sticky.as_ptr() as u64, 0o1751, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            guest_attr(Host::Path(&host("created-once/sticky")))
+                .unwrap()
+                .mode,
+            Some(0o3000 | (0o751 & !umask))
         );
         let file = guest("created-once/file");
         let fd = super::super::fs::openat([at, file.as_ptr() as u64, 0o101, 0o640, 0, 0]);

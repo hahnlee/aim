@@ -75,22 +75,17 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
                 let host = Host::Path(&r.host);
                 // The host's group and other bits (its umask applied), the
                 // owner bits and S_ISVTX the guest asked for.
-                let guest_mode = if attrs::recording() {
-                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                    // SAFETY: host path, local buffer.
-                    if unsafe { libc::lstat(r.host.as_ptr(), &mut st) } < 0 {
-                        return -(errno::last() as i64);
-                    }
-                    let made = st.st_mode as u32 & 0o7777;
-                    Some(
-                        (made & (0o077 | libc::S_ISGID as u32))
-                            | (want & 0o700)
-                            | (want & libc::S_ISVTX as u32),
-                    )
-                } else {
-                    None
-                };
-                if let Err(error) = attrs::created(host, || r.guest.clone(), guest_mode) {
+                if let Err(error) = attrs::created_with(
+                    host,
+                    || r.guest.clone(),
+                    None,
+                    |made| {
+                        Some(
+                            (made as u32 & (0o077 | libc::S_ISGID as u32))
+                                | (want & (0o700 | libc::S_ISVTX as u32)),
+                        )
+                    },
+                ) {
                     return -(error as i64);
                 }
                 let dir = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
@@ -121,9 +116,12 @@ pub fn mknodat(a: [u64; 6]) -> i64 {
     let res = mknod_host(&r, mode);
     if res == 0 {
         let host = Host::Path(&r.host);
-        if let Err(error) = super::fs::created_mode(host, mode)
-            .and_then(|mode| attrs::created(host, || r.guest.clone(), mode))
-        {
+        if let Err(error) = attrs::created_with(
+            host,
+            || r.guest.clone(),
+            None,
+            |made| Some(super::fs::created_mode(made, mode)),
+        ) {
             return -(error as i64);
         }
     }

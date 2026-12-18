@@ -13,7 +13,9 @@ after checking the Darwin PID and exec generation. Each of 256 buckets
 can hold 64 distinct active keys before returning ENOLCK.
 
 FD-based metadata changes use the inode stat revalidated under the lock
-for permission checks. Path operations retain separate symlink handling.
+for permission checks. File and directory creation reuse the initial child
+stat for mode and policy inheritance, then recheck identity under the lock.
+Path operations retain separate symlink handling.
 
 When pinning a registered Binder FD, the ABI skips host type and FUSE
 marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
