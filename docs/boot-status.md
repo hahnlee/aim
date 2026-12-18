@@ -16,7 +16,8 @@ DATA file offsets, fs-verity admission and enable operations use separate
 keys in the shared lease table. Concurrent enable attempts return EBUSY.
 The native fs-verity owner issues anonymous pipes for writers and writer
 denials. Conflict checks scan only claims for the same inode identity.
-The last close across FD transfers signals EOF to the owner.
+The owner checks kernel pipe identities only on writer import. The last
+close across FD transfers signals EOF to the owner.
 
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. File and directory creation reuse the initial child

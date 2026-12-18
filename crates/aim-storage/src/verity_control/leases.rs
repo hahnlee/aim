@@ -5,8 +5,7 @@ use crate::{inode_lease::Identity, pipe_identity};
 use Operation::{AdoptWriter, Denial, Exclusive, Writer};
 
 struct Claim {
-    _reader: PrivateFd,
-    key: pipe_identity::Key,
+    reader: PrivateFd,
     kind: Operation,
 }
 pub(super) struct Registry {
@@ -83,8 +82,12 @@ impl Registry {
         if kind == AdoptWriter {
             let fd = proof.ok_or_else(|| error(libc::EINVAL))?;
             let key = pipe_identity::key(fd.as_raw_fd())?.ok_or_else(|| error(libc::EINVAL))?;
-            if matching.any(|c| c.kind == Writer && c.key == key) {
-                return Ok(None);
+            // Only imports need a kernel identity. The retained reader
+            // reports the same two pipe handles in the opposite order.
+            for claim in matching.filter(|c| c.kind == Writer) {
+                if pipe_identity::info(claim.reader.as_raw_fd())? == (key.1, key.0) {
+                    return Ok(None);
+                }
             }
             return Err(error(libc::EINVAL));
         }
@@ -100,7 +103,6 @@ impl Registry {
             return Err(error(libc::EBUSY));
         }
         let (reader, writer) = crate::private_fd::pipe()?;
-        let key = pipe_identity::key(writer.as_raw_fd())?.ok_or_else(|| error(libc::EPROTO))?;
         let fd = reader.as_raw_fd();
         let event = libc::kevent {
             ident: fd as _,
@@ -124,14 +126,7 @@ impl Registry {
             return Err(io::Error::last_os_error());
         }
         self.readers.insert(fd, identity);
-        self.claims.insert(
-            (identity, fd),
-            Claim {
-                _reader: reader,
-                key,
-                kind,
-            },
-        );
+        self.claims.insert((identity, fd), Claim { reader, kind });
         Ok(Some(writer))
     }
 }
@@ -215,6 +210,18 @@ mod tests {
                     .unwrap(),
             );
         }
+        // The second writer for this inode must match its own reader.
+        registry
+            .request(identity, AdoptWriter, Some(&writers[0]))
+            .unwrap();
+        assert_eq!(
+            registry
+                .request(identity, AdoptWriter, Some(&writers[1]))
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
         drop(writers);
         registry
             .request(identity, AdoptWriter, Some(&live))
