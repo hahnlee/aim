@@ -90,6 +90,17 @@ pub mod vm {
     /// Protection, max protection and "shared" of the region containing (or
     /// following) `addr`, with its bounds.
     pub fn region(addr: u64) -> Option<(u64, u64, i32, bool)> {
+        basic_region(addr).map(|(lo, hi, info)| (lo, hi, info[0], info[3] != 0))
+    }
+
+    /// Only prove write eligibility when one region covers the whole request.
+    pub fn permits_write(lo: u64, hi: u64) -> bool {
+        basic_region(lo).is_some_and(|(start, end, info)| {
+            start <= lo && hi <= end && info[1] & libc::PROT_WRITE != 0
+        })
+    }
+
+    fn basic_region(addr: u64) -> Option<(u64, u64, [i32; 9])> {
         let mut a = addr;
         let mut size = 0u64;
         let mut info = [0i32; 9];
@@ -107,7 +118,7 @@ pub mod vm {
                 &mut obj,
             )
         };
-        (kr == 0).then_some((a, a + size, info[0], info[3] != 0))
+        (kr == 0).then_some((a, a + size, info))
     }
 
     /// Map a second, shared view of `[src, src+len)` and give it `prot`.

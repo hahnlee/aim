@@ -515,6 +515,14 @@ static void seals_and_views(void) {
   CHECK(mprotect(ro, PAGE, PROT_READ) == 0);
   errno = 0;
   CHECK(mprotect(ro, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == EACCES);
+  // A writable first region must not hide a sealed second region.
+  char* pair = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(pair != MAP_FAILED);
+  CHECK(mmap(pair + PAGE, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == pair + PAGE);
+  errno = 0;
+  CHECK(mprotect(pair, 2 * PAGE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+  CHECK(munmap(pair, 2 * PAGE) == 0);
   // Conversion to executable-capable memory keeps the write denial.
   CHECK(mprotect(ro, PAGE, PROT_READ | PROT_EXEC) == 0);
   errno = 0;
