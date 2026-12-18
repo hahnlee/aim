@@ -38,7 +38,7 @@ struct Table {
     memfd_owner: AtomicI32,
     inode_epoch: AtomicU64,
     inode_locks: [super::inode_lock::Bucket; 256],
-    offset_locks: [super::inode_lock::Bucket; 256],
+    lease_locks: [super::inode_lock::Bucket; 256],
     creations: [Creations; CREATION_SLOTS],
     journal: Journal,
     entries: [Entry; SLOTS],
@@ -566,7 +566,23 @@ impl Drop for MemfdLock {
 const CREATION_SLOTS: usize = 4096;
 
 /// Shared by guest-init and the syscall layer for the runtime's lifetime.
+#[derive(Clone)]
 pub struct InodeState(Arc<Region>);
+
+/// Owned because an enable build can outlive its admission guard.
+pub struct LeaseLock {
+    state: InodeState,
+    key: u64,
+    index: usize,
+    pid: u32,
+}
+impl Drop for LeaseLock {
+    fn drop(&mut self) {
+        if self.pid == std::process::id() {
+            self.state.lease_bucket(self.key).release(self.index);
+        }
+    }
+}
 
 #[repr(C)]
 pub struct Creations {
@@ -589,12 +605,34 @@ impl InodeState {
         bucket.lock(device, inode)
     }
 
-    // Offset operations can nest metadata changes on the same inode.
-    // Keep the two lock domains independent.
+    // The low 62 bits are the inode digest. Reserve the top two for
+    // independent offset, admission and enable locks on the same inode.
+    fn lease_bucket(&self, key: u64) -> &super::inode_lock::Bucket {
+        let index = ((key ^ (key >> 62)) & 255) as usize;
+        // SAFETY: the mapping outlives this reference and buckets are atomic.
+        unsafe { &(*(self.0.0 as *const Table)).lease_locks[index] }
+    }
+
     pub(crate) fn lock_offset(&self, device: i32, slot: u64) -> io::Result<super::InodeLock<'_>> {
-        // The lease slot already contains 62 bits of the identity digest.
-        let bucket = unsafe { &(*(self.0.0 as *const Table)).offset_locks[(slot & 255) as usize] };
-        bucket.lock(device, slot)
+        self.lease_bucket(slot).lock(device, slot)
+    }
+
+    pub(crate) fn admission(&self, device: i32, slot: u64) -> io::Result<LeaseLock> {
+        self.claim(device, slot | (1 << 62), true)
+    }
+
+    pub(crate) fn try_enable(&self, device: i32, slot: u64) -> io::Result<LeaseLock> {
+        self.claim(device, slot | (2 << 62), false)
+    }
+
+    fn claim(&self, device: i32, key: u64, wait: bool) -> io::Result<LeaseLock> {
+        let index = self.lease_bucket(key).claim(device, key, wait)?;
+        Ok(LeaseLock {
+            state: self.clone(),
+            key,
+            index,
+            pid: std::process::id(),
+        })
     }
 
     pub fn epoch(&self) -> &AtomicU64 {

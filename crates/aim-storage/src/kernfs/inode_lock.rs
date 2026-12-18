@@ -76,20 +76,32 @@ impl Bucket {
     }
 
     pub(super) fn lock(&self, device: i32, inode: u64) -> io::Result<InodeLock<'_>> {
+        let index = self.claim(device, inode, true)?;
+        Ok(InodeLock(&self.slots[index].owner))
+    }
+
+    pub(super) fn release(&self, index: usize) {
+        self.slots[index].owner.store(0, Release);
+    }
+
+    pub(super) fn claim(&self, device: i32, inode: u64, wait: bool) -> io::Result<usize> {
         let me = current()?;
         let mut misses = 0u32;
         'retry: loop {
             let gate = self.enter(me)?;
             let mut free = None;
             let used = self.used.load(Relaxed) as usize;
-            for slot in &self.slots[..used] {
+            for (index, slot) in self.slots[..used].iter().enumerate() {
                 let id = slot.owner.load(Acquire);
                 if id == 0 {
-                    free.get_or_insert(slot);
+                    free.get_or_insert(index);
                 } else if slot.device.load(Relaxed) == device && slot.inode.load(Relaxed) == inode {
-                    if id != me && misses % 64 == 63 && gone(id)? {
-                        free = Some(slot);
+                    if id != me && (!wait || misses % 64 == 63) && gone(id)? {
+                        free = Some(index);
                         break;
+                    }
+                    if !wait {
+                        return Err(io::Error::from_raw_os_error(libc::EBUSY));
                     }
                     drop(gate);
                     misses = misses.wrapping_add(1);
@@ -105,22 +117,23 @@ impl Bucket {
                 // Publish the range before the owner. A crash can leave an
                 // empty slot, never a live owner outside the scanned range.
                 self.used.store((used + 1) as u32, Relaxed);
-                free = Some(&self.slots[used]);
+                free = Some(used);
             }
             if free.is_none() {
-                for slot in &self.slots {
+                for (index, slot) in self.slots.iter().enumerate() {
                     let id = slot.owner.load(Acquire);
                     if id == 0 || (id != me && gone(id)?) {
-                        free = Some(slot);
+                        free = Some(index);
                         break;
                     }
                 }
             }
-            let slot = free.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOLCK))?;
+            let index = free.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOLCK))?;
+            let slot = &self.slots[index];
             slot.device.store(device, Relaxed);
             slot.inode.store(inode, Relaxed);
             slot.owner.store(me, Release);
-            return Ok(InodeLock(&slot.owner));
+            return Ok(index);
         }
     }
 }
@@ -136,12 +149,19 @@ mod tests {
         if let Some(pid) = std::env::args().find_map(|a| a.strip_prefix("parent=")?.parse().ok()) {
             let state = InodeState::open(&path(pid)).unwrap();
             let _held = state.lock(1, 42).unwrap();
+            let _admission = state.admission(1, 42).unwrap();
+            let _enable = state.try_enable(1, 42).unwrap();
+            assert_eq!(
+                state.try_enable(1, 43).err().unwrap().raw_os_error(),
+                Some(libc::EBUSY)
+            );
             // No Rust destructors or atexit hooks.
             unsafe { libc::_exit(42) }
         }
         let root = path(std::process::id());
         std::fs::create_dir(&root).unwrap();
         let state = InodeState::open(&root).unwrap();
+        let live = state.try_enable(1, 43).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -155,7 +175,9 @@ mod tests {
         let held = state.lock(1, 42).unwrap();
         // Device XOR inode is the same, but the full keys are distinct.
         let other = state.lock(2, 41).unwrap();
-        drop((held, other));
+        let admission = state.admission(1, 42).unwrap();
+        let enable = state.try_enable(1, 42).unwrap();
+        drop((held, other, admission, enable, live));
         retire(&root).unwrap();
         std::fs::remove_dir(root).unwrap();
     }

@@ -2,7 +2,7 @@
 //! Admission is always acquired before the writer lock. Only final descriptor
 //! close releases a lease: explicitly unlocking would revoke surviving aliases.
 //!
-//! Each device has one file per lock kind. The 62-bit identity hash selects
+//! Writer and denial carriers use one file per device and kind. The 62-bit identity hash selects
 //! a byte range. Darwin owns the locks across dup, fork and SCM_RIGHTS.
 //! Only transferable writers carry their slot in the file position.
 //! A hash collision shares exclusion for two identities (2^-62 per pair).
@@ -96,7 +96,7 @@ pub struct Inode(Arc<Inner>);
 struct LeaseDirectory {
     /// As the caller names it.
     given: PathBuf,
-    offsets: OnceLock<crate::kernfs::InodeState>,
+    state: OnceLock<crate::kernfs::InodeState>,
     /// Canonical.
     path: PathBuf,
     descriptor: PrivateFd,
@@ -105,7 +105,7 @@ struct LeaseDirectory {
 static DIRECTORIES: Mutex<Vec<Arc<LeaseDirectory>>> = Mutex::new(Vec::new());
 pub struct Admission {
     inode: Inode,
-    _metadata: PrivateFd,
+    _metadata: crate::kernfs::LeaseLock,
 }
 pub struct WriterLease {
     inode: Inode,
@@ -115,7 +115,7 @@ pub struct ExclusiveLease {
     inode: Inode,
     descriptor: PrivateFd,
 }
-pub type EnableSlot = ExclusiveLease;
+pub type EnableSlot = crate::kernfs::LeaseLock;
 fn duplicate(fd: BorrowedFd<'_>) -> io::Result<PrivateFd> {
     PrivateFd::allocate(|| {
         let result = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -174,7 +174,7 @@ fn lease_directory(given: &Path) -> io::Result<Arc<LeaseDirectory>> {
     }
     let directory = Arc::new(LeaseDirectory {
         given: given.to_path_buf(),
-        offsets: OnceLock::new(),
+        state: OnceLock::new(),
         path,
         descriptor,
         node: (stat.st_dev, stat.st_ino),
@@ -314,7 +314,9 @@ impl Inode {
         if Identity::from_fd(self.source())? != self.identity() {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        let metadata = self.locked_file("admission", libc::LOCK_EX)?;
+        let metadata = self
+            .state()?
+            .admission(self.identity().dev as i32, self.slot() as u64)?;
         Ok(Admission {
             inode: self.clone(),
             _metadata: metadata,
@@ -322,23 +324,23 @@ impl Inode {
     }
     // The lease directory lives directly under the runtime root. Attach
     // once before publishing a description so I/O needs no spare host FD.
-    fn offsets(&self) -> io::Result<&crate::kernfs::InodeState> {
+    fn state(&self) -> io::Result<&crate::kernfs::InodeState> {
         let directory = &self.0.directory;
-        if let Some(state) = directory.offsets.get() {
+        if let Some(state) = directory.state.get() {
             return Ok(state);
         }
         let root = directory.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let state = crate::kernfs::InodeState::open(root)?;
-        Ok(directory.offsets.get_or_init(|| state))
+        Ok(directory.state.get_or_init(|| state))
     }
     pub fn prepare_offsets(&self) -> io::Result<()> {
-        self.offsets().map(|_| ())
+        self.state().map(|_| ())
     }
     pub fn offset_lock(&self) -> io::Result<crate::kernfs::InodeLock<'_>> {
         if Identity::from_fd(self.source())? != self.identity() {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        self.offsets()?
+        self.state()?
             .lock_offset(self.identity().dev as i32, self.slot() as u64)
     }
     /// Adopt the actual carrier under admission and verify that it is an
@@ -402,13 +404,9 @@ impl Admission {
         })
     }
     pub fn enable_slot(&self) -> io::Result<EnableSlot> {
-        let descriptor = self
-            .inode
-            .locked_file("enable", libc::LOCK_EX | libc::LOCK_NB)?;
-        Ok(ExclusiveLease {
-            inode: self.inode.clone(),
-            descriptor,
-        })
+        self.inode
+            .state()?
+            .try_enable(self.identity().dev as i32, self.inode.slot() as u64)
     }
     pub fn exclusive(&self) -> io::Result<ExclusiveLease> {
         let descriptor = self
@@ -601,7 +599,7 @@ pub(crate) mod tests {
             }
         }
     }
-    fn busy(result: io::Result<ExclusiveLease>) {
+    fn busy<T>(result: io::Result<T>) {
         assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::EBUSY));
     }
     #[test]
@@ -895,7 +893,6 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let inode = &fixture.inode;
         let admission = inode.admission().unwrap();
-        assert_eq!(access(&admission._metadata), libc::O_WRONLY);
         let writer = admission.writer().unwrap();
         assert_eq!(access(&writer.descriptor), libc::O_RDONLY);
         busy(admission.deny_writers());
@@ -1056,14 +1053,14 @@ pub(crate) mod tests {
             &fixture.inode.0.directory,
             &replacement.0.directory
         ));
-        drop(replacement.admission().unwrap());
-        assert!(fs::read_dir(&locks).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".admission")
-        }));
+        let admission = replacement.admission().unwrap();
+        let enable = admission.enable_slot().unwrap();
+        let offset = replacement.offset_lock().unwrap();
+        assert!(fs::read_dir(&locks).unwrap().next().is_none());
+        drop((offset, admission));
+        busy(replacement.admission().unwrap().enable_slot());
+        drop(enable);
+        assert!(replacement.admission().unwrap().enable_slot().is_ok());
     }
     /// Inodes of one device share its lock files but not their locks: a
     /// reused inode number is another identity, and a writer carrier of
@@ -1109,7 +1106,7 @@ pub(crate) mod tests {
             .collect::<Vec<_>>();
         names.sort();
         let dev = fixture.inode.identity().dev;
-        let expected = ["admission", "denials", "writers"].map(|kind| format!("{dev:x}.{kind}"));
+        let expected = ["denials", "writers"].map(|kind| format!("{dev:x}.{kind}"));
         assert_eq!(names, expected);
     }
     #[test]

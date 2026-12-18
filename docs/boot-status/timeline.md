@@ -43,13 +43,6 @@ one 2,455 ms candidate. DATA attachment also fell from 285 to 266 ms.
 An initial fresh image missed the 9 s check. A second reached completion
 at 3.967 s. Neither fresh boot nor warm-ups enter the repeat series.
 
-Four alternating pairs against 96c3c3f15 used clones of one stopped DATA
-image, with each build cleaning its own previous runtime. Reducing shards
-for admission, offset and enable locks cut median lease files from 1,071
-to 559.5. Sampled sweep CPU fell from 187 to 174 ms. Boot and guest-init
-CPU improved in three pairs each. The 3 ms difference in boot medians
-is too small to establish a speedup.
-
 ## Data image attachment
 
 [DATA startup](../storage.md) waits for diskutil to attach the device
@@ -519,11 +512,11 @@ truncation and allocation. Read-only `O_TRUNC` takes a temporary lease.
 The fs-verity store reuses the type check's stat on the same borrowed
 descriptor to identify the inode. Writer admission rechecks identity.
 
-Each device uses four lease files for admission, writers, denials and
-enable operations. Only a transferable writer seeks to its slot so the
-receiver can validate it. Offset operations use the same 62-bit inode
-hash in a separate runtime shared-memory lock table. An open description
-needs no offset file, including after exec or Binder transfer.
+Each device uses two lease files for writers and denials. Only a
+transferable writer seeks to its slot so the receiver can validate it.
+The shared lease table uses the same 62-bit inode hash and two tag bits
+to separate offsets, admission and enable operations. Enable can outlive
+admission and excludes competing builds without waiting for them.
 
 With verity enabled, 180 guest open/close cycles took 16.35 vs 19.23 ms
 for creation, 11.03 vs 13.83 ms for `O_CREAT | O_TRUNC` on existing
