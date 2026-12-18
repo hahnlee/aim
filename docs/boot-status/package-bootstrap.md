@@ -90,7 +90,7 @@ real request, Binder registration, UID/GID 1082 and original capabilities, prote
 profile access, idle exit and reconnection. No dex2oat/profman child start is
 observed during deletion (2026-11-02).
 Original ArtManagerLocal is now constructed/registered in aim-system after its
-application-thread attachment, reusing OriginalArtOwner's PMS-free construction
+application-thread attachment, using ArtOwnerStartup's PMS-free construction
 (#2063 slice 3, disposable boot acceptance, 2026-11-02). It shares the canonical package and dex-use
 owners. A typed system-only deletion bridge acknowledges readiness against the
 same package-source capability and live process generation; duplicate/stale

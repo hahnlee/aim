@@ -2,17 +2,10 @@
 
 Status: accepted 2026-09-29 (migration tracked in #153); amended by ADR 0014: a service may also be served in the app process, its binder interface kept for compatibility.
 
-M4 D1 source: `NativePackageManagerService` provides the typed static entry
-points and native/local owner coordinator. Its ten redirect rows remain in
-`image/m4-package-switch/system-server-redirects.inactive`; no original image
-or active redirect changes are made. Activation requires the real native
-boot-session backend, the original UM/ART constructor dependencies and the C
-CTS/app gates. `NativePackageBootstrap` now supplies the concrete Java factory
-assembly over that typed native session; its source has not been activated or
-verified.
-The two unredirected PMS-bearing SystemServer calls retain the image's disabled
-OTA-dexopt and non-headless guards. This is the existing symbolic-redirect
-exception, not an additional runtime interception mechanism.
+SystemServer keeps Android's original PackageManagerService. The experimental
+replacement entry points and image switch have been removed. The separate
+app host still provides package services for apps running without SystemServer.
+The original PMS policy bridge remains active on full boots.
 
 The vendor bridge also exposes a UID1000-only read-only role hash diagnostic
 (#1306). It invokes the pinned original RoleServicePlatformHelperImpl with
@@ -473,16 +466,11 @@ stability and timing limits are recorded in boot-status.md.
   checked as the `nop` edit is (each site found as often as listed, the
   target a public static method of that signature) and verified as ART
   opens it, recorded on the `replace` of services.jar in
-  `image/overlay.toml`. On the M4 C branch, the first entry redirects PMS
+  `image/overlay.toml`. The first entry redirects PMS
   `main` to the device's package bootstrap entry. It synchronously attaches
   the original policy bridge after PlatformCompat registration and before
   calling original PMS `main` (#834). Attachment failure aborts bootstrap;
-  missing policy ownership is not replaced with a default. Original PMS
-  remains until the complete facade and C acceptance gates pass (#798).
-  The remaining planned users are M4's
-  slice C (PackageManagerService's `main` and its eleven uses in
-  SystemServer, UserManagerService's 15 calls) and a native `power`
-  (#668, core milestone). Details in
+  missing policy ownership is not replaced with a default. See
   [system-services.md](../system-services.md), "Redirected call sites".
 
 ### The app host, L1 (2026-10-16)
@@ -674,8 +662,7 @@ The app host runs the pinned original `DefaultPermissionGrantPolicy` in
 facade, whether default grants or the other local adapters initialize first
 (#2410). The grant wrapper binds its four native package reads to that same
 facade before the original policy constructor retains it; it never replaces
-another global owner. `NativePackageBootstrap` owns the internal in the separate
-native-PMS system_server path. Synchronous permission Binder mutations still
+another global owner. Synchronous permission Binder mutations still
 commit through the native access owner. That owner persists the default-grant
 fingerprint only after the policy returns and republishes its committed state
 before releasing pending application starts. An error keeps startup closed and
@@ -817,8 +804,8 @@ primary/secondary dex discovery, loader/ABI records, protobuf load and debounced
 atomic saves. Only PackageManagerService's ISA check is adapted in the vendor
 bridge. The same process now constructs/registers original ArtManagerLocal over
 those exact package/dex-use owners after application-thread attachment (#2063,
-slice 3). OriginalArtOwner separates construction from callback/receiver/job
-activation. A system-only deletion capability is bound to that native package
+slice 3). `ArtOwnerStartup` constructs the manager without activating callbacks,
+receivers or jobs. A system-only deletion capability is bound to that native package
 epoch and live process generation. Native maintenance and package-internal
 profile clears now use it (#2063 slice 4): each installd cache/code-cache pass
 is followed by original ART profile clearing under the canonical install lock.

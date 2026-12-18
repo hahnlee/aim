@@ -1,4 +1,4 @@
-//! Native BootSession lifecycle. Stage numbers match NativePackageBootstrap.Lifecycle.
+//! Package boot session lifecycle for the app host.
 use super::*;
 use aim_binder_host::{
     local::{Call, Reply, Service},
