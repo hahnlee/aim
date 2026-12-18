@@ -304,8 +304,12 @@ impl<S> Ioctl<S> {
 
 impl Ioctl {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_reserved(self.reserved.iter().copied())
+    }
+
+    pub(crate) fn encode_reserved(&self, reserved: impl ExactSizeIterator<Item = u32>) -> Vec<u8> {
         let segments: usize = self.segments.iter().map(|(_, b)| 12 + b.len()).sum();
-        let fds = 8 * self.fds.len() + 4 * self.reserved.len();
+        let fds = 8 * self.fds.len() + 4 * reserved.len();
         let mut w = Writer::with_capacity(28 + self.arg.len() + segments + fds);
         w.u32(IOCTL_VERSION).u32(self.cmd).bytes(&self.arg);
         w.u32(self.segments.len() as u32);
@@ -313,9 +317,9 @@ impl Ioctl {
             w.u64(*addr).bytes(bytes);
         }
         w.files(&self.fds, &self.file_classes, &self.regular, &self.sockets);
-        w.u32(self.reserved.len() as u32);
-        for fd in &self.reserved {
-            w.u32(*fd);
+        w.u32(reserved.len() as u32);
+        for fd in reserved {
+            w.u32(fd);
         }
         w.u32(self.grow as u32);
         w.0

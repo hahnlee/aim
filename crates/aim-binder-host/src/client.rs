@@ -938,13 +938,16 @@ impl BinderFile {
                 if reads {
                     t.reserved.refill(reserve);
                     io.grow = t.reserved.fds.len() >= reserve;
-                    io.reserved = t.reserved.fds.iter().map(|fd| *fd as u32).collect();
                 }
                 let port = self.thread_port(t, tid)?;
                 let msg = Msg {
                     id: wire::IOCTL,
                     ports,
-                    data: io.encode(),
+                    data: if reads {
+                        io.encode_reserved(t.reserved.fds.iter().map(|&fd| fd as u32))
+                    } else {
+                        io.encode()
+                    },
                 };
                 let r = match mach::call_thread(&mut t.buf, port, t.reply, &msg) {
                     Ok(r) if r.id == wire::REPLY => r,

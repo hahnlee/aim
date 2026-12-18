@@ -51,11 +51,13 @@ were 5.570 / 5.720 / **5.135** fresh and 4.215 / 4.910 / **4.055** on
 restart. These exclude exited processes. All builds used the same GPU daemon.
 
 Process record lookups use the PID index. Guest [memory reports](boot-status/files.md#memory-reports)
-exclude the runtime's own kernel tables. Across 32 alternating boots
-(eight samples per condition), median guest-init time before and after
-this exclusion was 2.043 vs 2.089 s fresh and 1.657 vs 1.618 s on restart.
-From Zygote start to completion the medians were 1.286 vs 1.264 s fresh
-and 1.118 vs 1.080 s on restart.
+exclude the runtime's own kernel tables. Binder reads encode reserved
+descriptors directly from the thread pool of placeholders. In 24 alternating
+pairs of 20,000 small calls, median p50 fell from 11.920 to 11.375 µs
+while process CPU per call rose from 14.17 to 14.27 µs. In 16 serial
+boots against 6ec3f4221 (four samples per condition), median guest-init
+time was 2.074 vs 1.927 s fresh and 1.650 vs 1.587 s on restart. The
+boot samples include unrelated startup variation.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.
