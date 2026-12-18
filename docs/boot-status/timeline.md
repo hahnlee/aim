@@ -53,12 +53,22 @@ is too small to establish a speedup.
 ## Data image attachment
 
 [DATA startup](../storage.md) waits for diskutil to attach the device
-and mounts its APFS volume with Disk Arbitration. The callback and
-kernel mount must agree. Against the [combined command](https://github.com/hahnlee/aim/issues/3232),
-[ten alternating repeat pairs](https://github.com/hahnlee/aim/issues/3234)
-showed a drop in median init wait from 84 to 22 ms and Zygote start
-from 848 to 802 ms. Guest-init CPU through 3.45 s rose from 1487 to
-1510 ms. One candidate logged a [secondary fork fallback](https://github.com/hahnlee/aim/issues/3175).
+and mounts the APFS volume with `mount_apfs` when owned by the caller.
+In six alternating pairs against Disk Arbitration on ee452b1d2, both
+builds reused the same stopped DATA file. Median attachment including
+mount fell from 263 to 218 ms, init wait from 69 to 25 ms and Zygote
+start from 561 to 509 ms. All six boots finished sooner (median 1.673
+vs 1.748 s). Guest-init CPU through 3.45 s rose from 1.504 to 1.550 s
+in the same window, which includes more post-boot work on faster boots.
+One [GMS unstable fault](https://github.com/hahnlee/aim/issues/3265)
+followed completion. The final mount check reads flags and both names
+from one statfs result.
+
+Keep the disposable DATA file in place between normal restarts. In a
+separate six-pair diagnostic on ee452b1d2, replacing it with a fresh
+APFS clone of the same stopped contents raised median mount time from
+79 to 100 ms and boot time from 1.735 to 1.780 s. The first boot after
+cloning remains useful for fixed-input comparisons.
 
 [boot-trace.py](../../tools/boot-trace.py) reports the DATA worker's
 duration and init's recorded wait separately. In six repeat boots of
@@ -124,6 +134,39 @@ pairs of stopped clones reduced median preload from 270 to 240 ms
 (faster in all six) and boot completion from 2.618 to 2.577 s (four
 faster). The full boot delta includes variation outside preload.
 
+### ART region release
+
+In six alternating pairs against e4af06903, batching adjacent free
+regions reduced median boot from 1.626 to 1.608 s (six wins, median
+paired gain 24 ms). Zygote CPU through 3.45 s fell from 526 to 489 ms,
+excluding children. Separate traces of the Zygote main thread between
+preload end and SystemServer run counted 16,392 `MADV_DONTNEED` calls
+before batching, 4,193 after batching free regions and 95 after also
+batching full clears. Time inside the calls fell from 11.06 to 3.41 to
+1.15 ms. All three traces requested about 4.31 GiB across multiple GCs.
+
+### Boot image compilation
+
+Six alternating pairs per comparison used the same host binaries and
+separately warmed clones of one disposable DATA image (2026-12-18).
+With `speed` on both the primary boot image and services.jar, boot fell
+from 1.638 to 1.603 s against `speed-profile` (five wins, median paired
+gain 30 ms). Zygote preload fell from 186 to 173 ms and package manager
+startup from 153 to 131 ms. Guest-init CPU through 3.45 s rose from
+1.627 to 1.669 s, excluding children. The derived shadow grew from
+296 to 534 MiB. Compiling only services.jar gave 1.626 vs 1.629 s for
+the original filters. Compiling only the primary image gave 1.622 vs
+1.607 s for both.
+
+Two ART runtime trials against 169d72c10 retained the default build.
+Each used six alternating pairs after warm-up. Inlining ARM64 LSE
+atomics measured 1.600 vs 1.602 s, with two [delayed Home binds](https://github.com/hahnlee/aim/issues/3286)
+in the control. Raising file read-ahead from 128 KiB to 2 MiB measured
+1.598 vs 1.595 s. Separate Zygote and SystemServer main-thread traces
+showed 231 vs 2,786 `MADV_WILLNEED` calls for about 344 MiB in both
+builds. Combined syscall time stayed at 9.8 ms. One candidate logged
+a [GMS unstable abort](https://github.com/hahnlee/aim/issues/3287).
+
 ### From package readiness to ActivityManager readiness
 
 On d5b6098f6 the SystemServer main thread spent 88–90 ms of CPU in
@@ -134,6 +177,29 @@ transactions in the interval. Of those, 61 idmap verifications took
 18 ms and 170 service registrations took 14–20 ms. The transaction
 times overlap the ioctls. The main thread also made 104 clones and
 spent 37–40 ms in 74 private futex waits just after thread creation.
+
+Hash map iteration skips ranges that have never held a key. In two
+diagnostic pairs after warm-up, the 14 BPF_MAP_GET_NEXT_KEY calls on
+the main thread took 1.48 and 16.15 ms before, 0.047 and 0.048 ms after.
+Each run returned three keys and eleven ENOENTs. Six uninstrumented
+alternating pairs on the same disposable DATA file measured 253 vs
+251 ms from PMS to AMS (five pairs faster), and 1.637 vs 1.627 s to
+boot completion (four faster). Guest-init CPU at 1.6 s was 589 vs
+591 ms, rising to 1.640 vs 1.652 s at the 3.45 s sampling cutoff.
+One [GMS unstable fault](https://github.com/hahnlee/aim/issues/3258)
+followed completion on the new build.
+
+#### Native thread policy inheritance
+
+On 2026-12-18 six alternating pairs used clones of one stopped DATA seed
+against 66727f210. Inheriting the creator's published constraints instead
+of refreshing every thread at pthread startup reduced PMS-to-AMS time
+by 23.5 ms and full boot by 50.6 ms (median paired differences).
+Other phases varied, including Zygote launch and Home startup.
+[Guest-init CPU](https://github.com/hahnlee/aim/issues/3248) sampled
+near boot completion was 593 vs 592 ms. At 3.45 s it was 1307 vs 1365 ms.
+From 900 ms after completion to the cutoff it was 298 vs 354 ms. This
+last window varies with boot duration. Child CPU is excluded.
 
 Thread creation holds one shared policy lock across all mounted cgroup
 hierarchies, retaining each hierarchy's state and fragment locks.
@@ -343,7 +409,8 @@ instead of 1.2 ms (medians); first boots reach zygote 0.2-0.4 s sooner
 
 After system aconfig setup, [mainline flag initialization](https://github.com/hahnlee/aim/issues/529)
 now runs alongside [SDK derivation](https://github.com/hahnlee/aim/issues/3231)
-and `init_user0`. A separate path trace showed mainline flag storage
+and `init_user0`, followed by classpath generation before the flag wait.
+A separate path trace showed mainline flag storage
 under `/metadata/aconfig` and vold preparing user storage under `/data`.
 The mainline socket service still starts after the flag writer exits.
 
@@ -359,7 +426,8 @@ CPU through 3.45 s fell from 1396 to 1368 ms, excluding child processes.
 Guest-init's kqueue watcher flags SIGCHLD before waking the boot loop.
 The loop checks restart deadlines on every step, but scans child PIDs
 only on notification or at the 100 ms safety poll. The synchronous
-linkerconfig wait still polls every millisecond and preserves all
+linkerconfig wait uses bounded kqueue waits, falls back to polling if
+registration fails, and preserves all
 [other exits in the same batch](https://github.com/hahnlee/aim/issues/3206).
 A separate trial with a 10 ms interruptible helper wait and a wake
 channel measured 2.341 s vs 2.281 s across eight alternating pairs.
@@ -377,7 +445,13 @@ median paired change from Zygote start to boot completion was −3 ms.
 Before PackageManager starts, SystemServer also reads
 [smaps](files.md#referenced-pages) on its main thread.
 
-The derived init script starts the BPF loader after user 0 DE setup,
+With the loader starting as soon as the full APEX override is installed,
+median time from configuration completion to Zygote fell from 260 to
+214 ms against 443bf21c1. BPF publication itself took 152 vs 158 ms
+and the interval to odsign start grew from 103 to 111 ms. Each image
+used clones of its own stopped DATA seed (ten runs each, 2026-12-18).
+
+An earlier init script started the BPF loader after user 0 DE setup,
 restorecon and APEX readiness. In eight alternating pairs vs 420e737de
 (2026-12-14), each image used clones of its own first boot from empty
 data. The loader took 125 vs 102 ms and odsign key waits took 73 vs
@@ -420,6 +494,13 @@ the controller on startup, with both processes authenticated, replacing
 init wait for `earlyBootEnded` fell from 26.3 to 20.9 ms. Overall boot
 was effectively flat (2.597 vs 2.593 s). The [`init_user0` helper](https://github.com/hahnlee/aim/issues/3182)
 accounted for 10.6 ms in `wait4` in the syscall trace.
+
+On 2f794ca4b the five vdc waits totaled 114.2 ms in one traced boot.
+Synchronous IVold calls accounted for 46.5 ms, including 28.3 ms for
+init_user0. The remainder includes loading, service discovery and exit.
+Skipping repeated inherited descriptor adoption did not reduce the waits
+in four alternating pairs (112.5 vs 114.7 ms median, three slower).
+The experiment was reverted.
 
 In two diagnostic boots on 600f487d4,
 [mainline aconfigd](https://github.com/hahnlee/aim/issues/3065) spent

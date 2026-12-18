@@ -700,7 +700,11 @@ pub(super) fn open(resolved: &crate::vfs::Resolved) -> Result<(), Errno> {
             std::path::Path::new(std::ffi::OsStr::from_bytes(host.to_bytes())),
             resolved.area,
         )?
-        && host_type(Host::Path(host)).is_ok_and(|kind| kind == libc::S_IFREG)
+        && let Ok(stat) = host_stat(Host::Path(host))
+        && stat.st_mode & libc::S_IFMT == libc::S_IFREG
+        // Writable binds can point outside DATA. Only the policy owner's
+        // filesystem can supply an encrypted regular file.
+        && owner()?.is_some_and(|owner| owner.device() == stat.st_dev as u64)
         && locked(Host::Path(host))?.is_some()
     {
         return Err(ENOKEY);

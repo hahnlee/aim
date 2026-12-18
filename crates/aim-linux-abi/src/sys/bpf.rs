@@ -515,7 +515,8 @@ fn map_create(attr: &[u32]) -> i64 {
         frozen: 0,
         name,
         data_len: 0,
-        _pad: [0; 48],
+        _pad: [0; 40],
+        untouched: AtomicU64::new(u64::MAX),
     };
     // `map_create`: the fd's access is what the map's flags ask.
     match file_access(flags) {
@@ -590,7 +591,6 @@ fn elem(cmd: u64, a: &[u64]) -> i64 {
             MAP_GET_NEXT_KEY => {
                 // A null or missing key starts from the first element.
                 let key = if key_p == 0 { None } else { Some(key?) };
-                let _g = m.lock();
                 let next: Vec<u8> = if !hashed(h.ty) {
                     let i = key
                         .and_then(|k| k.try_into().ok().map(u32::from_ne_bytes))
@@ -600,15 +600,7 @@ fn elem(cmd: u64, a: &[u64]) -> i64 {
                     }
                     i.to_ne_bytes().to_vec()
                 } else {
-                    let from = key.and_then(|k| m.probe(&k).ok()).map_or(0, |i| i + 1);
-                    let n = h.max_entries as usize;
-                    let i = (from..n)
-                        // SAFETY: slot headers of the mapping.
-                        .find(|&i| unsafe { (m.slot(i) as *const u32).read() } == SLOT_USED)
-                        .ok_or(-(ENOENT as i64))?;
-                    // SAFETY: the key of used slot i.
-                    unsafe { std::slice::from_raw_parts(m.slot(i).add(8), h.key_size as usize) }
-                        .to_vec()
+                    m.next_hash_key(key.as_deref()).ok_or(-(ENOENT as i64))?
                 };
                 // SAFETY: the guest's next-key buffer.
                 {
@@ -653,7 +645,8 @@ fn btf_load(btf: u64, size: u32) -> i64 {
         frozen: 0,
         name: [0; 16],
         data_len: 0,
-        _pad: [0; 48],
+        _pad: [0; 40],
+        untouched: AtomicU64::new(0),
     };
     create_object(header, size as usize, Some(&data), libc::O_RDWR)
 }
@@ -673,7 +666,7 @@ fn prog_load(a: &[u32]) -> i64 {
     } else {
         Vec::new()
     };
-    let mut pad = [0; 48];
+    let mut pad = [0; 40];
     pad[..4].copy_from_slice(&a[17].to_ne_bytes());
     let header = Header {
         magic: MAGIC,
@@ -690,6 +683,7 @@ fn prog_load(a: &[u32]) -> i64 {
         name,
         data_len: 0,
         _pad: pad,
+        untouched: AtomicU64::new(0),
     };
     create_object(header, data.len(), Some(&data), libc::O_RDWR)
 }

@@ -176,6 +176,12 @@ mod tests {
         let data = vec![b'a'; 128 * 1024];
         crate::cgroup_v1::set_membership(&dir, &data).unwrap();
         assert_eq!(crate::cgroup_v1::membership(&dir).unwrap().as_bytes(), data);
+        assert_eq!(
+            crate::cgroup_v1::membership_at(&renamed)
+                .unwrap()
+                .as_bytes(),
+            data
+        );
         assert_eq!(names(dir.as_raw_fd()).unwrap(), [b"control".to_vec()]);
         drop(dir);
         fs::remove_dir(&renamed).unwrap();

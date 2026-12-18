@@ -63,11 +63,18 @@ pub fn note(start: u64, len: u64, host: &Path, guest: &str, offset: u64) {
         use std::os::unix::fs::MetadataExt;
         (m.dev() as u32 as u64, m.ino())
     });
-    note_file(start, len, host, guest, offset, (dev, ino));
+    note_file(
+        start,
+        len,
+        host.to_owned(),
+        guest.to_owned(),
+        offset,
+        (dev, ino),
+    );
 }
 
 /// As [`note`], for the file with device and inode `id`.
-pub fn note_file(start: u64, len: u64, host: &Path, guest: &str, offset: u64, id: (u64, u64)) {
+pub fn note_file(start: u64, len: u64, host: PathBuf, guest: String, offset: u64, id: (u64, u64)) {
     if len == 0 {
         return;
     }
@@ -78,8 +85,8 @@ pub fn note_file(start: u64, len: u64, host: &Path, guest: &str, offset: u64, id
         start,
         Copy {
             end: start + len,
-            guest: guest.to_string(),
-            host: host.to_path_buf(),
+            guest,
+            host,
             offset,
             dev,
             ino,
@@ -89,9 +96,17 @@ pub fn note_file(start: u64, len: u64, host: &Path, guest: &str, offset: u64, id
 
 /// The copy containing `addr`, with the file offset of `addr`.
 pub fn find(addr: u64) -> Option<(Copy, u64)> {
+    lookup(addr, |c, off| (c.clone(), off))
+}
+
+pub fn offset(addr: u64) -> Option<u64> {
+    lookup(addr, |_, off| off)
+}
+
+fn lookup<T>(addr: u64, f: impl FnOnce(&Copy, u64) -> T) -> Option<T> {
     let m = COPIES.lock().unwrap();
     let (s, c) = m.range(..=addr).next_back()?;
-    (addr < c.end).then(|| (c.clone(), c.offset + (addr - s)))
+    (addr < c.end).then(|| f(c, c.offset + (addr - s)))
 }
 
 /// Snapshot only the file-backed pieces to refill, in address order.
@@ -169,7 +184,7 @@ mod tests {
             return;
         }
         let record =
-            |start, len, off| note_file(start, len, Path::new("image"), "image", off, (1, 2));
+            |start, len, off| note_file(start, len, "image".into(), "image".into(), off, (1, 2));
         let ranges = |lo, hi| {
             pieces(lo, hi)
                 .into_iter()
@@ -183,6 +198,9 @@ mod tests {
         assert!(ranges(20, 20).is_empty());
         assert_eq!(ranges(15, 60), [(15, 40, 105), (50, 60, 200)]);
         forget(20, 30);
+        assert_eq!(offset(19), Some(109));
+        assert_eq!(offset(20), None);
+        assert_eq!(offset(30), Some(120));
         assert_eq!(ranges(0, 40), [(10, 20, 100), (30, 40, 120)]);
         moved(35, 85, 20);
         assert_eq!(ranges(0, 80), [(10, 20, 100), (30, 35, 120), (55, 70, 205)]);

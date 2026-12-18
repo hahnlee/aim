@@ -320,14 +320,12 @@ pub fn load_program(
 
 static VERITY_RUNTIME: std::sync::Mutex<Option<sys::verity_control::Runtime>> =
     std::sync::Mutex::new(None);
-/// The coordinator and proof store, read at start; the process registers
-/// with the coordinator when it first needs to (`verity_client`).
-static VERITY_PENDING: std::sync::Mutex<
-    Option<(
-        aim_storage::verity_control::OwnerConfig,
-        std::sync::Arc<aim_storage::fsverity::Store>,
-    )>,
-> = std::sync::Mutex::new(None);
+/// Boot-scoped configuration survives native fork. Only the authenticated
+/// channel, worker and membership in VERITY_RUNTIME are process-local.
+static VERITY_CONFIG: std::sync::OnceLock<(
+    aim_storage::verity_control::OwnerConfig,
+    std::sync::Arc<aim_storage::fsverity::Store>,
+)> = std::sync::OnceLock::new();
 /// This process's verity coordinator client, registering it now if it has
 /// not been: only a process that maps or enables a file that can have
 /// verity takes part, as on Linux only those touch verity state.
@@ -343,13 +341,13 @@ pub(crate) fn verity_client() -> Option<std::sync::Arc<aim_storage::verity_contr
         }
     }
     if current.is_none()
-        && let Some((config, store)) = VERITY_PENDING.lock().unwrap().take()
+        && let Some((config, store)) = VERITY_CONFIG.get()
     {
         match sys::verity_control::Runtime::start_with_store(
             &config.endpoint,
             config.process,
             std::time::Duration::from_secs(5),
-            store,
+            store.clone(),
         ) {
             Ok(runtime) => *current = Some(runtime),
             // Without registration this process cannot honour verity.
@@ -396,13 +394,10 @@ fn load_verity_runtime() -> Result<(), String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("verity coordinator owner: {error}")),
         };
-    let mut pending = VERITY_PENDING.lock().unwrap();
-    if pending.is_some() {
-        return Err("verity process registration already initialized".into());
-    }
     let store = sys::regular_file::configured_store()
         .map_err(|error| format!("verity proof store: errno {error}"))?
         .ok_or("verity coordinator has no configured proof store")?;
-    *pending = Some((config, store));
-    Ok(())
+    VERITY_CONFIG
+        .set((config, store))
+        .map_err(|_| "verity coordinator already configured".into())
 }

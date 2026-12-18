@@ -80,3 +80,35 @@ fn readonly_truncate_uses_writable_inode_admission_and_verity_preserves_data() {
     fs::remove_file(path).unwrap();
     let _ = root;
 }
+
+#[test]
+fn mapping_keeps_the_private_pin_after_guest_close_and_replacement() {
+    let (_guard, _) = vfs::test_view();
+    fdtab::install_storage_registrar().unwrap();
+    let name = c"/data/mapping-pin";
+    let path = vfs::lookup(name.to_str().unwrap()).0;
+    fs::write(&path, b"first").unwrap();
+    let fd = openat([vfs::LINUX_AT_FDCWD as u64, name.as_ptr() as u64, 0, 0, 0, 0]);
+    assert!(fd >= 0);
+    let pin = fdtab::pin_guest(fd as i32).unwrap();
+    assert!(matches!(pin.kind(), Some(Kind::Regular(_))));
+    let private = pin.descriptor().as_raw_fd();
+    let data = pin.into_mapping_file().unwrap();
+    assert_eq!(data.as_raw_fd(), private);
+    assert!(fdtab::is_hidden(private));
+    assert!(!fdtab::visible(private));
+    assert!(fdtab::get(private).is_none());
+    assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, b"later").unwrap();
+    let mut bytes = [0u8; 5];
+    // SAFETY: the transferred descriptor is live and the buffer is writable.
+    assert_eq!(
+        unsafe { libc::pread(private, bytes.as_mut_ptr().cast(), bytes.len(), 0) },
+        5
+    );
+    assert_eq!(&bytes, b"first");
+    drop(data);
+    assert!(!fdtab::is_hidden(private));
+    fs::remove_file(path).unwrap();
+}

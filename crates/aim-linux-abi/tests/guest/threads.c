@@ -10,6 +10,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include <linux/futex.h>
+#include <linux/membarrier.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -258,6 +259,12 @@ static void test_futex(void) {
   atomic_store(&woke_from, 0);
   for (int i = 0; i < NW; i++) pthread_create(&th[i], NULL, futex_waiter, NULL);
   usleep(50000);
+  // Expedited barriers must neither wake the waiters nor consume their next wake.
+  CHECK(t, syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0,
+        "register private barrier: errno %d", errno);
+  for (int i = 0; i < 32; i++)
+    CHECK(t, syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0,
+          "private barrier: errno %d", errno);
   CHECK(t, futex(&fa, FUTEX_CMP_REQUEUE_PRIVATE, 1, (void *)(intptr_t)3, &fb, 1) == -1 && errno == EAGAIN,
         "CMP_REQUEUE with a stale value: errno %d", errno);
   long r = futex(&fa, FUTEX_CMP_REQUEUE_PRIVATE, 1, (void *)(intptr_t)3, &fb, 0);

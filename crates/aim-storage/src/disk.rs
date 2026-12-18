@@ -3,6 +3,7 @@
 //! makes a case-sensitive APFS volume on a blank one, `diskutil eject`
 //! detaches, and the IORegistry lists what is attached.
 
+use crate::process_namespace::wait_for_exit;
 use std::ffi::CStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -68,42 +69,6 @@ fn command_error(command: &Command, output: &Output) -> String {
         command.get_program().to_string_lossy(),
         args.join(" ")
     )
-}
-
-/// Wait for an exit notification, leaving status collection to Child.
-/// An unreaped child's pid cannot be reused. If it already exited, the
-/// registration can fail with ESRCH and try_wait will collect it.
-fn wait_for_exit(pid: u32, deadline: Instant) -> std::io::Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    // SAFETY: a new queue, owned here until the single wait returns.
-    let fd = unsafe { libc::kqueue() };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
-    let change = libc::kevent {
-        ident: pid as usize,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    let mut event = change;
-    let left = deadline.saturating_duration_since(Instant::now());
-    let timeout = libc::timespec {
-        tv_sec: left.as_secs() as _,
-        tv_nsec: left.subsec_nanos() as _,
-    };
-    // SAFETY: one change and one result, both local to this call.
-    let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
-    if n < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if n == 1 && event.flags & libc::EV_ERROR != 0 {
-        return Err(std::io::Error::from_raw_os_error(event.data as i32));
-    }
-    Ok(())
 }
 
 fn run_output_until(command: &mut Command, deadline: Instant) -> Result<Output, String> {
@@ -263,7 +228,7 @@ pub fn attachments_of(image: &Path) -> Result<Vec<Attached>, String> {
 }
 
 /// Resolve only the single APFS volume of our own unmounted DATA device.
-pub(crate) fn mount_data(image: &Path, device: &str, dir: &Path) -> Result<(), String> {
+fn data_volume(image: &Path, device: &str) -> Result<String, String> {
     let attached = attachments_of(image)?;
     let [disk] = attached.as_slice() else {
         return Err(format!("{device}: ambiguous DATA attachment"));
@@ -277,7 +242,52 @@ pub(crate) fn mount_data(image: &Path, device: &str, dir: &Path) -> Result<(), S
     if !registry::is_apfs_volume(volume) {
         return Err(format!("{volume}: not an APFS volume"));
     }
-    arbitration::mount(volume, dir)
+    Ok(volume.clone())
+}
+
+const DATA_FLAGS: u32 = (libc::MNT_NODEV
+    | libc::MNT_NOSUID
+    | libc::MNT_IGNORE_OWNERSHIP
+    | libc::MNT_DONTBROWSE
+    | libc::MNT_NOATIME) as u32;
+
+pub(crate) fn mount_data(image: &Path, device: &str, dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let volume = data_volume(image, device)?;
+    // A disk image owned by this user can normally be mounted without
+    // elevation. Keep Disk Arbitration for hosts that require its broker.
+    let uid = unsafe { libc::geteuid() };
+    if uid != 0
+        && std::fs::metadata(&volume).is_ok_and(|m| m.uid() == uid)
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid)
+    {
+        match run(Command::new("/sbin/mount_apfs")
+            .args(["-o", "nobrowse,noatime,nodev,nosuid,noowners"])
+            .arg(&volume)
+            .arg(dir))
+        {
+            Ok(_) => {
+                if let Some(fs) = statfs(dir)
+                    && fs.f_flags & DATA_FLAGS == DATA_FLAGS
+                    && fs.f_flags & libc::MNT_RDONLY as u32 == 0
+                    && mount_names(&fs) == (dir.as_os_str().as_bytes(), volume.as_bytes())
+                {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{volume}: unexpected DATA mount at {}",
+                    dir.display()
+                ));
+            }
+            Err(error) => {
+                if data_volume(image, device)? != volume || is_mount_point(dir) {
+                    return Err(error);
+                }
+                eprintln!("aim-storage: {error}; retrying with Disk Arbitration");
+            }
+        }
+    }
+    arbitration::mount(&volume, dir)
 }
 
 /// How to attach an image.
@@ -289,6 +299,18 @@ pub struct Attach<'a> {
     /// Where to mount its volume, hidden from the Finder; None attaches
     /// the device only.
     pub mount: Option<&'a Path>,
+    pub noatime: bool,
+}
+
+impl<'a> Attach<'a> {
+    /// Match /data in fstab.aim, including recovery and grow remounts.
+    pub(crate) fn data(dir: &'a Path) -> Self {
+        Self {
+            mount: Some(dir),
+            noatime: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Attaches `image` by its real path, which is what [`attached`] then
@@ -303,6 +325,9 @@ pub fn attach(image: &Path, how: Attach) -> Result<String, String> {
     match how.mount {
         Some(mount) => {
             command.args(["--nobrowse", "--mountPoint"]).arg(mount);
+            if how.noatime {
+                command.args(["--mountOptions", "noatime"]);
+            }
         }
         None => {
             command.arg("--noMount");
@@ -406,13 +431,23 @@ mod command_tests {
             assert!(attachments_of(&image).unwrap()[0].mounts.is_empty());
             mount_data(&image, &device, &dir).unwrap();
             assert!(is_mount_point(&dir));
+            let flags = statfs(&dir).unwrap().f_flags;
+            assert_eq!(flags & DATA_FLAGS, DATA_FLAGS, "{flags:#x}");
+            assert_eq!(flags & libc::MNT_RDONLY as u32, 0);
             assert!(mount_data(&image, &device, &root.join("other")).is_err());
             assert_eq!(attachments_of(&image).unwrap()[0].mounts, [dir.clone()]);
         });
         detach(&device, Duration::from_secs(20)).unwrap();
         assert!(attachments_of(&image).unwrap().is_empty());
-        std::fs::remove_dir_all(root).unwrap();
         check.unwrap();
+        let device = attach(&image, Attach::data(&dir)).unwrap();
+        let flags = statfs(&dir).map(|fs| fs.f_flags);
+        detach(&device, Duration::from_secs(20)).unwrap();
+        assert!(attachments_of(&image).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+        let flags = flags.unwrap();
+        assert_ne!(flags & libc::MNT_NOATIME as u32, 0);
+        assert_ne!(flags & libc::MNT_DONTBROWSE as u32, 0);
     }
 
     #[test]
@@ -808,17 +843,21 @@ fn statfs(path: &Path) -> Option<libc::statfs> {
 /// The mount point of the filesystem holding `path`, and its device.
 pub fn mount_of(path: &Path) -> Option<(PathBuf, String)> {
     let fs = statfs(path)?;
-    // SAFETY: statfs NUL-terminates both names.
-    let (on, from) = unsafe {
-        (
-            CStr::from_ptr(fs.f_mntonname.as_ptr()),
-            CStr::from_ptr(fs.f_mntfromname.as_ptr()),
-        )
-    };
+    let (on, from) = mount_names(&fs);
     Some((
-        PathBuf::from(on.to_string_lossy().into_owned()),
-        from.to_string_lossy().into_owned(),
+        PathBuf::from(String::from_utf8_lossy(on).into_owned()),
+        String::from_utf8_lossy(from).into_owned(),
     ))
+}
+
+fn mount_names(fs: &libc::statfs) -> (&[u8], &[u8]) {
+    // SAFETY: statfs NUL-terminates both names.
+    unsafe {
+        (
+            CStr::from_ptr(fs.f_mntonname.as_ptr()).to_bytes(),
+            CStr::from_ptr(fs.f_mntfromname.as_ptr()).to_bytes(),
+        )
+    }
 }
 
 /// Whether a volume is mounted exactly at `path`.

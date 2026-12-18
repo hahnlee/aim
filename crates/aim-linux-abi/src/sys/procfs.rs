@@ -435,10 +435,7 @@ fn thread_times(p: i32, tid: i32) -> Option<(u64, u64, char)> {
     let host = if p == pid() {
         super::thread::host_thread_id(tid)?
     } else {
-        super::procrec::threads(p)?
-            .into_iter()
-            .find(|t| t.tid == tid)?
-            .host
+        super::procrec::thread_info(p, tid)?.host
     };
     let Some(ti) = host_thread_info(p, host) else {
         return Some((0, 0, 'S'));
@@ -533,6 +530,12 @@ fn status(p: i32, thread: Option<i32>) -> Option<String> {
     };
     let kb = |b: u64| b / 1024;
     let n = ncpu();
+    let tid = thread.unwrap_or(p);
+    let (name, tracer) = if p == pid() {
+        (thread_comm(p, tid), super::ptrace::tracer_of(tid))
+    } else {
+        super::procrec::thread_info(p, tid).map_or((None, 0), |t| (comm_name(t.name), t.tracer))
+    };
     let guest_tgid = super::pidns::guest_pid(super::procrec::tgid(p)).ok()?;
     // task_mem: the guest's own mappings (Darwin's virtual size counts the
     // whole address space it reserved), Darwin's without a record.
@@ -546,12 +549,10 @@ fn status(p: i32, thread: Option<i32>) -> Option<String> {
          ShdPnd:\t0000000000000000\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n\
          SigCgt:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\n\
          Cpus_allowed:\t{:x}\nCpus_allowed_list:\t0-{}\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t0\n",
-        thread
-            .and_then(|tid| thread_comm(p, tid))
-            .unwrap_or_else(|| comm(p)),
-        super::pidns::guest_pid(thread.unwrap_or(p)).ok()?,
+        name.unwrap_or_else(|| comm(p)),
+        super::pidns::guest_pid(tid).ok()?,
         super::process::linux_ppid(t.pbsd.pbi_ppid as i32),
-        super::pidns::guest_pid(tracer(p, thread.unwrap_or(p))).ok()?,
+        super::pidns::guest_pid(tracer).ok()?,
         cred_lines(p),
         kb(peak),
         kb(total),
@@ -568,16 +569,6 @@ fn status(p: i32, thread: Option<i32>) -> Option<String> {
         n - 1,
         t.ptinfo.pti_csw,
     ))
-}
-
-/// The tracer of thread `tid` of process `p`, or 0.
-fn tracer(p: i32, tid: i32) -> i32 {
-    if p == pid() {
-        return super::ptrace::tracer_of(tid);
-    }
-    super::procrec::threads(p)
-        .and_then(|v| v.into_iter().find(|t| t.tid == tid))
-        .map_or(0, |t| t.tracer)
 }
 
 /// In pages of the guest's page size (`AT_PAGESZ`), as `rss` in `stat`.
@@ -612,15 +603,73 @@ pub(super) fn maps() -> String {
 
 /// This process's mappings, from the VM map.
 pub(super) fn vmas() -> Vec<Vma> {
-    vmas_in(0, u64::MAX)
+    // First-fit allocation concentrates small mappings near the arena base.
+    vmas_with_probe(super::arena::LO + (1 << 30))
+}
+
+fn vmas_with_probe(probe: u64) -> Vec<Vma> {
+    // Darwin returns a vnode path one region at a time. Walk the guest
+    // arena while decoding the lower host mappings. Never split a mapping
+    // and count its resident pages on both sides of the boundary.
+    let split = super::arena::LO;
+    if vmmap::info_at(split).is_none_or(|r| r.start < split) {
+        return vmas_in(0, u64::MAX);
+    }
+    std::thread::scope(|scope| {
+        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let serial = || [vmmap::regions(split, u64::MAX).collect(), Vec::new()];
+            let Some(r) = vmmap::info_at(probe).filter(|r| r.start < super::arena::HI) else {
+                return serial();
+            };
+            let at = if r.start < probe { r.end } else { r.start };
+            let Ok(tail) = std::thread::Builder::new()
+                .spawn_scoped(scope, move || whole_regions(at, u64::MAX))
+            else {
+                return serial();
+            };
+            let head = whole_regions(split, at);
+            match (head, tail.join().expect("upper VM map")) {
+                (Some(head), Some(tail)) => [head, tail],
+                _ => serial(),
+            }
+        }) else {
+            return vmas_in(0, u64::MAX);
+        };
+        let upper = std::iter::once_with(|| worker.join().expect("guest VM map"))
+            .flatten()
+            .flatten();
+        describe_regions(vmmap::regions(0, split).chain(upper))
+    })
+}
+
+// A concurrent remap can move an entry across the chosen boundary.
+// Darwin reports counts for the entire entry, so retry without the split.
+fn whole_regions(mut lo: u64, hi: u64) -> Option<Vec<vmmap::Region>> {
+    let mut regions = Vec::new();
+    while lo < hi {
+        let Some(r) = vmmap::region_at(lo) else { break };
+        if r.start >= hi {
+            break;
+        }
+        if r.start < lo || r.end <= lo || r.end > hi {
+            return None;
+        }
+        lo = r.end;
+        regions.push(r);
+    }
+    Some(regions)
 }
 
 /// This process's mappings in `[lo, hi)`, cut to it.
 pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
+    describe_regions(vmmap::regions(lo, hi))
+}
+
+fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
     let paths = vfs::HostPathView::capture();
     let stack = stack().unwrap_or_default();
     let mut out = Vec::new();
-    let mut regions = vmmap::regions(lo, hi).peekable();
+    let mut regions = regions.peekable();
     while let Some(mut r) = regions.next() {
         // The string pages are the top of the stack, mapped from the
         // process record (`procrec`): one `[stack]` with the rest.
@@ -635,13 +684,12 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
             r.usage.merge(&n.usage);
         }
         let prot = r.prot;
-        let perms = format!(
-            "{}{}{}{}",
+        let perms = [
             if prot & 1 != 0 { 'r' } else { '-' },
             if prot & 2 != 0 { 'w' } else { '-' },
             if prot & 4 != 0 { 'x' } else { '-' },
-            if r.shared { 's' } else { 'p' }
-        );
+            if r.shared { 's' } else { 'p' },
+        ];
         let (mut offset, mut dev, mut ino, mut name) = (0u64, 0u64, 0u64, String::new());
         // A host file outside the guest's view (linux-run, dyld, host
         // libraries, the process record) reads as anonymous memory: its
@@ -660,7 +708,7 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
         if let Some((n, d, i)) = guest_file {
             // A fork child's copy of a private file mapping reports
             // offset 0 (`copies`).
-            offset = super::copies::find(r.start).map_or(r.offset, |(_, off)| off);
+            offset = super::copies::offset(r.start).unwrap_or(r.offset);
             dev = d;
             ino = i;
             name = n;
@@ -678,13 +726,18 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
             shmem = true;
         }
         let line = |r: &vmmap::Region, name: &str| {
-            let mut line = format!(
-                "{:08x}-{:08x} {perms} {offset:08x} {:02x}:{:02x} {ino}",
+            use std::fmt::Write;
+            let mut line = String::with_capacity(80 + name.len());
+            let [read, write, exec, sharing] = perms;
+            write!(
+                line,
+                "{:08x}-{:08x} {read}{write}{exec}{sharing} {offset:08x} {:02x}:{:02x} {ino}",
                 r.start,
                 r.end,
                 (dev >> 24) & 0xff,
                 dev & 0xff_ffff
-            );
+            )
+            .unwrap();
             if !name.is_empty() {
                 push_name(&mut line, name);
             }
@@ -738,7 +791,10 @@ pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
 
 /// A mapping's name after its `maps` line, from column 73 on.
 pub(super) fn push_name(line: &mut String, name: &str) {
-    line.push_str(&" ".repeat(73usize.saturating_sub(line.len()).max(1)));
+    line.extend(std::iter::repeat_n(
+        ' ',
+        73usize.saturating_sub(line.len()).max(1),
+    ));
     line.push_str(name);
 }
 
@@ -1221,11 +1277,12 @@ fn thread_comm(p: i32, tid: i32) -> Option<String> {
     let n = if p == pid() {
         super::thread::name_of(tid)?
     } else {
-        super::procrec::threads(p)?
-            .into_iter()
-            .find(|t| t.tid == tid)?
-            .name
+        super::procrec::thread_info(p, tid)?.name
     };
+    comm_name(n)
+}
+
+fn comm_name(n: [u8; 16]) -> Option<String> {
     let len = n.iter().position(|&b| b == 0).unwrap_or(16);
     (len > 0).then(|| String::from_utf8_lossy(&n[..len]).into_owned())
 }
@@ -1651,12 +1708,16 @@ pub(super) fn content_fd_unpublished(data: &[u8], cloexec: bool, kind: Kind) -> 
 /// A new unlinked file holding `data`.
 fn fresh(data: &[u8]) -> Result<i32, i64> {
     let fd = crate::vfs::unnamed_file("linux-abi-proc").map_err(|error| -(error as i64))?;
-    fill(fd, data);
+    // mkstemp returns an empty file at offset zero. pwrite leaves it there.
+    if let Err(error) = write_contents(fd, data) {
+        // SAFETY: the fresh descriptor has not been published.
+        unsafe { libc::close(fd) };
+        return Err(-(error as i64));
+    }
     Ok(fd)
 }
 
-/// Make the file of `fd` hold exactly `data`, positioned at 0.
-fn fill(fd: i32, data: &[u8]) {
+fn write_contents(fd: i32, data: &[u8]) -> Result<(), Errno> {
     let mut off = 0;
     // SAFETY: writing our own file from a local buffer.
     unsafe {
@@ -1667,21 +1728,22 @@ fn fill(fd: i32, data: &[u8]) {
                 data.len() - off,
                 off as i64,
             );
-            if n <= 0 {
-                break;
+            if n < 0 {
+                return Err(errno::last());
+            }
+            if n == 0 {
+                return Err(errno::EIO);
             }
             off += n as usize;
         }
-        libc::ftruncate(fd, off as i64);
-        libc::lseek(fd, 0, libc::SEEK_SET);
     }
+    Ok(())
 }
 
 impl Pool {
     /// A pooled file holding `data`, on the lowest free fd.
     fn reuse(&self, data: &[u8], cloexec: bool) -> Option<i32> {
         let h = self.0.lock().unwrap().pop()?;
-        fill(h, data);
         let cmd = if cloexec {
             libc::F_DUPFD_CLOEXEC
         } else {
@@ -1690,8 +1752,15 @@ impl Pool {
         // SAFETY: plain fcntls on our hidden fd; its status flags (O_NONBLOCK,
         // O_APPEND) are the last user's, so they are cleared.
         let fd = unsafe {
-            libc::fcntl(h, libc::F_SETFL, 0);
-            libc::fcntl(h, cmd, 0)
+            if libc::fcntl(h, libc::F_SETFL, 0) < 0
+                || write_contents(h, data).is_err()
+                || libc::ftruncate(h, data.len() as i64) < 0
+                || libc::lseek(h, 0, libc::SEEK_SET) < 0
+            {
+                -1
+            } else {
+                libc::fcntl(h, cmd, 0)
+            }
         };
         fdtab::unhide(h);
         // SAFETY: our hidden fd; `fd`, if any, keeps the file open.
@@ -1703,10 +1772,14 @@ impl Pool {
     /// unless another fd, a process, a message or a mapping still refers to it.
     fn recycle(&self, fd: i32) {
         let mut pool = self.0.lock().unwrap();
-        if pool.len() >= POOL_MAX
-            || shared(fd)
-            || file_id(fd).is_none_or(|id| MAPPED.lock().unwrap().contains(&id))
-        {
+        if pool.len() >= POOL_MAX {
+            return;
+        }
+        let Some((_, stat)) = super::private_offset::unshared_vnode(fd) else {
+            return;
+        };
+        let id = (stat.vst_dev as i32 as u64, stat.vst_ino);
+        if MAPPED.lock().unwrap().contains(&id) {
             return;
         }
         // SAFETY: duplicating the guest's fd before it closes it.
@@ -1750,26 +1823,6 @@ pub fn on_mmap(fd: i32) {
 /// The guest is closing content fd `fd` ([`Pool::recycle`]).
 pub fn recycle(fd: i32) {
     POOL.recycle(fd);
-}
-
-/// Whether the open file of `fd` has other references than `fd`
-/// (`PROC_FP_SHARED`); true when that cannot be told.
-fn shared(fd: i32) -> bool {
-    const PROC_PIDFDVNODEINFO: i32 = 1;
-    const PROC_FP_SHARED: u32 = 1;
-    // struct vnode_fdinfo (176 bytes); fi_status is its second word.
-    let mut info = [0u32; 44];
-    // SAFETY: a buffer of the flavour's size.
-    let n = unsafe {
-        libc::proc_pidfdinfo(
-            libc::getpid(),
-            fd,
-            PROC_PIDFDVNODEINFO,
-            info.as_mut_ptr().cast(),
-            std::mem::size_of_val(&info) as i32,
-        )
-    };
-    n <= 4 || info[1] & PROC_FP_SHARED != 0
 }
 
 /// A directory fd for a synthesized directory.
@@ -2276,18 +2329,47 @@ fn record_write(guest: &str, flags: u64) -> i64 {
 /// stat of a guest path under /proc or /sys (links followed when
 /// `follow`). None: not ours.
 pub fn stat(guest: &str, follow: bool) -> Option<Result<libc::stat, Errno>> {
-    stat_known(guest, follow, None)
+    stat_known(guest, follow, None, StatUse::Metadata)
 }
 
-pub(super) fn stat_known(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatUse {
+    Metadata,
+    Search,
+    PrivilegedSearch,
+}
+
+/// For directory search only. Uniform execute bits need no peer credentials.
+pub(super) fn search_stat(
+    guest: &str,
+    known: Option<&libc::stat>,
+    privileged: bool,
+) -> Option<Result<libc::stat, Errno>> {
+    stat_known(
+        guest,
+        true,
+        known,
+        if privileged {
+            StatUse::PrivilegedSearch
+        } else {
+            StatUse::Search
+        },
+    )
+}
+
+fn stat_known(
     guest: &str,
     follow: bool,
     known: Option<&libc::stat>,
+    usage: StatUse,
 ) -> Option<Result<libc::stat, Errno>> {
     let kernfs = kernfs_path(guest)?;
+    // These links belong to procfs. A directory used to store controls
+    // below an alias cannot replace the link or its target's attributes.
+    let alias = matches!(guest, "/proc/self" | "/proc/thread-self");
     let canon = canonical(guest);
     // A process's files belong to its effective ids, the rest to root.
-    let owner = match proc_entry(&canon).map(super::thread::owner) {
+    let owner = || match proc_entry(&canon).map(super::thread::owner) {
         Some(p) if p == pid() => super::attrs::ids(super::attrs::EFFECTIVE),
         Some(p) => {
             let c = super::cred::peer(p);
@@ -2318,7 +2400,18 @@ pub(super) fn stat_known(
     let conf6 = canon
         .strip_prefix("/proc/sys/net/ipv6/conf/")
         .and_then(super::ipv6conf::file_mode);
-    if conf6.is_none()
+    // These kernel directories can contain controls but cannot
+    // themselves be regular control files. Keep recorded directory modes.
+    let kernel_dir = matches!(
+        canon.as_str(),
+        "/proc" | "/sys" | "/sys/fs" | "/sys/fs/selinux"
+    ) || canon.strip_prefix("/proc/").is_some_and(|rest| {
+        let (pid, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        matches!(tail, "" | "fd" | "task") && pid.parse::<u32>().is_ok()
+    });
+    if !alias
+        && !kernel_dir
+        && conf6.is_none()
         && !device_tree(guest)
         && kernfs.1 == Area::Kernfs
         && let Ok(st) = super::control::stat(&kernfs.0)
@@ -2326,7 +2419,15 @@ pub(super) fn stat_known(
     {
         return Some(Ok(st));
     }
-    if conf6.is_none()
+    // A recorded directory can supply different permissions, but cannot
+    // change the type of the proc root or the current process's directories.
+    // Still resolve the node and let the caller enforce directory search.
+    let intrinsic = usage == StatUse::PrivilegedSearch
+        && kernel_dir
+        && (canon == "/proc" || proc_entry(&canon) == Some(pid()));
+    if !alias
+        && !intrinsic
+        && conf6.is_none()
         && let Some((host, mut st)) = recorded(guest, kernfs, known)
     {
         if super::tracefs::tail(guest).is_some() {
@@ -2336,14 +2437,12 @@ pub(super) fn stat_known(
                 &mut st,
             );
         } else {
-            (st.st_uid, st.st_gid) = owner;
+            (st.st_uid, st.st_gid) = owner();
         }
         return Some(Ok(st));
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let me = pid();
-    st.st_uid = owner.0;
-    st.st_gid = owner.1;
     st.st_blksize = 1024;
     st.st_ino = canon.bytes().fold(1469598103934665603u64, |h, b| {
         (h ^ b as u64).wrapping_mul(1099511628211)
@@ -2398,7 +2497,7 @@ pub(super) fn stat_known(
             } else {
                 format!("/proc/{t}")
             };
-            if let Some(r) = stat(&target, true) {
+            if let Some(r) = stat_known(&target, true, None, usage) {
                 return Some(r);
             }
             let path = if target == super::process::exe_guest_path() {
@@ -2413,6 +2512,7 @@ pub(super) fn stat_known(
             if unsafe { libc::stat(path.as_ptr(), &mut st) } < 0 {
                 return Some(Err(errno::last()));
             }
+            return Some(Ok(st));
         }
         Some(Node::Link(t)) => {
             st.st_mode = libc::S_IFLNK | 0o777;
@@ -2420,6 +2520,12 @@ pub(super) fn stat_known(
             st.st_size = t.len() as i64;
         }
         None => return Some(Err(ENOENT)),
+    }
+    if usage == StatUse::Metadata
+        || st.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || st.st_mode & 0o111 != 0o111
+    {
+        (st.st_uid, st.st_gid) = owner();
     }
     Some(Ok(st))
 }
@@ -2453,6 +2559,51 @@ pub fn is_self_exe(path: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn full_map_keeps_a_region_crossing_the_arena_probe_whole() {
+        use crate::sys::{arena, mem::PAGE};
+        let (_view, _) = crate::vfs::test_view();
+        let start = arena::map_anon(2 * PAGE, libc::PROT_READ).unwrap();
+        let probe = start + PAGE;
+        let left = super::whole_regions(start, probe);
+        let right = super::whole_regions(probe, start + 2 * PAGE);
+        let regions = super::vmas_with_probe(probe);
+        // SAFETY: release only our two-page mapping.
+        unsafe { libc::munmap(start as *mut _, (2 * PAGE) as usize) };
+        assert!(left.is_none() && right.is_none());
+        let mut overlapping = regions
+            .iter()
+            .map(|v| &v.region)
+            .filter(|r| r.start < probe + PAGE && start < r.end);
+        let region = overlapping.next().unwrap();
+        assert!(region.start <= start && region.end >= probe + PAGE);
+        assert!(overlapping.next().is_none());
+    }
+
+    #[test]
+    fn full_map_keeps_host_and_guest_regions_in_address_order() {
+        use crate::sys::{arena, mem::PAGE};
+        let (_view, _) = crate::vfs::test_view();
+        let local = 0u8;
+        let host = std::ptr::addr_of!(local) as u64;
+        let guest = arena::map_anon(PAGE, libc::PROT_READ).unwrap();
+        let regions = super::vmas();
+        // SAFETY: release only the test mapping.
+        unsafe { libc::munmap(guest as *mut _, PAGE as usize) };
+        assert!(
+            regions
+                .windows(2)
+                .all(|w| w[0].region.end <= w[1].region.start)
+        );
+        for address in [host, guest] {
+            assert!(
+                regions
+                    .iter()
+                    .any(|v| (v.region.start..v.region.end).contains(&address))
+            );
+        }
+    }
+
     #[test]
     fn mapping_uses_the_captured_path_while_fd_links_follow_renames() {
         use std::os::fd::AsRawFd;
@@ -2730,6 +2881,45 @@ mod tests {
     }
 
     #[test]
+    fn proc_search_respects_recorded_modes_and_credential_selection() {
+        use super::super::{attrs, cred};
+        use std::os::unix::fs::PermissionsExt;
+        let (_guard, root) = crate::vfs::test_view();
+        let host = root.join("proc-search");
+        let process = host.join(super::pid().to_string());
+        let fds = host.join("self/fd");
+        std::fs::create_dir_all(&fds).unwrap();
+        std::fs::create_dir(&process).unwrap();
+        for dir in [&host, &process, &fds] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        crate::vfs::add_mount("/proc", host.clone(), super::Area::Kernfs, "proc", "proc").unwrap();
+        let id = cred::Identity {
+            uid: [10101; 4],
+            gid: [10101; 4],
+            cap_eff: 1 << cred::CAP_DAC_READ_SEARCH,
+            ..Default::default()
+        };
+        for path in ["/proc", "/proc/self", "/proc/self/fd"] {
+            assert_eq!(
+                super::stat(path, true).unwrap().unwrap().st_mode & 0o777,
+                0o700
+            );
+            assert_eq!(
+                attrs::search(path, &id, attrs::REAL, None),
+                Err(crate::errno::EACCES)
+            );
+            assert_eq!(attrs::search(path, &id, attrs::FS, None), Ok(()));
+        }
+        assert_eq!(
+            attrs::search("/proc/self/comm", &id, attrs::FS, None),
+            Err(crate::errno::ENOTDIR)
+        );
+        crate::vfs::remove_mount("/proc").unwrap();
+        std::fs::remove_dir_all(host).unwrap();
+    }
+
+    #[test]
     fn stat_through_proc_fd_builds_no_directory_entries() {
         let (_view, _) = crate::vfs::test_view();
         let file = std::fs::File::open("/dev/null").unwrap();
@@ -2743,6 +2933,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             _ => panic!("not a directory"),
         };
+        let link = super::stat("/proc/self", false).unwrap().unwrap();
+        assert_eq!(link.st_mode & libc::S_IFMT, libc::S_IFLNK);
+        let target = super::stat(&format!("/proc/{me}"), true).unwrap().unwrap();
+        let followed = super::stat("/proc/self", true).unwrap().unwrap();
+        assert_eq!(followed.st_ino, target.st_ino);
+        assert_eq!(followed.st_mode, target.st_mode);
         let fds = format!("/proc/{me}/fd");
         assert!(names(super::node(&fds)).contains(&fd.to_string()));
         assert!(names(super::node("/proc")).contains(&me.to_string()));
@@ -2762,6 +2958,11 @@ mod tests {
         let n = unsafe { libc::pread(fd, b.as_mut_ptr().cast(), b.len(), 0) };
         b.truncate(n.max(0) as usize);
         b
+    }
+
+    #[test]
+    fn content_write_reports_a_failed_descriptor() {
+        assert_eq!(super::write_contents(-1, b"data"), Err(crate::errno::EBADF));
     }
 
     #[test]
@@ -2793,6 +2994,14 @@ mod tests {
         assert_eq!(read_all(dup), b"a longer first content\n");
         // The last fd: pooled and reused, holding exactly its new contents,
         // at offset 0, visible and not close-on-exec as asked.
+        // SAFETY: set the previous user's status flags and position.
+        unsafe {
+            assert_eq!(
+                libc::fcntl(dup, libc::F_SETFL, libc::O_APPEND | libc::O_NONBLOCK),
+                0
+            );
+            assert_eq!(libc::lseek(dup, 3, libc::SEEK_SET), 3);
+        }
         pool.recycle(dup);
         close(dup);
         let c = pool.reuse(b"c\n", false).unwrap();
@@ -2802,6 +3011,10 @@ mod tests {
         unsafe {
             assert_eq!(libc::lseek(c, 0, libc::SEEK_CUR), 0);
             assert_eq!(libc::fcntl(c, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            assert_eq!(
+                libc::fcntl(c, libc::F_GETFL) & (libc::O_APPEND | libc::O_NONBLOCK),
+                0
+            );
         }
         assert!(!crate::sys::fdtab::is_hidden(c));
         // A mapped one is not reused: the mapping still shows its contents.

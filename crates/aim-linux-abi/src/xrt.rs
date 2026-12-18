@@ -127,12 +127,16 @@ fn is_elf_fd(fd: i32) -> Option<bool> {
 fn decide(host: &Path, st: &FileStat) -> Option<FileState> {
     let r = rt();
     let e = r.caches.iter().find_map(|c| c.lookup(host, st))?;
-    Some(match e.kind {
-        _ if e.ctr_el0 != r.ctr_el0 => FileState::Uncached(None),
+    Some(entry_state(e))
+}
+
+fn entry_state(e: cache::Entry) -> FileState {
+    match e.kind {
+        _ if e.ctr_el0 != rt().ctr_el0 => FileState::Uncached(None),
         EntryKind::Translated(p) => FileState::HasTranslation(p),
         EntryKind::Identity => FileState::Identity,
         EntryKind::Unsupported(_) => FileState::Uncached(None),
-    })
+    }
 }
 
 /// Open the published translated file `path` of the original at guest path
@@ -155,7 +159,7 @@ fn open_published(path: &Path, guest: &str, cloexec: i32) -> Option<i32> {
     Some(fd)
 }
 
-/// Reuse the host stat only on the immutable image.
+/// Use an available host stat or query the file directly.
 fn translation_stat(
     known: Option<&libc::stat>,
     query: impl FnOnce(&mut libc::stat) -> i32,
@@ -199,7 +203,8 @@ pub(crate) fn open_translated(
     let s = match state(&st) {
         Some(s) => s,
         None => {
-            let s = decide(Path::new(std::ffi::OsStr::from_bytes(host.to_bytes())), &st)?;
+            let path = Path::new(std::ffi::OsStr::from_bytes(host.to_bytes()));
+            let s = entry_state(Cache::lookup_before_open(&rt().caches, path, &st)?);
             set_state(st, s.clone());
             s
         }
@@ -207,14 +212,8 @@ pub(crate) fn open_translated(
     let FileState::HasTranslation(path) = s else {
         return None;
     };
-    let fd = open_published(&path, guest, host_flags & libc::O_CLOEXEC)?;
-    if let Err(error) = crate::sys::fdtab::publish_guest(fd) {
-        unsafe {
-            libc::close(fd);
-        }
-        return Some(-error);
-    }
-    Some(fd)
+    // openat publishes the slot under the shared file table transaction.
+    open_published(&path, guest, host_flags & libc::O_CLOEXEC)
 }
 
 /// Called after the guest opened `host` as `fd` with Darwin flags
@@ -223,7 +222,7 @@ pub fn on_open(fd: i32, host: &CStr, guest: &str, host_flags: i32) {
     on_open_known(fd, host, guest, host_flags, None);
 }
 
-/// Only an immutable image stat can stand in for the opened descriptor here.
+/// A supplied stat must describe the opened fd or its immutable image inode.
 pub(crate) fn on_open_known(
     fd: i32,
     host: &CStr,
@@ -570,4 +569,29 @@ fn translation_stat_uses_image_identity_or_queries_the_open_file() {
     image.st_size = 4096;
     image.st_mode = libc::S_IFDIR;
     assert_eq!(translation_stat(Some(&image), |_| unreachable!()), None);
+}
+
+#[test]
+fn translated_open_leaves_the_slot_private_until_openat_commits() {
+    use crate::sys::fdtab;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    if fdtab::isolated_kernel_test(
+        "xrt::translated_open_leaves_the_slot_private_until_openat_commits",
+    ) {
+        return;
+    }
+    let path = std::env::current_exe().unwrap();
+    let original = std::fs::File::open(&path).unwrap();
+    let (key, _) = FileStat::of_fd(original.as_raw_fd()).unwrap();
+    let host = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    set_state(key, FileState::HasTranslation(path));
+    let fd = open_translated(&host, "/test", libc::O_RDONLY | libc::O_CLOEXEC, None).unwrap();
+    // SAFETY: open_translated handed the caller a fresh host descriptor.
+    let _owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    assert!(!fdtab::visible(fd));
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+    fdtab::publish_guest(fd).unwrap();
+    assert!(fdtab::visible(fd));
+    fdtab::on_close(fd);
 }

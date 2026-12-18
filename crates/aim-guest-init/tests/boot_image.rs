@@ -209,13 +209,18 @@ fn real_image_dry_run_boot() {
         );
     }
     let expected = [
+        "servicemanager",
+        "vendor.keymint-default",
+        "vendor.gatekeeper_nonsecure",
+        "system_aconfigd_platform_init",
+        "keystore2",
+        "bpfloader",
         "system_aconfigd_mainline_init",
         "mainline_aconfigd_init",
         "derive_sdk",
-        "mainline_aconfigd_socket_service",
-        "bpfloader",
-        "derive_classpath",
         "art_boot",
+        "derive_classpath",
+        "mainline_aconfigd_socket_service",
         "odsign",
         "netd",
         "update_verifier",

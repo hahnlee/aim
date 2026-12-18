@@ -59,6 +59,7 @@ pub enum PropertyEvent {
     Host(String, String, String),
     /// SIGCHLD: a child may have exited; the loop reaps it.
     ChildExited,
+    VoldFinished(aim_services::app_host::VoldBoot, Result<(), String>),
 }
 
 /// The listening sockets and their threads.

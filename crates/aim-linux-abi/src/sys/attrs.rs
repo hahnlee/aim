@@ -492,7 +492,12 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     let key = (st.st_dev, st.st_ino);
     let ctime = (st.st_ctime, st.st_ctime_nsec);
     let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
-        (None, original(host))
+        (
+            None,
+            vfs::image_attributes(st)
+                .map(decode_original)
+                .unwrap_or_else(|| original(host)),
+        )
     } else if let Host::Path(path) = host
         && st.st_mode & (libc::S_IFMT | 0o222) == libc::S_IFREG
         && lacks_owner_attrs(path)
@@ -1062,7 +1067,12 @@ pub fn permits(st: &libc::stat, want: u32, id: &super::cred::Identity, kind: usi
     if bits & want == want {
         return true;
     }
-    let capabilities = dac_capabilities(id, kind);
+    capability_permits(mode, want, dac_capabilities(id, kind))
+}
+
+/// A zero mode asks whether the credentials alone suffice, even on a
+/// non-executable regular file. No owner or group can revoke that grant.
+pub(super) fn capability_permits(mode: u32, want: u32, capabilities: u64) -> bool {
     let directory = mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32;
     if capabilities & (1 << CAP_DAC_OVERRIDE) != 0
         && (want & 1 == 0 || directory || mode & 0o111 != 0)
@@ -1150,15 +1160,20 @@ pub(super) fn search(
     known: Option<&libc::stat>,
 ) -> Result<(), crate::errno::Errno> {
     search_with(guest, id, kind, || {
-        if let Some(stat) = super::procfs::stat_known(guest, true, known) {
+        let privileged = capability_permits(libc::S_IFDIR as u32, 1, dac_capabilities(id, kind));
+        let known = if known.is_none() && guest == "/" {
+            vfs::image_root_stat()
+        } else {
+            known
+        };
+        if let Some(stat) = super::procfs::search_stat(guest, known, privileged) {
             return stat;
         }
         // Either capability permits directory search regardless of owner
         // and mode. The walk already established the inode type.
-        const SEARCH: u64 = (1 << CAP_DAC_OVERRIDE) | (1 << CAP_DAC_READ_SEARCH);
         if let Some(st) = known
             && st.st_mode & libc::S_IFMT == libc::S_IFDIR
-            && dac_capabilities(id, kind) & SEARCH != 0
+            && privileged
         {
             return Ok(*st);
         }

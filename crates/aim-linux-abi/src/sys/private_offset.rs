@@ -318,6 +318,15 @@ impl Drop for Mapping {
 /// The host offset of `fd` when no other descriptor refers to its open
 /// description (`PROC_FP_SHARED`: its fileglob has one reference).
 fn unshared_offset(fd: i32) -> Option<(i64, Option<usize>)> {
+    let (offset, stat) = unshared_vnode(fd)?;
+    let image =
+        crate::vfs::on_read_only_root(stat.vst_dev as i32).then_some(stat.vst_size as usize);
+    Some((offset, image))
+}
+
+/// Darwin reports the open description and vnode identity together.
+/// Require a complete snapshot and a single reference to the fileglob.
+pub(super) fn unshared_vnode(fd: i32) -> Option<(i64, libc::vinfo_stat)> {
     const PROC_PIDFDVNODEINFO: i32 = 1;
     const PROC_FP_SHARED: u32 = 1;
     // Darwin vnode_fdinfo starts with a proc_fileinfo.
@@ -350,10 +359,7 @@ fn unshared_offset(fd: i32) -> Option<(i64, Option<usize>)> {
     if info.status & PROC_FP_SHARED != 0 {
         return None;
     }
-    let stat = info.vnode.vi_stat;
-    let image =
-        crate::vfs::on_read_only_root(stat.vst_dev as i32).then_some(stat.vst_size as usize);
-    Some((info.offset, image))
+    Some((info.offset, info.vnode.vi_stat))
 }
 
 #[cfg(test)]

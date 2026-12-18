@@ -560,7 +560,6 @@ impl FsOps {
         };
         if self.apply {
             let on_inode = matches!(resolved.area, Area::Writable { .. } | Area::Kernfs { .. })
-                && fs::symlink_metadata(&resolved.host).is_ok()
                 && crate::guest_inode::change(
                     &resolved.host,
                     crate::guest_inode::GuestInode { uid, gid, mode },
@@ -655,7 +654,7 @@ impl FsOps {
                         }
                         Err(e) => return Err(format!("mkdir() failed on {path}: {e}")),
                     }
-                    fs::set_permissions(&resolved.host, host_permissions(mode, &resolved.host))
+                    fs::set_permissions(&resolved.host, fs::Permissions::from_mode(mode | 0o700))
                         .map_err(|e| format!("fchmodat() failed on {path}: {e}"))?;
                 }
                 if let Some((controller, root)) = self.cgroup_of(&resolved)

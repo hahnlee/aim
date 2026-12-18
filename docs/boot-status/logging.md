@@ -167,6 +167,17 @@ Init verifies the Darwin peer PID against the boot's live process table
 and derives a writer key from the PID and effective UID/GID. The syscall
 layer authenticates a copy of each payload with HMAC-SHA256. Init passes
 the boot key to aim-logd by pipe and retains it across daemon restarts.
+The daemon reuses the keyed HMAC state of the last verified PID and
+effective UID/GID. Each packet still requires a valid tag. A failed
+check leaves the previous sender intact.
+
+In eight alternating pairs of 100,000 checks against 6deaf3f49, identical
+128-byte payload workloads switching sender every eight messages took
+507 vs 1,044 ns per check at the median. In six alternating boot pairs,
+aim-logd CPU sampled near boot completion fell in all six. Packet counts
+through shutdown differed (23–31 thousand, no authentication rejections),
+so the boot runs alone cannot establish per-packet cost.
+
 Standalone benchmarks still trust their sender. Authenticated packets can
 be replayed within the same boot.
 

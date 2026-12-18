@@ -38,10 +38,16 @@ bench`) keeps everything of `DATA` in `DATA.asif` beside it:
   that costs about a second once.
 - **Attached at start, detached at stop**. A guest-init worker runs
   `diskutil image attach --noMount`, finds the image's single APFS volume
-  in the IORegistry and mounts it at `DATA` with Disk Arbitration and
-  `nobrowse`. It waits for the mount callback and checks the kernel's
-  device and mount point. If the native mount fails, it confirms ownership
-  and ejects the device before retrying with the combined diskutil command.
+  in the IORegistry and checks that the exact image is writable,
+  unmounted and has no shadow. When the unprivileged caller owns the
+  device node and mount directory, it runs `/sbin/mount_apfs`. The
+  kernel must report the expected device and mount point, writable with
+  `nodev,nosuid,noowners,nobrowse,noatime`. On command failure it
+  rechecks the attachment and mount point before trying Disk Arbitration.
+  Other owners use Disk Arbitration directly. Its callback and the
+  kernel mount must agree. Recovery can still eject a confirmed attachment
+  and retry with the combined diskutil command. All paths request
+  `nobrowse` and `noatime`, including after a resize.
   Normal teardown uses `diskutil eject` at boot end, timeout, SIGINT or
   SIGTERM. The volume holds `/data`, `/metadata` and `/cache`.
   Meanwhile the boot lays out its
@@ -191,10 +197,13 @@ Distribution of the base image is covered by [gsi-base.md](gsi-base.md).
 The `derived-image` node attaches the system image with a shadow file,
 `target/aim/derived.shadow`, which takes every write, applies the overlay
 to its `root/` (`aim_android_image::assemble::apply`) and writes the
-derived identity last. The `translation-cache` node then attaches it
-writable again and runs `linux-translate --image` for what the system
-image's cache lacks: the overlay's files, or every file after a
-translator version change. It stays attached read-only at
+derived identity. Before sealing the shadow it indexes original Android
+owner and mode attributes in `android-inodes-v1` beside `root/`. Readers
+share the read-only mapping and check device, inode and ctime. A missing
+index or a miss falls back to the inode xattr. The `translation-cache` node
+then attaches the shadow writable again and runs `linux-translate --image`
+for the overlay files or, after a translator version change, every file.
+The volume stays attached read-only at
 `target/aim/derived`; `aim_paths::derived_image()` is
 `target/aim/derived/root`. The shadow holds only the changes (tens of
 MB), where the derived image used to be an APFS clone of the whole
@@ -208,8 +217,10 @@ of the path links as `translated/paths-v1.bin` by atomic rename. On a
 read-only volume, processes share its pages through Darwin `MAP_SHARED`.
 The header identifies the paths directory. Each lookup checks the file's
 inode, size and modification time against the stored link target.
-Older images, writable volumes, stale snapshots and missing entries
-use the individual links.
+Older images and writable volumes use individual links. On a mapped
+snapshot miss, the runtime opens the original first. A complete non-ELF
+header rules out translation. A possible AArch64 ELF or an inconclusive
+read still checks the individual links and user cache in order.
 
 For a file under its root `R`, linux-run looks in the image's cache
 `R/../translated` first, then in the user cache (`--cache`, default

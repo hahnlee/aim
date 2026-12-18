@@ -407,17 +407,20 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
     if runtime_dir().is_none() {
         return Ok(());
     }
-    let (namespace, receiving) = NAMESPACE_VIEW
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|view| (view.owner.clone(), view.records.clone()))
-        .ok_or(errno::ENODEV)?;
     let mut last = LAST_FUSE_REFRESH.lock().unwrap();
     let table = vfs().journal.current();
+    // Borrow the current records for the common unchanged case. Release the
+    // namespace lock before taking any propagation or mount table locks.
+    let changed = {
+        let view = NAMESPACE_VIEW.lock().unwrap();
+        let view = view.as_ref().ok_or(errno::ENODEV)?;
+        !last
+            .as_ref()
+            .is_some_and(|last| std::sync::Arc::ptr_eq(&last.records, &view.records))
+    };
     if last.as_mut().is_some_and(|last| {
-        last.table == table
-            && std::sync::Arc::ptr_eq(&last.records, &receiving)
+        !changed
+            && last.table == table
             && last.private == PRIVATE_MOUNTS.load(Ordering::Acquire)
             && *PROPAGATION_RULES.lock().unwrap() == last.rules
             && {
@@ -433,6 +436,12 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
     }) {
         return Ok(());
     }
+    let (namespace, receiving) = NAMESPACE_VIEW
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|view| (view.owner.id().to_owned(), view.records.clone()))
+        .ok_or(errno::ENODEV)?;
     *last = None;
     let _lock = fuse_table_lock()?;
     let table = vfs().journal.current();
@@ -454,7 +463,7 @@ pub fn refresh_fuse_mounts() -> Result<(), Errno> {
             return Err(errno::EIO);
         }
         if mount_propagation(fields[0]) == Propagation::Private
-            || !origin_visible(namespace.id(), receiving.as_slice(), fields[0], &origin)?
+            || !origin_visible(&namespace, receiving.as_slice(), fields[0], &origin)?
         {
             continue;
         }
@@ -639,7 +648,7 @@ pub fn private_mount_namespace() -> Result<(), Errno> {
             page: owner.generation().map_err(namespace_error)?,
             owner,
             generation,
-            records: std::sync::Arc::new(state.mounts.clone()),
+            records: std::sync::Arc::new(state.mounts),
         });
         publish_process_namespace()?;
     }
@@ -685,12 +694,16 @@ fn namespace_event(event: &str) -> Result<(), Errno> {
         .as_ref()
         .map(|view| view.owner.clone());
     if let Some(owner) = owner {
-        owner.append(event).map_err(namespace_error)?;
-        refresh_namespace()?;
+        let state = owner.append(event).map_err(namespace_error)?;
+        refresh_namespace_after(Some((&owner, state)))?;
     }
     Ok(())
 }
-fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(), Errno> {
+fn apply_namespace_state(
+    base_map: &str,
+    events: Vec<String>,
+    records: &[aim_storage::mount_namespace::MountRecord],
+) -> Result<(), Errno> {
     struct Replay;
     impl Drop for Replay {
         fn drop(&mut self) {
@@ -699,15 +712,28 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
     }
     REPLAYING_NAMESPACE.with(|value| value.set(true));
     let _replay = Replay;
-    PROPAGATION_RULES.lock().unwrap().clear();
-    PRIVATE_MOUNTS.store(false, Ordering::Release);
-    let (_, base) = parse_map(&state.base).map_err(|_| errno::EIO)?;
-    *PROPAGATION_RULES.lock().unwrap() = map_propagation(&state.base)?;
-    let mut base = base;
-    base.extend(input_mount());
-    base.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
-    *vfs().mounts.write() = base;
-    for event in state.events {
+    let PathMap {
+        mounts: base,
+        rules,
+        ..
+    } = parse_map(base_map, input_mount()).map_err(|_| errno::EIO)?;
+    let old_rules = std::mem::replace(&mut *PROPAGATION_RULES.lock().unwrap(), rules);
+    let private = PRIVATE_MOUNTS.swap(false, Ordering::AcqRel);
+    let mounts = std::mem::replace(&mut *vfs().mounts.write(), base);
+    if let Err(error) = replay_namespace_events(events, records) {
+        *vfs().mounts.write() = mounts;
+        *PROPAGATION_RULES.lock().unwrap() = old_rules;
+        PRIVATE_MOUNTS.store(private, Ordering::Release);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn replay_namespace_events(
+    events: Vec<String>,
+    records: &[aim_storage::mount_namespace::MountRecord],
+) -> Result<(), Errno> {
+    for event in events {
         if let Some(guest) = event.strip_prefix("remove\t") {
             remove_mount(guest)?;
         } else if let Some(guest) = event.strip_prefix("detach\t") {
@@ -760,8 +786,7 @@ fn apply_namespace_state(state: aim_storage::mount_namespace::State) -> Result<(
         !mount.own
             || mount.origin.is_some()
             || mount.projected_fuse
-            || state
-                .mounts
+            || records
                 .iter()
                 .any(|record| record.guest == mount.guest && Path::new(&record.host) == mount.host)
     });
@@ -809,31 +834,46 @@ fn publish_mount_policy(guest: &str) -> Result<(), Errno> {
 }
 
 fn refresh_namespace() -> Result<(), Errno> {
+    refresh_namespace_after(None)
+}
+
+fn refresh_namespace_after(
+    published: Option<(
+        &aim_storage::mount_namespace::Namespace,
+        aim_storage::mount_namespace::State,
+    )>,
+) -> Result<(), Errno> {
     if REPLAYING_NAMESPACE.with(std::cell::Cell::get) {
         return Ok(());
     }
     let _refresh = NAMESPACE_REFRESH.lock().unwrap();
     let owner = NAMESPACE_VIEW.lock().unwrap().as_ref().and_then(|view| {
-        (view.page.current() != view.generation).then(|| (view.owner.clone(), view.generation))
+        let current = view.page.current();
+        (current != view.generation).then(|| (view.owner.clone(), view.generation, current))
     });
-    if let Some((owner, generation)) = owner {
-        let state = owner.read().map_err(namespace_error)?;
+    if let Some((owner, generation, current)) = owner {
+        // Another writer may have advanced the journal since append released its lock.
+        let state = match published {
+            Some((writer, state))
+                if writer.id() == owner.id()
+                    && writer.runtime() == owner.runtime()
+                    && state.generation == current =>
+            {
+                state
+            }
+            _ => owner.read().map_err(namespace_error)?,
+        };
         if state.generation != generation {
             let next = state.generation;
-            let mounts = vfs().mounts.read().clone();
-            let rules = PROPAGATION_RULES.lock().unwrap().clone();
-            let private = PRIVATE_MOUNTS.load(Ordering::Acquire);
+            let records = std::sync::Arc::new(state.mounts);
             let previous = {
                 let mut view = NAMESPACE_VIEW.lock().unwrap();
                 let view = view.as_mut().ok_or(errno::ENODEV)?;
-                std::mem::replace(&mut view.records, std::sync::Arc::new(state.mounts.clone()))
+                std::mem::replace(&mut view.records, records.clone())
             };
             // Replay can import shared routes while applying propagation flags.
             // Authenticate them against this same complete owner generation.
-            if let Err(error) = apply_namespace_state(state) {
-                *vfs().mounts.write() = mounts;
-                *PROPAGATION_RULES.lock().unwrap() = rules;
-                PRIVATE_MOUNTS.store(private, Ordering::Release);
+            if let Err(error) = apply_namespace_state(&state.base, state.events, &records) {
                 if let Some(view) = NAMESPACE_VIEW.lock().unwrap().as_mut() {
                     view.records = previous;
                 }
@@ -1080,8 +1120,9 @@ struct Vfs {
     root: PathBuf,
     /// Whether a path map is in use (the image is then read-only).
     mapped: bool,
-    /// The device of the root when it is a read-only mount (the image's).
-    read_only_dev: Option<i32>,
+    /// The root inode on a read-only volume.
+    read_only_stat: Option<libc::stat>,
+    image_attrs: Option<aim_storage::image_attrs::Index>,
     /// Longest guest prefix first; among equal prefixes the latest mount.
     mounts: MountTable,
     journal: aim_storage::mount_namespace::Generation,
@@ -1099,7 +1140,9 @@ struct Table {
     mounts: Vec<Mount>,
     visible: OnceLock<Vec<bool>>,
     has_fuse: OnceLock<bool>,
-    by_top: OnceLock<HashMap<String, Vec<usize>>>,
+    by_prefix: OnceLock<[Vec<usize>; 64]>,
+    attr_roots: OnceLock<Vec<usize>>,
+    canonical: OnceLock<Vec<OnceLock<bool>>>,
     generation: u64,
 }
 impl MountTable {
@@ -1108,7 +1151,9 @@ impl MountTable {
             mounts,
             visible: OnceLock::new(),
             has_fuse: OnceLock::new(),
-            by_top: OnceLock::new(),
+            by_prefix: OnceLock::new(),
+            attr_roots: OnceLock::new(),
+            canonical: OnceLock::new(),
             generation: 0,
         }))
     }
@@ -1125,7 +1170,9 @@ impl Table {
     fn changed(&mut self) {
         self.visible = OnceLock::new();
         self.has_fuse = OnceLock::new();
-        self.by_top = OnceLock::new();
+        self.by_prefix = OnceLock::new();
+        self.attr_roots = OnceLock::new();
+        self.canonical = OnceLock::new();
         self.generation += 1;
     }
 }
@@ -1141,6 +1188,18 @@ impl MountsRead<'_> {
                 .map(|m| !hidden(&table.mounts, m))
                 .collect()
         })[index]
+    }
+    fn attr_roots(&self) -> &[usize] {
+        // Prefer the shortest host root, then the shortest guest alias.
+        // Stable ordering keeps the original table's tie break.
+        self.0.attr_roots.get_or_init(|| {
+            let mut roots: Vec<_> = (0..self.len()).filter(|&i| !self[i].own).collect();
+            roots.sort_by_key(|&i| {
+                let m = &self[i];
+                (m.host.as_os_str().len(), m.guest.len())
+            });
+            roots
+        })
     }
     fn generation(&self) -> u64 {
         self.0.generation
@@ -1203,56 +1262,48 @@ fn input_mount() -> Option<Mount> {
     })
 }
 
-/// Parse a path map file: `kind<TAB>guest<TAB>host` lines, kinds `root`,
-/// `ro`, `rw` and `kernfs`; `#` starts a comment line.
-fn map_propagation(text: &str) -> Result<Vec<(String, Propagation)>, Errno> {
-    text.lines()
-        .filter_map(|line| line.strip_prefix("propagation\t"))
-        .map(|line| {
-            let (guest, kind) = line.split_once('\t').ok_or(errno::EINVAL)?;
-            let kind = match kind {
-                "private" => Propagation::Private,
-                "slave" => Propagation::Slave,
-                "shared" => Propagation::Shared,
-                _ => return Err(errno::EINVAL),
-            };
-            Ok((guest.into(), kind))
-        })
-        .collect()
+struct PathMap {
+    root: Option<PathBuf>,
+    mounts: Vec<Mount>,
+    rules: Vec<(String, Propagation)>,
 }
 
-fn parse_map(text: &str) -> Result<(Option<PathBuf>, Vec<Mount>), String> {
+// Preserve equal-length mount order, including a process-local input mount.
+fn parse_map(text: &str, input: Option<Mount>) -> Result<PathMap, String> {
+    let mut rules = Vec::new();
     let mut root = None;
     let mut mounts: Vec<Mount> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split('\t').collect();
-        if let ["bind-source", guest, source] = f.as_slice() {
-            let mount: &mut Mount = mounts
+        let mut fields = line.split('\t');
+        let (Some(kind), Some(guest), Some(host), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!("line {}: expected 3 tab-separated fields", n + 1));
+        };
+        if kind == "bind-source" {
+            let mount = mounts
                 .iter_mut()
-                .find(|mount| mount.guest == *guest)
+                .find(|mount| mount.guest == guest)
                 .ok_or_else(|| format!("line {}: bind source has no map owner", n + 1))?;
-            if !source.starts_with('/') || source.contains(['\n', '\t']) {
+            if !host.starts_with('/') {
                 return Err(format!("line {}: invalid bind source", n + 1));
             }
-            mount.bind_source = Some((*source).into());
+            mount.bind_source = Some(host.into());
             continue;
         }
-        if let ["propagation", _guest, kind] = f.as_slice() {
-            let propagation = match *kind {
+        if kind == "propagation" {
+            let propagation = match host {
                 "slave" => Propagation::Slave,
                 "private" => Propagation::Private,
                 "shared" => Propagation::Shared,
                 _ => return Err(format!("line {}: invalid propagation", n + 1)),
             };
-            let _ = propagation;
+            rules.push((guest.into(), propagation));
             continue;
         }
-        let [kind, guest, host] = f[..] else {
-            return Err(format!("line {}: expected 3 tab-separated fields", n + 1));
-        };
         let area = match kind {
             "root" => {
                 root = Some(PathBuf::from(host));
@@ -1291,8 +1342,13 @@ fn parse_map(text: &str) -> Result<(Option<PathBuf>, Vec<Mount>), String> {
             origin: None,
         });
     }
+    mounts.extend(input);
     mounts.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
-    Ok((root, mounts))
+    Ok(PathMap {
+        root,
+        mounts,
+        rules,
+    })
 }
 
 /// Explicit external entry, equivalent to selecting an authenticated namespace
@@ -1319,7 +1375,11 @@ pub(crate) fn enter_init_namespace(
         }
     }
     std::fs::read_to_string(&map)
-        .and_then(|text| parse_map(&text).map(|_| ()).map_err(std::io::Error::other))
+        .and_then(|text| {
+            parse_map(&text, None)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        })
         .map_err(|error| error.to_string())?;
     let process =
         aim_storage::process_namespace::ProcessIdentity::running(unsafe { libc::getpid() })
@@ -1447,19 +1507,21 @@ fn sweep_standalone_runtimes() {
 /// Initialize from `--root` and, when given, a `--path-map` file (whose
 /// `root` line overrides `root`).
 pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
-    let (map_root, mut mounts, mut runtime) = match map {
+    let (map_root, mounts, mut runtime) = match map {
         Some(map) => {
             let text =
                 std::fs::read_to_string(map).map_err(|e| format!("{}: {e}", map.display()))?;
-            let (r, m) = parse_map(&text).map_err(|e| format!("{}: {e}", map.display()))?;
-            *PROPAGATION_RULES.lock().unwrap() = map_propagation(&text)
-                .map_err(|error| format!("mount propagation: errno {error}"))?;
-            (r, m, map.parent().map(Path::to_path_buf))
+            let parsed =
+                parse_map(&text, input_mount()).map_err(|e| format!("{}: {e}", map.display()))?;
+            *PROPAGATION_RULES.lock().unwrap() = parsed.rules;
+            (
+                parsed.root,
+                parsed.mounts,
+                map.parent().map(Path::to_path_buf),
+            )
         }
-        None => (None, Vec::new(), None),
+        None => (None, input_mount().into_iter().collect(), None),
     };
-    mounts.extend(input_mount());
-    mounts.sort_by(|a, b| b.guest.len().cmp(&a.guest.len()));
     let root = map_root.as_deref().unwrap_or(root);
     let root = root
         .canonicalize()
@@ -1485,15 +1547,17 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
         hold_standalone_runtime(&directory)?;
         runtime = Some(directory);
     }
-    let read_only_dev = read_only_dev(&root);
+    let read_only_stat = read_only_stat(&root);
     let journal =
         aim_storage::mount_namespace::Generation::propagation(runtime.as_deref().unwrap())
             .map_err(|error| format!("mount propagation generation: {error}"))?;
     let _ = VFS.set(Vfs {
         journal,
+        image_attrs: read_only_stat
+            .and_then(|st| aim_storage::image_attrs::Index::open(&root, st.st_dev)),
         root,
         mapped: map.is_some(),
-        read_only_dev,
+        read_only_stat,
         mounts: MountTable::new(mounts),
         runtime,
         cwd: Mutex::new("/".into()),
@@ -1563,28 +1627,42 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-/// The device of the filesystem holding `root`, if it is mounted read-only.
-fn read_only_dev(root: &Path) -> Option<i32> {
+/// The inode of `root`, if it is mounted read-only.
+fn read_only_stat(root: &Path) -> Option<libc::stat> {
     let c = CString::new(root.as_os_str().as_bytes()).ok()?;
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: NUL-terminated path, local buffers.
     let ok =
         unsafe { libc::statfs(c.as_ptr(), &mut fs) == 0 && libc::stat(c.as_ptr(), &mut st) == 0 };
-    (ok && fs.f_flags & libc::MNT_RDONLY as u32 != 0).then_some(st.st_dev)
+    (ok && fs.f_flags & libc::MNT_RDONLY as u32 != 0).then_some(st)
+}
+
+/// Absolute walks have no preceding component to supply the root stat.
+/// Recheck the mount view on each search, including after setns.
+pub(crate) fn image_root_stat() -> Option<&'static libc::stat> {
+    let v = VFS.get()?;
+    let stat = v.read_only_stat.as_ref()?;
+    (v.mapped && holder(&v.mounts.read(), "/").is_none()).then_some(stat)
+}
+
+pub(crate) fn image_attributes(st: &libc::stat) -> Option<&'static [u8]> {
+    VFS.get()?.image_attrs.as_ref()?.get(st)
 }
 
 /// Whether host device `dev` is the read-only volume of the root: nothing
 /// on it can have been changed by a guest.
 pub fn on_read_only_root(dev: i32) -> bool {
-    VFS.get().and_then(|v| v.read_only_dev) == Some(dev)
+    VFS.get()
+        .and_then(|v| v.read_only_stat.as_ref())
+        .is_some_and(|st| st.st_dev == dev)
 }
 
 /// Whether the root is the read-only image: a path map's root, or a
 /// read-only volume, rather than a writable directory given as `--root`.
 pub fn read_only_root() -> bool {
     VFS.get()
-        .is_some_and(|v| v.mapped || v.read_only_dev.is_some())
+        .is_some_and(|v| v.mapped || v.read_only_stat.is_some())
 }
 
 /// Whether the guest's view has been set up.
@@ -1839,8 +1917,11 @@ fn namespace_backend_points(id: &str) -> Result<Vec<MountPoint>, Errno> {
         aim_storage::mount_namespace::Namespace::open(&runtime, id).map_err(namespace_error)?;
     let state = owner.read().map_err(namespace_error)?;
     let receiving = state.clone();
-    let (_, mut mounts) = parse_map(&state.base).map_err(|_| errno::EIO)?;
-    let mut rules = map_propagation(&state.base)?;
+    let PathMap {
+        mut mounts,
+        mut rules,
+        ..
+    } = parse_map(&state.base, None).map_err(|_| errno::EIO)?;
     let mut private = false;
     for event in state.events {
         if let Some(guest) = event.strip_prefix("remove\t") {
@@ -2093,34 +2174,38 @@ fn hidden(mounts: &[Mount], m: &Mount) -> bool {
 /// the deepest one not hidden. `mounts` is ordered longest mount point
 /// first, the latest first among equal ones.
 fn holder<'a, 'p>(mounts: &'a MountsRead<'_>, guest: &'p str) -> Option<(&'a Mount, &'p str)> {
-    // Most mounts are unrelated to a given walk. Group by the first
-    // component, preserving the table's precedence within each group.
-    fn top(path: &str) -> &str {
-        path.strip_prefix('/')
-            .unwrap_or(path)
-            .split('/')
-            .next()
-            .unwrap()
+    holder_index(mounts, guest).map(|(i, rest)| (&mounts[i], rest))
+}
+
+fn holder_index<'p>(mounts: &MountsRead<'_>, guest: &'p str) -> Option<(usize, &'p str)> {
+    // Index the first two bytes of the top component. Collisions keep
+    // mount precedence and below() still checks the full path boundary.
+    fn bucket(path: &str) -> usize {
+        let bytes = path.strip_prefix('/').unwrap_or(path).as_bytes();
+        let first = bytes.first().copied().unwrap_or(0);
+        let second = bytes.get(1).copied().filter(|&b| b != b'/').unwrap_or(0);
+        usize::from(first.wrapping_mul(31).wrapping_add(second) % 64)
     }
-    let groups = mounts.0.by_top.get_or_init(|| {
-        let mut groups = HashMap::<String, Vec<usize>>::new();
+    let groups = mounts.0.by_prefix.get_or_init(|| {
+        let mut groups = std::array::from_fn(|_| Vec::new());
         for (index, mount) in mounts.iter().enumerate() {
             if mounts.visible(index) {
-                groups
-                    .entry(top(&mount.guest).to_owned())
-                    .or_default()
-                    .push(index);
+                groups[bucket(&mount.guest)].push(index);
             }
         }
         groups
     });
-    let component = top(guest);
-    if matches!(component, "data" | "metadata" | "cache") && data_pending() {
+    let path = guest.strip_prefix('/').unwrap_or(guest);
+    if ["data", "metadata", "cache"]
+        .iter()
+        .any(|dir| below(dir, path).is_some())
+        && data_pending()
+    {
         return None;
     }
-    groups.get(component)?.iter().find_map(|&index| {
+    groups[bucket(guest)].iter().find_map(|&index| {
         let mount = &mounts[index];
-        Some((mount, below(&mount.guest, guest)?))
+        Some((index, below(&mount.guest, guest)?))
     })
 }
 
@@ -2177,18 +2262,47 @@ fn strip_host_prefix<'p>(path: &'p Path, prefix: &Path) -> Option<&'p Path> {
     path.strip_prefix(prefix).ok()
 }
 
-pub fn attr_key(guest: &str) -> String {
+pub fn attr_key(guest: &str) -> Cow<'_, str> {
     if !guest.starts_with('/') {
-        return guest.to_string();
+        return Cow::Borrowed(guest);
     }
+    let v = vfs();
+    let device = HOST_DEVICES.contains(&guest) || guest.starts_with("/dev/pts/");
+    let mounts = v.mounts.read();
+    let roots = mounts.attr_roots();
+    // A path map entry is itself a candidate for every descendant.
+    // Only an earlier root containing the entry can beat it. Cache that
+    // decision until the mount table changes, never the file's attributes.
+    if !device
+        && let Some((i, rest)) = holder_index(&mounts, guest)
+        && !mounts[i].own
+        && !rest.starts_with('/')
+        && *mounts
+            .0
+            .canonical
+            .get_or_init(|| (0..mounts.len()).map(|_| OnceLock::new()).collect())[i]
+            .get_or_init(|| {
+                roots
+                    .iter()
+                    .find(|&&j| strip_host_prefix(&mounts[i].host, &mounts[j].host).is_some())
+                    == Some(&i)
+            })
+    {
+        return Cow::Borrowed(guest);
+    }
+    drop(mounts);
+    Cow::Owned(mapped_attr_key(guest))
+}
+
+fn mapped_attr_key(guest: &str) -> String {
     let (host, _) = lookup(guest);
     let v = vfs();
     let mounts = v.mounts.read();
-    let area = mounts
-        .iter()
-        .filter(|m| !m.own)
-        .filter_map(|m| Some((m, strip_host_prefix(&host, &m.host)?)))
-        .min_by_key(|(m, _)| (m.host.as_os_str().len(), m.guest.len()));
+    let roots = mounts.attr_roots();
+    let area = roots.iter().find_map(|&i| {
+        let m = &mounts[i];
+        Some((m, strip_host_prefix(&host, &m.host)?))
+    });
     if let Some((m, rest)) = area {
         return if rest.as_os_str().is_empty() {
             m.guest.clone()
@@ -2586,15 +2700,17 @@ pub(crate) fn fork_mounts_text(private: bool) -> Result<String, Errno> {
     ))
 }
 pub(crate) fn publish_fork_mounts(pid: i32, text: &str) -> Result<(), Errno> {
+    let id = text
+        .lines()
+        .find_map(|line| line.strip_prefix("namespace-owner\t"));
+    publish_fork_namespace(pid, id)
+}
+
+pub(crate) fn publish_fork_namespace(pid: i32, id: Option<&str>) -> Result<(), Errno> {
     let Some(table) = crate::sys::cred::by_pid_dir() else {
         return Ok(());
     };
-    let Some(id) = text
-        .lines()
-        .find_map(|line| line.strip_prefix("namespace-owner\t"))
-    else {
-        return Err(errno::ENODEV);
-    };
+    let id = id.ok_or(errno::ENODEV)?;
     let process =
         aim_storage::process_namespace::ProcessIdentity::running(pid).map_err(namespace_error)?;
     aim_storage::process_namespace::register_mount_namespace(table, process, id)
@@ -2849,7 +2965,7 @@ impl HostPathView {
         if let Some(guest) = crate::sys::tty::pts_guest(s) {
             return Some(guest);
         }
-        let mut best: Option<(usize, usize, String)> = None;
+        let mut best: Option<(usize, &str, &Path)> = None;
         let canonical = self.canonical_mounts.get_or_init(|| {
             self.visible
                 .aliases
@@ -2862,34 +2978,27 @@ impl HostPathView {
         let root = self
             .canonical_root
             .get_or_init(|| canonical_host(&self.root).unwrap_or_else(|| self.root.clone()));
-        let roots = [
-            ("/".to_owned(), self.root.clone()),
-            ("/".to_owned(), root.clone()),
-        ];
-        for (guest, prefix) in self
+        let mounts = self
             .visible
             .mounts
             .iter()
-            .chain(canonical.iter())
-            .chain(roots.iter())
-        {
-            let Some(rest) = strip_host_prefix(host, prefix) else {
-                continue;
-            };
+            .chain(canonical)
+            .map(|(guest, host)| (guest.as_str(), host.as_path()));
+        let alias = (root.as_os_str() != self.root.as_os_str()).then_some(("/", root.as_path()));
+        for (guest, prefix) in mounts.chain([("/", self.root.as_path())]).chain(alias) {
             let len = prefix.as_os_str().len();
-            if best
-                .as_ref()
-                .is_none_or(|b| len > b.0 || (len == b.0 && guest.len() < b.1))
+            if best.is_none_or(|(n, name, _)| len > n || (len == n && guest.len() < name.len()))
+                && let Some(rest) = strip_host_prefix(host, prefix)
             {
-                let path = if rest.as_os_str().is_empty() {
-                    guest.clone()
-                } else {
-                    format!("{}/{}", guest.trim_end_matches('/'), rest.display())
-                };
-                best = Some((len, guest.len(), path));
+                best = Some((len, guest, rest));
             }
         }
-        best.map(|(_, _, guest)| guest)
+        let (_, guest, rest) = best?;
+        Some(if rest.as_os_str().is_empty() {
+            guest.to_owned()
+        } else {
+            format!("{}/{}", guest.trim_end_matches('/'), rest.display())
+        })
     }
 }
 
@@ -3032,7 +3141,7 @@ impl Resolved {
         if !self.read_only() {
             return None;
         }
-        let dev = vfs().read_only_dev?;
+        let dev = vfs().read_only_stat.as_ref()?.st_dev;
         let host = OsStr::from_bytes(self.host.as_bytes());
         // An alias outside the image could be retargeted to another inode.
         strip_host_prefix(Path::new(host), root())?;
@@ -3050,8 +3159,9 @@ pub(crate) fn canonical_image_path(
 ) -> bool {
     vfs().mapped
         && vfs()
-            .read_only_dev
-            .is_some_and(|dev| image_walk(path, dev, search))
+            .read_only_stat
+            .as_ref()
+            .is_some_and(|st| image_walk(path, st.st_dev, search))
 }
 
 fn image_walk(
@@ -3099,11 +3209,11 @@ fn image_walk(
 /// else the lstat of what is there), which never change: resolving walks
 /// every component, and the image's paths are the most walked.
 type ImageNode = (Option<PathBuf>, Option<libc::stat>);
-static IMAGE_LINKS: Mutex<Option<HashMap<OsString, ImageNode>>> = Mutex::new(None);
+static IMAGE_LINKS: RwLock<Option<HashMap<OsString, ImageNode>>> = RwLock::new(None);
 const IMAGE_LINKS_MAX: usize = 1 << 14;
 
 fn image_node(host: &OsStr) -> Option<ImageNode> {
-    IMAGE_LINKS.lock().unwrap().as_ref()?.get(host).cloned()
+    IMAGE_LINKS.read().as_ref()?.get(host).cloned()
 }
 
 /// The target of `host` if it is a symlink, else (where an lstat found it)
@@ -3130,7 +3240,7 @@ fn link_target(host: &Path, area: Area) -> ImageNode {
         return known;
     }
     let known = node(host);
-    let mut links = IMAGE_LINKS.lock().unwrap();
+    let mut links = IMAGE_LINKS.write();
     let map = links.get_or_insert_with(HashMap::new);
     if map.len() >= IMAGE_LINKS_MAX {
         map.clear();
@@ -3168,6 +3278,18 @@ pub(crate) fn resolve_for_stat(
     follow_last: bool,
     check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<(Resolved, Option<libc::stat>), Errno> {
+    resolve_for_open(dirfd, path, follow_last, check, &mut |_| {})
+}
+
+/// Sample the searched directory before the final writable inode lookup.
+/// A link may restart the walk, so only the last sample can be used.
+pub(crate) fn resolve_for_open(
+    dirfd: i32,
+    path: &[u8],
+    follow_last: bool,
+    check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
+    before: &mut dyn FnMut(Option<&libc::stat>),
+) -> Result<(Resolved, Option<libc::stat>), Errno> {
     let mut stat = None;
     let resolved = resolve_inner(
         dirfd,
@@ -3175,7 +3297,7 @@ pub(crate) fn resolve_for_stat(
         follow_last,
         true,
         false,
-        Some(&mut stat),
+        Some((&mut stat, before)),
         check,
     )?;
     Ok((resolved, stat))
@@ -3199,24 +3321,27 @@ pub fn resolve_checked_new(
 /// path of the last such directory a walk passed, so that the directories
 /// below it are not asked.
 /// `stat` is the directory's host lstat where the walk took one. Returns
-/// the lock and the directory's host path.
+/// the lock and host path only when names need translation.
 fn dir_lock(
     dir: &str,
     unlocked: &mut Option<PathBuf>,
     stat: Option<&libc::stat>,
-) -> Result<(Lock, CString), Errno> {
+) -> Result<Option<(Lock, CString)>, Errno> {
     let (host, area) = lookup(dir);
-    let path = host_cstring(host.clone())?;
     if unlocked.as_ref().is_some_and(|root| host.starts_with(root))
         || crate::sys::fscrypt::off_data(&host, area)?
     {
-        return Ok((Lock::Plain, path));
+        return Ok(None);
     }
-    let lock = crate::sys::fscrypt::path_lock(&path, stat)?;
-    if let Lock::Unlocked = lock {
-        *unlocked = Some(host);
+    let path = host_cstring(host)?;
+    match crate::sys::fscrypt::path_lock(&path, stat)? {
+        lock @ Lock::Locked(..) => Ok(Some((lock, path))),
+        Lock::Unlocked => {
+            *unlocked = Some(OsString::from_vec(path.into_bytes()).into());
+            Ok(None)
+        }
+        Lock::Plain => Ok(None),
     }
-    Ok((lock, path))
 }
 
 /// The components a walk has passed: as the guest names them and, once a
@@ -3245,8 +3370,7 @@ impl Walk {
         let mut walk = Self::root();
         for name in dir.split('/').filter(|name| !name.is_empty()) {
             let name = name.as_bytes();
-            if locking {
-                let (lock, _) = walk.lock(None)?;
+            if locking && let Some((lock, _)) = walk.lock(None)? {
                 let shown = crate::sys::fscrypt::guest_name(&lock, name);
                 walk.append(&shown, name);
             } else {
@@ -3256,7 +3380,7 @@ impl Walk {
         Ok(walk)
     }
 
-    fn lock(&mut self, stat: Option<&libc::stat>) -> Result<(Lock, CString), Errno> {
+    fn lock(&mut self, stat: Option<&libc::stat>) -> Result<Option<(Lock, CString)>, Errno> {
         dir_lock(
             self.host.as_deref().unwrap_or(&self.guest),
             &mut self.unlocked,
@@ -3288,8 +3412,7 @@ impl Walk {
         new: bool,
         directory: Option<&libc::stat>,
     ) -> Result<(), Errno> {
-        let host = if locking {
-            let (lock, dir) = self.lock(directory)?;
+        let host = if locking && let Some((lock, dir)) = self.lock(directory)? {
             crate::sys::fscrypt::host_name(&lock, &dir, name, new)?
         } else {
             None
@@ -3338,7 +3461,7 @@ fn resolve_inner(
     follow_last: bool,
     relative_base: bool,
     new: bool,
-    last: Option<&mut Option<libc::stat>>,
+    mut last: Option<(&mut Option<libc::stat>, &mut dyn FnMut(Option<&libc::stat>))>,
     mut check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<Resolved, Errno> {
     refresh_fuse_mounts()?;
@@ -3441,11 +3564,17 @@ fn resolve_inner(
         }
         fuse_walk = None;
         let area = lookup_into(done.host_path(), &mut host);
+        if is_last
+            && area == Area::Writable
+            && let Some((_, before)) = &mut last
+        {
+            before(directory.as_ref());
+        }
         let (target, stat) = link_target(&host, area);
         let Some(mut target) = target else {
             if is_last {
                 if area == Area::Writable
-                    && let Some(out) = last
+                    && let Some((out, _)) = last
                 {
                     *out = stat;
                 }

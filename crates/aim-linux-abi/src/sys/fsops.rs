@@ -730,7 +730,8 @@ pub(super) fn inode_mutation(
     follow: bool,
     change: impl FnOnce(&libc::stat) -> i64,
 ) -> i64 {
-    let initial = match metadata_stat(host, guest, follow) {
+    // Only the host device and inode select the lock. Read guest attributes under it.
+    let initial = match metadata_identity(host, follow) {
         Ok(stat) => stat,
         Err(error) => return error,
     };
@@ -823,7 +824,7 @@ fn metadata_anchor(resolved: &Resolved, follow: bool, write: bool) -> Result<Met
     }
     Ok(writable)
 }
-fn metadata_stat(host: Host, guest: &str, follow: bool) -> Result<libc::stat, i64> {
+fn metadata_identity(host: Host, follow: bool) -> Result<libc::stat, i64> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let result = unsafe {
         match host {
@@ -840,6 +841,10 @@ fn metadata_stat(host: Host, guest: &str, follow: bool) -> Result<libc::stat, i6
     if result < 0 {
         return Err(-(errno::last() as i64));
     }
+    Ok(stat)
+}
+fn metadata_stat(host: Host, guest: &str, follow: bool) -> Result<libc::stat, i64> {
+    let mut stat = metadata_identity(host, follow)?;
     attrs::apply(host, || guest.to_owned(), &mut stat);
     Ok(stat)
 }
@@ -1093,35 +1098,22 @@ pub fn fchmod(a: [u64; 6]) -> i64 {
     fchmod_as(a, &super::cred::current())
 }
 pub(super) fn fchmod_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
-    let pinned = match super::fdtab::pin_guest(a[0] as i32) {
-        Ok(fd) => fd,
-        Err(error) => return -(error as i64),
-    };
-    chmod_fd_private(
-        pinned.descriptor().as_raw_fd(),
-        a[1] as u32,
-        id,
-        false,
-        true,
-    )
+    chmod_fd(a[0] as i32, a[1] as u32, id, false)
 }
 fn chmod_fd(fd: i32, mode: u32, id: &super::cred::Identity, magic_link: bool) -> i64 {
-    chmod_fd_private(fd, mode, id, magic_link, false)
+    let pin = match super::fdtab::pin_guest(fd) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    chmod_fd_private(&pin, mode, id, magic_link)
 }
 fn chmod_fd_private(
-    fd: i32,
+    pin: &super::fdtab::Pinned,
     mode: u32,
     id: &super::cred::Identity,
     magic_link: bool,
-    pinned: bool,
 ) -> i64 {
-    if !pinned {
-        let pin = match super::fdtab::pin_guest(fd) {
-            Ok(pin) => pin,
-            Err(error) => return -(error as i64),
-        };
-        return chmod_fd_private(pin.descriptor().as_raw_fd(), mode, id, magic_link, true);
-    }
+    let fd = pin.descriptor().as_raw_fd();
     if !magic_link && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
@@ -1180,11 +1172,6 @@ fn chmod_fd_private(
         .map(|_| 0)
         .unwrap_or_else(|error| -(error as i64));
     }
-    let anchor = match metadata_fd_copy(fd) {
-        Ok(fd) => fd,
-        Err(error) => return error,
-    };
-    let fd = anchor.as_raw_fd();
     let _seals = match memfd::lock_mode(fd) {
         Ok(lock) => lock,
         Err(error) => return error,
@@ -1316,33 +1303,14 @@ pub fn fchown(a: [u64; 6]) -> i64 {
     fchown_as(a, &super::cred::current())
 }
 pub(super) fn fchown_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
-    let pinned = match super::fdtab::pin_guest(a[0] as i32) {
-        Ok(fd) => fd,
-        Err(error) => return -(error as i64),
-    };
-    let mut args = a;
-    args[0] = pinned.descriptor().as_raw_fd() as u64;
-    fchown_fd_private(args, id, false, true)
+    fchown_fd_as(a, id, false)
 }
 fn fchown_fd_as(a: [u64; 6], id: &super::cred::Identity, allow_path: bool) -> i64 {
-    fchown_fd_private(a, id, allow_path, false)
-}
-fn fchown_fd_private(
-    a: [u64; 6],
-    id: &super::cred::Identity,
-    allow_path: bool,
-    pinned: bool,
-) -> i64 {
-    let fd = a[0] as i32;
-    if !pinned {
-        let pin = match super::fdtab::pin_guest(fd) {
-            Ok(pin) => pin,
-            Err(error) => return -(error as i64),
-        };
-        let mut args = a;
-        args[0] = pin.descriptor().as_raw_fd() as u64;
-        return fchown_fd_private(args, id, allow_path, true);
-    }
+    let pin = match super::fdtab::pin_guest(a[0] as i32) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    let fd = pin.descriptor().as_raw_fd();
     if !allow_path && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
@@ -1417,14 +1385,8 @@ fn fchown_fd_private(
         Ok(false) => {}
     }
     let guest = fd_guest(fd).unwrap_or_default();
-    let original = fd;
-    let anchor = match metadata_fd_copy(fd) {
-        Ok(fd) => fd,
-        Err(error) => return error,
-    };
-    let fd = anchor.as_raw_fd();
     inode_mutation(Host::Fd(fd), &guest, true, |stat| {
-        if let Err(error) = writable_fd_metadata(original, &stat) {
+        if let Err(error) = writable_fd_metadata(fd, &stat) {
             return error;
         }
         let change = match chown_change(&stat, a[1], a[2], id) {
@@ -1552,12 +1514,6 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             .unwrap_or_else(|error| -(error as i64));
     }
     let guest = fd_guest(fd).unwrap_or_default();
-    let original = fd;
-    let anchor = match metadata_fd_copy(fd) {
-        Ok(fd) => fd,
-        Err(error) => return error,
-    };
-    let fd = anchor.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return -(errno::last() as i64);
@@ -1568,7 +1524,7 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
         return -(EINVAL as i64);
     }
     inode_mutation(Host::Fd(fd), &guest, true, |stat| {
-        if let Err(error) = writable_fd_metadata(original, &stat) {
+        if let Err(error) = writable_fd_metadata(fd, &stat) {
             return error;
         }
         let _admission = match mutation_admission(pinned) {
@@ -2204,11 +2160,10 @@ mod tests {
         );
         assert_eq!(
             chmod_fd_private(
-                pinned.descriptor().as_raw_fd(),
+                &pinned,
                 0o640,
                 &super::super::cred::Identity::default(),
-                false,
-                true
+                false
             ),
             0
         );

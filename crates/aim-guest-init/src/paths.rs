@@ -667,6 +667,16 @@ fn remove_in_background(dir: PathBuf) -> io::Result<Sweep> {
     let thread = std::thread::Builder::new()
         .name("runtime-sweep".into())
         .spawn(move || {
+            // Cleanup shares the host volume with DATA attachment and boot I/O.
+            let error = unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0)
+            };
+            if error != 0 {
+                eprintln!(
+                    "guest-init: sweep QoS: {}",
+                    io::Error::from_raw_os_error(error)
+                );
+            }
             if let Err(error) = remove_runtime(&dir) {
                 eprintln!("guest-init: sweeping {}: {error}", dir.display());
             }

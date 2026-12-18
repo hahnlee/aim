@@ -344,8 +344,8 @@ impl Cache {
     /// The digest and summary (None in a link written before summaries)
     /// the index records for `host_path`, if the file has not changed since.
     fn read_index(&self, host_path: &Path, st: &FileStat) -> Option<(String, Option<String>)> {
-        if let Some(index) = &self.index
-            && let Some(target) = index.get(host_path.strip_prefix(self.image_root.as_ref()?).ok()?)
+        if let Some((index, relative)) = self.mapped_path(host_path)
+            && let Some(target) = index.get(relative)
             && let Some(hit) = Self::parse_index(target, &st.image_tag())
         {
             return Some(hit);
@@ -353,6 +353,24 @@ impl Cache {
         let (link, want) = self.index_link(host_path, st)?;
         let target = fs::read_link(link).ok()?;
         Self::parse_index(target.to_str()?, &want)
+    }
+
+    fn mapped_path<'a>(&self, host: &'a Path) -> Option<(&image_index::Index, &'a Path)> {
+        let index = self.index.as_deref()?;
+        let relative = host.strip_prefix(self.image_root.as_ref()?).ok()?;
+        Some((index, relative))
+    }
+
+    /// A snapshot miss is inconclusive. Defer link and user cache probes
+    /// until the open descriptor's header can rule out non-ELF files.
+    pub(crate) fn lookup_before_open(caches: &[Self], host: &Path, st: &FileStat) -> Option<Entry> {
+        if let Some(image) = caches.first()
+            && let Some((index, relative)) = image.mapped_path(host)
+        {
+            let (sha, summary) = Self::parse_index(index.get(relative)?, &st.image_tag())?;
+            return image.index_entry(sha, summary);
+        }
+        caches.iter().find_map(|cache| cache.lookup(host, st))
     }
 
     fn parse_index(target: &str, want: &str) -> Option<(String, Option<String>)> {
@@ -388,6 +406,10 @@ impl Cache {
     /// summary (an unsupported entry's reason is only in its `meta`).
     pub fn lookup(&self, host_path: &Path, st: &FileStat) -> Option<Entry> {
         let (sha, summary) = self.read_index(host_path, st)?;
+        self.index_entry(sha, summary)
+    }
+
+    fn index_entry(&self, sha: String, summary: Option<String>) -> Option<Entry> {
         let key = xlate::key_for_digest(&sha);
         let Some(summary) = summary else {
             return self.entry(&key);

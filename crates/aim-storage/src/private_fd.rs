@@ -146,7 +146,7 @@ impl PrivateFile {
             descriptor: self.descriptor.try_clone()?,
         })
     }
-    pub(crate) fn metadata(&self) -> io::Result<std::fs::Metadata> {
+    pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         self.borrowed_file().metadata()
     }
     pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {

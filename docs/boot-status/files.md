@@ -4,6 +4,20 @@
 
 ## File opens
 
+For an existing file, effective DAC capabilities can settle the requested
+read and write checks before loading guest ownership and mode. Truncation
+always requests write permission. Path search, file type, read-only mount,
+encryption and verity checks still apply.
+
+Against b93fd4b81, opening and closing 300 mode-0444 files with original
+bionic took 3.09 vs 2.87 ms of process CPU with full capabilities (16 of
+16 alternating pairs faster). Without capabilities the same runs took
+3.30 ms each (nine faster). An initial eight pairs measured 3.08 vs
+2.85 ms and 3.27 vs 3.30 ms respectively. Both trials used the standalone
+linker's fallback configuration. Six alternating boot pairs measured
+1.612 vs 1.603 s (five faster), including a 6 ms earlier DATA mount.
+Guest-init CPU through 3.45 s rose from 1.637 to 1.664 s.
+
 Two diagnostic repeat boots of 3dcc9b08f measured the calling thread's
 CPU time inside file syscall dispatch through approximately boot completion.
 Across processes, `openat` used 910–932 ms for about 16,270 calls.
@@ -11,12 +25,16 @@ Across processes, `openat` used 910–932 ms for about 16,270 calls.
 160–163 ms. These totals include timer overhead and overlapping work.
 Successful opens under /system and /apex together accounted for 323–328 ms.
 
-On writable mounts the pre-open translation lookup now uses the raw
-host stat from the permission check. Guest ownership and mode apply to a
-copy. The opened descriptor still gets its own stat. In 16 alternating
-pairs against b98860fed, median guest process CPU for 1,000 read-only
-open/close cycles on a 512-byte DATA file fell from 13.44 to 12.86 ms,
-lower in 14 pairs. Each guest ran a warm-up and five measured batches.
+A regular open on a writable mount can reuse the final path lookup
+when the host parent matches the searched directory and its creation
+counter stays quiet through open. Ownership checks and translation
+share the raw stat. The descriptor has its own stat for verity. A change
+in device, inode or ctime triggers a permission check on that descriptor.
+With the original bionic, 300 read-only open/close pairs across 300
+mode-0444 files on a writable mount took 3.405 vs 3.235 ms of median
+process CPU as uid 10111 and 3.059 vs 2.886 ms as root against ce3c2f03a.
+The new build used less CPU in 15 and 16 of 16 alternating trials,
+respectively. Each process ran one warm-up and five measured batches.
 
 On the read-only image, regular-file admission and the translation check
 reuse the path walk's original host stat. In 12 alternating pairs of standalone guests, median process
@@ -50,6 +68,14 @@ size, mode and ownership matched between builds (ADR 0012). This saving
 alone accounts for only a fraction of a millisecond across five clients.
 
 ### Directory search
+
+Each mount table remembers which path map entries already give the
+canonical guest name for ownership checks. Bind aliases and private
+mounts still resolve through the host path. A mount change invalidates
+the decision. The owner and mode still follow the current inode and
+metadata generation. In 12 alternating release comparisons, 10,000 key
+lookups across five DATA paths including a user alias took a median
+0.75 ms versus 2.98 ms with full resolution.
 
 A path walk uses the directory type it just checked when either
 `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH` permits traversal regardless of
@@ -98,6 +124,12 @@ statted and closed 320 distinct libraries in `/system/lib64` twice.
 Median process CPU on the first pass fell from 10.426 to 9.778 ms
 (14 pairs faster). The second pass was even at 3.189 vs 3.175 ms
 (eight pairs faster). The host filesystem cache stayed warm.
+
+On a mapped index miss, linux-run checks the original header before
+probing individual links. In eight alternating pairs against a3ee3312c,
+CPU for opening, reading a byte and closing 137 distinct image files
+fell from 3.296 to 3.007 ms (all faster). For 137 shared libraries the
+medians were 3.540 and 3.477 ms (six faster).
 
 ### Kernel file lookups
 
@@ -252,18 +284,26 @@ standalone pairs measured median process CPU of 9.92 vs 10.07 ms for
 smaps (9 faster) and 9.68 vs 9.82 ms for smaps_rollup (10 faster).
 Each process ran a warm-up and five measured reads per report.
 
-Large reports split the scan near the halfway point by page count,
-at a mapping boundary with at least 4,096 candidate pages on each
-side. One scoped worker scans the second slice while the caller scans
-the first. The caller joins it before returning results in mapping order.
-If thread creation fails, the caller scans both slices serially.
+Large reports split at the mapping boundary nearest half the candidate
+pages. Each side needs at least 4,096 pages. Each half can split once
+more with 8,192 pages on both sides. The caller joins all workers before
+returning results in mapping order. A failed spawn scans its slice serially.
 
-In three alternating diagnostic pairs against 47509c649, median
-SystemServer time checking referenced pages fell from 21.02 to
-11.86 ms. Full `smaps` generation fell from 32.35 to 22.81 ms.
-These are elapsed times inside open, excluding the subsequent reads.
+In three alternating diagnostic pairs against 2ffe4fee4, SystemServer's
+page scan took 7.21 vs 11.19 ms and full `smaps` generation took 17.42 vs
+21.18 ms. In eight alternating standalone pairs with 32 sparse mappings
+of 2,047 pages each, a full read fell from 12.12 to 6.91 ms. Host CPU
+per guest rose from 370 to 377 ms including startup and seven reads
+each of `smaps` and `smaps_rollup`. Guest thread clocks omit host workers.
 
 ### Mapped file identity
+
+Inverse mount lookup borrows both root paths, checks an identical root
+once and formats only the winning guest path. With 1,024 mappings of
+`platform.xml`, median process CPU against 1efe37640 fell from 2.16 to
+2.03 ms for maps, 5.94 to 5.81 ms for smaps and 5.70 to 5.58 ms for
+smaps_rollup. All eight alternating pairs improved, with five timed
+reads after warm-up. Both full reports named all 1,024 mappings.
 
 Darwin's VM region query supplies the device, inode, size and modification
 time of the mapped file. The maps walk now uses those fields directly to
@@ -284,7 +324,34 @@ the same stopped guest without instrumentation. Median completion was
 odsign and native SystemServer fork. A separate boot rendered all five
 apps with 83 native forks and no fallback.
 
+## Kernel directory search
+
+The sysfs root, its `fs` directory and the SELinux mount skip regular
+control probes. Their recorded directory modes and the access transaction
+are unchanged. Against fbd5e4a20, median guest process CPU for 500
+open/close pairs on `/sys/fs/selinux/access` fell from 9.85 to 3.78 ms.
+Including a service manager access request and checking each reply took
+14.30 vs 8.04 ms. All eight alternating pairs improved in both tests.
+
+In two separate Binder trace pairs, the SystemServer main thread's 195
+synchronous service registrations took 19.53 and 18.59 ms vs 15.51 and
+15.51 ms. Time from delivery to reply fell from 15.60 to 12.19 ms
+at the median. Untraced full boots were slower in four of six pairs.
+
 ## Descriptor links
+
+Procfs handles its dynamic self links and skips regular control lookups
+for `/proc`, PID directories and their `fd` and `task` directories.
+Directory search still checks recorded modes and process visibility.
+Against ae3bc9f14, median guest CPU for 1,000 verified descriptor readlinks
+fell from 15.48 to 3.34 ms for platform.xml, 14.71 to 2.62 ms for liblog.so
+and 15.40 to 3.21 ms for the benchmark under /data (five batches after
+warm-up, all eight alternating pairs faster).
+
+Across six alternating boot pairs, Zygote start to SystemServer setting
+`sys.system_server.start_count=1` fell from 469.7 to 435.0 ms. Zygote
+itself started 19.6 ms earlier, so the full boot delta includes other
+variation. Guest-init CPU through 3.45 s rose from 1,382 to 1,402 ms.
 
 In a diagnostic repeat boot of 8b94354b5, 6,377 of 6,399 `readlinkat`
 calls through boot completion queried `/proc/self/fd/N`. They accounted
@@ -380,6 +447,13 @@ and elapsed time from 2.565 to 2.614 s. Short-lived processes may escape
 sampling. One control used the [host-thread fallback](https://github.com/hahnlee/aim/issues/3175).
 The slowest candidate (2.936 s) was already 163 ms behind at odsign
 verification. The lookup gains did not consistently shorten boot.
+
+When a policy key is absent, directory walks now keep the host C
+string only for locked directories and reuse its allocation to track
+unlocked subtrees. In ten alternating release pairs on 0f7a9e4ad,
+thread CPU for 1,000 open/close cycles below an unlocked directory
+with another tree locked fell from 26.43 to 26.35 ms (all ten faster,
+five batches after warm-up). This did not consistently shorten boot.
 
 Kernfs has no fscrypt policy. Directory walks now skip policy probes on
 that mount type. A nested data mount still uses its own policy. In three

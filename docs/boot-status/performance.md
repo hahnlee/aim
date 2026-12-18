@@ -24,6 +24,32 @@ Times cover a whole batch. Both seek workloads improved in every pair.
 The mapping includes map and unmap per batch. It tests an alternative
 access pattern, not an Android loader change.
 
+### Guest pathname copies
+
+The runtime publishes newly copied bytes in a vector only after a complete
+fault-checked transfer. It searches each initialized pathname chunk with
+Darwin `memchr`, stopping at the same page boundaries as before.
+
+Against 4885dc635, eight alternating guest pairs measured CPU for 30,000
+`readlinkat` calls with a zero output size. Each returned EINVAL after
+copying the path, before filesystem lookup. Median times across runs
+(five batches after warm-up) were 1.207 → 1.090 ms for 15 bytes,
+1.820 → 1.109 ms for 111 and 11.656 → 4.455 ms for 1,023.
+
+## Private memory barriers
+
+For private expedited membarrier, a parked guest thread can synchronize
+through its wait word. A successful compare-exchange acquires the park
+entry and releases to the exit swap, including through a wake. This leaves
+the wake token intact. Running peers and SYNC_CORE still use Mach.
+
+In two diagnostic boot pairs against 6141ca81e, the SystemServer main
+thread spent 9.13 and 9.49 ms on private barriers between PMS and AMS
+readiness, then 7.77 ms in each candidate. Of 12,404 and 12,329 peer
+checks, 2,728 and 2,699 synchronized through the wait word. In six
+separate uninstrumented pairs guest-init CPU through 3.45 s was 1,402
+vs 1,435 ms (three lower).
+
 ## Binder worker CPU
 
 One diagnostic boot sampled 55,296 completed receive iterations in the
@@ -65,6 +91,13 @@ Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
 no clear improvement. The median paired difference was +5 ms.
 
 ## File mappings
+
+Private mappings replace the old file record under one lock and take
+ownership of both paths. An offset lookup no longer copies the paths.
+Against 80dff08a5, eight alternating pairs measured 2.151 vs 2.110 ms
+median guest CPU for 1,000 read-only page maps and unmaps of libc++.so
+(all eight faster), 2.416 vs 2.401 ms with execute permission (six faster).
+Five batches followed a warm-up in each guest.
 
 Within one `mmap`, device checks, private file mapping, diagnostics and
 mapping records share a Darwin stat of the pinned descriptor. Mapping
@@ -115,19 +148,20 @@ the mapping. Refusal falls back to remapping. In a native test on macOS
 so populated private regions still use replacement to release the pages.
 Copied file ranges are restored in address order after either operation.
 
-Median guest CPU per 1,000 iterations on the M6 in eight alternating
-pairs against 745dc39d6:
+After an empty discard, the same thread first queries the VM entry
+without requesting a vnode path. It checks the current range, sharing,
+protection and page counts again. Mixed or populated ranges use the
+full query. Median guest CPU per 1,000 iterations in eight alternating
+pairs against 07b7b8b6f:
 
 | Operation | Before | After |
 | --- | ---: | ---: |
-| Discard untouched 256 KiB | 0.580 ms | 0.393 ms |
-| Discard untouched 1 MiB | 0.580 ms | 0.393 ms |
-| Write each page, discard 256 KiB, check zeros | 8.584 ms | 8.564 ms |
+| Discard untouched 256 KiB | 0.392 ms | 0.350 ms |
+| Discard untouched 1 MiB | 0.392 ms | 0.349 ms |
+| Write each page, discard 256 KiB, check zeros | 8.329 ms | 8.313 ms |
 
-Both untouched sizes improved in all eight pairs. Writing one byte per
-16 KiB page in a new 16 MiB mapping took 447 vs 446 µs before. After
-discarding in 256 KiB chunks, writing again took 496 vs 498 µs before.
-Neither first-touch measurement showed a consistent gain.
+Both untouched sizes improved in all eight pairs. The write and discard
+test was faster in four pairs.
 
 ## VM protections
 
@@ -321,7 +355,7 @@ Linux does, instead of every thread of the task (host unit benchmark, 60
 parked and 2 spinning threads: 115 to 58 µs of kernel time per call,
 #503). ashmem PIN and UNPIN skip reading the region's attribute while
 the file's ctime shows nobody changed it (an UNPIN+PIN pair: 32-39 to
-19-21 µs, #504). Neither is measured in a boot yet.
+19-21 µs, #504). The ashmem change was not measured in a boot.
 
 Executable memfd backing is reclaimed when this process has no descriptor
 (including syscall pins) or view left (#552, #2390). Successful VM mutations

@@ -212,7 +212,10 @@ pub(super) fn ioctl(pin: &Pinned, request: u64, arg: u64) -> Option<i64> {
 mod tests {
     use super::*;
     use aim_storage::fsverity::EOVERFLOW;
-    use std::{fs::File, os::fd::AsRawFd};
+    use std::{
+        fs::File,
+        os::fd::{AsFd, AsRawFd},
+    };
     #[test]
     #[ignore = "actual native daemon run by issuer_child"]
     fn binder_child() {
@@ -448,7 +451,20 @@ mod tests {
         assert_eq!(bytes, [39; 8193]);
         assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
         let runtime = crate::VERITY_RUNTIME.lock().unwrap().take().unwrap();
+        let member = runtime.client.member;
         runtime.shutdown().unwrap();
+        // Losing the process-local runtime must not reuse its membership or
+        // require the bootstrap locator to connect to the same owner again.
+        std::fs::remove_file(root.join("run/verity-control-owner")).unwrap();
+        assert!(crate::started_verity_client().is_none());
+        assert_ne!(crate::verity_client().unwrap().member, member);
+        crate::VERITY_RUNTIME
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .shutdown()
+            .unwrap();
         running.shutdown().unwrap();
         let owner = aim_storage::fscrypt::Owner::locate(&root.join("run"))
             .unwrap()
@@ -510,7 +526,7 @@ mod tests {
         let path = root.join("data/query-verity");
         std::fs::write(&path, b"actual verity bytes").unwrap();
         let file = File::open(path).unwrap();
-        let description = super::super::regular_file::adopt(file.as_raw_fd(), 0)
+        let description = super::super::regular_file::adopt_kernel(file.as_fd(), 0)
             .unwrap()
             .unwrap();
         let store = description.store.clone();

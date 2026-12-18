@@ -2,7 +2,7 @@ use super::{Descriptor, EINVAL, EIO, ENODATA, EOVERFLOW, Error, Result, tree};
 use crate::inode_lease::{EnableSlot, ExclusiveLease, Identity, Inode, WriterLease};
 use crate::private_fd::{PrivateFd, PrivateFile};
 use sha2::{Digest, Sha256};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::{
     fs::{self, File},
     os::unix::fs::OpenOptionsExt,
@@ -183,6 +183,24 @@ impl Metadata {
     }
 }
 
+/// A descriptor and its own fstat result, kept together so admission
+/// cannot use metadata from a path lookup or another descriptor.
+pub struct InspectedFile<'a> {
+    fd: BorrowedFd<'a>,
+    stat: libc::stat,
+}
+impl<'a> InspectedFile<'a> {
+    pub fn new(fd: BorrowedFd<'a>) -> Result<Self> {
+        Ok(Self {
+            fd,
+            stat: tree::stat(&fd)?,
+        })
+    }
+    pub fn stat(&self) -> &libc::stat {
+        &self.stat
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
@@ -200,7 +218,10 @@ impl Store {
         })
     }
     pub fn lock_inode(&self, data: &impl AsFd) -> Result<Admission> {
-        let inode = self.open_inode(data)?;
+        self.lock_inspected(InspectedFile::new(data.as_fd())?)
+    }
+    pub fn lock_inspected(&self, file: InspectedFile<'_>) -> Result<Admission> {
+        let inode = self.open_inspected(file)?;
         let admission = inode.admission()?;
         Ok(Admission {
             store: self.clone(),
@@ -212,8 +233,10 @@ impl Store {
     /// read-only open needs, as a Linux open for reading waits for no
     /// enable (only one for writing is refused while an enable runs).
     pub fn open_inode(&self, data: &impl AsFd) -> Result<Inode> {
-        let fd = data.as_fd();
-        let metadata = tree::stat(&fd)?;
+        self.open_inspected(InspectedFile::new(data.as_fd())?)
+    }
+    pub fn open_inspected(&self, file: InspectedFile<'_>) -> Result<Inode> {
+        let InspectedFile { fd, stat: metadata } = file;
         if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR {
             return Err(Error::Linux(21));
         }
@@ -571,10 +594,12 @@ mod tests {
 
         let path = root.0.join("data");
         let file = File::create(&path).unwrap();
-        let inode = store.open_inode(&file).unwrap();
-        drop(file);
+        let inspected = InspectedFile::new(file.as_fd()).unwrap();
         fs::remove_file(&path).unwrap();
         let replacement = File::create(path).unwrap();
+        let inode = store.open_inspected(inspected).unwrap();
+        assert_eq!(inode.identity(), Identity::from_fd(file.as_fd()).unwrap());
+        drop(file);
         assert_eq!(inode.identity(), Identity::from_fd(inode.source()).unwrap());
         assert_ne!(
             inode.identity(),

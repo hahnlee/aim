@@ -226,14 +226,20 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         };
     }
     let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
-    let r = if flags & O_CREAT != 0 {
-        vfs::resolve_checked_new(dirfd, path, follow, |directory, known| {
-            attrs::search(directory, id, attrs::FS, known)
-        })
-    } else {
-        resolve_as(dirfd, path, follow, id, attrs::FS)
+    let search = |directory: &str, known: Option<&libc::stat>| {
+        attrs::search(directory, id, attrs::FS, known)
     };
-    let r = match r {
+    let mut sampled = None;
+    let r = if flags & O_CREAT != 0 {
+        vfs::resolve_checked_new(dirfd, path, follow, search).map(|r| (r, None))
+    } else {
+        vfs::resolve_for_open(dirfd, path, follow, search, &mut |directory| {
+            sampled = directory
+                .filter(|_| flags & (O_TRUNC | O_PATH) == 0 && attrs::recording())
+                .and_then(|dir| Some((dir.st_dev, dir.st_ino, attrs::Quiet::of(dir)?)));
+        })
+    };
+    let (r, walked) = match r {
         Ok(r) => r,
         Err(e) => return -(e as i64),
     };
@@ -384,25 +390,56 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // neither creates nor truncates goes without it while no creation is in
     // progress there, and again under it if one began meanwhile.
     if attrs::recording() && !r.read_only() {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let found = unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } == 0;
-        // Do not hold a directory lock across a blocking FIFO/device open.
-        if found && stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return openat_host(&r, flags, mode, id);
+        // A directory needs no creation lock. Recheck the walk's hint
+        // before using the fresh directory stat for access checks.
+        if walked.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+            && let Ok(dir) = attrs::host_stat(attrs_host(&r))
+            && dir.st_mode & libc::S_IFMT == libc::S_IFDIR
+        {
+            return openat_host(&r, flags, mode, id, Some(&dir));
         }
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let parent = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()))
             .parent()
             .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
-        let Some(parent) = parent else {
-            return -(EINVAL as i64);
-        };
-        if unsafe { libc::stat(parent.as_ptr(), &mut stat) } < 0 {
-            return -(errno::last() as i64);
-        }
-        if flags & (O_CREAT | O_TRUNC) == 0
-            && let Some(quiet) = attrs::Quiet::of(&stat)
+        let parent = parent.ok_or(EINVAL as i64).and_then(|parent| {
+            if unsafe { libc::stat(parent.as_ptr(), &mut stat) } < 0 {
+                Err(errno::last() as i64)
+            } else {
+                Ok(parent)
+            }
+        });
+        // A bind mount may change the host parent at the last component.
+        // Reuse the walk only if the same directory stayed quiet through
+        // the lookup. Check again after opening before publishing the fd.
+        let (quiet, target) = if parent.is_ok()
+            && let Some((dev, ino, quiet)) = sampled
+            && (dev, ino) == (stat.st_dev, stat.st_ino)
+            && walked.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)
+            && quiet.kept()
         {
-            let fd = openat_host(&r, flags, mode, id);
+            (Some(quiet), walked)
+        } else {
+            let quiet = if parent.is_ok() && flags & (O_CREAT | O_TRUNC) == 0 {
+                attrs::Quiet::of(&stat)
+            } else {
+                None
+            };
+            (quiet, attrs::host_stat(attrs_host(&r)).ok())
+        };
+        // Do not hold a directory lock across a blocking FIFO/device open.
+        if target
+            .as_ref()
+            .is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG)
+        {
+            return openat_host(&r, flags, mode, id, None);
+        }
+        let parent = match parent {
+            Ok(parent) => parent,
+            Err(error) => return -error,
+        };
+        if let Some(quiet) = quiet {
+            let fd = openat_host(&r, flags, mode, id, target.as_ref());
             if quiet.kept() {
                 return fd;
             }
@@ -412,7 +449,7 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                 unsafe { libc::close(fd as i32) };
             }
         }
-        let open = || Ok(openat_host(&r, flags, mode, id));
+        let open = || Ok(openat_host(&r, flags, mode, id, None));
         let parent = attrs::Host::Path(&parent);
         return if flags & O_CREAT != 0 {
             attrs::with_creation_lock(parent, &stat, open)
@@ -421,10 +458,16 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         }
         .unwrap_or_else(|error| -(error as i64));
     }
-    openat_host(&r, flags, mode, id)
+    openat_host(&r, flags, mode, id, None)
 }
 
-fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Identity) -> i64 {
+fn openat_host(
+    r: &vfs::Resolved,
+    flags: u64,
+    mode: u64,
+    id: &super::cred::Identity,
+    permission_stat: Option<&libc::stat>,
+) -> i64 {
     let hflags = open_flags_to_host(flags);
     let pts = super::tty::pts_index(&r.guest);
     if flags & (O_CREAT | O_TRUNC) != 0 || flags & O_ACCMODE != 0 {
@@ -438,7 +481,7 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     // On a writable mount the permission check looks up the target after
     // taking the creation lock. Only a missing target needs parent access.
     let (creating, path_stat) = if attrs::recording() {
-        match open_permissions(r, flags, id, image_stat.as_ref()) {
+        match open_permissions(r, flags, id, image_stat.as_ref().or(permission_stat)) {
             Ok(stat) => (false, Some(stat)),
             Err(errno::ENOENT) if flags & O_CREAT != 0 => (true, None),
             Err(error) => return -(error as i64),
@@ -545,21 +588,35 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     if flags & O_PATH != 0 {
         fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
     } else {
-        // Only the immutable image can supply the opened inode's stat from
-        // the walk. Writable mounts must inspect the actual descriptor.
-        let admission = match &image_stat {
-            Some(stat) => super::regular_file::adopt_stat(fd, flags, stat),
-            None => super::regular_file::adopt(fd, flags),
-        };
-        let description = match admission {
-            Ok(description) => description,
-            Err(error) => {
-                unsafe {
-                    libc::close(fd);
+        // SAFETY: this open owns the unpublished descriptor until adoption finishes.
+        let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let (opened, description) =
+            match super::regular_file::adopt_opened(source, flags, image_stat) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    return -(error as i64);
                 }
-                return -(error as i64);
-            }
-        };
+            };
+        // Quiet covers creation, not rename or chmod. If the regular
+        // file changed since the walk, check the actual open description.
+        if let Some(old) = permission_stat
+            && old.st_mode & libc::S_IFMT == libc::S_IFREG
+            && (old.st_dev, old.st_ino, old.st_ctime, old.st_ctime_nsec)
+                != (
+                    opened.st_dev,
+                    opened.st_ino,
+                    opened.st_ctime,
+                    opened.st_ctime_nsec,
+                )
+            && let Err(error) = check_open(attrs::Host::Fd(fd), &r.guest, flags, id, opened)
+        {
+            // SAFETY: the descriptor is still unpublished.
+            unsafe { libc::close(fd) };
+            return -(error as i64);
+        }
         if flags & O_TRUNC != 0 {
             let writable_anchor = if flags & O_ACCMODE == 0 {
                 match aim_storage::private_fd::PrivateFile::allocate(|| {
@@ -588,9 +645,8 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
                 .map(|anchor| anchor.as_raw_fd())
                 .unwrap_or(fd);
             if let Some(anchor) = &writable_anchor {
-                let original = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
                 match (
-                    aim_storage::inode_lease::Identity::from_fd(original),
+                    aim_storage::inode_lease::Identity::from_fd(source),
                     aim_storage::inode_lease::Identity::from_fd(anchor.as_fd()),
                 ) {
                     (Ok(original), Ok(actual)) if original == actual => {}
@@ -603,7 +659,6 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
                 }
             }
             let _lease = if let Some(description) = &description {
-                let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
                 match description.mutation_lease(source) {
                     Ok(lease) => lease,
                     Err(error) => {
@@ -627,7 +682,9 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         if let Some(description) = description {
             fdtab::insert(fd, Kind::Regular(description));
         }
-        crate::xrt::on_open_known(fd, &r.host, &r.guest, hflags, image_stat.as_ref());
+        // Truncation above changes the size used for the translation key.
+        let known = (flags & O_TRUNC == 0).then_some(&opened);
+        crate::xrt::on_open_known(fd, &r.host, &r.guest, hflags, known);
     }
     if matches!(r.guest.as_str(), "/dev/random" | "/dev/urandom") {
         super::random::adopt(fd);
@@ -671,13 +728,23 @@ fn open_permissions(
     r: &vfs::Resolved,
     flags: u64,
     id: &super::cred::Identity,
-    image_stat: Option<&libc::stat>,
+    known: Option<&libc::stat>,
 ) -> Result<libc::stat, errno::Errno> {
     // Guest attributes apply to a copy. Translation uses the host identity.
-    let stat = match image_stat {
+    let stat = match known {
         Some(stat) => *stat,
         None => attrs::host_stat(attrs_host(r))?,
     };
+    check_open(attrs_host(r), &r.guest, flags, id, stat)
+}
+
+fn check_open(
+    host: attrs::Host<'_>,
+    path: &str,
+    flags: u64,
+    id: &super::cred::Identity,
+    stat: libc::stat,
+) -> Result<libc::stat, errno::Errno> {
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Err(errno::EEXIST);
     }
@@ -690,8 +757,6 @@ fn open_permissions(
     if flags & O_DIRECTORY != 0 && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(errno::ENOTDIR);
     }
-    let mut guest = stat;
-    attrs::apply(attrs_host(r), || r.guest.clone(), &mut guest);
     let access = flags & O_ACCMODE;
     let mut want = match access {
         0 => 4,
@@ -702,6 +767,13 @@ fn open_permissions(
     if flags & O_TRUNC != 0 {
         want |= 2;
     }
+    // File type checks still apply above. Include O_TRUNC in the write
+    // request even when the descriptor itself will be read-only.
+    if attrs::capability_permits(0, want, id.cap_eff) {
+        return Ok(stat);
+    }
+    let mut guest = stat;
+    attrs::apply(host, || path.to_owned(), &mut guest);
     if attrs::permits(&guest, want, id, attrs::FS) {
         Ok(stat)
     } else {
@@ -902,6 +974,9 @@ fn special_read(fd: i32, iov: &[libc::iovec], scalar: bool) -> Option<i64> {
     if let Err(error) = prepare_iov(&pin, iov, false, false) {
         return Some(-(error as i64));
     }
+    if iov.is_empty() {
+        return Some(0);
+    }
     read_pinned(pin, iov, scalar)
 }
 
@@ -981,6 +1056,9 @@ fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     };
     if let Err(error) = prepare_iov(&pin, iov, true, false) {
         return Some(-(error as i64));
+    }
+    if iov.is_empty() {
+        return Some(0);
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
@@ -1371,25 +1449,6 @@ pub fn pwrite64(a: [u64; 6]) -> i64 {
     errno::check(unsafe { libc::pwrite(a[0] as i32, a[1] as *const _, len, a[3] as i64) } as i64)
 }
 
-fn iovs(ptr: u64, n: u64) -> Result<Vec<libc::iovec>, i64> {
-    if n > 1024 {
-        return Err(-(EINVAL as i64));
-    }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    // SAFETY: guest iovec array; struct iovec is { void *base; size_t len; }
-    // on both kernels.
-    let bytes =
-        super::user_memory::read_exact(ptr, n as usize * 16).map_err(|error| -(error as i64))?;
-    Ok(bytes
-        .chunks_exact(16)
-        .map(|bytes| libc::iovec {
-            iov_base: u64::from_le_bytes(bytes[..8].try_into().unwrap()) as *mut _,
-            iov_len: u64::from_le_bytes(bytes[8..].try_into().unwrap()) as usize,
-        })
-        .collect())
-}
 fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno> {
     if matches!(pin.kind(), Some(Kind::Path(_))) {
         return Err(EBADF);
@@ -1459,7 +1518,7 @@ fn prepare_iov(
 }
 
 pub fn readv(a: [u64; 6]) -> i64 {
-    let v = match iovs(a[1], a[2]) {
+    let v = match super::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -1472,7 +1531,7 @@ pub fn readv(a: [u64; 6]) -> i64 {
 }
 
 pub fn writev(a: [u64; 6]) -> i64 {
-    let v = match iovs(a[1], a[2]) {
+    let v = match super::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -1553,7 +1612,7 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
         Ok(pin) => pin,
         Err(error) => return -(error as i64),
     };
-    let vectors = match iovs(a[1], a[2]) {
+    let vectors = match super::user_memory::iovs(a[1], a[2]) {
         Ok(vectors) => vectors,
         Err(error) => return error,
     };
@@ -1563,6 +1622,13 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
     }
     if let Err(error) = rw_flags(flags) {
         return -(error as i64);
+    }
+    if vectors.is_empty()
+        && (pos == -1
+            || pin.regular_access().is_some()
+            || matches!(pin.kind(), Some(Kind::Regular(_))))
+    {
+        return 0;
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();

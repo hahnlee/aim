@@ -351,7 +351,7 @@ pub fn restore(r: &mut Reader) -> bool {
     memfd::reclaim();
     super::super::posix_locks::reset_fork();
     r.stage("posix-admission");
-    if let Err(error) = super::super::posix_locks::attach_fork() {
+    if let Err(error) = super::super::posix_locks::attach_fork(|| Ok(())) {
         r.owner_error = Some(error);
         crate::diag!("fork POSIX owner admission: errno {error}");
         return false;

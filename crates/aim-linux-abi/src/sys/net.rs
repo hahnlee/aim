@@ -2511,34 +2511,16 @@ fn sendmsg_host(
     errno::check(unsafe { libc::sendmsg(fd, &m, flags) } as i64)
 }
 
-/// Guest iovecs as host iovecs (same layout: base, len).
-fn guest_iov(ptr: u64, n: u64) -> Result<Vec<libc::iovec>, i64> {
-    if n > 1024 {
-        return Err(-(EINVAL as i64));
-    }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    // SAFETY: guest iovec array of n entries.
-    {
-        let mut vectors = Vec::with_capacity(n as usize);
-        for index in 0..n {
-            vectors.push(user_read!(ptr + index * 16, libc::iovec));
-        }
-        Ok(vectors)
-    }
-}
-
 fn iov_len(iov: &[libc::iovec]) -> usize {
     iov.iter().map(|v| v.iov_len).sum()
 }
 
 /// Drop the first `n` bytes of an iovec list.
-fn advance(iov: &mut Vec<libc::iovec>, mut n: usize) {
+fn advance(mut iov: &mut [libc::iovec], mut n: usize) -> &mut [libc::iovec] {
     while n > 0 && !iov.is_empty() {
         if iov[0].iov_len <= n {
             n -= iov[0].iov_len;
-            iov.remove(0);
+            iov = &mut iov[1..];
         } else {
             // SAFETY: moving inside the same guest buffer.
             iov[0].iov_base = (iov[0].iov_base as *mut u8).wrapping_add(n).cast();
@@ -2546,6 +2528,7 @@ fn advance(iov: &mut Vec<libc::iovec>, mut n: usize) {
             n = 0;
         }
     }
+    iov
 }
 
 /// The part of an iovec list that holds its first `n` bytes.
@@ -2656,15 +2639,15 @@ fn authenticated_destination(socket: &Sock, destination: Option<&[u8]>) -> bool 
     }
 }
 
-fn sender_key(header: &[u8; FRAME]) -> std::io::Result<aim_storage::datagram_auth::Key> {
+fn sender_signer(header: &[u8; FRAME]) -> std::io::Result<aim_storage::datagram_auth::Signer> {
     use aim_storage::datagram_auth as auth;
     use std::io::{self, Read};
     // Refresh on fork, exec or effective-credential changes.
-    static CACHE: Mutex<Option<([u8; FRAME], auth::Key)>> = Mutex::new(None);
-    if let Some((ids, key)) = *CACHE.lock().unwrap()
-        && &ids == header
+    static CACHE: Mutex<Option<([u8; FRAME], auth::Signer)>> = Mutex::new(None);
+    if let Some((ids, signer)) = &*CACHE.lock().unwrap()
+        && ids == header
     {
-        return Ok(key);
+        return Ok(signer.clone());
     }
     let table = super::cred::by_pid_dir().ok_or(io::ErrorKind::PermissionDenied)?;
     let _guard = super::fork::spawn::own_fds();
@@ -2677,8 +2660,9 @@ fn sender_key(header: &[u8; FRAME]) -> std::io::Result<aim_storage::datagram_aut
     }
     let mut key = [0; 32];
     stream.read_exact(&mut key)?;
-    *CACHE.lock().unwrap() = Some((*header, key));
-    Ok(key)
+    let signer = auth::Signer::new(&key);
+    *CACHE.lock().unwrap() = Some((*header, signer.clone()));
+    Ok(signer)
 }
 
 fn transmit(
@@ -2712,7 +2696,7 @@ fn transmit(
     let mut hflags = host_send_flags(flags);
     let total = iov_len(iov);
     let ty = s.as_ref().map(|s| s.ty);
-    let mut full: Vec<libc::iovec> = Vec::with_capacity(iov.len() + 1);
+    let mut full = smallvec::SmallVec::<[libc::iovec; 8]>::new();
     let mut hdr = [0u8; FRAME];
     match ty {
         Some(SockType::SeqPacket) => {
@@ -2736,12 +2720,15 @@ fn transmit(
         if total > 65535 {
             return -(errno::from_darwin(libc::EMSGSIZE) as i64);
         }
-        let Ok(key) = sender_key(&hdr) else {
+        let Ok(signer) = sender_signer(&hdr) else {
             return -(errno::EACCES as i64);
         };
         // Sign and send the same copy even if another thread changes guest memory.
-        signed = user_try!(super::user_memory::gather(iov));
-        signed.extend_from_slice(&aim_storage::datagram_auth::sign(&key, &signed));
+        signed = user_try!(super::user_memory::gather_reserved(
+            iov,
+            total + aim_storage::datagram_auth::TAG
+        ));
+        signed.extend_from_slice(&signer.sign(&signed));
         full.push(libc::iovec {
             iov_base: signed.as_mut_ptr().cast(),
             iov_len: signed.len(),
@@ -2769,9 +2756,9 @@ fn transmit(
             // A frame must go out whole: finish a partial one, waiting.
             let want = FRAME + total;
             let mut sent = r as usize;
-            advance(&mut full, sent);
+            let mut remaining = advance(&mut full, sent);
             while sent < want {
-                let n = sendmsg_host(fd, &mut full, None, &mut [], 0);
+                let n = sendmsg_host(fd, remaining, None, &mut [], 0);
                 if n == -(EAGAIN as i64) {
                     let w = fdtab::wait_for(fd, libc::POLLOUT);
                     if w < 0 && w != -4 {
@@ -2782,7 +2769,7 @@ fn transmit(
                 if n < 0 {
                     return epipe(n, flags);
                 }
-                advance(&mut full, n as usize);
+                remaining = advance(remaining, n as usize);
                 sent += n as usize;
             }
             total as i64
@@ -3170,12 +3157,13 @@ fn queued_records(fd: i32) -> Result<i32, i64> {
 fn recv_exact(fd: i32, mut iov: Vec<libc::iovec>, flags: i32) -> Result<usize, i64> {
     let mut got = 0;
     iov.retain(|v| v.iov_len > 0);
-    while !iov.is_empty() {
-        match recvmsg_host(fd, &mut iov, &mut [], false, flags | libc::MSG_WAITALL) {
+    let mut remaining = iov.as_mut_slice();
+    while !remaining.is_empty() {
+        match recvmsg_host(fd, remaining, &mut [], false, flags | libc::MSG_WAITALL) {
             Ok((0, ..)) => break,
             Ok((n, ..)) => {
                 got += n;
-                advance(&mut iov, n);
+                remaining = advance(remaining, n);
             }
             Err(e) if e == -(EAGAIN as i64) || e == -4 => {
                 let w = fdtab::wait_for(fd, libc::POLLIN);
@@ -3560,7 +3548,7 @@ struct LinuxMsghdr {
 const _: () = assert!(std::mem::size_of::<LinuxMsghdr>() == 56);
 
 fn sendmsg_one(input: &SocketInput, m: &LinuxMsghdr, flags: u64) -> i64 {
-    let iov = match guest_iov(m.iov, m.iovlen) {
+    let iov = match super::user_memory::iovs(m.iov, m.iovlen) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3576,7 +3564,7 @@ fn sendmsg_one(input: &SocketInput, m: &LinuxMsghdr, flags: u64) -> i64 {
 fn recvmsg_one(input: &SocketInput, mp: u64, flags: u64) -> i64 {
     // SAFETY: guest struct msghdr.
     let mut m = user_read!(mp, LinuxMsghdr);
-    let iov = match guest_iov(m.iov, m.iovlen) {
+    let iov = match super::user_memory::iovs(m.iov, m.iovlen) {
         Ok(v) => v,
         Err(e) => return e,
     };

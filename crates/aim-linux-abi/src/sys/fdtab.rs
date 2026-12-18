@@ -858,6 +858,30 @@ impl Pinned {
     pub fn kind(&self) -> Option<&Kind> {
         self.kind.as_ref()
     }
+    /// Transfer the private pin to a regular file mapping. The pager
+    /// owns the description separately and needs only the hidden carrier.
+    pub(super) fn into_mapping_file(
+        mut self,
+    ) -> std::io::Result<aim_storage::private_fd::PrivateFd> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        debug_assert!(matches!(self.kind, Some(Kind::Regular(_))));
+        if self.fuse.is_none()
+            && let Some(data) = self.descriptor.take()
+        {
+            let previous = TABLE.write().remove(&data.as_raw_fd());
+            retire(previous);
+            return Ok(data);
+        }
+        // A borrowed guest slot cannot outlive the syscall.
+        aim_storage::private_fd::PrivateFd::allocate(|| {
+            let fd =
+                unsafe { libc::fcntl(self.descriptor().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        })
+    }
     pub fn socket_allowed(&self) -> bool {
         self.socket_allowed
     }
@@ -868,7 +892,7 @@ impl Pinned {
 impl Drop for Pinned {
     fn drop(&mut self) {
         use std::os::fd::AsRawFd;
-        if self.borrowed.is_some() {
+        if self.descriptor.is_none() {
             return;
         }
         let fd = self.descriptor().as_raw_fd();
@@ -1320,27 +1344,37 @@ pub fn on_dup(old: i32, new: i32) {
 /// Recognize an fd that arrived from elsewhere (exec, `SCM_RIGHTS`,
 /// binder): a socket or a memfd gets its Linux state.
 pub fn adopt(fd: i32) {
+    // Linked, unmarked regular files on the immutable image cannot be
+    // runtime scratch carriers (proc memory, controls), marked files
+    // (memfd, ashmem, BPF), sockets, pipes or character devices.
+    if let Ok(st) = super::attrs::host_stat(super::attrs::Host::Fd(fd))
+        && st.st_mode & libc::S_IFMT == libc::S_IFREG
+        && st.st_nlink != 0
+        && st.st_flags == 0
+        && crate::vfs::on_read_only_root(st.st_dev)
+    {
+        super::kmsg::adopt(fd);
+        return;
+    }
     if super::fuse_device::adopt(fd) {
         return;
     }
     if super::fuse_client::adopt(fd) == Ok(true) {
         return;
     }
-    if super::binder::file_class(fd) == Ok(aim_binder_host::proxy_file::CLASS) {
-        insert(fd, Kind::ProxyFile);
-        return;
-    }
-    if super::binder::file_class(fd) == Ok(aim_binder_host::path_file::CLASS) {
-        if let Err(error) = install_path(fd) {
-            on_close(fd);
-            unsafe {
-                libc::close(fd);
+    match super::binder::file_class(fd) {
+        Ok(aim_binder_host::proxy_file::CLASS) => insert(fd, Kind::ProxyFile),
+        Ok(aim_binder_host::path_file::CLASS) => {
+            if let Err(error) = install_path(fd) {
+                on_close(fd);
+                unsafe {
+                    libc::close(fd);
+                }
+                eprintln!("path descriptor adoption failed: errno={error}");
             }
-            eprintln!("path descriptor adoption failed: errno={error}");
         }
-        return;
+        _ => adopt_untyped(fd),
     }
-    adopt_untyped(fd);
 }
 
 pub(super) fn adopt_received(fd: i32) -> Result<(), i32> {
@@ -1369,6 +1403,21 @@ fn refresh_visible_capability_snapshot(
 ) -> Result<(), i32> {
     use std::os::fd::AsRawFd;
     for fd in fds {
+        // Proxy files are socket endpoints. Avoid duplicating regular
+        // files just to rule them out. A socket still needs a stable pin
+        // and endpoint comparison before publishing its capability.
+        {
+            let _guard = lifecycle();
+            if !visible(fd) {
+                continue;
+            }
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut stat) } == 0
+                && stat.st_mode & libc::S_IFMT == libc::S_IFREG
+            {
+                continue;
+            }
+        }
         let mut held = match pin_guest(fd) {
             Ok(held) => held,
             Err(crate::errno::EBADF) => continue,
@@ -1474,11 +1523,12 @@ pub fn adopt_plain() {
         slot.store(0, Ordering::Relaxed);
         super::attrs::forget_write_mode(fd as i32);
     }
-    for fd in open_fds()
-        .into_iter()
-        .filter(|&fd| get(fd).is_none() && !is_hidden(fd))
-    {
-        adopt(fd);
+    // Host services may hold unpublished slots outside the hidden range.
+    // Only the guest table participates in exec, including CLOEXEC cleanup.
+    for fd in super::fd_visibility::visible() {
+        if get(fd).is_none() {
+            adopt(fd);
+        }
     }
 }
 
@@ -2478,6 +2528,26 @@ mod tests {
     }
 
     #[test]
+    fn exec_adopts_only_published_descriptors() {
+        if isolated_kernel_test("sys::fdtab::tests::exec_adopts_only_published_descriptors") {
+            return;
+        }
+        use std::os::fd::{AsRawFd, IntoRawFd};
+        let (_guard, _) = crate::vfs::test_view();
+        let host = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/urandom")
+            .unwrap();
+        let guest = host.try_clone().unwrap().into_raw_fd();
+        publish_guest(guest).unwrap();
+        assert!(!visible(host.as_raw_fd()));
+        adopt_plain();
+        assert!(matches!(get(guest), Some(Kind::Random)));
+        assert!(get(host.as_raw_fd()).is_none());
+        assert_eq!(super::super::fs::close([guest as u64, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
     fn regular_cache_is_invalidated_by_exec_and_owner_installation() {
         if isolated_kernel_test(
             "sys::fdtab::tests::regular_cache_is_invalidated_by_exec_and_owner_installation",
@@ -2602,6 +2672,35 @@ mod tests {
         assert_eq!(checkpoint(), before + 1);
         on_close(fd);
         withdraw_guest(fd).unwrap();
+    }
+
+    #[test]
+    fn capability_refresh_skips_regular_files_but_checks_sockets() {
+        if isolated_kernel_test(
+            "sys::fdtab::tests::capability_refresh_skips_regular_files_but_checks_sockets",
+        ) {
+            return;
+        }
+        use std::os::fd::IntoRawFd;
+        let (_guard, root) = crate::vfs::test_view();
+        let file = std::fs::File::create(root.join("ordinary"))
+            .unwrap()
+            .into_raw_fd();
+        let socket = std::os::unix::net::UnixDatagram::unbound()
+            .unwrap()
+            .into_raw_fd();
+        publish_guest(file).unwrap();
+        publish_guest(socket).unwrap();
+        let mut checked = 0;
+        refresh_visible_capability_snapshot(vec![file, socket], |held| {
+            assert!(aim_binder_host::proxy_file::same_endpoint(held, socket).unwrap());
+            checked += 1;
+            Ok(0)
+        })
+        .unwrap();
+        assert_eq!(checked, 1);
+        close_owned_guest(socket, true).unwrap();
+        close_owned_guest(file, true).unwrap();
     }
 
     #[test]

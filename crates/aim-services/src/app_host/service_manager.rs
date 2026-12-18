@@ -76,16 +76,87 @@ impl ReadParcelable for Found {
     }
 }
 
+/// The five argument-free IVold calls from pinned Android 16 init and vdc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoldBoot {
+    MarkBootAttempt,
+    PrepareCheckpoint,
+    EarlyBootEnded,
+    Enable,
+    User0,
+}
+
+impl VoldBoot {
+    pub fn run(self, server: &aim_binder_host::server::Server) -> Result<(), String> {
+        self.run_on(server.driver())
+    }
+
+    fn run_on(self, driver: &Arc<aim_binder_driver::Driver>) -> Result<(), String> {
+        use aim_binder_driver::{Credentials, Device};
+        let (code, euid) = match self {
+            Self::MarkBootAttempt => (61, 1000),
+            Self::PrepareCheckpoint => (58, 1000),
+            Self::EarlyBootEnded => (66, 1000),
+            Self::Enable => (37, 0),
+            Self::User0 => (38, 0),
+        };
+        let client = LocalProcess::open(
+            driver,
+            Device::Binder,
+            Credentials {
+                pid: 1,
+                euid,
+                security_context: Some("u:r:init:s0".into()),
+            },
+        );
+        let result = self.call(&client, code);
+        client
+            .shutdown()
+            .map_err(|e| format!("IVold client shutdown: {e}"))?;
+        result
+    }
+
+    fn call(self, client: &LocalProcess, code: u32) -> Result<(), String> {
+        // vdc.cpp getServiceAggressive uses the same policy with or without --wait.
+        for _ in 0..5000 {
+            if let Some(vold) = lookup_service2(client, "vold", sm::CHECK_SERVICE2)? {
+                let mut data = Parcel::new();
+                data.write_interface_token(super::storage::VOLD_DESCRIPTOR);
+                let result = vold
+                    .transact(code, &data, false)
+                    .map_err(|e| format!("IVold {self:?}: {e}"))?;
+                return result
+                    .reader()
+                    .read_exception()
+                    .map_err(|e| format!("IVold reply: {e}"))?
+                    .map_err(|e| format!("IVold {self:?}: {e:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err("vold did not register".into())
+    }
+}
+
 /// `getService2`: the service `name`, now; servicemanager has init start
 /// it first if it is a lazy one.
 fn get_service2(process: &LocalProcess, name: &str) -> Result<Option<Strong>, String> {
+    lookup_service2(process, name, sm::GET_SERVICE2)
+}
+
+// checkService2 and getService2 use the same request and Service union.
+// Only getService2 asks servicemanager to start a missing lazy service.
+fn lookup_service2(
+    process: &LocalProcess,
+    name: &str,
+    code: u32,
+) -> Result<Option<Strong>, String> {
     let mut data = Parcel::new();
     sm::GetService2 {
         name: Some(name.into()),
     }
     .write(&mut data);
     let reply = process
-        .transact(0, sm::GET_SERVICE2, &data, false)
+        .transact(0, code, &data, false)
         .map_err(|s| format!("servicemanager: {s}"))?;
     match sm::read_get_service2_reply::<Found>(&mut reply.reader())
         .map_err(|s| format!("{name}: {s}"))?
@@ -393,13 +464,14 @@ pub(super) mod tests {
                     ask(Asked::Check(name));
                     sm::write_check_service_reply(&mut p, found);
                 }
-                sm::GET_SERVICE2 => {
+                sm::GET_SERVICE2 | sm::CHECK_SERVICE2 => {
                     if self.failing.load(Ordering::Relaxed) {
                         return Err(DEAD_OBJECT);
                     }
                     let name = sm::GetService2::read(&mut call.data)?.name.unwrap();
                     let found = self.names.lock().unwrap().get(&name).map(Strong::binder);
-                    if found.is_none() && self.lazy.contains(&name) {
+                    if call.code == sm::GET_SERVICE2 && found.is_none() && self.lazy.contains(&name)
+                    {
                         ask(Asked::Start(name));
                     }
                     sm::write_get_service2_reply(&mut p, Some(&Metadata(found)));
@@ -462,6 +534,7 @@ pub(super) mod tests {
 
     /// servicemanager, a server's process and the app host's.
     pub(in super::super) struct Registry {
+        driver: Arc<Driver>,
         manager: Arc<LocalProcess>,
         server: Arc<LocalProcess>,
         pub host: Arc<LocalProcess>,
@@ -522,6 +595,7 @@ pub(super) mod tests {
                 process.start();
             }
             Self {
+                driver,
                 manager,
                 server,
                 host,
@@ -559,6 +633,47 @@ pub(super) mod tests {
                 process.shutdown().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn vold_boot_preserves_uids_and_propagates_exceptions() {
+        struct Vold(mpsc::Sender<(u32, i32, u32)>);
+        impl Service for Vold {
+            fn descriptor(&self) -> &str {
+                "android.os.IVold"
+            }
+            fn transact(&self, call: &mut Call<'_>) -> Reply {
+                call.data.enforce_interface(self.descriptor())?;
+                self.0
+                    .send((call.code, call.sender_pid, call.sender_euid))
+                    .unwrap();
+                let mut reply = Parcel::new();
+                if call.code == 38 {
+                    reply.write_exception(&aim_binder_host::parcel::Exception::security("denied"));
+                } else {
+                    reply.write_no_exception();
+                }
+                Ok(reply)
+            }
+        }
+        let registry = Registry::start(5810, false, &[], &[]);
+        let (tx, rx) = mpsc::channel();
+        registry.register("vold", Arc::new(Vold(tx)));
+        for (op, code, uid) in [
+            (VoldBoot::MarkBootAttempt, 61, 1000),
+            (VoldBoot::PrepareCheckpoint, 58, 1000),
+            (VoldBoot::Enable, 37, 0),
+            (VoldBoot::EarlyBootEnded, 66, 1000),
+            (VoldBoot::User0, 38, 0),
+        ] {
+            let result = op.run_on(&registry.driver);
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                (code, 1, uid)
+            );
+            assert_eq!(result.is_err(), code == 38, "{result:?}");
+        }
+        registry.finish();
     }
 
     const NAME: &str = "test.waited";

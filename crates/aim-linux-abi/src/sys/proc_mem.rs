@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(output, input);
         let bytes = state.encode();
         fdtab::on_close(fd);
-        adopt(fd);
+        fdtab::adopt(fd);
         assert_eq!(Open::load(fd).unwrap().encode(), bytes);
         assert!(is_mem(fd));
         assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);

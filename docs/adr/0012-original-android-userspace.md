@@ -74,13 +74,18 @@ programs, and implement only what lies below it.
      `__PAGEZERO`), but ART stores managed references as absolute 32-bit
      addresses. `libart` (with its compiler and dex2oat) is therefore built
      from AOSP source with the base-relative compressed-reference patches, as
-     Android ELF. The boot image is regenerated with it. The patch series, its
+     Android ELF. The copying collector batches adjacent free regions in
+     one discard per run under its region lock, preserving the release
+     policy and ranges. The regenerated primary boot image uses `speed` to compile
+     more framework code ahead of time, keeping the original profiles for
+     image layout. Mainline extensions retain `verify`. The patch series, its
      build and the boot image plan are in `docs/art-exception-patches.md`.
      An oat file with code is valid only for the boot image and runtime it
      was compiled against, so ART rejects the code of the image's other
      compiled oat files too (29 of 168: the system_server class path,
      `org.apache.http.legacy` and six `speed` apps); the `oat` node
-     compiles those again as each original's header records, into an
+     uses each original header except for the services.jar filter
+     (`speed` for full AOT coverage). It writes an
      overlay manifest `image/overlay.toml` includes. The `verify` ones stay:
      their vdex is used as it is. The runtime still differs from the
      original's in one respect: without userfaultfd it uses the copying
@@ -664,17 +669,38 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   APEX NetBpfLoad overrides init's `bpfloader` service, loads and pins its
   networking programs, then chains through the remaining loaders before
   `bpf.progs_loaded=1`. The derived image replaces the pinned system
-  `init.rc`. After APEX configuration and system aconfig setup,
+  `init.rc`. Three explicit `aim_vold` commands replace system-UID vdc
+  checkpoint and early-boot invocations. The `installkey` and `init_user0`
+  builtins issue their root calls directly. Init calls the original vold
+  over Binder as PID 1, waits for its reply while servicing properties,
+  and preserves recovery on encryption failure. The original vdc remains
+  available for other callers and simulated or filtered boots.
+  The derived `otapreopt.rc` uses a nonempty `ro.boot.slot_suffix`
+  trigger for the original A/B artifact mover, matching its first check.
+  AIM has no boot slots. Cache relabeling remains unconditional.
+  After APEX configuration, init sets up the DATA mirrors while the
+  original system aconfigd mainline oneshot checks the flag configuration.
+  It uses no mirrors. Init waits for its exit before starting the system
+  socket service or the mainline writer. Once the binds are complete,
   the original mainline aconfigd initializes flags in `/metadata/aconfig`
-  while `derive_sdk` reads extension versions from immutable APEXes
-  and vold prepares user 0 under `/data` (#529, #3231). Init waits for
-  mainline initialization before starting its socket service and for
-  all three operations before restorecon and DE readiness. AIM uses
+  while `derive_sdk` reads extension versions from immutable APEXes.
+  Init relabels `/data/media` and waits for the original casefold
+  request during flag initialization. The earlier data mirrors do not
+  bind that directory. Only then does vold prepare user 0 under
+  `/data` (#529, #3231). After vold returns, `derive_classpath` writes
+  to the already labeled `/data/system/environ` while the pinned
+  `art_boot` reads `persist.device_config.runtime_native_boot.useartservice`
+  and updates `dalvik.vm.useartservice`. Persistent properties are loaded
+  before APEX activation. Init waits for mainline initialization before
+  starting its socket service and for SDK and classpath generation before
+  recursive restorecon and DE readiness. It loads the classpath and waits
+  for `art_boot` to stop before starting odsign. AIM uses
   flattened APEXes and has no DE rollback snapshot to restore. Init
-  starts the original BPF loader after DE readiness, alongside
-  classpath and ART preparation. The original
-  load trigger waits for both BPF publication and the service to stop
-  before netd and slot verification. The APEX service retains
+  starts the original BPF loader once KeyMint has received module info
+  and full APEX configuration has installed the override. The pinned
+  loaders read system and APEX objects and publish to bpffs independently
+  of user DE storage. The original load trigger waits for BPF publication
+  and service exit before netd and slot verification. The APEX service retains
   `reboot_on_failure`. Replacement netd
   attaches the pinned socket-create and bind4/bind6 programs to the cgroup2 root.
   Bind returns EPERM on denial, before address validation or host binding;

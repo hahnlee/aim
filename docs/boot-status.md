@@ -5,17 +5,25 @@ reaches `sys.boot_completed=1` and launches Settings. The separate
 [app host](app-host.md) starts apps without SystemServer. Its results are
 recorded [separately](boot-status/app-startup.md).
 
-## Latest check · 2026-12-17
+## Latest check · 2026-12-18
 
-Cgroup controls, membership and recorded kernfs values now use directory
-attributes. After the app run, the cgroup and kernfs trees contained zero
-regular files. Open controls use immediately unlinked descriptors.
-Two alternating repeat pairs against 39b8066d4 measured 1.919 vs 2.041 s
-to boot and 1.460 vs 1.255 s of guest-init CPU through 3.45 s. Both boots
-were slower, with 52 ms more median wait for DATA attachment. Background
-launch counts varied ([#3259](https://github.com/hahnlee/aim/issues/3259)).
+At ce3c2f03a, six alternating pairs of serial restarts used separate
+disposable DATA clones after warm-up. The original SystemServer set `sys.boot_completed=1`
+at a median **1.589 s** from guest-init (1.581–1.654 s), versus
+1.600 s before reusing canonical mount paths for permission lookups.
+Only three pairs improved. Zygote started at 497 ms. Guest-init CPU
+through 3.45 s was 1.664 s, excluding children (previously 1.663 s).
+One restart logged the known [GMS crash](https://github.com/hahnlee/aim/issues/3258)
+after boot. The app run logged
+[aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
+and detached normally.
+BPF and odsign verification passed. ActivityManager sometimes dropped
+the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
 Settings, Clock, Contacts, Files and Calendar rendered.
+The subsequent [regular file open change](boot-status/files.md#file-opens)
+reduced CPU in isolated tests. Its boot comparison stopped after three
+complete pairs, so the median above remains the last full measurement.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).

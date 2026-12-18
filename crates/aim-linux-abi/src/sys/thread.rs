@@ -272,7 +272,7 @@ pub fn with_table<R>(f: impl FnOnce(&HashMap<i32, Arc<Thread>>) -> R) -> R {
     f(&THREADS.read())
 }
 
-fn with_table_mut<R>(f: impl FnOnce(&mut HashMap<i32, Arc<Thread>>) -> R) -> R {
+pub(super) fn with_table_mut<R>(f: impl FnOnce(&mut HashMap<i32, Arc<Thread>>) -> R) -> R {
     f(&mut THREADS.write())
 }
 
@@ -415,15 +415,16 @@ fn host_running(port: libc::mach_port_t) -> Option<bool> {
     }
 }
 
-/// Call `f` with the Mach port of every other guest thread that is
+/// For a memory-only barrier, first try synchronizing through the parker.
+/// Call `f` with the Mach port of every remaining guest peer that is
 /// running (on a core or waiting for one), under the table lock, so none
 /// can finish exiting meanwhile. A thread whose state cannot be read
 /// counts as running.
-pub fn each_running_other(mut f: impl FnMut(libc::mach_port_t)) {
+pub fn each_running_other(sync_core: bool, mut f: impl FnMut(libc::mach_port_t)) {
     with_table(|t| {
         for th in t.values() {
             let p = th.pthread.load(SeqCst);
-            if p == 0 || is_current(th) {
+            if p == 0 || is_current(th) || (!sync_core && th.park.barrier_if_parked()) {
                 continue;
             }
             // SAFETY: the table lock pins the pthread.
@@ -818,10 +819,6 @@ extern "C" fn thread_start(arg: *mut libc::c_void) -> *mut libc::c_void {
         th.pthread.store(libc::pthread_self() as usize, SeqCst);
     }
     super::procrec::running(th.tid, host_id(th.pthread.load(SeqCst)));
-    if let Err(error) = super::cgroup::refresh_own() {
-        eprintln!("cgroup thread start: errno {error}");
-        std::process::abort();
-    }
     drop(boot);
     // A clone admitted before group exit may only now have a pthread.
     if group_exiting() {

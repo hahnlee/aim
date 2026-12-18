@@ -183,6 +183,10 @@ static void setproctitle_area(void) {
 }
 
 static void fds_and_links(void) {
+  struct stat dir;
+  CHECK(stat("/proc", &dir) == 0 && S_ISDIR(dir.st_mode));
+  CHECK(stat("/proc/self/fd", &dir) == 0 && S_ISDIR(dir.st_mode));
+  CHECK(stat("/proc/self/task", &dir) == 0 && S_ISDIR(dir.st_mode));
   char link[256];
   ssize_t n = readlink("/proc/self/exe", link, sizeof link - 1);
   CHECK(n > 0);
@@ -365,6 +369,8 @@ static void proc_dirs(void) {
   struct stat st;
   CHECK(stat("/proc/self", &st) == 0 && S_ISDIR(st.st_mode));
   CHECK(lstat("/proc/self", &st) == 0 && S_ISLNK(st.st_mode));
+  CHECK(stat("/proc/thread-self", &st) == 0 && S_ISDIR(st.st_mode));
+  CHECK(lstat("/proc/thread-self", &st) == 0 && S_ISLNK(st.st_mode));
   CHECK(stat("/proc/self/maps", &st) == 0 && S_ISREG(st.st_mode));
   int dfd = open("/proc/self", O_RDONLY | O_DIRECTORY);
   CHECK(dfd >= 0);

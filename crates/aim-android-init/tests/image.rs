@@ -654,3 +654,44 @@ fn real_image_statistics() {
     }
     assert_eq!(scripts.boot.parse_error_count, 0);
 }
+
+#[test]
+fn ota_moves_only_slotted_artifacts_and_always_relabels() {
+    use aim_android_init::rc::{ParseEnv, Parser, SectionKind};
+
+    for slot in [None, Some(""), Some("_a")] {
+        let mut props = BTreeMap::<String, String>::new();
+        if let Some(value) = slot {
+            props.insert("ro.boot.slot_suffix".into(), value.into());
+        }
+        let ids = IdResolver::builtin();
+        let env = ParseEnv {
+            properties: &props,
+            vendor_api_level: 36,
+            ids: &ids,
+        };
+        let mut parser = Parser::new(env, SectionKind::Boot);
+        parser.parse_data(
+            "/system/etc/init/otapreopt.rc",
+            include_bytes!("../../../image/system/etc/init/otapreopt.rc"),
+        );
+        let scripts = InitScripts {
+            boot: parser.finish(),
+            ..Default::default()
+        };
+        let mut manager = ActionManager::new(scripts, 36);
+        manager.queue_event_trigger("post-fs-data");
+        let (ran, step) = manager.run_until_blocked(&mut props, &mut DryRunExecutor::default(), 10);
+        assert_eq!(step, Step::Idle);
+        assert_eq!(ran.len(), if slot == Some("_a") { 2 } else { 1 });
+        if ran.len() == 2 {
+            assert_eq!(ran[0].command, "exec - root -- /system/bin/otapreopt_slot");
+        }
+        assert!(
+            ran.last()
+                .unwrap()
+                .command
+                .starts_with("restorecon_recursive /data/dalvik-cache/")
+        );
+    }
+}

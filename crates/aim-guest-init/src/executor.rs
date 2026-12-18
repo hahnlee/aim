@@ -29,7 +29,7 @@ use aim_android_init::engine::{
 use aim_android_init::props::service::ControlMessage;
 use aim_android_init::props::{SetEffect, SetOutcome};
 use aim_android_init::rc::{CommandSpec, Rlimit, Service, expand_props};
-use aim_services::boot_trace;
+use aim_services::{app_host::VoldBoot, boot_trace};
 
 use crate::fscrypt::Action;
 use crate::fsops::{Effect, FsOps, parse_mode};
@@ -129,6 +129,11 @@ pub struct GuestExecutor {
     next_reap: Instant,
     /// The running exec service's pid and name.
     pub exec_pid: Option<u32>,
+    pub(crate) vold: Option<(
+        Arc<aim_binder_host::server::Server>,
+        std::sync::mpsc::Sender<crate::propsvc::PropertyEvent>,
+    )>,
+    pub(crate) vold_pending: Option<VoldBoot>,
     exec_service: Option<String>,
     /// The exec service (`init_user0`'s) after which the data template's
     /// files are placed.
@@ -167,6 +172,8 @@ impl GuestExecutor {
             child_exits: None,
             next_reap: Instant::now(),
             exec_pid: None,
+            vold: None,
+            vold_pending: None,
             exec_service: None,
             template_after: None,
             helper_timeout: Duration::from_secs(60),
@@ -566,9 +573,7 @@ impl GuestExecutor {
         Ok(CommandFlow::ExecServiceRunning)
     }
 
-    /// `GenerateLinkerConfiguration`: runs the original linkerconfig and
-    /// waits for it, as init's `logwrap_fork_execvp` does.
-    fn update_linker_config(&mut self) -> Result<(), String> {
+    fn launch_linker_config(&mut self) -> Result<(u32, Instant), String> {
         let def = template_service(
             "linkerconfig",
             vec![
@@ -589,6 +594,10 @@ impl GuestExecutor {
             spec,
             helper: true,
         });
+        Ok((pid, Instant::now() + self.helper_timeout))
+    }
+
+    fn wait_linker_config(&mut self, (pid, deadline): (u32, Instant)) -> Result<(), String> {
         if !self.fs.apply {
             self.effect(Effect::Launch {
                 service: "linkerconfig".to_string(),
@@ -596,7 +605,6 @@ impl GuestExecutor {
             });
             return Ok(());
         }
-        let deadline = Instant::now() + self.helper_timeout;
         loop {
             let mut helper = None;
             for (exited, exit) in self.launcher.reap() {
@@ -630,7 +638,17 @@ impl GuestExecutor {
                     "linkerconfig did not finish in time".to_string()
                 });
             }
-            std::thread::sleep(Duration::from_millis(1));
+            // Wait only for the helper. The next reap still collects every
+            // child. Bound the wait so shutdown can interrupt a stuck helper.
+            let until = deadline.min(Instant::now() + Duration::from_millis(32));
+            let until = self.stop_at.map_or(until, |stop| stop.min(until));
+            if let Err(error) = aim_storage::process_namespace::wait_for_exit(pid, until)
+                && error.raw_os_error() != Some(libc::ESRCH)
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                // Keep polling if Darwin cannot install the process filter.
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -849,10 +867,58 @@ impl GuestExecutor {
         self.props.borrow().property("ro.crypto.type").as_deref() == Some("file")
     }
 
+    fn start_vold(&mut self, op: VoldBoot) -> Result<CommandFlow, String> {
+        let (server, events) = self.vold.clone().ok_or("missing Binder host")?;
+        if self.vold_pending.is_some() {
+            return Err("overlapping IVold commands".into());
+        }
+        if let Err(error) = std::thread::Builder::new()
+            .name("init-vold".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let result = op.run(&server);
+                boot_trace::span(&format!("IVold.{op:?}"), "transaction", "", start);
+                let _ = events.send(crate::propsvc::PropertyEvent::VoldFinished(op, result));
+            })
+        {
+            let message = format!("IVold worker: {error}");
+            self.fatal.get_or_insert(message.clone());
+            return Err(message);
+        }
+        self.vold_pending = Some(op);
+        Ok(CommandFlow::ExecServiceRunning)
+    }
+
+    pub(crate) fn vold_finished(&mut self, op: VoldBoot, result: Result<(), String>) {
+        self.vold_pending = None;
+        if let Err(error) = &result {
+            self.log.push(format!("IVold {op:?}: {error}"));
+            if self.file_encrypted() && matches!(op, VoldBoot::Enable | VoldBoot::User0) {
+                let arg = if op == VoldBoot::Enable {
+                    "enablefilecrypto"
+                } else {
+                    "init_user0"
+                };
+                self.shutdown
+                    .get_or_insert_with(|| format!("{RECOVERY_WIPE}{arg}_failed"));
+            }
+        }
+        if op == VoldBoot::User0 && self.shutdown.is_none() {
+            self.place_template(result.is_ok());
+        }
+    }
+
     /// `ExecVdcRebootOnFailure`: `vdc --wait cryptfs <arg>`, whose failure
     /// on a device with FBE reboots into recovery to prompt for a data
     /// wipe, which ends this boot.
     fn exec_vdc_reboot_on_failure(&mut self, arg: &str) -> Result<CommandFlow, String> {
+        if self.vold.is_some() && self.filtered("vdc").is_none() {
+            return self.start_vold(match arg {
+                "enablefilecrypto" => VoldBoot::Enable,
+                "init_user0" => VoldBoot::User0,
+                _ => return Err(format!("unknown cryptfs operation {arg}")),
+            });
+        }
         let spec = ExecSpec {
             seclabel: None,
             user: None,
@@ -914,6 +980,10 @@ impl GuestExecutor {
     }
 
     fn perform_apex_config(&mut self, bootstrap: bool) -> Result<(), String> {
+        // The pinned linkerconfig reads the mounted APEXes and writes to
+        // /linkerconfig independently of /data/misc/apexdata. Join it before
+        // any delayed service can use the new configuration.
+        let helper = self.launch_linker_config();
         if !bootstrap {
             // CreateApexDataDirs.
             let names = self
@@ -954,7 +1024,7 @@ impl GuestExecutor {
                 names.len()
             )));
         }
-        self.update_linker_config()?;
+        self.wait_linker_config(helper?)?;
         if !bootstrap {
             let mut failures = Vec::new();
             for name in self.supervisor.take_delayed() {
@@ -1295,7 +1365,8 @@ impl GuestExecutor {
                 return Ok(CommandFlow::Done);
             }
             Command::UpdateLinkerConfig => {
-                self.update_linker_config()?;
+                let helper = self.launch_linker_config()?;
+                self.wait_linker_config(helper)?;
                 return Ok(CommandFlow::Done);
             }
             Command::Sysclktz { minutes_west } => Effect::NoOp(format!(
@@ -1318,6 +1389,28 @@ impl GuestExecutor {
             // user 0's DE storage, with their keys when FBE is on.
             // The data template's files follow, in the directories it
             // made.
+            Command::AimVold(method) => {
+                let (op, group) = match method.as_str() {
+                    "markBootAttempt" => (VoldBoot::MarkBootAttempt, "checkpoint"),
+                    "prepareCheckpoint" => (VoldBoot::PrepareCheckpoint, "checkpoint"),
+                    "earlyBootEnded" => (VoldBoot::EarlyBootEnded, "keymaster"),
+                    _ => return Err(format!("unsupported aim_vold method {method}")),
+                };
+                if self.vold.is_some() && self.filtered("vdc").is_none() {
+                    return self.start_vold(op);
+                }
+                return self.exec(
+                    &ExecSpec {
+                        seclabel: None,
+                        user: Some("system".into()),
+                        group: Some("system".into()),
+                        supplementary_groups: Vec::new(),
+                        args: vec!["/system/bin/vdc".into(), group.into(), method.clone()],
+                    },
+                    true,
+                    None,
+                );
+            }
             Command::InitUser0 => {
                 let flow = self.exec_vdc_reboot_on_failure("init_user0")?;
                 if flow == CommandFlow::ExecServiceRunning {
@@ -1596,6 +1689,7 @@ mod apex_linkerconfig_tests {
     use aim_storage::mount_namespace::Namespace;
     type InvocationRecord = (String, Vec<String>, Vec<String>);
     struct RecordingLauncher {
+        apexdata: std::path::PathBuf,
         namespace: Rc<RefCell<Namespace>>,
         seen: Rc<RefCell<Vec<InvocationRecord>>>,
         pending: Vec<(u32, Exit)>,
@@ -1613,6 +1707,9 @@ mod apex_linkerconfig_tests {
                 .collect::<Vec<_>>();
             inventory.sort();
             let mut seen = self.seen.borrow_mut();
+            if seen.len() == 1 {
+                assert!(!self.apexdata.join("optional").exists());
+            }
             seen.push((owner.id().to_owned(), inventory, spec.argv.clone()));
             let pid = 1000 + seen.len() as u32;
             self.pending.push((pid, *self.exit.borrow()));
@@ -1624,6 +1721,9 @@ mod apex_linkerconfig_tests {
             panic!("fixture helper must finish rather than time out");
         }
         fn reap(&mut self) -> Vec<(u32, Exit)> {
+            if self.seen.borrow().len() == 2 {
+                assert!(self.apexdata.join("optional").is_dir());
+            }
             std::mem::take(&mut self.pending)
         }
     }
@@ -1680,7 +1780,10 @@ mod apex_linkerconfig_tests {
         let selected = Rc::new(RefCell::new(bootstrap));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let exit = Rc::new(RefCell::new(Exit::Code(0)));
+        let apexdata = layout.data.join("data/misc/apexdata");
+        std::fs::create_dir_all(&apexdata).unwrap();
         let launcher = RecordingLauncher {
+            apexdata,
             namespace: selected.clone(),
             seen: seen.clone(),
             pending: vec![],

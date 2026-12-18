@@ -4,7 +4,7 @@ use crate::{
     vfs,
 };
 use aim_storage::{
-    fsverity::{Error, Store},
+    fsverity::{Error, InspectedFile, Store},
     inode_lease::{Identity, Inode, WriterLease},
     private_fd::{PrivateFd, PrivateFile},
 };
@@ -101,15 +101,23 @@ pub struct Description {
     inode: Inode,
 }
 impl Description {
+    #[cfg(test)]
     pub fn new(fd: BorrowedFd<'_>, flags: u64, store: Arc<Store>) -> Result<Arc<Self>, Errno> {
+        Self::from_inspected(InspectedFile::new(fd).map_err(core)?, flags, store)
+    }
+    fn from_inspected(
+        file: InspectedFile<'_>,
+        flags: u64,
+        store: Arc<Store>,
+    ) -> Result<Arc<Self>, Errno> {
         // Only a writer needs admission, to take its lease consistently
         // with an enable; a reader waits for none, as on Linux.
         let (inode, writer) = if matches!(flags & 3, 1 | 2) {
-            let admission = store.lock_inode(&fd).map_err(core)?;
+            let admission = store.lock_inspected(file).map_err(core)?;
             let writer = admission.writer_lease().map_err(core)?;
             (admission.inode().clone(), Some(writer))
         } else {
-            (store.open_inode(&fd).map_err(core)?, None)
+            (store.open_inspected(file).map_err(core)?, None)
         };
         let identity = inode.identity();
         inode.keep_offset_lock().map_err(io)?;
@@ -147,26 +155,26 @@ impl Description {
         Ok(())
     }
 }
-pub fn adopt(fd: i32, flags: u64) -> Result<Option<Arc<Description>>, Errno> {
-    let stat = super::attrs::host_stat(super::attrs::Host::Fd(fd))?;
-    adopt_stat(fd, flags, &stat)
-}
-
-pub(super) fn adopt_stat(
-    fd: i32,
+pub(super) fn adopt_opened(
+    fd: BorrowedFd<'_>,
     flags: u64,
-    stat: &libc::stat,
-) -> Result<Option<Arc<Description>>, Errno> {
+    image: Option<libc::stat>,
+) -> Result<(libc::stat, Option<Arc<Description>>), Errno> {
+    // Only an immutable image can supply metadata without inspecting
+    // the opened descriptor. Never pass a path stat into verity admission.
+    if let Some(stat) = image
+        && (stat.st_mode & libc::S_IFMT != libc::S_IFREG || !verity_capable(stat.st_dev)?)
+    {
+        return Ok((stat, None));
+    }
+    let file = InspectedFile::new(fd).map_err(core)?;
+    let stat = *file.stat();
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Ok(None);
+        return Ok((stat, None));
     }
-    let Some(configuration) = configuration()? else {
-        return Ok(None);
+    let Some(configuration) = configuration()?.filter(|c| c.dev == stat.st_dev) else {
+        return Ok((stat, None));
     };
-    // A file that cannot have verity needs no admission, as on Linux.
-    if stat.st_dev != configuration.dev {
-        return Ok(None);
-    }
     // Let Darwin page in a small DATA file while the open description
     // is built. Advice is optional. The actual read still checks verity.
     if flags & (super::fs::O_ACCMODE | super::fs::O_TRUNC | super::fs::O_PATH) == 0
@@ -177,20 +185,16 @@ pub(super) fn adopt_stat(
             ra_count: stat.st_size as i32,
         };
         // SAFETY: fd is live and Darwin copies the range during fcntl.
-        unsafe { libc::fcntl(fd, libc::F_RDADVISE, &advice) };
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_RDADVISE, &advice) };
     }
-    Description::new(
-        unsafe { BorrowedFd::borrow_raw(fd) },
-        flags,
-        configuration.store.clone(),
-    )
-    .map(Some)
+    let description = Description::from_inspected(file, flags, configuration.store.clone())?;
+    Ok((stat, Some(description)))
 }
 pub(crate) fn adopt_kernel(
     fd: BorrowedFd<'_>,
     flags: u64,
 ) -> Result<Option<Arc<Description>>, Errno> {
-    adopt(fd.as_raw_fd(), flags)
+    adopt_opened(fd, flags, None).map(|(_, description)| description)
 }
 pub(crate) fn configured_store() -> Result<Option<Arc<Store>>, Errno> {
     configuration()
@@ -766,10 +770,10 @@ mod offset_tests {
             .filter(|kept| *kept == path || kept.starts_with(&locks))
             .collect::<Vec<_>>();
         assert_eq!(kept.len(), 3, "{kept:?}");
-        assert!(kept.iter().any(|kept| {
-            kept.file_name()
-                .is_some_and(|name| name.to_string_lossy().contains(".offset."))
-        }));
+        let offset = locks.join(format!("{:x}.offset", description.identity.dev));
+        for expected in [path, locks, offset] {
+            assert!(kept.contains(&expected), "missing {expected:?} in {kept:?}");
+        }
         drop(description);
     }
 }

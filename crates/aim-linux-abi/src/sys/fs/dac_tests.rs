@@ -299,6 +299,35 @@ fn closed(fd: i64) {
     assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
 }
 #[test]
+fn regular_open_rechecks_permissions_after_replacement() {
+    if fdtab::isolated_kernel_test(
+        "sys::fs::dac_tests::regular_open_rechecks_permissions_after_replacement",
+    ) {
+        return;
+    }
+    let (_guard, root) = vfs::test_view();
+    let app = identity(1017, 1017);
+    super::super::cred::init(app.clone(), None);
+    let path = root.join("data/walked");
+    let replacement = root.join("data/replacement");
+    fs::write(&path, b"one").unwrap();
+    fs::write(&replacement, b"two").unwrap();
+    record("/data/walked", 1017, 1017, 0o600);
+    record("/data/replacement", 1018, 1018, 0o600);
+    let r = vfs::resolve(vfs::LINUX_AT_FDCWD, b"/data/walked", true).unwrap();
+    let before = open_permissions(&r, 0, &app, None).unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(
+        openat_host(&r, 0, 0, &app, Some(&before)),
+        -(errno::EACCES as i64)
+    );
+    record("/data/walked", 1017, 1017, 0o600);
+    let fd = openat_host(&r, 0, 0, &app, Some(&before));
+    closed(super::super::shared_files::opened(fd));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn concurrent_open_waits_for_created_inode_ownership() {
     if fdtab::isolated_kernel_test(
         "sys::fs::dac_tests::concurrent_open_waits_for_created_inode_ownership",
@@ -603,7 +632,7 @@ fn image_stat_preserves_guest_open_permissions() {
     // The fixture is backed by writable storage. Exercise both paths
     // with the same host stat and guest metadata.
     for known in [None, Some(&stat)] {
-        let check = |flags, id| {
+        let check = |flags, id: &Identity| {
             open_permissions(&r, flags, id, known).map(|raw| {
                 assert_eq!(raw.st_uid, stat.st_uid);
                 assert_eq!(raw.st_mode, stat.st_mode);
@@ -614,6 +643,19 @@ fn image_stat_preserves_guest_open_permissions() {
         assert_eq!(check(0, &outsider), Err(errno::EACCES));
         assert_eq!(check(O_DIRECTORY, &outsider), Err(errno::ENOTDIR));
         assert_eq!(check(O_PATH, &outsider), Ok(()));
+        let mut capable = identity(10102, 10102);
+        let read = 1 << crate::sys::cred::CAP_DAC_READ_SEARCH;
+        let access = 1 << crate::sys::cred::CAP_DAC_OVERRIDE;
+        capable.cap_perm = read | access;
+        assert_eq!(check(0, &capable), Err(errno::EACCES));
+        capable.cap_eff = read;
+        assert_eq!(check(0, &capable), Ok(()));
+        assert_eq!(check(O_TRUNC, &capable), Err(errno::EACCES));
+        assert_eq!(check(2, &capable), Err(errno::EACCES));
+        capable.cap_eff = access;
+        assert_eq!(check(O_TRUNC, &capable), Ok(()));
+        assert_eq!(check(O_DIRECTORY, &capable), Err(errno::ENOTDIR));
+        assert_eq!(check(O_CREAT | O_EXCL, &capable), Err(errno::EEXIST));
     }
 }
 

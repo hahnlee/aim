@@ -82,6 +82,13 @@ impl Parker {
         self.word.as_ptr() as *mut _
     }
 
+    /// A private memory barrier can rendezvous here while this thread
+    /// touches no guest memory. Acquire the park entry and release to
+    /// the exit swap (possibly through unpark), without consuming a wake.
+    pub(super) fn barrier_if_parked(&self) -> bool {
+        self.word.compare_exchange(2, 2, SeqCst, SeqCst).is_ok()
+    }
+
     pub fn unpark(&self) {
         if self.word.swap(1, SeqCst) == 2 {
             // SAFETY: waking waiters on our own word.
@@ -126,7 +133,8 @@ impl Parker {
         if let Some(t) = timer {
             disarm(t);
         }
-        self.word.store(0, SeqCst);
+        // Acquire any barrier published even on timeout or signal return.
+        self.word.swap(0, SeqCst);
     }
 }
 

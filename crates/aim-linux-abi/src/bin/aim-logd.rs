@@ -402,10 +402,10 @@ fn run(
     store: Store,
 ) -> io::Result<()> {
     // During the init restart delay the same socket queues device-wide writes.
-    let boot_key = if guest.is_some() {
+    let mut verifier = if guest.is_some() {
         let mut key = [0; 32];
         io::stdin().read_exact(&mut key)?;
-        Some(key)
+        Some(auth::Verifier::new(key))
     } else {
         None
     };
@@ -461,8 +461,8 @@ fn run(
             let before = store.serial;
             for _ in 0..64 {
                 match socket.recv(&mut packet) {
-                    Ok(n) => match &boot_key {
-                        Some(key) => match auth::verify(key, &packet[..n]) {
+                    Ok(n) => match &mut verifier {
+                        Some(verifier) => match verifier.verify(&packet[..n]) {
                             Some(frame) => store.push(frame),
                             None => store.rejected += 1,
                         },

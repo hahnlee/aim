@@ -43,6 +43,40 @@ fn the_scratch_directory_does_not_take_the_guest_umask() {
     std::fs::write(scratch.join("file"), b"").unwrap();
 }
 
+#[test]
+fn fuse_lookup_tracks_mount_shadow_and_removal() {
+    let (_view, dir) = super::test_view();
+    let path = "/route-test/file";
+    let options = crate::sys::fuse_mount::parse(
+        b"fd=3,rootmode=40000,user_id=0,group_id=0,default_permissions",
+    )
+    .unwrap();
+    assert!(super::fuse_route(path).is_none());
+    super::add_fuse_mount(
+        "/route-test",
+        dir.join("session"),
+        dir.to_owned(),
+        "fuse",
+        &options,
+        false,
+    )
+    .unwrap();
+    assert_eq!(super::fuse_route(path).unwrap().relative, "file");
+    super::add_mount(
+        "/route-test",
+        dir.to_owned(),
+        super::Area::Writable,
+        "tmpfs",
+        "tmpfs",
+    )
+    .unwrap();
+    assert!(super::fuse_route(path).is_none());
+    assert!(super::remove_mount("/route-test").unwrap());
+    assert!(super::fuse_route(path).unwrap().default_permissions);
+    assert!(super::remove_mount("/route-test").unwrap());
+    assert!(super::fuse_route(path).is_none());
+}
+
 /// The table's visibility of each mount and its generation follow
 /// every write.
 #[test]
@@ -557,7 +591,12 @@ fn separate_process_mount_owner_preserves_shared_and_private_state() {
     *NAMESPACE_VIEW.lock().unwrap() = old_view;
     *PROPAGATION_RULES.lock().unwrap() = old_rules;
     PRIVATE_MOUNTS.store(old_private, Ordering::Release);
-    let (_, base) = parse_map(&std::fs::read_to_string(runtime.join("path-map")).unwrap()).unwrap();
+    let base = parse_map(
+        &std::fs::read_to_string(runtime.join("path-map")).unwrap(),
+        None,
+    )
+    .unwrap()
+    .mounts;
     *vfs().mounts.write() = base;
     if let Some(bytes) = old_table {
         std::fs::write(table, bytes).unwrap();
@@ -603,7 +642,13 @@ fn shared_namespace_generation_refreshes_mounts_and_unshare_keeps_private_owner(
     .unwrap();
     assert_eq!(lookup("/data/shared-owner-test/file").0, host.join("file"));
     let external = aim_storage::mount_namespace::Namespace::open(runtime, &id).unwrap();
-    external.append("remove\t/data/shared-owner-test").unwrap();
+    let stale = owner.read().unwrap();
+    let latest = external.append("remove\t/data/shared-owner-test").unwrap();
+    refresh_namespace_after(Some((&owner, stale))).unwrap();
+    assert_eq!(
+        NAMESPACE_VIEW.lock().unwrap().as_ref().unwrap().generation,
+        latest.generation
+    );
     refresh_fuse_mounts().unwrap();
     assert_ne!(lookup("/data/shared-owner-test/file").0, host.join("file"));
     let inherited = own_mounts_text();
@@ -633,7 +678,12 @@ fn shared_namespace_generation_refreshes_mounts_and_unshare_keeps_private_owner(
     *NAMESPACE_VIEW.lock().unwrap() = previous;
     *PROPAGATION_RULES.lock().unwrap() = old_rules;
     PRIVATE_MOUNTS.store(old_private, Ordering::Release);
-    let (_, base) = parse_map(&std::fs::read_to_string(runtime.join("path-map")).unwrap()).unwrap();
+    let base = parse_map(
+        &std::fs::read_to_string(runtime.join("path-map")).unwrap(),
+        None,
+    )
+    .unwrap()
+    .mounts;
     *vfs().mounts.write() = base;
     std::fs::remove_dir_all(host).unwrap();
 }
@@ -1075,17 +1125,37 @@ fn inverse_view_resolves_again_only_mounts_not_canonical() {
 }
 
 #[test]
+fn map_keeps_propagation_order_and_requires_three_fields() {
+    let map = parse_map("propagation\t/a\tshared\npropagation\t/a\tslave\n", None).unwrap();
+    assert_eq!(
+        map.rules,
+        vec![
+            ("/a".into(), Propagation::Shared),
+            ("/a".into(), Propagation::Slave)
+        ]
+    );
+    assert!(parse_map("propagation\t/a\tunknown", None).is_err());
+    assert!(parse_map("rw\t/a\t/b\t", None).is_err());
+}
+
+#[test]
 fn map_parses_and_orders_longest_first() {
-    let (root, m) = parse_map(
-            "# aim-guest-init path map v1\nroot\t/\t/img\nrw\t/dev\t/r/dev\nrw\t/apex/apex-info-list.xml\t/r/a.xml\nkernfs\t/proc\t/r/kernfs/proc\n",
-        )
-        .unwrap();
+    let text = "# aim-guest-init path map v1\n\
+                root\t/\t/img\n\
+                rw\t/dev\t/r/dev\n\
+                rw\t/apex/apex-info-list.xml\t/r/a.xml\n\
+                kernfs\t/proc\t/r/kernfs/proc\n";
+    let PathMap {
+        root, mounts: m, ..
+    } = parse_map(text, None).unwrap();
     assert_eq!(root, Some(PathBuf::from("/img")));
     assert_eq!(m[0].guest, "/apex/apex-info-list.xml");
     assert_eq!(m.last().unwrap().guest, "/dev");
-    assert!(parse_map("bogus\t/\t/x\n").is_err());
-    assert!(parse_map("rw\t/x\n").is_err());
-    let (_, m) = parse_map("cgroup2\t/sys/fs/cgroup\t/r/cgroup\n").unwrap();
+    assert!(parse_map("bogus\t/\t/x\n", None).is_err());
+    assert!(parse_map("rw\t/x\n", None).is_err());
+    let m = parse_map("cgroup2\t/sys/fs/cgroup\t/r/cgroup\n", None)
+        .unwrap()
+        .mounts;
     assert_eq!(
         (m[0].area, m[0].fstype.as_deref()),
         (Area::Writable, Some("cgroup2"))
@@ -1131,6 +1201,29 @@ fn own_mounts_shadow_the_map_until_unmounted() {
 }
 
 #[test]
+fn attribute_keys_follow_aliases_and_overmounts() {
+    let (_view, dir) = test_view();
+    let guest = "/data/data/p";
+    assert!(matches!(attr_key(guest), Cow::Borrowed(_)));
+    for path in [
+        "/data",
+        guest,
+        "/data/user/0/p",
+        "/data_mirror/data_ce/null/0/p",
+        "/data_mirror/data_de/null/p",
+        "/dev/urandom",
+    ] {
+        assert_eq!(attr_key(path), mapped_attr_key(path), "{path}");
+    }
+    let tmp = dir.join("attr-cover");
+    std::fs::create_dir_all(&tmp).unwrap();
+    add_mount("/data/data", tmp.clone(), Area::Writable, "tmpfs", "tmpfs").unwrap();
+    assert_eq!(attr_key(guest), format!("{}/p", tmp.display()));
+    assert!(remove_mount("/data/data").unwrap());
+    assert_eq!(attr_key(guest), guest);
+}
+
+#[test]
 fn a_mount_hides_the_older_ones_below_it() {
     let (_view, dir) = test_view();
     let (data, tmp) = (dir.join("data"), dir.join("hide"));
@@ -1162,4 +1255,17 @@ fn a_mount_hides_the_older_ones_below_it() {
     assert!(remove_mount("/data/user/0").unwrap());
     assert!(remove_mount("/data/user").unwrap());
     assert_eq!(lookup("/data/user/0/p").0, data.join("data/p"));
+}
+
+#[test]
+fn root_search_detects_a_covering_mount_and_its_removal() {
+    let map = parse_map("rw\t/data\t/r/data\n", None).unwrap();
+    let mounts = MountTable::new(map.mounts);
+    assert!(holder(&mounts.read(), "/").is_none());
+    let mut cover = mounts.read()[0].clone();
+    cover.guest = "/".into();
+    mounts.write().push(cover);
+    assert!(holder(&mounts.read(), "/").is_some());
+    mounts.write().pop();
+    assert!(holder(&mounts.read(), "/").is_none());
 }

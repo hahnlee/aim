@@ -67,25 +67,36 @@ pub fn exec_reset() {
 
 /// Connect to the daemon serving bootstrap name `name`.
 pub fn init(name: &str) -> Result<(), String> {
+    connect(name)?;
+    let _ = NAME.set(name.to_string());
+    super::fdtab::refresh_capabilities()
+        .map_err(|e| format!("binder capability registry: errno {e}"))
+}
+
+fn connect(name: &str) -> Result<(), String> {
     let client =
         Client::connect(name).ok_or_else(|| format!("binder host '{name}' is not running"))?;
     *CLIENT.lock().unwrap() = Some(client);
     super::net::reset_socket_scm();
     super::net::init_socket_carriers()
-        .map_err(|error| format!("socket carrier initialization: errno {error}"))?;
-    let _ = NAME.set(name.to_string());
-    super::fdtab::refresh_capabilities()
-        .map_err(|e| format!("binder capability registry: errno {e}"))?;
-    Ok(())
+        .map_err(|error| format!("socket carrier initialization: errno {error}"))
 }
 
 pub(super) fn reconnect_child() -> Result<(), i32> {
     if let Some(name) = NAME.get() {
         aim_binder_host::client::after_native_fork();
-        init(name).map_err(|e| {
+        // Native fork copies the classified guest fd table with its sockets.
+        // Only the transport and per-process Binder ports need replacing.
+        connect(name).map_err(|e| {
             crate::diag!("fork Binder reconnect: {e}");
             crate::errno::EIO
         })?;
+    }
+    Ok(())
+}
+
+pub(super) fn inherit_child_ports() -> Result<(), i32> {
+    if NAME.get().is_some() {
         let client = CLIENT.lock().unwrap();
         let client = client.as_ref().ok_or(ENODEV)?;
         let mut ports = std::collections::HashMap::new();

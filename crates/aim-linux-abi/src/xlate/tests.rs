@@ -4,6 +4,14 @@ use super::elf::{self, PF_R, PF_W, PF_X, PT_LOAD, PT_PHDR, Phdr};
 use super::*;
 use crate::a64::{self, Kind};
 
+#[test]
+fn cache_hex_keeps_two_lowercase_digits_per_byte() {
+    let bytes: Vec<_> = (0..=u8::MAX).collect();
+    let expected: String = bytes.iter().map(|x| format!("{x:02x}")).collect();
+    assert_eq!(hex(&bytes), expected);
+    assert_eq!(hex(&[]), "");
+}
+
 /// Builder for a small ET_DYN file laid out as lld does for Android:
 /// `[ELF header + phdrs | R segment][RX segment: .text][RW segment]`.
 pub(crate) struct Synth {

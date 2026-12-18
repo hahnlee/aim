@@ -13,27 +13,56 @@ pub const ISSUER: &str = "datagram-issuer";
 pub type Key = [u8; 32];
 pub const TAG: usize = 32;
 
-fn mac(key: &Key, data: &[u8]) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
-    mac.update(data);
-    mac
-}
-
 pub fn derive(boot: &Key, credentials: &[u8; 12]) -> Key {
-    mac(boot, credentials).finalize().into_bytes().into()
+    Signer::new(boot).sign(credentials)
 }
 
-pub fn sign(sender: &Key, payload: &[u8]) -> [u8; TAG] {
-    mac(sender, payload).finalize().into_bytes().into()
+/// Clone the keyed state before each packet. Signing consumes the clone.
+#[derive(Clone)]
+pub struct Signer(Hmac<Sha256>);
+
+impl Signer {
+    pub fn new(key: &Key) -> Self {
+        Self(Hmac::<Sha256>::new_from_slice(key).unwrap())
+    }
+
+    pub fn sign(mut self, payload: &[u8]) -> [u8; TAG] {
+        self.0.update(payload);
+        self.0.finalize().into_bytes().into()
+    }
 }
 
-pub fn verify<'a>(boot: &Key, packet: &'a [u8]) -> Option<&'a [u8]> {
-    let (frame, tag) = packet.split_at_checked(packet.len().checked_sub(TAG)?)?;
-    let credentials = frame.get(4..16)?.try_into().ok()?;
-    mac(&derive(boot, credentials), &frame[16..])
-        .verify_slice(tag)
-        .ok()?;
-    Some(frame)
+/// One boot's private endpoint. Cache only the last authenticated sender,
+/// and start every packet from its keyed state, before any payload bytes.
+pub struct Verifier {
+    boot: Key,
+    last: Option<([u8; 12], Hmac<Sha256>)>,
+}
+
+impl Verifier {
+    pub fn new(boot: Key) -> Self {
+        Self { boot, last: None }
+    }
+
+    pub fn verify<'a>(&mut self, packet: &'a [u8]) -> Option<&'a [u8]> {
+        let (frame, tag) = packet.split_at_checked(packet.len().checked_sub(TAG)?)?;
+        let ids: &[u8; 12] = frame.get(4..16)?.try_into().ok()?;
+        let check = |sender: &Hmac<Sha256>| {
+            let mut mac = sender.clone();
+            mac.update(&frame[16..]);
+            mac.verify_slice(tag).ok()
+        };
+        if let Some((known, sender)) = &self.last
+            && known == ids
+        {
+            check(sender)?;
+        } else {
+            let sender = Hmac::<Sha256>::new_from_slice(&derive(&self.boot, ids)).unwrap();
+            check(&sender)?;
+            self.last = Some((*ids, sender));
+        }
+        Some(frame)
+    }
 }
 
 fn denied() -> io::Error {
@@ -110,15 +139,49 @@ mod tests {
         let key = [9; 32];
         let mut frame = b"LXCRabcdefghijklmessage".to_vec();
         let sender = derive(&key, frame[4..16].try_into().unwrap());
-        let tag = sign(&sender, &frame[16..]);
-        assert!(verify(&key, &frame).is_none());
+        let mut verifier = Verifier::new(key);
+        let tag = Signer::new(&sender).sign(&frame[16..]);
+        assert!(verifier.verify(&frame).is_none());
         frame.extend_from_slice(&tag);
-        assert_eq!(verify(&key, &frame).unwrap(), &frame[..23]);
-        assert!(verify(&[8; 32], &frame).is_none());
+        assert_eq!(verifier.verify(&frame).unwrap(), &frame[..23]);
+        assert!(Verifier::new([8; 32]).verify(&frame).is_none());
         for i in 4..frame.len() {
             frame[i] ^= 1;
-            assert!(verify(&key, &frame).is_none());
+            assert!(verifier.verify(&frame).is_none());
             frame[i] ^= 1;
+        }
+    }
+
+    #[test]
+    fn cached_sender_accepts_independent_hmac_frames_across_credential_changes() {
+        let key = [7; 32];
+        let mut verifier = Verifier::new(key);
+        for (i, ids) in [[1; 12], [1; 12], [2; 12], [1; 12]].iter().enumerate() {
+            let mut frame = b"LXCR".to_vec();
+            frame.extend_from_slice(ids);
+            frame.extend_from_slice(&[i as u8; 128]);
+            let mut kdf = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+            kdf.update(ids);
+            let mut mac = Hmac::<Sha256>::new_from_slice(&kdf.finalize().into_bytes()).unwrap();
+            mac.update(&frame[16..]);
+            frame.extend_from_slice(&mac.finalize().into_bytes());
+            assert_eq!(verifier.verify(&frame), Some(&frame[..144]));
+            frame[16] ^= 1;
+            assert!(verifier.verify(&frame).is_none());
+        }
+    }
+
+    #[test]
+    fn cloned_signer_starts_each_packet_from_the_key() {
+        let key = [3; 32];
+        let sender = Signer::new(&key);
+        for length in [0, 63, 64, 65, 512, 0] {
+            let payload = vec![7; length];
+            let mut independent = Hmac::<Sha256>::new_from_slice(&key).unwrap();
+            independent.update(&payload);
+            independent
+                .verify_slice(&sender.clone().sign(&payload))
+                .unwrap();
         }
     }
 

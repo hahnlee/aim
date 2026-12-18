@@ -293,10 +293,11 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
         },
         _ => None,
     };
-    let identity = match held.kind() {
-        Some(super::fdtab::Kind::Regular(description)) => Some(description.identity),
+    let regular = match held.kind() {
+        Some(super::fdtab::Kind::Regular(description)) => Some(description.clone()),
         _ => None,
     };
+    let identity = regular.as_ref().map(|description| description.identity);
     let client = identity.and_then(|_| crate::verity_client());
     // Begin before the VM epoch: an enable transaction may need its exclusive
     // epoch while admission waits. Proof lookup below happens after this ACK.
@@ -319,9 +320,10 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
     }
     let _mapping = super::memfd::mapping_change();
     a[4] = held.descriptor().as_raw_fd() as u64;
-    let result = match object {
-        Some(pieces) => mmap_object(a, &pieces),
-        None => mmap_pinned(a, &held),
+    let result = match (object, regular) {
+        (Some(pieces), _) => mmap_object(a, &pieces),
+        (None, Some(description)) => mmap_regular(a, held, description),
+        (None, None) => mmap_owned(a),
     };
     if let Some(admission) = admission {
         let finish = if result >= 0 {
@@ -394,121 +396,77 @@ fn mmap_object(a: [u64; 6], pieces: &[(u64, u64)]) -> i64 {
     }
     base
 }
-fn mmap_pinned(a: [u64; 6], held: &super::fdtab::Pinned) -> i64 {
-    use std::os::fd::AsRawFd;
-    if let Some(super::fdtab::Kind::Regular(description)) = held.kind() {
-        if !matches!(description.flags & 3, 0 | 2) {
-            return -(errno::EACCES as i64);
-        }
-        let proof = match description.store.lookup(description.identity) {
-            Ok(proof) => proof,
-            Err(_) => return -(errno::EIO as i64),
-        };
-        if let Some(proof) = proof {
-            use std::os::fd::FromRawFd;
-            let source = match aim_storage::private_fd::PrivateFd::allocate(|| {
-                let fd =
-                    unsafe { libc::fcntl(held.descriptor().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-            }) {
-                Ok(data) => std::sync::Arc::new(super::verity_pager::Source {
-                    data,
-                    proof: Some(std::sync::Arc::new(proof)),
-                    description: Some(description.clone()),
-                    cache: match super::verity_pager::MappingCache::runtime() {
-                        Ok(cache) => cache,
-                        Err(error) => {
-                            return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-                                as i64);
-                        }
-                    },
-                    extent: None,
-                    derivative: None,
-                }),
-                Err(error) => {
-                    return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-                }
-            };
-            let shared = matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
-            if shared && a[2] & PROT_WRITE != 0 {
-                return -(errno::EACCES as i64);
-            }
-            let result = mmap_owned([
-                a[0],
-                a[1],
-                0,
-                (a[3] & !MAP_TYPE) | MAP_PRIVATE | MAP_ANONYMOUS,
-                u64::MAX,
-                0,
-            ]);
-            if result < 0 {
-                return result;
-            }
-            let base = result as u64;
-            let length = page_up(a[1]);
-            match super::verity_pager::register(base, length, a[5], host_prot(a[2]), shared, source)
-            {
-                Ok(mapping) => {
-                    super::verity_pager::retain(mapping);
-                    return result;
-                }
-                Err(error) => {
-                    window::unmap(base, length);
-                    return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-                }
-            }
-        }
+fn mmap_regular(
+    a: [u64; 6],
+    held: super::fdtab::Pinned,
+    description: std::sync::Arc<super::regular_file::Description>,
+) -> i64 {
+    if !matches!(description.flags & 3, 0 | 2) {
+        return -(errno::EACCES as i64);
     }
-    let result = mmap_owned(a);
-    if result >= 0
-        && let Some(super::fdtab::Kind::Regular(description)) = held.kind()
-    {
-        use std::os::fd::FromRawFd;
-        let data = match aim_storage::private_fd::PrivateFd::allocate(|| {
-            let fd =
-                unsafe { libc::fcntl(held.descriptor().as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-        }) {
-            Ok(data) => data,
-            Err(error) => {
-                return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-            }
-        };
-        let cache = match super::verity_pager::MappingCache::runtime() {
-            Ok(cache) => cache,
-            Err(error) => {
-                crate::diag!(
-                    "[mmap-owner] stage=mapping-cache native_fd={} error={error}",
-                    held.descriptor().as_raw_fd()
-                );
-                return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
-            }
-        };
-        let source = std::sync::Arc::new(super::verity_pager::Source {
-            data,
-            proof: None,
-            description: Some(description.clone()),
-            cache,
-            extent: None,
-            derivative: None,
-        });
-        if let Err(error) = super::verity_pager::track_existing(
-            result as u64,
-            page_up(a[1]),
-            a[5],
-            host_prot(a[2]),
-            matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE),
-            source,
-        ) {
-            window::unmap(result as u64, page_up(a[1]));
+    let proof = match description.store.lookup(description.identity) {
+        Ok(proof) => proof,
+        Err(_) => return -(errno::EIO as i64),
+    };
+    let shared = matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE);
+    if proof.is_some() && shared && a[2] & PROT_WRITE != 0 {
+        return -(errno::EACCES as i64);
+    }
+    let cache = match super::verity_pager::MappingCache::runtime() {
+        Ok(cache) => cache,
+        Err(error) => {
+            crate::diag!(
+                "[mmap-owner] stage=mapping-cache native_fd={} error={error}",
+                a[4]
+            );
             return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
         }
+    };
+    let data = match held.into_mapping_file() {
+        Ok(data) => data,
+        Err(error) => {
+            return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
+        }
+    };
+    let verified = proof.is_some();
+    let source = std::sync::Arc::new(super::verity_pager::Source {
+        data,
+        proof: proof.map(std::sync::Arc::new),
+        description: Some(description),
+        cache,
+        extent: None,
+        derivative: None,
+    });
+    // A verified mapping starts inaccessible until its first fault.
+    let result = if verified {
+        mmap_owned([
+            a[0],
+            a[1],
+            0,
+            (a[3] & !MAP_TYPE) | MAP_PRIVATE | MAP_ANONYMOUS,
+            u64::MAX,
+            0,
+        ])
+    } else {
+        use std::os::fd::AsRawFd;
+        let mut args = a;
+        args[4] = source.data.as_raw_fd() as u64;
+        mmap_owned(args)
+    };
+    if result < 0 {
+        return result;
+    }
+    let base = result as u64;
+    let length = page_up(a[1]);
+    let tracked = if verified {
+        super::verity_pager::register(base, length, a[5], host_prot(a[2]), shared, source)
+            .map(super::verity_pager::retain)
+    } else {
+        super::verity_pager::track_existing(base, length, a[5], host_prot(a[2]), shared, source)
+    };
+    if let Err(error) = tracked {
+        window::unmap(base, length);
+        return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
     }
     result
 }
@@ -785,10 +743,17 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
             }
         }
     }
-    copies::forget(base, base + len);
     super::fuse_cache::forget(base, len);
-    if noted && let Some(st) = &file {
-        note_file_copy(base, len, fd, off, st);
+    if noted
+        && let Some(st) = &file
+        && let Some(host) = xrt::fd_path(fd)
+    {
+        let key = crate::cache::FileStat::from_libc(st);
+        let guest = super::procfs::fd_guest_path_known(fd, Some((&key, &host))).unwrap_or_default();
+        // note_file also removes the previous mapping over this range.
+        copies::note_file(base, len, host, guest, off, (key.dev, key.ino));
+    } else {
+        copies::forget(base, base + len);
     }
     base as i64
 }
@@ -816,16 +781,6 @@ pub fn exec_reset() -> Result<(), crate::errno::Errno> {
     copies::forget(arena::LO, arena::HI);
     DEFERRED_UNMAPS.with(|d| d.borrow_mut().clear());
     Ok(())
-}
-
-/// Record that `[base, base+len)` maps (or holds a copy of) `fd` from
-/// `off`.
-fn note_file_copy(base: u64, len: u64, fd: i32, off: u64, st: &libc::stat) {
-    let Some(host) = xrt::fd_path(fd) else { return };
-    let key = crate::cache::FileStat::from_libc(st);
-    let guest = super::procfs::fd_guest_path_known(fd, Some((&key, &host))).unwrap_or_default();
-    let id = (key.dev, key.ino);
-    copies::note_file(base, len, &host, &guest, off, id);
 }
 
 thread_local! {
@@ -1409,6 +1364,24 @@ pub(super) fn allocate(len: u64) -> Result<u64, i64> {
 /// Replace populated private, non-executable pieces with fresh memory of
 /// the same protection. Shared mappings keep their contents, as on Linux.
 fn discard_private(addr: u64, len: u64) -> i64 {
+    // During a run of empty discards, try the cheaper pathless query first.
+    // This hint selects the query only. Never reuse a previous VM description.
+    thread_local! {
+        static TRY_EMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    // Let Darwin validate the zero request before restoring any copied bytes.
+    if TRY_EMPTY.get() && len != 0
+        && let Some(info) = vmmap::info_at(addr)
+        && info.start <= addr && addr + len <= info.end
+        && info.tag != super::window::TAG
+        && info.empty && !info.shared
+        && info.prot as i32 & (libc::PROT_WRITE | libc::PROT_EXEC) == libc::PROT_WRITE
+        // SAFETY: the entry covers the aligned range.
+        && unsafe { libc::madvise(addr as *mut _, len as usize, libc::MADV_ZERO) } == 0
+    {
+        return refill_copy(addr, len, info.prot as i32).map_or_else(|e| e, |_| 0);
+    }
+    TRY_EMPTY.set(false);
     for r in vmmap::regions(addr, addr + len) {
         let prot = r.prot as i32 & (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
         if r.shared || prot & libc::PROT_EXEC != 0 || prot == 0 {
@@ -1426,7 +1399,7 @@ fn discard_private(addr: u64, len: u64) -> i64 {
                     continue;
                 }
                 // A fork child's copy reports offset 0 (`copies`).
-                let offset = copies::find(lo).map_or(r.offset, |(_, off)| off);
+                let offset = copies::offset(lo).unwrap_or(r.offset);
                 let m = host_mmap(
                     lo,
                     n,
@@ -1450,6 +1423,7 @@ fn discard_private(addr: u64, len: u64) -> i64 {
                 // SAFETY: the mapped, page-aligned portion of the guest range.
                 && unsafe { libc::madvise(lo as *mut _, n as usize, libc::MADV_ZERO) } == 0 =>
             {
+                TRY_EMPTY.set(true);
                 Ok(lo)
             }
             None => host_mmap(
@@ -1589,9 +1563,9 @@ fn extend_at(addr: u64, len: u64, like: u64, replace: bool) -> Result<(), i64> {
     // mapped private, from a cache file ([`mmap`]).
     let copy = copies::find(like);
     let file = match (&copy, &r.file) {
-        (Some((c, off)), _) => Some((c.host.clone(), off + PAGE, false)),
+        (Some((c, off)), _) => Some((&c.host, off + PAGE, false)),
         (None, Some((host, _))) if prot & PROT_EXEC == 0 => {
-            Some((host.clone(), r.offset + (like - r.start) + PAGE, r.shared))
+            Some((host, r.offset + (like - r.start) + PAGE, r.shared))
         }
         _ => None,
     };
@@ -1600,13 +1574,13 @@ fn extend_at(addr: u64, len: u64, like: u64, replace: bool) -> Result<(), i64> {
         unsafe { mach_vm_protect(task(), addr, len, 0, prot as i32) };
         return Ok(());
     };
-    let mapped = map_file_at(addr, len, prot, &host, off, shared);
+    let mapped = map_file_at(addr, len, prot, host, off, shared);
     if let Err(e) = mapped {
         window::unmap(addr, len);
         return Err(e);
     }
     if let Some((c, _)) = copy {
-        copies::note_file(addr, len, &c.host, &c.guest, off, (c.dev, c.ino));
+        copies::note_file(addr, len, c.host, c.guest, off, (c.dev, c.ino));
     }
     Ok(())
 }
@@ -2106,9 +2080,9 @@ unsafe extern "C" {
 /// its state also takes, and an exception return before it runs again;
 /// the fence puts the caller's accesses before that read, as Linux's
 /// smp_mb before it looks at the run queues.
-fn barrier_all_threads() {
+fn barrier_all_threads(sync_core: bool) {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    super::thread::each_running_other(|t| {
+    super::thread::each_running_other(sync_core, |t| {
         let (mut sp, mut n, mut regs) = (0u64, 128usize, [0u64; 128]);
         // SAFETY: a live thread of this task; results into locals.
         unsafe { thread_get_register_pointer_values(t, &mut sp, &mut n, regs.as_mut_ptr()) };
@@ -2130,7 +2104,7 @@ pub fn membarrier(a: [u64; 6]) -> i64 {
         MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED
         | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => 0,
         MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
-            barrier_all_threads();
+            barrier_all_threads(cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE);
             0
         }
         _ => -(EINVAL as i64),
@@ -2511,15 +2485,22 @@ mod tests {
             0,
         )
         .unwrap();
-        // SAFETY: this isolated test owns all five writable pages.
-        unsafe { std::ptr::write_bytes(base as *mut u8, 9, 5 * page) };
+        // Prime the empty-range hint before recording copied file contents.
+        assert_eq!(madvise([base, 5 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
         copies::note(base, 2 * PAGE, &path, "/data/pages", 0);
         copies::note(base + 3 * PAGE, 2 * PAGE, &path, "/data/pages", 0);
-        assert_eq!(madvise([base + PAGE, 3 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
-        // SAFETY: discard leaves the entire mapping readable.
-        let pages = unsafe { std::slice::from_raw_parts(base as *const u8, 5 * page) };
-        for (bytes, expected) in pages.chunks_exact(page).zip([9, 2, 0, 1, 9]) {
-            assert!(bytes.iter().all(|&b| b == expected));
+        // Exercise both the untouched mapping and the populated replacement.
+        for outer in [0, 9] {
+            if outer != 0 {
+                // SAFETY: this isolated test owns all five writable pages.
+                unsafe { std::ptr::write_bytes(base as *mut u8, outer, 5 * page) };
+            }
+            assert_eq!(madvise([base + PAGE, 3 * PAGE, MADV_DONTNEED, 0, 0, 0]), 0);
+            // SAFETY: discard leaves the entire mapping readable.
+            let pages = unsafe { std::slice::from_raw_parts(base as *const u8, 5 * page) };
+            for (bytes, expected) in pages.chunks_exact(page).zip([outer, 2, 0, 1, outer]) {
+                assert!(bytes.iter().all(|&b| b == expected));
+            }
         }
         copies::forget(base, base + 5 * PAGE);
         // SAFETY: release the test mapping, including the replaced pages.

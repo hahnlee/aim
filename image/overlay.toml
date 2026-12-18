@@ -52,7 +52,12 @@ schema = 1
 [[replace]]
 path = "/system/etc/init/hw/init.rc"
 source = "target/aim/init-rc/init.rc"
-reason = "overlap mainline flag initialization and SDK extension derivation with user 0 storage and BPF loading with ART setup after DE readiness, joining each before its consumers (ADR 0012, #529, #3231, #3215)"
+reason = "call IVold from native init for checkpoint and early boot commands and overlap system flag setup with DATA mirror binds, mainline flag initialization and SDK extension derivation with media setup, user 0 storage and classpath generation, ART property setup with classpath generation, and BPF loading with flag and storage setup after APEX configuration, joining each before its consumers (ADR 0012, #529, #3231, #3215)"
+
+[[replace]]
+path = "/system/etc/init/otapreopt.rc"
+source = "image/system/etc/init/otapreopt.rc"
+reason = "run the A/B artifact mover only with a boot slot suffix and keep unconditional dalvik-cache relabeling (ADR 0012)"
 
 [[add]]
 path = "/vendor/etc/init/hw/init.aim.rc"
@@ -840,7 +845,7 @@ reason = "bionic queries canonical image paths and the possible and online CPU c
 [[replace]]
 path = "/apex/com.android.art/lib64/libart.so"
 source = "target/aim/art/stripped/lib64/libart.so"
-reason = "the ART exception: heap references are offsets in a window above 4 GiB, since macOS maps nothing below"
+reason = "the ART exception: heap references are offsets in a window above 4 GiB, since macOS maps nothing below. Return adjacent free GC regions to the kernel in one call (ADR 0012)"
 
 [[replace]]
 path = "/apex/com.android.art/lib64/libartbase.so"
@@ -886,8 +891,8 @@ reason = "the ART exception: compiles for the replaced libart's reference encodi
 # rebuilt dex2oat64 on the syscall layer. The original's code and image data
 # hold absolute 32-bit references and the original runtime's Thread layout,
 # so none of its files works with the ART exception. Same boot class path,
-# profiles, compiler filters and base address as the original; the
-# arm64/*.vdex symlinks stay and resolve to the replaced vdex files.
+# profiles and base address. The primary uses speed for wider AOT coverage.
+# Extensions retain verify. The arm64/*.vdex links resolve to the new files.
 
 [[replace]]
 path = "/system/framework/arm64/boot-apache-xml.art"
@@ -1142,8 +1147,8 @@ reason = "lmkd kills by PSI and memcg pressure, which Darwin does not report; th
 # The image's oat files with compiled code (speed and speed-profile: the
 # system_server class path, org.apache.http.legacy and a few apps), compiled
 # again by the `oat` node of `cargo aim` for the ART exception's runtime and
-# regenerated boot image, as each original's header records (filter, class
-# loader context, profile, app image). ART rejects the originals' code.
+# regenerated boot image. Keep the original profiles and class loader
+# contexts. Compile services.jar with speed and retain other filters.
 
 [[include]]
 source = "target/aim/oat/overlay.toml"

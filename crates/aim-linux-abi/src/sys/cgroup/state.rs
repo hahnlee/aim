@@ -2,12 +2,16 @@
 //! controller parent serializes policy changes across hierarchies.
 use super::*;
 use std::fs::File as HostFile;
-use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) fn lock_file(path: &Path, operation: i32) -> Result<HostFile, Errno> {
-    let file = crate::errno::retry_io(|| HostFile::open(path)).map_err(io_error)?;
-    crate::errno::retry_host(|| unsafe { libc::flock(file.as_raw_fd(), operation) })?;
-    Ok(file)
+    let flag = match operation {
+        libc::LOCK_SH => libc::O_SHLOCK,
+        libc::LOCK_EX => libc::O_EXLOCK,
+        _ => return Err(EINVAL),
+    };
+    crate::errno::retry_io(|| HostFile::options().read(true).custom_flags(flag).open(path))
+        .map_err(io_error)
 }
 
 pub(super) fn policy_lock(root: &Path, operation: i32) -> Result<HostFile, Errno> {
@@ -35,59 +39,97 @@ pub(super) fn read(root: &Path) -> Result<Membership, Errno> {
     Ok(Membership::parse(&text(&file)?))
 }
 
-/// No pruning, guest-wide enumeration or host policy update: only this new
-/// task's membership changes. Policy is derived at thread start under the
-/// same shared policy lock; a migration must wait until inheritance is saved.
-pub(super) fn inherit(
-    roots: &[(Option<Controller>, PathBuf)],
-    creator: i32,
-    tid: i32,
-) -> Result<(), Errno> {
-    let Some((_, first)) = roots.first() else {
+/// The thread has left the task table but still owns its TID. No live
+/// task changes groups, so there is no host policy to recompute.
+pub(super) fn remove_thread(root: &Path, tid: i32) -> Result<(), Errno> {
+    let snapshot = crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
+    if !Membership::has_thread(&snapshot, tid) {
         return Ok(());
-    };
-    let start = own_start().ok_or(ESRCH)?;
-    // hierarchies() puts the shared policy lock's v1 root first, or
-    // the sole v2 root when no v1 controller is mounted.
-    let _policy = lock_policy_at(first, libc::LOCK_SH)?;
-    for (_, root) in roots {
-        inherit_one(root, creator, tid, start)?;
+    }
+    let _own = super::super::fork::spawn::own_fds();
+    let _policy = policy_lock(root, libc::LOCK_SH)?;
+    let file = lock_file(root, libc::LOCK_EX)?;
+    // A migration or another birth may have replaced the snapshot.
+    let mut members = Membership::parse(&text(&file)?);
+    let before = members.threads.len();
+    members.threads.retain(|(id, ..)| *id != tid);
+    if members.threads.len() != before {
+        replace(&file, members.text().as_bytes())?;
     }
     Ok(())
 }
 
-fn listed_group(base: &HostFile, creator: i32, start: Start) -> Result<Option<String>, Errno> {
-    Ok(Membership::thread_group(&text(base)?, creator, start).map(str::to_owned))
+/// No pruning, guest-wide enumeration or host policy update: only this new
+/// task's membership changes. Hold the shared policy lock until both the
+/// membership and its derived scheduling attributes have been inherited.
+pub(super) fn inherit(
+    roots: &[(Option<Controller>, PathBuf)],
+    creator: i32,
+    tid: i32,
+) -> Result<Option<HostFile>, Errno> {
+    let Some((_, first)) = roots.first() else {
+        return Ok(None);
+    };
+    let start = own_start().ok_or(ESRCH)?;
+    // hierarchies() puts the shared policy lock's v1 root first, or
+    // the sole v2 root when no v1 controller is mounted.
+    let policy = lock_policy_at(first, libc::LOCK_SH)?;
+    // A creator often publishes an override in the same hierarchy for
+    // every child. Predict only the lock, never the membership: even after
+    // migration or a mount change we read the current generation.
+    thread_local! {
+        static LAST_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    let previous = LAST_WRITE.get();
+    let mut written = None;
+    for (index, (_, root)) in roots.iter().enumerate() {
+        if inherit_one(root, creator, tid, start, previous == Some(index))? {
+            written = Some(index);
+        }
+    }
+    LAST_WRITE.set(written);
+    Ok(Some(policy))
 }
 
-fn inherit_one(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
-    let base = lock_file(root, libc::LOCK_SH)?;
-    if listed_group(&base, creator, start)?.is_none() {
-        return Ok(());
-    }
-    // flock conversion can drop the shared lock. Re-read after the upgrade
-    // so another birth cannot be overwritten by a stale snapshot.
-    crate::errno::retry_host(|| unsafe { libc::flock(base.as_raw_fd(), libc::LOCK_EX) })?;
-    let mut before = text(&base)?;
-    let Some(group) = Membership::thread_group(&before, creator, start) else {
-        return Ok(());
+fn inherit_one(
+    root: &Path,
+    creator: i32,
+    tid: i32,
+    start: Start,
+    likely_write: bool,
+) -> Result<bool, Errno> {
+    // A stale prediction must not make an implicit birth require an extra fd.
+    let base = match likely_write.then(|| lock_file(root, libc::LOCK_EX)) {
+        Some(Ok(file)) => file,
+        _ => {
+            // The policy lock excludes migrations. Other births cannot
+            // change this creator's group.
+            let snapshot =
+                crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
+            if !Membership::needs_inheritance(&snapshot, creator, start, tid) {
+                return Ok(false);
+            }
+            lock_file(root, libc::LOCK_EX)?
+        }
     };
-    let mut child = Membership::default();
-    child.threads.push((tid, start, group.to_owned()));
-    if before.lines().any(|line| {
-        line.strip_prefix("T\t")
-            .and_then(|s| s.split_once('\t'))
-            .and_then(|(id, _)| id.parse::<i32>().ok())
-            == Some(tid)
-    }) {
-        // A recycled TID may still have an entry from an earlier incarnation.
+    let mut before = text(&base)?;
+    let group = Membership::thread_group(&before, creator, start);
+    let explicit = group.is_some();
+    if Membership::has_thread(&before, tid) {
+        // Even an implicit process group must replace a stale TID override.
         let mut m = Membership::parse(&before);
         m.threads.retain(|(id, ..)| *id != tid);
-        m.threads.extend(child.threads);
-        return replace(&base, m.text().as_bytes());
+        if let Some(group) = group {
+            m.threads.push((tid, start, group.to_owned()));
+        }
+        replace(&base, m.text().as_bytes())?;
+    } else if let Some(group) = group {
+        let mut child = Membership::default();
+        child.threads.push((tid, start, group.to_owned()));
+        before.push_str(&child.text());
+        replace(&base, before.as_bytes())?;
     }
-    before.push_str(&child.text());
-    replace(&base, before.as_bytes())
+    Ok(explicit)
 }
 
 #[cfg(test)]
@@ -129,20 +171,23 @@ mod tests {
         for group in ["/a", "/a", "/b", "/longer", "/"] {
             replace(&file, entry(10, group).text().as_bytes()).unwrap();
             assert_eq!(
-                listed_group(&file, 10, start).unwrap().as_deref(),
+                Membership::thread_group(&cgroup_v1::membership_at(&root.0).unwrap(), 10, start),
                 Some(group)
             );
             assert_eq!(
-                listed_group(&file, 10, start).unwrap().as_deref(),
+                Membership::thread_group(&text(&file).unwrap(), 10, start),
                 Some(group)
             );
         }
         assert_eq!(
-            listed_group(&file, 10, (start.0 + 1, start.1)).unwrap(),
+            Membership::thread_group(&text(&file).unwrap(), 10, (start.0 + 1, start.1)),
             None
         );
         replace(&file, b"").unwrap();
-        assert_eq!(listed_group(&file, 10, start).unwrap(), None);
+        assert_eq!(
+            Membership::thread_group(&text(&file).unwrap(), 10, start),
+            None
+        );
     }
     #[test]
     fn birth_inherits_distinct_groups_across_hierarchies() {
@@ -185,6 +230,27 @@ mod tests {
         r.inherit(10, 50);
         assert_eq!(group(&read(&r.0).unwrap(), 50), "/");
     }
+    #[test]
+    fn exits_preserve_other_threads_and_process_membership() {
+        let r = Root::new("exits");
+        let mut m = entry(10, "/creator");
+        m.processes
+            .push((10, own_start().unwrap(), "/process".into()));
+        m.threads.push((20, (1, 1), "/old".into()));
+        m.threads.push((20, own_start().unwrap(), "/new".into()));
+        replace(&r.base(), m.text().as_bytes()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| remove_thread(&r.0, 20).unwrap());
+            scope.spawn(|| r.inherit(10, 30));
+        });
+        remove_thread(&r.0, 20).unwrap();
+        let after = read(&r.0).unwrap();
+        assert_eq!(after.processes, m.processes);
+        assert_eq!(after.threads.len(), 2);
+        assert_eq!(group(&after, 10), "/creator");
+        assert_eq!(group(&after, 30), "/creator");
+    }
+
     #[test]
     fn concurrent_births_and_reads_do_not_lose_records() {
         let r = Root::new("parallel");
@@ -248,6 +314,31 @@ mod tests {
         assert_eq!(m.threads.len(), 2);
         assert_eq!(group(&m, 20), "/a");
         assert_eq!(m.threads[1].1, own_start().unwrap());
+    }
+
+    #[test]
+    fn implicit_membership_clears_a_recycled_tid() {
+        let r = Root::new("implicit-reuse");
+        let mut m = entry(30, "/other");
+        m.processes.push((me(), own_start().unwrap(), "/a".into()));
+        let mut stale = m.clone();
+        stale.threads.push((20, (1, 1), "/old".into()));
+        replace(&r.base(), stale.text().as_bytes()).unwrap();
+        r.inherit(me(), 20);
+        assert_eq!(read(&r.0).unwrap(), m);
+    }
+
+    #[test]
+    fn repeated_births_follow_the_current_override() {
+        let r = Root::new("override-change");
+        replace(&r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.inherit(10, 20);
+        replace(&r.base(), entry(10, "/b").text().as_bytes()).unwrap();
+        r.inherit(10, 21);
+        assert_eq!(group(&read(&r.0).unwrap(), 21), "/b");
+        replace(&r.base(), entry(22, "/old").text().as_bytes()).unwrap();
+        r.inherit(10, 22);
+        assert_eq!(read(&r.0).unwrap(), Membership::default());
     }
 
     #[test]
