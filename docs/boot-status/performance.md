@@ -168,6 +168,15 @@ Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
 125 ms, then 253 vs 248 ms in the following 900 ms. Boot time showed
 no clear improvement. The median paired difference was +5 ms.
 
+## Guest descriptor enumeration
+
+A sticky bit for each 256-slot chunk avoids scanning all 65,536 slots
+for each listing. A private descriptor is never listed. In 12 alternating
+pairs with a guest descriptor duplicated at or above 768, median thread
+CPU for 2,000 complete `/proc/self/fd` listings fell from 55.38 to
+22.12 ms. The same processes took 66.07 and 66.16 ms for 30,000
+dup/close pairs. Each guest ran four batches.
+
 ## Record locks
 
 The client reuses the fstat result for both file size and inode identity.

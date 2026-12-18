@@ -94,6 +94,9 @@ restart. These exclude exited processes. All builds used the same GPU daemon.
 POSIX lock holders handle [nonblocking requests](boot-status/performance.md#record-locks)
 on their receive thread. Conflicting blocking locks retain cancellable workers.
 
+Guest FD enumeration scans only 256-slot chunks touched by publication.
+A slot’s current role still controls visibility across close, reuse and fork.
+
 Process record lookups use the PID index. Guest [memory reports](boot-status/files.md#memory-reports)
 exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
