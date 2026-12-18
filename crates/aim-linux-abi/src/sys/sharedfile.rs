@@ -91,7 +91,7 @@ pub(super) fn map_entry(
     } else {
         super::mem::allocate(len)?
     };
-    // SAFETY: mapping a read-only memory entry over guest range we own.
+    // SAFETY: mapping a shared memory entry over guest range we own.
     let kr = unsafe {
         mach_vm_map(
             task(),
@@ -103,7 +103,7 @@ pub(super) fn map_entry(
             off,
             0,
             prot,
-            VM_PROT_READ,
+            VM_PROT_READ | (prot & libc::PROT_WRITE),
             VM_INHERIT_SHARE,
         )
     };

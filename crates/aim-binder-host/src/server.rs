@@ -121,9 +121,9 @@ fn create_path_fileport(
 
 /// The service thread owns these rights. Eviction leaves existing guest
 /// mappings alive. A fileport proves access on every lookup, even a hit.
-fn memfd_reader(
+fn memfd_entry(
     req: &Received,
-    readers: &mut std::collections::VecDeque<([u8; 36], u64, crate::regular_scm::FilePort)>,
+    entries: &mut std::collections::VecDeque<([u8; 36], u64, bool, crate::regular_scm::FilePort)>,
 ) -> Result<ControlReply, Errno> {
     use std::os::fd::{FromRawFd, OwnedFd};
     if req.ports.len() != 1 || !req.data.is_empty() {
@@ -134,6 +134,10 @@ fn memfd_reader(
     let _fd = unsafe { OwnedFd::from_raw_fd(raw) };
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
     if flags < 0 || flags & libc::O_ACCMODE == libc::O_WRONLY {
+        return Err(errno::EBADF);
+    }
+    let writable = req.id == wire::MEMFD_WRITER;
+    if writable && flags & libc::O_ACCMODE != libc::O_RDWR {
         return Err(errno::EBADF);
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -147,9 +151,20 @@ fn memfd_reader(
     }
     let identity = crate::regular_file::identity_from_stat(&st).map_err(|_| errno::EINVAL)?;
     let len = st.st_size as u64;
-    let port = if let Some((_, _, right)) = readers
+    // A later WRITE or FUTURE_WRITE seal must revoke new grants even
+    // when an earlier caller populated the writable cache.
+    if writable {
+        for attr in [c"dev.aim.memfd.seal.8", c"dev.aim.memfd.seal.10"] {
+            if unsafe { libc::fgetxattr(raw, attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR)
+            {
+                return Err(errno::EPERM);
+            }
+        }
+    }
+    let port = if let Some((_, _, _, right)) = entries
         .iter()
-        .find(|(id, size, _)| *id == identity && *size == len)
+        .find(|(id, size, write, _)| *id == identity && *size == len && *write == writable)
     {
         right.as_port()
     } else {
@@ -161,11 +176,12 @@ fn memfd_reader(
         }
         // Share the vnode pages directly, including changes made through
         // writable mappings that predate F_SEAL_FUTURE_WRITE.
+        let prot = libc::PROT_READ | if writable { libc::PROT_WRITE } else { 0 };
         let base = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 len as usize,
-                libc::PROT_READ,
+                prot,
                 libc::MAP_SHARED,
                 raw,
                 0,
@@ -174,13 +190,18 @@ fn memfd_reader(
         if base == libc::MAP_FAILED {
             return Err(errno::ENOMEM);
         }
-        let entry = mach::share_read_only(base as u64, len);
+        let entry = mach::share_pages(base as u64, len, prot);
         mach::unmap(base as u64, len);
         let port = entry.map_err(|_| errno::ENOMEM)?;
-        if readers.len() == 64 {
-            readers.pop_front();
+        if entries.len() == 64 {
+            entries.pop_front();
         }
-        readers.push_back((identity, len, crate::regular_scm::FilePort::new(port)));
+        entries.push_back((
+            identity,
+            len,
+            writable,
+            crate::regular_scm::FilePort::new(port),
+        ));
         port
     };
     Ok((vec![(port, mach::COPY_SEND)], len.to_le_bytes().to_vec()))
@@ -639,7 +660,7 @@ impl Server {
 
     fn control_loop(self: Arc<Self>) {
         let mut buf = Buffer::default();
-        let mut readers = std::collections::VecDeque::new();
+        let mut entries = std::collections::VecDeque::new();
         let mut drain: Option<(Port, Msg)> = None;
         loop {
             let reply = drain.take();
@@ -707,8 +728,10 @@ impl Server {
                 }
             } else if req.local == self.service && req.id == wire::INHERIT {
                 self.inherit(&req)
-            } else if req.local == self.service && req.id == wire::MEMFD_READER {
-                memfd_reader(&req, &mut readers)
+            } else if req.local == self.service
+                && matches!(req.id, wire::MEMFD_READER | wire::MEMFD_WRITER)
+            {
+                memfd_entry(&req, &mut entries)
             } else if req.local == self.service && req.id == wire::FILES {
                 self.shared_files(&req)
             } else if req.local == self.service {

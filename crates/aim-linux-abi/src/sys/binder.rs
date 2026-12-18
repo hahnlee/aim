@@ -49,8 +49,17 @@ pub(super) fn create_path(
         .create_path(fd, flags, reference)
 }
 
-pub(super) fn memfd_reader(fd: i32, size: u64) -> Option<aim_binder_host::mach::Port> {
-    CLIENT.lock().unwrap().as_ref()?.memfd_reader(fd, size).ok()
+pub(super) fn memfd_entry(
+    fd: i32,
+    size: u64,
+    writable: bool,
+) -> Option<aim_binder_host::mach::Port> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()?
+        .memfd_entry(fd, size, writable)
+        .ok()
 }
 
 /// The files whose pages the daemon's process shares (`sharedfile`); none

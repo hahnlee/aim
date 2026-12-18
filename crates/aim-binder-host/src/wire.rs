@@ -27,6 +27,7 @@ pub const IOCTL: i32 = 0x6264_0008;
 const IOCTL_VERSION: u32 = 5;
 pub const REJECT_DELIVERY: i32 = 0x6264_000b;
 pub const INTERRUPT: i32 = 0x6264_0006;
+pub const MEMFD_WRITER: i32 = 0x6264_0016;
 pub const MEMFD_READER: i32 = 0x6264_0015;
 pub const FILES: i32 = 0x6264_0007;
 pub const FILE_CLASS: i32 = 0x6264_0009;

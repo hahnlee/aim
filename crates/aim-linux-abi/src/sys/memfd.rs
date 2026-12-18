@@ -1300,12 +1300,18 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
         {
             return Shared::File(Some((k, guard)));
         }
+        let writer = writable && prot == (libc::PROT_READ | libc::PROT_WRITE);
+        if writer && let Some(target) = alias_data(k, off, len) {
+            note_view(k, target, len, off);
+            return Shared::Done(target as i64);
+        }
         // A read-only entry must not take away VM_MAYWRITE.
-        if prot == libc::PROT_READ
-            && (!writable || seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
+        let reader = prot == libc::PROT_READ
+            && (!writable || seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0);
+        if (reader || writer)
             && st.st_size > 0
             && st.st_size as u64 % PAGE == 0
-            && let Some(entry) = super::binder::memfd_reader(fd, st.st_size as u64)
+            && let Some(entry) = super::binder::memfd_entry(fd, st.st_size as u64, writer)
         {
             let mapped = super::sharedfile::map_entry(entry, addr, len, prot, fixed, off);
             aim_binder_host::mach::release_send(entry);
@@ -1313,13 +1319,6 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
                 note_view(k, base, len, off);
                 return Shared::Done(base as i64);
             }
-        }
-        if writable
-            && prot == (libc::PROT_READ | libc::PROT_WRITE)
-            && let Some(target) = alias_data(k, off, len)
-        {
-            note_view(k, target, len, off);
-            return Shared::Done(target as i64);
         }
         return Shared::File(Some((k, guard)));
     }
@@ -1581,6 +1580,77 @@ mod tests {
         assert_eq!(super::super::mem::munmap(&ctx, [start, len, 0, 0, 0, 0]), 0);
     }
 
+    fn run_entry_client(fd: i32, test: &str, child: &str) {
+        let input = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--skip", child])
+            .stdin(input)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn fixed_writer_shares_pages_and_rechecks_seals() {
+        const TEST: &str = "sys::memfd::tests::fixed_writer_shares_pages_and_rechecks_seals";
+        const CHILD: &str = "memfd-writer-client";
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        if std::env::args().any(|a| a == CHILD) {
+            let name = format!("dev.aim.test.writer.{}", unsafe { libc::getppid() });
+            let client = aim_binder_host::client::Client::connect(&name).unwrap();
+            let entry = client.memfd_entry(0, PAGE, true).unwrap();
+            let at = super::super::sharedfile::map_entry(entry, 0, PAGE, rw, false, 0).unwrap();
+            aim_binder_host::mach::release_send(entry);
+            unsafe {
+                assert_eq!((at as *const u8).read(), 37);
+                (at as *mut u8).write(42);
+            }
+            aim_binder_host::mach::unmap(at, PAGE);
+            return;
+        }
+        if fdtab::isolated_kernel_test(TEST) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let name = format!("dev.aim.test.writer.{}", std::process::id());
+        let _server = aim_binder_host::server::Server::start(&name).unwrap();
+        super::super::binder::init(&name).unwrap();
+        let fd = create("writer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
+        assert_eq!(add_seals(fd, F_SEAL_GROW | F_SEAL_SHRINK), 0);
+        let Shared::Done(at) = map_shared(fd, super::super::arena::LO, PAGE, rw, false, 0) else {
+            panic!("missing Mach writer")
+        };
+        assert!(at > 0);
+        let ro = reopen(fd, libc::O_RDONLY).unwrap() as i32;
+        assert!(ro >= 0);
+        assert!(super::super::binder::memfd_entry(ro, PAGE, true).is_none());
+        close(ro);
+        unsafe {
+            (at as *mut u8).write(37);
+        }
+        run_entry_client(fd, TEST, CHILD);
+        assert_eq!(unsafe { (at as *const u8).read() }, 42);
+        assert_eq!(add_seals(fd, F_SEAL_WRITE), -(libc::EBUSY as i64));
+        assert_eq!(add_seals(fd, F_SEAL_FUTURE_WRITE), 0);
+        assert!(super::super::binder::memfd_entry(fd, PAGE, true).is_none());
+        // Existing writers survive FUTURE_WRITE and remain coherent with fd I/O.
+        unsafe {
+            (at as *mut u8).write(55);
+        }
+        let mut value = 0u8;
+        assert_eq!(unsafe { libc::pread(fd, (&raw mut value).cast(), 1, 0) }, 1);
+        assert_eq!(value, 55);
+        unmap(at as u64, PAGE);
+        assert_eq!(add_seals(fd, F_SEAL_WRITE), 0);
+        close(fd);
+    }
+
     #[test]
     fn fixed_reader_uses_shared_memory_entry() {
         const TEST: &str = "sys::memfd::tests::fixed_reader_uses_shared_memory_entry";
@@ -1588,7 +1658,7 @@ mod tests {
         if std::env::args().any(|a| a == CHILD) {
             let name = format!("dev.aim.test.memfd.{}", unsafe { libc::getppid() });
             let client = aim_binder_host::client::Client::connect(&name).unwrap();
-            let entry = client.memfd_reader(0, 2 * PAGE).unwrap();
+            let entry = client.memfd_entry(0, 2 * PAGE, false).unwrap();
             let at =
                 super::super::sharedfile::map_entry(entry, 0, PAGE, libc::PROT_READ, false, PAGE)
                     .unwrap();
@@ -1634,23 +1704,12 @@ mod tests {
         assert!(second > 0);
         let wo = reopen(fd, libc::O_WRONLY).unwrap() as i32;
         assert!(wo >= 0);
-        assert!(super::super::binder::memfd_reader(wo, 2 * PAGE).is_none());
+        assert!(super::super::binder::memfd_entry(wo, 2 * PAGE, false).is_none());
         unsafe {
             ((writer as u64 + PAGE) as *mut u8).write(37);
         }
         // A second task presents the reopened description to the same broker.
-        let input = unsafe { std::os::fd::BorrowedFd::borrow_raw(ro) }
-            .try_clone_to_owned()
-            .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--skip", CHILD])
-            .stdin(input)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
+        run_entry_client(ro, TEST, CHILD);
         close(wo);
         close(ro);
         close(fd);

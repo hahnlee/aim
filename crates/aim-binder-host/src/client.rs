@@ -522,11 +522,15 @@ impl Client {
         status(&result??)?.u32()
     }
 
-    /// Returns a read-only memory entry. The caller owns the send right.
-    pub fn memfd_reader(&self, fd: i32, size: u64) -> Result<mach::Port, Errno> {
+    /// Returns a shared memfd entry. The caller owns the send right.
+    pub fn memfd_entry(&self, fd: i32, size: u64, writable: bool) -> Result<mach::Port, Errno> {
         let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
         let msg = Msg {
-            id: wire::MEMFD_READER,
+            id: if writable {
+                wire::MEMFD_WRITER
+            } else {
+                wire::MEMFD_READER
+            },
             ports: vec![(file.as_port(), mach::COPY_SEND)],
             data: Vec::new(),
         };

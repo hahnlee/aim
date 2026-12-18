@@ -260,6 +260,10 @@ fn named_memory(len: u64, hint: u64, maximum: i32, inheritance: u32) -> Result<(
 /// A read-only memory entry of `[addr, addr+len)`, which this task maps
 /// shared: the same pages, for other tasks to map.
 pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
+    share_pages(addr, len, VM_PROT_READ)
+}
+
+pub(crate) fn share_pages(addr: u64, len: u64, prot: i32) -> Result<Port, Kern> {
     let (mut size, mut entry) = (len, NULL);
     // SAFETY: making an entry of our own mapping.
     check(unsafe {
@@ -267,7 +271,7 @@ pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
             task(),
             &mut size,
             addr,
-            MAP_MEM_VM_SHARE | VM_PROT_READ,
+            MAP_MEM_VM_SHARE | prot,
             &mut entry,
             NULL,
         )
