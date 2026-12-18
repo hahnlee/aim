@@ -351,12 +351,36 @@ fn kev(fd: i32, filter: i16, flags: u16) -> libc::kevent {
     }
 }
 
+const EVENT_WRITE: usize = 1 << (usize::BITS - 1);
+fn guest_event(mut k: libc::kevent) -> libc::kevent {
+    if k.filter == libc::EVFILT_WRITE && k.udata as usize & EVENT_WRITE != 0 {
+        k.ident = k.udata as usize & !EVENT_WRITE;
+        k.udata = std::ptr::null_mut();
+    }
+    k
+}
+
 /// Apply `changes` to `kq`; the first error other than a missing knote on
 /// delete, as a negative Linux errno.
 fn apply(kq: i32, changes: &[libc::kevent]) -> i64 {
     if changes.is_empty() {
         return 0;
     }
+    let mut translated = std::borrow::Cow::Borrowed(changes);
+    for (index, k) in changes.iter().enumerate() {
+        if k.filter == libc::EVFILT_WRITE
+            && k.udata.is_null()
+            && let Some(Kind::Event(e)) = fdtab::get(k.ident as i32)
+        {
+            let change = &mut translated.to_mut()[index];
+            change.ident = match e.write_alias(k.ident as i32) {
+                Ok(fd) => fd as usize,
+                Err(err) => return -(err as i64),
+            };
+            change.udata = (EVENT_WRITE | k.ident) as *mut _;
+        }
+    }
+    let changes = translated.as_ref();
     let mut out = changes.to_vec();
     let zero = libc::timespec {
         tv_sec: 0,
@@ -741,7 +765,10 @@ fn cleared_edges(include: impl Fn(i32) -> bool) -> Result<ClearedEdges, i32> {
             continue;
         }
         // SAFETY: a zero-time query of the current interest list.
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, 0) };
+        let n = super::poll::poll_events(&mut fds, 0, |_, fd| match fdtab::get(fd) {
+            Some(Kind::Event(e)) => Some(e.writer()),
+            _ => None,
+        });
         if n < 0 {
             return Err(errno::last());
         }
@@ -836,6 +863,7 @@ fn sweep(epfd: i32, count: usize, mut consume: impl FnMut((i32, i16)) -> bool) -
     unsafe { pending.set_len(n as usize) };
     let mut rearm = Vec::new();
     for k in pending {
+        let k = guest_event(k);
         let key = (k.ident as i32, k.filter);
         if k.udata.is_null() && consume(key) {
             continue;
@@ -1684,7 +1712,8 @@ fn ready(
     let mut retired = Vec::new();
     let mut interest = ep.interest.lock().unwrap();
     let mut reaps = ep.reaps.lock().unwrap();
-    for k in kevs {
+    for raw in kevs {
+        let k = &guest_event(*raw);
         if !k.udata.is_null() {
             continue;
         }

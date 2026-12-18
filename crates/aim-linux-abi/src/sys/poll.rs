@@ -489,6 +489,49 @@ impl Drop for WaitMask {
     }
 }
 
+pub(super) fn poll_events(
+    fds: &mut [libc::pollfd],
+    ms: i32,
+    writer: impl Fn(usize, i32) -> Option<i32>,
+) -> i32 {
+    let mut split = Vec::new();
+    let mut host = Vec::new();
+    for (i, p) in fds.iter().enumerate() {
+        let writes = p.events & (POLLOUT | POLLWRNORM);
+        if writes != 0
+            && let Some(fd) = writer(i, p.fd)
+        {
+            if host.is_empty() {
+                host.extend_from_slice(fds);
+            }
+            host[i].events &= !writes;
+            split.push(i);
+            host.push(libc::pollfd {
+                fd,
+                events: writes,
+                revents: 0,
+            });
+        }
+    }
+    if split.is_empty() {
+        return unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, ms) };
+    }
+    let n = unsafe { libc::poll(host.as_mut_ptr(), host.len() as u32, ms) };
+    if n <= 0 {
+        for p in fds {
+            p.revents = 0;
+        }
+        return n;
+    }
+    for (p, h) in fds.iter_mut().zip(&host) {
+        p.revents = h.revents;
+    }
+    for (i, w) in split.into_iter().zip(&host[fds.len()..]) {
+        fds[i].revents |= w.revents;
+    }
+    fds.iter().filter(|p| p.revents != 0).count() as i32
+}
+
 fn host_poll(
     fds: &mut [libc::pollfd],
     ms: i32,
@@ -530,13 +573,14 @@ fn host_poll(
             events.is_ok_and(|events| events & (descriptor.events | POLLERR | POLLHUP) != 0)
         })
     });
-    let n = unsafe {
-        libc::poll(
-            fds.as_mut_ptr(),
-            fds.len() as u32,
-            if fuse_ready || pending { 0 } else { ms },
-        )
-    };
+    let n = poll_events(
+        fds,
+        if fuse_ready || pending { 0 } else { ms },
+        |i, _| match pins.get(i).and_then(Option::as_ref).and_then(|p| p.kind()) {
+            Some(super::fdtab::Kind::Event(e)) => Some(e.writer()),
+            _ => None,
+        },
+    );
     let err = errno::last();
     for (i, fd, events) in controls {
         fds[i].fd = fd;

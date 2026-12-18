@@ -64,8 +64,8 @@ socket is; an eventfd is POLLIN|POLLOUT without POLLRDNORM/POLLWRNORM, with
 POLLOUT cleared only at a count of ULLONG_MAX - 1, and writes blocking (EAGAIN
 if non-blocking) where they would take the count past it (#2698), woken by any
 read without touching POLLOUT (#2712). The counter is an atomic 64-bit
-word in anonymous shared memory. Darwin kqueue watches socket readiness
-tokens. Overflowing writers wait on a shared read generation with
+word in anonymous shared memory. Darwin kqueue watches the two ends of an
+anonymous pipe. Each duplicated slot gets its own write filter on demand. Overflowing writers wait on a shared read generation with
 Darwin ulock, including across fork. An epoll, inotify or pidfd (each a
 kqueue) is POLLIN|POLLRDNORM, so a write event asked of one is not ready instead
 of POLLNVAL/EBADF, and epoll_ctl accepts EPOLLOUT on it; a pidfd adds POLLHUP

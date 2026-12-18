@@ -1344,6 +1344,9 @@ pub fn on_close(fd: i32) {
     }
     set_slow(fd, true);
     let previous = TABLE.write().remove(&fd);
+    if let Some(Kind::Event(e)) = &previous {
+        e.release_alias(fd);
+    }
     retire(previous);
 }
 

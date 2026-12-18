@@ -23,6 +23,28 @@ static int64_t now_ms(void) {
   return t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+static void eventfd_write_filters(void) {
+  int fd = eventfd(0, EFD_NONBLOCK), alias = dup(fd), ep = epoll_create1(0);
+  CHECK(fd >= 0 && alias >= 0 && ep >= 0);
+  CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);
+  struct epoll_event ev = {.events = EPOLLOUT, .data.fd = fd}, out[2];
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0);
+  ev.data.fd = alias;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, alias, &ev) == 0);
+  CHECK(epoll_wait(ep, out, 2, 0) == 2 && out[0].data.fd != out[1].data.fd);
+  CHECK(eventfd_write(fd, UINT64_MAX - 1) == 0);
+  CHECK(epoll_wait(ep, out, 2, 0) == 0);
+  struct pollfd p = {.fd = alias, .events = POLLIN | POLLOUT};
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+  close(fd);
+  eventfd_t v;
+  CHECK(eventfd_read(alias, &v) == 0 && v == UINT64_MAX - 1);
+  CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.fd == alias);
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLOUT);
+  close(alias);
+  close(ep);
+}
+
 static void eventfd_counter(void) {
   int fd = eventfd(3, EFD_NONBLOCK | EFD_CLOEXEC);
   CHECK(fd >= 0);
@@ -72,7 +94,7 @@ static void eventfd_blocking_wakeup(void) {
 }
 
 // A writer blocked for more than one unit must wake on a read in a
-// different process, even though the socket stays writable throughout.
+// different process, even though the counter stays writable throughout.
 static void eventfd_shared_overflow(void) {
   int fd = eventfd(10, 0), ready[2];
   CHECK(fd >= 0 && pipe(ready) == 0);
@@ -420,6 +442,7 @@ static void not_sockets(void) {
 }
 
 int main(void) {
+  RUN(eventfd_write_filters);
   RUN(eventfd_counter);
   RUN(eventfd_semaphore);
   RUN(eventfd_blocking_wakeup);

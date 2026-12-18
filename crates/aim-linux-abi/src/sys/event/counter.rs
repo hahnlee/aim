@@ -1,4 +1,4 @@
-//! The shared count is authoritative. The socketpair carries only readiness
+//! The shared count is authoritative. The anonymous pipe carries only readiness
 //! tokens for Darwin poll and kqueue, never a guest-supplied value.
 use super::*;
 use std::{
@@ -11,6 +11,7 @@ struct State {
     count: AtomicU64,
     reads: AtomicU32,
     observed: AtomicU32,
+    owner: AtomicI32,
     // A hint cleared by the next read, even if a waiting writer exits.
     waiters: AtomicU32,
 }
@@ -34,12 +35,16 @@ pub struct EventFd {
     pub(super) semaphore: bool,
     pub(super) shared: i32,
     address: usize,
+    aliases: Mutex<std::collections::HashMap<i32, i32>>,
 }
 impl Drop for EventFd {
     fn drop(&mut self) {
         // SAFETY: the last local reference owns this mapping and both hidden fds.
         unsafe {
             libc::munmap(self.address as *mut _, size_of::<State>());
+        }
+        for (_, alias) in self.aliases.get_mut().unwrap().drain() {
+            close_peer(&AtomicI32::new(alias));
         }
         close_peer(&self.peer);
         if let Err(e) = fdtab::close_fork_private(self.shared) {
@@ -85,6 +90,7 @@ impl EventFd {
             semaphore,
             shared,
             address: ptr as usize,
+            aliases: Mutex::default(),
         }))
     }
 
@@ -107,47 +113,88 @@ impl EventFd {
             && state.observed.swap(1, SeqCst) == 0
             && state.count.load(SeqCst) != 0
         {
-            self.readable(fd, true);
+            self.refresh(fd);
         }
     }
 
-    // A competing update can finish its socket operation first. Recheck the
-    // relevant boundary after each change so the last updater repairs it.
-    fn readable(&self, fd: i32, mut ready: bool) {
-        let peer = self.peer.load(Ordering::Relaxed);
-        loop {
-            if ready {
-                if !send_record(peer, 1) {
-                    // Renew the edge even when repeated writes filled the queue.
-                    recv_record(fd);
-                    send_record(peer, 1);
+    pub(in crate::sys) fn writer(&self) -> i32 {
+        self.peer.load(Ordering::Relaxed)
+    }
+
+    // Darwin keys knotes by descriptor. Duplicated guest slots need distinct
+    // write filters even when they share the counter and pipe.
+    pub(in crate::sys) fn write_alias(&self, fd: i32) -> Result<i32, i32> {
+        let mut aliases = self.aliases.lock().unwrap();
+        if let Some(&alias) = aliases.get(&fd) {
+            return Ok(alias);
+        }
+        let alias = unsafe { libc::fcntl(self.writer(), libc::F_DUPFD_CLOEXEC, 0) };
+        if alias < 0 {
+            return Err(errno::last());
+        }
+        let alias = fdtab::hide(alias);
+        aliases.insert(fd, alias);
+        Ok(alias)
+    }
+
+    pub(in crate::sys) fn release_alias(&self, fd: i32) {
+        let alias = self.aliases.lock().unwrap().remove(&fd);
+        if let Some(alias) = alias {
+            close_peer(&AtomicI32::new(alias));
+        }
+    }
+
+    // Only this critical section consumes pipe bytes, so FIONREAD bounds
+    // even a blocking read. A full pipe suppresses the write filter.
+    fn refresh(&self, fd: i32) {
+        let state = self.state();
+        let pid = unsafe { libc::getpid() };
+        while let Err(other) = state.owner.compare_exchange(0, pid, SeqCst, SeqCst) {
+            if other != pid && unsafe { libc::kill(other, 0) } < 0 && errno::last() == errno::ESRCH
+            {
+                let _ = state.owner.compare_exchange(other, 0, SeqCst, SeqCst);
+            }
+            std::thread::yield_now();
+        }
+        let count = state.count.load(SeqCst);
+        let full = count == u64::MAX - 1;
+        let mut bytes = [0u8; 4096];
+        let mut queued = 0i32;
+        while unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) } < 0 {
+            if errno::last() != errno::EINTR {
+                crate::diag!("eventfd pipe query: errno {}", errno::last());
+                state.owner.store(0, SeqCst);
+                return;
+            }
+        }
+        if !full && (count == 0 || queued > 256) {
+            let mut left = queued as usize - usize::from(count != 0);
+            while left > 0 {
+                let n = unsafe { libc::read(fd, bytes.as_mut_ptr().cast(), left.min(bytes.len())) };
+                if n > 0 {
+                    left -= n as usize;
+                } else if n == 0 || errno::last() != errno::EINTR {
+                    break;
                 }
-            } else {
-                // Do not chase tokens from a continuous stream of new writers.
-                while self.state().count.load(SeqCst) == 0 && recv_record(fd).is_some() {}
             }
-            let current = self.state().count.load(SeqCst) != 0;
-            if current == ready {
-                return;
-            }
-            ready = current;
         }
-    }
-
-    fn full(&self, fd: i32, mut full: bool) {
-        let peer = self.peer.load(Ordering::Relaxed);
-        loop {
-            if full {
-                while send_record(fd, 0) {}
-            } else {
-                while recv_record(peer).is_some() {}
+        if count != 0 {
+            let mut size = if full { bytes.len() } else { 1 };
+            loop {
+                let n = unsafe { libc::write(self.writer(), bytes.as_ptr().cast(), size) };
+                if n < 0 && errno::last() == errno::EINTR {
+                    continue;
+                }
+                if n < 0 && size > 1 && errno::last() == EAGAIN {
+                    size = 1;
+                    continue;
+                }
+                if n <= 0 || !full {
+                    break;
+                }
             }
-            let current = self.state().count.load(SeqCst) == u64::MAX - 1;
-            if current == full {
-                return;
-            }
-            full = current;
         }
+        state.owner.store(0, SeqCst);
     }
 
     pub(super) fn try_read(&self, fd: i32, buf: u64, len: usize) -> Option<i64> {
@@ -168,11 +215,8 @@ impl EventFd {
             })
             .ok()?;
         let value = if self.semaphore { 1 } else { old };
-        if old == value && state.observed.load(SeqCst) != 0 {
-            self.readable(fd, false);
-        }
-        if old == u64::MAX - 1 {
-            self.full(fd, false);
+        if old == value && state.observed.load(SeqCst) != 0 || old == u64::MAX - 1 {
+            self.refresh(fd);
         }
         state.reads.fetch_add(1, SeqCst);
         if state.waiters.swap(0, SeqCst) != 0 {
@@ -204,11 +248,8 @@ impl EventFd {
             if let Ok(old) = state.count.try_update(SeqCst, SeqCst, |n| {
                 n.checked_add(value).filter(|v| *v < u64::MAX)
             }) {
-                if old + value == u64::MAX - 1 {
-                    self.full(fd, true);
-                }
-                if state.observed.load(SeqCst) != 0 {
-                    self.readable(fd, true);
+                if old + value == u64::MAX - 1 || state.observed.load(SeqCst) != 0 {
+                    self.refresh(fd);
                 }
                 break;
             }

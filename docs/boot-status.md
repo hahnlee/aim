@@ -16,8 +16,8 @@ without a paired baseline.
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup
 membership and the memfd seal lock use per-runtime shared memory.
 Proc and sysfs snapshots, proc memory offsets, SELinux status and signal
-masks use shared objects. Eventfd defers socket read notifications until
-a blocking reader or readiness observer arrives. Inotify shares a mutation
+masks use shared objects. Eventfd uses a shared counter and an anonymous pipe for
+kqueue notifications. Read notifications start on first observation. Inotify shares a mutation
 ring across AIM processes and checks APFS generations.
 
 Executable memfds use fork-shared Mach objects. Fixed-size data mappings

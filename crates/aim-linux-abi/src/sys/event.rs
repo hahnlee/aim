@@ -1,11 +1,7 @@
 //! eventfd and timerfd.
 //!
-//! Both are the guest end of a Darwin datagram socketpair, so they poll,
-//! dup, fork and close like any fd, and kqueue sees them readable exactly
-//! when a read would not block.
-//!
 //! - **eventfd:** the count and read generation live in shared memory.
-//!   The socketpair provides kqueue readiness. Overflowing writers wait
+//!   An anonymous pipe provides kqueue readiness. Overflowing writers wait
 //!   on the read generation independently of POLLOUT.
 //! - **timerfd:** the timer kqueue's thread (`park`) sends a token record
 //!   when a timer expires; a read computes the expirations from the
@@ -110,10 +106,15 @@ pub fn eventfd2(a: [u64; 6]) -> i64 {
     if flags & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
         return -(EINVAL as i64);
     }
-    let (fd, peer) = match pair(flags) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
+    let mut ends = [-1; 2];
+    // SAFETY: pipe initializes both descriptors on success.
+    if unsafe { libc::pipe(ends.as_mut_ptr()) } < 0 {
+        return -(errno::last() as i64);
+    }
+    let [fd, writer] = ends;
+    fdtab::set_flags(fd, flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
+    fdtab::set_flags(writer, true, true);
+    let peer = fdtab::hide(writer);
     let counter = match EventFd::new(peer, flags & EFD_SEMAPHORE != 0, init) {
         Ok(counter) => counter,
         Err(e) => {
@@ -938,6 +939,17 @@ mod clock_set_tests {
 mod count_tests {
     use super::*;
 
+    #[test]
+    fn notification_uses_an_anonymous_pipe() {
+        let _view = crate::vfs::test_view();
+        let fd = eventfd2([0; 6]);
+        assert!(fd >= 0);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(fd as i32, &mut st) }, 0);
+        assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFIFO);
+        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    }
+
     fn write_count(fd: i64, v: u64) -> i64 {
         super::write(fd as i32, &v as *const u64 as u64, 8).unwrap()
     }
@@ -954,7 +966,10 @@ mod count_tests {
     /// see it.
     fn writable(fd: i64) -> bool {
         let mut entry = libc::pollfd {
-            fd: fd as i32,
+            fd: match super::fdtab::get(fd as i32) {
+                Some(super::Kind::Event(e)) => e.writer(),
+                _ => unreachable!(),
+            },
             events: libc::POLLOUT,
             revents: 0,
         };

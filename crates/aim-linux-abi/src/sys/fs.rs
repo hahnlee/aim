@@ -1472,6 +1472,9 @@ fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno>
     if !write && matches!(pin.kind(), Some(Kind::Dir(_))) {
         return Err(EISDIR as errno::Errno);
     }
+    if matches!(pin.kind(), Some(Kind::Event(_))) {
+        return Ok(());
+    }
     if let Some(Kind::ProcMem(open)) = pin.kind() {
         let mode = open.mode;
         if mode == 3 || write && mode == 0 || !write && mode == 1 {
@@ -3113,6 +3116,9 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
                     -(errno::last() as i64)
                 } else {
                     let mut flags = open_flags_from_host(r);
+                    if matches!(fdtab::get(fd), Some(Kind::Event(_))) {
+                        flags = (flags & !O_ACCMODE) | 2;
+                    }
                     if let Some(Kind::Regular(description)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | (description.flags & O_ACCMODE);
                     }
