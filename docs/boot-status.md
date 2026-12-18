@@ -9,8 +9,13 @@ and completion markers.
 
 ## Latest check · 2026-12-18
 
-[App data setup](boot-status/files.md#app-data-setup) reuses the locked
-inode identity for chmod and chown on pinned descriptors. A batch of
+[App data setup](boot-status/files.md#app-data-setup) reuses the resolved
+parent path after mkdirat when its mapping matches. Creating 130 directories
+used 6.8% less thread CPU. In 16 traced boots the install batch latency
+was nearly unchanged and median boot time increased.
+
+Chmod and chown reuse the locked
+inode identity on pinned descriptors. A batch of
 260 metadata records used 1.9% less thread CPU. Boot time did not improve
 in 16 Binder-traced runs.
 

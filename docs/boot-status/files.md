@@ -11,6 +11,16 @@ request to the reply on first boot. On the target thread, 130 mkdirat,
 Two restarts took 9.4 and 12.7 ms for the batch, including 4.0 and
 5.1 ms for 296 newfstatat calls. The syscall timings include instrumentation.
 
+After mkdirat, guest ownership and fscrypt inheritance can use a fresh
+stat of the parent when its mount mapping agrees with the resolved child.
+In a temporary release test against baeb44459, creating 130 directories
+under one parent took 8.305 vs 7.743 ms of median thread CPU (19 of 20
+alternating pairs lower after warmup). Cleanup was outside the timed batch.
+In 16 serial Binder-traced boots, median createAppDataBatched latency
+was 28.38 vs 28.40 ms on first boot and 13.06 vs 13.09 ms on restart.
+Median boot times were 1.933 vs 2.039 s and 1.607 vs 1.652 s respectively
+(four samples per build per mode).
+
 For chmod and chown, a pinned descriptor now supplies the identity and
 file type already checked under the inode lock. Path fallbacks still
 recheck the inode. A temporary release test alternated 260 mode and
