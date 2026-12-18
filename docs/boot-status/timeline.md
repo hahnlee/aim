@@ -519,17 +519,11 @@ truncation and allocation. Read-only `O_TRUNC` takes a temporary lease.
 The fs-verity store reuses the type check's stat on the same borrowed
 descriptor to identify the inode. Writer admission rechecks identity.
 
-Each device uses five lock files, one per operation kind. Absolute byte
-ranges preserve the full 62-bit inode hash. Only a transferable
-writer seeks to its slot so the receiver can validate it. Darwin opens
-each private lock file write-only for an exclusive lock and read-only
-for a shared lock. Guest file access is unchanged. Against bcc16e672,
-5,000 inode opens with an offset lock file took 35.37 vs 54.33 ms of
-median CPU. Adding writer admission took 33.65 vs 51.91 ms for 1,250
-opens. Both improved in all 32 pairs without sharing descriptors.
-With a fresh lease directory per open, creating the lock files for 180
-opens gave little change (8.40 vs 8.38 ms including the offset file,
-21.16 vs 21.11 ms with writer admission across 16 pairs).
+Each device uses four lease files for admission, writers, denials and
+enable operations. Only a transferable writer seeks to its slot so the
+receiver can validate it. Offset operations use the same 62-bit inode
+hash in a separate runtime shared-memory lock table. An open description
+needs no offset file, including after exec or Binder transfer.
 
 With verity enabled, 180 guest open/close cycles took 16.35 vs 19.23 ms
 for creation, 11.03 vs 13.83 ms for `O_CREAT | O_TRUNC` on existing

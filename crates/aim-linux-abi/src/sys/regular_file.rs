@@ -120,7 +120,7 @@ impl Description {
             (store.open_inspected(file).map_err(core)?, None)
         };
         let identity = inode.identity();
-        inode.keep_offset_lock().map_err(io)?;
+        inode.prepare_offsets().map_err(io)?;
         Ok(Arc::new(Self {
             flags: flags & !super::fs::O_CLOEXEC,
             identity,
@@ -283,7 +283,7 @@ pub fn restore(fd: i32, flags: u64, writer_fd: Option<i32>) -> Result<Arc<Descri
     let source = unsafe { BorrowedFd::borrow_raw(fd) };
     let identity = Identity::from_fd(source).map_err(io)?;
     let inode = Inode::open(&configuration.leases, source).map_err(io)?;
-    inode.keep_offset_lock().map_err(io)?;
+    inode.prepare_offsets().map_err(io)?;
     let writer = if let Some(writer_fd) = writer_fd {
         let carrier = PrivateFd::allocate(|| {
             let copy = unsafe { libc::fcntl(writer_fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -335,7 +335,7 @@ pub fn import(
         return Err(71);
     }
     let inode = Inode::open(&configuration.leases, source).map_err(io)?;
-    inode.keep_offset_lock().map_err(io)?;
+    inode.prepare_offsets().map_err(io)?;
     let writer = if let Some(writer) = writer {
         let carrier = PrivateFd::allocate(|| {
             let fd = aim_binder_host::mach::port_to_fd(writer.as_port())
@@ -741,11 +741,8 @@ mod offset_tests {
         let _enable = admission.begin_enable().unwrap();
     }
 
-    /// A description keeps two host descriptors, its source and the offset
-    /// lock file (opened with the description, so that a later read or
-    /// write needs none), and uses the process's one lease directory.
     #[test]
-    fn description_keeps_source_lease_directory_and_offset_lock() {
+    fn description_keeps_only_source_and_shared_lease_directory() {
         let (_view, root) = vfs::test_view();
         let path = root.join("data/description-budget");
         std::fs::write(&path, b"budget").unwrap();
@@ -769,9 +766,10 @@ mod offset_tests {
             })
             .filter(|kept| *kept == path || kept.starts_with(&locks))
             .collect::<Vec<_>>();
-        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert_eq!(kept.len(), 2, "{kept:?}");
         let offset = locks.join(format!("{:x}.offset", description.identity.dev));
-        for expected in [path, locks, offset] {
+        assert!(!offset.exists());
+        for expected in [path, locks] {
             assert!(kept.contains(&expected), "missing {expected:?} in {kept:?}");
         }
         drop(description);
