@@ -10,7 +10,8 @@ Device and per-app Mac windows use the same SystemServer boot.
 pin the parent for O_PATH. Control values, modes, owners and groups
 live with cgroup membership in a per-boot shared memory table. Each open has its own offset.
 Ordinary proc and sysfs snapshots and their write handlers also use
-shared memory, including replies shared across fork. Signal descriptors
+shared memory, including replies shared across fork. The proc memory
+identity and position and the mappable SELinux status page also live there. Signal descriptors
 share their masks through an atomic word in shared memory. Fresh and repeat
 headless boots verified odsign before the eventfd change. Shared atomic
 eventfd counters passed guest fork and readiness tests. Local inotify

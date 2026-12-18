@@ -76,6 +76,7 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
 
 // The Darwin shared-memory object is the open description. Its last
 // descriptor releases it, including after fork, exec or SCM_RIGHTS.
+const PROC_MEM: u64 = u64::from_le_bytes(*b"AIMmem01");
 const MAGIC: u64 = u64::from_le_bytes(*b"AIMctl01");
 const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc03");
 const PAGE: usize = 16384;
@@ -91,6 +92,7 @@ struct Header {
     owner_len: u32,
     reply: AtomicU64,
     reply_kind: AtomicI32,
+    position_owner: AtomicI32,
 }
 
 impl Header {
@@ -105,6 +107,14 @@ impl Header {
         }
     }
 
+    // Page-sized snapshots keep their contents on a separate mappable page.
+    fn payload_start(&self) -> usize {
+        if self.size == PAGE as u64 && self.owner_len == 0 {
+            PAGE
+        } else {
+            std::mem::size_of::<Header>()
+        }
+    }
     fn len(&self) -> i64 {
         self.reply().map_or(self.size as i64, |v| v.len() as i64)
     }
@@ -149,7 +159,8 @@ impl Mapping {
     fn payload(&self) -> &[u8] {
         // SAFETY: only the header is mutable. The extent includes its padding.
         unsafe {
-            std::slice::from_raw_parts(self.0.add(1).cast(), self.1 - std::mem::size_of::<Header>())
+            let start = self.header().payload_start();
+            std::slice::from_raw_parts(self.0.cast::<u8>().add(start), self.1 - start)
         }
     }
 
@@ -199,7 +210,7 @@ pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
     if flags & super::fs::O_PATH != 0 {
         return fdtab::PathDescription::open_control(host, flags);
     }
-    create(host, flags, None, None)
+    create(host, flags, None, None, MAGIC)
 }
 
 pub(super) fn snapshot(guest: &str, data: &[u8], flags: u64) -> i64 {
@@ -207,12 +218,18 @@ pub(super) fn snapshot(guest: &str, data: &[u8], flags: u64) -> i64 {
 }
 
 pub(super) fn transaction(guest: &str, data: &[u8], flags: u64, owner: Option<Knob>) -> i64 {
-    let fd = user_try!(create(Path::new(guest), flags, Some(data), owner));
+    let fd = user_try!(create(Path::new(guest), flags, Some(data), owner, SNAPSHOT));
     fdtab::insert(fd, Kind::Snapshot(guest.into()));
     fd as i64
 }
 
-fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> Result<i32, Errno> {
+fn create(
+    host: &Path,
+    flags: u64,
+    data: Option<&[u8]>,
+    owner: Option<Knob>,
+    magic: u64,
+) -> Result<i32, Errno> {
     use std::os::fd::{AsRawFd, IntoRawFd};
     let size = data.map_or(0, |bytes| bytes.len());
     let mut writer = super::fork_state::Writer::default();
@@ -230,7 +247,7 @@ fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> 
     let map = Mapping::extent(fd, len)?;
     // SAFETY: newly created zeroed memory, not yet published.
     let h = unsafe { &mut *map.0 };
-    h.magic = if data.is_some() { SNAPSHOT } else { MAGIC };
+    h.magic = magic;
     h.size = size as u64;
     h.owner_len = owner.len().try_into().map_err(|_| errno::E2BIG)?;
     h.flags.store(super::fs::open_flags_to_host(flags), Relaxed);
@@ -239,7 +256,7 @@ fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> 
     if let Some(bytes) = data {
         // The immutable payload follows the header in this private mapping.
         unsafe {
-            let dest = map.0.add(1).cast::<u8>();
+            let dest = map.0.cast::<u8>().add(h.payload_start());
             std::ptr::copy_nonoverlapping(owner.as_ptr(), dest, owner.len());
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(owner.len()), size);
         }
@@ -253,6 +270,54 @@ fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> 
         return Err(errno::last());
     }
     Ok(owned.into_raw_fd())
+}
+
+pub(super) fn proc_mem(flags: u64, identity: &[u8; 36]) -> Result<i32, Errno> {
+    create(Path::new(""), flags, Some(identity), None, PROC_MEM)
+}
+
+pub(super) fn proc_identity(fd: i32) -> Result<[u8; 36], Errno> {
+    let st = attrs::host_stat(attrs::Host::Fd(fd))?;
+    if st.st_mode & libc::S_IFMT != 0 || st.st_size != PAGE as i64 {
+        return Err(errno::EINVAL);
+    }
+    let map = Mapping::map(fd)?;
+    if map.header().magic != PROC_MEM || map.header().size != 36 {
+        return Err(errno::EINVAL);
+    }
+    Ok(map.payload()[..36].try_into().unwrap())
+}
+
+/// Serialize seek and the entire remote transfer across open-description aliases.
+pub(super) struct PositionLock(Mapping);
+impl PositionLock {
+    pub(super) fn new(fd: i32) -> Result<Self, Errno> {
+        let map = Mapping::map(fd)?;
+        if map.header().magic != PROC_MEM {
+            return Err(errno::EIO);
+        }
+        let owner = &map.header().position_owner;
+        let pid = unsafe { libc::getpid() };
+        while let Err(other) = owner.compare_exchange(0, pid, Acquire, Relaxed) {
+            if other != pid && unsafe { libc::kill(other, 0) } < 0 && errno::last() == errno::ESRCH
+            {
+                let _ = owner.compare_exchange(other, 0, Release, Relaxed);
+            }
+            std::thread::yield_now();
+        }
+        Ok(Self(map))
+    }
+    pub(super) fn get(&self) -> u64 {
+        self.0.header().offset.load(Relaxed) as u64
+    }
+    pub(super) fn set(&self, pos: u64) {
+        self.0.header().offset.store(pos as i64, Relaxed);
+    }
+}
+impl Drop for PositionLock {
+    fn drop(&mut self) {
+        self.0.header().position_owner.store(0, Release);
+    }
 }
 
 pub(super) fn flags(fd: i32, set: Option<i32>) -> Result<i32, Errno> {

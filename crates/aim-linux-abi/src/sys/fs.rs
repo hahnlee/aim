@@ -3046,7 +3046,9 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             return -(EBADF as i64);
         }
     }
-    if super::control::shared(pin.kind()) && matches!(cmd, F_GETFL | F_SETFL) {
+    if (super::control::shared(pin.kind()) || matches!(pin.kind(), Some(Kind::ProcMem(_))))
+        && matches!(cmd, F_GETFL | F_SETFL)
+    {
         return super::control::flags(fd, (cmd == F_SETFL).then(|| open_flags_to_host(arg)))
             .map(|flags| {
                 if cmd == F_GETFL {

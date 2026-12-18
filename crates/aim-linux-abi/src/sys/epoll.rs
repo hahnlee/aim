@@ -906,7 +906,8 @@ fn control(epfd: i32, op: u64, fd: i32, ev: impl FnOnce() -> Result<[u64; 2], i3
     let kind = fdtab::get(fd);
     // A bpf object's file is regular; a map's polls (`bpf_map_poll`).
     let map = matches!(kind, Some(Kind::Bpf)) && super::bpf::poll(fd).is_some();
-    if super::control::shared(kind.as_ref())
+    if matches!(kind.as_ref(), Some(super::fdtab::Kind::ProcMem(_)))
+        || super::control::shared(kind.as_ref())
         || !map && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
     {
         return -(EPERM as i64);
