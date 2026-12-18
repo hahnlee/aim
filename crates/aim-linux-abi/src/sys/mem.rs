@@ -109,14 +109,10 @@ fn populate(b: u64, len: u64, fd: i32, off: u64) -> Result<(), i64> {
         .map_err(|error| -(error as i64))?
         .saturating_sub(off)
         .min(len);
-    let mut bytes = vec![0; available as usize];
-    source
-        .read_exact_at(&mut bytes, off)
-        .map_err(|error| -(error as i64))?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), b as *mut u8, bytes.len());
-    }
-    Ok(())
+    // SAFETY: mmap_kernel owns this fresh writable range and unmaps it on
+    // error. The anonymous tail beyond EOF stays zero.
+    unsafe { source.fill_mapping(b as *mut u8, available as usize, off) }
+        .map_err(|error| -(error as i64))
 }
 
 /// Rewrite a freshly populated private file mapping (not executable yet)

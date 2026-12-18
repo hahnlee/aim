@@ -89,6 +89,10 @@ exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
 Each calling thread now retains one request buffer up to 32 KiB.
 
+Private executable mappings read into their fresh writable pages before
+rewriting. Protected bytes are authenticated before copyout. See the
+[WebView footprint measurement](boot-status/performance.md#private-executable-mappings).
+
 Single-buffer regular file reads use Darwin read or pread after the
 existing offset and verity checks. In 12 alternating pairs of 32,768
 cached 4 KiB reads, host thread CPU per call fell from 410 to 372 ns

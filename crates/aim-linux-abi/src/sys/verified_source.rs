@@ -131,13 +131,18 @@ impl VerifiedSource {
         }
         Ok(stat.st_size as u64)
     }
-    pub fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
-        if offset > i64::MAX as u64 || offset.checked_add(buffer.len() as u64).is_none() {
+    fn check_read(&self, offset: u64, len: usize) -> Result<(), Errno> {
+        if offset > i64::MAX as u64 || offset.checked_add(len as u64).is_none() {
             return Err(errno::EINVAL);
         }
         if Identity::from_fd(self.data.as_fd()).map_err(io)? != self.identity {
             return Err(errno::EIO);
         }
+        Ok(())
+    }
+
+    pub fn read_at(&self, buffer: &mut [u8], offset: u64) -> Result<usize, Errno> {
+        self.check_read(offset, buffer.len())?;
         if let Some(proof) = &self.proof {
             let bytes = proof
                 .verify_range(&self.data, offset, buffer.len())
@@ -145,33 +150,63 @@ impl VerifiedSource {
             buffer[..bytes.len()].copy_from_slice(&bytes);
             return Ok(bytes.len());
         }
-        let size = unsafe {
-            libc::pread(
-                self.data.as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                offset as i64,
-            )
-        };
+        // SAFETY: the destination is the caller's writable slice.
+        unsafe { self.pread(buffer.as_mut_ptr(), buffer.len(), offset) }
+    }
+
+    unsafe fn pread(&self, dst: *mut u8, len: usize, offset: u64) -> Result<usize, Errno> {
+        let size = unsafe { libc::pread(self.data.as_raw_fd(), dst.cast(), len, offset as i64) };
         if size < 0 {
             Err(errno::last())
         } else {
             Ok(size as usize)
         }
     }
-    pub fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> Result<(), Errno> {
-        let mut verified = vec![0; buffer.len()];
+
+    /// Fill a fresh mapping, authenticating protected bytes before publication.
+    ///
+    /// # Safety
+    /// The caller owns a writable range of `len` bytes at `dst` and must
+    /// discard the entire mapping if a read fails.
+    pub(super) unsafe fn fill_mapping(
+        &self,
+        dst: *mut u8,
+        len: usize,
+        offset: u64,
+    ) -> Result<(), Errno> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.check_read(offset, len)?;
+        if let Some(proof) = &self.proof {
+            let bytes = proof
+                .verify_range(&self.data, offset, len)
+                .map_err(|_| errno::EIO)?;
+            if bytes.len() != len {
+                return Err(errno::EIO);
+            }
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) };
+            return Ok(());
+        }
         let mut done = 0;
-        while done < verified.len() {
-            let count = self.read_at(
-                &mut verified[done..],
-                offset.checked_add(done as u64).ok_or(errno::EINVAL)?,
-            )?;
+        while done < len {
+            let at = offset + done as u64;
+            if done != 0 {
+                self.check_read(at, len - done)?;
+            }
+            let count = unsafe { self.pread(dst.add(done), len - done, at)? };
             if count == 0 {
                 return Err(errno::EIO);
             }
             done += count;
         }
+        Ok(())
+    }
+
+    pub fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> Result<(), Errno> {
+        let mut verified = vec![0; buffer.len()];
+        // SAFETY: private staging storage keeps the caller unchanged on error.
+        unsafe { self.fill_mapping(verified.as_mut_ptr(), verified.len(), offset)? };
         buffer.copy_from_slice(&verified);
         Ok(())
     }
@@ -210,6 +245,32 @@ mod tests {
         os::unix::fs::FileExt,
     };
     #[test]
+    fn fresh_mapping_reads_only_the_requested_range_and_rejects_short_reads() {
+        let root = aim_paths::scratch_dir("aim-source-mapping");
+        let path = root.join("data");
+        fs::write(&path, b"0123456789").unwrap();
+        let file = File::open(&path).unwrap();
+        let source = VerifiedSource::from_descriptor(file.as_fd(), None).unwrap();
+        let mut mapping = [0u8; 16];
+        // SAFETY: each read fits in this private array, discarded on error.
+        unsafe { source.fill_mapping(mapping.as_mut_ptr(), 7, 3) }.unwrap();
+        assert_eq!(&mapping[..7], b"3456789");
+        assert_eq!(&mapping[7..], &[0; 9]);
+        assert_eq!(
+            unsafe { source.fill_mapping(mapping.as_mut_ptr(), 8, 3) },
+            Err(errno::EIO)
+        );
+        let mut existing = [91; 8];
+        assert_eq!(source.read_exact_at(&mut existing, 3), Err(errno::EIO));
+        assert_eq!(existing, [91; 8]);
+        assert_eq!(
+            source.read_exact_at(&mut existing, u64::MAX),
+            Err(errno::EINVAL)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn protected_kernel_reads_keep_buffer_unchanged_on_actual_corruption() {
         let root = aim_paths::scratch_dir("aim-verified-source");
         fs::write(root.join("data"), vec![37; 8192]).unwrap();
@@ -243,6 +304,12 @@ mod tests {
             .unwrap();
         buffer.fill(81);
         assert_eq!(source.read_exact_at(&mut buffer, 4070), Err(errno::EIO));
+        assert_eq!(buffer, [81; 64]);
+        // The corrupt second block must not expose even the valid prefix.
+        assert_eq!(
+            unsafe { source.fill_mapping(buffer.as_mut_ptr(), buffer.len(), 4070) },
+            Err(errno::EIO)
+        );
         assert_eq!(buffer, [81; 64]);
         assert!(source.protected());
         drop(source);

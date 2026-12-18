@@ -2,6 +2,18 @@
 
 [Boot status](../boot-status.md)
 
+## Private executable mappings
+
+For copied mappings the host reads the file range directly into the new
+writable mapping. Only a successful read proceeds to rewriting. EOF padding
+stays zero. A protected read authenticates the range before copying it.
+The separate fault-driven verity path is unchanged.
+
+In serial headless boots from clones of the same stopped DATA, the Darwin
+physical footprint of `webview_zygote` fell from 432.4 to 159.7 MiB
+(peak 432.7 to 160.0 MiB). The old process retained 272.5 MiB of empty
+large malloc regions. This is one process, not a system-wide RSS sum.
+
 ## Syscall dispatch
 
 The Rust dispatcher samples an atomic socket-close generation on entry
