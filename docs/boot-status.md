@@ -9,10 +9,10 @@ recorded [separately](boot-status/app-startup.md).
 
 After warm-up, six serial restarts reused one disposable DATA file.
 The original SystemServer set `sys.boot_completed=1` at a median
-**1.613 s** from guest-init (1.589–1.653 s). Zygote started at 497 ms.
-Guest-init CPU through 3.45 s was 1.636 s, excluding children.
-[Batching ART discards](boot-status/timeline.md#art-region-release) reduced
-Zygote CPU by 37 ms in six alternating pairs. The app run logged
+**1.603 s** from guest-init (1.596–1.611 s). Zygote started at 497 ms.
+Guest-init CPU through 3.45 s was 1.664 s, excluding children.
+[File open checks](boot-status/files.md#file-opens) saved 0.22 ms of
+CPU per 300 privileged opens. The app run logged
 [aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
 and detached normally.
 BPF and odsign verification passed. ActivityManager sometimes dropped

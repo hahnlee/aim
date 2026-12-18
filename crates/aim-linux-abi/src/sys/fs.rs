@@ -715,8 +715,6 @@ fn open_permissions(
     if flags & O_DIRECTORY != 0 && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(errno::ENOTDIR);
     }
-    let mut guest = stat;
-    attrs::apply(attrs_host(r), || r.guest.clone(), &mut guest);
     let access = flags & O_ACCMODE;
     let mut want = match access {
         0 => 4,
@@ -727,6 +725,13 @@ fn open_permissions(
     if flags & O_TRUNC != 0 {
         want |= 2;
     }
+    // File type checks still apply above. Include O_TRUNC in the write
+    // request even when the descriptor itself will be read-only.
+    if attrs::capability_permits(0, want, id.cap_eff) {
+        return Ok(stat);
+    }
+    let mut guest = stat;
+    attrs::apply(attrs_host(r), || r.guest.clone(), &mut guest);
     if attrs::permits(&guest, want, id, attrs::FS) {
         Ok(stat)
     } else {

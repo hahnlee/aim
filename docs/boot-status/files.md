@@ -4,6 +4,20 @@
 
 ## File opens
 
+For an existing file, effective DAC capabilities can settle the requested
+read and write checks before loading guest ownership and mode. Truncation
+always requests write permission. Path search, file type, read-only mount,
+encryption and verity checks still apply.
+
+Against b93fd4b81, opening and closing 300 mode-0444 files with original
+bionic took 3.09 vs 2.87 ms of process CPU with full capabilities (16 of
+16 alternating pairs faster). Without capabilities the same runs took
+3.30 ms each (nine faster). An initial eight pairs measured 3.08 vs
+2.85 ms and 3.27 vs 3.30 ms respectively. Both trials used the standalone
+linker's fallback configuration. Six alternating boot pairs measured
+1.612 vs 1.603 s (five faster), including a 6 ms earlier DATA mount.
+Guest-init CPU through 3.45 s rose from 1.637 to 1.664 s.
+
 Two diagnostic repeat boots of 3dcc9b08f measured the calling thread's
 CPU time inside file syscall dispatch through approximately boot completion.
 Across processes, `openat` used 910–932 ms for about 16,270 calls.

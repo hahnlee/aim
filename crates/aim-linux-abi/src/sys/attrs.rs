@@ -1067,7 +1067,12 @@ pub fn permits(st: &libc::stat, want: u32, id: &super::cred::Identity, kind: usi
     if bits & want == want {
         return true;
     }
-    let capabilities = dac_capabilities(id, kind);
+    capability_permits(mode, want, dac_capabilities(id, kind))
+}
+
+/// A zero mode asks whether the credentials alone suffice, even on a
+/// non-executable regular file. No owner or group can revoke that grant.
+pub(super) fn capability_permits(mode: u32, want: u32, capabilities: u64) -> bool {
     let directory = mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32;
     if capabilities & (1 << CAP_DAC_OVERRIDE) != 0
         && (want & 1 == 0 || directory || mode & 0o111 != 0)
@@ -1155,8 +1160,7 @@ pub(super) fn search(
     known: Option<&libc::stat>,
 ) -> Result<(), crate::errno::Errno> {
     search_with(guest, id, kind, || {
-        const SEARCH: u64 = (1 << CAP_DAC_OVERRIDE) | (1 << CAP_DAC_READ_SEARCH);
-        let privileged = dac_capabilities(id, kind) & SEARCH != 0;
+        let privileged = capability_permits(libc::S_IFDIR as u32, 1, dac_capabilities(id, kind));
         let known = if known.is_none() && guest == "/" {
             vfs::image_root_stat()
         } else {
