@@ -151,8 +151,8 @@ name. Rename preserves the key. Cgroup removal frees its slots.
 The table reserves 16,384 slots with a 65,516-byte value limit. Small
 records stay inline. Larger values use sparse, double-buffered storage.
 The creator unlinks the table at exit and runtime cleanup retires a
-previous boot's name after a crash. Cgroup membership still uses the
-hierarchy directory attribute.
+previous boot's name after a crash. Cgroup membership shares the table. Writers publish a bank of chunks
+with one final header update. Internal records never appear in directory listings.
 The runtime supplies file readiness because Darwin cannot poll a shared
 memory descriptor directly.
 

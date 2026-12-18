@@ -25,7 +25,7 @@ fn parts(path: &Path, create: bool) -> io::Result<(Directory, &OsStr)> {
     ))
 }
 
-fn at(fd: i32, st: &libc::stat) -> io::Result<Directory> {
+fn at(fd: i32, st: &libc::stat, create: bool) -> io::Result<Directory> {
     let mut buf = [0i8; libc::PATH_MAX as usize];
     if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
@@ -35,8 +35,27 @@ fn at(fd: i32, st: &libc::stat) -> io::Result<Directory> {
             unsafe { CStr::from_ptr(buf.as_ptr()) }.to_bytes(),
         )),
         st,
-        false,
+        create,
     )
+}
+
+pub(crate) fn members(fd: i32, update: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    let mut st = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    membership(at(fd, &st, update.is_some()), update)
+}
+
+pub(crate) fn members_at(root: &Path) -> io::Result<Vec<u8>> {
+    membership(Directory::open(root, &table::stat(root)?, false), None)
+}
+
+fn membership(dir: io::Result<Directory>, update: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    match dir {
+        Err(e) if update.is_none() && e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        other => other?.membership(update),
+    }
 }
 
 pub fn remove_group(path: &Path) -> io::Result<()> {
@@ -92,7 +111,7 @@ pub fn stat_at(fd: i32, name: &OsStr) -> io::Result<libc::stat> {
     if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(io::ErrorKind::NotADirectory.into());
     }
-    let (attr, value) = get(&at(fd, &st)?, name)?;
+    let (attr, value) = get(&at(fd, &st, false)?, name)?;
     Ok(control_stat(st, name, attr, value.len()))
 }
 
@@ -142,7 +161,7 @@ pub fn names(fd: i32) -> io::Result<Vec<Vec<u8>>> {
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    match at(fd, &st) {
+    match at(fd, &st, false) {
         Ok(dir) => Ok(dir.names(false)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),

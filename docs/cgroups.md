@@ -35,7 +35,7 @@ Returning to unrestricted groups clears the cgroup policy;
 the thread's own Linux scheduling remains. Spawned fork children derive
 host policy from their inherited memberships. A new pthread inherits
 its creator's published cgroup constraints along with its memberships.
-Each hierarchy stores membership in a directory attribute. Thread births read the creator under a shared
+Each hierarchy stores membership in the shared kernfs table. Thread births read the creator under a shared
 lock. Explicit overrides, including the root group, recheck the creator
 under an exclusive lock and publish the complete snapshot atomically.
 A recycled TID replaces its previous record. Migrations take the same

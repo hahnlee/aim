@@ -255,11 +255,20 @@ impl Directory {
         name: &OsStr,
         op: impl FnOnce(Option<&[u8]>) -> io::Result<(R, Option<Vec<u8>>)>,
     ) -> io::Result<R> {
+        self.access_locked(&mut self.lock(), name, op)
+    }
+
+    fn access_locked<R>(
+        &self,
+        guard: &mut Guard<'_>,
+        name: &OsStr,
+        op: impl FnOnce(Option<&[u8]>) -> io::Result<(R, Option<Vec<u8>>)>,
+    ) -> io::Result<R> {
         let bytes = name.as_bytes();
         if bytes.len() > 255 || bytes.contains(&0) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut guard = self.lock();
+
         let mut free = None;
         for index in self.indices() {
             let (entry, large) = guard.slot(index);
@@ -306,6 +315,55 @@ impl Directory {
         Ok(result)
     }
 
+    // A slash cannot appear in a control name. Publish the new bank only
+    // after every chunk is ready, including when a writer dies mid-update.
+    pub(super) fn membership(&self, update: Option<&[u8]>) -> io::Result<Vec<u8>> {
+        const CHUNK: usize = MAX - 20;
+        let mut guard = self.lock();
+        let header = OsStr::new("/members");
+        let (bank, len) = self.access_locked(&mut guard, header, |old| {
+            let Some(old) = old else {
+                return Ok(((0u8, 0usize), None));
+            };
+            let len = u32::from_le_bytes(old[1..5].try_into().unwrap()) as usize;
+            if old[0] > 1 || len > CHUNK * SLOTS {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(((old[0], len), None))
+        })?;
+        let chunk = |bank: u8, i: usize| format!("/members/{bank}/{i}");
+        if let Some(data) = update {
+            if data.len() > CHUNK * SLOTS {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            let next = 1 - bank;
+            for (i, part) in data.chunks(CHUNK).enumerate() {
+                let mut bytes = vec![0; 20];
+                bytes.extend_from_slice(part);
+                self.access_locked(&mut guard, OsStr::new(&chunk(next, i)), |_| {
+                    Ok(((), Some(bytes)))
+                })?;
+            }
+            let mut bytes = vec![0; 20];
+            bytes[0] = next;
+            bytes[1..5].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            self.access_locked(&mut guard, header, |_| Ok(((), Some(bytes))))?;
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for i in 0..len.div_ceil(CHUNK) {
+            self.access_locked(&mut guard, OsStr::new(&chunk(bank, i)), |old| {
+                let bytes = old.ok_or(io::ErrorKind::InvalidData)?;
+                if bytes.len() != 20 + CHUNK.min(len - out.len()) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                out.extend_from_slice(&bytes[20..]);
+                Ok(((), None))
+            })?;
+        }
+        Ok(out)
+    }
+
     pub(super) fn names(&self, remove: bool) -> Vec<Vec<u8>> {
         let mut guard = self.lock();
         let mut out = Vec::new();
@@ -318,7 +376,7 @@ impl Directory {
             if active > 1 && e.directory == self.key {
                 if remove {
                     e.active.store(1, Release);
-                } else {
+                } else if e.name[0] != b'/' {
                     out.push(e.name.split(|v| *v == 0).next().unwrap().to_vec());
                 }
             }

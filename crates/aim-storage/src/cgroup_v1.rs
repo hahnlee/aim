@@ -799,79 +799,21 @@ pub fn group_path(dir: &Path, root: &Path) -> String {
     }
 }
 
-const MEMBERS: &std::ffi::CStr = c"dev.aim.membership";
-
-/// The hierarchy directory owns the membership snapshot. A single xattr
-/// replacement publishes a complete generation, including to native init.
-pub fn membership(root: &std::fs::File) -> std::io::Result<String> {
-    read_membership(Hierarchy::File(root))
+/// The hierarchy directory identifies one generation in the kernfs table.
+pub fn membership(root: &fs::File) -> io::Result<String> {
+    use std::os::fd::AsRawFd;
+    String::from_utf8(crate::kernfs::members(root.as_raw_fd(), None)?)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-/// Read one published generation without opening a directory descriptor.
-/// Writers still need to lock the directory and re-read before replacing it.
 pub fn membership_at(root: &Path) -> io::Result<String> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(root.as_os_str().as_bytes())?;
-    read_membership(Hierarchy::Path(&path))
+    String::from_utf8(crate::kernfs::members_at(root)?)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-enum Hierarchy<'a> {
-    File(&'a fs::File),
-    Path(&'a std::ffi::CStr),
-}
-
-fn read_membership(root: Hierarchy<'_>) -> io::Result<String> {
+pub fn set_membership(root: &fs::File, data: &[u8]) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    // A booted hierarchy typically needs 2–14 KiB. Reserve one Apple silicon
-    // page without touching it and grow for larger snapshots.
-    let mut data = Vec::<u8>::with_capacity(16 * 1024);
-    loop {
-        let ptr = data.as_mut_ptr().cast();
-        let len = data.capacity();
-        // SAFETY: both variants supply live names or descriptors and the
-        // kernel initializes up to len bytes in the reserved buffer.
-        let n = unsafe {
-            match root {
-                Hierarchy::File(file) => {
-                    libc::fgetxattr(file.as_raw_fd(), MEMBERS.as_ptr(), ptr, len, 0, 0)
-                }
-                Hierarchy::Path(path) => {
-                    libc::getxattr(path.as_ptr(), MEMBERS.as_ptr(), ptr, len, 0, 0)
-                }
-            }
-        };
-        if n >= 0 {
-            unsafe { data.set_len(n as usize) };
-            return String::from_utf8(data).map_err(|_| std::io::ErrorKind::InvalidData.into());
-        }
-        let e = std::io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::ENOATTR) => return Ok(String::new()),
-            Some(libc::ERANGE) => data
-                .try_reserve_exact(data.capacity() * 2)
-                .map_err(std::io::Error::other)?,
-            _ => return Err(e),
-        }
-    }
-}
-
-pub fn set_membership(root: &std::fs::File, data: &[u8]) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: the directory descriptor and input remain live for the call.
-    if unsafe {
-        libc::fsetxattr(
-            root.as_raw_fd(),
-            MEMBERS.as_ptr(),
-            data.as_ptr().cast(),
-            data.len(),
-            0,
-            0,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    crate::kernfs::members(root.as_raw_fd(), Some(data)).map(drop)
 }
 
 /// A process's start time, which tells it from a later one of the same pid.
