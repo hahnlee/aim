@@ -695,7 +695,11 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   starting its socket service and for SDK and classpath generation before
   recursive restorecon and DE readiness. It loads the classpath and waits
   for `art_boot` to stop before starting odsign. AIM uses
-  flattened APEXes and has no DE rollback snapshot to restore. Init
+  flattened APEXes and has no DE rollback snapshot to restore. Once
+  snapshotde publishes APEX readiness, init starts the arm64 Conscrypt
+  self-test alongside odsign as a disabled oneshot with its original
+  `reboot_on_failure`. The original APEX-ready trigger waits for the
+  test to stop. The earlier system self-test stays synchronous. Init
   starts the original BPF loader once KeyMint has received module info
   and full APEX configuration has installed the override. The pinned
   loaders read system and APEX objects and publish to bpffs independently

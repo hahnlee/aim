@@ -55,6 +55,11 @@ source = "target/aim/init-rc/init.rc"
 reason = "call IVold from native init for checkpoint and early boot commands and overlap system flag setup with DATA mirror binds, mainline flag initialization and SDK extension derivation with media setup, user 0 storage and classpath generation, ART property setup with classpath generation, and BPF loading with flag and storage setup after APEX configuration, joining each before its consumers (ADR 0012, #529, #3231, #3215)"
 
 [[replace]]
+path = "/system/etc/init/hw/init.boringssl.zygote64.rc"
+source = "image/system/etc/init/hw/init.boringssl.zygote64.rc"
+reason = "join the Conscrypt self-test started alongside odsign after APEX readiness (ADR 0012)"
+
+[[replace]]
 path = "/system/etc/init/otapreopt.rc"
 source = "image/system/etc/init/otapreopt.rc"
 reason = "run the A/B artifact mover only with a boot slot suffix and keep unconditional dalvik-cache relabeling (ADR 0012)"

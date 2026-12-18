@@ -6,8 +6,17 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
-After removing the standalone App Host, serial headless, device and
-window-mode boots on disposable data reached `sys.boot_completed=1`.
+On fresh DATA, vold installs the newly created user 0 DE key once.
+The Conscrypt self-test now runs alongside odsign. In three serial
+headless first boots and three restarts it exited successfully before
+`odsign.key.done` every time. Init spent 4–5 µs at the original join
+(previously 20–23 ms waiting). With host caches intact, median time
+from guest-init to `sys.boot_completed=1` went from 1.967 to 1.924 s
+on fresh DATA and 1.537 to 1.550 s on restart. Both ranges overlap
+their baselines.
+
+Device and window-mode boots also reached `sys.boot_completed=1` after
+standalone App Host removal.
 Settings resumed and rendered in both fullscreen and freeform. The
 `activity` and `package` services were present and `aim.app_host` was absent.
 
