@@ -12,9 +12,10 @@ device and inode keys in that mapping. Waiters reclaim abandoned locks
 after checking the Darwin PID and exec generation. Each of 256 buckets
 can hold 64 distinct active keys before returning ENOLCK.
 
-DATA file offsets use a separate lock table in the runtime mapping.
-Each regular description retains its source without an extra offset FD.
-Writer leases still follow transferable open descriptions.
+DATA file offsets, fs-verity admission and enable operations use separate
+keys in the shared lease table. Concurrent enable attempts return EBUSY.
+Only writers and writer denials use host lock files for final-close
+semantics across descriptor transfers.
 
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. File and directory creation reuse the initial child
