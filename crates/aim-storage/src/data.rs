@@ -226,6 +226,15 @@ pub const EMPTY_TEMPLATE: &str = "empty.asif";
 /// places them, once their directories have their file-based encryption
 /// policies, which a new data directory's keys make (ADR 0016).
 pub const TEMPLATE_FILES: &str = "template";
+pub const PARSER_CACHE: &str = "data/system/package_cache";
+pub const PARSER_CONFIG: &str = "parser-config";
+
+/// PMS resolves resources during parsing, before it writes its parcels.
+pub fn parser_config(locale: Option<String>, density: Option<String>) -> Option<String> {
+    let locale = locale?;
+    let density = density?.parse::<u32>().ok()?;
+    (!locale.is_empty() && density > 0).then(|| format!("{locale}\n{density}"))
+}
 
 /// The name of the data template a build-time first boot of the system
 /// image of identity `image` made for a device of `sku` (the SKU makes

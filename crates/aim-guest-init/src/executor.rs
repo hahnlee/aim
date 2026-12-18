@@ -834,7 +834,14 @@ impl GuestExecutor {
 
     fn place_template(&mut self) {
         let placed = match &self.data {
-            Some(data) => data.borrow().place_template(),
+            Some(data) => {
+                let props = self.props.borrow();
+                let config = aim_storage::data::parser_config(
+                    props.get("persist.sys.locale"),
+                    props.get("ro.sf.lcd_density"),
+                );
+                data.borrow().place_template(config.as_deref())
+            }
             None => Ok(0),
         };
         let ready = placed.map(|moved| {

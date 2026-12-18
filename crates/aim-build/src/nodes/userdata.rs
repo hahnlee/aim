@@ -14,9 +14,8 @@
 //!   output, and the permission module's state (docs/first-boot.md, "What
 //!   can be made at build time"). A first boot from it runs the original
 //!   from that state: PackageManager and the permission module as on a
-//!   repeat boot, every other owner as on a first boot. PackageManager's
-//!   parser cache is not shipped: a parse resolves resource values for the
-//!   device's locale, so the device's first boot makes its own (#722).
+//!   repeat boot. Guest-init admits the parser cache only for the build
+//!   boot's locale and display density (#722).
 //!
 //! The files wait outside the guest's `/data` (`data::TEMPLATE_FILES`):
 //! `/data` is file-encrypted, so its directories get their policies from
@@ -144,6 +143,18 @@ impl Drop for TemplateBoot {
     }
 }
 
+fn volume_paths(settings: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = vec![PathBuf::from(DALVIK_CACHE)];
+    if settings
+        .join(data::PARSER_CONFIG)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        paths.push(PathBuf::from(data::PARSER_CACHE));
+    }
+    Ok(paths)
+}
+
 fn prepare_work(work: &Path) -> Result<(), String> {
     for name in ["boot", "template"] {
         data::remove(&work.join(name))?;
@@ -151,11 +162,6 @@ fn prepare_work(work: &Path) -> Result<(), String> {
     force_remove(work).map_err(|e| format!("{}: {e}", work.display()))
 }
 
-/// PackageManagerService's parser cache, named after the image's
-/// fingerprint: not shipped, as its entries hold resource values resolved
-/// for the build boot's locale (`<meta-data>` strings), which the original
-/// never re-resolves (#722).
-const CACHE: &str = "data/system/package_cache";
 /// What first-boot dexopt compiled for the APKs inside APEXes.
 const DALVIK_CACHE: &str = "data/dalvik-cache/arm64";
 const PACKAGES: &str = "data/system/packages.xml";
@@ -233,7 +239,7 @@ pub fn template() -> Node {
         // Named after the SKU, which the build boot names.
         outputs: Vec::new(),
         tools: Vec::new(),
-        recipe: 7,
+        recipe: 9,
         action: Action::UserdataTemplate,
         boot: true,
     }
@@ -278,7 +284,7 @@ pub fn run_template(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
         .ok_or("the derived image has no identity")?;
     let name = data::template_name(&identity, sku.as_deref());
     let from = DataImage::attach(&boot, None)?;
-    let mut volume_files = vec![PathBuf::from(DALVIK_CACHE)];
+    let mut volume_files = volume_paths(&settings)?;
     volume_files.extend(check(
         from.dir(),
         &settings,
@@ -289,6 +295,7 @@ pub fn run_template(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
         .iter()
         .flat_map(|(file, reserve)| [Some(*file), *reserve])
         .flatten()
+        .chain([data::PARSER_CONFIG])
         .map(PathBuf::from)
         .filter(|p| settings.join(p).exists())
         .collect();
@@ -435,12 +442,13 @@ pub fn run_isolated_template(ctx: &Ctx, config: &IsolatedTemplate) -> Result<(),
     )?;
     let name = data::template_name(&identity, sku.as_deref());
     let from = DataImage::attach(&data, None)?;
-    let mut volume_files = vec![PathBuf::from(DALVIK_CACHE)];
+    let mut volume_files = volume_paths(&settings)?;
     volume_files.extend(check(from.dir(), &settings, &config.image, &admission)?);
     let settings_files: Vec<_> = SETTINGS
         .iter()
         .flat_map(|(file, reserve)| [Some(*file), *reserve])
         .flatten()
+        .chain([data::PARSER_CONFIG])
         .map(PathBuf::from)
         .filter(|path| settings.join(path).exists())
         .collect();
@@ -737,6 +745,12 @@ fn first_boot_owned(
         completed.unwrap_or_default().as_secs_f64(),
         granted.unwrap_or_default().as_secs_f64(),
     ));
+    if let Some(config) = data::parser_config(
+        getprop("persist.sys.locale")?,
+        getprop("ro.sf.lcd_density")?,
+    ) {
+        fs::write(settings.join(data::PARSER_CONFIG), config).map_err(|e| e.to_string())?;
+    }
     let sku = getprop("ro.boot.product.vendor.sku")?.filter(|s| !s.is_empty());
     if isolated.is_some() {
         let events = guest.run(
@@ -980,7 +994,7 @@ fn check(
     image: &Path,
     admission: &stubs::Admission,
 ) -> Result<Vec<PathBuf>, String> {
-    let cache = volume.join(CACHE);
+    let cache = volume.join(data::PARSER_CACHE);
     let caches: Vec<String> = fs::read_dir(&cache)
         .map_err(|e| format!("{}: {e}", cache.display()))?
         .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
