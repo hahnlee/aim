@@ -156,6 +156,10 @@ impl Drop for Index {
 
 #[cfg(test)]
 mod tests {
+    fn owned((sha, summary): (&str, Option<&str>)) -> (String, Option<String>) {
+        (sha.to_owned(), summary.map(str::to_owned))
+    }
+
     use super::*;
 
     #[test]
@@ -184,8 +188,8 @@ mod tests {
             let st = FileStat::of_path(&path).unwrap();
             let target = Index::search(&rows[1..], &Sha256::digest(name.as_bytes())).unwrap();
             assert_eq!(
-                Cache::parse_index(target, &st.image_tag()),
-                cache.read_index(&path, &st)
+                Cache::parse_index(target, &st.image_tag()).map(owned),
+                cache.read_index(&path, &st, owned)
             );
             let changed = FileStat {
                 size: st.size + 1,
@@ -218,8 +222,10 @@ mod tests {
         let target = cache.index.as_ref().unwrap().get(relative).unwrap();
         let path = root.join(relative);
         let st = FileStat::of_path(&path).unwrap();
-        let hit = Cache::parse_index(target, &st.image_tag()).unwrap();
-        assert_eq!(Some(hit), Cache::image(&root).read_index(&path, &st));
+        let hit = Cache::parse_index(target, &st.image_tag())
+            .map(owned)
+            .unwrap();
+        assert_eq!(Some(hit), Cache::image(&root).read_index(&path, &st, owned));
         let dir = std::env::temp_dir().join(format!("aim-index-miss-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let caches = [cache, Cache::new(dir.clone())];

@@ -338,21 +338,26 @@ impl Cache {
     /// The sha256 recorded for the file at `host_path`, if the index has it
     /// and the file has not changed since.
     pub fn lookup_digest(&self, host_path: &Path, st: &FileStat) -> Option<String> {
-        self.read_index(host_path, st).map(|(sha, _)| sha)
+        self.read_index(host_path, st, |(sha, _)| sha.to_owned())
     }
 
     /// The digest and summary (None in a link written before summaries)
     /// the index records for `host_path`, if the file has not changed since.
-    fn read_index(&self, host_path: &Path, st: &FileStat) -> Option<(String, Option<String>)> {
+    fn read_index<T>(
+        &self,
+        host_path: &Path,
+        st: &FileStat,
+        consume: impl FnOnce((&str, Option<&str>)) -> T,
+    ) -> Option<T> {
         if let Some((index, relative)) = self.mapped_path(host_path)
             && let Some(target) = index.get(relative)
             && let Some(hit) = Self::parse_index(target, &st.image_tag())
         {
-            return Some(hit);
+            return Some(consume(hit));
         }
         let (link, want) = self.index_link(host_path, st)?;
         let target = fs::read_link(link).ok()?;
-        Self::parse_index(target.to_str()?, &want)
+        Self::parse_index(target.to_str()?, &want).map(consume)
     }
 
     fn mapped_path<'a>(&self, host: &'a Path) -> Option<(&image_index::Index, &'a Path)> {
@@ -373,11 +378,11 @@ impl Cache {
         caches.iter().find_map(|cache| cache.lookup(host, st))
     }
 
-    fn parse_index(target: &str, want: &str) -> Option<(String, Option<String>)> {
+    fn parse_index<'a>(target: &'a str, want: &str) -> Option<(&'a str, Option<&'a str>)> {
         let mut fields = target.splitn(3, ' ');
         let (tag, sha) = (fields.next()?, fields.next()?);
         (tag == want && sha.len() == 64 && sha.as_bytes().iter().all(u8::is_ascii_hexdigit))
-            .then(|| (sha.to_string(), fields.next().map(str::to_string)))
+            .then(|| (sha, fields.next()))
     }
 
     /// Read a published entry.
@@ -405,12 +410,13 @@ impl Cache {
     /// The entry for the original file at `host_path`, from the index's
     /// summary (an unsupported entry's reason is only in its `meta`).
     pub fn lookup(&self, host_path: &Path, st: &FileStat) -> Option<Entry> {
-        let (sha, summary) = self.read_index(host_path, st)?;
-        self.index_entry(sha, summary)
+        self.read_index(host_path, st, |(sha, summary)| {
+            self.index_entry(sha, summary)
+        })?
     }
 
-    fn index_entry(&self, sha: String, summary: Option<String>) -> Option<Entry> {
-        let key = xlate::key_for_digest(&sha);
+    fn index_entry(&self, sha: &str, summary: Option<&str>) -> Option<Entry> {
+        let key = xlate::key_for_digest(sha);
         let Some(summary) = summary else {
             return self.entry(&key);
         };

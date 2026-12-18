@@ -371,6 +371,18 @@ mod tests {
     }
 
     #[test]
+    fn toggling_a_split_area_charges_it_once() {
+        let mut s = Space::default();
+        s.map(0, 3 * PAGE, PRIVATE_RO);
+        s.protect(PAGE, 2 * PAGE, true);
+        for writable in [true, false, false, true] {
+            s.protect(PAGE, 2 * PAGE, writable);
+            assert_eq!(s.data_mapped, if writable { PAGE } else { 0 });
+            assert_eq!(s.areas.len(), 3);
+        }
+    }
+
+    #[test]
     fn protection_preserves_holes_and_counts_only_private_data() {
         let mut s = Space::default();
         s.map(0, 4 * PAGE, PRIVATE_RO);

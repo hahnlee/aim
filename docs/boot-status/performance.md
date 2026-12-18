@@ -2,6 +2,19 @@
 
 [Boot status](../boot-status.md)
 
+## Translation index fields
+
+Entry lookup borrows the digest and summary while the mapped index or
+link target is alive. Digest-only callers copy just the digest. In 12
+alternating pairs, 100,000 pre-open lookups of system/lib64/libc++.so
+took a median 53.615 ms versus 56.677 ms on c301dfc92. All pairs improved.
+
+Across 32 serial headless boots after warmup, empty DATA and restart
+medians moved from 1.791 to 1.777 s and 1.448 to 1.442 s respectively.
+Only 4/8 and 3/8 pairs improved. Zygote running to SystemServer start
+count moved from 349.1 to 347.8 ms and 359.3 to 358.9 ms. These runs
+do not establish a boot speedup.
+
 ## Write protection checks
 
 For mprotect adding write permission, one Mach region whose maximum
