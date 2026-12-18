@@ -550,7 +550,7 @@ fn host_poll(
 
         if matches!(
             pin.as_ref().and_then(|p| p.kind()),
-            Some(super::fdtab::Kind::ProcMem(_))
+            Some(super::fdtab::Kind::Memory(_) | super::fdtab::Kind::ProcMem(_))
         ) || super::control::shared(pin.as_ref().and_then(|p| p.kind()))
         {
             controls.push((

@@ -833,14 +833,65 @@ static void exec_views(const char* program, int keep_fd) {
   CHECK(rx[0] == 'a');
   rw[0] = 'b';
   CHECK(rx[0] == 'b');
+  if (keep_fd) {
+    CHECK(fcntl(fd, F_SETFD, 0) == 0);
+    CHECK(lseek(fd, 3, SEEK_SET) == 3);
+    char number[32];
+    snprintf(number, sizeof number, "%d", fd);
+    execl(program, program, "--inherited", number, (char*)NULL);
+    CHECK(0);
+  }
   execl(program, program, "--replaced", (char*)NULL);
   CHECK(0);
 }
 
+static void daemon_description(void) {
+  int fd = memfd_create("description", MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && write(fd, "abcd", 4) == 4);
+  struct stat st;
+  CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 4 && st.st_nlink == 0);
+  int alias = dup(fd), other = reopen(fd, O_RDONLY), pair[2];
+  CHECK(alias >= 0 && other >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  CHECK(lseek(alias, 1, SEEK_SET) == 1 && lseek(fd, 0, SEEK_CUR) == 1);
+  CHECK(send_fd(pair[0], fd) == 0);
+  close(fd);
+  close(alias);
+  int received = recv_fd(pair[1]);
+  char c;
+  CHECK(received >= 0 && read(received, &c, 1) == 1 && c == 'b');
+  CHECK(read(other, &c, 1) == 1 && c == 'a');
+  char* p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, received, 0);
+  CHECK(p != MAP_FAILED && p[0] == 'a');
+  p[0] = 'X';
+  CHECK(pread(received, &c, 1, 0) == 1 && c == 'a');
+  CHECK(munmap(p, PAGE) == 0);
+  CHECK(fallocate(received, 0, 0, PAGE) == 0);
+  CHECK(fstat(other, &st) == 0 && st.st_size == PAGE);
+  CHECK(fallocate(received, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1, 2) == 0);
+  char b[4];
+  CHECK(pread(other, b, 4, 0) == 4 && !memcmp(b, "a\0\0d", 4));
+  close(received);
+  close(other);
+  close(pair[0]);
+  close(pair[1]);
+}
+
+static void inherited(int fd) {
+  char c;
+  CHECK(lseek(fd, 0, SEEK_CUR) == 3);
+  CHECK(pread(fd, &c, 1, 0) == 1 && c == 'b');
+  CHECK(close(fd) == 0);
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "--transfer")) {
+    RUN(daemon_description);
     RUN(executable_transfer);
     RUN(executable_growth_after_fork);
+  }
+  if (argc == 3 && !strcmp(argv[1], "--inherited")) {
+    inherited(atoi(argv[2]));
+    DONE();
   }
   if (argc == 2 && !strcmp(argv[1], "--replaced")) {
     DONE();

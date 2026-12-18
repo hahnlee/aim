@@ -505,6 +505,15 @@ fn receive_options() -> i32 {
 }
 
 fn exchange(buf: &mut Buffer, port: Port, options: i32, size: u32) -> Result<(), Kern> {
+    exchange_timed(buf, port, options, size, 0)
+}
+fn exchange_timed(
+    buf: &mut Buffer,
+    port: Port,
+    options: i32,
+    size: u32,
+    timeout: u32,
+) -> Result<(), Kern> {
     // SAFETY: the buffer fits the optional outgoing message and any reply.
     check(unsafe {
         mach_msg(
@@ -513,7 +522,7 @@ fn exchange(buf: &mut Buffer, port: Port, options: i32, size: u32) -> Result<(),
             size,
             BUFFER as u32,
             port,
-            0,
+            timeout,
             NULL,
         )
     })
@@ -599,7 +608,7 @@ pub(crate) fn receive_thread<'a>(
     port: Port,
     answer: Option<(Port, &Msg)>,
 ) -> Result<ThreadMessage<'a>, Kern> {
-    receive_after_reply(buf, port, answer, RCV_MSG)?;
+    receive_after_reply(buf, port, answer, RCV_MSG, 0)?;
     Ok(decode_message(buf.bytes()))
 }
 
@@ -608,8 +617,15 @@ pub(crate) fn receive_control(
     buf: &mut Buffer,
     port: Port,
     answer: Option<(Port, &Msg)>,
+    timeout: u32,
 ) -> Result<Received, Kern> {
-    receive_after_reply(buf, port, answer, receive_options())?;
+    receive_after_reply(
+        buf,
+        port,
+        answer,
+        receive_options() | if timeout > 0 { 0x100 } else { 0 },
+        timeout,
+    )?;
     Ok(decode(buf))
 }
 
@@ -618,6 +634,7 @@ fn receive_after_reply(
     port: Port,
     mut answer: Option<(Port, &Msg)>,
     receive: i32,
+    timeout: u32,
 ) -> Result<(), Kern> {
     loop {
         let (options, size) = match answer {
@@ -627,7 +644,7 @@ fn receive_after_reply(
             ),
             None => (receive, 0),
         };
-        if let Err(kr) = exchange(buf, port, options, size) {
+        if let Err(kr) = exchange_timed(buf, port, options, size, timeout) {
             if kr & SEND_ERROR_MASK == SEND_ERROR
                 && let Some((to, _)) = answer.take()
             {

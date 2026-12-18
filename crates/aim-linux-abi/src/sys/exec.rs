@@ -584,6 +584,10 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
             return -(error as i64);
         }
     };
+    if let Err(e) = super::memfd::prepare_exec() {
+        drop(guard);
+        return -(e as i64);
+    }
     trace_stage("relaunch.descriptors");
     let mut options = vec![
         arg("--guest-fds"),

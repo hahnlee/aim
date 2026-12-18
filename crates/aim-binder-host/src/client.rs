@@ -522,6 +522,49 @@ impl Client {
         status(&result??)?.u32()
     }
 
+    pub fn memfd_open(
+        &self,
+        id: i32,
+        fd: Option<i32>,
+        data: Vec<u8>,
+    ) -> Result<Vec<std::os::fd::OwnedFd>, Errno> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let file = fd
+            .map(|fd| {
+                mach::fd_to_port(fd)
+                    .map(crate::regular_scm::FilePort::new)
+                    .ok_or(errno::EBADF)
+            })
+            .transpose()?;
+        let msg = Msg {
+            id,
+            ports: file
+                .iter()
+                .map(|f| (f.as_port(), mach::COPY_SEND))
+                .collect(),
+            data,
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let rights: Vec<_> = reply
+            .ports
+            .iter()
+            .copied()
+            .map(crate::regular_scm::FilePort::new)
+            .collect();
+        status(&reply)?;
+        if reply.data.len() != 4 || rights.len() != if id == wire::MEMFD_RESOLVE { 2 } else { 3 } {
+            return Err(wire::EPROTO);
+        }
+        rights
+            .iter()
+            .map(|p| {
+                mach::port_to_fd(p.as_port())
+                    .map(|raw| unsafe { OwnedFd::from_raw_fd(raw) })
+                    .ok_or(errno::EBADF)
+            })
+            .collect()
+    }
+
     pub fn truncate_memfd(&self, fd: i32, len: u64) -> Result<(), Errno> {
         let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
         let msg = Msg {

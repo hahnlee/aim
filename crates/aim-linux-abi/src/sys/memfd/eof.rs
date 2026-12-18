@@ -155,6 +155,9 @@ pub(super) fn refresh(k: Key, size: u64) -> Result<(), i32> {
 // or file length. Only our own retained identity selects the mapping.
 pub(in crate::sys) fn revalidate(k: Key) -> Result<(), i32> {
     use std::os::unix::fs::MetadataExt;
+    if let Some(n) = with(|m| m.get(&k)?.inode.as_ref().map(|h| h.len.load(SeqCst))) {
+        return refresh(k, n);
+    }
     let path = with(|m| m.get(&k).and_then(|f| f.viewer.clone()));
     let Some(path) = path else { return Ok(()) };
     let st = std::fs::symlink_metadata(path).map_err(super::super::control::error)?;
@@ -167,6 +170,22 @@ pub(in crate::sys) fn revalidate(k: Key) -> Result<(), i32> {
 pub(super) fn resized(k: Key, fd: i32, size: u64) -> Result<(), i32> {
     refresh(k, size)?;
     let me = std::process::id() as i32;
+    if let Some(o) = super::native::get(fd) {
+        for slot in &o.inode.viewers {
+            let pid = slot.pid.load(SeqCst);
+            if pid > 0
+                && pid != me
+                && super::super::pidns::contains(pid)
+                && super::super::pidns::running(pid)
+                && let Err(e) = super::super::ptrace::memfd_revalidate(pid, k)
+                && super::super::pidns::running(pid)
+                && !super::super::pidns::ending(pid)
+            {
+                return Err(e);
+            }
+        }
+        return Ok(());
+    }
     for name in super::attr_names(fd) {
         let Some(pid) = name
             .strip_prefix(super::VIEW_ATTR)

@@ -1126,6 +1126,24 @@ fn chmod_fd_private(
     magic_link: bool,
 ) -> i64 {
     let fd = pin.descriptor().as_raw_fd();
+    if let Some(o) = memfd::native::get(fd) {
+        let _g = match memfd::lock_mode(fd) {
+            Ok(g) => g,
+            Err(e) => return e,
+        };
+        let stat = o.stat();
+        let mode = match chmod_mode(&stat, mode & 0o7777, id) {
+            Ok(mode) => mode,
+            Err(e) => return e,
+        };
+        if memfd::chmod_sealed(fd, stat.st_mode as u32, mode) {
+            return -EPERM;
+        }
+        o.inode
+            .mode
+            .store(mode & 0o7777, std::sync::atomic::Ordering::SeqCst);
+        return 0;
+    }
     if !magic_link && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
@@ -1533,6 +1551,9 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64));
     }
+    if let Some(o) = memfd::native::get(fd) {
+        return memfd::truncate(fd, len, o.key());
+    }
     let guest = fd_guest(fd).unwrap_or_default();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -1634,6 +1655,18 @@ pub fn fallocate(a: [u64; 6]) -> i64 {
         || matches!(pinned.kind(),Some(super::fdtab::Kind::ProcMem(open))if !matches!(open.mode,1|2))
     {
         return -(crate::errno::EBADF as i64);
+    }
+    if let Some(o) = memfd::native::get(fd) {
+        if o.access() == 0 {
+            return -(crate::errno::EBADF as i64);
+        }
+        let Some(end) = off.checked_add(len) else {
+            return -EFBIG;
+        };
+        return match mode {
+            0 | 1 | 3 => memfd::native::allocate(fd, &o, mode, off as u64, end as u64),
+            _ => -EOPNOTSUPP,
+        };
     }
     // `vfs_fallocate`: nor does it allocate.
     if matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf)) {

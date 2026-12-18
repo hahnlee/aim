@@ -49,6 +49,18 @@ pub(super) fn create_path(
         .create_path(fd, flags, reference)
 }
 
+pub(super) fn memfd_open(
+    id: i32,
+    fd: Option<i32>,
+    data: Vec<u8>,
+) -> Result<Vec<std::os::fd::OwnedFd>, i32> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or(ENODEV)?
+        .memfd_open(id, fd, data)
+}
 pub(super) fn truncate_memfd(fd: i32, len: u64) -> Result<(), i32> {
     CLIENT
         .lock()

@@ -1249,7 +1249,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
         Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
         Kind::TracePipe(_) | Kind::Random | Kind::Ashmem => None,
-        Kind::Memfd(_) => {
+        Kind::Memory(_) | Kind::Memfd(_) => {
             let mut total = 0i64;
             for v in iov {
                 match memfd::rw(fd, v.iov_base as u64, v.iov_len, None, false)? {
@@ -1322,7 +1322,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
         Kind::Ashmem => Some(-(EINVAL as i64)),
-        Kind::Memfd(_) => {
+        Kind::Memory(_) | Kind::Memfd(_) => {
             if memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
@@ -1366,7 +1366,7 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         )),
         Kind::Path(_) => Some(-(EBADF as i64)),
         Kind::ProxyFile => Some(super::proxy_file::rw(fd, &one(buf, len), Some(pos), write)),
-        Kind::Memfd(_) => {
+        Kind::Memory(_) | Kind::Memfd(_) => {
             if write && memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
@@ -1856,6 +1856,9 @@ pub fn lseek(a: [u64; 6]) -> i64 {
     if let Some(Kind::Bpf) = pin.kind() {
         return -ESPIPE;
     }
+    if let Some(Kind::Memory(o)) = pin.kind() {
+        return o.seek(a[1] as i64, a[2] as i32);
+    }
     if let Some(Kind::ProcMem(_)) = pin.kind() {
         return super::proc_mem::seek(pin.descriptor().as_raw_fd(), a[1] as i64, a[2] as i32);
     }
@@ -1995,6 +1998,9 @@ fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     stat_fd_kernel(fd)
 }
 pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
+    if let Some(o) = memfd::native::get(fd) {
+        return Ok(o.stat());
+    }
     if matches!(fdtab::get(fd), Some(Kind::Snapshot(_))) {
         return super::control::snapshot_stat(fd).map_err(|e| -(e as i64));
     }
@@ -3121,6 +3127,9 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
                     }
                     if let Some(Kind::Regular(description)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | (description.flags & O_ACCMODE);
+                    }
+                    if let Some(o) = memfd::native::get(fd) {
+                        flags = (flags & !O_ACCMODE) | o.access() as u64 | 0x8000;
                     }
                     if let Some(Kind::ProcMem(open)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | open.mode as u64;

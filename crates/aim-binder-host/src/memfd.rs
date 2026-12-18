@@ -1,4 +1,5 @@
 //! Daemon-owned executable memfd extents shared by independent clients.
+pub mod open;
 use crate::{
     mach::{self, Received},
     server::ControlReply,
@@ -67,8 +68,16 @@ pub fn holds_data(fd: i32, len: u64) -> bool {
 // must never be evicted while the open descriptions can still be passed.
 pub(crate) struct Executable {
     path: std::ffi::CString,
+    owner: Option<std::sync::Weak<std::os::fd::OwnedFd>>,
     entries: HashMap<u64, Extent>,
     seed_len: u64,
+}
+impl Executable {
+    pub(crate) fn live(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_none_or(|owner| owner.strong_count() != 0)
+    }
 }
 struct Extent {
     writer: crate::regular_scm::FilePort,
@@ -83,6 +92,7 @@ impl Drop for Extent {
 
 pub(crate) fn executable_extent(
     req: &Received,
+    registry: &open::Registry,
     live: &mut HashMap<[u8; 36], Executable>,
 ) -> Result<ControlReply, Errno> {
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -96,47 +106,73 @@ pub(crate) fn executable_extent(
     }
     let raw = mach::port_to_fd(req.ports[0]).ok_or(errno::EBADF)?;
     let _owner = unsafe { OwnedFd::from_raw_fd(raw) };
-    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
-    let mut writable = flags & libc::O_ACCMODE == libc::O_RDWR;
+    let native = registry.lookup(raw);
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(raw, &mut st) } != 0
-        || st.st_nlink != 1
-        || st.st_flags & (libc::UF_NODUMP | libc::UF_HIDDEN | libc::UF_OPAQUE)
-            != libc::UF_NODUMP | libc::UF_HIDDEN
-        || st.st_mode & 0o111 == 0
-        || flags < 0
-        || flags & libc::O_ACCMODE == libc::O_WRONLY
-    {
-        return Err(errno::EBADF);
-    }
-    for name in [c"dev.aim.memfd.seal.8", c"dev.aim.memfd.seal.10"] {
-        if unsafe { libc::fgetxattr(raw, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0 {
-            writable = false;
-        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR) {
-            return Err(errno::EPERM);
-        }
-    }
-    let key = crate::regular_file::identity_from_stat(&st).map_err(|_| errno::EINVAL)?;
-    if req.id == wire::MEMFD_TRUNCATE {
-        if flags & libc::O_ACCMODE != libc::O_RDWR || offset > st.st_size as u64 {
+    let mut seals = 0;
+    let (key, flags, writable) = if let Some((data, access)) = &native {
+        use std::sync::atomic::Ordering::Acquire;
+        let mut key = [0; 36];
+        key[..8].copy_from_slice(b"AIMMEMFD");
+        open::init(data, 0, |p| {
+            let h = unsafe { &*p.cast::<open::Header>() };
+            // The retained weak reference prevents reuse of this allocation.
+            key[8..16].copy_from_slice(&(std::sync::Arc::as_ptr(data) as u64).to_le_bytes());
+            st.st_size = h.len.load(Acquire) as i64;
+            seals = h.seals.load(Acquire);
+        })?;
+        (key, *access, *access != 0 && seals & 24 == 0)
+    } else {
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        let mut writable = flags & libc::O_ACCMODE == libc::O_RDWR;
+
+        if unsafe { libc::fstat(raw, &mut st) } != 0
+            || st.st_nlink != 1
+            || st.st_flags & (libc::UF_NODUMP | libc::UF_HIDDEN | libc::UF_OPAQUE)
+                != libc::UF_NODUMP | libc::UF_HIDDEN
+            || st.st_mode & 0o111 == 0
+            || flags < 0
+            || flags & libc::O_ACCMODE == libc::O_WRONLY
+        {
             return Err(errno::EBADF);
         }
-        if unsafe {
-            libc::fgetxattr(
-                raw,
-                c"dev.aim.memfd.seal.2".as_ptr(),
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-            )
-        } >= 0
-            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR)
+        for name in [c"dev.aim.memfd.seal.8", c"dev.aim.memfd.seal.10"] {
+            if unsafe { libc::fgetxattr(raw, name.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } >= 0 {
+                writable = false;
+            } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR) {
+                return Err(errno::EPERM);
+            }
+        }
+        let key = crate::regular_file::identity_from_stat(&st).map_err(|_| errno::EINVAL)?;
+        (key, flags, writable)
+    };
+    if req.id == wire::MEMFD_TRUNCATE {
+        if flags & libc::O_ACCMODE == libc::O_RDONLY || offset > st.st_size as u64 {
+            return Err(errno::EBADF);
+        }
+        if seals & 2 != 0
+            || (native.is_none()
+                && (unsafe {
+                    libc::fgetxattr(
+                        raw,
+                        c"dev.aim.memfd.seal.2".as_ptr(),
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                    )
+                } >= 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOATTR)))
         {
             return Err(errno::EPERM);
         }
-        let item = live.get_mut(&key).ok_or(errno::EBADF)?;
-        if unsafe { libc::ftruncate(raw, offset as i64) } < 0 {
+        let Some(item) = live.get_mut(&key) else {
+            return if native.is_some() {
+                Ok((vec![], vec![]))
+            } else {
+                Err(errno::EBADF)
+            };
+        };
+        if native.is_none() && unsafe { libc::ftruncate(raw, offset as i64) } < 0 {
             return Err(5);
         }
         item.seed_len = item.seed_len.min(offset);
@@ -156,6 +192,9 @@ pub(crate) fn executable_extent(
         // Do not retain a duplicate descriptor: its flock would prevent
         // the last-close sweep from ever reclaiming the object.
         live.retain(|id, item| {
+            if let Some(owner) = &item.owner {
+                return owner.strong_count() != 0;
+            }
             let mut stat: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::lstat(item.path.as_ptr(), &mut stat) } != 0 {
                 return std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
@@ -163,13 +202,13 @@ pub(crate) fn executable_extent(
             crate::regular_file::identity_from_stat(&stat).ok().as_ref() == Some(id)
         });
         let mut path = [0u8; libc::PATH_MAX as usize];
-        if unsafe { libc::fcntl(raw, libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
+        if native.is_none() && unsafe { libc::fcntl(raw, libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
             return Err(errno::EBADF);
         }
         let path = std::ffi::CStr::from_bytes_until_nul(&path)
             .map_err(|_| errno::EINVAL)?
             .to_owned();
-        let seed_len = if holds_data(raw, st.st_size as u64) {
+        let seed_len = if native.is_none() && holds_data(raw, st.st_size as u64) {
             st.st_size as u64
         } else {
             0
@@ -178,6 +217,9 @@ pub(crate) fn executable_extent(
             key,
             Executable {
                 path,
+                owner: native
+                    .as_ref()
+                    .map(|(data, _)| std::sync::Arc::downgrade(data)),
                 entries: HashMap::new(),
                 seed_len,
             },

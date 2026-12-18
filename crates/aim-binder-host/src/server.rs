@@ -709,14 +709,22 @@ impl Server {
     fn control_loop(self: Arc<Self>) {
         let mut buf = Buffer::default();
         let mut entries = std::collections::VecDeque::new();
-        let mut extents = HashMap::new();
+        let mut extents: HashMap<[u8; 36], crate::memfd::Executable> = HashMap::new();
+        let mut last_reap = std::time::Instant::now();
+        let mut descriptions = crate::memfd::open::Registry::default();
         let mut drain: Option<(Port, Msg)> = None;
         loop {
+            if descriptions.active() && last_reap.elapsed().as_secs() >= 1 {
+                descriptions.reap();
+                extents.retain(|_, entry| entry.live());
+                last_reap = std::time::Instant::now();
+            }
             let reply = drain.take();
             let Ok(req) = mach::receive_control(
                 &mut buf,
                 self.set,
                 reply.as_ref().map(|(to, msg)| (*to, msg)),
+                if descriptions.active() { 1000 } else { 0 },
             ) else {
                 continue;
             };
@@ -784,7 +792,14 @@ impl Server {
             } else if req.local == self.service
                 && matches!(req.id, wire::MEMFD_EXTENT | wire::MEMFD_TRUNCATE)
             {
-                crate::memfd::executable_extent(&req, &mut extents)
+                crate::memfd::executable_extent(&req, &descriptions, &mut extents)
+            } else if req.local == self.service
+                && matches!(
+                    req.id,
+                    wire::MEMFD_CREATE | wire::MEMFD_REOPEN | wire::MEMFD_RESOLVE
+                )
+            {
+                descriptions.handle(&req)
             } else if req.local == self.service && req.id == wire::FILES {
                 self.shared_files(&req)
             } else if req.local == self.service {
@@ -821,6 +836,7 @@ impl Server {
                 drain = Some((req.reply, msg));
             } else {
                 mach::reply(&mut buf, req.reply, &msg);
+                descriptions.sent();
             }
         }
     }

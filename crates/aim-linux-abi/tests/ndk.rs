@@ -668,7 +668,9 @@ fn memfd_broker() {
     let (ok, out) = guest.run(&["--binder", &name, &program, "--transfer"]);
     println!("{out}");
     assert!(
-        ok && out.contains("ok executable_transfer") && out.contains("PASS"),
+        ok && out.contains("ok daemon_description")
+            && out.contains("ok executable_transfer")
+            && out.contains("PASS"),
         "{out}"
     );
 }
@@ -684,12 +686,19 @@ fn memfd_exec_with_and_without_a_live_descriptor() {
         aim_paths::skip("the pinned NDK or the extracted image is missing");
         return;
     };
+    let name = format!("dev.aim.test.memfd.exec.{}", std::process::id());
+    let _server = aim_binder_host::server::Server::start(&name).unwrap();
     let guest = Guest::new(&image, "memfd_exec");
     let program = guest.build(&clang, "t_memfd");
     for (mode, stage) in [
         ("--closed", "stage=in-place.close-on-exec"),
         ("--open", "stage=relaunch.host-exec"),
     ] {
+        let (ok, out) = guest.run(&["--binder", &name, "--trace", &program, mode]);
+        assert!(
+            ok && out.contains("PASS") && out.contains(stage),
+            "daemon {mode}: {out}"
+        );
         let (ok, out) = guest.run(&["--trace", &program, mode]);
         assert!(
             ok && out.contains("PASS") && out.contains(stage),

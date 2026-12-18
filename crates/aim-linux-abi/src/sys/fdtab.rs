@@ -40,6 +40,7 @@ pub enum Kind {
     Signal(Arc<super::signalfd::SignalFd>),
     Sock(Arc<net::Sock>),
     Epoll(Arc<epoll::Epoll>),
+    Memory(Arc<memfd::native::Open>),
     Memfd(memfd::Key),
     Inotify(Arc<inotify::Inotify>),
     /// A directory stream: host entries read once, or a synthesized
@@ -728,8 +729,8 @@ pub(crate) fn lifecycle() -> Lifecycle {
     Lifecycle { guard: Some(guard) }
 }
 fn retire(kind: Option<Kind>) {
-    if let Some(Kind::Memfd(k)) = &kind
-        && memfd::closed(*k)
+    if let Some(k) = kind.as_ref().and_then(memfd::kind_key)
+        && memfd::closed(k)
     {
         if RETIRED.with(|owners| owners.borrow().is_some()) {
             RECLAIM_MEMFDS.set(true);
@@ -1303,9 +1304,11 @@ pub fn withdraw_guest(fd: i32) -> Result<(), crate::errno::Errno> {
 }
 
 pub fn insert(fd: i32, kind: Kind) {
-    let key = match &kind {
-        Kind::Memfd(key) => Some(*key),
-        _ => None,
+    let key = memfd::kind_key(&kind);
+    let native = if let Kind::Memory(o) = &kind {
+        Some(o.clone())
+    } else {
+        None
     };
     let install = || {
         let mut table = TABLE.write();
@@ -1313,7 +1316,7 @@ pub fn insert(fd: i32, kind: Kind) {
         table.insert(fd, kind)
     };
     let previous = match key {
-        Some(key) => memfd::install(fd, key, install),
+        Some(key) => memfd::install(fd, key, native, install),
         None => install(),
     };
     set_slow(fd, true);
@@ -1445,10 +1448,19 @@ fn refresh_visible_capability_snapshot(
             Err(crate::errno::EBADF) => continue,
             Err(error) => return Err(error),
         };
-        if classify(held.descriptor().as_raw_fd())? != aim_binder_host::proxy_file::CLASS {
-            continue;
-        }
-        held.kind = Some(Kind::ProxyFile);
+        let raw = held.descriptor().as_raw_fd();
+        let kind = match classify(raw)? {
+            aim_binder_host::proxy_file::CLASS => Kind::ProxyFile,
+            0 if super::binder::connected() && matches!(held.kind(), Some(Kind::Sock(_))) => {
+                match memfd::native::resolve(raw) {
+                    Ok(o) => Kind::Memory(o),
+                    Err(crate::errno::EBADF) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => continue,
+        };
+        held.kind = Some(kind.clone());
         held.socket_allowed = false;
         let _guard = lifecycle();
         if !visible(fd) {
@@ -1459,7 +1471,7 @@ fn refresh_visible_capability_snapshot(
         {
             continue;
         }
-        insert(fd, Kind::ProxyFile);
+        insert(fd, kind);
         publish_guest(fd)?;
     }
     Ok(())
@@ -1520,6 +1532,14 @@ pub(super) fn adopt_untyped(fd: i32) {
     }
     super::proc_mem::adopt(fd);
     if super::proc_mem::is_mem(fd) {
+        return;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } == 0
+        && st.st_mode & libc::S_IFMT == libc::S_IFSOCK
+        && let Ok(o) = memfd::native::resolve(fd)
+    {
+        insert(fd, Kind::Memory(o));
         return;
     }
     net::adopt(fd);
@@ -1584,6 +1604,7 @@ pub fn open_fds() -> Vec<i32> {
 pub fn anon_name(fd: i32) -> Option<String> {
     Some(
         match get(fd)? {
+            Kind::Memory(o) => return Some(format!("/memfd:{} (deleted)", o.name())),
             Kind::Regular(_) | Kind::Pty(_) => return None,
             Kind::Event(_) => "anon_inode:[eventfd]",
             Kind::Timer(_) => "anon_inode:[timerfd]",
@@ -2195,6 +2216,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Snapshot(a) => Arc::as_ptr(a) as *const (),
             Kind::Control(a) => Arc::as_ptr(a) as *const (),
             Kind::TracePipe(a) => Arc::as_ptr(a) as *const (),
+            Kind::Memory(o) => Arc::as_ptr(o).cast(),
             Kind::Memfd(_)
             | Kind::SyncFile
             | Kind::Random
@@ -2280,6 +2302,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(5);
                 super::dir::save(&d.lock().unwrap(), w);
             }
+            Kind::Memory(_) => w.u32(28),
             Kind::Memfd(k) => {
                 w.u32(6);
                 w.u64(k.0);
@@ -2436,6 +2459,13 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                     }
                 }
             }
+            28 => match memfd::native::resolve(fd) {
+                Ok(o) => Kind::Memory(o),
+                Err(e) => {
+                    r.fail_descriptor("memfd", fd, e);
+                    return (fd, None);
+                }
+            },
             _ => Kind::Memfd((r.u64(), r.u64())),
         };
         objects.push(k.clone());

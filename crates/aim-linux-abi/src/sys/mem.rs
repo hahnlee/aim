@@ -94,6 +94,10 @@ fn trace_stats(what: &str, addr: u64, len: u64, stats: &patch::PatchStats) {
 
 /// Fill `[b, b+len)` from `fd` at `off`.
 fn populate(b: u64, len: u64, fd: i32, off: u64) -> Result<(), i64> {
+    if super::memfd::native::get(fd).is_some() {
+        let n = super::memfd::rw(fd, b, len as usize, Some(off as i64), false).ok_or(-5i64)?;
+        return if n < 0 { Err(n) } else { Ok(()) };
+    }
     use std::os::fd::BorrowedFd;
     let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
     let description =
