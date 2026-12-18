@@ -104,6 +104,9 @@ rewriting. The loader, archive reader and copied-page refill reuse the
 owned output of an exact read. Protected reads authenticate before copyout. See the
 [WebView footprint measurement](boot-status/performance.md#private-executable-mappings).
 
+The [load-time patcher](boot-status/performance.md#branch-islands) checks
+branch reach before creating writable and executable views of a stub island.
+
 Single-buffer regular file reads use Darwin read or pread after the
 existing offset and verity checks. In 12 alternating pairs of 32,768
 cached 4 KiB reads, host thread CPU per call fell from 410 to 372 ns

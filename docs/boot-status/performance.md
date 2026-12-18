@@ -14,6 +14,19 @@ physical footprint of `webview_zygote` fell from 432.4 to 159.7 MiB
 (peak 432.7 to 160.0 MiB). The old process retained 272.5 MiB of empty
 large malloc regions. This is one process, not a system-wide RSS sum.
 
+## Branch islands
+
+Darwin may place an anonymous mapping far from its hint. The patcher checks
+the address before creating an alias and tries the low end of the branch
+window if the hints near the image fail. Unreachable sites still trap.
+
+In 12 alternating pairs from a stopped DATA clone, median CPU used by
+`webview_zygote` by ten seconds after boot fell from 137 to 61 ms,
+and retired instructions from 1.46 to 0.59 billion. The footprint stayed
+near 160 MiB. In an isolated rewrite of 9,241 Trichrome sites with both
+sides reserved beyond branch range, CPU fell from 45.62 to 11.97 ms.
+With space beside the image the same test took 2.83 and 2.84 ms.
+
 ## Syscall dispatch
 
 The Rust dispatcher samples an atomic socket-close generation on entry
