@@ -4,6 +4,16 @@
 
 Related measurements cover [files and memory](files.md) and [logging](logging.md).
 
+## APEX manifest scan
+
+At 9cfb23272, overlapping the manifest scan with property file creation
+reduced median time to `prepared` from 107.8 to 105.4 ms over 16 serial
+headless boots. The eight stopped guests had identical APEX lists.
+Median time to `sys.boot_completed=1` rose from 1.927 to 1.990 s on first
+boot and from 1.593 to 1.612 s on restart (four samples per build per
+mode). Zygote started earlier in both groups. The later variation exceeded
+the preparation saving, so the scan remains sequential.
+
 ## Runtime cleanup
 
 Guest-init moves the previous runtime aside and removes it in the

@@ -9,6 +9,10 @@ and completion markers.
 
 ## Latest check · 2026-12-18
 
+[File opens](boot-status/files.md#file-opens) now use one mount snapshot
+for FUSE and kernel filesystem selection. Isolated lookup CPU fell from
+36.7 to 13.3 ns. Full boot results varied by launch mode.
+
 Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
 can now synchronize with peers waiting in kevent on host-only buffers.
 Across 16 serial boots with the same single-buffer read path in both builds,

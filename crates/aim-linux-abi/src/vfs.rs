@@ -975,6 +975,36 @@ pub fn fuse_route(guest: &str) -> Option<FuseRoute> {
         return None;
     }
     let (mount, rest) = holder(&mounts, guest)?;
+    relative_route(mount, rest)
+}
+
+pub(crate) enum OpenMount {
+    Fuse(FuseRoute),
+    Cgroup,
+    Bpf,
+    Other,
+}
+
+/// Resolve the route and kernel filesystem against one mount snapshot.
+pub(crate) fn open_mount(guest: &str) -> OpenMount {
+    let mounts = vfs().mounts.read();
+    let Some((mount, rest)) = holder(&mounts, guest) else {
+        return OpenMount::Other;
+    };
+    if let Some(route) = relative_route(mount, rest) {
+        return OpenMount::Fuse(route);
+    }
+    match mount.fstype.as_deref() {
+        Some("bpf") => OpenMount::Bpf,
+        Some("cgroup2") => OpenMount::Cgroup,
+        Some(t) if aim_storage::cgroup_v1::Controller::from_map_kind(t).is_some() => {
+            OpenMount::Cgroup
+        }
+        _ => OpenMount::Other,
+    }
+}
+
+fn relative_route(mount: &Mount, rest: &str) -> Option<FuseRoute> {
     let mut route = mount.fuse.clone()?;
     route.relative = if rest.is_empty() {
         route.relative

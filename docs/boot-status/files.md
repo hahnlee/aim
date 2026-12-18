@@ -4,6 +4,21 @@
 
 ## File opens
 
+Four diagnostic boots at 9cfb23272 sampled the SystemServer main thread
+from its start-count property through the last complete syscall batch
+before boot completion (78–143 ms of the tail missing). In those samples,
+`openat` led syscall CPU at 31.8–39.1 ms for 695–777 opens. `ioctl` used
+23.4–26.7 ms of CPU over 91–166 ms elapsed. These include timer overhead
+and exclude work on other threads.
+
+Ordinary open now selects the FUSE route or kernel filesystem from one
+mount snapshot. In a temporary release test on a tmpfs mount without FUSE,
+50,000 lookups per batch took a median 36.7 vs 13.3 ns of thread CPU per
+lookup in 16 alternating pairs, all lower. This isolates routing only.
+Across 16 serial headless boots (four per build per mode), median boot
+time was 2.015 vs 1.946 s on first boot and 1.600 vs 1.667 s on restart.
+The full-boot effect is inconclusive.
+
 For an existing file, effective DAC capabilities can settle the requested
 read and write checks before loading guest ownership and mode. Truncation
 always requests write permission. Path search, file type, read-only mount,

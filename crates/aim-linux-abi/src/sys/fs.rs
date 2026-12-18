@@ -262,7 +262,8 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
             None => -(crate::errno::ENODEV as i64),
         };
     }
-    if let Some(route) = vfs::fuse_route(&r.guest) {
+    let mount = vfs::open_mount(&r.guest);
+    if let vfs::OpenMount::Fuse(route) = mount {
         return match super::fuse_client::open_fd(route, r.guest.clone(), flags as u32, mode as u32)
         {
             Ok(fd) => {
@@ -292,10 +293,7 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // The kernel log is a character device on Linux: O_TRUNC leaves it.
     // A cgroup hierarchy's files are the kernel's (kernfs): none can be
     // made, and O_TRUNC leaves a control file.
-    let fstype = vfs::fstype(&r.guest);
-    let cgroup = fstype.as_deref().is_some_and(|t| {
-        t == "cgroup2" || aim_storage::cgroup_v1::Controller::from_map_kind(t).is_some()
-    });
+    let cgroup = matches!(mount, vfs::OpenMount::Cgroup);
     if cgroup && let Some(host) = super::control::resolved(&r) {
         if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
             return -(errno::EEXIST as i64);
@@ -333,7 +331,7 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // bpffs has no `create` (BPF_OBJ_PIN makes its files), and a pin opens
     // as no file (bpffs_obj_open; bpffs_map_open without a printer): EIO,
     // after `may_open`'s checks.
-    if fstype.as_deref() == Some("bpf") && flags & O_PATH == 0 {
+    if matches!(mount, vfs::OpenMount::Bpf) && flags & O_PATH == 0 {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } != 0 {
             if flags & O_CREAT != 0 {
