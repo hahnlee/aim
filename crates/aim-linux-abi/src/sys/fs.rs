@@ -3209,10 +3209,21 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
             )
         } as i64);
     }
-    let pin = match fdtab::pin_guest(a[0] as i32) {
-        Ok(pin) => pin,
-        Err(error) => return -(error as i64),
-    };
+    let fd = a[0] as i32;
+    if a[1] as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ {
+        return match fdtab::pin_binder_ioctl(fd) {
+            Ok(pin) => ioctl_pinned(a, pin),
+            Err(error) => -(error as i64),
+        };
+    }
+    match fdtab::pin_guest(fd) {
+        Ok(pin) => ioctl_pinned(a, pin),
+        Err(error) => -(error as i64),
+    }
+}
+
+fn ioctl_pinned(a: [u64; 6], owner: impl std::borrow::Borrow<fdtab::Pinned>) -> i64 {
+    let pin = owner.borrow();
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
     if is_path_fd(fd) {
@@ -3247,7 +3258,7 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
                 .unwrap_or_else(|error| -(error as i64));
         }
     }
-    if let Some(result) = super::fsverity_ioctl::ioctl(&pin, req, arg) {
+    if let Some(result) = super::fsverity_ioctl::ioctl(pin, req, arg) {
         return result;
     }
     if super::fuse_device::is_device(fd) {
@@ -3282,7 +3293,7 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
             && super::fork::native::enabled()
             && let Some(th) = super::thread::current()
         {
-            drop(pin);
+            drop(owner);
             th.fork_wait.finish_wait(th);
         }
         return r;
