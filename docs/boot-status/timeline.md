@@ -1,6 +1,6 @@
 # Boot timing and socket measurements
 
-[Boot status](../boot-status.md)
+[Boot flow](../boot-flow.md) · [Boot status](../boot-status.md)
 
 Related measurements cover [files and memory](files.md) and [logging](logging.md).
 
