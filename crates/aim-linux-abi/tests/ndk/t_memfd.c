@@ -270,6 +270,18 @@ static void partial_exec_conversion(void) {
   CHECK(pread(fd, &c, 1, 2 * PAGE) == 1 && c == 'Z');
   CHECK(mid[0] == 'M');
   CHECK(pwrite(fd, "X", 1, PAGE) == 1 && mid[0] == 'X');
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    if (mid[0] != 'X' || pwrite(fd, "Y", 1, PAGE) != 1) _exit(1);
+    _exit(0);
+  }
+  if (child > 0) {
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(mid[0] == 'Y');
+    CHECK(pread(fd, &c, 1, PAGE) == 1 && c == 'Y');
+  }
   munmap(mid, PAGE);
   close(fd);
 }

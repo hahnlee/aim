@@ -26,7 +26,7 @@
 //! Darwin refuses executable views of file-backed shared memory (ADR 0012,
 //! "Platform probes"). ART's JIT maps one memfd twice, RW and RX. When a
 //! memfd is first mapped (or mprotect'ed) executable in a process, its
-//! contents move to anonymous memory inherited as shared by fork children;
+//! contents move to a named Mach VM object shared with fork children;
 //! every existing view is remapped onto it, and later mappings alias it with
 //! `mach_vm_remap`, which gives the dual views. From then on that process's
 //! reads and writes through the fd use the same memory.
@@ -1040,9 +1040,18 @@ fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
         .max()
         .unwrap_or(0);
     let size = file_size.max(extent).max(min_size).div_ceil(PAGE) * PAGE;
-    let base = super::mem::allocate(size)?;
-    // Fork children share it, as they share the file.
-    super::mem::inherit_shared(base, size);
+    let base = {
+        use super::arena;
+        use aim_binder_host::mach;
+        let _placing = arena::placing();
+        let addr =
+            mach::new_executable_memory(size, arena::LO).map_err(|_| -(errno::ENOMEM as i64))?;
+        if !arena::contains(addr, size) {
+            mach::unmap(addr, size);
+            return Err(-(errno::ENOMEM as i64));
+        }
+        addr
+    };
     match fd {
         // A file with no blocks once what its mappings wrote is flushed
         // holds only zeros, as the fresh memory does: ART sizes its JIT

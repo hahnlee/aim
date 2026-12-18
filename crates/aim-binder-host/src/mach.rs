@@ -206,16 +206,34 @@ const VM_INHERIT_NONE: u32 = 2;
 /// Fresh shared memory of `len` bytes, mapped read-write here. Returns the
 /// memory entry (a send right) and the local address.
 pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
+    named_memory(len, 0, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE)
+}
+
+/// A fork-shared object for dual RW and RX mappings. The initial mapping
+/// is writable, with execute only in its maximum protection.
+pub fn new_executable_memory(len: u64, hint: u64) -> Result<u64, Kern> {
+    let (entry, addr) = named_memory(
+        len,
+        hint,
+        VM_PROT_READ | VM_PROT_WRITE | libc::PROT_EXEC,
+        VM_INHERIT_SHARE,
+    )?;
+    // The mapping now owns a reference to the object.
+    release_send(entry);
+    Ok(addr)
+}
+
+fn named_memory(len: u64, hint: u64, maximum: i32, inheritance: u32) -> Result<(Port, u64), Kern> {
     let mut size = len;
     let mut entry = NULL;
-    let mut addr = 0u64;
+    let mut addr = hint;
     // SAFETY: creating and mapping a named entry in our own task.
     unsafe {
         check(mach_make_memory_entry_64(
             task(),
             &mut size,
             0,
-            MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE,
+            MAP_MEM_NAMED_CREATE | maximum,
             &mut entry,
             NULL,
         ))?;
@@ -229,8 +247,8 @@ pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
             0,
             0,
             VM_PROT_READ | VM_PROT_WRITE,
-            VM_PROT_READ | VM_PROT_WRITE,
-            VM_INHERIT_NONE,
+            maximum,
+            inheritance,
         )) {
             release_send(entry);
             return Err(kr);
