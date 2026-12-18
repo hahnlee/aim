@@ -38,6 +38,7 @@ struct Table {
     memfd_owner: AtomicI32,
     inode_epoch: AtomicU64,
     inode_locks: [super::inode_lock::Bucket; 256],
+    offset_locks: [super::inode_lock::Bucket; 256],
     creations: [Creations; CREATION_SLOTS],
     journal: Journal,
     entries: [Entry; SLOTS],
@@ -586,6 +587,14 @@ impl InodeState {
         // SAFETY: the guard borrows the mapping. Only atomic fields are accessed.
         let bucket = unsafe { &(*(self.0.0 as *const Table)).inode_locks[(hash >> 56) as usize] };
         bucket.lock(device, inode)
+    }
+
+    // Offset operations can nest metadata changes on the same inode.
+    // Keep the two lock domains independent.
+    pub(crate) fn lock_offset(&self, device: i32, slot: u64) -> io::Result<super::InodeLock<'_>> {
+        // The lease slot already contains 62 bits of the identity digest.
+        let bucket = unsafe { &(*(self.0.0 as *const Table)).offset_locks[(slot & 255) as usize] };
+        bucket.lock(device, slot)
     }
 
     pub fn epoch(&self) -> &AtomicU64 {

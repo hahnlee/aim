@@ -15,7 +15,7 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -88,7 +88,6 @@ struct Inner {
     directory: Arc<LeaseDirectory>,
     identity: Identity,
     slot: i64,
-    offset: OffsetFile,
 }
 #[derive(Clone)]
 pub struct Inode(Arc<Inner>);
@@ -97,6 +96,7 @@ pub struct Inode(Arc<Inner>);
 struct LeaseDirectory {
     /// As the caller names it.
     given: PathBuf,
+    offsets: OnceLock<crate::kernfs::InodeState>,
     /// Canonical.
     path: PathBuf,
     descriptor: PrivateFd,
@@ -106,20 +106,6 @@ static DIRECTORIES: Mutex<Vec<Arc<LeaseDirectory>>> = Mutex::new(Vec::new());
 pub struct Admission {
     inode: Inode,
     _metadata: PrivateFd,
-}
-/// The offset lock file, opened once per handle instead of for each
-/// position-dependent operation: its flock excludes other processes and
-/// other handles of the inode, which have their own open file, and `held`
-/// excludes this handle's threads, which share the one open file and so its
-/// flock.
-struct OffsetFile {
-    descriptor: std::sync::OnceLock<PrivateFd>,
-    held: Mutex<bool>,
-    released: Condvar,
-}
-/// Serializes position-dependent operations until dropped.
-pub struct OffsetLock {
-    inode: Inode,
 }
 pub struct WriterLease {
     inode: Inode,
@@ -188,6 +174,7 @@ fn lease_directory(given: &Path) -> io::Result<Arc<LeaseDirectory>> {
     }
     let directory = Arc::new(LeaseDirectory {
         given: given.to_path_buf(),
+        offsets: OnceLock::new(),
         path,
         descriptor,
         node: (stat.st_dev, stat.st_ino),
@@ -259,11 +246,6 @@ impl Inode {
             directory,
             identity,
             slot: identity.slot(),
-            offset: OffsetFile {
-                descriptor: std::sync::OnceLock::new(),
-                held: Mutex::new(false),
-                released: Condvar::new(),
-            },
         })))
     }
     pub fn identity(&self) -> Identity {
@@ -338,42 +320,26 @@ impl Inode {
             _metadata: metadata,
         })
     }
-    /// Open the offset lock file now rather than at the first
-    /// position-dependent operation, so that running out of descriptors
-    /// fails the open of the file, not a later read or write.
-    pub fn keep_offset_lock(&self) -> io::Result<()> {
-        self.offset_file().map(|_| ())
-    }
-    fn offset_file(&self) -> io::Result<&PrivateFd> {
-        if let Some(descriptor) = self.0.offset.descriptor.get() {
-            return Ok(descriptor);
+    // The lease directory lives directly under the runtime root. Attach
+    // once before publishing a description so I/O needs no spare host FD.
+    fn offsets(&self) -> io::Result<&crate::kernfs::InodeState> {
+        let directory = &self.0.directory;
+        if let Some(state) = directory.offsets.get() {
+            return Ok(state);
         }
-        let opened = self.lock_file("offset", libc::O_WRONLY)?;
-        Ok(self.0.offset.descriptor.get_or_init(|| opened))
+        let root = directory.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let state = crate::kernfs::InodeState::open(root)?;
+        Ok(directory.offsets.get_or_init(|| state))
     }
-    pub fn offset_lock(&self) -> io::Result<OffsetLock> {
+    pub fn prepare_offsets(&self) -> io::Result<()> {
+        self.offsets().map(|_| ())
+    }
+    pub fn offset_lock(&self) -> io::Result<crate::kernfs::InodeLock<'_>> {
         if Identity::from_fd(self.source())? != self.identity() {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        let descriptor = self.offset_file()?;
-        let offset = &self.0.offset;
-        let mut held = offset.held.lock().unwrap_or_else(|e| e.into_inner());
-        while *held {
-            held = offset
-                .released
-                .wait(held)
-                .unwrap_or_else(|e| e.into_inner());
-        }
-        *held = true;
-        drop(held);
-        if let Err(error) = locked(descriptor.as_fd(), self.slot(), libc::LOCK_EX) {
-            *offset.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
-            offset.released.notify_one();
-            return Err(error);
-        }
-        Ok(OffsetLock {
-            inode: self.clone(),
-        })
+        self.offsets()?
+            .lock_offset(self.identity().dev as i32, self.slot() as u64)
     }
     /// Adopt the actual carrier under admission and verify that it is an
     /// open file of the writers lock file at this inode's slot.
@@ -472,23 +438,6 @@ impl WriterLease {
     }
     pub fn into_fd(self) -> io::Result<OwnedFd> {
         self.descriptor.into_fd()
-    }
-}
-impl Drop for OffsetLock {
-    fn drop(&mut self) {
-        let offset = &self.inode.0.offset;
-        let mut held = offset.held.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(descriptor) = offset.descriptor.get() {
-            // An unlock of a lock this open file holds cannot block.
-            if let Err(error) = locked(descriptor.as_fd(), self.inode.slot(), libc::LOCK_UN) {
-                eprintln!(
-                    "aim-storage: unlocking the offset lock of {}: {error}",
-                    self.inode.identity().name()
-                );
-            }
-        }
-        *held = false;
-        offset.released.notify_one();
     }
 }
 impl ExclusiveLease {
@@ -945,7 +894,6 @@ pub(crate) mod tests {
         }
         let fixture = Fixture::new();
         let inode = &fixture.inode;
-        assert_eq!(access(inode.offset_file().unwrap()), libc::O_WRONLY);
         let admission = inode.admission().unwrap();
         assert_eq!(access(&admission._metadata), libc::O_WRONLY);
         let writer = admission.writer().unwrap();
@@ -969,10 +917,11 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let inode = &fixture.inode;
         let _lock = inode.offset_lock().unwrap();
-        let offset = inode.offset_file().unwrap();
-        assert_eq!(
-            unsafe { libc::lseek(offset.as_raw_fd(), 0, libc::SEEK_CUR) },
-            0
+        assert!(
+            !inode
+                .directory()
+                .join(format!("{:x}.offset", inode.identity().dev))
+                .exists()
         );
 
         let writer = inode
