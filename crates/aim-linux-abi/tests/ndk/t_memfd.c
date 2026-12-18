@@ -281,6 +281,87 @@ static void seals_across_scm_rights(void) {
   close(sv[0]);
 }
 
+// The recipient already exists when the sender creates the executable
+// object. It extends the object beyond a broker extent, then exits.
+static void executable_transfer(void) {
+  const off_t tail = 3 * 1024 * 1024;
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    close(sv[0]);
+    int ro = recv_fd(sv[1]);
+    char c;
+    if (ro < 0 || pread(ro, &c, 1, 0) != 1 || c != 'A') _exit(4);
+    char* r = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, ro, 0);
+    if (r == MAP_FAILED || mprotect(r, PAGE, PROT_READ | PROT_WRITE) == 0) _exit(5);
+    int fd = recv_fd(sv[1]);
+    if (fd < 0 || pread(fd, &c, 1, 0) != 1 || c != 'A') _exit(1);
+    if (pwrite(fd, "Z", 1, tail) != 1) _exit(2);
+    char* w = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (w == MAP_FAILED || w[0] != 'A') _exit(3);
+    w[0] = 'B';
+    if (r[0] != 'B') _exit(6);
+    _exit(0);
+  }
+  close(sv[1]);
+  int fd = memfd_create("transfer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* x = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(x != MAP_FAILED && pwrite(fd, "A", 1, 0) == 1);
+  int ro = reopen(fd, O_RDONLY);
+  CHECK(ro >= 0 && send_fd(sv[0], ro) == 0);
+  close(ro);
+  CHECK(send_fd(sv[0], fd) == 0);
+  close(sv[0]);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(x[0] == 'B');
+  char c;
+  CHECK(pread(fd, &c, 1, tail) == 1 && c == 'Z');
+  FORK_OR_SKIP(shrinker);
+  if (shrinker == 0) {
+    if (ftruncate(fd, 0) || ftruncate(fd, tail + PAGE)) _exit(7);
+    _exit(0);
+  }
+  CHECK(waitpid(shrinker, &status, 0) == shrinker && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(x[0] == 0 && pread(fd, &c, 1, tail) == 1 && c == 0);
+  CHECK(munmap(x, PAGE) == 0);
+  close(fd);
+}
+
+// Here the child inherits an already converted source, then the parent
+// extends it into an entry which did not exist at fork.
+static void executable_growth_after_fork(void) {
+  int fd = memfd_create("late", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* first = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(first != MAP_FAILED);
+  int go[2];
+  CHECK(pipe(go) == 0);
+  const off_t pos = 4 * 1024 * 1024;
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    char c;
+    close(go[1]);
+    if (read(go[0], &c, 1) != 1) _exit(1);
+    if (pread(fd, &c, 1, pos) != 1 || c != 'G') _exit(2);
+    if (pwrite(fd, "C", 1, pos + 1) != 1) _exit(3);
+    _exit(0);
+  }
+  close(go[0]);
+  CHECK(pwrite(fd, "G", 1, pos) == 1);
+  CHECK(write(go[1], "!", 1) == 1);
+  close(go[1]);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  char b[2];
+  CHECK(pread(fd, b, 2, pos) == 2 && !memcmp(b, "GC", 2));
+  CHECK(munmap(first, PAGE) == 0);
+  close(fd);
+}
+
 static void executable_growth(void) {
   int fd = memfd_create("grow", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
@@ -294,6 +375,15 @@ static void executable_growth(void) {
   CHECK(all[0] == 'A' && all[PAGE] == 0 && all[2 * PAGE] == 'Z' && all[3 * PAGE] == 0);
   all[0] = 'B';
   CHECK(first[0] == 'B');
+  int ro = reopen(fd, O_RDONLY);
+  CHECK(ro >= 0);
+  char* read_view = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, ro, 0);
+  CHECK(read_view != MAP_FAILED && read_view[0] == 'B');
+  CHECK(mprotect(read_view, PAGE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+  CHECK(mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED &&
+        errno == EACCES);
+  munmap(read_view, PAGE);
+  close(ro);
   FORK_OR_SKIP(child);
   if (child == 0) {
     if (pwrite(fd, "T", 1, 3 * PAGE) != 1 || first[0] != 'B') _exit(1);
@@ -706,6 +796,10 @@ static void exec_views(const char* program, int keep_fd) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--transfer")) {
+    RUN(executable_transfer);
+    RUN(executable_growth_after_fork);
+  }
   if (argc == 2 && !strcmp(argv[1], "--replaced")) {
     DONE();
   }

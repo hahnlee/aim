@@ -522,6 +522,44 @@ impl Client {
         status(&result??)?.u32()
     }
 
+    pub fn truncate_memfd(&self, fd: i32, len: u64) -> Result<(), Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: wire::MEMFD_TRUNCATE,
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: len.to_le_bytes().to_vec(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        for &port in &reply.ports {
+            mach::release_send(port);
+        }
+        status(&reply)?;
+        if reply.data.len() != 4 || !reply.ports.is_empty() {
+            return Err(wire::EPROTO);
+        }
+        Ok(())
+    }
+
+    /// Request a shared executable extent. A fileport authenticates the
+    /// description independently for every request, including cache hits.
+    pub fn memfd_extent(&self, fd: i32, offset: u64) -> Result<(mach::Port, bool), Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: wire::MEMFD_EXTENT,
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: offset.to_le_bytes().to_vec(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let result = status(&reply);
+        if result.is_err() || reply.data.len() != 5 || reply.ports.len() != 1 || reply.data[4] > 1 {
+            for &port in &reply.ports {
+                mach::release_send(port);
+            }
+            return Err(result.err().unwrap_or(wire::EPROTO));
+        }
+        Ok((reply.ports[0], reply.data[4] == 1))
+    }
+
     /// Returns a shared memfd entry. The caller owns the send right.
     pub fn memfd_entry(&self, fd: i32, size: u64, writable: bool) -> Result<mach::Port, Errno> {
         let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);

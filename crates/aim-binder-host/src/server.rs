@@ -626,7 +626,7 @@ impl OpenFile {
 }
 
 /// Ports to send back, and payload after the status word.
-type ControlReply = (Vec<(Port, u32)>, Vec<u8>);
+pub(crate) type ControlReply = (Vec<(Port, u32)>, Vec<u8>);
 
 pub struct Server {
     socket_service: crate::socket_scm::Service,
@@ -709,6 +709,7 @@ impl Server {
     fn control_loop(self: Arc<Self>) {
         let mut buf = Buffer::default();
         let mut entries = std::collections::VecDeque::new();
+        let mut extents = HashMap::new();
         let mut drain: Option<(Port, Msg)> = None;
         loop {
             let reply = drain.take();
@@ -780,6 +781,10 @@ impl Server {
                 && matches!(req.id, wire::MEMFD_READER | wire::MEMFD_WRITER)
             {
                 memfd_entry(&req, &mut entries)
+            } else if req.local == self.service
+                && matches!(req.id, wire::MEMFD_EXTENT | wire::MEMFD_TRUNCATE)
+            {
+                crate::memfd::executable_extent(&req, &mut extents)
             } else if req.local == self.service && req.id == wire::FILES {
                 self.shared_files(&req)
             } else if req.local == self.service {

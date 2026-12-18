@@ -26,8 +26,11 @@
 //! Darwin refuses executable views of file-backed shared memory (ADR 0012,
 //! "Platform probes"). ART's JIT maps one memfd twice, RW and RX. When a
 //! memfd is first mapped (or mprotect'ed) executable in a process, its
-//! contents move to a named Mach VM object shared with fork children;
-//! every existing view is remapped onto it, and later mappings alias it with
+//! contents move to named Mach VM objects. For writable executable
+//! descriptions the Binder host retains the entries for later FD receivers
+//! and serves the same offsets to processes extending them after fork.
+//! Standalone runs keep local objects shared with fork children.
+//! Existing views are remapped and later mappings alias the pages with
 //! `mach_vm_remap`, which gives the dual views. From then on that process's
 //! reads and writes through the fd use the same memory.
 //!
@@ -50,6 +53,7 @@
 //! MFD_NOEXEC_SEAL for a memfd asked for with neither, and from scope 2
 //! refuses one without MFD_NOEXEC_SEAL.
 
+use aim_binder_host::memfd::holds_data;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::fd::AsRawFd;
@@ -830,6 +834,9 @@ pub(super) fn truncate(fd: i32, len: i64, k: Key) -> i64 {
     if resize_sealed(fd, len as u64) {
         return -(EPERM as i64);
     }
+    if len < st.st_size && distributed(fd) {
+        return super::binder::truncate_memfd(fd, len as u64).map_or_else(|e| -(e as i64), |()| 0);
+    }
     let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
     if result == 0 && len < st.st_size {
         discard_tail(k, len as u64);
@@ -854,6 +861,12 @@ pub fn reopen(fd: i32, host_flags: i32) -> Option<i64> {
     if truncating && resize_sealed(fd, 0) {
         return Some(-(EPERM as i64));
     }
+    let remote = truncating && distributed(fd);
+    let host_flags = if remote {
+        host_flags & !libc::O_TRUNC
+    } else {
+        host_flags
+    };
     let mut path = [0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH into a local buffer, then opening that file.
     let new = unsafe {
@@ -875,7 +888,17 @@ pub fn reopen(fd: i32, host_flags: i32) -> Option<i64> {
         unsafe { libc::close(new) };
         return Some(-(libc::ENOENT as i64));
     }
-    if truncating {
+    if remote {
+        let writer = if host_flags & libc::O_ACCMODE == libc::O_RDWR {
+            new
+        } else {
+            fd
+        };
+        if let Err(e) = super::binder::truncate_memfd(writer, 0) {
+            unsafe { libc::close(new) };
+            return Some(-(e as i64));
+        }
+    } else if truncating {
         discard_tail(key_of(&st), 0);
     }
     drop(_guard);
@@ -917,7 +940,8 @@ fn mapped_writable(k: Key) -> bool {
 /// (`memfd_check_seals_mmap` clears `VM_MAYWRITE`).
 pub fn seal_view(fd: i32, base: u64, len: u64, prot: i32) {
     if prot & libc::PROT_WRITE == 0
-        && seals(fd).is_some_and(|s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
+        && (unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDONLY
+            || seals(fd).is_some_and(|s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0))
     {
         // SAFETY: lowering the maximum protection of our own new view.
         if let Some(view) = vmmap::info_at(base) {
@@ -1064,17 +1088,83 @@ fn executable_range(size: u64) -> Result<u64, i64> {
     Ok(base)
 }
 
+const EXTENT_ATTR: &CStr = c"dev.aim.memfd.extents";
+const EXTENT: u64 = aim_binder_host::wire::MEMFD_EXTENT_SIZE;
+
+fn distributed(fd: i32) -> bool {
+    unsafe { libc::fgetxattr(fd, EXTENT_ATTR.as_ptr(), std::ptr::null_mut(), 0, 0, 0) == 1 }
+}
+
+// Map the daemon's entries into one contiguous source. An extent keeps
+// its identity across independent growth in different processes.
+fn distributed_range(fd: i32, size: u64) -> Result<u64, i64> {
+    use crate::patch::vm::{VM_FLAGS_FIXED, VM_FLAGS_OVERWRITE, mach_vm_map, task};
+    let base = super::mem::allocate(size)?;
+    let result = (|| {
+        let mut offset = 0;
+        while offset < size {
+            let (entry, writable) =
+                super::binder::memfd_extent(fd, offset).map_err(|e| -(e as i64))?;
+            let mut at = base + offset;
+            // SAFETY: replace only our reservation. The source is RW,
+            // with execute available on a separately protected alias.
+            let kr = unsafe {
+                mach_vm_map(
+                    task(),
+                    &mut at,
+                    (size - offset).min(EXTENT),
+                    0,
+                    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                    entry,
+                    0,
+                    0,
+                    if writable { 3 } else { 1 },
+                    if writable { 7 } else { 5 },
+                    0,
+                )
+            };
+            aim_binder_host::mach::release_send(entry);
+            if kr != 0 {
+                return Err(-(errno::ENOMEM as i64));
+            }
+            offset += EXTENT;
+        }
+        Ok(base)
+    })();
+    if result.is_err() {
+        aim_binder_host::mach::unmap(base, size);
+    }
+    result
+}
+
 // RECLAIM pins the current contiguous source during I/O and replacement.
 // Re-aliasing its prefix (instead of copying it) preserves existing mappings,
 // including aliases inherited by fork children.
 fn grow(k: Key, fd: i32, old: (u64, u64), end: u64) -> Result<(u64, u64), i64> {
-    if end <= old.1 {
-        return Ok(old);
-    }
-    let end = end.max(old.1.saturating_mul(2).min(old.1 + (64 << 20)));
+    let end = if end <= old.1 {
+        if vmmap::info_at(old.0).is_some_and(|r| r.prot & 2 != 0)
+            || unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE != libc::O_RDWR
+            || write_sealed(fd)
+        {
+            return Ok(old);
+        }
+        old.1
+    } else {
+        end.max(old.1.saturating_mul(2).min(old.1 + (64 << 20)))
+    };
     let size = end.checked_add(PAGE - 1).ok_or(-(libc::EFBIG as i64))? & !(PAGE - 1);
-    let base = executable_range(size)?;
-    let result = super::mem::remap_shared(base, old.0, old.1).and_then(|()| {
+    let remote = distributed(fd);
+    let base = if remote {
+        distributed_range(fd, size)?
+    } else {
+        executable_range(size)?
+    };
+    let prefix = if remote {
+        Ok(())
+    } else {
+        super::mem::remap_shared(base, old.0, old.1)
+    };
+    let result = prefix.and_then(|()| {
         with(|m| {
             let f = m.get_mut(&k).ok_or(-(errno::ENOENT as i64))?;
             publish_viewer(f, Some(fd), &format!("{base:x}:{size:x}")).map_err(|e| -(e as i64))?;
@@ -1126,8 +1216,29 @@ fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
         .max()
         .unwrap_or(0);
     let size = file_size.max(extent).max(min_size).div_ceil(PAGE) * PAGE;
-    let base = executable_range(size)?;
+    let remote = fd.filter(|&fd| {
+        distributed(fd)
+            || (super::binder::connected()
+                && unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDWR
+                && stat_fd(fd).is_some_and(|st| st.st_mode & 0o111 != 0)
+                && !write_sealed(fd))
+    });
+    let base = if let Some(fd) = remote {
+        let base = distributed_range(fd, size)?;
+        if !distributed(fd)
+            && unsafe { libc::fsetxattr(fd, EXTENT_ATTR.as_ptr(), c"1".as_ptr().cast(), 1, 0, 0) }
+                < 0
+        {
+            let e = errno::last();
+            aim_binder_host::mach::unmap(base, size);
+            return Err(-(e as i64));
+        }
+        base
+    } else {
+        executable_range(size)?
+    };
     match fd {
+        Some(_) if remote.is_some() => {}
         // ART sizes its JIT cache to capacity before mapping it twice.
         // Leave untouched pages demand-zero in the executable object.
         Some(fd) if !holds_data(fd, file_size) => {}
@@ -1270,58 +1381,6 @@ pub fn note_alias(from: u64, to: u64, len: u64) {
     }
 }
 
-/// A sparse vnode can still have dirty pages in the unified buffer cache.
-/// Query residency without faulting them in or forcing writeback. Check
-/// allocation last to catch pages written back and evicted during the scan.
-/// On any uncertainty, seed the Mach object through the normal read path.
-fn holds_data(fd: i32, len: u64) -> bool {
-    if len == 0 {
-        return false;
-    }
-    let allocated = || stat_fd(fd).is_none_or(|st| st.st_blocks != 0 || st.st_size as u64 != len);
-    if allocated() {
-        return true;
-    }
-    // SAFETY: a temporary read-only view of the pinned source descriptor.
-    let base = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len as usize,
-            libc::PROT_READ,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        )
-    };
-    if base == libc::MAP_FAILED {
-        return true;
-    }
-    let mut pages = [0 as libc::c_char; 512];
-    let mut offset = 0;
-    let mut resident = false;
-    while offset < len {
-        let bytes = (len - offset).min(PAGE * pages.len() as u64);
-        // SAFETY: page-aligned range within the view, one byte per page.
-        if unsafe {
-            libc::mincore(
-                base.add(offset as usize),
-                bytes as usize,
-                pages.as_mut_ptr(),
-            )
-        } != 0
-            || pages[..bytes.div_ceil(PAGE) as usize]
-                .iter()
-                .any(|&v| v != 0)
-        {
-            resident = true;
-            break;
-        }
-        offset += bytes;
-    }
-    unsafe { libc::munmap(base, len as usize) };
-    resident || allocated()
-}
-
 /// What [`map_shared`] did.
 pub enum Shared {
     /// Mapped, or failed: the mmap's result.
@@ -1397,7 +1456,11 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
     // A shared view of a description open for writing may be written
     // (`VM_MAYWRITE`), whatever its protection now.
     // SAFETY: plain fcntl.
-    let writable = unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDWR;
+    let access = unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE;
+    let writable = access == libc::O_RDWR;
+    if access == libc::O_WRONLY || !writable && prot & libc::PROT_WRITE != 0 {
+        return Shared::Done(-(errno::EACCES as i64));
+    }
     if writable {
         note_viewer(k, fd);
     }
@@ -1406,7 +1469,7 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
         return Shared::Done(-(EPERM as i64));
     }
     let anon = with(|m| m.get(&k).and_then(|f| f.anon));
-    if anon.is_none() && prot & libc::PROT_EXEC == 0 {
+    if anon.is_none() && prot & libc::PROT_EXEC == 0 && !distributed(fd) {
         let fixed_size = F_SEAL_SHRINK | F_SEAL_GROW;
         if fixed
             || addr != super::arena::LO
@@ -1511,11 +1574,34 @@ pub fn before_exec_protect(lo: u64, hi: u64) -> Result<(), i64> {
 /// memory. None: not a converted memfd (use the file).
 pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Option<i64> {
     let k = key(fd)?;
+    let attach = with(|m| m.get(&k).is_some_and(|f| f.anon.is_none()));
+    if attach && !distributed(fd) {
+        return if write && write_sealed(fd) {
+            Some(-(EPERM as i64))
+        } else {
+            None
+        };
+    }
+    let _seals = if attach || write {
+        match state_lock() {
+            Ok(lock) => Some(lock),
+            Err(e) => return Some(e),
+        }
+    } else {
+        None
+    };
     if write && write_sealed(fd) {
         return Some(-(EPERM as i64));
     }
     let _guard = RECLAIM.lock().unwrap();
-    let old = with(|m| m.get(&k).and_then(|f| f.anon))?;
+    let old = if attach {
+        match convert(k, Some(fd), PAGE) {
+            Ok(r) => r,
+            Err(e) => return Some(e),
+        }
+    } else {
+        with(|m| m.get(&k).and_then(|f| f.anon))?
+    };
     let Some(st) = stat_fd(fd) else {
         return Some(-(errno::last() as i64));
     };
@@ -1550,6 +1636,9 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
     let n = (len as u64).min(end.saturating_sub(at));
     if n == 0 {
         return Some(0);
+    }
+    if write && vmmap::info_at(base).is_none_or(|r| r.prot & 2 == 0) {
+        return Some(-(EPERM as i64));
     }
     // SAFETY: inside the memfd's memory and the guest buffer.
     unsafe {

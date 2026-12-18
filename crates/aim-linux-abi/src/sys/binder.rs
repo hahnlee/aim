@@ -49,6 +49,27 @@ pub(super) fn create_path(
         .create_path(fd, flags, reference)
 }
 
+pub(super) fn truncate_memfd(fd: i32, len: u64) -> Result<(), i32> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or(ENODEV)?
+        .truncate_memfd(fd, len)
+}
+
+pub(super) fn memfd_extent(
+    fd: i32,
+    offset: u64,
+) -> Result<(aim_binder_host::mach::Port, bool), i32> {
+    CLIENT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .ok_or(ENODEV)?
+        .memfd_extent(fd, offset)
+}
+
 pub(super) fn memfd_entry(
     fd: i32,
     size: u64,

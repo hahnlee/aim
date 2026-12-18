@@ -656,6 +656,24 @@ fn jit() {
 }
 
 #[test]
+fn memfd_broker() {
+    let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
+        aim_paths::skip("the pinned NDK or the extracted image is missing");
+        return;
+    };
+    let guest = Guest::new(&image, "memfd_broker");
+    let program = guest.build(&clang, "t_memfd");
+    let name = format!("dev.aim.test.extent.{}", std::process::id());
+    let _server = aim_binder_host::server::Server::start(&name).unwrap();
+    let (ok, out) = guest.run(&["--binder", &name, &program, "--transfer"]);
+    println!("{out}");
+    assert!(
+        ok && out.contains("ok executable_transfer") && out.contains("PASS"),
+        "{out}"
+    );
+}
+
+#[test]
 fn memfd() {
     check("t_memfd", &[]);
 }

@@ -223,6 +223,15 @@ pub fn new_executable_memory(len: u64, hint: u64) -> Result<u64, Kern> {
     Ok(addr)
 }
 
+pub(crate) fn executable_entry(len: u64) -> Result<(Port, u64), Kern> {
+    named_memory(
+        len,
+        0,
+        VM_PROT_READ | VM_PROT_WRITE | libc::PROT_EXEC,
+        VM_INHERIT_NONE,
+    )
+}
+
 fn named_memory(len: u64, hint: u64, maximum: i32, inheritance: u32) -> Result<(Port, u64), Kern> {
     let mut size = len;
     let mut entry = NULL;

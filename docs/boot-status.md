@@ -20,14 +20,13 @@ masks use shared objects. Eventfd uses a shared counter and an anonymous pipe fo
 kqueue notifications. Read notifications start on first observation. Inotify shares a mutation
 ring across AIM processes and checks APFS generations.
 
-Executable memfds grow by remapping the existing Mach pages into a larger
-range. Existing aliases keep sharing their pages. Truncate clears the
-discarded tail in the local backing. Conversion checks sparse allocation
-and page residency without forcing writeback. Fixed-size data mappings
-reuse shared ranges via Mach remap or receive Mach entries from the Binder
-host. On cache miss, non-executable fixed-size objects up to 1 MiB with
-WRITE and EXEC sealed use anonymous snapshots. Files still supply initial
-bytes, cache refills, mutable data and FD transfer.
+The Binder host distributes 2 MiB Mach entries for writable executable
+memfds. A receiver can attach after conversion and both sides can grow
+the object after fork. Shrinking clears discarded bytes across shared
+entries. Existing aliases beyond EOF still need fault enforcement.
+Standalone runs use local Mach objects. Fixed-size data mappings reuse
+shared pages or sealed snapshots. APFS still supplies descriptor identity,
+seals, length, initial bytes and ordinary mutable data.
 
 With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
