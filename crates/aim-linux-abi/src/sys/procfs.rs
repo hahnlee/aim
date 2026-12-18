@@ -1,7 +1,7 @@
 //! `/proc` and `/sys`, synthesized from Darwin state (after FreeBSD's
 //! linprocfs/linsysfs, BSD-2-Clause).
 //!
-//! - Read-only proc files are generated at open as shared memory snapshots.
+//! - Ordinary proc and sysfs files use shared memory snapshots and typed write handlers.
 //! - Directories are directory streams with fixed entries (see `dir`).
 //! - Values init wrote under `<runtime>/kernfs/...`
 //!   (`docs/guest-init-contract.md` section 7) take precedence over the
@@ -1818,7 +1818,7 @@ fn file_id(fd: i32) -> Option<(u64, u64)> {
 
 /// `fd` is being mapped.
 pub fn on_mmap(fd: i32) {
-    if matches!(fdtab::get(fd), Some(Kind::Content | Kind::Knob(_)))
+    if matches!(fdtab::get(fd), Some(Kind::Content))
         && let Some(id) = file_id(fd)
     {
         MAPPED.lock().unwrap().push(id);
@@ -1964,7 +1964,7 @@ fn publish_plain_open(fd: i32) -> i64 {
     fd as i64
 }
 
-fn slack(p: i32, tid: i32, ns: Option<u64>) -> Result<Vec<u8>, Errno> {
+fn slack(p: i32, tid: i32, ns: Option<u64>) -> Result<u64, Errno> {
     let value = if p == pid() {
         let th = super::thread::find(tid).ok_or(errno::ESRCH)?;
         if tid != super::thread::host_tid() as i32
@@ -1976,10 +1976,10 @@ fn slack(p: i32, tid: i32, ns: Option<u64>) -> Result<Vec<u8>, Errno> {
     } else {
         super::ptrace::remote_slack(p, tid, ns)?
     };
-    Ok(format!("{value}\n").into_bytes())
+    Ok(value)
 }
 
-pub(super) fn write_slack(p: i32, tid: i32, b: &[u8]) -> Result<Vec<u8>, Errno> {
+pub(super) fn write_slack(p: i32, tid: i32, b: &[u8]) -> Result<u64, Errno> {
     let s = std::str::from_utf8(b).map_err(|_| errno::EINVAL)?;
     let ns = s
         .strip_suffix('\n')
@@ -2028,20 +2028,22 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     let write = flags & O_ACCMODE != 0;
     let canon = canonical(guest);
     let snapshot = |data: &[u8], cloexec: bool| {
-        if canon.starts_with("/proc/") && flags & super::fs::O_PATH == 0 {
+        if (canon.starts_with("/proc/") || canon.starts_with("/sys/"))
+            && flags & super::fs::O_PATH == 0
+        {
             super::control::snapshot(&canon, data, flags)
         } else {
             content_fd(data, cloexec)
         }
     };
     if canon == super::memfd::NOEXEC_SYSCTL {
-        return Some(super::memfd::open_noexec(write, cloexec));
+        return Some(super::memfd::open_noexec(flags));
     }
     if canon == "/proc/kmsg" {
         return Some(super::kmsg::open_proc(flags));
     }
     if let Some(rest) = canon.strip_prefix("/proc/sys/net/ipv6/conf/")
-        && let Some(r) = super::ipv6conf::open(rest, flags & O_ACCMODE != 1, write, cloexec)
+        && let Some(r) = super::ipv6conf::open(rest, flags)
     {
         return Some(r);
     }
@@ -2063,12 +2065,17 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             Vec::new()
         } else {
             match slack(p, tid, None) {
-                Ok(v) => v,
+                Ok(v) => format!("{v}\n").into_bytes(),
                 Err(e) => return Some(-(e as i64)),
             }
         };
         return Some(if write {
-            super::knob::open(&value, cloexec, super::knob::Knob::TimerSlack(p, tid))
+            super::control::transaction(
+                &canon,
+                &value,
+                flags,
+                Some(super::knob::Knob::TimerSlack(p, tid)),
+            )
         } else {
             snapshot(&value, cloexec)
         });
@@ -2079,7 +2086,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
             return Some(-(EACCES as i64));
         }
         let value = super::cred::oom_score_adj_of(p).unwrap_or(0);
-        return Some(super::control::task_snapshot(
+        return Some(super::control::transaction(
             &canon,
             format!("{value}\n").as_bytes(),
             flags,
@@ -2110,7 +2117,7 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
     }
     if let Some(tid) = comm_tid(&canon) {
         let name = thread_comm(pid(), tid).unwrap_or_else(|| comm(pid()));
-        return Some(super::control::task_snapshot(
+        return Some(super::control::transaction(
             &canon,
             format!("{name}\n").as_bytes(),
             flags,
@@ -2118,10 +2125,11 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
         ));
     }
     if write && let Some(dev) = super::uevent::attribute(&canon) {
-        return Some(super::knob::open(
+        return Some(super::control::transaction(
+            &canon,
             &dev.attribute(),
-            cloexec,
-            super::knob::Knob::Uevent(dev),
+            flags,
+            Some(super::knob::Knob::Uevent(dev)),
         ));
     }
     // /proc/<pid>/fd/N reopens the file behind fd N.

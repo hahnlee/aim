@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use super::{epoll, evdev, event, inotify, knob, memfd, net, random, sync_file};
+use super::{epoll, evdev, event, inotify, memfd, net, random, sync_file};
 
 /// Guest fds below this have a byte in [`SLOW`]; the lean path sends larger
 /// fds to Rust.
@@ -48,13 +48,13 @@ pub enum Kind {
     /// A synthesized kernel file: an unlinked file holding its contents
     /// (`procfs::content_fd`).
     Content,
-    /// Read-only procfs snapshot in a shared open description.
+    /// Synthetic file snapshot and optional transaction owner in a shared open description.
     Snapshot(Arc<str>),
     /// An empty tracefs event stream, backed by a datagram receive queue.
     TracePipe(Arc<super::tracefs::Open>),
     ProcMem(super::proc_mem::Open),
-    /// A kernel file whose writes act (`knob`); also a content file.
-    Knob(Arc<knob::Knob>),
+    /// A stored kernfs control.
+    Control(Arc<std::path::PathBuf>),
     /// An open evdev device (`/dev/input/eventN`).
     Evdev(Arc<evdev::Evdev>),
     /// A fence (`sync_file`); its state is the host socket's.
@@ -1344,8 +1344,7 @@ pub fn on_close(fd: i32) {
     }
     match get(fd) {
         None => return,
-        Some(Kind::Knob(k)) if matches!(&*k, super::knob::Knob::Control(_)) => {}
-        Some(Kind::Content | Kind::Knob(_)) => super::procfs::recycle(fd),
+        Some(Kind::Content) => super::procfs::recycle(fd),
         Some(_) => {}
     }
     set_slow(fd, true);
@@ -1604,7 +1603,7 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::Snapshot(_)
             | Kind::TracePipe(_)
             | Kind::ProcMem(_)
-            | Kind::Knob(_)
+            | Kind::Control(_)
             | Kind::Random
             | Kind::Ashmem
             | Kind::Bpf
@@ -2197,7 +2196,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Cgroup(a) => Arc::as_ptr(a) as *const (),
             Kind::PidFd(a) => Arc::as_ptr(a) as *const (),
             Kind::Snapshot(a) => Arc::as_ptr(a) as *const (),
-            Kind::Knob(a) => Arc::as_ptr(a) as *const (),
+            Kind::Control(a) => Arc::as_ptr(a) as *const (),
             Kind::TracePipe(a) => Arc::as_ptr(a) as *const (),
             Kind::Memfd(_)
             | Kind::SyncFile
@@ -2310,9 +2309,9 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(14);
                 w.bool(matches!(**open, super::kmsg::Open::Proc));
             }
-            Kind::Knob(owner) => {
+            Kind::Control(owner) => {
                 w.u32(17);
-                knob::save(owner, w);
+                w.path(owner);
             }
             Kind::Cgroup(open) => {
                 w.u32(15);
@@ -2387,10 +2386,7 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                 Some(open) => Kind::Cgroup(open),
                 None => return (fd, None),
             },
-            17 => match knob::load(r) {
-                Some(owner) => Kind::Knob(owner),
-                None => return (fd, None),
-            },
+            17 => Kind::Control(Arc::new(r.path())),
             10 => {
                 let flags = r.u64();
                 let reference =

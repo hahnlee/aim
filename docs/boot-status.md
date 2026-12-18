@@ -8,8 +8,8 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 [Kernel control descriptors](boot-status/files.md#kernel-file-lookups)
 pin the parent for O_PATH and use shared memory for read/write opens.
-Proc snapshots, including writable comm and oom_score_adj descriptors,
-also use shared memory. Fresh and repeat
+Ordinary proc and sysfs snapshots and their write handlers also use
+shared memory, including replies shared across fork. Fresh and repeat
 headless boots reached completion and verified odsign. With one v2
 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced

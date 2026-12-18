@@ -997,15 +997,16 @@ mod publication_tests {
                 .unwrap();
         assert_eq!(result, -(crate::errno::EBADF as i64));
         assert_eq!(super::super::shared_files::opened(content), content);
-        let knob = super::super::knob::open(
+        let knob = super::super::control::transaction(
+            "/sys/fs/selinux/context",
             b"native knob",
-            true,
-            super::super::knob::Knob::SelinuxContext,
+            super::super::fs::O_CLOEXEC | 2,
+            Some(super::super::knob::Knob::SelinuxContext),
         );
         assert!(knob >= 0);
         assert!(!fdtab::visible(knob as i32));
         assert_eq!(super::super::shared_files::opened(knob), knob);
-        assert!(matches!(fdtab::get(knob as i32), Some(Kind::Knob(_))));
+        assert!(matches!(fdtab::get(knob as i32), Some(Kind::Snapshot(_))));
         for fd in [
             event, timer, epoll, inotify, memfd, ashmem, pidfd, content, knob,
         ] {

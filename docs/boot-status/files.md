@@ -149,15 +149,16 @@ The control value and permissions still belong to the directory.
 The runtime supplies file readiness because Darwin cannot poll a shared
 memory descriptor directly.
 
-Ordinary read-only proc snapshots, including maps, status, mount and
-network tables, store immutable bytes after the shared description.
-Aliases share the offset. Positional reads leave it unchanged, and
-reopening the proc fd generates a new snapshot. The guest cannot map
-the private header. Writable comm and oom_score_adj descriptions keep
-the target task in that header across fork and descriptor transfer.
-Writes update the task while the original read snapshot stays intact.
-Special handlers such as proc memory, writable
-transactions and mapped SELinux status retain their own backing.
+Ordinary proc and sysfs opens store the serialized write handler, if any,
+and immutable initial contents after the private shared header. Aliases
+share the offset. Positional reads leave it unchanged, and reopening a
+proc fd generates a new snapshot. Writes to comm, oom_score_adj, SELinux
+attributes, uevent and FUSE abort act on the original target.
+Timer slack, IPv6 numeric controls and memfd_noexec publish a scalar
+reply. SELinux access publishes the fixed decision. Each reply resets
+the shared position, so aliases can read it across fork without
+truncating or rewriting a temporary file. Proc memory and the mappable
+SELinux status page retain separate backing.
 
 Directory checks reuse the current walk's kernfs stat and omit sysfs
 listings. Opening a proc file canonicalizes its name once. Kernel file

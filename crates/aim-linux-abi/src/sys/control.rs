@@ -3,7 +3,7 @@
 use super::{
     attrs,
     fdtab::{self, Kind},
-    knob::Knob,
+    knob::{Knob, Reply},
 };
 use crate::{
     errno::{self, Errno},
@@ -16,7 +16,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicI32, AtomicI64, Ordering::Relaxed},
+        atomic::{
+            AtomicI32, AtomicI64, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
 };
 
@@ -55,10 +58,7 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
     };
     Ok(match kind {
         Kind::Cgroup(open) => Some(open.host()),
-        Kind::Knob(k) => match &*k {
-            Knob::Control(p) => Some(p.clone()),
-            _ => None,
-        },
+        Kind::Control(path) => Some((*path).clone()),
         Kind::Kmsg(open) if matches!(*open, super::kmsg::Open::Proc) => {
             Some(vfs::lookup("/proc/kmsg").0)
         }
@@ -77,7 +77,7 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
 // The Darwin shared-memory object is the open description. Its last
 // descriptor releases it, including after fork, exec or SCM_RIGHTS.
 const MAGIC: u64 = u64::from_le_bytes(*b"AIMctl01");
-const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc02");
+const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc03");
 const PAGE: usize = 16384;
 const _: () = assert!(std::mem::size_of::<Header>() <= PAGE);
 #[repr(C)]
@@ -88,8 +88,26 @@ struct Header {
     flags: AtomicI32,
     length: u32,
     path: [u8; libc::PATH_MAX as usize],
-    task: i32,
-    operation: u32,
+    owner_len: u32,
+    reply: AtomicU64,
+    reply_kind: AtomicI32,
+}
+
+impl Header {
+    // Each reply is a scalar or the fixed SELinux access decision. Publish
+    // the scalar atomically so an interrupted writer cannot strand readers.
+    fn reply(&self) -> Option<Vec<u8>> {
+        match self.reply_kind.load(Acquire) {
+            1 => Some(format!("{}\n", self.reply.load(Relaxed)).into_bytes()),
+            2 => Some(format!("{}\n", self.reply.load(Relaxed) as i64).into_bytes()),
+            3 => Some(super::selinuxfs::access_reply()),
+            _ => None,
+        }
+    }
+
+    fn len(&self) -> i64 {
+        self.reply().map_or(self.size as i64, |v| v.len() as i64)
+    }
 }
 
 struct Mapping(*mut Header, usize);
@@ -113,6 +131,28 @@ impl Mapping {
         }
         Ok(Self(ptr.cast(), len))
     }
+    fn snapshot(fd: i32) -> Result<Self, Errno> {
+        let stat = attrs::host_stat(attrs::Host::Fd(fd))?;
+        if stat.st_size < PAGE as i64 {
+            return Err(errno::EIO);
+        }
+        let map = Self::extent(fd, stat.st_size as usize)?;
+        let h = map.header();
+        if h.magic != SNAPSHOT
+            || h.size.saturating_add(u64::from(h.owner_len)) > map.payload().len() as u64
+        {
+            return Err(errno::EIO);
+        }
+        Ok(map)
+    }
+
+    fn payload(&self) -> &[u8] {
+        // SAFETY: only the header is mutable. The extent includes its padding.
+        unsafe {
+            std::slice::from_raw_parts(self.0.add(1).cast(), self.1 - std::mem::size_of::<Header>())
+        }
+    }
+
     fn header(&self) -> &Header {
         // SAFETY: the mapping owns a full page until Drop.
         unsafe { &*self.0 }
@@ -149,8 +189,7 @@ fn tag(fd: i32) -> Option<(u64, PathBuf)> {
 
 pub(super) fn shared(kind: Option<&Kind>) -> bool {
     match kind {
-        Some(Kind::Cgroup(_) | Kind::Snapshot(_)) => true,
-        Some(Kind::Knob(k)) => matches!(**k, Knob::Control(_)),
+        Some(Kind::Cgroup(_) | Kind::Snapshot(_) | Kind::Control(_)) => true,
         Some(Kind::Kmsg(k)) => matches!(**k, super::kmsg::Open::Proc),
         _ => false,
     }
@@ -164,10 +203,10 @@ pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
 }
 
 pub(super) fn snapshot(guest: &str, data: &[u8], flags: u64) -> i64 {
-    task_snapshot(guest, data, flags, None)
+    transaction(guest, data, flags, None)
 }
 
-pub(super) fn task_snapshot(guest: &str, data: &[u8], flags: u64, owner: Option<Knob>) -> i64 {
+pub(super) fn transaction(guest: &str, data: &[u8], flags: u64, owner: Option<Knob>) -> i64 {
     let fd = user_try!(create(Path::new(guest), flags, Some(data), owner));
     fdtab::insert(fd, Kind::Snapshot(guest.into()));
     fd as i64
@@ -176,7 +215,12 @@ pub(super) fn task_snapshot(guest: &str, data: &[u8], flags: u64, owner: Option<
 fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> Result<i32, Errno> {
     use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
     let size = data.map_or(0, |bytes| bytes.len());
-    let len = (std::mem::size_of::<Header>() + size).next_multiple_of(PAGE);
+    let mut writer = super::fork_state::Writer::default();
+    if let Some(k) = owner {
+        super::knob::save(&k, &mut writer);
+    }
+    let owner = writer.into_bytes();
+    let len = (std::mem::size_of::<Header>() + owner.len() + size).next_multiple_of(PAGE);
     let bytes = host.as_os_str().as_bytes();
     if bytes.len() >= libc::PATH_MAX as usize {
         return Err(errno::from_darwin(libc::ENAMETOOLONG));
@@ -204,18 +248,17 @@ fn create(host: &Path, flags: u64, data: Option<&[u8]>, owner: Option<Knob>) -> 
     let h = unsafe { &mut *map.0 };
     h.magic = if data.is_some() { SNAPSHOT } else { MAGIC };
     h.size = size as u64;
-    (h.operation, h.task) = match owner {
-        None => (0, 0),
-        Some(Knob::Comm(tid)) => (1, tid),
-        Some(Knob::OomScoreAdj(pid)) => (2, pid),
-        _ => return Err(errno::EINVAL),
-    };
+    h.owner_len = owner.len().try_into().map_err(|_| errno::E2BIG)?;
     h.flags.store(super::fs::open_flags_to_host(flags), Relaxed);
     h.length = bytes.len() as u32;
     h.path[..bytes.len()].copy_from_slice(bytes);
     if let Some(bytes) = data {
         // The immutable payload follows the header in this private mapping.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), map.0.add(1).cast(), size) };
+        unsafe {
+            let dest = map.0.add(1).cast::<u8>();
+            std::ptr::copy_nonoverlapping(owner.as_ptr(), dest, owner.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(owner.len()), size);
+        }
     }
     let cloexec = if flags & super::fs::O_CLOEXEC != 0 {
         libc::FD_CLOEXEC
@@ -264,7 +307,7 @@ pub(super) fn seek(fd: i32, path: Option<&Path>, offset: i64, whence: i32) -> i6
                 })
                 .map_or(-(errno::EINVAL as i64), |old| old + offset);
         }
-        (libc::SEEK_END, None) if map.header().magic == SNAPSHOT => map.header().size as i64,
+        (libc::SEEK_END, None) if map.header().magic == SNAPSHOT => map.header().len(),
         (libc::SEEK_END, Some(path)) => user_try!(stat(path)).st_size,
         _ => return -(errno::EINVAL as i64),
     };
@@ -283,7 +326,7 @@ pub(super) fn open(host: &Path, flags: u64) -> i64 {
         Err(e) => return -(e as i64),
     };
     if flags & super::fs::O_PATH == 0 {
-        fdtab::insert(fd, Kind::Knob(Arc::new(Knob::Control(host.to_path_buf()))));
+        fdtab::insert(fd, Kind::Control(Arc::new(host.to_path_buf())));
     }
     fd as i64
 }
@@ -355,34 +398,48 @@ pub(super) fn snapshot_stat(fd: i32) -> Result<libc::stat, Errno> {
     {
         return Err(errno::EIO);
     }
-    st.st_mode = libc::S_IFREG | if h.operation == 0 { 0o444 } else { 0o644 };
-    st.st_size = h.size as i64;
+    st.st_mode = libc::S_IFREG | if h.owner_len == 0 { 0o444 } else { 0o644 };
+    st.st_size = h.len();
     st.st_nlink = 1;
     Ok(st)
 }
 
 pub(super) fn snapshot_write(fd: i32, iov: &[libc::iovec]) -> i64 {
-    let map = user_try!(Mapping::map(fd));
+    let map = user_try!(Mapping::snapshot(fd));
     let h = map.header();
-    if !permits(h.flags.load(Relaxed), true) {
+    if !permits(h.flags.load(Relaxed), true) || h.owner_len == 0 {
         return -(errno::EBADF as i64);
     }
-    let owner = match h.operation {
-        1 => Knob::Comm(h.task),
-        2 => Knob::OomScoreAdj(h.task),
-        _ => return -(errno::EBADF as i64),
+    let bytes = &map.payload()[..h.owner_len as usize];
+    let mut reader = super::fork_state::Reader::new(bytes);
+    let Some(owner) = super::knob::load(&mut reader).filter(|_| reader.ok()) else {
+        return -(errno::EIO as i64);
     };
-    super::knob::write(fd, &owner, iov)
+    let req = user_try!(super::user_memory::gather(iov));
+    if let Some(reply) = user_try!(owner.request(&req)) {
+        let (kind, value) = match reply {
+            Reply::Unsigned(v) => (1, v),
+            Reply::Signed(v) => (2, v as u64),
+            Reply::Access => (3, 0),
+        };
+        h.reply.store(value, Relaxed);
+        h.reply_kind.store(kind, Release);
+        h.offset.store(0, Release);
+    }
+    req.len() as i64
 }
 
 pub(super) fn snapshot_read(fd: i32, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
-    let size = user_try!(snapshot_stat(fd)).st_size as usize;
-    let map = user_try!(Mapping::extent(fd, std::mem::size_of::<Header>() + size));
-    if !permits(map.header().flags.load(Relaxed), false) {
+    let map = user_try!(Mapping::snapshot(fd));
+    let h = map.header();
+    if !permits(h.flags.load(Relaxed), false) {
         return -(errno::EBADF as i64);
     }
-    // The length was checked against the pinned object's size above.
-    let data = unsafe { std::slice::from_raw_parts(map.0.add(1).cast::<u8>(), size) };
+    let reply = h.reply();
+    let data = reply
+        .as_deref()
+        .unwrap_or_else(|| &map.payload()[h.owner_len as usize..][..h.size as usize]);
+    let size = data.len();
     let field = &map.header().offset;
     // Reserve before copying so racing aliases never receive the same range.
     let count = iov.iter().fold(0usize, |n, v| n.saturating_add(v.iov_len));
@@ -420,7 +477,10 @@ pub(super) fn adopt(fd: i32) {
     }
     let Some((magic, host)) = tag(fd) else { return };
     if magic == SNAPSHOT {
-        if let Some(name) = host.to_str().filter(|p| p.starts_with("/proc/")) {
+        if let Some(name) = host
+            .to_str()
+            .filter(|p| p.starts_with("/proc/") || p.starts_with("/sys/"))
+        {
             fdtab::insert(fd, Kind::Snapshot(name.into()));
         }
         return;
@@ -438,7 +498,7 @@ pub(super) fn adopt(fd: i32) {
         let kind = if guest == "/proc/kmsg" {
             Kind::Kmsg(Arc::new(super::kmsg::Open::Proc))
         } else {
-            Kind::Knob(Arc::new(Knob::Control(host)))
+            Kind::Control(Arc::new(host))
         };
         fdtab::insert(fd, kind);
     }

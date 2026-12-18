@@ -750,7 +750,8 @@ fn parse_noexec(bytes: &[u8]) -> Result<u32, errno::Errno> {
         .ok_or(EINVAL)
 }
 
-pub fn open_noexec(write: bool, cloexec: bool) -> i64 {
+pub fn open_noexec(flags: u64) -> i64 {
+    let write = flags & 3 != 0;
     let id = cred::current();
     if write && id.uid[super::attrs::FS] != 0 && !cred::capable(CAP_DAC_OVERRIDE) {
         return -(errno::EACCES as i64);
@@ -760,20 +761,17 @@ pub fn open_noexec(write: bool, cloexec: bool) -> i64 {
         Err(error) => return -(error as i64),
     };
     if !write {
-        return super::control::snapshot(
-            NOEXEC_SYSCTL,
-            format!("{scope}\n").as_bytes(),
-            if cloexec { super::fs::O_CLOEXEC } else { 0 },
-        );
+        return super::control::snapshot(NOEXEC_SYSCTL, format!("{scope}\n").as_bytes(), flags);
     }
-    super::knob::open(
+    super::control::transaction(
+        NOEXEC_SYSCTL,
         format!("{scope}\n").as_bytes(),
-        cloexec,
-        super::knob::Knob::MemfdNoexec,
+        flags,
+        Some(super::knob::Knob::MemfdNoexec),
     )
 }
 
-pub(super) fn write_noexec(bytes: &[u8]) -> Result<Option<Vec<u8>>, errno::Errno> {
+pub(super) fn write_noexec(bytes: &[u8]) -> Result<u32, errno::Errno> {
     if !cred::capable(CAP_SYS_ADMIN) {
         return Err(EPERM);
     }
@@ -789,7 +787,7 @@ pub(super) fn write_noexec(bytes: &[u8]) -> Result<Option<Vec<u8>>, errno::Errno
         aim_storage::kernfs::write(&host, format!("{value}\n"))
     };
     store().map_err(|e| errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
-    Ok(Some(format!("{value}\n").into_bytes()))
+    Ok(value)
 }
 
 /// `check_sysctl_memfd_noexec`: a memfd asked for with neither MFD_EXEC

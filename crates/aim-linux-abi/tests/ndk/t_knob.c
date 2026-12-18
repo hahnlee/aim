@@ -123,7 +123,7 @@ static void ipv6_sysctl(void) {
   const char* path = "/proc/sys/net/ipv6/conf/default/hop_limit";
   char original[32];
   CHECK(slurp(path, original, sizeof original) > 0);
-  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  int fd = open(path, O_RDWR | O_CLOEXEC);
   CHECK(fd >= 0);
   int alias = dup(fd);
   CHECK(alias >= 0);
@@ -139,8 +139,13 @@ static void ipv6_sysctl(void) {
   int status;
   CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   char value[32];
+  CHECK(lseek(fd, 0, SEEK_END) == 4);
+  CHECK(pread(alias, value, sizeof value, 0) == 4 && !memcmp(value, "123\n", 4));
+  CHECK(read(fd, value, sizeof value) == 0);
   CHECK(slurp(path, value, sizeof value) > 0 && !strcmp(value, "123\n"));
   CHECK(pwrite(fd, original, strlen(original), 0) == (ssize_t)strlen(original));
+  CHECK(read(alias, value, sizeof value) == (ssize_t)strlen(original));
+  CHECK(!memcmp(value, original, strlen(original)));
   close(alias);
   close(fd);
 }

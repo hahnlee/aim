@@ -1239,10 +1239,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
             Some(-(EINVAL as i64))
         }
         Kind::TracePipe(_) if iov.iter().all(|v| v.iov_len == 0) => Some(0),
-        Kind::Knob(k) => match &*k {
-            super::knob::Knob::Control(p) => Some(super::control::io(fd, p, iov, None, false)),
-            _ => None,
-        },
+        Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
         Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
         Kind::TracePipe(_) | Kind::Content | Kind::Random | Kind::Ashmem => None,
         Kind::Memfd(_) => {
@@ -1315,7 +1312,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
         Kind::Snapshot(_) => Some(super::control::snapshot_write(fd, iov)),
         Kind::Content => None,
-        Kind::Knob(k) => Some(super::knob::write(fd, &k, iov)),
+        Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, true)),
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
         Kind::Ashmem => Some(-(EINVAL as i64)),
@@ -1378,22 +1375,12 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
             Some(pos as u64),
         )),
         Kind::Content => None,
-        Kind::Knob(k) if matches!(&*k, super::knob::Knob::Control(_)) => {
-            let super::knob::Knob::Control(p) = &*k else {
-                unreachable!()
-            };
-            Some(super::control::io(
-                fd,
-                p,
-                &one(buf, len),
-                Some(pos as u64),
-                write,
-            ))
-        }
-        Kind::Knob(k) if write => Some(super::knob::write(fd, &k, &one(buf, len))),
-        // SAFETY: guest buffer.
-        Kind::Knob(_) => Some(errno::check(
-            unsafe { libc::pread(fd, buf as *mut _, len, pos) } as i64,
+        Kind::Control(p) => Some(super::control::io(
+            fd,
+            &p,
+            &one(buf, len),
+            Some(pos as u64),
+            write,
         )),
         Kind::Random if write => Some(super::random::write(&one(buf, len))),
         Kind::Random => None,
@@ -1827,9 +1814,7 @@ pub fn lseek(a: [u64; 6]) -> i64 {
     if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
         return super::control::seek(pin.descriptor().as_raw_fd(), None, a[1] as i64, a[2] as i32);
     }
-    if let Some(Kind::Knob(k)) = pin.kind()
-        && let super::knob::Knob::Control(path) = &**k
-    {
+    if let Some(Kind::Control(path)) = pin.kind() {
         return super::control::seek(
             pin.descriptor().as_raw_fd(),
             Some(path),
@@ -2450,9 +2435,13 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
     if let Some(file) = super::fuse_client::get(a[0] as i32) {
         return put_fuse_statfs(&file.route, a[1]);
     }
-    if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
+    if let Some(Kind::Snapshot(name)) = pin.kind() {
         let stat = LinuxStatfs {
-            f_type: 0x9fa0,
+            f_type: super::selinuxfs::statfs_magic(name).unwrap_or(if name.starts_with("/sys/") {
+                0x62656572
+            } else {
+                0x9fa0
+            }) as _,
             f_bsize: 4096,
             f_namelen: 255,
             f_frsize: 4096,

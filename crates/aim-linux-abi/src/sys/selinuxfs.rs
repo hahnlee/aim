@@ -74,11 +74,7 @@ fn attr_value(name: &str) -> Vec<u8> {
 }
 
 /// A write to an attribute file: a whole context, NUL-terminated or not.
-pub(super) fn write_attr(
-    opener: i32,
-    name: &str,
-    bytes: &[u8],
-) -> Result<Option<Vec<u8>>, crate::errno::Errno> {
+pub(super) fn write_attr(opener: i32, name: &str, bytes: &[u8]) -> Result<(), crate::errno::Errno> {
     // Linux proc_pid_attr_write requires the opener's mm; fork has a new one.
     if opener != super::process::getpid() as i32 {
         return Err(crate::errno::EPERM);
@@ -102,7 +98,7 @@ pub(super) fn write_attr(
         written.retain(|(n, _)| *n != name);
         written.push((name, text.to_vec()));
     }
-    Ok(None)
+    Ok(())
 }
 
 pub(super) fn access_reply() -> Vec<u8> {
@@ -119,13 +115,17 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
     if let Some(name) = own_attr(guest) {
         let value = attr_value(name);
         return Some(if flags & O_ACCMODE != 0 {
-            super::knob::open(
+            super::control::transaction(
+                guest,
                 &value,
-                cloexec,
-                super::knob::Knob::SelinuxAttr(super::process::getpid() as i32, name.into()),
+                flags,
+                Some(super::knob::Knob::SelinuxAttr(
+                    super::process::getpid() as i32,
+                    name.into(),
+                )),
             )
         } else {
-            super::procfs::content_fd(&value, cloexec)
+            super::control::snapshot(guest, &value, flags)
         });
     }
     match guest.strip_prefix(MOUNT)? {
@@ -136,16 +136,18 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
             page[0..4].copy_from_slice(&1u32.to_le_bytes());
             Some(super::procfs::content_fd(&page, cloexec))
         }
-        "/access" => Some(super::knob::open(
+        "/access" => Some(super::control::transaction(
+            guest,
             b"",
-            cloexec,
-            super::knob::Knob::SelinuxAccess,
+            flags,
+            Some(super::knob::Knob::SelinuxAccess),
         )),
         // With no policy loaded every context is valid.
-        "/context" => Some(super::knob::open(
+        "/context" => Some(super::control::transaction(
+            guest,
             b"",
-            cloexec,
-            super::knob::Knob::SelinuxContext,
+            flags,
+            Some(super::knob::Knob::SelinuxContext),
         )),
         _ => None,
     }

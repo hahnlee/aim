@@ -521,9 +521,10 @@ static void threads_and_names(void) {
   // A value written for a thread (task profiles' timer slack) is kept, and
   // the thread stays out of /proc's list of processes.
   snprintf(path, sizeof path, "/proc/%d/timerslack_ns", worker_tid);
-  int slack = open(path, O_WRONLY | O_CLOEXEC);
+  int slack = open(path, O_RDWR | O_CLOEXEC);
   CHECK(slack >= 0 && write(slack, "72500", 5) == 5);
   CHECK(write(slack, "-1", 2) == -1 && errno == EINVAL);
+  CHECK(read(slack, big, sizeof big) == 6 && !memcmp(big, "72500\n", 6));
   CHECK(slurp(path, big, sizeof big) > 0 && !strcmp(big, "72500\n"));
   CHECK(prctl(PR_GET_TIMERSLACK) == 61234);
   CHECK(prctl(PR_SET_TIMERSLACK, 0UL) == 0);
