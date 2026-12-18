@@ -277,6 +277,24 @@ static void rename2(void) {
   unlink(p("r3"));
 }
 
+static void truncate_setid(void) {
+  int fd = make("setid", "abc");
+  CHECK(fd >= 0 && fchmod(fd, 06750) == 0);
+  fflush(stdout);
+  FORK_OR_SKIP(c);
+  if (c == 0) {
+    if (setresgid(10001, 10001, 10001) || setresuid(10001, 10001, 10001)) _exit(1);
+    struct stat st;
+    if (ftruncate(fd, 1) || fstat(fd, &st) || (st.st_mode & 07777) != 0750) _exit(2);
+    if (ftruncate(fd, 5) || fstat(fd, &st) || (st.st_mode & 07777) != 0750) _exit(3);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(c, &status, 0) == c && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  close(fd);
+  unlink(p("setid"));
+}
+
 static void sizes_and_sync(void) {
   int fd = make("size", "abc");
   CHECK(ftruncate(fd, 100000) == 0);
@@ -660,6 +678,7 @@ int main(int argc, char** argv) {
   RUN(openat_link_permissions);
   RUN(owners_across_fork);
   RUN(rename2);
+  RUN(truncate_setid);
   RUN(sizes_and_sync);
   RUN(copies);
   RUN(splice_through_a_pipe);

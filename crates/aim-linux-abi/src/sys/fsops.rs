@@ -1526,31 +1526,7 @@ fn truncate_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         }
         let result =
             errno::check(unsafe { libc::ftruncate(anchor.as_raw_fd(), a[1] as i64) } as i64);
-        if result == 0 {
-            if let Err(error) = kill_file_capabilities(host, &stat) {
-                return error;
-            }
-        }
-        if result == 0 && id.cap_eff & (1 << 4) == 0 {
-            let mut mode = stat.st_mode as u32 & 0o7777;
-            mode &= !(libc::S_ISUID as u32);
-            if mode & 0o010 != 0
-                || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid)
-            {
-                mode &= !(libc::S_ISGID as u32);
-            }
-            if let Err(error) = attrs::record_checked(
-                host,
-                || resolved.guest.clone(),
-                Attr {
-                    mode: Some(mode),
-                    ..Default::default()
-                },
-            ) {
-                return -(error as i64);
-            }
-        }
-        result
+        finish_truncate(result, host, &resolved.guest, stat, id)
     })
 }
 pub fn ftruncate(a: [u64; 6]) -> i64 {
@@ -1607,32 +1583,42 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             Err(error) => return -(error as i64),
         };
         let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
-        if result == 0 {
-            if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
-                return error;
-            }
-        }
-        if result == 0 && id.cap_eff & (1 << 4) == 0 {
-            let mut mode = stat.st_mode as u32 & 0o7777;
-            mode &= !(libc::S_ISUID as u32);
-            if mode & 0o010 != 0
-                || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid)
-            {
-                mode &= !(libc::S_ISGID as u32);
-            }
-            if let Err(error) = attrs::record_checked(
-                Host::Fd(fd),
-                || guest.clone(),
-                Attr {
-                    mode: Some(mode),
-                    ..Default::default()
-                },
-            ) {
-                return -(error as i64);
-            }
-        }
-        result
+        finish_truncate(result, Host::Fd(fd), &guest, stat, id)
     })
+}
+
+fn finish_truncate(
+    result: i64,
+    host: Host,
+    guest: &str,
+    stat: &libc::stat,
+    id: &super::cred::Identity,
+) -> i64 {
+    if result != 0 {
+        return result;
+    }
+    if let Err(error) = kill_file_capabilities(host, stat) {
+        return error;
+    }
+    // Without set-id bits there is no mode change to publish. In particular
+    // do not invalidate every writer's cached mode for a plain size change.
+    if id.cap_eff & (1 << 4) != 0 || stat.st_mode & 0o6000 == 0 {
+        return 0;
+    }
+    let mut mode = stat.st_mode as u32 & 0o7777 & !(libc::S_ISUID as u32);
+    if mode & 0o010 != 0 || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid) {
+        mode &= !(libc::S_ISGID as u32);
+    }
+    attrs::record_mutation(
+        host,
+        stat,
+        || guest.to_owned(),
+        Attr {
+            mode: Some(mode),
+            ..Default::default()
+        },
+    )
+    .map_or_else(|error| -(error as i64), |()| 0)
 }
 
 fn mutation_admission(

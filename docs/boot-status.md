@@ -116,7 +116,10 @@ branch reach before creating writable and executable views of a stub island.
 
 DATA writes check the writer lease before charging space and check the
 verity proof once after revalidating the pinned inode. Other metadata
-mutations retain their own proof checks.
+mutations retain their own proof checks. Truncation still removes file
+capabilities but skips mode publication when no set-ID bits are present.
+Across 12 alternating pairs, CPU for 1,000 unprivileged size changes
+fell from 28.65 to 15.48 ms.
 
 Single-buffer regular file reads use Darwin read or pread after the
 existing offset and verity checks. In 12 alternating pairs of 32,768
