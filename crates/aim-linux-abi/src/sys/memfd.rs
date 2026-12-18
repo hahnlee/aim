@@ -1291,14 +1291,31 @@ pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64
     let anon = with(|m| m.get(&k).and_then(|f| f.anon));
     if anon.is_none() && prot & libc::PROT_EXEC == 0 {
         let fixed_size = F_SEAL_SHRINK | F_SEAL_GROW;
-        if writable
-            && !fixed
-            && addr == super::arena::LO
-            && prot == (libc::PROT_READ | libc::PROT_WRITE)
-            && seals & fixed_size == fixed_size
-            && off
+        if fixed
+            || addr != super::arena::LO
+            || seals & fixed_size != fixed_size
+            || off
                 .checked_add(len)
-                .is_some_and(|end| end <= st.st_size as u64)
+                .is_none_or(|end| end > st.st_size as u64)
+        {
+            return Shared::File(Some((k, guard)));
+        }
+        // A read-only entry must not take away VM_MAYWRITE.
+        if prot == libc::PROT_READ
+            && (!writable || seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
+            && st.st_size > 0
+            && st.st_size as u64 % PAGE == 0
+            && let Some(entry) = super::binder::memfd_reader(fd, st.st_size as u64)
+        {
+            let mapped = super::sharedfile::map_entry(entry, addr, len, prot, fixed, off);
+            aim_binder_host::mach::release_send(entry);
+            if let Ok(base) = mapped {
+                note_view(k, base, len, off);
+                return Shared::Done(base as i64);
+            }
+        }
+        if writable
+            && prot == (libc::PROT_READ | libc::PROT_WRITE)
             && let Some(target) = alias_data(k, off, len)
         {
             note_view(k, target, len, off);
@@ -1562,6 +1579,93 @@ mod tests {
     fn unmap(start: u64, len: u64) {
         let ctx = unsafe { std::mem::zeroed() };
         assert_eq!(super::super::mem::munmap(&ctx, [start, len, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn fixed_reader_uses_shared_memory_entry() {
+        const TEST: &str = "sys::memfd::tests::fixed_reader_uses_shared_memory_entry";
+        const CHILD: &str = "memfd-reader-client";
+        if std::env::args().any(|a| a == CHILD) {
+            let name = format!("dev.aim.test.memfd.{}", unsafe { libc::getppid() });
+            let client = aim_binder_host::client::Client::connect(&name).unwrap();
+            let entry = client.memfd_reader(0, 2 * PAGE).unwrap();
+            let at =
+                super::super::sharedfile::map_entry(entry, 0, PAGE, libc::PROT_READ, false, PAGE)
+                    .unwrap();
+            aim_binder_host::mach::release_send(entry);
+            assert_eq!(unsafe { (at as *const u8).read() }, 37);
+            aim_binder_host::mach::unmap(at, PAGE);
+            return;
+        }
+        if fdtab::isolated_kernel_test(TEST) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let name = format!("dev.aim.test.memfd.{}", std::process::id());
+        let _server = aim_binder_host::server::Server::start(&name).unwrap();
+        super::super::binder::init(&name).unwrap();
+        let fd = create("reader", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        assert_eq!(unsafe { libc::ftruncate(fd, (2 * PAGE) as i64) }, 0);
+        let writer = super::super::mem::mmap([0, 2 * PAGE, 3, 1, fd as u64, 0]);
+        assert!(writer > 0);
+        let ro = reopen(fd, libc::O_RDONLY).unwrap() as i32;
+        assert!(ro >= 0);
+        let map = |fd| {
+            map_shared(
+                fd,
+                super::super::arena::LO,
+                PAGE,
+                libc::PROT_READ,
+                false,
+                PAGE,
+            )
+        };
+        assert!(matches!(map(ro), Shared::File(_)));
+        assert_eq!(add_seals(fd, F_SEAL_GROW | F_SEAL_SHRINK), 0);
+        assert!(matches!(map(fd), Shared::File(_)));
+        let Shared::Done(first) = map(ro) else {
+            panic!("missing Mach reader")
+        };
+        assert!(first > 0);
+        assert_eq!(add_seals(fd, F_SEAL_FUTURE_WRITE), 0);
+        let Shared::Done(second) = map(fd) else {
+            panic!("missing sealed reader")
+        };
+        assert!(second > 0);
+        let wo = reopen(fd, libc::O_WRONLY).unwrap() as i32;
+        assert!(wo >= 0);
+        assert!(super::super::binder::memfd_reader(wo, 2 * PAGE).is_none());
+        unsafe {
+            ((writer as u64 + PAGE) as *mut u8).write(37);
+        }
+        // A second task presents the reopened description to the same broker.
+        let input = unsafe { std::os::fd::BorrowedFd::borrow_raw(ro) }
+            .try_clone_to_owned()
+            .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--skip", CHILD])
+            .stdin(input)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        close(wo);
+        close(ro);
+        close(fd);
+        unsafe {
+            ((writer as u64 + PAGE) as *mut u8).write(42);
+        }
+        for at in [first, second] {
+            assert_eq!(unsafe { (at as *const u8).read() }, 42);
+            assert_eq!(
+                super::super::mem::mprotect([at as u64, PAGE, 3, 0, 0, 0]),
+                -(errno::EACCES as i64)
+            );
+            unmap(at as u64, PAGE);
+        }
+        unmap(writer as u64, 2 * PAGE);
     }
 
     #[test]

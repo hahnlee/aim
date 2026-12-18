@@ -49,6 +49,10 @@ pub(super) fn create_path(
         .create_path(fd, flags, reference)
 }
 
+pub(super) fn memfd_reader(fd: i32, size: u64) -> Option<aim_binder_host::mach::Port> {
+    CLIENT.lock().unwrap().as_ref()?.memfd_reader(fd, size).ok()
+}
+
 /// The files whose pages the daemon's process shares (`sharedfile`); none
 /// without a daemon.
 pub fn shared_files() -> Vec<aim_binder_host::wire::SharedFile> {

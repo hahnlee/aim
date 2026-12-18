@@ -119,6 +119,73 @@ fn create_path_fileport(
     Ok((vec![(port, mach::MOVE_SEND)], out.0))
 }
 
+/// The service thread owns these rights. Eviction leaves existing guest
+/// mappings alive. A fileport proves access on every lookup, even a hit.
+fn memfd_reader(
+    req: &Received,
+    readers: &mut std::collections::VecDeque<([u8; 36], u64, crate::regular_scm::FilePort)>,
+) -> Result<ControlReply, Errno> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    if req.ports.len() != 1 || !req.data.is_empty() {
+        return Err(wire::EPROTO);
+    }
+    let raw = mach::port_to_fd(req.ports[0]).ok_or(errno::EBADF)?;
+    // SAFETY: fileport_makefd returns a new descriptor.
+    let _fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_WRONLY {
+        return Err(errno::EBADF);
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw, &mut st) } != 0
+        || st.st_size <= 0
+        || st.st_size % 16384 != 0
+        || st.st_flags & (libc::UF_NODUMP | libc::UF_HIDDEN | libc::UF_OPAQUE)
+            != libc::UF_NODUMP | libc::UF_HIDDEN
+    {
+        return Err(errno::EINVAL);
+    }
+    let identity = crate::regular_file::identity_from_stat(&st).map_err(|_| errno::EINVAL)?;
+    let len = st.st_size as u64;
+    let port = if let Some((_, _, right)) = readers
+        .iter()
+        .find(|(id, size, _)| *id == identity && *size == len)
+    {
+        right.as_port()
+    } else {
+        // F_SEAL_SHRINK and F_SEAL_GROW make the entry extent stable.
+        for attr in [c"dev.aim.memfd.seal.2", c"dev.aim.memfd.seal.4"] {
+            if unsafe { libc::fgetxattr(raw, attr.as_ptr(), std::ptr::null_mut(), 0, 0, 0) } != 1 {
+                return Err(errno::EINVAL);
+            }
+        }
+        // Share the vnode pages directly, including changes made through
+        // writable mappings that predate F_SEAL_FUTURE_WRITE.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                raw,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(errno::ENOMEM);
+        }
+        let entry = mach::share_read_only(base as u64, len);
+        mach::unmap(base as u64, len);
+        let port = entry.map_err(|_| errno::ENOMEM)?;
+        if readers.len() == 64 {
+            readers.pop_front();
+        }
+        readers.push_back((identity, len, crate::regular_scm::FilePort::new(port)));
+        port
+    };
+    Ok((vec![(port, mach::COPY_SEND)], len.to_le_bytes().to_vec()))
+}
+
 fn scm_control(req: &mach::Received) -> Result<crate::regular_scm::ReplyGuard, Errno> {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     let convert = |port| {
@@ -572,6 +639,7 @@ impl Server {
 
     fn control_loop(self: Arc<Self>) {
         let mut buf = Buffer::default();
+        let mut readers = std::collections::VecDeque::new();
         let mut drain: Option<(Port, Msg)> = None;
         loop {
             let reply = drain.take();
@@ -639,6 +707,8 @@ impl Server {
                 }
             } else if req.local == self.service && req.id == wire::INHERIT {
                 self.inherit(&req)
+            } else if req.local == self.service && req.id == wire::MEMFD_READER {
+                memfd_reader(&req, &mut readers)
             } else if req.local == self.service && req.id == wire::FILES {
                 self.shared_files(&req)
             } else if req.local == self.service {

@@ -17,8 +17,10 @@ eventfd counters passed guest fork and readiness tests. Local inotify
 directory changes use named events when the APFS generation matches.
 Executable memfds use fork-shared Mach memory entries. With a readable
 descriptor, mprotect preserves unmapped bytes. Fixed-size data memfds
-reuse matching shared RW ranges via Mach remap. Their first mapping and
-FD transfer still use host files. With one v2 template, DATA attachment overlaps SKU
+reuse shared RW ranges via Mach remap. The Binder host shares read-only
+Mach entries for page-aligned fixed-size memfds without write permission.
+Their pages and FD transfer remain file-backed.
+With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
 

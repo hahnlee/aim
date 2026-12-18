@@ -522,6 +522,29 @@ impl Client {
         status(&result??)?.u32()
     }
 
+    /// Returns a read-only memory entry. The caller owns the send right.
+    pub fn memfd_reader(&self, fd: i32, size: u64) -> Result<mach::Port, Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: wire::MEMFD_READER,
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: Vec::new(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let result = status(&reply);
+        if result.is_err()
+            || reply.data.len() != 12
+            || reply.data[4..] != size.to_le_bytes()
+            || reply.ports.len() != 1
+        {
+            for port in &reply.ports {
+                mach::release_send(*port);
+            }
+            return Err(result.err().unwrap_or(wire::EPROTO));
+        }
+        Ok(reply.ports[0])
+    }
+
     pub fn connect(name: &str) -> Option<Self> {
         mach::look_up(name).ok().map(|service| Self {
             service,
