@@ -584,8 +584,9 @@ fn statm(p: i32) -> Option<String> {
 /// A mapping as `maps` and `smaps` show it.
 pub(super) struct Vma {
     pub region: vmmap::Region,
-    /// Its `maps` line, with the newline.
-    pub line: String,
+    pub offset: u64,
+    pub dev: u64,
+    pub ino: u64,
     /// Its name in the line, if any.
     pub name: String,
     /// Mapped from a file of the guest.
@@ -594,9 +595,46 @@ pub(super) struct Vma {
     pub shmem: bool,
 }
 
+impl Vma {
+    /// Append directly to the report, preserving the name column per line.
+    pub(super) fn write_header(&self, out: &mut String) {
+        use std::fmt::Write;
+        let at = out.len();
+        let r = &self.region;
+        let prot = r.prot;
+        let perms = [
+            if prot & 1 != 0 { 'r' } else { '-' },
+            if prot & 2 != 0 { 'w' } else { '-' },
+            if prot & 4 != 0 { 'x' } else { '-' },
+            if r.shared { 's' } else { 'p' },
+        ];
+        let [read, write, exec, sharing] = perms;
+        write!(
+            out,
+            "{:08x}-{:08x} {read}{write}{exec}{sharing} {:08x} {:02x}:{:02x} {}",
+            r.start,
+            r.end,
+            self.offset,
+            (self.dev >> 24) & 0xff,
+            self.dev & 0xff_ffff,
+            self.ino
+        )
+        .unwrap();
+        if !self.name.is_empty() {
+            push_name(out, at, &self.name);
+        }
+        out.push('\n');
+    }
+}
+
 /// Linux-format `/proc/self/maps` from the VM map.
 pub(super) fn maps() -> String {
-    vmas().into_iter().map(|v| v.line).collect()
+    let regions = vmas();
+    let mut out = String::with_capacity(regions.len() * 80);
+    for v in regions {
+        v.write_header(&mut out);
+    }
+    out
 }
 
 /// This process's mappings, from the VM map.
@@ -683,12 +721,6 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
             r.usage.merge(&n.usage);
         }
         let prot = r.prot;
-        let perms = [
-            if prot & 1 != 0 { 'r' } else { '-' },
-            if prot & 2 != 0 { 'w' } else { '-' },
-            if prot & 4 != 0 { 'x' } else { '-' },
-            if r.shared { 's' } else { 'p' },
-        ];
         let (mut offset, mut dev, mut ino, mut name) = (0u64, 0u64, 0u64, String::new());
         // A host file outside the guest's view (linux-run, dyld, host
         // libraries, the process record) reads as anonymous memory: its
@@ -720,25 +752,6 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
             name = n;
             shmem = true;
         }
-        let line = |r: &vmmap::Region, name: &str| {
-            use std::fmt::Write;
-            let mut line = String::with_capacity(80 + name.len());
-            let [read, write, exec, sharing] = perms;
-            write!(
-                line,
-                "{:08x}-{:08x} {read}{write}{exec}{sharing} {offset:08x} {:02x}:{:02x} {ino}",
-                r.start,
-                r.end,
-                (dev >> 24) & 0xff,
-                dev & 0xff_ffff
-            )
-            .unwrap();
-            if !name.is_empty() {
-                push_name(&mut line, name);
-            }
-            line.push('\n');
-            line
-        };
         // `get_vma_name`: an anonymous mapping that is no stack or vDSO
         // shows its name, and Linux's VMAs end where the name changes.
         let pieces = if name.is_empty() && !shmem {
@@ -746,9 +759,11 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
         } else {
             Vec::new()
         };
-        if pieces.iter().all(|(_, _, n)| n.is_none()) {
+        if pieces.is_empty() {
             out.push(Vma {
-                line: line(&r, &name),
+                offset,
+                dev,
+                ino,
                 region: r,
                 name,
                 file: ino != 0,
@@ -773,7 +788,9 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
                 None => String::new(),
             };
             out.push(Vma {
-                line: line(&piece, &name),
+                offset,
+                dev,
+                ino,
                 region: piece,
                 name,
                 file: false,
@@ -785,10 +802,10 @@ fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
 }
 
 /// A mapping's name after its `maps` line, from column 73 on.
-pub(super) fn push_name(line: &mut String, name: &str) {
+pub(super) fn push_name(line: &mut String, start: usize, name: &str) {
     line.extend(std::iter::repeat_n(
         ' ',
-        73usize.saturating_sub(line.len()).max(1),
+        73usize.saturating_sub(line.len() - start).max(1),
     ));
     line.push_str(name);
 }

@@ -168,6 +168,15 @@ Across 16 boot pairs, worker CPU in the first 3.45 s fell from 475 to
 125 ms, then 253 vs 248 ms in the following 900 ms. Boot time showed
 no clear improvement. The median paired difference was +5 ms.
 
+## Mapping reports
+
+In 12 alternating pairs an arm64 process split 2,048 anonymous pages
+into alternating read-only and writable regions. Each process read
+maps, smaps and smaps_rollup in three batches. Writing VMA headers
+directly to the report and skipping empty splits reduced Darwin peak
+physical footprint from 8.74 to 8.52 MiB (all pairs). The CPU difference
+was small and varied between runs.
+
 ## Guest descriptor enumeration
 
 A sticky bit for each 256-slot chunk avoids scanning all 65,536 slots

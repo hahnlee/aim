@@ -7,7 +7,10 @@ Device and per-app Mac windows use the same SystemServer boot.
 See the [boot flow](boot-flow.md) for the canonical call paths, dependencies
 and completion markers.
 
-## Latest check · 2026-12-18
+## Latest check · 2026-12-19
+
+Proc maps and smaps format headers into the final report buffer. Unnamed
+regions need no split list. See [memory measurements](boot-status/performance.md#mapping-reports).
 
 [Path lookup](boot-status/files.md#app-data-setup) uses stack storage
 for short host paths during lstat. CPU for 296 newfstatat calls fell

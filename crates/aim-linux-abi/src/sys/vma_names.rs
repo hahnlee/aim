@@ -67,7 +67,7 @@ fn set(names: &mut BTreeMap<u64, (u64, Arc<str>)>, lo: u64, hi: u64, name: Optio
 }
 
 /// The names of `[lo, hi)` cut into pieces that each have one name or none,
-/// in order.
+/// in order. An empty result means the whole mapping is unnamed.
 pub(super) fn pieces(lo: u64, hi: u64) -> Vec<(u64, u64, Option<Arc<str>>)> {
     let names = NAMES.lock().unwrap();
     let mut out = Vec::new();
@@ -86,7 +86,7 @@ pub(super) fn pieces(lo: u64, hi: u64) -> Vec<(u64, u64, Option<Arc<str>>)> {
         out.push((start, end, Some(name.clone())));
         cur = end;
     }
-    if cur < hi {
+    if cur < hi && !out.is_empty() {
         out.push((cur, hi, None));
     }
     out
