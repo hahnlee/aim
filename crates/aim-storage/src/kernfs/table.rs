@@ -37,6 +37,7 @@ struct Table {
     writer: AtomicI32,
     memfd_owner: AtomicI32,
     inode_epoch: AtomicU64,
+    inode_locks: [super::inode_lock::Bucket; 256],
     creations: [Creations; CREATION_SLOTS],
     journal: Journal,
     entries: [Entry; SLOTS],
@@ -578,6 +579,13 @@ impl InodeState {
             Identity::from_stat(&stat(root)?).to_bytes(),
             true,
         )?))
+    }
+
+    pub fn lock(&self, device: i32, inode: u64) -> io::Result<super::InodeLock<'_>> {
+        let hash = (inode ^ device as u32 as u64).wrapping_mul(0x9e3779b97f4a7c15);
+        // SAFETY: the guard borrows the mapping. Only atomic fields are accessed.
+        let bucket = unsafe { &(*(self.0.0 as *const Table)).inode_locks[(hash >> 56) as usize] };
+        bucket.lock(device, inode)
     }
 
     pub fn epoch(&self) -> &AtomicU64 {
