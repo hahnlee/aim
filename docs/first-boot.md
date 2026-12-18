@@ -287,7 +287,7 @@ original's first boot at build time and keeps the shipped set of item 3:
    (`aim_storage::copy`). A copy into a fresh volume, not a deletion
    from the used one: the used volume's freed blocks would still hold
    its keys and seeds.
-4. **Publish.** `target/aim/userdata/userdata-<image>-<sku>.asif` (the
+4. **Publish.** `target/aim/userdata/userdata-v2-<image>-<sku>.asif` (the
    derived image's identity, the SKU the build boot's guest-init gave
    the device), with `.sha256`, the shipped files and their sha256.
    The node takes about 30-40 s of a build whose derived image changed
@@ -313,6 +313,13 @@ gets the templates' directory as an argument (`--userdata DIR`, from
 `cargo aim boot` and aimctl) and picks the template of the booted image's
 identity and the device's SKU (`aim_storage::data::template`), else the
 empty image `DIR/empty.asif`. Without either, the image is created empty.
+
+With a single v2 candidate for the image, attachment overlaps host SKU
+discovery. The clone holds only a private `pending-template/<name>` tree.
+After mounting, guest-init checks the embedded name against the image and
+SKU before renaming it to `template`. A mismatch is renamed out of
+consideration before deletion, leaving empty DATA. Multiple candidates
+require selection before cloning. Older templates need a rebuild.
 
 The first boot then runs the original from that state: PMS as on a repeat
 boot, every other owner as on a first boot, generating the device's own

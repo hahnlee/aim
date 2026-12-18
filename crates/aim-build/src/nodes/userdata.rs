@@ -6,10 +6,10 @@
 //! - `userdata/empty`: `empty.asif`, an empty data image: an instant APFS
 //!   clone where making one costs about half a second of a first boot
 //!   (#563);
-//! - `userdata/template`: `userdata-<image>-<sku>.asif`, what the
+//! - `userdata/template`: `userdata-v2-<image>-<sku>.asif`, what the
 //!   original's first boot of the derived image writes that depends only
 //!   on the image and the SKU, for the derived image's identity and this
-//!   Mac's SKU, with `userdata-<image>-<sku>.sha256`, the files it holds:
+//!   Mac's SKU, with `userdata-v2-<image>-<sku>.sha256`, the files it holds:
 //!   PackageManager's settings and decompressed stubs, boot dexopt's
 //!   output, image overlay idmaps and the permission module's state
 //!   (docs/first-boot.md, "What can be made at build time"). A first boot from it runs the original
@@ -17,7 +17,7 @@
 //!   repeat boot. Guest-init admits the parser cache only for the build
 //!   boot's locale and display density (#722).
 //!
-//! The files wait outside the guest's `/data` (`data::TEMPLATE_FILES`):
+//! The files wait outside the guest's `/data` (`data::PENDING_TEMPLATE`):
 //! `/data` is file-encrypted, so its directories get their policies from
 //! the new data directory's own keys, made at its first boot, and an
 //! unencrypted directory with entries could never get one (ADR 0016).
@@ -258,7 +258,7 @@ pub fn template() -> Node {
         // Named after the SKU, which the build boot names.
         outputs: Vec::new(),
         tools: Vec::new(),
-        recipe: 10,
+        recipe: 11,
         action: Action::UserdataTemplate,
         boot: true,
     }
@@ -522,9 +522,9 @@ fn publish(
 ) -> Result<(), String> {
     let template = work.join("template");
     let to = DataImage::attach(&template, Some(empty))?;
-    // Outside /data until guest-init places them (data::TEMPLATE_FILES).
-    let staged = to.dir().join(data::TEMPLATE_FILES);
-    fs::create_dir(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+    // Outside /data until guest-init places them (data::PENDING_TEMPLATE).
+    let staged = to.dir().join(data::PENDING_TEMPLATE).join(name);
+    fs::create_dir_all(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
     let mut files = Vec::new();
     for (from, paths) in sources {
         let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();

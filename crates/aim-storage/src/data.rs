@@ -226,6 +226,8 @@ pub const EMPTY_TEMPLATE: &str = "empty.asif";
 /// places them, once their directories have their file-based encryption
 /// policies, which a new data directory's keys make (ADR 0016).
 pub const TEMPLATE_FILES: &str = "template";
+/// A clone has no guest state until its image and SKU are confirmed.
+pub const PENDING_TEMPLATE: &str = "pending-template";
 pub const PARSER_CACHE: &str = "data/system/package_cache";
 pub const PARSER_CONFIG: &str = "parser-config";
 
@@ -242,9 +244,57 @@ pub fn parser_config(locale: Option<String>, density: Option<String>) -> Option<
 pub fn template_name(image: &str, sku: Option<&str>) -> String {
     let image = &image[..image.len().min(16)];
     match sku {
-        Some(sku) => format!("userdata-{image}-{sku}.asif"),
-        None => format!("userdata-{image}.asif"),
+        Some(sku) => format!("userdata-v2-{image}-{sku}.asif"),
+        None => format!("userdata-v2-{image}.asif"),
     }
+}
+
+/// A single staged variant can attach while the host discovers its SKU.
+/// With multiple variants, select the exact one before cloning.
+pub fn sole_template(dir: &Path, image: &str) -> Option<PathBuf> {
+    let name = template_name(image, None);
+    let prefix = name.strip_suffix(".asif")?;
+    let mut found = None;
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let file = entry.file_name();
+        let Some(suffix) = file.to_str()?.strip_prefix(prefix) else {
+            continue;
+        };
+        if suffix == ".asif" || (suffix.starts_with('-') && suffix.ends_with(".asif")) {
+            if found.is_some() || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            found = Some(entry.path());
+        }
+    }
+    found
+}
+
+/// Atomically admit the matching tree. An interrupted clone remains gated
+/// on restart, and a rejected tree is never visible to template placement.
+pub fn admit_template(
+    volume: &Path,
+    expected: impl FnOnce() -> Option<String>,
+) -> std::io::Result<()> {
+    let pending = volume.join(PENDING_TEMPLATE);
+    if !pending.try_exists()? {
+        return Ok(());
+    }
+    let expected = expected();
+    for entry in fs::read_dir(&pending)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if expected.as_deref().map(std::ffi::OsStr::new) == Some(name.as_os_str())
+            && entry.file_type()?.is_dir()
+        {
+            fs::rename(entry.path(), volume.join(TEMPLATE_FILES))?;
+        } else if name != "rejected" {
+            // A crash during deletion must not leave an admissible partial tree.
+            fs::rename(entry.path(), pending.join("rejected"))?;
+        }
+    }
+    fs::remove_dir_all(pending)
 }
 
 /// The data template in `dir` (the `userdata` build node's output) a new
@@ -645,10 +695,10 @@ mod tests {
         fs::write(dir.join(EMPTY_TEMPLATE), "").unwrap();
         let empty = Some(dir.join("empty.asif"));
         assert_eq!(template(&dir, Some(image), Some("light")), empty);
-        fs::write(dir.join("userdata-1104a3eb1b9101e6-light.asif"), "").unwrap();
+        fs::write(dir.join("userdata-v2-1104a3eb1b9101e6-light.asif"), "").unwrap();
         assert_eq!(
             template(&dir, Some(image), Some("light")),
-            Some(dir.join("userdata-1104a3eb1b9101e6-light.asif"))
+            Some(dir.join("userdata-v2-1104a3eb1b9101e6-light.asif"))
         );
         assert_eq!(template(&dir, Some(image), None), empty);
         assert_eq!(
@@ -657,6 +707,36 @@ mod tests {
         );
         assert_eq!(template(&dir, None, Some("light")), empty);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staged_template_requires_an_exact_match_even_after_interruption() {
+        let dir = std::env::temp_dir().join(format!("aim-staged-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let name = template_name("abcd", None);
+        fs::write(dir.join(&name), "").unwrap();
+        assert_eq!(sole_template(&dir, "abcd"), Some(dir.join(&name)));
+        assert_eq!(sole_template(&dir, "ffff"), None);
+        let other = template_name("abcd", Some("light"));
+        fs::write(dir.join(&other), "").unwrap();
+        assert_eq!(sole_template(&dir, "abcd"), None);
+        let pending = dir.join(PENDING_TEMPLATE);
+        let staged = dir.join(TEMPLATE_FILES);
+        for (source, expected) in [
+            (&*name, Some(other)),
+            (&*name, None),
+            ("rejected", Some(name.clone())),
+        ] {
+            fs::create_dir_all(pending.join(source)).unwrap();
+            admit_template(&dir, || expected).unwrap();
+            assert!(!staged.exists() && !pending.exists());
+        }
+        fs::create_dir_all(pending.join(&name)).unwrap();
+        fs::write(pending.join(&name).join("file"), "ok").unwrap();
+        admit_template(&dir, || Some(name)).unwrap();
+        admit_template(&dir, || panic!("already admitted")).unwrap();
+        assert_eq!(fs::read_to_string(staged.join("file")).unwrap(), "ok");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

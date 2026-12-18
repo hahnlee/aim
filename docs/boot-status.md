@@ -7,10 +7,10 @@ Device and per-app Mac windows use the same SystemServer boot.
 ## Latest check · 2026-12-18
 
 Three serial headless pairs on disposable DATA reached boot completion
-in a median 1.919 s on fresh DATA and 1.520 s on restart. All six
-verified odsign. The DATA worker took 249 vs 201 ms. Template selection
-including host SKU discovery took 55 vs 0 ms, diskutil 179 vs 184 ms,
-and APFS mounting 14 vs 19 ms. Init waited 83 vs 23 ms.
+in a median 1.802 s on fresh DATA and 1.514 s on restart. All six
+verified odsign. With one v2 template, DATA attachment overlaps SKU
+discovery. Four alternating fresh pairs with the same template reduced
+median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.
