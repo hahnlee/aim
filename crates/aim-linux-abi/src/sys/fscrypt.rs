@@ -152,14 +152,14 @@ pub(super) fn encrypted(host: Host) -> Result<bool, Errno> {
 /// `fscrypt_prepare_new_inode`: `child`, just created in `parent` (on
 /// host device `device`), takes the parent's policy with a nonce of its
 /// own.
-pub(super) fn inherit(parent: Host, device: i32, child: Host) -> Result<(), Errno> {
+pub(super) fn inherit(parent: Host, device: i32, child: Host, mode: u16) -> Result<(), Errno> {
     if !active()? || owner()?.is_none_or(|owner| owner.device() != device as u64) {
         return Ok(());
     }
     let Some(context) = context(parent) else {
         return Ok(());
     };
-    if !encryptable(host_type(child)?) {
+    if !encryptable(mode & libc::S_IFMT) {
         return Ok(());
     }
     store(child, &renewed(&context))

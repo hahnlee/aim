@@ -592,10 +592,15 @@ fn openat_host(
     }
     if creating {
         let host = attrs::Host::Fd(fd);
-        if let Err(error) = created_mode(host, mode as u32).and_then(|mode| match creation_parent {
-            Some((parent, stat)) => attrs::created_in(host, r.guest.clone(), mode, &parent, &stat),
-            None => attrs::created(host, || r.guest.clone(), mode),
-        }) {
+        let parent = creation_parent
+            .as_ref()
+            .map(|(path, stat)| (path.as_c_str(), stat));
+        if let Err(error) = attrs::created_with(
+            host,
+            || r.guest.clone(),
+            parent,
+            |made| Some(created_mode(made, mode as u32)),
+        ) {
             unsafe {
                 libc::close(fd);
             }
@@ -717,28 +722,10 @@ fn openat_host(
     fd as i64
 }
 
-/// The mode of a file the guest created with `want`, under the umask,
-/// recorded when the host's (which keeps its owner's access) differs.
-/// The guest mode of a file just created at `host` with mode `want`: the
-/// host's, whose owner bits keep the owner's access (fsops::host_mode),
-/// with the owner bits `want` gives under the umask.
-pub(super) fn created_mode(host: attrs::Host, want: u32) -> Result<Option<u32>, errno::Errno> {
-    if !attrs::recording() {
-        return Ok(None);
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let got = unsafe {
-        match host {
-            attrs::Host::Fd(fd) => libc::fstat(fd, &mut st),
-            attrs::Host::Path(p) | attrs::Host::Image(p) => libc::lstat(p.as_ptr(), &mut st),
-        }
-    };
-    if got < 0 {
-        return Err(errno::last());
-    }
-    let made = st.st_mode as u32 & 0o7777;
-    let wanted = want & 0o7777 & !super::pstate::current_umask();
-    Ok(Some((made & !0o700) | (wanted & 0o700)))
+/// Restore the guest owner bits hidden by the host access adjustment.
+pub(super) fn created_mode(made: u16, want: u32) -> u32 {
+    let wanted = want & !super::pstate::current_umask();
+    (made as u32 & 0o7077) | (wanted & 0o700)
 }
 
 fn open_permissions(
