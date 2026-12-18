@@ -677,7 +677,7 @@ fn memfd_broker() {
 
 #[test]
 fn memfd() {
-    check("t_memfd", &[]);
+    check("t_memfd", &["--transfer"]);
 }
 
 #[test]

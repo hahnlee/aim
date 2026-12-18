@@ -54,45 +54,32 @@ pub(super) fn memfd_open(
     fd: Option<i32>,
     data: Vec<u8>,
 ) -> Result<Vec<std::os::fd::OwnedFd>, i32> {
-    CLIENT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .ok_or(ENODEV)?
-        .memfd_open(id, fd, data)
+    let client = CLIENT.lock().unwrap();
+    if let Some(c) = client.as_ref() {
+        return c.memfd_open(id, fd, data);
+    }
+    drop(client);
+    super::memfd::standalone::call(fd, |c| c.memfd_open(id, fd, data))
 }
 pub(super) fn truncate_memfd(fd: i32, len: u64) -> Result<(), i32> {
-    CLIENT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .ok_or(ENODEV)?
-        .truncate_memfd(fd, len)
+    let client = CLIENT.lock().unwrap();
+    if let Some(c) = client.as_ref() {
+        return c.truncate_memfd(fd, len);
+    }
+    drop(client);
+    super::memfd::standalone::call(Some(fd), |c| c.truncate_memfd(fd, len))
 }
 
 pub(super) fn memfd_extent(
     fd: i32,
     offset: u64,
 ) -> Result<(aim_binder_host::mach::Port, bool), i32> {
-    CLIENT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .ok_or(ENODEV)?
-        .memfd_extent(fd, offset)
-}
-
-pub(super) fn memfd_entry(
-    fd: i32,
-    size: u64,
-    writable: bool,
-) -> Option<aim_binder_host::mach::Port> {
-    CLIENT
-        .lock()
-        .unwrap()
-        .as_ref()?
-        .memfd_entry(fd, size, writable)
-        .ok()
+    let client = CLIENT.lock().unwrap();
+    if let Some(c) = client.as_ref() {
+        return c.memfd_extent(fd, offset);
+    }
+    drop(client);
+    super::memfd::standalone::call(Some(fd), |c| c.memfd_extent(fd, offset))
 }
 
 /// The files whose pages the daemon's process shares (`sharedfile`); none
@@ -129,8 +116,8 @@ fn connect(name: &str) -> Result<(), String> {
 }
 
 pub(super) fn reconnect_child() -> Result<(), i32> {
+    aim_binder_host::client::after_native_fork();
     if let Some(name) = NAME.get() {
-        aim_binder_host::client::after_native_fork();
         // Native fork copies the classified guest fd table with its sockets.
         // Only the transport and per-process Binder ports need replacing.
         connect(name).map_err(|e| {

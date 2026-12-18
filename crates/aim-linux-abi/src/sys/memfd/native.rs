@@ -6,7 +6,7 @@ use aim_binder_host::{
     wire,
 };
 use std::{
-    os::fd::{IntoRawFd, OwnedFd},
+    os::fd::{AsRawFd, IntoRawFd, OwnedFd},
     sync::{Arc, atomic::Ordering::SeqCst},
 };
 
@@ -65,7 +65,7 @@ impl Open {
         s.st_gid = self.inode.gid;
         s.st_mode = libc::S_IFREG | self.inode.mode.load(SeqCst) as u16;
         s.st_size = self.inode.len.load(SeqCst) as _;
-        s.st_flags = MARK;
+
         s.st_blksize = PAGE as _;
         s
     }
@@ -175,7 +175,7 @@ pub fn allocate(fd: i32, o: &Open, mode: u64, off: u64, end: u64) -> i64 {
     let _guard = RECLAIM.lock().unwrap();
     let limit = if mode == 3 { end.min(size) } else { end };
     if off < limit {
-        let (base, _) = match convert(k, Some(fd), limit) {
+        let (base, _) = match ensure_range(k, fd, limit) {
             Ok(v) => v,
             Err(e) => return e,
         };

@@ -78,7 +78,7 @@ pub fn map(
     Some(map_entry(entry, addr, len, prot, fixed, off))
 }
 
-pub(super) fn map_entry(
+fn map_entry(
     entry: Port,
     addr: u64,
     len: u64,

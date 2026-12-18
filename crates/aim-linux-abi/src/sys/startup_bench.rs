@@ -98,7 +98,7 @@ fn startup_memory_cost() {
         };
         assert_eq!(mem::munmap(&leader, [a, len, 0, 0, 0, 0]), 0);
     }
-    assert!(fdtab::fds_where(|k| matches!(k, fdtab::Kind::Memfd(_))).is_empty());
+    assert!(fdtab::fds_where(|k| matches!(k, fdtab::Kind::Memory(_))).is_empty());
 }
 
 fn unregister(ctx: &mut GuestContext) {

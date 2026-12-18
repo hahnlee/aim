@@ -67,7 +67,7 @@ const USAGE: &str = "usage: linux-run [OPTIONS] PROGRAM [ARGS...]
   --exec EXECFN          PROGRAM is followed by the full argv (argv[0]
                          included) and EXECFN is AT_EXECFN, as after execve
 
-  linux-run --sweep-memfds reclaim unused host memfd backing files
+  linux-run --memfd-broker (internal) standalone memory owner
 
   linux-run --fuse-broker PATH (internal) the FUSE kernel connection owner
 
@@ -188,11 +188,11 @@ fn main() {
         }
         return;
     }
-    if std::env::args_os().skip(1).collect::<Vec<_>>() == ["--sweep-memfds"] {
-        println!(
-            "reclaimed {} unused memfd backing files",
-            aim_linux_abi::sys::sweep_unused_memfds()
-        );
+    if internal_args == ["--memfd-broker"] {
+        aim_storage::inherited::close_above_stdio();
+        if aim_binder_host::memfd::serve_standalone().is_err() {
+            std::process::exit(1);
+        }
         return;
     }
     let mut args = std::env::args_os().skip(1);

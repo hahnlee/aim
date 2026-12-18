@@ -22,13 +22,14 @@ masks use shared objects. Eventfd uses a shared counter and an anonymous pipe fo
 kqueue notifications. Read notifications start on first observation. Inotify shares a mutation
 ring across AIM processes and checks APFS generations.
 
-With the Binder host, memfd data uses 2 MiB Mach entries. Shared memory
+Each memfd inode owns its 2 MiB Mach entries directly. Shared memory
 holds inode metadata, seals and open offsets. A socket endpoint keeps
 each description alive across fork, Binder and SCM_RIGHTS. Reopens get
 independent offsets. The GPU daemon and display map the same Mach entries
 through the endpoint’s guest-init peer. Shrink clears discarded bytes and whole shared pages
-past EOF raise SIGBUS until regrowth. Standalone runs without a host still
-use temporary files and local Mach objects for executable views.
+past EOF raise SIGBUS until regrowth. Standalone linux-run starts a memfd-only broker on first creation.
+It uses the same Mach entries and exits after its parent and the last
+transferred description are gone.
 
 With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced

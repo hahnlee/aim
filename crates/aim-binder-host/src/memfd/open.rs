@@ -14,7 +14,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
     },
-    sync::Arc,
+    rc::Rc,
 };
 
 pub const PAGE: u64 = 16384;
@@ -88,9 +88,13 @@ pub(super) fn init(fd: &OwnedFd, off: u64, f: impl FnOnce(*mut libc::c_void)) ->
     Ok(())
 }
 
+pub(super) struct Inode {
+    pub header: OwnedFd,
+    pub entries: std::cell::RefCell<HashMap<u64, super::Extent>>,
+}
 struct Description {
     peer: UnixStream,
-    data: Arc<OwnedFd>,
+    data: Rc<Inode>,
     position: OwnedFd,
     access: u8,
 }
@@ -100,7 +104,7 @@ pub(crate) struct Registry {
     outgoing: Vec<FilePort>,
 }
 impl Registry {
-    pub(super) fn lookup(&self, fd: i32) -> Option<(Arc<OwnedFd>, i32)> {
+    pub(super) fn lookup(&self, fd: i32) -> Option<(Rc<Inode>, i32)> {
         let id = socket_identity(fd).ok()?;
         let d = self.opens.get(&id)?;
         Some((d.data.clone(), d.access as i32))
@@ -146,7 +150,13 @@ impl Registry {
                         h.gid = u32::from_le_bytes(req.data[6..10].try_into().unwrap());
                         h.name[..req.data.len() - 10].copy_from_slice(&req.data[10..]);
                     })?;
-                    (Arc::new(data), 2)
+                    (
+                        Rc::new(Inode {
+                            header: data,
+                            entries: Default::default(),
+                        }),
+                        2,
+                    )
                 }
                 (wire::MEMFD_REOPEN, Some((_, data)))
                     if req.data.len() == 1 && req.data[0] <= 2 =>
@@ -174,7 +184,7 @@ impl Registry {
             key
         };
         let desc = &self.opens[&key];
-        let (data, pos) = (desc.data.as_raw_fd(), desc.position.as_raw_fd());
+        let (data, pos) = (desc.data.header.as_raw_fd(), desc.position.as_raw_fd());
         ports.push(self.port(data)?);
         ports.push(self.port(pos)?);
         Ok((ports, Vec::new()))

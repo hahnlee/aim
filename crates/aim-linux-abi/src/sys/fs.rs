@@ -1249,7 +1249,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
         Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
         Kind::TracePipe(_) | Kind::Random | Kind::Ashmem => None,
-        Kind::Memory(_) | Kind::Memfd(_) => {
+        Kind::Memory(_) => {
             let mut total = 0i64;
             for v in iov {
                 match memfd::rw(fd, v.iov_base as u64, v.iov_len, None, false)? {
@@ -1322,7 +1322,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
         Kind::Ashmem => Some(-(EINVAL as i64)),
-        Kind::Memory(_) | Kind::Memfd(_) => {
+        Kind::Memory(_) => {
             if memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
@@ -1366,7 +1366,7 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         )),
         Kind::Path(_) => Some(-(EBADF as i64)),
         Kind::ProxyFile => Some(super::proxy_file::rw(fd, &one(buf, len), Some(pos), write)),
-        Kind::Memory(_) | Kind::Memfd(_) => {
+        Kind::Memory(_) => {
             if write && memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
