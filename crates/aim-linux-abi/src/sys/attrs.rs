@@ -357,7 +357,7 @@ pub(super) fn allocated_character(host: Host, attributes: Attr) -> Result<(), cr
     if stat.st_mode & libc::S_IFMT != libc::S_IFCHR {
         return Err(crate::errno::EINVAL);
     }
-    lock_current_inode(host, (stat.st_dev, stat.st_ino), || {
+    lock_current_inode(host, stat, |_| {
         table_record_key(&device_key(&stat), attributes)
     })
 }
@@ -687,18 +687,33 @@ pub fn with_inode_lock<T>(
     if (actual.st_dev, actual.st_ino) != key {
         return Err(crate::errno::from_darwin(libc::ESTALE));
     }
-    lock_current_inode(host, key, action)
+    lock_current_inode(host, actual, |_| action())
+}
+
+/// A pinned descriptor needs only one identity lookup before locking.
+/// Use the fresh stat from lock acquisition for permission checks.
+pub(super) fn with_fd_stat<T>(
+    fd: i32,
+    action: impl FnOnce(libc::stat) -> Result<T, crate::errno::Errno>,
+) -> Result<T, crate::errno::Errno> {
+    let host = Host::Fd(fd);
+    let stat = host_stat(host)?;
+    if !recording() {
+        return action(stat);
+    }
+    lock_current_inode(host, stat, action)
 }
 
 /// The caller just inspected this host inode with recording enabled.
 /// Revalidate after waiting for the lock, when the path may have changed.
 fn lock_current_inode<T>(
     host: Host,
-    key: (i32, u64),
-    action: impl FnOnce() -> Result<T, crate::errno::Errno>,
+    initial: libc::stat,
+    action: impl FnOnce(libc::stat) -> Result<T, crate::errno::Errno>,
 ) -> Result<T, crate::errno::Errno> {
+    let key = (initial.st_dev, initial.st_ino);
     if HELD_INODE_LOCKS.with(|held| held.borrow().contains(&key)) {
-        return action();
+        return action(initial);
     }
     let _own = super::fork::spawn::own_fds();
     use std::os::fd::AsRawFd;
@@ -731,7 +746,7 @@ fn lock_current_inode<T>(
         return Err(crate::errno::from_darwin(libc::ESTALE));
     }
     HELD_INODE_LOCKS.with(|held| held.borrow_mut().push(key));
-    let result = action();
+    let result = action(actual);
     drop(held);
     result
 }
@@ -869,7 +884,7 @@ fn record_inode(
     }
     let epoch = mode_epoch()?;
     let stat = host_stat(host)?;
-    let result = lock_current_inode(host, (stat.st_dev, stat.st_ino), || {
+    let result = lock_current_inode(host, stat, |_| {
         if stat.st_mode & libc::S_IFMT == libc::S_IFCHR {
             let previous = table_lookup_key(&device_key(&stat));
             if previous != Attr::default() {
@@ -1624,8 +1639,22 @@ mod tests {
         let host = Host::Path(&name);
         let stat = host_stat(host).unwrap();
         std::fs::rename(replacement, &path).unwrap();
-        let result = lock_current_inode(host, (stat.st_dev, stat.st_ino), || Ok(()));
+        let result = lock_current_inode(host, stat, |_| Ok(()));
         assert_eq!(result, Err(crate::errno::from_darwin(libc::ESTALE)));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn locked_fd_stat_reflects_changes_after_identity_lookup() {
+        use std::os::fd::AsRawFd;
+        let (_guard, root) = crate::vfs::test_view();
+        let path = root.join("inode-stat-refresh");
+        let file = std::fs::File::create(&path).unwrap();
+        let host = Host::Fd(file.as_raw_fd());
+        let initial = host_stat(host).unwrap();
+        file.set_len(37).unwrap();
+        let size = lock_current_inode(host, initial, |stat| Ok(stat.st_size)).unwrap();
+        assert_eq!(size, 37);
         std::fs::remove_file(path).unwrap();
     }
 

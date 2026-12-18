@@ -6,6 +6,9 @@ Device and per-app Mac windows use the same SystemServer boot.
 
 ## Latest check · 2026-12-18
 
+FD-based metadata changes use the inode stat revalidated under the lock
+for permission checks. Path operations retain separate symlink handling.
+
 When pinning a registered Binder FD, the ABI skips host type and FUSE
 marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
 calls on the same process and Binder port can share a private duplicate.
