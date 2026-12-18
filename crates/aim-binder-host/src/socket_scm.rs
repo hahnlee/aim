@@ -490,12 +490,8 @@ fn wait_auth_io(fd: i32, events: i16, deadline: std::time::Instant) -> io::Resul
     }
 }
 fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root::SocketQueueRoot) {
-    loop {
-        match wait_queued(server.as_raw_fd(), REQUEST, 1000) {
-            Ok(()) => {}
-            Err(failure) if failure.kind() == io::ErrorKind::TimedOut => continue,
-            Err(_) => break,
-        }
+    // Idle channels have no deadline. A frame or peer EOF wakes poll.
+    while wait_queued(server.as_raw_fd(), REQUEST, None).is_ok() {
         let mut bytes = [0; REQUEST];
         let received = match crate::proxy_file::receive_flags_phase(
             server.as_raw_fd(),
@@ -605,26 +601,31 @@ fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root:
 /// fewer bytes is the peer's EOF.
 fn wait_frame(fd: i32, length: usize, timeout_ms: i32) -> io::Result<()> {
     let _watermark = Watermark::set(fd, length)?;
-    wait_queued(fd, length, timeout_ms)
+    wait_queued(fd, length, Some(timeout_ms))
 }
 
 /// The endpoint's low water mark already matches the next frame.
-fn wait_queued(fd: i32, length: usize, timeout_ms: i32) -> io::Result<()> {
-    let start = std::time::Instant::now();
+fn wait_queued(fd: i32, length: usize, timeout_ms: Option<i32>) -> io::Result<()> {
+    let start = timeout_ms.map(|ms| (std::time::Instant::now(), ms));
     loop {
-        let remaining = timeout_ms as i64 - start.elapsed().as_millis() as i64;
-        if remaining <= 0 {
-            break Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "socket SCM frame timeout",
-            ));
-        }
+        let remaining = if let Some((start, ms)) = start {
+            let left = i64::from(ms) - start.elapsed().as_millis() as i64;
+            if left <= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "socket SCM frame timeout",
+                ));
+            }
+            left as i32
+        } else {
+            -1
+        };
         let mut descriptor = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let ready = unsafe { libc::poll(&mut descriptor, 1, remaining as i32) };
+        let ready = unsafe { libc::poll(&mut descriptor, 1, remaining) };
         if ready < 0 {
             let failure = io::Error::last_os_error();
             if failure.kind() == io::ErrorKind::Interrupted {
@@ -734,7 +735,7 @@ pub fn request_drain(channel: i32) -> io::Result<()> {
 /// Wait on an authenticated channel without holding the ABI allocation gate.
 /// The single channel owner serializes requests and the following private receive allocation.
 pub fn wait_reply(channel: i32) -> io::Result<()> {
-    wait_queued(channel, RESPONSE, 1000)
+    wait_queued(channel, RESPONSE, Some(1000))
 }
 /// Call inside the ABI's receive/private allocation guard. No blocking I/O.
 pub fn receive_reply(channel: i32) -> io::Result<Reply> {
@@ -979,7 +980,7 @@ pub(crate) mod tests {
         for split in [1, REQUEST - 1] {
             socket.write_all(&request[..split]).unwrap();
             assert_eq!(
-                wait_queued(fd, RESPONSE, 20).unwrap_err().kind(),
+                wait_queued(fd, RESPONSE, Some(20)).unwrap_err().kind(),
                 io::ErrorKind::TimedOut
             );
             socket.write_all(&request[split..]).unwrap();

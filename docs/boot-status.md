@@ -63,6 +63,9 @@ The native fs-verity owner issues anonymous pipes for writers and writer
 denials. Conflict checks scan only claims for the same inode identity.
 Lease pipes carry no data and need no nonblocking setup. The owner checks
 pipe identities only on writer import. Final close signals EOF to the owner.
+The three fs-verity listeners block on connections and a shared shutdown
+socket. Idle SCM channels wait for a full request or EOF. Authentication
+and response deadlines are unchanged.
 
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. File and directory creation reuse the initial child

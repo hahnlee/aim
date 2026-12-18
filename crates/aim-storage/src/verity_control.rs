@@ -106,15 +106,24 @@ impl Frame {
 fn error(code: i32) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
-/// Waits up to `period` for a connection on the nonblocking `listener`: a
-/// loop that also checks its stop flag accepts one as soon as it arrives.
-fn await_connection(listener: &std::os::unix::net::UnixListener, period: Duration) {
-    let mut poll = libc::pollfd {
-        fd: listener.as_raw_fd(),
+/// All listeners observe the same persistent EOF on shutdown. A completed
+/// worker is collected before admitting another request or during shutdown.
+fn await_connection(
+    listener: &std::os::unix::net::UnixListener,
+    wake: &UnixStream,
+) -> io::Result<()> {
+    let mut fds = [listener.as_raw_fd(), wake.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
         events: libc::POLLIN,
         revents: 0,
-    };
-    unsafe { libc::poll(&mut poll, 1, period.as_millis() as i32) };
+    });
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+        let failure = io::Error::last_os_error();
+        if failure.kind() != io::ErrorKind::Interrupted {
+            return Err(failure);
+        }
+    }
+    Ok(())
 }
 /// PID is read from the kernel socket peer, then bound to its actual start time.
 pub fn authenticate(
@@ -1211,7 +1220,10 @@ mod tests {
             inodes[index] = (stat.dev(), stat.ino());
         }
         let root = directory.path.clone();
+        let (shutdown, wake) = UnixStream::pair().unwrap();
         let owner = RunningServer {
+            shutdown: Some(shutdown),
+            wake: Arc::new(wake),
             server,
             process: ProcessIdentity::running(std::process::id() as i32).unwrap(),
             path,
@@ -2066,6 +2078,8 @@ pub struct RunningServer {
     owned_directory: Option<EndpointDirectory>,
     cleaned: bool,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Option<UnixStream>,
+    wake: Arc<UnixStream>,
     threads: Vec<std::thread::JoinHandle<io::Result<()>>>,
 }
 
@@ -2105,6 +2119,7 @@ impl RunningServer {
     pub fn start(path: &std::path::Path, timeout: Duration) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let process = ProcessIdentity::running(std::process::id() as i32)?;
+        let (shutdown, wake) = UnixStream::pair()?;
         let server = Arc::new(Server::bind(path, timeout)?);
         server.listener.set_nonblocking(true)?;
         server.admission_listener.set_nonblocking(true)?;
@@ -2124,11 +2139,14 @@ impl RunningServer {
             owned_directory: None,
             cleaned: false,
             stop: stop.clone(),
+            shutdown: Some(shutdown),
+            wake: Arc::new(wake),
             threads: Vec::new(),
         };
         for admission in [false, true] {
             let owner = server.clone();
             let stopped = stop.clone();
+            let wake = running.wake.clone();
             running.threads.push(
                 std::thread::Builder::new()
                     .name(
@@ -2209,7 +2227,7 @@ impl RunningServer {
                                     ));
                                 }
                                 Err(failure) if failure.kind() == io::ErrorKind::WouldBlock => {
-                                    await_connection(listener, Duration::from_millis(5))
+                                    await_connection(listener, &wake)?
                                 }
                                 Err(failure) => return Err(failure),
                             }
@@ -2248,6 +2266,7 @@ impl RunningServer {
         running.enable_inode = Some((stat.dev(), stat.ino()));
         let owner = running.server.clone();
         let stopped = running.stop.clone();
+        let wake = running.wake.clone();
         running.threads.push(
             std::thread::Builder::new()
                 .name("verity-enable-listener".into())
@@ -2281,7 +2300,7 @@ impl RunningServer {
                                 }));
                             }
                             Err(failure) if failure.kind() == io::ErrorKind::WouldBlock => {
-                                await_connection(&listener, Duration::from_millis(5))
+                                await_connection(&listener, &wake)?
                             }
                             Err(failure) => return Err(failure),
                         }
@@ -2324,6 +2343,7 @@ impl RunningServer {
             return Ok(());
         }
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        drop(self.shutdown.take());
         let mut failure = None;
         for thread in self.threads.drain(..) {
             match thread.join() {
