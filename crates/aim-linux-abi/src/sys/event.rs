@@ -689,6 +689,9 @@ pub(super) fn read_with(
         if fdtab::nonblocking(fd) {
             return Some(-(EAGAIN as i64));
         }
+        if let Some(Kind::Event(e)) = fdtab::get(fd) {
+            e.observe(fd);
+        }
         let r = wait();
         if r < 0 {
             return Some(r);
@@ -1100,6 +1103,28 @@ mod count_tests {
         assert!(writable(counter));
         assert_eq!(read_count(counter), 10);
         assert_eq!(super::super::fs::close([counter as u64, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn observe_publishes_existing_count_once() {
+        let _view = crate::vfs::test_view();
+        let fd = eventfd2([0, O_NONBLOCK, 0, 0, 0, 0]);
+        assert!(fd >= 0);
+        let Some(Kind::Event(e)) = fdtab::get(fd as i32) else {
+            panic!()
+        };
+        assert_eq!(write_count(fd, 9), 8);
+        let mut probe = libc::pollfd {
+            fd: fd as i32,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut probe, 1, 0) }, 0);
+        e.observe(fd as i32);
+        assert_eq!(unsafe { libc::poll(&mut probe, 1, 0) }, 1);
+        assert_eq!(read_count(fd), 9);
+        assert_eq!(unsafe { libc::poll(&mut probe, 1, 0) }, 0);
+        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
     }
 
     #[test]

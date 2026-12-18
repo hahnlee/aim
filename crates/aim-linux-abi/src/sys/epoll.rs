@@ -400,7 +400,13 @@ fn changes(
     // A bpf map's file is regular, which a knote always finds readable:
     // its knotes stay disabled, dropping with the fd, and its readiness is
     // the map's poll, read each wait ([`polled_maps`]).
-    let map = matches!(fdtab::get(fd), Some(Kind::Bpf));
+    let kind = fdtab::get(fd);
+    if let Some(Kind::Event(e)) = &kind
+        && new.is_some_and(Interest::wants_read)
+    {
+        e.observe(fd);
+    }
+    let map = matches!(kind, Some(Kind::Bpf));
     let mut v = Vec::new();
     for (filter, want) in [
         (

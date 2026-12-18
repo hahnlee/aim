@@ -14,7 +14,7 @@ shared memory, including replies shared across fork. The proc memory
 identity and position and the mappable SELinux status page also live there. Signal descriptors
 share their masks through an atomic word in shared memory. Fresh and repeat
 headless boots verified odsign before the eventfd change. Shared atomic
-eventfd counters passed guest fork and readiness tests. Inotify watches share a
+eventfd counters defer read notifications until the first blocking reader or readiness observer. Inotify watches share a
 per-runtime mutation ring across processes and check APFS generations.
 Executable memfds use fork-shared Mach memory entries. With a readable
 descriptor, mprotect preserves unmapped bytes. Fixed-size data memfds

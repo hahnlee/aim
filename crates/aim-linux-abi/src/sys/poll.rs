@@ -499,6 +499,12 @@ fn host_poll(
     // have ordinary file readiness, including for a zero-event wait.
     let mut controls = Vec::new();
     for (i, (p, pin)) in fds.iter_mut().zip(pins).enumerate() {
+        if p.events & POLLIN != 0
+            && let Some(super::fdtab::Kind::Event(e)) = pin.as_ref().and_then(|p| p.kind())
+        {
+            e.observe(p.fd);
+        }
+
         if matches!(
             pin.as_ref().and_then(|p| p.kind()),
             Some(super::fdtab::Kind::ProcMem(_))

@@ -10,6 +10,7 @@ use std::{
 struct State {
     count: AtomicU64,
     reads: AtomicU32,
+    observed: AtomicU32,
     // A hint cleared by the next read, even if a waiting writer exits.
     waiters: AtomicU32,
 }
@@ -58,9 +59,6 @@ impl EventFd {
         };
         let counter = Self::map(peer, semaphore, fdtab::hide(fd.into_raw_fd()))?;
         counter.state().count.store(init, SeqCst);
-        if init != 0 {
-            send_record(peer, 1);
-        }
         Ok(counter)
     }
 
@@ -98,6 +96,19 @@ impl EventFd {
     #[cfg(test)]
     pub(super) fn waiting(&self) -> bool {
         self.state().waiters.load(SeqCst) != 0
+    }
+
+    // Reads and writes need only the shared counter until a blocking reader,
+    // poll or epoll needs a Darwin readiness edge. Publish interest first so
+    // a concurrent write either signals or is seen in the count below.
+    pub(in crate::sys) fn observe(&self, fd: i32) {
+        let state = self.state();
+        if state.observed.load(SeqCst) == 0
+            && state.observed.swap(1, SeqCst) == 0
+            && state.count.load(SeqCst) != 0
+        {
+            self.readable(fd, true);
+        }
     }
 
     // A competing update can finish its socket operation first. Recheck the
@@ -157,7 +168,7 @@ impl EventFd {
             })
             .ok()?;
         let value = if self.semaphore { 1 } else { old };
-        if old == value {
+        if old == value && state.observed.load(SeqCst) != 0 {
             self.readable(fd, false);
         }
         if old == u64::MAX - 1 {
@@ -196,7 +207,9 @@ impl EventFd {
                 if old + value == u64::MAX - 1 {
                     self.full(fd, true);
                 }
-                self.readable(fd, true);
+                if state.observed.load(SeqCst) != 0 {
+                    self.readable(fd, true);
+                }
                 break;
             }
             if fdtab::nonblocking(fd) {
