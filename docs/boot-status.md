@@ -40,6 +40,10 @@ median guest-init time was 2.069 vs 2.145 s fresh and 1.629 vs 1.664 s on
 restart. Median surviving-process CPU seconds were 5.405 vs 5.325 and
 4.02 vs 3.97 respectively. The faster barrier did not shorten these boots.
 
+Guest-init queries display density in parallel with runtime and property
+area setup. The property preparation interval fell by about 4 ms in
+48 alternating headless boots (20 of 24 pairs faster).
+
 Guest-init and Linux processes share the inode metadata generation and
 directory creation counters in the runtime kernfs mapping. Inode locks use exact
 device and inode keys in that mapping. Waiters reclaim abandoned locks

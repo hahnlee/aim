@@ -47,8 +47,11 @@ flowchart TD
     Sup --> G["guest-init · Boot::prepare"]
     Sup --> Display["start_display"]
     G --> Disk["DataMount::start_with_sku"]
-    G --> Layout["Runtime layout and property service"]
-    Layout --> RC["APEX list and init scripts"]
+    G --> Density["CoreGraphics display density"]
+    G --> Layout["Runtime layout and property areas"]
+    Density --> Props["Publish initial properties"]
+    Layout --> Props
+    Props --> RC["APEX list and init scripts"]
     RC --> Owners["POSIX and PTY owners"]
     Owners --> Wait["wait_for_display"]
     Display --> Wait
