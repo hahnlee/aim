@@ -69,8 +69,6 @@ the guest mapping range. DATA retains encryption policy and volume secrets.
 
 DATA file offsets, fs-verity admission and enable operations use separate
 keys in the shared lease table. Concurrent enable attempts return EBUSY.
-The [verity pager](boot-status/performance.md#verity-address-coverage)
-skips registry scans for addresses in empty 256 KiB buckets.
 The native fs-verity owner issues anonymous pipes for writers and writer
 denials. Conflict checks scan only claims for the same inode identity.
 Lease pipes carry no data and need no nonblocking setup. The owner checks
