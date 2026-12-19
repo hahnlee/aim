@@ -276,7 +276,7 @@ fn plain_transactions_preserve_bytes_and_zero_reused_padding() {
     write_read(&mgr, 10, &enter, false).unwrap();
 
     let mut previous = None;
-    for len in [16384, 16381, 8, 1, 0] {
+    for len in [16384, 16380, 16381, 8, 7, 6, 5, 4, 3, 2, 1, 0] {
         let data = vec![0xa5; len];
         let call = TransactionData {
             flags: TF_ONE_WAY,

@@ -295,9 +295,10 @@ Linux's `binder_alloc_copy_user_to_buffer` does. The layout is:
 
 The sender's shim gathers data, offsets and `BINDER_TYPE_PTR` payloads into
 its message. The driver copies a plain parcel from that snapshot straight
-into the mapping if its data fills the allocation exactly and it needs no
-security context or shadow copy. Padding, object translation and extra
-buffers still use a zeroed temporary image. Command streams up to 128
+into the mapping when the aligned data fills the allocation and it needs
+no security context or shadow copy. The driver writes up to seven zero
+bytes after the data before publishing the transaction. Object translation
+and extra buffers still use a zeroed temporary image. Command streams up to 128
 bytes use stack storage, enough for `BC_FREE_BUFFER` and a transaction.
 
 Across 12 alternating release pairs of 20,000 calls against d7537dc14,
@@ -307,6 +308,18 @@ median worker CPU for a 16 KiB request and eight-byte reply fell from
 In separate instrumented pairs, mean request time in `copy_transaction`
 under the lock fell in all 12 pairs at both sizes. The medians of those
 means were 663 vs 187 ns for 16 KiB and 80 vs 29 ns for 64 bytes.
+
+In one instrumented empty DATA boot and restart, 17,950 of 54,027
+transactions had plain data with four bytes of padding. Their payloads
+totaled 13,217,416 bytes. In separate release runs against d20e92289
+with 20,000 calls per sample and eight-byte replies, median worker CPU
+for 16,380-byte requests fell from 9.086 to 8.572 µs (8/8 pairs).
+Round-trip p50 fell from 12.42 to 12.02 µs and p99 rose from 20.19 to
+20.27 µs. For 60-byte requests, worker CPU rose from 7.105 to 7.168 µs
+and p50 from 10.00 to 10.02 µs (12 pairs). Guest-init was faster in
+7/12 empty DATA pairs and 1/4 restarts. SystemServer CPU at completion
+rose in 8/12 empty DATA pairs while its footprint fell in 11/12.
+These runs do not establish a boot speedup.
 
 ## Object translation
 
