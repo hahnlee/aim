@@ -287,6 +287,11 @@ fn plain_transactions_preserve_bytes_and_zero_reused_padding() {
         let mut write = Vec::new();
         cmd(&mut write, BC_TRANSACTION, &call.encode());
         write_read(&caller, 11, &write, true).unwrap();
+        if previous.is_none() {
+            assert!(!readable(mgr.fd));
+            mgr.poll(10).unwrap();
+        }
+        wait_readable(mgr.fd);
         let read = write_read(&mgr, 10, &[], true).unwrap();
         let tr = returns(&read)
             .into_iter()

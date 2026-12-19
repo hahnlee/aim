@@ -13,7 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use aim_binder_driver::{
     Credentials, Device, Driver, Errno, File, GuestProcess, ProcHandle, ReceiveMemory, Tid, errno,
@@ -441,7 +441,7 @@ impl Drop for SharedReceive {
 struct Readiness {
     socket: i32,
     ready: bool,
-    poll_tid: Option<Tid>,
+    poll_tid: Tid,
 }
 
 impl Readiness {
@@ -469,23 +469,46 @@ impl Readiness {
 struct OpenFile {
     handle: ProcHandle,
     socket_identity: (u64, u64),
-    readiness: Mutex<Readiness>,
+    socket: i32,
+    readiness: OnceLock<Mutex<Readiness>>,
     /// Thread ports served for this file, destroyed at release.
     threads: Mutex<Vec<Port>>,
 }
 
 impl OpenFile {
-    /// Re-evaluate readiness for the polling thread, with the readiness
-    /// lock held across the driver's poll so a concurrent wake is not lost.
+    // Install the notifier before sampling the queue. Work arriving during
+    // registration is visible to the initial poll even before publication.
+    fn poll(self: &Arc<Self>, driver: &Driver, tid: Tid) -> u32 {
+        let readiness = self.readiness.get_or_init(|| {
+            let weak = Arc::downgrade(self);
+            driver.set_notifier(
+                self.handle,
+                Arc::new(move |_| {
+                    if let Some(file) = weak.upgrade()
+                        && let Some(r) = file.readiness.get()
+                    {
+                        r.lock().unwrap().raise();
+                    }
+                }),
+            );
+            Mutex::new(Readiness {
+                socket: self.socket,
+                ready: false,
+                poll_tid: tid,
+            })
+        });
+        let mut r = readiness.lock().unwrap();
+        r.poll_tid = tid;
+        r.set(driver.poll(self.handle, tid).unwrap_or(true))
+    }
+
     fn refresh(&self, driver: &Driver) -> u32 {
-        let mut r = self.readiness.lock().unwrap();
-        match r.poll_tid {
-            Some(tid) => {
-                let ready = driver.poll(self.handle, tid).unwrap_or(true);
-                r.set(ready)
-            }
-            None => 0,
-        }
+        let Some(readiness) = self.readiness.get() else {
+            return 0;
+        };
+        let mut r = readiness.lock().unwrap();
+        let ready = driver.poll(self.handle, r.poll_tid).unwrap_or(true);
+        r.set(ready)
     }
 }
 
@@ -786,22 +809,10 @@ impl Server {
         let file = Arc::new(OpenFile {
             handle,
             socket_identity,
-            readiness: Mutex::new(Readiness {
-                socket,
-                ready: false,
-                poll_tid: None,
-            }),
+            socket,
+            readiness: OnceLock::new(),
             threads: Mutex::new(Vec::new()),
         });
-        let weak = Arc::downgrade(&file);
-        self.driver.set_notifier(
-            handle,
-            Arc::new(move |_| {
-                if let Some(f) = weak.upgrade() {
-                    f.readiness.lock().unwrap().raise();
-                }
-            }),
-        );
         self.files.lock().unwrap().insert(port, file);
         let _ = mach::move_member(port, self.set);
         let ev = libc::kevent {
@@ -870,9 +881,8 @@ impl Server {
             }
             wire::POLL => {
                 let tid = r.i32()?;
-                file.readiness.lock().unwrap().poll_tid = Some(tid);
                 let mut w = Writer::default();
-                w.u32(file.refresh(&self.driver));
+                w.u32(file.poll(&self.driver, tid));
                 Ok((Vec::new(), w.0))
             }
             _ => Err(errno::EINVAL),
@@ -2252,7 +2262,7 @@ mod close_flush_tests {
         assert!(raw >= 0);
         let pin = unsafe { OwnedFd::from_raw_fd(raw) };
         assert_eq!(unsafe { libc::close(file.fd) }, 0);
-        let peer = open.readiness.lock().unwrap().socket;
+        let peer = open.socket;
         let mut byte = 0u8;
         assert_eq!(
             unsafe {

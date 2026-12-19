@@ -101,6 +101,8 @@ Process record lookups use the PID index. Guest [memory reports](boot-status/fil
 exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
 Each calling thread retains one request buffer up to 32 KiB.
+Binder installs readiness notifications on first poll and checks for
+work already queued before registration.
 [Plain Binder parcels](binder-driver.md#receive-buffers) go directly from
 the transport snapshot to the receive mapping even with alignment padding.
 

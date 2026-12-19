@@ -213,7 +213,18 @@ runs it alone. The `client` module is what the syscall layer calls
   the polling thread would find work. Every ioctl answer says whether the
   shim must drain that byte, which keeps it level-triggered like
   `binder_poll`. The polling thread is registered from `epoll_ctl` and
-  `ppoll`, the paths from which Linux calls `binder_poll`.
+  `ppoll`, the paths from which Linux calls `binder_poll`. The first poll
+  installs the notifier before checking queued work. Files used only for
+  blocking ioctls skip the readiness lock and socket notifications.
+
+Across 12 alternating release pairs of 20,000 small calls against
+53487a4b8, median worker CPU fell from 7.542 to 7.456 µs per call and
+round-trip p50 from 10.855 to 10.750 µs (9/12 pairs each). Both builds
+used six messages, seven Mach syscalls and 6.115 median context switches
+per call. In eight pairs per DATA state, median guest-init time moved
+from 1,789 to 1,769 ms on empty DATA and 1,424 to 1,423 ms on restart.
+Only four pairs per state improved. SystemServer CPU at completion rose
+in six empty DATA pairs and four restarts.
 
 A small synchronous call has four Mach hops on its critical path.
 The caller sends to a daemon worker, which resumes the server's parked
