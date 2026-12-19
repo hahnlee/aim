@@ -102,7 +102,9 @@ exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
 Each calling thread retains one request buffer up to 32 KiB.
 Binder threads share the [open file’s Mach port](binder-driver.md#driverprocess-path)
-and send their tid with each ioctl. Binder installs readiness notifications on first poll and checks for
+and send their tid with each ioctl. Registration costs fell, while
+post-boot CPU and memory varied across matched DATA clones.
+Binder installs readiness notifications on first poll and checks for
 work already queued before registration.
 [Plain Binder parcels](binder-driver.md#receive-buffers) go directly from
 the transport snapshot to the receive mapping even with alignment padding.

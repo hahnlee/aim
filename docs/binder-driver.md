@@ -252,6 +252,16 @@ rose by 64 ms and 12 MiB on empty DATA and by 40 ms and 18 MiB on
 restart. The short samples include concurrent app starts and do not
 establish sustained savings.
 
+Two additional series alternated builds on clones of one stopped DATA
+volume. At 10 s, paired median tree CPU and footprint changes were
+−0.84 s and −3.9 MiB in eight pairs, then +0.82 s and +18.3 MiB in
+four more pairs with the opposite starting order. In that second
+series the 30 s changes were +0.66 s and +25.9 MiB (higher in 3/4
+pairs each). SystemServer footprint fell in all four (−2.4 MiB).
+Tree CPU from 10 to 30 s fell in three pairs. Keyboard and Play Store
+CPU varied substantially across runs. The samples do not establish
+the cause of the tree-wide differences.
+
 A small synchronous call has four Mach hops on its critical path.
 The caller sends to a daemon worker, which resumes the server's parked
 read. The server replies through a worker that resumes the caller.
