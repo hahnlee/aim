@@ -2,6 +2,18 @@
 
 [Boot status](../boot-status.md)
 
+## Cumulative comparison
+
+Four serial headless ABBA/ABBA pairs compared 2e3fc8037 with 5ffd38e80
+on disposable clones of one stopped DATA volume. Median guest-init
+time to sys.boot_completed=1 was 1,536 vs 1,527 ms (3/4 faster).
+At the LMKD completion marker, median SystemServer CPU was 1.067 vs
+1.058 s. Tree CPU including exited children was 5.345 vs 5.347 s and
+summed footprint was 1,414 vs 1,423 MiB. Each resource metric improved
+in only two pairs. This small restart sample does not establish overall
+CPU or memory savings. All eight boots completed odsign verification
+and BPF loading with a single SystemServer start.
+
 ## BPF map access
 
 An open description retains the object ID, access mode and first validated
