@@ -70,6 +70,10 @@ fn start(socket: &std::path::Path, hz: Option<&str>) -> (Server, UnixStream, Con
         .unwrap()
         .read_exact(&mut banner)
         .unwrap();
+    assert!(
+        !socket.with_added_extension("h264").exists(),
+        "unexpected video listener"
+    );
     let link: UnixStream = unixsock::connect(socket).unwrap().into();
     link.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     request(&link, wire::OP_HELLO, wire::VERSION, 0);

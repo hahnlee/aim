@@ -9,7 +9,7 @@ pid namespace. Apps are installed, opened and removed by Android's own
 `pm` and `am`, run in the guest.
 
 ```sh
-aimctl start                  # the guest in the background
+aimctl start [--video-stream]  # the guest in the background
 aimctl status                 # boot state, uptime, CPU, memory, data image
 aimctl shell [COMMAND...]     # a shell in the guest, or one command
 aimctl apps                   # the launcher apps: package and label
@@ -18,7 +18,7 @@ aimctl uninstall PACKAGE      # pm uninstall
 aimctl open PACKAGE           # the app, in its own window in window mode
 aimctl logs [--follow] [LOGCAT OPTION...]
 aimctl stop
-aimctl run                    # what start runs: the guest in the foreground
+aimctl run [--video-stream]   # what start runs: the guest in the foreground
 ```
 
 Both `start` and `run` open a device window by default. Use `--windows`
@@ -47,6 +47,10 @@ and runtime. Shells enter the running init's authenticated mount namespace.
 `aim-apps` itself still runs beside aimctl; its image and display host use
 the saved selection. Existing state files without a selection use the
 normal build paths.
+
+Pass `--video-stream` to `start` or `run` to publish the Metal display
+on a private local H.264 socket in any display mode. See the [wire protocol](composer.md#native-h264-stream-on-macos)
+for the socket name, encoder requirements and client settings.
 
 Captured guest commands preserve unsuccessful exit status and stderr. Their
 deadline also bounds inherited output writers; command timeout terminates and

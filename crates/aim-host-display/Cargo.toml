@@ -23,3 +23,6 @@ aim-paths.workspace = true
 [[test]]
 name = "titlebar"
 harness = false
+
+[build-dependencies]
+cc = "1"

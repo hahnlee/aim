@@ -216,6 +216,7 @@ dependencies = [
  "aim-paths",
  "aim-storage",
  "aim-sync-file",
+ "cc",
  "libc",
 ]
 

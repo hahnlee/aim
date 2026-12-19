@@ -21,6 +21,7 @@ pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
   --data DIR            the data directory (default: ~/Library/Application Support/aim/data)
   --windows             one window per app (start/run)
   --headless            virtual display without windows (start/run)
+  --video-stream        expose this display as a local H.264 stream (start/run)
   --refresh-rate HZ     headless refresh rate, 1 to 1000 Hz (default: 60)
   --image DIR           image root for start/run
   --host-runtime DIR    host programs for start/run
@@ -30,8 +31,25 @@ pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
   --private-logd         force native logging on a full guest
   --adb-port PORT        named TCP adb port for start/run (nonzero u16)";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayOptions {
+    pub mode: DisplayMode,
+    pub video_stream: bool,
+}
+
+impl DisplayOptions {
+    pub fn run_args(self) -> Vec<String> {
+        let mut args = self.mode.run_args();
+        if self.video_stream {
+            args.push("--video-stream".into());
+        }
+        args
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayMode {
+    #[default]
     Device,
     Windows,
     Headless(u16),
@@ -61,8 +79,8 @@ impl DisplayMode {
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Help,
-    Start(DisplayMode),
-    Run(DisplayMode),
+    Start(DisplayOptions),
+    Run(DisplayOptions),
     Stop,
     Status,
     Shell(Vec<String>),
@@ -133,6 +151,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
     };
     let (mut windows, mut follow, mut verbatim) = (false, false, false);
     let mut headless = false;
+    let mut video_stream = false;
     let mut refresh_rate = None;
     let mut rest: Vec<String> = Vec::new();
     while let Some(a) = it.next() {
@@ -172,6 +191,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
                 }
                 inputs.binder_trace = Some(value(&mut it, "--binder-trace")?);
             }
+            "--video-stream" if matches!(name, "start" | "run") => video_stream = true,
             "--windows" if matches!(name, "start" | "run") => windows = true,
             "--headless" if matches!(name, "start" | "run") => headless = true,
             "--refresh-rate" if matches!(name, "start" | "run") => {
@@ -198,7 +218,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         [] => Ok(()),
         _ => Err(usage_error(format!("{name} takes no arguments"))),
     };
-    let display = match (windows, headless, refresh_rate) {
+    let mode = match (windows, headless, refresh_rate) {
         (true, true, _) => {
             return Err(usage_error(
                 "--windows and --headless are mutually exclusive".into(),
@@ -211,6 +231,7 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
         (true, false, None) => DisplayMode::Windows,
         (false, false, None) => DisplayMode::Device,
     };
+    let display = DisplayOptions { mode, video_stream };
     let command = match name {
         "start" => none(&rest).map(|_| Command::Start(display))?,
         "run" => none(&rest).map(|_| Command::Run(display))?,
@@ -253,6 +274,29 @@ mod tests {
     }
 
     #[test]
+    fn video_stream_is_explicit_and_forwarded_for_all_display_modes() {
+        for (flags, mode) in [
+            ("", DisplayMode::Device),
+            ("--windows", DisplayMode::Windows),
+            ("--headless --refresh-rate 120", DisplayMode::Headless(120)),
+        ] {
+            let options = DisplayOptions {
+                mode,
+                video_stream: true,
+            };
+            assert_eq!(
+                command(&format!("start {flags} --video-stream")),
+                Command::Start(options)
+            );
+            assert_eq!(
+                command(&format!("run {}", options.run_args().join(" "))),
+                Command::Run(options)
+            );
+        }
+        assert!(p("status --video-stream").is_err());
+    }
+
+    #[test]
     fn logging_defaults_to_the_image_in_all_display_modes() {
         for args in ["start", "run --windows", "start --headless"] {
             assert_eq!(p(args).unwrap().inputs.private_logd, None);
@@ -278,7 +322,10 @@ mod tests {
                 Args {
                     data: Some("/d".into()),
                     inputs: crate::inputs::Selection::default(),
-                    command: Command::Start(DisplayMode::Windows)
+                    command: Command::Start(DisplayOptions {
+                        mode: DisplayMode::Windows,
+                        ..Default::default()
+                    })
                 }
             );
         }
@@ -297,13 +344,14 @@ mod tests {
             ("--headless --refresh-rate 120", 120),
             ("--headless --refresh-rate 1000", 1000),
         ] {
-            let Command::Start(mode) = command(&format!("start {options}")) else {
+            let Command::Start(display) = command(&format!("start {options}")) else {
                 panic!()
             };
-            assert_eq!(mode, DisplayMode::Headless(hz));
+            assert_eq!(display.mode, DisplayMode::Headless(hz));
+            assert!(!display.video_stream);
             assert_eq!(
-                command(&format!("run {}", mode.run_args().join(" "))),
-                Command::Run(mode)
+                command(&format!("run {}", display.run_args().join(" "))),
+                Command::Run(display)
             );
         }
         for options in [
@@ -326,8 +374,14 @@ mod tests {
 
     #[test]
     fn commands() {
-        assert_eq!(command("start"), Command::Start(DisplayMode::Device));
-        assert_eq!(command("run --windows"), Command::Run(DisplayMode::Windows));
+        assert_eq!(command("start"), Command::Start(DisplayOptions::default()));
+        assert_eq!(
+            command("run --windows"),
+            Command::Run(DisplayOptions {
+                mode: DisplayMode::Windows,
+                ..Default::default()
+            })
+        );
         assert_eq!(command("stop"), Command::Stop);
         assert_eq!(command("apps"), Command::Apps);
         assert_eq!(

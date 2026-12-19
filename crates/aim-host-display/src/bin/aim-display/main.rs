@@ -1,4 +1,4 @@
-//! `aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR]`
+//! `aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR] [--video-stream]`
 //!
 //! The display server (`docs/composer.md`): macOS windows showing the
 //! guest's display. It owns what must live on the host's main thread
@@ -49,6 +49,7 @@ mod system_icons;
 mod titlebar;
 mod toast;
 mod un;
+mod video;
 mod vsync;
 mod window;
 mod windows;
@@ -71,7 +72,7 @@ use stats::Stats;
 /// How long a present waits for its buffer's acquire fence.
 const ACQUIRE_TIMEOUT_MS: i32 = 3000;
 
-const USAGE: &str = "usage: aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR]";
+const USAGE: &str = "usage: aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR] [--video-stream]";
 
 struct Client {
     /// Events go out on the connection the guest reads.
@@ -107,6 +108,7 @@ struct Display {
     owners: Mutex<Attribution>,
     /// A later attribution of the last frame is due.
     again: AtomicBool,
+    video: OnceLock<video::Subscriptions>,
     stats: Stats,
     capture: Option<PathBuf>,
 }
@@ -126,6 +128,7 @@ impl Display {
             tasks: Mutex::new((Vec::new(), None)),
             owners: Mutex::new(Attribution::default()),
             again: AtomicBool::new(false),
+            video: OnceLock::new(),
             stats: Stats::new(),
             capture,
         }
@@ -227,6 +230,16 @@ impl Display {
         });
     }
 
+    fn display_area(&self) -> layers::Rect {
+        [0, 0, self.info.width as i32, self.info.height as i32]
+    }
+
+    fn video_frames(&self, crop: Option<layers::Rect>) -> video::Frames {
+        self.video
+            .get()
+            .map_or_else(|| video::NONE, |v| v.frames(crop))
+    }
+
     fn capture(&self) {
         let last = self.last.lock().unwrap().clone();
         let (Some(path), Some(Shown::Buffer(t))) = (&self.capture, last) else {
@@ -253,7 +266,10 @@ impl Display {
         let mut last = self.last.lock().unwrap();
         let targets = self.targets.lock().unwrap().clone();
         let hosts = hosts::present(t, fence.as_ref());
-        if let Some(frame) = self.renderer.present(Some(t), &targets, fence.as_ref()) {
+        if let Some(frame) =
+            self.renderer
+                .present(Some(t), &targets, fence.as_ref(), self.video_frames(None))
+        {
             self.stats.present(frame);
         }
         if let Some(ns) = hosts.wait() {
@@ -280,7 +296,11 @@ impl Display {
         let mut last = self.last.lock().unwrap();
         let again = self.attribute(&mut f);
         let f = Arc::new(f);
-        self.show_layers(&f, fence.as_ref());
+        self.show_layers(
+            &f,
+            fence.as_ref(),
+            self.video_frames(Some(self.display_area())),
+        );
         *last = Some(Shown::Layers(f.clone()));
         drop(last);
         if let Some(fence) = fence {
@@ -296,16 +316,16 @@ impl Display {
     fn show_host_layers(&self, f: LayerFrame) {
         let mut last = self.last.lock().unwrap();
         let f = Arc::new(f);
-        self.show_layers(&f, None);
+        self.show_layers(&f, None, video::NONE);
         *last = Some(Shown::Layers(f));
     }
 
     /// Draw `f` into this process's targets and the window hosts'.
-    fn show_layers(&self, f: &Arc<LayerFrame>, fence: Option<&Fence>) {
+    fn show_layers(&self, f: &Arc<LayerFrame>, fence: Option<&Fence>, video: video::Frames) {
         let mut targets = self.targets.lock().unwrap().clone();
         targets.extend(self.panels.lock().unwrap().iter().cloned());
         let hosts = hosts::present_layers(f, fence);
-        if let Some(frame) = self.renderer.compose(f, &targets, fence) {
+        if let Some(frame) = self.renderer.compose(f, &targets, fence, video) {
             self.stats.present(frame);
         }
         if let Some(ns) = hosts.wait() {
@@ -317,7 +337,7 @@ impl Display {
     /// time (ms) at which to do it again.
     fn attribute(&self, f: &mut LayerFrame) -> Option<i64> {
         let (tasks, front) = self.tasks.lock().unwrap().clone();
-        let display = [0, 0, self.info.width as i32, self.info.height as i32];
+        let display = self.display_area();
         let now = vsync::monotonic_ns() / 1_000_000;
         self.owners
             .lock()
@@ -354,7 +374,7 @@ impl Display {
         let again = self.attribute(&mut f);
         if f.layers != old.layers {
             let f = Arc::new(f);
-            self.show_layers(&f, None);
+            self.show_layers(&f, None, video::NONE);
             *last = Some(Shown::Layers(f.clone()));
             drop(last);
             if self.mode != mode::HEADLESS {
@@ -380,10 +400,10 @@ impl Display {
     fn refresh(&self, targets: &[Target]) {
         match self.last.lock().unwrap().as_ref() {
             Some(Shown::Buffer(t)) => {
-                self.renderer.present(Some(t), targets, None);
+                self.renderer.present(Some(t), targets, None, video::NONE);
             }
             Some(Shown::Layers(f)) => {
-                self.renderer.compose(f, targets, None);
+                self.renderer.compose(f, targets, None, video::NONE);
             }
             None => {}
         }
@@ -590,6 +610,7 @@ fn main() {
     let mut title = "Android".to_string();
     let mut display_mode = mode::DEVICE;
     let mut refresh_rate = None;
+    let mut video_stream = false;
     while let Some(a) = args.next() {
         let mut value = || {
             args.next().unwrap_or_else(|| {
@@ -618,6 +639,7 @@ fn main() {
                 );
             }
             "--title" => title = value(),
+            "--video-stream" => video_stream = true,
             "--mode" => {
                 display_mode = match value().as_str() {
                     "device" => mode::DEVICE,
@@ -688,7 +710,7 @@ fn main() {
         .into_iter()
         .collect();
     // The display is black until the first frame.
-    renderer.present(None, &targets, None);
+    renderer.present(None, &targets, None, video::NONE);
 
     let sink = Box::new(|tick| {
         if let Some(d) = DISPLAY.get() {
@@ -734,6 +756,10 @@ fn main() {
         eprintln!("aim-display: {}: {e}", socket.display());
         std::process::exit(1)
     });
+    if video_stream && let Err(e) = video::start(display, &socket) {
+        eprintln!("aim-display: video listener: {e}");
+        std::process::exit(1);
+    }
     println!(
         "aim-display: {} {}x{} pixels, {:.0}x{:.0} dpi, vsync {} ns, socket {}",
         win.number.map_or(
