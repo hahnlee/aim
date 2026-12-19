@@ -7,4 +7,5 @@ publish = false
 description = "Shared ashmem file representation for native services and the Linux syscall layer"
 
 [dependencies]
+aim-storage.workspace = true
 libc.workspace = true

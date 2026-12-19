@@ -1,4 +1,4 @@
-//! Host-only timings through the app host's daemon and actual FUSE broker.
+//! Host-only timings through the emulated storage daemon and actual FUSE broker.
 use super::*;
 use aim_emulated_storage::{Daemon, op};
 use std::sync::{Arc, Mutex};

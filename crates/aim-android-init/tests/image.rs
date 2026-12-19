@@ -230,7 +230,7 @@ fn load_scripts(
 }
 
 #[test]
-fn app_host_retains_the_original_early_boot_security_chain() {
+fn original_early_boot_security_chain_precedes_zygote() {
     let Some(root) = aim_paths::original_image_with(
         "apex/com.android.hardware.gatekeeper/etc/android.hardware.gatekeeper-service.nonsecure.rc",
     ) else {
@@ -251,7 +251,6 @@ fn app_host_retains_the_original_early_boot_security_chain() {
         bootstrap_apexes: vec!["com.android.hardware.gatekeeper".into()],
     }
     .load();
-    let allowed = include_str!("../../../image/app-host/services");
     for name in [
         "keystore2",
         "vendor.keymint-default",
@@ -265,7 +264,6 @@ fn app_host_retains_the_original_early_boot_security_chain() {
             .unwrap_or_else(|| panic!("{name} missing: {:?}", scripts.bootstrap_apex.diagnostics));
         assert!(service.classnames.contains("early_hal"));
         assert!(!service.disabled);
-        assert!(allowed.lines().any(|line| line == name), "{name} excluded");
     }
     let commands: Vec<_> = scripts
         .boot
@@ -337,10 +335,6 @@ fn image_netbpfload_override_and_exec_completion_precede_netd() {
             .iter()
             .any(|f| f.ends_with("/netbpfload.35rc"))
     );
-    let allowed = include_str!("../../../image/app-host/services");
-    for name in ["bpfloader", "netd"] {
-        assert!(allowed.lines().any(|line| line == name));
-    }
     let late_init = scripts
         .boot
         .actions
@@ -653,4 +647,45 @@ fn real_image_statistics() {
         }
     }
     assert_eq!(scripts.boot.parse_error_count, 0);
+}
+
+#[test]
+fn ota_moves_only_slotted_artifacts_and_always_relabels() {
+    use aim_android_init::rc::{ParseEnv, Parser, SectionKind};
+
+    for slot in [None, Some(""), Some("_a")] {
+        let mut props = BTreeMap::<String, String>::new();
+        if let Some(value) = slot {
+            props.insert("ro.boot.slot_suffix".into(), value.into());
+        }
+        let ids = IdResolver::builtin();
+        let env = ParseEnv {
+            properties: &props,
+            vendor_api_level: 36,
+            ids: &ids,
+        };
+        let mut parser = Parser::new(env, SectionKind::Boot);
+        parser.parse_data(
+            "/system/etc/init/otapreopt.rc",
+            include_bytes!("../../../image/system/etc/init/otapreopt.rc"),
+        );
+        let scripts = InitScripts {
+            boot: parser.finish(),
+            ..Default::default()
+        };
+        let mut manager = ActionManager::new(scripts, 36);
+        manager.queue_event_trigger("post-fs-data");
+        let (ran, step) = manager.run_until_blocked(&mut props, &mut DryRunExecutor::default(), 10);
+        assert_eq!(step, Step::Idle);
+        assert_eq!(ran.len(), if slot == Some("_a") { 2 } else { 1 });
+        if ran.len() == 2 {
+            assert_eq!(ran[0].command, "exec - root -- /system/bin/otapreopt_slot");
+        }
+        assert!(
+            ran.last()
+                .unwrap()
+                .command
+                .starts_with("restorecon_recursive /data/dalvik-cache/")
+        );
+    }
 }

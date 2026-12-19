@@ -800,18 +800,21 @@ fn retire(owner: Arc<Owner>, description: Retiring) {
             }
         }
     }
-    if let Err(error) = owner.submit(
-        &request_body(
-            FORGET,
-            node,
-            &1u64.to_le_bytes(),
-            description.uid,
-            description.gid,
-            description.pid,
-        ),
-        true,
-        None,
-    ) {
+    // The mount root is supplied by the session. No LOOKUP acquired it.
+    if node != 1
+        && let Err(error) = owner.submit(
+            &request_body(
+                FORGET,
+                node,
+                &1u64.to_le_bytes(),
+                description.uid,
+                description.gid,
+                description.pid,
+            ),
+            true,
+            None,
+        )
+    {
         if error != ENOTCONN {
             eprintln!("FUSE FORGET failed: {error}");
         }
@@ -1419,6 +1422,68 @@ pub fn serve(path: &Path) -> Result<(), Errno> {
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
+    fn test_owner(signal: Arc<UnixStream>) -> Arc<Owner> {
+        Arc::new(Owner {
+            key: SessionKey(PathBuf::from("unused-owned-test-transport")),
+            state: Mutex::new(State {
+                metadata: metadata::Cache::default(),
+                mounted: true,
+                initialized: Some(Ok(())),
+                init_reply: None,
+                max_write: 4096,
+                aborted: false,
+                next: 1,
+                queue: VecDeque::new(),
+                pending: BTreeMap::new(),
+                devices: [(
+                    1,
+                    Device {
+                        signal,
+                        notified: false,
+                        ready: true,
+                        redirect: None,
+                    },
+                )]
+                .into(),
+                files: BTreeMap::new(),
+                notifications: VecDeque::new(),
+                inode_locks: BTreeMap::new(),
+                retiring: BTreeMap::new(),
+                seen: true,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    #[test]
+    fn retiring_a_root_path_owns_no_lookup_to_forget() {
+        let (signal, _daemon) = UnixStream::pair().unwrap();
+        let owner = test_owner(Arc::new(signal));
+        for node in [1, 9] {
+            owner.state.lock().unwrap().retiring.insert((node, 0), 1);
+            retire(
+                owner.clone(),
+                Retiring {
+                    node,
+                    generation: 0,
+                    fh: 0,
+                    flags: 0x200000,
+                    directory: true,
+                    read_only: false,
+                    uid: 0,
+                    gid: 0,
+                    pid: 1,
+                },
+            );
+        }
+        let state = owner.state.lock().unwrap();
+        assert!(state.retiring.is_empty());
+        assert_eq!(state.queue.len(), 1);
+        let request = state.queue.front().unwrap();
+        assert_eq!(u32_at(request, 4).unwrap(), FORGET);
+        assert_eq!(u64_at(request, 16).unwrap(), 9);
+    }
+
     #[test]
     fn notification_backpressure_never_holds_owner_lock_or_retires_live_device() {
         use std::io::{Read, Write};
@@ -1437,36 +1502,7 @@ mod readiness_tests {
         }
         assert!(filled > 0);
         let signal = Arc::new(signal);
-        let owner = Arc::new(Owner {
-            key: SessionKey(PathBuf::from("unused-owned-test-transport")),
-            state: Mutex::new(State {
-                metadata: metadata::Cache::default(),
-                mounted: true,
-                initialized: Some(Ok(())),
-                init_reply: None,
-                max_write: 4096,
-                aborted: false,
-                next: 1,
-                queue: VecDeque::new(),
-                pending: BTreeMap::new(),
-                devices: [(
-                    1,
-                    Device {
-                        signal: signal.clone(),
-                        notified: false,
-                        ready: true,
-                        redirect: None,
-                    },
-                )]
-                .into(),
-                files: BTreeMap::new(),
-                notifications: VecDeque::new(),
-                inode_locks: BTreeMap::new(),
-                retiring: BTreeMap::new(),
-                seen: true,
-            }),
-            ready: Condvar::new(),
-        });
+        let owner = test_owner(signal.clone());
         let worker = owner.clone();
         let (done, result) = mpsc::channel();
         let enqueue = std::thread::spawn(move || {

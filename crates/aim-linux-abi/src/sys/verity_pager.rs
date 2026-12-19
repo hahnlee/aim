@@ -336,9 +336,16 @@ impl MappingCache {
         })
     }
     pub fn runtime() -> io::Result<Arc<Self>> {
+        // The VFS runtime is fixed for this process. Share the directory
+        // path only after successful creation. Page verification stays per fault.
+        static CACHE: std::sync::OnceLock<Arc<MappingCache>> = std::sync::OnceLock::new();
+        if let Some(cache) = CACHE.get() {
+            return Ok(cache.clone());
+        }
         let runtime =
             crate::vfs::runtime_dir().ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))?;
-        Ok(Arc::new(Self::new(&runtime.join("fs-verity-page-cache"))?))
+        let cache = Arc::new(Self::new(&runtime.join("fs-verity-page-cache"))?);
+        Ok(CACHE.get_or_init(|| cache).clone())
     }
     fn path(&self, source: &Source, offset: u64, valid: usize) -> io::Result<std::path::PathBuf> {
         let identity = source.identity()?;
@@ -591,12 +598,18 @@ struct PageState {
     protection: i32,
 }
 struct Slot {
+    // Published before readers opens. A replacement in the same live slot
+    // keeps the range. Reuse after retirement still needs the pinned check.
+    base: AtomicU64,
+    end: AtomicU64,
     readers: AtomicUsize,
     mapping: AtomicPtr<Mapping>,
 }
 impl Slot {
     const fn new() -> Self {
         Self {
+            base: AtomicU64::new(0),
+            end: AtomicU64::new(0),
             readers: AtomicUsize::new(RETIRED),
             mapping: AtomicPtr::new(std::ptr::null_mut()),
         }
@@ -618,16 +631,23 @@ static WRITERS: Mutex<()> = Mutex::new(());
 static MAPPINGS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-static VM_EPOCH: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static VM_EPOCH: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 static MEMBERSHIPS: Mutex<std::collections::BTreeSet<[u8; 36]>> =
     Mutex::new(std::collections::BTreeSet::new());
+// Adding mappings cannot drop a coordinator membership. Invalidate on
+// retirement or identity replacement, under the mappings lock.
+static CHECK_RETIREMENTS: AtomicBool = AtomicBool::new(false);
+
 pub fn publish_membership(
     identity: Identity,
     admission: aim_storage::verity_control::RemoteAdmission,
 ) -> io::Result<()> {
     let mut memberships = MEMBERSHIPS.lock().unwrap();
     let identity = identity.to_bytes();
-    if !tracked_identities()?.contains(&identity) {
+    if !MAPPINGS.lock().unwrap().iter().any(|registration| {
+        // SAFETY: the mappings lock pins the current registration.
+        unsafe { &*registration.mapping }.identity.to_bytes() == identity
+    }) {
         return admission.abort();
     }
     admission.published()?;
@@ -662,36 +682,54 @@ pub fn reconcile_memberships() -> io::Result<()> {
         return Ok(());
     };
     let mut memberships = MEMBERSHIPS.lock().unwrap();
-    let tracked = tracked_identities()?;
-    let removed: Vec<_> = memberships.difference(&tracked).copied().collect();
-    if removed.is_empty() {
-        return Ok(());
-    }
-    client.unmap_many(removed.iter().copied())?;
-    for identity in removed {
-        memberships.remove(&identity);
-    }
-    Ok(())
+    check_retirements(&CHECK_RETIREMENTS, || {
+        let tracked = tracked_identities()?;
+        let removed: Vec<_> = memberships.difference(&tracked).copied().collect();
+        if !removed.is_empty() {
+            client.unmap_many(removed.iter().copied())?;
+            for identity in removed {
+                memberships.remove(&identity);
+            }
+        }
+        Ok(())
+    })
 }
 
-pub struct VmMutation(std::sync::RwLockReadGuard<'static, ()>);
-pub fn mutation() -> VmMutation {
-    VmMutation(VM_EPOCH.read().unwrap())
+// Serialized by MEMBERSHIPS. Clear before the snapshot so a simultaneous
+// retirement or a failed coordinator request always schedules another pass.
+fn check_retirements(
+    pending: &AtomicBool,
+    check: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if !pending.swap(false, Ordering::AcqRel) {
+        return Ok(());
+    }
+    check().inspect_err(|_| pending.store(true, Ordering::Release))
 }
-pub struct VmExclusive(std::sync::RwLockWriteGuard<'static, ()>);
+
+pub struct VmMutation(parking_lot::RwLockReadGuard<'static, ()>);
+pub fn mutation() -> VmMutation {
+    VmMutation(VM_EPOCH.read())
+}
+pub struct VmExclusive(parking_lot::RwLockWriteGuard<'static, ()>);
 pub fn exclusive_mutation() -> VmExclusive {
-    VmExclusive(VM_EPOCH.write().unwrap())
+    VmExclusive(VM_EPOCH.write())
 }
 
 pub fn retain(registration: Registration) {
     MAPPINGS.lock().unwrap().push(registration);
 }
 pub fn wait_pending(start: u64, length: u64) {
+    let end = start.saturating_add(length);
     loop {
-        let intent = (0..HIGH.load(Ordering::Acquire)).find_map(|index| {
-            let slot = &REGISTRY[index];
+        let intent = used_slots().iter().enumerate().find_map(|(index, slot)| {
             let readers = slot.readers.load(Ordering::Acquire);
-            if readers == RETIRED {
+            // As in fault_intent, reject disjoint ranges before taking a
+            // reader, then recheck the pinned mapping in case of slot reuse.
+            if readers == RETIRED
+                || start >= slot.end.load(Ordering::Relaxed)
+                || end <= slot.base.load(Ordering::Relaxed)
+            {
                 return None;
             }
             if slot
@@ -705,7 +743,7 @@ pub fn wait_pending(start: u64, length: u64) {
             if !mapping.is_null() {
                 let map = unsafe { &*mapping };
                 if start < map.base + map.length
-                    && map.base < start.saturating_add(length)
+                    && map.base < end
                     && map.pending.load(Ordering::Acquire)
                 {
                     return Some(FaultIntent {
@@ -1226,7 +1264,7 @@ pub struct PreparedMapsGuard {
     records: Vec<PreparedMapping>,
     proof: Arc<Metadata>,
     committed: bool,
-    _epoch: std::sync::RwLockWriteGuard<'static, ()>,
+    _epoch: parking_lot::RwLockWriteGuard<'static, ()>,
 }
 impl PreparedMapsGuard {
     pub fn commit(mut self) -> io::Result<()> {
@@ -1298,6 +1336,7 @@ impl PreparedMapsGuard {
                     .mapping
                     .store(next, Ordering::Release);
                 registration.mapping = next;
+                CHECK_RETIREMENTS.store(true, Ordering::Release);
                 let pending = unsafe { &*old };
                 *pending.pending_gate.lock().unwrap() = false;
                 pending.pending.store(false, Ordering::Release);
@@ -1385,7 +1424,7 @@ impl Drop for PreparedMapsGuard {
     }
 }
 pub fn prepare_enable(identity: Identity, proof: Arc<Metadata>) -> io::Result<PreparedMapsGuard> {
-    let epoch = VM_EPOCH.write().unwrap();
+    let epoch = VM_EPOCH.write();
     let _lifecycle = LIFECYCLE.lock().unwrap();
     let mut mappings = MAPPINGS.lock().unwrap();
     let mut guard = PreparedMapsGuard {
@@ -1550,7 +1589,12 @@ pub fn moved_existing(view: MappingView, new: u64, length: u64, keep_old: bool) 
 }
 pub fn clear() -> io::Result<()> {
     wait_pending(0, u64::MAX);
-    forget(0, u64::MAX)?;
+    {
+        let _lifecycle = LIFECYCLE.lock().unwrap();
+        // Exec keeps no pieces. Drop retires each registration behind
+        // the reader barrier without copying pages or shifting the tail.
+        MAPPINGS.lock().unwrap().clear();
+    }
     reconcile_memberships()
 }
 pub fn covered(start: u64, length: u64) -> Vec<(u64, u64)> {
@@ -1792,7 +1836,7 @@ impl FaultIntent {
     }
 }
 pub fn resolve_jit(request: JitFault) -> FaultResult {
-    let _epoch = VM_EPOCH.write().unwrap();
+    let _epoch = VM_EPOCH.write();
     let mappings = MAPPINGS.lock().unwrap();
     let Some(map) = mappings
         .iter()
@@ -1880,6 +1924,7 @@ impl Registration {
             std::thread::yield_now();
         }
         slot.mapping.store(std::ptr::null_mut(), Ordering::Release);
+        CHECK_RETIREMENTS.store(true, Ordering::Release);
         USED.fetch_sub(1, Ordering::Release);
         unsafe {
             drop(Box::from_raw(self.mapping));
@@ -2016,6 +2061,8 @@ fn register_inner(
             (length / PAGE) as usize
         ]),
     }));
+    REGISTRY[slot].base.store(base, Ordering::Relaxed);
+    REGISTRY[slot].end.store(base + length, Ordering::Relaxed);
     REGISTRY[slot].mapping.store(mapping, Ordering::Release);
     REGISTRY[slot].readers.store(0, Ordering::Release);
     HIGH.fetch_max(slot + 1, Ordering::Release);
@@ -2027,6 +2074,13 @@ fn register_inner(
 pub fn fault_intent(address: u64, access: Access) -> Option<FaultIntent> {
     for (index, slot) in used_slots().iter().enumerate() {
         let mut readers = slot.readers.load(Ordering::Acquire);
+        // Most user copies miss every mapping. Avoid taking a reader
+        // reference on unrelated slots and contending with their retirement.
+        if address < slot.base.load(Ordering::Relaxed)
+            || address >= slot.end.load(Ordering::Relaxed)
+        {
+            continue;
+        }
         loop {
             if readers == RETIRED || readers == RETIRED - 1 {
                 break;
@@ -2295,7 +2349,30 @@ mod tests {
         os::unix::fs::FileExt,
     };
     #[test]
+    fn retirement_retries_failures_and_preserves_concurrent_changes() {
+        let pending = AtomicBool::new(false);
+        check_retirements(&pending, || panic!("unchanged mappings")).unwrap();
+        pending.store(true, Ordering::Release);
+        let error = check_retirements(&pending, || Err(io::Error::from_raw_os_error(libc::EIO)));
+        assert_eq!(error.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert!(pending.load(Ordering::Acquire));
+        check_retirements(&pending, || {
+            assert!(!pending.swap(true, Ordering::AcqRel));
+            Ok(())
+        })
+        .unwrap();
+        assert!(pending.load(Ordering::Acquire));
+        check_retirements(&pending, || Ok(())).unwrap();
+        assert!(!pending.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn published_failure_wakes_faults_without_restoring_unverified_access() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::verity_pager::tests::published_failure_wakes_faults_without_restoring_unverified_access",
+        ) {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("aim-verity-fail-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("data"), vec![37; PAGE as usize * 2]).unwrap();
@@ -2346,6 +2423,9 @@ mod tests {
         )
         .unwrap();
         let guard = prepare_enable(identity, proof).unwrap();
+        // Adjacent intervals must not wait on this outstanding enable.
+        wait_pending(base - PAGE, PAGE);
+        wait_pending(base + 2 * PAGE, PAGE);
         let intent = fault_intent(base + PAGE + 17, Access::Read).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
@@ -2395,7 +2475,10 @@ mod tests {
         {
             let _epoch = mutation();
         }
-        forget(base, PAGE * 2).unwrap();
+        clear().unwrap();
+        assert!(used_slots().is_empty());
+        assert!(mapping_view(base, PAGE * 2).is_none());
+        assert!(fault_intent(base, Access::Read).is_none());
         unsafe {
             libc::munmap(memory, PAGE as usize * 2);
             libc::munmap(alias, PAGE as usize * 2);
@@ -2669,6 +2752,16 @@ mod tests {
         assert_eq!(
             super::super::vmmap::info_at(base + PAGE * 2).unwrap().prot & 7,
             0
+        );
+        assert_eq!(
+            fault_intent(base + PAGE * 2 - 1, Access::Read)
+                .unwrap()
+                .slot,
+            registration.slot
+        );
+        assert_eq!(
+            fault_intent(base + PAGE * 2, Access::Read).unwrap().slot,
+            forced.slot
         );
         drop(forced);
         assert!(fault_intent(base + PAGE * 2, Access::Read).is_none());

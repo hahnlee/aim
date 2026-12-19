@@ -612,7 +612,7 @@ impl SigningScan {
 }
 
 /// One container as `scanApexPackages` registers it, for a reader of the
-/// persisted settings that runs no scan (the app host): the package after
+/// persisted settings that runs no scan: the package after
 /// `addForInitLI`'s container policy, signing and identity, and its
 /// application flags, and whether it starts stopped
 /// (`SCAN_AS_STOPPED_SYSTEM_APP`). Library compatibility is not applied (#808); a

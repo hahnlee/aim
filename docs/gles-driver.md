@@ -3,9 +3,10 @@
 The derived image's GPU driver is `/vendor/lib64/egl/libGLES_aim.so`, a
 guest ELF library that the original `/system/lib64/libEGL.so` loads like any
 device's driver. Every EGL and OpenGL ES entry point in it is a thunk that
-makes one host call; the host calls the same entry point of ANGLE (OpenGL ES
-over Metal). Guest pointers are host pointers, so arguments pass through
-untouched, the way Wine's `opengl32` reaches the host's GL.
+makes one host call. Standard boots forward supported calls through
+the [renderer proxy](../tools/gpu-study/README.md) to ANGLE in a separate
+process so forked children can compile shaders. The direct backend described
+below runs ANGLE in process and can pass guest pointers unchanged.
 
 | Piece | Where |
 | --- | --- |
@@ -34,27 +35,18 @@ namespace. One library serves EGL, GLES 1 and GLES 2/3.
 - The ANGLE pin is `37c976ffba9d2940add977cad9945b23de14c150`
   (`upstream/angle.lock`), a checkout of
   `chromium.googlesource.com/angle/angle` (with `gclient sync`) in
-  `_build/angle-source`, built with `gn gen out/AimRelease` and these
-  `args.gn` (`upstream/angle-args.gn`), then `ninja -C out/AimRelease
-  libEGL libGLESv2`. The `angle` node of `cargo aim` does all of this
-  ([build.md](build.md), "ANGLE"):
+  `_build/angle-source`. Use `cargo aim build angle` to build the Metal
+  backend with the pinned SDK and readback patch ([build.md](build.md), "ANGLE").
 
-  ```
-  is_debug = false
-  is_component_build = true
-  angle_enable_metal = true
-  angle_enable_gl = false
-  angle_enable_vulkan = false
-  angle_enable_wgpu = false
-  angle_enable_null = false
-  angle_enable_d3d11 = false
-  angle_build_all = false
-  target_cpu = "arm64"
-  ```
+## Pixel readback
 
-  plus `mac_sdk_path`, the macOS SDK the pin's Chromium build is made with
-  (`MAC_SDK_VERSION` of the lock): its lld cannot link against later
-  SDKs (#1603).
+For a full 2D RGBA8 or BGRA8 level at least 256 pixels on each side and
+at most 16,777,216 pixels, AIM enables ANGLE's Metal staging buffer.
+The GPU copies the level once instead of the CPU calling `getBytes` per
+row. ANGLE still handles clipping, row order, format conversion and pack
+state. The limit caps temporary storage at 64 MiB. A partial read would
+also copy the entire level, so it keeps ANGLE's default path. Reads into
+an application's pixel pack buffer already take a separate path.
 
 ## Thunks
 
@@ -139,16 +131,16 @@ creates the Metal device (`angle::IsMetalRendererAvailable` calls
 SkyLight), and no host object of a parent is any use to a child. A child of
 Darwin `fork()` could not even compile shaders ("Unable to reach
 MTLCompilerService"), so app windows stayed black (#233) while
-SurfaceFlinger, started by exec, drew. A guest fork is therefore a freshly
-spawned process that takes over the parent's memory and state
-(`docs/fork.md`), and the host module (`crates/aim-host-gpu`) keeps
-Metal out of zygote:
+SurfaceFlinger, started by exec, drew. Standard boots run Metal in the
+daemon. A [native fork child](fork.md#android-zygote-study) starts a new
+renderer session on demand. Direct ANGLE still requires spawn once loaded.
+The host module (`crates/aim-host-gpu`) keeps Metal out of zygote.
 
 - `eglGetDisplay`, `eglGetPlatformDisplay` and `eglGetPlatformDisplayEXT`
   record the request and return a handle, a small number
   (`src/display.rs`); nothing reaches ANGLE or Metal.
 - The first call that passes the handle (`eglInitialize`) makes the request
-  of ANGLE in the calling process; every EGL call's display argument (always
+  of ANGLE in the renderer; every EGL call's display argument (always
   the first) and `FN_IMPORT_BUFFER`'s display are translated, and
   `eglGetCurrentDisplay` returns the handle. A failed request is retried at
   the next use; the call gets `EGL_NO_DISPLAY` and fails with
@@ -156,7 +148,7 @@ Metal out of zygote:
 - A fork child takes over the handles (`fork_state`), but none of ANGLE's
   displays: each is made again on its first use there, and initialized if
   the guest had initialized it in the parent, since the guest's EGL will
-  not ask again. The child also loads ANGLE on the first forwarded call if
+  not ask again. A spawned child also loads the driver on the first forwarded call if
   the parent had loaded it (`FN_INIT`, which libEGL's loader triggers
   through `eglGetProcAddress`, runs only in zygote).
 - In such a child, a request for a display that reaches the driver starts
@@ -204,9 +196,12 @@ ANGLE's Vulkan backend does:
   its texture's own state: launcher icons drew as black squares (#252).
 - `glShaderSource` turns `samplerExternalOES` into `sampler2D` and drops
   the extension's `#extension` lines (keeping line numbers). It records
-  the samplers' names per shader. After `glLinkProgram`, their locations
-  point at the hidden units: `K` at link time, and `glUniform1i`/`1iv`
-  add `K`.
+  the samplers' names per shader. AIM stores those names with ANGLE's
+  opaque program binary and looks up their locations after link or load.
+  The first use sets their default to hidden unit `K`. Writes through
+  `glUniform1i`/`1iv` add `K`, and `glGetUniformiv` returns the guest unit.
+  A binary without AIM's versioned header is a cache miss, so the caller
+  can compile from source again.
 - The extension names are added to `GL_EXTENSIONS` and to
   `glGetStringi`.
 

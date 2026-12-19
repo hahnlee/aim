@@ -112,6 +112,14 @@ static int data_child(void) {
   if (sbrk(CHUNK) != (void*)-1 || errno != ENOMEM || sbrk(0) != before) return 7;
   if (munmap(chunks[0], CHUNK) != 0) return 8;
   if (mprotect(ro, CHUNK, PROT_READ | PROT_WRITE) != 0) return 9;
+  // Mappings and protection changes made without a limit still count
+  // when a later setrlimit makes the limit finite again.
+  if (set_limit(RLIMIT_DATA, RLIM_INFINITY) != 0) return 10;
+  void* extra = map(CHUNK, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+  if (extra == MAP_FAILED || mprotect(ro, CHUNK, PROT_READ) != 0) return 11;
+  if (set_limit(RLIMIT_DATA, used + 4 * CHUNK) != 0) return 12;
+  if (mprotect(ro, CHUNK, PROT_READ | PROT_WRITE) != -1 || errno != ENOMEM) return 13;
+  if (munmap(extra, CHUNK) != 0 || mprotect(ro, CHUNK, PROT_READ | PROT_WRITE) != 0) return 14;
   return 0;
 }
 

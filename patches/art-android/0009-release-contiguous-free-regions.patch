@@ -1,0 +1,32 @@
+diff --git a/runtime/gc/space/region_space.cc b/runtime/gc/space/region_space.cc
+--- a/runtime/gc/space/region_space.cc
++++ b/runtime/gc/space/region_space.cc
+@@ -406,7 +406,13 @@
+     if (regions_[i].IsFree()) {
+       uint8_t* begin = regions_[i].Begin();
++      // Discard each contiguous free run in one call while region_lock_
++      // keeps the set of free regions stable.
++      while (i + 1u < num_regions_ && regions_[i + 1u].IsFree() &&
++             regions_[i].End() == regions_[i + 1u].Begin()) {
++        ++i;
++      }
+       DCHECK_ALIGNED_PARAM(begin, gPageSize);
+       DCHECK_ALIGNED_PARAM(regions_[i].End(), gPageSize);
+-      bool res = madvise(begin, regions_[i].End() - begin, MADV_DONTNEED);
++      int res = madvise(begin, regions_[i].End() - begin, MADV_DONTNEED);
+       CHECK_NE(res, -1) << "madvise failed";
+     }
+@@ -782,5 +788,12 @@
+       --num_non_free_regions_;
+     }
+-    r->Clear(/*zero_and_release_pages=*/true);
++    r->Clear(/*zero_and_release_pages=*/false);
++  }
++  // Clear resets all regions, including those already free. A growth
++  // limit can truncate the contiguous region array to a prefix.
++  if (num_regions_ != 0u) {
++    ZeroAndProtectRegion(regions_[0].Begin(),
++                         regions_[num_regions_ - 1u].End(),
++                         /*release_eagerly=*/true);
+   }
+   SetNonFreeRegionLimit(0);

@@ -19,7 +19,7 @@
 use super::fdtab::{self, Kind};
 use aim_storage::process_namespace::ProcessIdentity;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::errno::{self, EAGAIN, EBADF, EINVAL, ESRCH};
 
@@ -117,7 +117,7 @@ const REAPED_KEPT: usize = 32;
 fn reaped(pid: i32) {
     let child = (
         pid,
-        super::signal::sender_uid(pid),
+        super::cred::child_uid(pid).unwrap_or_else(|| super::signal::sender_uid(pid)),
         super::procrec::fatal_of(pid),
     );
     {
@@ -137,7 +137,7 @@ pub(super) fn sigchld_info(pid: i32, code: i32, status: i32) -> (i32, u32, i32, 
     // The record goes after the entry: read first, it was there while the
     // entry is.
     let fatal = super::procrec::fatal_of(pid);
-    let (uid, fatal) = match super::cred::real_uid_of(pid) {
+    let (uid, fatal) = match super::cred::child_uid(pid).or_else(|| super::cred::real_uid_of(pid)) {
         Some(uid) => (uid, fatal),
         None => {
             let mut r = REAPED_CHILDREN.lock().unwrap();
@@ -193,6 +193,29 @@ pub(super) fn put_rusage_of(who: i32, out: u64) -> i64 {
     0
 }
 
+// A blocking wait holds only local output buffers. Retry a fork wakeup,
+// but finish publishing a real child event before pausing at syscall exit.
+fn wait_child(nohang: bool, mut wait: impl FnMut() -> i32) -> i32 {
+    let peer = super::thread::current().filter(|_| !nohang && super::fork::native::enabled());
+    loop {
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
+        let result = wait();
+        let result = if result < 0 { -errno::last() } else { result };
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+            && result == -errno::EINTR
+        {
+            th.fork_wait.checkpoint(th);
+            if !super::signal::interrupted(th) {
+                continue;
+            }
+        }
+        return result;
+    }
+}
+
 pub fn wait4(a: [u64; 6]) -> i64 {
     let mut a = a;
     let pid = a[0] as i32;
@@ -242,9 +265,12 @@ pub fn wait4(a: [u64; 6]) -> i64 {
     let mut st = 0;
     // SAFETY: local buffers.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    let r = unsafe { libc::wait4(pid, &mut st, hopts, &mut ru) };
+    let r = wait_child(options & WNOHANG != 0, || {
+        // SAFETY: local status and usage buffers.
+        unsafe { libc::wait4(pid, &mut st, hopts, &mut ru) }
+    });
     if r < 0 {
-        return -(errno::last() as i64);
+        return r as i64;
     }
     if r > 0 {
         // Read before the record goes with the entry.
@@ -365,8 +391,12 @@ pub fn waitid(a: [u64; 6]) -> i64 {
     }
     // SAFETY: local siginfo.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::waitid(htype, hid, &mut info, hopts) } < 0 {
-        return -(errno::last() as i64);
+    let r = wait_child(nohang, || {
+        // SAFETY: local siginfo.
+        unsafe { libc::waitid(htype, hid, &mut info, hopts) }
+    });
+    if r < 0 {
+        return r as i64;
     }
     if info.si_pid == 0 && idtype == P_PIDFD && options & WNOHANG == 0 {
         // A non-blocking pidfd whose process is still running.
@@ -393,7 +423,8 @@ pub fn waitid(a: [u64; 6]) -> i64 {
         (
             info.si_pid,
             child_info(info.si_pid, info.si_code, info.si_status),
-            super::signal::sender_uid(info.si_pid),
+            super::cred::child_uid(info.si_pid)
+                .unwrap_or_else(|| super::signal::sender_uid(info.si_pid)),
         )
     });
     if info.si_pid != 0 && ended && options & WNOWAIT == 0 {
@@ -421,13 +452,27 @@ const NOTE_REAP: u32 = 0x1000_0000;
 /// a fork child's copies), as [`fdtab`] keeps an open file's state. Its
 /// O_NONBLOCK is the kqueue's status flag.
 pub struct PidFd {
+    pub(super) id: u64,
     pid: i32,
     process: ProcessIdentity,
     /// Unset only in a fork child until [`after_fork_child`] makes it again.
-    reap: OnceLock<ReapWatch>,
+    reap: Mutex<Option<ReapWatch>>,
 }
 
 impl PidFd {
+    // Darwin kqueues are process-local. Reopen by the original identity
+    // so a recycled PID cannot silently redirect a shared pidfd.
+    pub(super) fn reopen(&self) -> Result<i32, errno::Errno> {
+        {
+            let mut reap = self.reap.lock().unwrap();
+            if reap.is_none() {
+                *reap = Some(ReapWatch::new(self.pid).map_err(|error| -error as errno::Errno)?);
+            }
+        }
+        self.notice_reap();
+        new_pidfd_kqueue(self.pid, !self.reaped()).map_err(|error| -error as errno::Errno)
+    }
+
     /// Whether the process was reaped: no process has its pid and start.
     fn reaped(&self) -> bool {
         ProcessIdentity::running_strict(self.pid).map_or(true, |p| p != self.process)
@@ -435,7 +480,7 @@ impl PidFd {
 
     /// Make the reap watch readable if the process was reaped.
     fn notice_reap(&self) {
-        if let Some(reap) = self.reap.get().filter(|_| self.reaped()) {
+        if let Some(reap) = self.reap.lock().unwrap().as_ref().filter(|_| self.reaped()) {
             apply(
                 reap.0,
                 &[kev(REAPED, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER)],
@@ -445,21 +490,24 @@ impl PidFd {
 
     /// Fork: the open file (its kqueues are made again in the child).
     pub(super) fn save(&self, w: &mut super::fork_state::Writer) {
+        w.u64(self.id);
         w.i32(self.pid);
         w.u64(self.process.start_seconds);
         w.u64(self.process.start_microseconds);
     }
 
     pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Self> {
+        let id = r.u64();
         let pid = r.i32();
         Arc::new(Self {
+            id,
             pid,
             process: ProcessIdentity {
                 host_pid: pid,
                 start_seconds: r.u64(),
                 start_microseconds: r.u64(),
             },
-            reap: OnceLock::new(),
+            reap: Mutex::new(None),
         })
     }
 }
@@ -473,6 +521,14 @@ impl PidFd {
 struct ReapWatch(i32);
 
 impl ReapWatch {
+    // Darwin already discarded the kqueue. Release only its reservation,
+    // before the child can reuse the number for another private descriptor.
+    fn discard(self) {
+        fdtab::unhide(self.0);
+        super::fd_visibility::private_closed(self.0);
+        std::mem::forget(self);
+    }
+
     fn new(pid: i32) -> Result<Self, i64> {
         // SAFETY: plain kqueue creation.
         let kq = unsafe { libc::kqueue() };
@@ -583,6 +639,7 @@ fn new_pidfd_kqueue(pid: i32, watch: bool) -> Result<i32, i64> {
 }
 
 pub(super) fn open_pidfd(pid: i32, nonblock: bool) -> i64 {
+    let txn = user_try!(super::shared_files::begin(false));
     let process = match ProcessIdentity::running_strict(pid) {
         Ok(process) => process,
         Err(e) => return -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64),
@@ -597,9 +654,10 @@ pub(super) fn open_pidfd(pid: i32, nonblock: bool) -> i64 {
     };
     fdtab::set_flags(kq, nonblock, true);
     let pidfd = Arc::new(PidFd {
+        id: super::epoll::queue_id(),
         pid,
         process,
-        reap: OnceLock::from(reap),
+        reap: Mutex::new(Some(reap)),
     });
     // A reap since the watch was made, by this process or another.
     pidfd.notice_reap();
@@ -611,7 +669,10 @@ pub(super) fn open_pidfd(pid: i32, nonblock: bool) -> i64 {
         }
         return -(error as i64);
     }
-    kq as i64
+    match txn {
+        Some(txn) => super::shared_files::single(&txn, kq, None),
+        None => kq as i64,
+    }
 }
 
 /// Whether pidfd `fd` polls readable: its process exited. Polling the
@@ -643,7 +704,7 @@ pub(super) fn pidfd_reaped(fd: i32) -> bool {
 /// Pidfd `fd`'s open file, which keeps its reap watch, and the watch's fd.
 pub(super) fn reap_watch(fd: i32) -> Option<(Arc<PidFd>, i32)> {
     let pidfd = pidfd_of(fd)?;
-    let watch = pidfd.reap.get()?.0;
+    let watch = pidfd.reap.lock().unwrap().as_ref()?.0;
     Some((pidfd, watch))
 }
 
@@ -657,6 +718,10 @@ pub(super) struct ReapAlias {
 }
 
 impl ReapAlias {
+    pub(super) fn discard(self) {
+        self.watch.discard();
+    }
+
     /// One for pidfd `fd`; None if `fd` is no pidfd.
     pub(super) fn new(fd: i32) -> Option<Result<Self, errno::Errno>> {
         let (pidfd, watch) = reap_watch(fd)?;
@@ -680,6 +745,20 @@ impl ReapAlias {
     /// Whether `fd` still refers to the pidfd this alias watches.
     pub(super) fn current(&self, fd: i32) -> bool {
         pidfd_of(fd).is_some_and(|p| std::ptr::eq(Arc::as_ptr(&p), self.pidfd.as_ptr()))
+    }
+}
+
+pub(super) fn discard_reap_watches(queues: &[(i32, bool, i32)]) {
+    for &(fd, _, _) in queues {
+        match fdtab::get(fd) {
+            Some(Kind::PidFd(p)) => {
+                if let Some(watch) = p.reap.lock().unwrap().take() {
+                    watch.discard();
+                }
+            }
+            Some(Kind::Epoll(ep)) => super::epoll::discard_reap_aliases(&ep),
+            _ => {}
+        }
     }
 }
 
@@ -754,6 +833,9 @@ pub fn pidfd_send_signal(a: [u64; 6]) -> i64 {
     let Some(pidfd) = pidfd_of(fd) else {
         return -(EBADF as i64);
     };
+    if pidfd.reaped() {
+        return -(ESRCH as i64);
+    }
     send_signal(pidfd.pid, sig)
 }
 
@@ -770,12 +852,7 @@ pub(super) fn after_fork_child() -> Result<(), errno::Errno> {
         let source = made.iter().find(|(_, m)| Arc::ptr_eq(m, &p)).map(|m| m.0);
         let kq = match source {
             Some(source) => source,
-            None => {
-                let watch = ReapWatch::new(p.pid).map_err(|error| -error as errno::Errno)?;
-                p.reap.get_or_init(|| watch);
-                p.notice_reap();
-                new_pidfd_kqueue(p.pid, !p.reaped()).map_err(|error| -error as errno::Errno)?
-            }
+            None => p.reopen()?,
         };
         let result = fdtab::restore_kqueue(fd, kq);
         if kq != fd && source.is_none() {

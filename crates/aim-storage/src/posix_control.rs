@@ -205,13 +205,13 @@ pub(crate) fn register_service(name: &str, port: &SendRight) -> io::Result<()> {
     }
     Ok(())
 }
-pub struct SendRight(u32);
+pub struct SendRight(u32, u32);
 impl SendRight {
     pub fn adopt(port: u32) -> io::Result<Self> {
         if port == 0 {
             return Err(error(libc::EINVAL));
         }
-        Ok(Self(port))
+        Ok(Self(port, std::process::id()))
     }
     pub fn name(&self) -> u32 {
         self.0
@@ -220,7 +220,7 @@ impl SendRight {
         if unsafe { mach_port_mod_refs(task(), self.0, 0, 1) } != 0 {
             return Err(error(libc::EIO));
         }
-        Ok(Self(self.0))
+        Ok(Self(self.0, self.1))
     }
     pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> {
         let mut port = 0;
@@ -279,6 +279,10 @@ impl SendRight {
 }
 impl Drop for SendRight {
     fn drop(&mut self) {
+        // A copied name after Darwin fork may identify an unrelated right.
+        if self.1 != std::process::id() {
+            return;
+        }
         unsafe {
             mach_port_deallocate(task(), self.0);
         }
@@ -356,7 +360,7 @@ fn send(
 }
 // XNU proc_info_private.h: PROC_PIDUNIQIDENTIFIERINFO(17), API struct
 // proc_uniqidentifierinfo(56), p_uniqueid at16 and p_idversion at32.
-fn process_generation(pid: i32) -> io::Result<(u64, u32)> {
+pub(crate) fn process_generation(pid: i32) -> io::Result<(u64, u32)> {
     let mut bytes = [0u8; 56];
     let size = unsafe { libc::proc_pidinfo(pid, 17, 0, bytes.as_mut_ptr().cast(), 56) };
     if size <= 0 {
@@ -490,6 +494,23 @@ impl Endpoint {
             receive,
             _send: right,
         })
+    }
+    /// Only the child we spawned can supply the holder's command port.
+    pub(crate) fn accept_holder(
+        &self,
+        child: ProcessIdentity,
+        timeout: Duration,
+    ) -> io::Result<Client> {
+        let request = self.receive(timeout)?;
+        if request.actor != child {
+            return Err(error(libc::EPERM));
+        }
+        if request.frame.operation != Operation::Attach {
+            return Err(error(libc::EPROTO));
+        }
+        let port = request.proof.ok_or_else(|| error(libc::EPROTO))?;
+        request.reply.send(request.frame)?;
+        Ok(Client::from_right(port))
     }
     pub fn receive(&self, timeout: Duration) -> io::Result<Request> {
         let incoming = receive(self.receive.0, timeout)?;
@@ -672,11 +693,13 @@ impl Worker {
         reply.host_pid = 0;
         reply.guest_pid = 0;
         let result = (|| -> io::Result<()> {
-            let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
-            unsafe {
-                libc::sigemptyset(&mut signals);
-                libc::sigaddset(&mut signals, libc::SIGUSR1);
-                libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+            if frame.operation == Operation::Wait {
+                let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+                unsafe {
+                    libc::sigemptyset(&mut signals);
+                    libc::sigaddset(&mut signals, libc::SIGUSR1);
+                    libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+                }
             }
             let mut state = self.state.lock().unwrap();
             let active = state
@@ -845,15 +868,11 @@ pub fn serve(name: &str, controller: ProcessIdentity) -> io::Result<()> {
     if !controller.is_live() {
         return Err(error(libc::ESRCH));
     }
-    let name = CString::new(name).map_err(|_| error(libc::EINVAL))?;
     let port = Receive::new()?;
     if unsafe { mach_port_insert_right(task(), port.0, port.0, 20) } != 0 {
         return Err(error(libc::EIO));
     }
     let send_right = SendRight::adopt(port.0)?;
-    if unsafe { bootstrap_register(bootstrap_port, name.as_ptr(), send_right.0) } != 0 {
-        return Err(error(libc::EADDRINUSE));
-    }
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = interrupt as usize;
     unsafe {
@@ -866,6 +885,13 @@ pub fn serve(name: &str, controller: ProcessIdentity) -> io::Result<()> {
         state: Mutex::new(State::default()),
         changed: Condvar::new(),
     });
+    let ready =
+        Client::lookup(name)?.begin_right(Frame::new(Operation::Attach, 1), Some(&send_right))?;
+    let reply = ready.wait_authenticated(Duration::from_secs(5), controller)?;
+    if reply.errno != 0 {
+        return Err(error(reply.errno));
+    }
+    drop(ready);
     loop {
         let incoming = match receive(port.0, Duration::from_millis(100)) {
             Ok(value) => value,
@@ -898,6 +924,14 @@ pub fn serve(name: &str, controller: ProcessIdentity) -> io::Result<()> {
         ) {
             let reserved = worker.reserve(frame);
             match reserved {
+                // GETLK and SETLK never sleep on a conflicting lock. Complete
+                // them in receive order while blocking waits remain cancellable.
+                Ok(file) if frame.operation != Operation::Wait => {
+                    let reply = worker.run(frame, file);
+                    if let Err(error) = send(reply_port, 0, reply, None, true) {
+                        eprintln!("native POSIX holder reply: {error}");
+                    }
+                }
                 Ok(file) => {
                     let active_worker = worker.clone();
                     if let Err(error) = std::thread::Builder::new()
@@ -1161,7 +1195,8 @@ mod tests {
                 directory
             };
             let actor = ProcessIdentity::running(unsafe { libc::getpid() }).unwrap();
-            let mut child = std::process::Command::new(directory.join("aim-lock-holder"))
+            let endpoint = Endpoint::register(&name).unwrap();
+            let child = std::process::Command::new(directory.join("aim-lock-holder"))
                 .args([
                     "--service-name",
                     &name,
@@ -1174,24 +1209,13 @@ mod tests {
                 ])
                 .spawn()
                 .unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let client = loop {
-                match Client::lookup(&name) {
-                    Ok(client) => break client,
-                    Err(error) => {
-                        if let Some(status) = child.try_wait().unwrap() {
-                            panic!("holder exited {status}: {error}");
-                        }
-                        if std::time::Instant::now() >= deadline {
-                            child.kill().unwrap();
-                            child.wait().unwrap();
-                            panic!("holder lookup: {error}");
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-            };
             let pid = child.id() as i32;
+            let client = endpoint
+                .accept_holder(
+                    ProcessIdentity::running(pid).unwrap(),
+                    Duration::from_secs(5),
+                )
+                .unwrap();
             Self {
                 child: Some(child),
                 client,
@@ -1220,6 +1244,32 @@ mod tests {
     fn request() -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    #[test]
+    fn holder_ready_requires_the_spawned_process_and_a_command_port() {
+        let name = format!("com.aim.posix-ready-test.{}", std::process::id());
+        let endpoint = Endpoint::register(&name).unwrap();
+        let client = Client::lookup(&name).unwrap();
+        let actor = ProcessIdentity::running(std::process::id() as i32).unwrap();
+        let mut stale = actor;
+        stale.start_seconds -= 1;
+        let timeout = Duration::from_secs(1);
+        for (expected, port, errno) in [
+            (stale, Some(&client.port), libc::EPERM),
+            (actor, None, libc::EPROTO),
+        ] {
+            let _pending = client
+                .begin_right(Frame::new(Operation::Attach, request()), port)
+                .unwrap();
+            assert_eq!(
+                endpoint
+                    .accept_holder(expected, timeout)
+                    .err()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(errno)
+            );
+        }
     }
     #[test]
     fn attach_reply_rejects_another_actual_process_as_controller() {

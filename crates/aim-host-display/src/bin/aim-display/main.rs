@@ -1,4 +1,4 @@
-//! `aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--title TEXT] [--capture FILE] [--apps DIR]`
+//! `aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR] [--video-stream]`
 //!
 //! The display server (`docs/composer.md`): macOS windows showing the
 //! guest's display. It owns what must live on the host's main thread
@@ -16,7 +16,7 @@
 //!   (`docs/notifications.md`) and name the server's own windows.
 //!
 //! - **Headless mode** (`--mode headless`): a fixed-size display (1080x1920
-//!   by default), with a 60 Hz software clock and no windows or native UI.
+//!   by default), with a software clock (1 to 1000 Hz, default 60) and no native UI.
 //!
 //! The windows' input is the guest's evdev devices, listening sockets in
 //! `PATH.input` (`docs/input.md`), removed when the server quits (device
@@ -46,7 +46,6 @@ mod shim;
 mod stats;
 mod status;
 mod system_icons;
-mod text_input;
 mod titlebar;
 mod toast;
 mod un;
@@ -73,7 +72,7 @@ use stats::Stats;
 /// How long a present waits for its buffer's acquire fence.
 const ACQUIRE_TIMEOUT_MS: i32 = 3000;
 
-const USAGE: &str = "usage: aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--title TEXT] [--capture FILE] [--apps DIR] [--video-stream]";
+const USAGE: &str = "usage: aim-display --socket PATH [--mode device|windows|headless] [--size WxH] [--refresh-rate HZ] [--title TEXT] [--capture FILE] [--apps DIR] [--video-stream]";
 
 struct Client {
     /// Events go out on the connection the guest reads.
@@ -542,14 +541,6 @@ impl Display {
                     }
                     return;
                 }
-                wire::OP_TEXT_INPUT if r.id == wire::VERSION => {
-                    if wire::send(sock.as_fd(), wire::bytes(&self.mode), None).is_ok()
-                        && self.mode != mode::HEADLESS
-                    {
-                        text_input::serve_bridge(sock.into(), self.mode == mode::WINDOWS);
-                    }
-                    return;
-                }
                 wire::OP_SHELL if r.id == wire::VERSION => {
                     // Window mode's shims show it; in device mode, this
                     // process.
@@ -618,6 +609,7 @@ fn main() {
     let (mut socket, mut size, mut capture) = (None, None, None);
     let mut title = "Android".to_string();
     let mut display_mode = mode::DEVICE;
+    let mut refresh_rate = None;
     let mut video_stream = false;
     while let Some(a) = args.next() {
         let mut value = || {
@@ -633,6 +625,18 @@ fn main() {
                     eprintln!("{USAGE}");
                     std::process::exit(2)
                 }))
+            }
+            "--refresh-rate" => {
+                if refresh_rate.is_some() {
+                    eprintln!("aim-display: duplicate --refresh-rate");
+                    std::process::exit(2)
+                }
+                refresh_rate = Some(
+                    aim_host_display::parse_headless_refresh_rate(&value()).unwrap_or_else(|e| {
+                        eprintln!("aim-display: {e}");
+                        std::process::exit(2)
+                    }),
+                );
             }
             "--title" => title = value(),
             "--video-stream" => video_stream = true,
@@ -659,6 +663,10 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2)
     };
+    if refresh_rate.is_some() && display_mode != mode::HEADLESS {
+        eprintln!("aim-display: --refresh-rate requires --mode headless");
+        std::process::exit(2)
+    }
     if display_mode == mode::WINDOWS && size.is_some() {
         eprintln!(
             "aim-display: window mode's display is the main screen; --size is for device and headless modes"
@@ -704,16 +712,19 @@ fn main() {
     // The display is black until the first frame.
     renderer.present(None, &targets, None, video::NONE);
 
-    let create_vsync = if display_mode == mode::HEADLESS {
-        vsync::create_headless
-    } else {
-        vsync::create
-    };
-    let period = create_vsync(Box::new(|tick| {
+    let sink = Box::new(|tick| {
         if let Some(d) = DISPLAY.get() {
             d.on_vsync(tick)
         }
-    }))
+    });
+    let period = if display_mode == mode::HEADLESS {
+        vsync::create_headless(
+            sink,
+            refresh_rate.unwrap_or(aim_host_display::DEFAULT_HEADLESS_REFRESH_RATE),
+        )
+    } else {
+        vsync::create(sink)
+    }
     .unwrap_or_else(|e| {
         eprintln!("aim-display: {e}");
         std::process::exit(1)

@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <linux/android/binder.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <fcntl.h>
@@ -23,7 +24,9 @@
 #include <sys/capability.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/select.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/timerfd.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -31,12 +34,14 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <linux/futex.h>
+#include <linux/rtnetlink.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -201,7 +206,7 @@ static int pseudo_fn(void* arg) {
   int fd = open("/dev/null", O_RDWR);
   _exit(fd == 0 ? 0 : 1);
 }
-static void own_files_thread(void) {
+static void private_table_clone(void) {
   int p[2];
   CHECK(pipe(p) == 0, "pipe");
   static char stack[64 * 1024];
@@ -220,6 +225,10 @@ static void own_files_thread(void) {
   CHECK(read(p[0], &c, 1) == 1 && c == 'x', "read back");
   close(p[0]);
   close(p[1]);
+}
+
+static void own_files_thread(void) {
+  private_table_clone();
   printf("ok own_files_thread\n");
 }
 
@@ -333,6 +342,711 @@ static void random_writes(void) {
   printf("ok random_writes\n");
 }
 
+// Darwin kqueues are local to one process. Linux shares the interest
+// list, disabled one-shot state and unread events with the whole table.
+static void clone_watch_round(int inherited) {
+  const char* path = "/data/local/tmp/shared-watch";
+  int file = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  int p[2], q[2], ids[3];
+  CHECK(file >= 0 && !pipe(p) && !pipe(q), "watch setup");
+  int counter = eventfd(1, EFD_NONBLOCK);
+  CHECK(counter >= 0, "counter");
+  if (inherited) {
+    ids[0] = epoll_create1(EPOLL_CLOEXEC);
+    ids[1] = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    CHECK(ids[0] >= 0 && ids[1] >= 0, "parent queues");
+    CHECK(inotify_add_watch(ids[1], path, IN_ATTRIB) > 0, "parent watch");
+  }
+  pid_t child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  CHECK(child >= 0, "clone watches");
+  struct epoll_event e = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 0x1234567800000001ULL};
+  struct inotify_event event;
+  struct pollfd ready = {.fd = child ? q[0] : p[0], .events = POLLIN};
+  char c;
+  if (!child) {
+    if (!inherited) {
+      ids[0] = epoll_create1(EPOLL_CLOEXEC);
+      ids[1] = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    }
+    CHECK(ids[0] >= 0 && !epoll_ctl(ids[0], EPOLL_CTL_ADD, counter, &e), "add");
+    ids[2] = inotify_add_watch(ids[1], path, IN_MODIFY);
+    CHECK(ids[1] >= 0 && ids[2] > 0, "watch");
+    CHECK(write(q[1], ids, sizeof(ids)) == sizeof(ids), "ready");
+    CHECK(poll(&ready, 1, 3000) == 1 && read(p[0], &c, 1) == 1, "consumed");
+    CHECK(!epoll_wait(ids[0], &e, 1, 0), "duplicate one-shot");
+    CHECK(fcntl(ids[0], F_GETFL) & O_NONBLOCK, "shared status flags");
+    CHECK(read(ids[1], &event, sizeof(event)) < 0 && errno == EAGAIN, "duplicate event");
+    CHECK(write(q[1], "r", 1) == 1, "rearm");
+    CHECK(poll(&ready, 1, 3000) == 1 && read(p[0], &c, 1) == 1, "modified");
+    CHECK(epoll_wait(ids[0], &e, 1, 500) == 1 && e.data.u64 == 42, "changed interest");
+    CHECK(!epoll_ctl(ids[0], EPOLL_CTL_DEL, counter, NULL), "delete");
+    CHECK(read(ids[1], &event, sizeof(event)) == sizeof(event) &&
+          event.wd == ids[2] && event.mask == IN_IGNORED, "removed watch");
+    _exit(0);
+  }
+  CHECK(poll(&ready, 1, 3000) == 1 && read(q[0], ids, sizeof(ids)) == sizeof(ids), "ready");
+  CHECK(fcntl(ids[0], F_GETFD) == FD_CLOEXEC && fcntl(ids[1], F_GETFD) == FD_CLOEXEC, "watch slots");
+  CHECK(epoll_wait(ids[0], &e, 1, 500) == 1 && e.data.u64 == 0x1234567800000001ULL, "interest");
+  CHECK(!fcntl(ids[0], F_SETFL, O_NONBLOCK), "change shared status");
+  CHECK(inotify_add_watch(ids[1], path, IN_MASK_ADD | IN_ATTRIB) == ids[2], "update mask");
+  CHECK(write(file, "x", 1) == 1, "modify");
+  struct pollfd notify = {.fd = ids[1], .events = POLLIN};
+  CHECK(poll(&notify, 1, 1000) == 1 && read(ids[1], &event, sizeof(event)) == sizeof(event)
+        && event.wd == ids[2] && event.mask == IN_MODIFY, "notification");
+  CHECK(write(p[1], "c", 1) == 1 && poll(&ready, 1, 3000) == 1 && read(q[0], &c, 1) == 1, "drained");
+  e.events = EPOLLIN | EPOLLONESHOT;
+  e.data.u64 = 42;
+  CHECK(!epoll_ctl(ids[0], EPOLL_CTL_MOD, counter, &e), "rearm");
+  CHECK(!inotify_rm_watch(ids[1], ids[2]), "remove");
+  CHECK(write(p[1], "m", 1) == 1, "modified");
+  int st;
+  CHECK(waitpid(child, &st, 0) == child && st == 0, "watch child %#x", st);
+  CHECK(epoll_ctl(ids[0], EPOLL_CTL_DEL, counter, NULL) < 0 && errno == ENOENT, "deleted");
+  CHECK(read(ids[1], &event, sizeof(event)) < 0 && errno == EAGAIN, "duplicate ignored");
+  CHECK(!unlink(path), "unlink");
+  CHECK(!close(ids[0]) && !close(ids[1]) && !close(file) && !close(counter), "close watches");
+  CHECK(!close(p[0]) && !close(p[1]) && !close(q[0]) && !close(q[1]), "close pipes");
+}
+
+static void* write_edge(void* arg) {
+  usleep(30000);
+  return write(*(int*)arg, "w", 1) == 1 ? NULL : arg;
+}
+
+// Each writer leaves the pipe readable until both copies of the kqueue
+// have been checked. An edge belongs to the epoll instance, not the waiter.
+static void shared_edges(int private_table, int untraced) {
+  int a[2], b[2], p[2], q[2];
+  CHECK(!pipe(a) && !pipe(b) && !pipe(p) && !pipe(q), "pipes");
+  int ep = epoll_create1(0);
+  CHECK(ep >= 0, "epoll");
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 1};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "first");
+  e.data.u64 = 2;
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, b[0], &e), "second");
+  // Rebuilding the child's kqueue must not replay the first edge or
+  // suppress the second, still pending at clone.
+  CHECK(write(a[1], "a", 1) == 1 && epoll_wait(ep, &e, 1, 500) == 1 &&
+        e.data.u64 == 1 && write(b[1], "b", 1) == 1, "before clone");
+  e.events = EPOLLIN | EPOLLET;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e) == -1 && errno == EEXIST, "duplicate add");
+  int alias = dup(ep);
+  CHECK(alias >= 0, "edge alias");
+  int flags = (private_table ? 0 : CLONE_FILES) | (untraced ? CLONE_UNTRACED : 0);
+  pid_t child = flags ? syscall(__NR_clone, flags | SIGCHLD, 0, 0, 0, 0) : fork();
+  CHECK(child >= 0, "clone");
+  struct pollfd peer = {.fd = child ? q[0] : p[0], .events = POLLIN};
+  char c;
+  if (!child) {
+    if (private_table) {
+      CHECK(close(ep) == 0 && dup2(p[0], ep) == ep, "reuse child epoll slot");
+      ep = alias;
+    }
+    struct epoll_event before[2];
+    int count = epoll_wait(ep, before, 2, 500);
+    CHECK(count == 1 && before[0].data.u64 == 2, "inherited edges %d", count);
+    CHECK(write(q[1], "r", 1) == 1, "inherited");
+    for (int i = 0; i < 5; i++) {
+      CHECK(poll(&peer, 1, 3000) == 1 && read(p[0], &c, 1) == 1, "parent %d", i);
+      int n = epoll_wait(ep, &e, 1, i >= 3 ? 150 : 0);
+      CHECK(n >= 0, "child wait");
+      c = n ? e.data.u64 : 0;
+      CHECK(write(q[1], &c, 1) == 1, "reply");
+    }
+    _exit(0);
+  }
+  if (private_table) CHECK(!close(alias), "drop parent alias");
+  CHECK(poll(&peer, 1, 3000) == 1 && read(q[0], &c, 1) == 1, "inherited");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "consumed pending edge");
+  CHECK(read(a[0], &c, 1) == 1 && read(b[0], &c, 1) == 1, "drain");
+  CHECK(write(a[1], "a", 1) == 1, "first write");
+  CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 1, "first edge");
+  e.events = EPOLLIN | EPOLLET;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e) == -1 && errno == EEXIST, "duplicate add");
+  CHECK(write(p[1], "r", 1) == 1 && poll(&peer, 1, 3000) == 1 &&
+        read(q[0], &c, 1) == 1 && !c, "duplicate edge %d", c);
+  CHECK(read(a[0], &c, 1) == 1 && write(a[1], "b", 1) == 1, "next edge");
+  CHECK(write(b[1], "c", 1) == 1 && write(p[1], "r", 1) == 1, "two ready");
+  CHECK(poll(&peer, 1, 3000) == 1 && read(q[0], &c, 1) == 1 && (c == 1 || c == 2), "first of two");
+  CHECK(epoll_wait(ep, &e, 1, 500) == 1 && e.data.u64 == 3-c, "other edge %llu vs %d",
+        (unsigned long long)e.data.u64, c);
+  CHECK(!epoll_wait(ep, &e, 1, 0), "parent drained");
+  CHECK(write(p[1], "r", 1) == 1 && poll(&peer, 1, 3000) == 1 &&
+        read(q[0], &c, 1) == 1 && !c, "child drained");
+  e.events = EPOLLIN | EPOLLET;
+  e.data.u64 = 3;
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e), "rearm");
+  CHECK(write(p[1], "r", 1) == 1, "race");
+  int n = epoll_wait(ep, &e, 1, 80);
+  CHECK(poll(&peer, 1, 3000) == 1 && read(q[0], &c, 1) == 1, "race result");
+  CHECK((n == 1 && e.data.u64 == 3 && !c) || (!n && c == 3), "winners %d %d", n, c);
+  CHECK(read(a[0], &c, 1) == 1, "drain before sleep");
+  pthread_t writer;
+  CHECK(!pthread_create(&writer, NULL, write_edge, &a[1]), "delayed writer");
+  CHECK(write(p[1], "r", 1) == 1, "sleeping waiters");
+  n = epoll_wait(ep, &e, 1, 150);
+  void* result;
+  CHECK(!pthread_join(writer, &result) && !result, "join writer");
+  CHECK(poll(&peer, 1, 3000) == 1 && read(q[0], &c, 1) == 1, "wake result");
+  CHECK((n == 1 && e.data.u64 == 3 && !c) || (!n && c == 3), "wake winners %d %d", n, c);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "child status");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "duplicate after exit");
+  CHECK(dup3(b[0], a[0], 0) == a[0], "reuse slot");
+  e.events = EPOLLIN | EPOLLET;
+  e.data.u64 = 4;
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add replacement");
+  CHECK(epoll_wait(ep, &e, 1, 500) == 1 && e.data.u64 == 4, "replacement edge");
+}
+
+static void fork_epoll_last_alias(void) {
+  int a[2], b[2], sync[2];
+  CHECK(!pipe(a) && !pipe(b) && !pipe(sync), "pipes");
+  int ep = epoll_create1(0), alias = dup(a[0]);
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 83};
+  CHECK(alias >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "inherited add");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  if (!child) {
+    close(sync[0]);
+    CHECK(dup2(b[0], a[0]) == a[0] && !close(alias), "drop last local alias");
+    CHECK(write(b[1], "x", 1) == 1 && !epoll_wait(ep, &e, 1, 0), "unrelated pipe");
+    CHECK(read(b[0], &byte, 1) == 1 && read(b[0], &byte, 1) == 1, "writer private");
+    CHECK(write(a[1], "a", 1) == 1, "inherited write");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 83, "inherited edge");
+    e = (struct epoll_event){.events = EPOLLOUT | EPOLLONESHOT, .data.u64 = 84};
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[1], &e), "watch private writer");
+    CHECK(write(sync[1], "r", 1) == 1, "writer ready");
+    CHECK(read(b[0], &byte, 1) == 1, "exit");
+    _exit(0);
+  }
+  close(sync[1]);
+  CHECK(!close(alias) && !close(a[1]), "drop writer");
+  CHECK(write(b[1], "s", 1) == 1, "writer private");
+  CHECK(read(sync[0], &byte, 1) == 1, "registered writer");
+  CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.data.u64 == 84, "remote writer");
+  CHECK(read(a[0], &byte, 1) == 1, "drain");
+  CHECK(write(b[1], "g", 1) == 1, "signal");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "last alias child");
+  struct pollfd reader = {.fd = a[0], .events = POLLIN};
+  CHECK(poll(&reader, 1, 1000) == 1 && (reader.revents & POLLHUP) &&
+        !read(a[0], &byte, 1), "EOF after writer exit");
+  puts("ok fork_epoll_last_alias");
+}
+
+static void fork_epoll_remote(void) {
+  int go[2], ack[2], a[2];
+  CHECK(!pipe(go) && !pipe(ack), "sync");
+  int ep = epoll_create1(0);
+  CHECK(ep >= 0, "queue");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  struct epoll_event e;
+  if (!child) {
+    close(go[1]);
+    close(ack[0]);
+    CHECK(read(go[0], &byte, 1) == 1, "start");
+    CHECK(write(ack[1], "r", 1) == 1, "waiting");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 81 &&
+          (e.events & EPOLLIN), "remote edge");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "remote edge replay");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "modified");
+    CHECK(epoll_wait(ep, &e, 1, 0) == 1 && e.data.u64 == 82, "remote one shot");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "closed");
+    CHECK(!epoll_wait(ep, &e, 1, 20), "stale registration");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(!pipe(a), "private pipe");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLET, .data.u64 = 81};
+  CHECK(write(go[1], "g", 1) == 1 && read(ack[0], &byte, 1) == 1, "waiter");
+  usleep(30000);
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  usleep(30000);
+  CHECK(write(a[1], "x", 1) == 1 && read(ack[0], &byte, 1) == 1, "delivery");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "local edge replay");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 82};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e), "modify");
+  CHECK(write(go[1], "g", 1) == 1 && read(ack[0], &byte, 1) == 1, "one shot");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "local one-shot replay");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e) && !close(a[0]), "last close");
+  struct pollfd writer = {.fd = a[1], .events = POLLOUT};
+  CHECK(poll(&writer, 1, 0) == 1 && (writer.revents & POLLERR), "reader retained");
+  CHECK(write(go[1], "g", 1) == 1, "finish");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "remote child");
+  puts("ok fork_epoll_remote");
+}
+
+// Reuse the watched number for a different pipe in the child. Both
+// processes still hold the first pipe, but at different numbers.
+static void fork_epoll_control(void) {
+  int a[2], b[2], go[2], ack[2];
+  CHECK(!pipe(a) && !pipe(b) && !pipe(go) && !pipe(ack), "pipes");
+  int ep = epoll_create1(0), alias = dup(a[0]);
+  CHECK(ep >= 0 && alias >= 0, "queue and alias");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  char byte;
+  struct epoll_event e;
+  if (!child) {
+    close(go[1]);
+    close(ack[0]);
+    CHECK(dup2(b[0], a[0]) == a[0], "replace watched number");
+    CHECK(write(ack[1], "r", 1) == 1, "ready");
+    CHECK(read(go[0], &byte, 1) == 1, "registered");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "unrelated replacement reported");
+    CHECK(write(a[1], "a", 1) == 1, "write target");
+    CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 12, "one shot");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "deleted");
+    CHECK(!epoll_wait(ep, &e, 1, 0), "deleted registration");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(!close(alias) && read(ack[0], &byte, 1) == 1, "child ready");
+  e = (struct epoll_event){.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 12};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  CHECK(write(b[1], "b", 1) == 1 && write(go[1], "g", 1) == 1, "unrelated write");
+  CHECK(read(ack[0], &byte, 1) == 1, "delivered");
+  CHECK(!epoll_wait(ep, &e, 1, 0), "one-shot replay");
+  e = (struct epoll_event){.events = EPOLLIN, .data.u64 = 13};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &e), "rearm");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_DEL, a[0], NULL), "delete");
+  CHECK(write(go[1], "g", 1) == 1, "finish");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "control child");
+  puts("ok fork_epoll_control");
+}
+
+static void fork_edges(void) {
+  shared_edges(1, 0);
+  puts("ok fork_edges");
+}
+
+static void untraced_edges(void) {
+  shared_edges(1, 1);
+  puts("ok untraced_edges");
+}
+
+static void clone_edges(void) {
+  shared_edges(0, 0);
+  puts("ok clone_edges");
+}
+
+static void clone_watches(void) {
+  clone_watch_round(0);
+  clone_watch_round(1);
+  puts("ok clone_watches");
+}
+
+// A shared signal mask selects each reader's own pending signals.
+// A shared pidfd always names the same process, even after exit.
+static void clone_poll_files(void) {
+  int p[2], q[2], pidfd = -1;
+  CHECK(!pipe(p) && !pipe(q), "pipes");
+  uint64_t first = 1ULL << (SIGUSR1 - 1), second = 1ULL << (SIGUSR2 - 1);
+  uint64_t both = first | second;
+  CHECK(!syscall(__NR_rt_sigprocmask, SIG_BLOCK, &both, NULL, 8), "block");
+  pid_t child = syscall(__NR_clone, CLONE_FILES | CLONE_PIDFD | SIGCHLD, 0, &pidfd, 0, 0);
+  CHECK(child >= 0, "clone pidfd");
+  struct pollfd wake = {.fd = child ? q[0] : p[0], .events = POLLIN};
+  int fds[2];
+  uint32_t info[32];
+  if (!child) {
+    CHECK(poll(&wake, 1, 3000) == 1 && read(p[0], &pidfd, sizeof(pidfd)) == sizeof(pidfd), "pidfd slot");
+    CHECK(fcntl(pidfd, F_GETFD) == FD_CLOEXEC && !pidfd_send_signal(pidfd, 0), "clone pidfd shared");
+    fds[0] = pidfd_open(getppid(), PIDFD_NONBLOCK);
+    fds[1] = syscall(__NR_signalfd4, -1, &first, 8, O_NONBLOCK | O_CLOEXEC);
+    CHECK(fds[0] >= 0 && fds[1] >= 0, "create");
+    // Raw clone bypasses bionic's cached PID reset.
+    CHECK(!kill(syscall(__NR_getpid), SIGUSR2), "queue child signal");
+    CHECK(write(q[1], fds, sizeof(fds)) == sizeof(fds), "slots");
+    struct pollfd signal = {.fd = fds[1], .events = POLLIN};
+    CHECK(poll(&signal, 1, 2000) == 1 && (signal.revents & POLLIN), "mask wake");
+    CHECK(poll(&wake, 1, 3000) == 1 && read(p[0], info, 1) == 1, "ack");
+    CHECK(!(fcntl(fds[0], F_GETFL) & O_NONBLOCK) && !(fcntl(fds[1], F_GETFL) & O_NONBLOCK), "status");
+    CHECK(read(fds[1], info, sizeof(info)) == sizeof(info) && info[0] == SIGUSR2, "child signal");
+    _exit(0);
+  }
+  CHECK(pidfd >= 0 && write(p[1], &pidfd, sizeof(pidfd)) == sizeof(pidfd), "send pidfd");
+  CHECK(poll(&wake, 1, 3000) == 1 && read(q[0], fds, sizeof(fds)) == sizeof(fds), "receive slots");
+  for (int i = 0; i < 2; i++) {
+    CHECK(fcntl(fds[i], F_GETFD) == FD_CLOEXEC && (fcntl(fds[i], F_GETFL) & O_NONBLOCK), "flags %d", i);
+    CHECK(!fcntl(fds[i], F_SETFL, 0), "set status");
+  }
+  CHECK(!pidfd_send_signal(fds[0], SIGUSR1), "parent signal");
+  struct pollfd signal = {.fd = fds[1], .events = POLLIN};
+  CHECK(poll(&signal, 1, 1000) == 1 && read(fds[1], info, sizeof(info)) == sizeof(info) &&
+        info[0] == SIGUSR1, "parent signal");
+  usleep(20000);
+  CHECK(syscall(__NR_signalfd4, fds[1], &second, 8, 0) == fds[1], "new mask");
+  int pending = poll(&signal, 1, 0);
+  CHECK(!pending, "child signal leaked %d revents=%x", pending, signal.revents);
+  CHECK(write(p[1], "x", 1) == 1, "ack");
+  struct pollfd exited = {.fd = pidfd, .events = POLLIN};
+  CHECK(poll(&exited, 1, 3000) == 1 && (exited.revents & POLLIN), "child exit");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "child status %#x", status);
+  CHECK(pidfd_send_signal(pidfd, 0) == -1 && errno == ESRCH, "reaped");
+  puts("ok clone_poll_files");
+}
+
+// The caller's limit applies even when another member of the same file
+// table lowered its own limit below the destination.
+static void clone_replace(void) {
+  int p[2], q[2];
+  CHECK(!pipe(p) && !pipe(q), "pipes");
+  int old = open("/data/local/tmp/process", O_RDONLY);
+  int src = open("/data/local/tmp/process", O_RDONLY);
+  CHECK(old >= 0 && src >= 0, "open");
+  CHECK(lseek(old, 7, SEEK_SET) == 7 && lseek(src, 19, SEEK_SET) == 19, "offsets");
+  int dst = fcntl(old, F_DUPFD_CLOEXEC, 321);
+  CHECK(dst >= 321 && fcntl(dst+1, F_GETFD) == -1, "target slots");
+  struct rlimit limits;
+  CHECK(!getrlimit(RLIMIT_NOFILE, &limits), "limits");
+  pid_t child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  CHECK(child >= 0, "clone");
+  char c;
+  if (!child) {
+    struct rlimit low = limits;
+    low.rlim_cur = 256;
+    CHECK(!setrlimit(RLIMIT_NOFILE, &low), "lower limit");
+    CHECK(dup3(src, dst, 0) == -1 && errno == EBADF, "over-limit replacement");
+    CHECK(dup3(src, dst+1, 0) == -1 && errno == EBADF, "over-limit vacant slot");
+    CHECK(fcntl(src, F_DUPFD, dst) == -1 && errno == EINVAL, "over-limit minimum");
+    CHECK(fcntl(dst, F_GETFD) == FD_CLOEXEC && lseek(dst, 0, SEEK_CUR) == 7, "original");
+    CHECK(write(q[1], "r", 1) == 1, "ready");
+    CHECK(read(p[0], &c, 1) == 1, "parent done");
+    CHECK(fcntl(dst, F_GETFD) == 0 && lseek(dst, 0, SEEK_CUR) == 19, "replacement");
+    CHECK(fcntl(dst+1, F_GETFD) == FD_CLOEXEC && lseek(dst+1, 0, SEEK_CUR) == 7, "new slot");
+    CHECK(!getrlimit(RLIMIT_NOFILE, &low) && low.rlim_cur == 256, "limit changed");
+    low.rlim_cur = 0;
+    CHECK(!setrlimit(RLIMIT_NOFILE, &low), "zero limit");
+    CHECK(dup(src) == -1 && errno == EMFILE, "dup at limit");
+    CHECK(eventfd(0, 0) == -1 && errno == EMFILE, "event at limit");
+    CHECK(open("/data/local/tmp/process", O_RDONLY) == -1 && errno == EMFILE, "open at limit");
+    const char* name = "/data/local/tmp/clone-limit";
+    CHECK(open(name, O_CREAT | O_EXCL | O_WRONLY, 0600) == -1 && errno == EMFILE, "create at limit");
+    CHECK(access(name, F_OK) == -1 && errno == ENOENT, "failed open created a file");
+    pid_t copy = fork();
+    CHECK(copy >= 0, "fork at limit");
+    if (!copy) {
+      CHECK(fcntl(dst, F_GETFD) == 0 && lseek(dst, 0, SEEK_CUR) == 19, "inherited slot");
+      CHECK(dup(src) == -1 && errno == EMFILE, "inherited limit");
+      _exit(0);
+    }
+    int status;
+    CHECK(waitpid(copy, &status, 0) == copy && status == 0, "private child");
+    CHECK(!setrlimit(RLIMIT_NOFILE, &limits), "restore limit");
+    _exit(0);
+  }
+  CHECK(read(q[0], &c, 1) == 1, "child ready");
+  CHECK(fcntl(dst, F_GETFD) == FD_CLOEXEC && lseek(dst, 0, SEEK_CUR) == 7, "parent original");
+  CHECK(fcntl(dst+1, F_GETFD) == -1 && errno == EBADF, "still vacant");
+  int replaced = dup3(src, dst, 0);
+  int created = dup3(old, dst+1, O_CLOEXEC);
+  CHECK(write(p[1], "r", 1) == 1, "parent done");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child, "wait");
+  CHECK(replaced == dst && created == dst+1 && status == 0, "replace %d create %d status %#x",
+        replaced, created, status);
+  puts("ok clone_replace");
+}
+
+// Both hosts may finish a blocking descriptor creation at the same time.
+// Once published, every slot must identify the same file in both processes.
+static void clone_file_slots(void) {
+  enum { N = 12 };
+  int p[2], q[2];
+  CHECK(!pipe(p) && !pipe(q), "pipes");
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "clone-slots-%d", getpid());
+  socklen_t len = sizeof(addr.sun_family) + 1 + n;
+  int server = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+  CHECK(server >= 0 && !bind(server, (struct sockaddr*)&addr, len) && !listen(server, 2*N), "listen");
+  for (int i = 0; i < 2*N; i++) {
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(client >= 0 && !connect(client, (struct sockaddr*)&addr, len), "connect %d", i);
+    CHECK(write(client, &i, sizeof(i)) == sizeof(i), "send %d", i);
+  }
+  int channel[2], files[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, channel), "rights pair");
+  files[0] = open("/data/local/tmp/process", O_RDONLY | O_CLOEXEC);
+  files[1] = p[1];
+  CHECK(files[0] >= 0, "rights file");
+  char payload = 'x';
+  struct iovec iov = {&payload, 1};
+  char control[CMSG_SPACE(sizeof(files))] = {0};
+  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                       .msg_controllen = sizeof(control)};
+  struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+  header->cmsg_level = SOL_SOCKET;
+  header->cmsg_type = SCM_RIGHTS;
+  header->cmsg_len = CMSG_LEN(sizeof(files));
+  memcpy(CMSG_DATA(header), files, sizeof(files));
+  for (int i = 0; i < 2; i++) CHECK(sendmsg(channel[0], &msg, 0) == 1, "send rights");
+  pid_t child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  CHECK(child >= 0, "clone");
+  int mine[3*N], other[3*N];
+  for (int i = 0; i < N; i++) {
+    mine[i] = open("/data/local/tmp/process", O_RDONLY | O_CLOEXEC);
+    CHECK(mine[i] >= 0, "concurrent open %d", i);
+    CHECK(lseek(mine[i], child ? 0 : 1, SEEK_SET) == (child ? 0 : 1), "offset");
+    mine[2*N+i] = i % 2 ? dup(mine[i]) : fcntl(mine[i], F_DUPFD_CLOEXEC, 50);
+    CHECK(mine[2*N+i] >= (i % 2 ? 0 : 50), "dup %d", i);
+    mine[N+i] = accept4(server, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    CHECK(mine[N+i] >= 0, "concurrent accept %d", i);
+  }
+  CHECK(write(child ? p[1] : q[1], mine, sizeof(mine)) == sizeof(mine), "send slots");
+  struct pollfd slots = {.fd = child ? q[0] : p[0], .events = POLLIN};
+  CHECK(poll(&slots, 1, 3000) == 1 && read(slots.fd, other, sizeof(other)) == sizeof(other), "receive slots");
+  for (int i = 0; i < 3*N; i++) {
+    for (int j = 0; j < 3*N; j++) CHECK(mine[j] != other[i], "slot reused");
+    if (i >= 2*N) {
+      CHECK(fcntl(other[i], F_GETFD) == (i % 2 ? 0 : FD_CLOEXEC), "alias flags");
+      CHECK(lseek(other[i], 0, SEEK_CUR) == (child ? 2 : 1), "alias offset");
+      continue;
+    }
+    CHECK(fcntl(other[i], F_GETFD) == FD_CLOEXEC, "peer flags");
+    if (i < N) {
+      char c;
+      CHECK(read(other[i], &c, 1) == 1 && c == (child ? 'E' : 0x7f), "peer offset");
+    } else {
+      int value;
+      CHECK((fcntl(other[i], F_GETFL) & O_NONBLOCK) &&
+            recv(other[i], &value, sizeof(value), 0) == sizeof(value) &&
+            value >= 0 && value < 2*N, "peer socket");
+    }
+  }
+  // The connecting socket must be allocatable while accept sleeps.
+  char c;
+  int accepted;
+  if (!child) {
+    CHECK(poll(&slots, 1, 3000) == 1 && read(p[0], &c, 1) == 1, "start");
+    struct timeval timeout = {.tv_sec = 3};
+    CHECK(!setsockopt(server, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), "timeout");
+    CHECK(!fcntl(server, F_SETFL, 0) && write(q[1], "r", 1) == 1, "ready");
+    accepted = accept(server, NULL, NULL);
+    CHECK(accepted >= 0 && write(q[1], &accepted, sizeof(accepted)) == sizeof(accepted), "blocking accept");
+    int rights[3];
+    CHECK(recvmsg(channel[1], &msg, MSG_CMSG_CLOEXEC) == 1 && !(msg.msg_flags & MSG_CTRUNC) &&
+          header->cmsg_len == CMSG_LEN(sizeof(files)), "receive rights");
+    memcpy(rights, CMSG_DATA(header), sizeof(files));
+    CHECK(write(q[1], rights, sizeof(files)) == sizeof(files), "share rights");
+    msg.msg_controllen = CMSG_LEN(sizeof(int));
+    CHECK(recvmsg(channel[1], &msg, 0) == 1 && (msg.msg_flags & MSG_CTRUNC) &&
+          msg.msg_controllen == CMSG_LEN(sizeof(int)) && header->cmsg_len == CMSG_LEN(sizeof(int)),
+          "partial rights");
+    memcpy(&rights[2], CMSG_DATA(header), sizeof(int));
+    CHECK(write(q[1], &rights[2], sizeof(int)) == sizeof(int), "share partial rights");
+    _exit(0);
+  }
+  CHECK(write(p[1], "g", 1) == 1 && poll(&slots, 1, 3000) == 1 && read(q[0], &c, 1) == 1, "ready");
+  usleep(20000);
+  int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  CHECK(client >= 0 && !connect(client, (struct sockaddr*)&addr, len) && write(client, "z", 1) == 1, "client");
+  CHECK(poll(&slots, 1, 3000) == 1 && read(q[0], &accepted, sizeof(accepted)) == sizeof(accepted), "accepted");
+  CHECK(!fcntl(accepted, F_GETFD) && read(accepted, &c, 1) == 1 && c == 'z', "blocking data");
+  int rights[3];
+  CHECK(poll(&slots, 1, 3000) == 1 && read(q[0], rights, sizeof(files)) == sizeof(files), "peer rights");
+  CHECK(fcntl(rights[0], F_GETFD) == FD_CLOEXEC && fcntl(rights[1], F_GETFD) == FD_CLOEXEC,
+        "peer rights flags");
+  CHECK(read(rights[0], &c, 1) == 1 && c == 0x7f && lseek(files[0], 0, SEEK_CUR) == 1, "rights offset");
+  CHECK(write(rights[1], "w", 1) == 1 && read(p[0], &c, 1) == 1 && c == 'w', "rights pipe");
+  CHECK(poll(&slots, 1, 3000) == 1 && read(q[0], &rights[2], sizeof(int)) == sizeof(int), "partial fd");
+  CHECK(!fcntl(rights[2], F_GETFD) && read(rights[2], &c, 1) == 1 && c == 'E', "partial offset");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "slot child %#x", status);
+  for (int i = 0; i < N; i++)
+    CHECK(lseek(mine[i], 0, SEEK_CUR) == 1, "peer read not visible");
+  puts("ok clone_file_slots");
+}
+
+// Each process has its own memory but shares the descriptor table.
+static void clone_files(void) {
+  int p[2], q[2];
+  CHECK(!pipe(p) && !pipe(q), "pipes");
+  int shared = fcntl(p[1], F_DUPFD, 120);
+  CHECK(shared >= 0, "dup");
+  pid_t child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  CHECK(child >= 0, "clone files");
+  if (!child) {
+    CHECK(!close(shared), "child close");
+    CHECK(!fcntl(p[0], F_SETFD, FD_CLOEXEC), "child cloexec");
+    int created[4];
+    CHECK(!pipe2(created, O_CLOEXEC), "shared pipe");
+    created[2] = open("/data/local/tmp/process", O_RDONLY);
+    CHECK(created[2] >= 0, "shared open");
+    created[3] = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+    CHECK(created[3] >= 0, "shared proc open");
+    CHECK(write(q[1], created, sizeof(created)) == sizeof(created), "ready");
+    char c;
+    CHECK(read(p[0], &c, 1) == 1 && c == 'b', "parent write");
+    CHECK(read(created[0], &c, 1) == 1 && c == 'p', "shared pipe data");
+    CHECK(read(created[2], &c, 1) == 1 && c == 'E', "shared ELF offset");
+    CHECK(read(created[3], &c, 1) == 1 && c == 'a', "shared proc offset");
+    CHECK(!close(created[3]), "close shared proc file");
+    CHECK(fcntl(created[2], F_GETFD) == FD_CLOEXEC, "range flags");
+    CHECK(!syscall(436, created[2], created[2], 0), "range close");
+    CHECK(fcntl(shared, F_GETFD) == FD_CLOEXEC, "parent dup3");
+    CHECK(write(shared, "c", 1) == 1, "write duplicate");
+    pid_t nested = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    CHECK(nested >= 0, "nested clone");
+    if (!nested) {
+      CHECK(!close(shared), "grandchild close");
+      _exit(0);
+    }
+    int st;
+    CHECK(waitpid(nested, &st, 0) == nested && st == 0, "nested status");
+    CHECK(fcntl(shared, F_GETFD) == -1 && errno == EBADF, "grandchild close invisible");
+    pid_t copy = fork();
+    CHECK(copy >= 0, "private fork");
+    if (!copy) _exit(close(q[0]) != 0);
+    CHECK(waitpid(copy, &st, 0) == copy && st == 0, "private fork status");
+    CHECK(!unshare(CLONE_FILES) && !close(q[0]), "detach");
+    _exit(0);
+  }
+  char c;
+  int created[4];
+  struct pollfd ready = {.fd = q[0], .events = POLLIN};
+  CHECK(poll(&ready, 1, 5000) == 1, "child timeout");
+  CHECK(read(q[0], created, sizeof(created)) == sizeof(created), "child ready");
+  CHECK(fcntl(created[0], F_GETFD) == FD_CLOEXEC, "shared pipe flags");
+  CHECK(fcntl(created[3], F_GETFD) == FD_CLOEXEC, "shared proc flags");
+  CHECK(read(created[3], &c, 1) == 1 && c == 'N', "shared proc content");
+  CHECK(write(created[1], "p", 1) == 1, "parent pipe write");
+  CHECK(read(created[2], &c, 1) == 1 && c == 0x7f, "shared ELF");
+  CHECK(!syscall(436, created[2], created[2], 4), "range cloexec");
+  CHECK(fcntl(shared, F_GETFD) == -1 && errno == EBADF, "child close invisible");
+  CHECK(fcntl(p[0], F_GETFD) == FD_CLOEXEC, "child cloexec invisible");
+  CHECK(dup3(q[1], shared, O_CLOEXEC) == shared, "parent dup3");
+  CHECK(write(p[1], "b", 1) == 1, "wake");
+  int st;
+  CHECK(waitpid(child, &st, 0) == child && st == 0, "child status %#x", st);
+  CHECK(fcntl(shared, F_GETFD) == -1 && errno == EBADF, "nested close invisible");
+  CHECK(fcntl(created[2], F_GETFD) == -1 && errno == EBADF, "range close invisible");
+  CHECK(read(q[0], &c, 1) == 1 && c == 'c', "unshare isolation");
+  for (int exec_child = 0; exec_child <= 2; exec_child++) {
+    child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+    CHECK(child >= 0, "clone detach");
+    if (!child) {
+      if (!exec_child) _exit(syscall(436, q[0], q[0], 2) != 0 || fcntl(q[0], F_GETFD) >= 0);
+      if (exec_child == 2) {
+        // A live POSIX timer forces a host exec instead of an in-place reset.
+        struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+        timer_t timer;
+        CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec timer");
+      }
+      char plain[16], cloexec[16];
+      snprintf(plain, sizeof(plain), "%d", q[0]);
+      snprintf(cloexec, sizeof(cloexec), "%d", p[0]);
+      execl(self_path, "files-exec", plain, cloexec, NULL);
+      _exit(1);
+    }
+    CHECK(waitpid(child, &st, 0) == child && st == 0, "detach status %#x", st);
+    CHECK(fcntl(p[0], F_GETFD) == FD_CLOEXEC && !fcntl(q[0], F_GETFD), "parent detached");
+  }
+  child = syscall(__NR_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  CHECK(child >= 0, "clone typed files");
+  // Race allocations in both processes, with no ordering between creators.
+  int mine[16], other[16];
+  uint64_t value;
+  for (int i = 0; i < 16; i++) {
+    mine[i] = eventfd((child ? 100 : 200) + i, EFD_NONBLOCK);
+    CHECK(mine[i] >= 0, "concurrent allocation %d", i);
+  }
+  CHECK(write(child ? p[1] : q[1], mine, sizeof(mine)) == sizeof(mine), "exchange slots");
+  struct pollfd slots = {.fd = child ? q[0] : p[0], .events = POLLIN};
+  CHECK(poll(&slots, 1, 5000) == 1 && read(slots.fd, other, sizeof(other)) == sizeof(other), "receive slots");
+  for (int i = 0; i < 16; i++) {
+    CHECK(other[i] != mine[i], "duplicate slot");
+    CHECK(!eventfd_read(other[i], &value) && value == (child ? 200U : 100U) + i, "peer counter");
+    CHECK(!close(other[i]), "close peer slot");
+  }
+  int typed[4], reply[4];
+  if (!child) {
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, typed), "socketpair");
+    typed[2] = eventfd(2, EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC);
+    typed[3] = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    CHECK(typed[2] >= 0 && typed[3] >= 0, "event descriptors");
+    CHECK(write(q[1], typed, sizeof(typed)) == sizeof(typed), "typed ready");
+    ready.fd = p[0];
+    CHECK(poll(&ready, 1, 5000) == 1 && read(p[0], reply, sizeof(reply)) == sizeof(reply), "reply");
+    CHECK(recv(typed[1], &c, 1, 0) == 1 && c == 's', "paired data");
+    CHECK(!eventfd_read(typed[2], &value) && value == 1, "remaining semaphore");
+    CHECK(eventfd_read(typed[2], &value) < 0 && errno == EAGAIN, "empty semaphore");
+    CHECK(!eventfd_write(reply[0], 7), "increment parent counter");
+    CHECK(write(reply[2], "m", 1) == 1, "write shared memfd");
+    int type;
+    socklen_t size = sizeof(type);
+    CHECK(!getsockopt(reply[1], SOL_SOCKET, SO_TYPE, &type, &size) && type == SOCK_DGRAM, "parent socket");
+    int accepted = accept4(reply[3], NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    CHECK(accepted >= 0 && write(q[1], &accepted, sizeof(accepted)) == sizeof(accepted), "shared accept");
+    struct itimerspec spec = {.it_value.tv_nsec = 20000000};
+    CHECK(!timerfd_settime(typed[3], 0, &spec, NULL), "arm shared timer");
+    _exit(0);
+  }
+  CHECK(poll(&ready, 1, 5000) == 1 && read(q[0], typed, sizeof(typed)) == sizeof(typed), "typed ready");
+  CHECK(fcntl(typed[0], F_GETFD) == FD_CLOEXEC, "socket flags");
+  CHECK(send(typed[0], "s", 1, 0) == 1, "paired write");
+  CHECK(!eventfd_read(typed[2], &value) && value == 1, "shared semaphore");
+  reply[0] = eventfd(5, EFD_NONBLOCK);
+  reply[1] = socket(AF_UNIX, SOCK_DGRAM, 0);
+  reply[2] = memfd_create("shared-slot", MFD_CLOEXEC);
+  CHECK(reply[0] >= 0 && reply[1] >= 0 && reply[2] >= 0, "reply descriptors");
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "clone-files-%d", getpid());
+  socklen_t len = sizeof(addr.sun_family) + 1 + n;
+  reply[3] = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(reply[3] >= 0 && !bind(reply[3], (struct sockaddr*)&addr, len) && !listen(reply[3], 1), "listen");
+  int client = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(client >= 0 && !connect(client, (struct sockaddr*)&addr, len), "connect");
+  CHECK(send(client, "a", 1, 0) == 1, "client send");
+  CHECK(write(p[1], reply, sizeof(reply)) == sizeof(reply), "typed reply");
+  CHECK(waitpid(child, &st, 0) == child && st == 0, "typed child status %#x", st);
+  int accepted;
+  CHECK(read(q[0], &accepted, sizeof(accepted)) == sizeof(accepted), "accepted number");
+  CHECK(fcntl(accepted, F_GETFD) == FD_CLOEXEC && recv(accepted, &c, 1, 0) == 1 && c == 'a', "accepted data");
+  CHECK(!eventfd_read(reply[0], &value) && value == 12, "shared sum");
+  CHECK(pread(reply[2], &c, 1, 0) == 1 && c == 'm', "read shared memfd");
+  ready.fd = typed[3];
+  CHECK(poll(&ready, 1, 3000) == 1 && read(typed[3], &value, 8) == 8 && value == 1, "shared timer");
+  puts("ok clone_files");
+}
+
+// clone3 gives the pidfd and parent TID separate output words. Read the
+// child's TLS before returning to bionic with its original thread pointer.
+static void clone_process_options(void) {
+  int fd = -1, parent_tid = -1, child_tid = -1;
+  uintptr_t original, observed;
+  uint64_t tls[16] = {0};
+  __asm__ volatile("mrs %0, tpidr_el0" : "=r"(original));
+  uint64_t args[8] = {
+      CLONE_PIDFD | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_SETTLS,
+      (uintptr_t)&fd, (uintptr_t)&child_tid, (uintptr_t)&parent_tid, SIGCHLD, 0, 0,
+      (uintptr_t)tls};
+  pid_t child = syscall(SYS_clone3, args, sizeof(args));
+  __asm__ volatile("mrs %0, tpidr_el0\nmsr tpidr_el0, %1" : "=&r"(observed) : "r"(original) : "memory");
+  CHECK(child >= 0, "clone3");
+  if (!child) {
+    CHECK(observed == (uintptr_t)tls, "child TLS");
+    CHECK(child_tid == syscall(SYS_gettid) && parent_tid == -1 && fd == -1, "child outputs");
+    _exit(0);
+  }
+  CHECK(observed == original && child_tid == -1 && parent_tid == child, "parent outputs");
+  CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC, "pidfd");
+  siginfo_t info = {0};
+  CHECK(waitid(P_PIDFD, fd, &info, WEXITED) == 0 && info.si_pid == child &&
+        info.si_code == CLD_EXITED && info.si_status == 0, "pidfd wait");
+  close(fd);
+  puts("ok clone_process_options");
+}
+
 static long namespace_root_mount_id(void) {
   FILE* f = fopen("/proc/self/mountinfo", "r");
   CHECK(f != NULL, "open actual mountinfo");
@@ -371,12 +1085,835 @@ static void clone_new_mount_namespace(void) {
   printf("ok clone_new_mount_namespace\n");
 }
 
+// A snapshot opened after fork must not reuse the other process's backing file.
+static void fork_proc_pool(void) {
+  int fd = open("/proc/self/comm", O_RDONLY);
+  CHECK(fd >= 0 && close(fd) == 0, "warm proc pool");
+  int ready[2];
+  CHECK(pipe(ready) == 0, "pipe");
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  char buf[32] = {0};
+  if (pid == 0) {
+    close(ready[1]);
+    CHECK(read(ready[0], buf, 1) == 1, "parent ready");
+    int other = open("/proc/self/status", O_RDONLY);
+    CHECK(other >= 0 && read(other, buf, sizeof(buf)) > 0, "child status");
+    _exit(0);
+  }
+  close(ready[0]);
+  fd = open("/proc/self/comm", O_RDONLY);
+  CHECK(fd >= 0 && write(ready[1], "x", 1) == 1, "parent comm");
+  int st;
+  CHECK(waitpid(pid, &st, 0) == pid && st == 0, "wait child");
+  CHECK(read(fd, buf, sizeof(buf)) == 8 && !memcmp(buf, "process\n", 8), "proc snapshot changed");
+  close(ready[1]);
+  close(fd);
+  printf("ok fork_proc_pool\n");
+}
+
+// Exercise guest thread registration against /proc task readers in a
+// Darwin child. A contended dispatch semaphore can trap there.
+static void* task_reader(void* start) {
+  pthread_barrier_wait(start);
+  for (int i = 0; i < 48; ++i) {
+    DIR* tasks = opendir("/proc/self/task");
+    if (!tasks) return start;
+    int seen = 0;
+    while (readdir(tasks)) ++seen;
+    if (closedir(tasks) || !seen) return start;
+  }
+  return NULL;
+}
+
+static void* short_peer(void* arg) { return arg; }
+
+static void fork_contention(void) {
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  if (!pid) {
+    pthread_barrier_t start;
+    CHECK(!pthread_barrier_init(&start, NULL, 5), "barrier");
+    pthread_t readers[4];
+    for (int i = 0; i < 4; ++i)
+      CHECK(!pthread_create(&readers[i], NULL, task_reader, &start), "reader");
+    pthread_barrier_wait(&start);
+    for (int i = 0; i < 32; ++i) {
+      pthread_t peer;
+      CHECK(!pthread_create(&peer, NULL, short_peer, NULL), "thread creation");
+      CHECK(!pthread_join(peer, NULL), "thread exit");
+    }
+    for (int i = 0; i < 4; ++i) {
+      void* result;
+      CHECK(!pthread_join(readers[i], &result) && !result, "reader join");
+    }
+    pthread_barrier_destroy(&start);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && status == 0, "child status %#x", status);
+  puts("ok fork_contention");
+}
+
+static int reader_started;
+
+static void* wait_for_join(void* arg) {
+  __atomic_store_n(&reader_started, 1, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&reader_started, __ATOMIC_ACQUIRE) == 1) {}
+  while (__atomic_load_n(&reader_started, __ATOMIC_ACQUIRE) == 2) sched_yield();
+  char byte;
+  return read(*(int*)arg, &byte, 1) == 1 ? NULL : arg;
+}
+
+// Group death must stop both a guest loop and a peer crossing the syscall
+// trampoline. The surviving parent must be able to fork again.
+static void fork_group_exit(void) {
+  for (int term = 0; term < 2; term++) {
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (!pid) {
+      pthread_t peer;
+      CHECK(!pthread_create(&peer, NULL, wait_for_join, NULL), "peer");
+      while (!__atomic_load_n(&reader_started, __ATOMIC_ACQUIRE)) sched_yield();
+      if (!term) _exit(37);
+      __atomic_store_n(&reader_started, 2, __ATOMIC_RELEASE);
+      CHECK(!kill(getpid(), SIGTERM), "SIGTERM");
+      for (;;) pause();
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid, "wait child");
+    if (term)
+      CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM, "signal status %#x", status);
+    else
+      CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 37, "exit status %#x", status);
+  }
+  puts("ok fork_group_exit");
+}
+
+static int peer_word, peer_ready;
+
+static void change_mapping(void) {
+  size_t size = getpagesize();
+  char* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(p != MAP_FAILED, "mmap");
+  *p = 'a';
+  CHECK(!mprotect(p, size, PROT_READ) && *p == 'a', "mprotect");
+  CHECK(!madvise(p, size, MADV_DONTNEED), "madvise");
+  CHECK(!munmap(p, size), "munmap");
+
+  int fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+  CHECK(fd >= 0, "open executable");
+  p = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  CHECK(!close(fd) && p != MAP_FAILED && *p == 0x7f, "file mapping");
+  CHECK(!munmap(p, size), "unmap file");
+}
+
+static void* mapping_peer(void* unused) {
+  CHECK(!setpriority(PRIO_PROCESS, 0, 19), "background mapper");
+  change_mapping();
+  __atomic_add_fetch(&peer_ready, 1, __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&peer_word, __ATOMIC_ACQUIRE)) change_mapping();
+  return NULL;
+}
+
+static void fork_during_mapping(void) {
+  pthread_t peers[4];
+  for (int i = 0; i < 4; i++)
+    CHECK(!pthread_create(&peers[i], NULL, mapping_peer, NULL), "mapping thread");
+  while (__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE) != 4) sched_yield();
+  private_table_clone();
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  if (!pid) {
+    change_mapping();
+    _exit(0);
+  }
+  __atomic_store_n(&peer_word, 1, __ATOMIC_RELEASE);
+  for (int i = 0; i < 4; i++) CHECK(!pthread_join(peers[i], NULL), "mapping join");
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && !status, "mapping child");
+  puts("ok fork_during_mapping");
+}
+
+static void* fork_waiter(void* unused) {
+  CHECK(!setpriority(PRIO_PROCESS, 0, 19), "background waiter");
+  struct timespec limit = {.tv_sec = 10};
+  __atomic_add_fetch(&peer_ready, 1, __ATOMIC_RELEASE);
+  while (!__atomic_load_n(&peer_word, __ATOMIC_ACQUIRE)) {
+    int rc = syscall(__NR_futex, &peer_word, FUTEX_WAIT_PRIVATE, 0, &limit, NULL, 0);
+    if (rc && errno != EAGAIN && errno != EINTR) return &peer_word;
+  }
+  return getpriority(PRIO_PROCESS, 0) == 19 ? NULL : &peer_word;
+}
+
+static void* poll_readable(void* arg) {
+  struct pollfd p = {.fd = *(int*)arg, .events = POLLIN};
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  int rc = poll(&p, 1, 3000);
+  return rc == 1 && p.revents == POLLIN ? NULL : arg;
+}
+
+static void* select_readable(void* arg) {
+  int fd = *(int*)arg;
+  CHECK(fd < FD_SETSIZE, "select fd");
+  fd_set set;
+  FD_ZERO(&set);
+  FD_SET(fd, &set);
+  struct timeval timeout = {.tv_sec = 3};
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  int rc = select(fd + 1, &set, NULL, NULL, &timeout);
+  return rc == 1 && FD_ISSET(fd, &set) ? NULL : arg;
+}
+
+// The child releases the vanished poller's pin, keeping both guest
+// endpoints and the parent's poll intact.
+static void* socket_read(void* arg) {
+  char byte;
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  return read(*(int*)arg, &byte, 1) == 1 && byte == 'r' ? NULL : arg;
+}
+
+static void fork_poll_pair(int sv[2], void* (*waiter)(void*)) {
+  __atomic_store_n(&peer_ready, 0, __ATOMIC_RELEASE);
+  pthread_t peer;
+  CHECK(!pthread_create(&peer, NULL, waiter, &sv[0]), "poll thread");
+  while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+  usleep(20000);
+  pid_t child = fork();
+  CHECK(child >= 0, "fork poll");
+  if (!child) {
+    close(sv[0]);
+    if (waiter == socket_read) _exit(write(sv[1], "rs", 2) == 2 ? 0 : 1);
+    _exit(write(sv[1], "s", 1) == 1 ? 0 : 1);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && status == 0, "child status %#x", status);
+  void* result;
+  CHECK(!pthread_join(peer, &result) && !result, "parent poll");
+  char c;
+  CHECK(read(sv[0], &c, 1) == 1 && c == 's', "parent read");
+  close(sv[0]);
+  close(sv[1]);
+}
+
+static void fork_socket_poll(void) {
+  int sv[2];
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv), "socketpair");
+  fork_poll_pair(sv, poll_readable);
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv), "socketpair read");
+  fork_poll_pair(sv, socket_read);
+  puts("ok fork_socket_poll");
+}
+
+static volatile sig_atomic_t masked_handler;
+static void poll_signal(int sig) {
+  sigset_t set;
+  int saved = errno;
+  if (!sigprocmask(SIG_SETMASK, NULL, &set) && sigismember(&set, SIGUSR2))
+    masked_handler = sig;
+  errno = saved;
+}
+
+static void* masked_wait(void* arg) {
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGUSR1);
+  CHECK(!pthread_sigmask(SIG_SETMASK, &mask, NULL), "block before wait");
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGUSR2);
+  struct timespec timeout = {.tv_sec = 3};
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  int rc = *(int*)arg ? pselect(0, NULL, NULL, NULL, &timeout, &mask)
+                      : ppoll(NULL, 0, &timeout, &mask);
+  CHECK(rc == -1 && errno == EINTR && masked_handler == SIGUSR1, "masked interrupt");
+  CHECK(!pthread_sigmask(SIG_SETMASK, NULL, &mask) && sigismember(&mask, SIGUSR1) &&
+            !sigismember(&mask, SIGUSR2), "mask restored");
+  return NULL;
+}
+
+static void fork_masked_poll(void) {
+  struct sigaction action = {.sa_handler = poll_signal};
+  CHECK(!sigaction(SIGUSR1, &action, NULL), "poll signal");
+  for (int select_wait = 0; select_wait < 2; select_wait++) {
+    masked_handler = 0;
+    __atomic_store_n(&peer_ready, 0, __ATOMIC_RELEASE);
+    pthread_t peer;
+    CHECK(!pthread_create(&peer, NULL, masked_wait, &select_wait), "masked waiter");
+    while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+    usleep(20000);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork masked");
+    if (!child) _exit(0);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status, "masked child");
+    CHECK(!pthread_kill(peer, SIGUSR1), "signal waiter");
+    CHECK(!pthread_join(peer, NULL), "masked join");
+  }
+  puts("ok fork_masked_poll");
+}
+
+static void fork_queue_poll(void) {
+  int pipefd[2];
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  CHECK(ep >= 0 && !pipe(pipefd), "queue setup");
+  struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.fd = pipefd[0]};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, pipefd[0], &event), "queue interest");
+  pthread_t peer;
+  CHECK(!pthread_create(&peer, NULL, poll_readable, &ep), "queue poller");
+  while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+  usleep(20000);
+  private_table_clone();
+  pid_t child = fork();
+  CHECK(child >= 0, "fork queue");
+  if (!child) {
+    CHECK(!close(ep) && write(pipefd[1], "q", 1) == 1, "wake queue");
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "queue child");
+  void* result;
+  CHECK(!pthread_join(peer, &result) && !result, "queue poll");
+  CHECK(epoll_wait(ep, &event, 1, 0) == 1 && event.data.fd == pipefd[0] &&
+            event.events == EPOLLIN, "parent edge");
+  CHECK(!epoll_wait(ep, &event, 1, 0), "edge consumed once");
+  close(ep);
+  close(pipefd[0]);
+  close(pipefd[1]);
+  puts("ok fork_queue_poll");
+}
+
+static void* reap_target(void* arg) {
+  pid_t pid = *(pid_t*)arg;
+  int status;
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 42,
+        "waitpid after fork");
+  return NULL;
+}
+
+static void* peek_target(void* arg) {
+  pid_t pid = *(pid_t*)arg;
+  siginfo_t info = {0};
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  CHECK(!waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && info.si_pid == pid &&
+            info.si_code == CLD_EXITED && info.si_status == 42, "waitid after fork");
+  return NULL;
+}
+
+// Only the second child can release the first, so the wait spans fork.
+static void fork_child_wait(void) {
+  for (int peek = 0; peek < 2; ++peek) {
+    int go[2];
+    CHECK(!pipe(go), "wait barrier");
+    pid_t target = fork();
+    CHECK(target >= 0, "fork wait target");
+    if (!target) {
+      char c;
+      close(go[1]);
+      _exit(read(go[0], &c, 1) == 1 ? 42 : 1);
+    }
+    close(go[0]);
+    pthread_t peer;
+    __atomic_store_n(&peer_ready, 0, __ATOMIC_RELEASE);
+    CHECK(!pthread_create(&peer, NULL, peek ? peek_target : reap_target, &target),
+          "child waiter");
+    while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+    usleep(20000);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork while waiting");
+    if (!child) _exit(write(go[1], "w", 1) == 1 ? 0 : 1);
+    close(go[1]);
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status, "wait writer");
+    CHECK(!pthread_join(peer, NULL), "join child waiter");
+    if (peek) {
+      CHECK(waitpid(target, &status, 0) == target && WIFEXITED(status) &&
+                WEXITSTATUS(status) == 42, "reap after peek");
+    }
+    CHECK(waitpid(target, &status, WNOHANG) == -1 && errno == ECHILD, "already reaped");
+  }
+  puts("ok fork_child_wait");
+}
+
+// A peer waits for exit while the new child inherits both the pidfd and
+// an epoll interest that must wake only after the parent reaps the target.
+static void fork_pidfd_poll(void) {
+  int go[2];
+  CHECK(!pipe(go), "pidfd barrier");
+  pid_t target = fork();
+  CHECK(target >= 0, "fork target");
+  if (!target) {
+    char c;
+    close(go[1]);
+    _exit(read(go[0], &c, 1) == 1 ? 0 : 1);
+  }
+  close(go[0]);
+  int fd = pidfd_open(target, 0), ep = epoll_create1(0);
+  struct epoll_event ev = {.events = 0, .data.fd = fd};
+  CHECK(fd >= 0 && ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev), "watch reap");
+  pthread_t peer;
+  CHECK(!pthread_create(&peer, NULL, poll_readable, &fd), "pidfd poller");
+  while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+  usleep(20000);
+  pid_t child = fork();
+  CHECK(child >= 0, "fork observer");
+  if (!child) {
+    struct pollfd p = {.fd = fd};
+    CHECK(!poll(&p, 1, 0) && !epoll_wait(ep, &ev, 1, 0), "early reap");
+    CHECK(write(go[1], "x", 1) == 1, "release target");
+    CHECK(poll(&p, 1, 5000) == 1 && p.revents == POLLHUP, "child reap %#x", p.revents);
+    CHECK(epoll_wait(ep, &ev, 1, 5000) == 1 && ev.data.fd == fd &&
+          ev.events == EPOLLHUP, "child epoll reap %#x", ev.events);
+    _exit(0);
+  }
+  close(go[1]);
+  void* result;
+  CHECK(!pthread_join(peer, &result) && !result, "pidfd exit");
+  int status;
+  CHECK(waitpid(target, &status, 0) == target && !status, "reap target");
+  CHECK(waitpid(child, &status, 0) == child && !status, "reap observer");
+  close(fd);
+  close(ep);
+  puts("ok fork_pidfd_poll");
+}
+
+static void fork_pipe_poll(void) {
+  int fds[2];
+  CHECK(!pipe(fds), "pipe");
+  fork_poll_pair(fds, poll_readable);
+  CHECK(!pipe(fds), "pipe");
+  fork_poll_pair(fds, select_readable);
+  puts("ok fork_pipe_poll");
+}
+
+static void* read_watch(void* arg) {
+  int* fds = arg;
+  struct inotify_event event;
+  __atomic_store_n(&peer_ready, 1, __ATOMIC_RELEASE);
+  ssize_t n = read(fds[0], &event, sizeof(event));
+  return n == sizeof(event) && event.wd == fds[1] && event.mask == IN_MODIFY ? NULL : arg;
+}
+
+static void fork_watch(void* (*waiter)(void*)) {
+  __atomic_store_n(&peer_ready, 0, __ATOMIC_RELEASE);
+  const char* path = "/data/local/tmp/fork-watch";
+  int file = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  int fds[2] = {inotify_init1(IN_CLOEXEC)};
+  CHECK(file >= 0 && fds[0] >= 0, "setup");
+  fds[1] = inotify_add_watch(fds[0], path, IN_MODIFY);
+  CHECK(fds[1] > 0, "watch");
+  pthread_t peer;
+  CHECK(!pthread_create(&peer, NULL, waiter, fds), "reader");
+  while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+  usleep(20000);
+  // Exercise the private-table crash helper and an ordinary fork
+  // without letting either one consume the parent's notification.
+  private_table_clone();
+  pid_t child = fork();
+  CHECK(child >= 0, "fork watch");
+  if (!child) {
+    CHECK(fcntl(fds[0], F_GETFD) == FD_CLOEXEC, "watch flags");
+    CHECK(inotify_add_watch(fds[0], path, IN_MODIFY) == fds[1], "child watch");
+    CHECK(!close(fds[0]) && write(file, "x", 1) == 1, "notify parent");
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "watch child");
+  void* result;
+  CHECK(!pthread_join(peer, &result) && !result, "parent event");
+  if (waiter == select_readable) CHECK(!read_watch(fds), "selected event");
+  CHECK(!inotify_rm_watch(fds[0], fds[1]), "parent watch");
+  close(file);
+  close(fds[0]);
+  unlink(path);
+}
+
+static void fork_inotify_read(void) {
+  fork_watch(read_watch);
+  puts("ok fork_inotify_read");
+}
+
+static void fork_inotify_select(void) {
+  fork_watch(select_readable);
+  puts("ok fork_inotify_select");
+}
+
+static void* shared_futex_reader(void* arg) {
+  struct timespec timeout = {.tv_sec = 5};
+  __atomic_add_fetch(&peer_ready, 1, __ATOMIC_RELEASE);
+  int rc = syscall(__NR_futex, arg, FUTEX_WAIT, 0, &timeout, NULL, 0);
+  return !rc && __atomic_load_n((int*)arg, __ATOMIC_ACQUIRE) == 1 ? NULL : arg;
+}
+
+static void* counter_reader(void* arg) {
+  uint64_t value;
+  __atomic_add_fetch(&peer_ready, 1, __ATOMIC_RELEASE);
+  return read(*(int*)arg, &value, 8) == 8 && value == 1 ? NULL : arg;
+}
+
+static void* accept_peer(void* arg) {
+  __atomic_add_fetch(&peer_ready, 1, __ATOMIC_RELEASE);
+  int fd = accept4(*(int*)arg, NULL, NULL, SOCK_CLOEXEC);
+  if (fd < 0) return arg;
+  char c;
+  int ok = fcntl(fd, F_GETFD) == FD_CLOEXEC && read(fd, &c, 1) == 1 && c == 'a';
+  close(fd);
+  return ok ? NULL : arg;
+}
+
+static void fork_service_waits(void) {
+  int* word = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+  CHECK(word != MAP_FAILED, "shared word");
+  __atomic_store_n(word, 0, __ATOMIC_RELEASE);
+  int timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+  int event = eventfd(0, EFD_CLOEXEC);
+  struct sockaddr_un addr = {.sun_family = AF_UNIX};
+  int n = snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "fork-waits-%d", getpid());
+  socklen_t len = sizeof(addr.sun_family) + 1 + n;
+  int server = socket(AF_UNIX, SOCK_STREAM, 0);
+  CHECK(timer >= 0 && event >= 0 && server >= 0, "setup");
+  CHECK(!bind(server, (struct sockaddr*)&addr, len) && !listen(server, 1), "listen");
+  pthread_t workers[4];
+  CHECK(!pthread_create(workers, NULL, shared_futex_reader, word), "shared futex");
+  CHECK(!pthread_create(workers + 1, NULL, counter_reader, &timer), "timer");
+  CHECK(!pthread_create(workers + 2, NULL, counter_reader, &event), "event");
+  CHECK(!pthread_create(workers + 3, NULL, accept_peer, &server), "accept");
+  while (__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE) != 4) sched_yield();
+  usleep(20000);
+  private_table_clone();
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  if (!child) {
+    struct itimerspec soon = {.it_value = {.tv_nsec = 10000000}};
+    CHECK(!timerfd_settime(timer, 0, &soon, NULL), "arm");
+    uint64_t value = 1;
+    CHECK(write(event, &value, 8) == 8, "wake event");
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(client >= 0 && !connect(client, (struct sockaddr*)&addr, len), "connect");
+    CHECK(write(client, "a", 1) == 1, "send");
+    __atomic_store_n(word, 1, __ATOMIC_RELEASE);
+    CHECK(syscall(__NR_futex, word, FUTEX_WAKE, 1, NULL, NULL, 0) >= 0, "wake futex");
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "service child %#x", status);
+  for (int i = 0; i < 4; i++) {
+    void* result;
+    CHECK(!pthread_join(workers[i], &result) && !result, "waiter %d", i);
+  }
+  close(server);
+  close(timer);
+  close(event);
+  munmap(word, 4096);
+  puts("ok fork_service_waits");
+}
+
+// A process can advance the deadline and exit before the timer fires.
+// The parent's existing poll must wake, and only one alias may consume it.
+static void fork_timer(void) {
+  int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+  CHECK(fd >= 0, "create timer");
+  struct itimerspec long_wait = {.it_value = {.tv_sec = 60}};
+  CHECK(!timerfd_settime(fd, 0, &long_wait, NULL), "arm");
+  pthread_t peer;
+  CHECK(!pthread_create(&peer, NULL, poll_readable, &fd), "poll thread");
+  while (!__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE)) sched_yield();
+  usleep(20000);
+  pid_t child = fork();
+  CHECK(child >= 0, "fork poll");
+  if (!child) {
+    struct itimerspec soon = {.it_value = {.tv_nsec = 150000000}};
+    CHECK(!timerfd_settime(fd, 0, &soon, NULL), "child rearm");
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && status == 0, "child status %#x", status);
+  void* result;
+  CHECK(!pthread_join(peer, &result) && !result, "parent poll");
+  child = fork();
+  CHECK(child >= 0, "fork consume");
+  uint64_t ticks;
+  if (!child) {
+    CHECK(read(fd, &ticks, 8) == 8 && ticks == 1, "child read");
+    _exit(0);
+  }
+  CHECK(waitpid(child, &status, 0) == child && status == 0, "consume status %#x", status);
+  CHECK(read(fd, &ticks, 8) == -1 && errno == EAGAIN, "duplicate expiry");
+  struct itimerspec value;
+  CHECK(!timerfd_gettime(fd, &value) && !value.it_value.tv_sec && !value.it_value.tv_nsec,
+        "parent sees disarm");
+  close(fd);
+  puts("ok fork_timer");
+}
+
+// A blocked periodic signal and its overruns belong to the parent.
+// Reuse the signal in the child to check the replacement timer queue.
+static void fork_posix_timer(void) {
+  int sig = SIGRTMIN + 1;
+  sigset_t set, pending;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  CHECK(!sigprocmask(SIG_BLOCK, &set, NULL), "block timer");
+  struct sigevent ev = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = sig,
+                        .sigev_value.sival_int = 71};
+  timer_t timer;
+  CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "create");
+  struct itimerspec period = {.it_interval = {.tv_nsec = 5000000}, .it_value = {.tv_nsec = 1}};
+  CHECK(!timer_settime(timer, 0, &period, NULL), "arm");
+  struct timespec limit = {.tv_sec = 2};
+  siginfo_t info;
+  for (int i = 0; i < 4; ++i) {
+    usleep(30000);
+    CHECK(!sigpending(&pending) && sigismember(&pending, sig), "missing pending signal");
+    pid_t child = fork();
+    CHECK(child >= 0, "fork");
+    if (!child) {
+      CHECK(!sigpending(&pending) && !sigismember(&pending, sig), "inherited pending signal");
+      struct itimerspec value;
+      CHECK(timer_gettime(timer, &value) == -1 && errno == EINVAL, "inherited timer");
+      ev.sigev_value.sival_int = 72;
+      CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "child create");
+      struct itimerspec once = {.it_value = {.tv_nsec = 1000000}};
+      CHECK(!timer_settime(timer, 0, &once, NULL), "child arm");
+      CHECK(sigtimedwait(&set, &info, &limit) == sig && info.si_code == SI_TIMER &&
+            info.si_value.sival_int == 72, "child timer signal");
+      CHECK(!timer_delete(timer), "child delete");
+      _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0, "child status %#x", status);
+    CHECK(sigtimedwait(&set, &info, &limit) == sig && info.si_code == SI_TIMER &&
+          info.si_value.sival_int == 71, "parent timer signal");
+    CHECK(timer_getoverrun(timer) > 0, "lost overruns");
+  }
+  CHECK(!timer_delete(timer), "delete");
+  puts("ok fork_posix_timer");
+}
+
+static void wake_sleeper(int sig) { (void)sig; }
+
+static void* sleeping_peer(void* arg) {
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGUSR1);
+  if (pthread_sigmask(SIG_UNBLOCK, &mask, NULL)) return &peer_word;
+  sigemptyset(&mask);
+  __atomic_add_fetch(&peer_ready, 1, __ATOMIC_RELEASE);
+  if (arg) return sigsuspend(&mask) == -1 && errno == EINTR ? NULL : &peer_word;
+  struct timespec req = {.tv_sec = 10}, rem = {};
+  return nanosleep(&req, &rem) == -1 && errno == EINTR && rem.tv_sec > 0 ? NULL : &peer_word;
+}
+
+static void fork_waiters(void) {
+  struct sigaction action = {.sa_handler = wake_sleeper};
+  CHECK(!sigaction(SIGUSR1, &action, NULL), "sleep handler");
+  pthread_t sleepers[2];
+  CHECK(!pthread_create(&sleepers[0], NULL, sleeping_peer, NULL), "nanosleep");
+  CHECK(!pthread_create(&sleepers[1], NULL, sleeping_peer, &peer_word), "sigsuspend");
+  pthread_t peers[5];
+  for (int i = 0; i < 5; ++i)
+    CHECK(!pthread_create(&peers[i], NULL, fork_waiter, NULL), "create waiter");
+  while (__atomic_load_n(&peer_ready, __ATOMIC_ACQUIRE) < 7) sched_yield();
+  private_table_clone();
+  for (int i = 0; i < 8; ++i) {
+    usleep(5000);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork with peers");
+    if (!pid) {
+      CHECK(syscall(__NR_futex, &peer_word, FUTEX_WAKE_PRIVATE, 5, NULL, NULL, 0) == 0,
+            "child inherited waiters");
+      pthread_t fresh;
+      CHECK(!pthread_create(&fresh, NULL, short_peer, NULL), "new child thread");
+      CHECK(!pthread_join(fresh, NULL), "join child thread");
+      _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "child status %#x", status);
+  }
+  // A disarmed timer still has a process-local ID.
+  timer_t timer;
+  struct sigevent ev = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGRTMIN + 1};
+  CHECK(timer_create(CLOCK_MONOTONIC, &ev, &timer) == 0, "timer_create");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork with timer");
+  if (!child) {
+    struct itimerspec value;
+    CHECK(timer_gettime(timer, &value) == -1 && errno == EINVAL, "inherited timer");
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && status == 0, "timer fork status");
+  CHECK(!timer_delete(timer), "timer_delete");
+  __atomic_store_n(&peer_word, 1, __ATOMIC_RELEASE);
+  CHECK(syscall(__NR_futex, &peer_word, FUTEX_WAKE_PRIVATE, 5, NULL, NULL, 0) == 5,
+        "parent lost waiters");
+  for (int i = 0; i < 5; ++i) {
+    void* result;
+    CHECK(!pthread_join(peers[i], &result) && !result, "join waiter");
+  }
+  for (int i = 0; i < 2; i++) {
+    void* result;
+    CHECK(!pthread_kill(sleepers[i], SIGUSR1), "interrupt sleep");
+    CHECK(!pthread_join(sleepers[i], &result) && !result, "sleep interrupted too early");
+  }
+  puts("ok fork_waiters");
+}
+
+// Fork from a nonleader while the leader is waiting for Binder work.
+static void* binder_forker(void* arg) {
+  int fd = *(int*)arg;
+  usleep(20000);
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork from worker");
+  if (!pid) {
+    struct binder_version version = {0};
+    CHECK(ioctl(fd, BINDER_VERSION, &version) == 0, "child binder");
+    CHECK(getpid() == gettid(), "child leader");
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && status == 0, "worker wait %#x", status);
+  CHECK(close(fd) == 0, "flush parent read");
+  return NULL;
+}
+
+// Exercise the namespace clock relay and link watcher across nested forks.
+static void fork_watchers(void) {
+  int route = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  struct sockaddr_nl addr = {.nl_family = AF_NETLINK, .nl_groups = RTMGRP_LINK};
+  CHECK(route >= 0 && !bind(route, (struct sockaddr*)&addr, sizeof(addr)), "link watcher");
+  int timer = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC);
+  struct itimerspec when = {0};
+  CHECK(timer >= 0 && !clock_gettime(CLOCK_REALTIME, &when.it_value), "realtime");
+  when.it_value.tv_sec += 3600;
+  CHECK(!timerfd_settime(timer, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &when, NULL), "arm");
+  for (int i = 0; i < 2; ++i) {
+    usleep(20000);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (!pid) continue;
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && !status, "child status %#x", status);
+    CHECK(!timerfd_gettime(timer, &when) && when.it_value.tv_sec > 0, "timer");
+    if (i == 0) {
+      puts("ok fork_watchers");
+      return;
+    }
+    _exit(0);
+  }
+  _exit(timerfd_gettime(timer, &when) || !when.it_value.tv_sec);
+}
+
+static void fork_binder_pty(void) {
+  int binder = open("/dev/binder", O_RDWR | O_CLOEXEC);
+  int master = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+  CHECK(binder >= 0 && master >= 0, "open %d %d", binder, master);
+  int b = dup(binder), m = dup(master);
+  CHECK(b >= 0 && m >= 0, "dup");
+  unsigned int index;
+  CHECK(ioctl(master, TIOCGPTN, &index) == 0, "pty index");
+  for (int i = 0; i < 2; ++i) {
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (!pid) {
+      char byte;
+      CHECK(read(STDIN_FILENO, &byte, 1) == 1 && byte == 'a' + i, "inherited proxy");
+      CHECK(close(binder) == 0 && close(master) == 0, "close originals");
+      struct binder_version version = {0};
+      CHECK(ioctl(b, BINDER_VERSION, &version) == 0 &&
+            version.protocol_version == BINDER_CURRENT_PROTOCOL_VERSION, "binder");
+      unsigned int child_index;
+      CHECK(ioctl(m, TIOCGPTN, &child_index) == 0 && child_index == index, "pty");
+      _exit(0);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "wait");
+    CHECK(lseek(STDIN_FILENO, 0, SEEK_CUR) == i + 1, "shared proxy offset");
+    struct binder_version version = {0};
+    CHECK(ioctl(binder, BINDER_VERSION, &version) == 0, "parent binder");
+    CHECK(ioctl(master, TIOCGPTN, &index) == 0, "parent pty");
+  }
+  uint32_t reply[128];
+  struct binder_write_read io = {.read_buffer = (uintptr_t)reply, .read_size = sizeof(reply)};
+  pthread_t worker;
+  CHECK(!pthread_create(&worker, NULL, binder_forker, &b), "binder worker");
+  io.read_consumed = 0;
+  CHECK(ioctl(binder, BINDER_WRITE_READ, &io) == 0 && io.read_consumed > 0,
+        "binder read resumes after fork");
+  CHECK(!pthread_join(worker, NULL), "join binder worker");
+  close(m);
+  close(binder);
+  close(master);
+  puts("ok fork_binder_pty");
+}
+
+static void* epoll_peer(void* arg) {
+  struct epoll_event e;
+  int n = epoll_wait(*(int*)arg, &e, 1, 5000);
+  return n == 1 && e.data.u64 == 42 && (e.events & EPOLLIN) ? NULL : arg;
+}
+
+static void* signal_peer(void* arg) {
+  struct timespec timeout = {.tv_sec = 5};
+  return sigtimedwait(arg, NULL, &timeout) == SIGUSR1 ? NULL : arg;
+}
+
+static void fork_join(void) {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  CHECK(!pthread_sigmask(SIG_BLOCK, &set, NULL), "block");
+  int ep = epoll_create1(EPOLL_CLOEXEC);
+  int event = eventfd(0, EFD_CLOEXEC);
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 42};
+  CHECK(ep >= 0 && event >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, event, &e), "epoll setup");
+  pthread_t waiter, receiver;
+  CHECK(!pthread_create(&waiter, NULL, epoll_peer, &ep), "epoll waiter");
+  CHECK(!pthread_create(&receiver, NULL, signal_peer, &set), "signal waiter");
+  int pipefd[2];
+  CHECK(pipe(pipefd) == 0, "pipe");
+  pthread_t peer;
+  CHECK(pthread_create(&peer, NULL, wait_for_join, pipefd) == 0, "peer");
+  while (!__atomic_load_n(&reader_started, __ATOMIC_ACQUIRE)) sched_yield();
+  // Fork across a pure guest loop, a syscall loop, a blocking read
+  // and finally after all three threads have joined.
+  for (int i = 0; i < 4; ++i) {
+    if (i == 1 || i == 2) {
+      __atomic_store_n(&reader_started, i + 1, __ATOMIC_RELEASE);
+      usleep(20000);
+    }
+    if (i == 3) {
+      void* result;
+      uint64_t count = 1;
+      CHECK(write(event, &count, 8) == 8, "event");
+      CHECK(!pthread_kill(receiver, SIGUSR1), "signal");
+      CHECK(!pthread_join(waiter, &result) && !result, "epoll resume");
+      CHECK(!pthread_join(receiver, &result) && !result, "signal resume");
+      CHECK(write(pipefd[1], "x", 1) == 1, "wake");
+      CHECK(pthread_join(peer, &result) == 0 && !result, "join");
+    }
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (!pid) _exit(0);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "wait");
+  }
+  close(pipefd[0]);
+  close(pipefd[1]);
+  close(event);
+  close(ep);
+  puts("ok fork_join");
+}
+
 static void fork_wait(void) {
+  // Leave an idle timer worker, then exercise timed waits on both sides.
+  CHECK(usleep(1000) == 0, "sleep before fork");
   pid_t parent = getpid();
   int p[2];
   CHECK(pipe(p) == 0, "pipe");
   pid_t pid = fork();
   CHECK(pid >= 0, "fork");
+  CHECK(usleep(1000) == 0, "sleep after fork");
   if (pid == 0) {
     close(p[0]);
     pid_t me[3] = {getpid(), getppid(), gettid()};
@@ -446,6 +1983,144 @@ static int run_capture(int use_vfork, const char* path, char* const argv[], char
   int st;
   CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
   return st;
+}
+
+// A successful in-place exec releases the parent before the new image
+// exits. A failed exec must leave it waiting for the child.
+static void vfork_wait(void) {
+  int p[2];
+  CHECK(pipe(p) == 0, "pipe");
+  char fd[24];
+  snprintf(fd, sizeof(fd), "%d", p[0]);
+  for (int exec = 0; exec <= 1; ++exec) {
+    pid_t pid = vfork();
+    CHECK(pid >= 0, "vfork");
+    if (!pid) {
+      char* args[] = {"vfork-reader", fd, NULL};
+      execve("/no-such-vfork-program", args, NULL);
+      struct pollfd f = {p[0], POLLIN, 0};
+      if (poll(&f, 1, 20) != 0) _exit(2);
+      if (!exec) _exit(0);
+      execve(self_path, args, NULL);
+      _exit(3);
+    }
+    CHECK(write(p[1], "x", 1) == 1, "wake child");
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && status == 0, "vfork status %#x", status);
+    char byte;
+    CHECK(read(p[0], &byte, 1) == 1, "drain");
+  }
+  close(p[0]);
+  close(p[1]);
+  puts("ok vfork_wait");
+}
+
+// Rebuild a shared epoll on host exec while the parent is still a member.
+static void exec_edges(void) {
+  int p[2];
+  CHECK(!pipe(p), "exec edge pipe");
+  int ep = epoll_create1(0);
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 73};
+  CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &e), "exec edge add");
+  CHECK(write(p[1], "x", 1) == 1, "exec edge write");
+  pid_t child = fork();
+  CHECK(child >= 0, "exec edge fork");
+  if (!child) {
+    struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+    timer_t timer;
+    CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec edge timer");
+    char number[32];
+    snprintf(number, sizeof(number), "%d", ep);
+    execl(self_path, "edge-restored", number, NULL);
+    _exit(3);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "exec edge child %#x", status);
+  CHECK(!epoll_wait(ep, &e, 1, 0), "duplicate after exec");
+  puts("ok exec_edges");
+}
+
+static void queue_survivors(void) {
+  struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+  timer_t timer;
+  CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec timer");
+  int p[2];
+  CHECK(!pipe(p) && dup2(p[0], 510) == 510 && dup2(p[1], 511) == 511, "exec pipe");
+  close(p[0]);
+  close(p[1]);
+  int ep = epoll_create1(EPOLL_CLOEXEC), ino = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+  pid_t child = fork();
+  CHECK(child >= 0, "queue child");
+  if (!child) _exit(37);
+  int pid = pidfd_open(child, 0);
+  int queues[] = {ep, ino, pid};
+  for (int i = 0; i < 3; i++) {
+    CHECK(dup2(queues[i], 520 + i) == 520 + i && dup2(queues[i], 530 + i) == 530 + i,
+          "survivors %d", i);
+  }
+  CHECK(dup2(ep, 0) == 0, "queue on stdin");
+  struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.u64 = 77};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, 510, &event) && write(511, "a", 1) == 1, "edge");
+  CHECK(epoll_wait(ep, &event, 1, 1000) == 1 && event.data.u64 == 77, "consume edge");
+  event = (struct epoll_event){.events = EPOLLIN | EPOLLET, .data.u64 = 88};
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, 522, &event), "watch pidfd");
+  siginfo_t info = {0};
+  CHECK(!waitid(P_PID, child, &info, WEXITED | WNOWAIT) && info.si_status == 37, "zombie");
+  int file = open("/data/local/tmp/queue-file", O_CREAT | O_TRUNC | O_RDWR, 0600);
+  CHECK(file >= 0 && dup2(file, 512) == 512, "watch file");
+  close(file);
+  CHECK(inotify_add_watch(ino, "/data/local/tmp/queue-file", IN_MODIFY) > 0, "watch");
+  CHECK(write(512, "b", 1) == 1, "modify");
+  struct pollfd ready = {.fd = ino, .events = POLLIN};
+  CHECK(poll(&ready, 1, 1000) == 1, "pending modification");
+  execl(self_path, "queue-restored", NULL);
+  CHECK(0, "exec survivors");
+}
+
+static void queue_restored(void) {
+  for (int i = 0; i < 3; i++) {
+    CHECK(fcntl(520 + i, F_GETFD) == 0 && fcntl(530 + i, F_GETFD) == 0, "open %d", i);
+  }
+  struct epoll_event event;
+  CHECK(epoll_wait(530, &event, 1, 1000) == 1 && event.data.u64 == 88 &&
+            (event.events & EPOLLIN), "pending pidfd edge");
+  CHECK(!epoll_wait(0, &event, 1, 0), "consumed edge replayed");
+  char byte;
+  CHECK(read(510, &byte, 1) == 1 && write(511, "c", 1) == 1, "new edge");
+  CHECK(epoll_wait(530, &event, 1, 1000) == 1 && event.data.u64 == 77, "missing edge");
+  CHECK(!epoll_wait(520, &event, 1, 0), "duplicate edge");
+  struct inotify_event note;
+  CHECK((fcntl(521, F_GETFL) & O_NONBLOCK) && read(521, &note, sizeof(note)) == sizeof(note)
+            && note.mask == IN_MODIFY, "pending note");
+  CHECK(read(531, &note, sizeof(note)) == -1 && errno == EAGAIN, "duplicate note");
+  CHECK(write(512, "d", 1) == 1, "modify after exec");
+  struct pollfd ready = {.fd = 531, .events = POLLIN};
+  CHECK(poll(&ready, 1, 1000) == 1 && read(531, &note, sizeof(note)) == sizeof(note)
+            && note.mask == IN_MODIFY, "new note");
+  siginfo_t info = {0};
+  CHECK(!waitid(P_PIDFD, 532, &info, WEXITED) && info.si_status == 37, "reap via alias");
+  ready = (struct pollfd){.fd = 522};
+  CHECK(poll(&ready, 1, 1000) == 1 && ready.revents == POLLHUP, "pidfd reap");
+  CHECK(epoll_wait(520, &event, 1, 1000) == 1 && event.data.u64 == 88 &&
+            (event.events & EPOLLHUP), "epoll reap");
+  unlink("/data/local/tmp/queue-file");
+  puts("ok queue_survivors");
+}
+
+static void kqueue_host_exec(void) {
+  // A live POSIX timer requires a host exec. Darwin drops every
+  // kqueue even if the runtime clears its descriptor flags.
+  struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+  timer_t timer;
+  CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec timer");
+  int queues[] = {epoll_create1(EPOLL_CLOEXEC), inotify_init1(IN_CLOEXEC), pidfd_open(getpid(), 0)};
+  for (int i = 0; i < 3; i++) {
+    CHECK(queues[i] >= 0 && dup3(queues[i], 512 + i, O_CLOEXEC) == 512 + i, "queue %d", i);
+  }
+  CHECK(execl("/data/local/tmp/missing", "missing", NULL) == -1 && errno == ENOENT, "failed exec");
+  for (int i = 0; i < 3; i++) CHECK(fcntl(512 + i, F_GETFD) == FD_CLOEXEC, "still open");
+  execl(self_path, "queue-exec", NULL);
+  CHECK(0, "exec");
 }
 
 static void exec_image(void) {
@@ -790,6 +2465,50 @@ static int fasync_signals(int sig, int fd) {
   }
 }
 
+// Set both ownership and O_ASYNC after fork, through a number that no
+// longer exists in the recipient. No F_GETFL or read primes its watcher.
+static void inotify_late_async(void) {
+  int sig = SIGRTMIN + 2;
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  CHECK(!sigprocmask(SIG_BLOCK, &set, NULL), "block");
+  const char* dir = "/data/local/tmp/inotify-late";
+  const char* path = "/data/local/tmp/inotify-late/event";
+  unlink(path);
+  mkdir(dir, 0755);
+  int ino = inotify_init1(IN_NONBLOCK), go[2], ack[2];
+  CHECK(ino >= 0 && inotify_add_watch(ino, dir, IN_CREATE) >= 0, "watch");
+  CHECK(!pipe(go) && !pipe(ack), "pipes");
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  char byte;
+  if (!pid) {
+    close(go[1]);
+    close(ack[0]);
+    int alias = dup(ino);
+    CHECK(alias >= 0 && !close(ino), "move");
+    CHECK(write(ack[1], "r", 1) == 1 && read(go[0], &byte, 1) == 1, "registered");
+    CHECK(!close(open(path, O_CREAT | O_WRONLY, 0644)), "create");
+    CHECK(fasync_signals(sig, ino) == 1, "missing or duplicate event signal");
+    CHECK(fcntl(alias, F_GETFL) & O_ASYNC, "async status");
+    char buf[512];
+    CHECK(read(alias, buf, sizeof(buf)) > 0, "event");
+    _exit(0);
+  }
+  close(go[0]);
+  close(ack[1]);
+  CHECK(read(ack[0], &byte, 1) == 1, "ready");
+  CHECK(!fcntl(ino, F_SETOWN, pid) && !fcntl(ino, F_SETSIG, sig), "owner");
+  CHECK(!fcntl(ino, F_SETFL, O_ASYNC | O_NONBLOCK) && !close(ino), "enable and close");
+  CHECK(write(go[1], "g", 1) == 1, "start");
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && !status, "child %#x", status);
+  unlink(path);
+  rmdir(dir);
+  puts("ok inotify_late_async");
+}
+
 // A fork child shares an O_ASYNC socket and inotify with its parent, as
 // Linux's one open file: each event signals the owner once, also after
 // the parent clears and sets O_ASYNC again; F_SETSIG and O_ASYNC through
@@ -971,8 +2690,29 @@ static void epoll_fork(void) {
   int ep = epoll_create1(EPOLL_CLOEXEC);
   struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 0x1234};
   CHECK(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) == 0, "epoll_ctl");
+  // A ready descriptor can have no pending edge. Keep it readable
+  // alongside a second descriptor whose edge has not yet been delivered.
+  int a[2], b[2], edges = epoll_create1(0);
+  CHECK(edges >= 0 && !pipe(a) && !pipe(b), "edge pipes");
+  ev.events = EPOLLIN | EPOLLET;
+  ev.data.u64 = 1;
+  CHECK(!epoll_ctl(edges, EPOLL_CTL_ADD, a[0], &ev), "edge a");
+  ev.data.u64 = 2;
+  CHECK(!epoll_ctl(edges, EPOLL_CTL_ADD, b[0], &ev), "edge b");
+  CHECK(write(a[1], "a", 1) == 1 && epoll_wait(edges, &ev, 1, 500) == 1 &&
+        ev.data.u64 == 1 && write(b[1], "b", 1) == 1, "edge setup");
+  int alias = dup(edges);
+  CHECK(alias >= 0, "edge alias");
   pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
   if (pid == 0) {
+    struct epoll_event batch[2];
+    int count = epoll_wait(alias, batch, 2, 500);
+    CHECK(count == 1 && batch[0].data.u64 == 2, "pending edges %d", count);
+    CHECK(!epoll_wait(edges, batch, 2, 0), "replayed edge");
+    char byte;
+    CHECK(read(a[0], &byte, 1) == 1 && write(a[1], "c", 1) == 1 &&
+          epoll_wait(edges, &ev, 1, 500) == 1 && ev.data.u64 == 1, "new edge");
     struct epoll_event got;
     int n = epoll_wait(ep, &got, 1, 5000);
     _exit(n == 1 && got.data.u64 == 0x1234 && (fcntl(ep, F_GETFD) & FD_CLOEXEC) ? 0 : 1);
@@ -2346,6 +4086,89 @@ static int cmp(const void* a, const void* b) {
   return x < y ? -1 : x > y;
 }
 
+// A peer closing its notification stream only invalidates that subscription.
+// It must neither report an event nor restart the guest's timeout.
+static void fork_epoll_peer_exit(void) {
+  int ep = epoll_create1(0), sync[2], ack[2];
+  CHECK(ep >= 0 && !pipe(sync) && !pipe(ack), "sync");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  struct epoll_event e = {.events = EPOLLIN, .data.u64 = 86};
+  char byte;
+  if (!child) {
+    close(sync[0]);
+    close(ack[1]);
+    int a[2];
+    CHECK(!pipe(a) && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "private add");
+    CHECK(write(sync[1], "r", 1) == 1 && read(ack[0], &byte, 1) == 1, "armed");
+    usleep(30000);
+    _exit(0);
+  }
+  close(sync[1]);
+  close(ack[0]);
+  CHECK(read(sync[0], &byte, 1) == 1, "registered");
+  for (int i = 0; i < 4; ++i)
+    CHECK(!epoll_wait(ep, &e, 1, 3), "cancel remote wait");
+  CHECK(write(ack[1], "g", 1) == 1, "exit");
+  double start = now_us();
+  CHECK(!epoll_wait(ep, &e, 1, 100), "peer exit while waiting");
+  CHECK(now_us() - start >= 95000, "early timeout");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "peer exit");
+  puts("ok fork_epoll_peer_exit");
+}
+
+// The target exists only in the writer. Timestamp each write after the
+// waiter has gone idle, then measure through epoll_wait returning.
+static void bench_epoll_remote(void) {
+  enum { N = 40 };
+  int ep = epoll_create1(0), sync[2], ack[2], a[2];
+  CHECK(ep >= 0 && !pipe(sync) && !pipe(ack), "sync");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.u64 = 85};
+  char byte;
+  if (!child) {
+    close(sync[1]);
+    close(ack[0]);
+    CHECK(read(sync[0], &byte, 1) == 1, "registered");
+    double t[N];
+    for (int i = 0; i < N; ++i) {
+      CHECK(write(ack[1], "r", 1) == 1, "waiting");
+      CHECK(epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u64 == 85, "delayed edge");
+      double end = now_us(), start;
+      CHECK(read(sync[0], &start, sizeof(start)) == sizeof(start), "timestamp");
+      t[i] = end - start;
+    }
+    CHECK(write(ack[1], "r", 1) == 1, "last edge");
+    qsort(t, N, sizeof(double), cmp);
+    dprintf(1, "bench remote epoll p50 %.0f us p90 %.0f us\n", t[N / 2], t[N * 9 / 10]);
+    CHECK(read(sync[0], &byte, 1) == 1, "deleted");
+    dprintf(2, "idle begin\n");
+    double start = now_us();
+    CHECK(!epoll_wait(ep, &e, 1, 500), "idle after delete");
+    dprintf(2, "idle end %.0f us\n", now_us() - start);
+    _exit(0);
+  }
+  close(sync[0]);
+  close(ack[1]);
+  CHECK(!pipe(a) && !epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &e), "add");
+  CHECK(write(sync[1], "g", 1) == 1, "start");
+  for (int i = 0; i < N; ++i) {
+    CHECK(read(ack[0], &byte, 1) == 1, "ready");
+    if (i) CHECK(read(a[0], &byte, 1) == 1, "drain");
+    usleep(5000 + (i * 7919) % 28000);
+    double start = now_us();
+    CHECK(write(a[1], "x", 1) == 1, "write");
+    CHECK(write(sync[1], &start, sizeof(start)) == sizeof(start), "send timestamp");
+  }
+  CHECK(read(ack[0], &byte, 1) == 1, "last delivery");
+  CHECK(!epoll_ctl(ep, EPOLL_CTL_DEL, a[0], NULL), "delete");
+  CHECK(write(sync[1], "g", 1) == 1, "idle");
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && !status, "remote benchmark");
+}
+
 // fork+exit+wait and fork+exec+wait latency (p50 and p90 over N runs).
 static void bench(void) {
   enum { N = 50 };
@@ -2353,8 +4176,10 @@ static void bench(void) {
   for (int i = 0; i < N; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) _exit(0);
-    waitpid(pid, NULL, 0);
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child");
     t[i] = now_us() - s;
   }
   qsort(t, N, sizeof(double), cmp);
@@ -2362,12 +4187,13 @@ static void bench(void) {
   for (int i = 0; i < N / 5; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) {
       execve(self_path, (char*[]){"exit", NULL}, NULL);
       _exit(127);
     }
     int st;
-    waitpid(pid, &st, 0);
+    CHECK(waitpid(pid, &st, 0) == pid, "waitpid");
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "exec status %#x", st);
     t[i] = now_us() - s;
   }
@@ -2378,6 +4204,7 @@ static void bench(void) {
   int p[2];
   CHECK(pipe(p) == 0, "pipe");
   pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
   if (pid == 0) {
     double d[CAP_LAST_CAP + 1];
     for (int c = 0; c <= CAP_LAST_CAP; c++) {
@@ -2438,8 +4265,9 @@ static void bench_mappings(int n, int mib) {
   for (int i = 0; i < R; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) _exit(b[big - PAGE] == 1 ? 0 : 1);
-    int st;
+    int st = 0;
     CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "child %#x", st);
     t[i] = now_us() - s;
   }
@@ -2450,9 +4278,11 @@ static void bench_mappings(int n, int mib) {
   for (int i = 0; i < R; i++) {
     double s = now_us();
     pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
     if (pid == 0) _exit(0);
     t[i] = now_us() - s;
-    waitpid(pid, NULL, 0);
+    int st;
+    CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "fork child");
   }
   qsort(t, R, sizeof(double), cmp);
   printf("bench %d mappings + %d MiB: fork in the parent p50 %.0f us p90 %.0f us\n", n, mib,
@@ -2558,6 +4388,26 @@ int main(int argc, char** argv) {
   // An empty argv arrives as one empty argv[0].
   if (argc == 1 && argv[0][0] == 0) return 3;
   if (strcmp(argv[0], "exit") == 0) return 0;
+  if (argc == 2 && !strcmp(argv[0], "edge-restored")) {
+    struct epoll_event e;
+    CHECK(epoll_wait(atoi(argv[1]), &e, 1, 1000) == 1 && e.data.u64 == 73, "exec edge");
+    return 0;
+  }
+  if (!strcmp(argv[0], "queue-restored")) {
+    queue_restored();
+    return 0;
+  }
+  if (!strcmp(argv[0], "queue-exec")) {
+    for (int i = 0; i < 3; i++) CHECK(fcntl(512 + i, F_GETFD) == -1 && errno == EBADF, "closed");
+    puts("ok kqueue_host_exec");
+    return 0;
+  }
+  if (strcmp(argv[0], "files-exec") == 0 && argc == 3)
+    return fcntl(atoi(argv[2]), F_GETFD) >= 0 || errno != EBADF || close(atoi(argv[1])) != 0;
+  if (strcmp(argv[0], "vfork-reader") == 0 && argc == 2) {
+    struct pollfd f = {atoi(argv[1]), POLLIN, 0};
+    return poll(&f, 1, 3000) == 1 && (f.revents & POLLIN) ? 0 : 4;
+  }
   if (strcmp(argv[0], "execstate") == 0 && argc == 3) return exec_state_child(argv);
   if (strcmp(argv[0], "ids") == 0) {
     struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
@@ -2580,6 +4430,10 @@ int main(int argc, char** argv) {
     pid_namespace(atoi(argv[2]));
     return 0;
   }
+  if (strcmp(which, "bench_epoll_remote") == 0) {
+    bench_epoll_remote();
+    return 0;
+  }
   if (strcmp(which, "bench_mappings") == 0 && argc == 4) {
     bench_mappings(atoi(argv[2]), atoi(argv[3]));
     return 0;
@@ -2591,8 +4445,45 @@ int main(int argc, char** argv) {
       {"socket_inode_owner_fork", socket_inode_owner_fork},
       {"default_sigchld_sigtimedwait", default_sigchld_sigtimedwait},
       {"clone_new_mount_namespace", clone_new_mount_namespace},
+      {"fork_proc_pool", fork_proc_pool},
+      {"fork_binder_pty", fork_binder_pty},
+      {"fork_watchers", fork_watchers},
+      {"clone_poll_files", clone_poll_files},
+      {"clone_replace", clone_replace},
+      {"clone_file_slots", clone_file_slots},
+      {"clone_files", clone_files},
+      {"clone_edges", clone_edges},
+      {"untraced_edges", untraced_edges},
+      {"fork_edges", fork_edges},
+      {"fork_epoll_last_alias", fork_epoll_last_alias},
+      {"fork_epoll_peer_exit", fork_epoll_peer_exit},
+      {"inotify_late_async", inotify_late_async},
+      {"fork_epoll_remote", fork_epoll_remote},
+      {"fork_epoll_control", fork_epoll_control},
+      {"clone_watches", clone_watches},
+      {"clone_process_options", clone_process_options},
+      {"fork_timer", fork_timer},
+      {"fork_posix_timer", fork_posix_timer},
+      {"fork_socket_poll", fork_socket_poll},
+      {"fork_queue_poll", fork_queue_poll},
+      {"fork_child_wait", fork_child_wait},
+      {"fork_pidfd_poll", fork_pidfd_poll},
+      {"fork_masked_poll", fork_masked_poll},
+      {"fork_pipe_poll", fork_pipe_poll},
+      {"fork_inotify_read", fork_inotify_read},
+      {"fork_inotify_select", fork_inotify_select},
+      {"fork_service_waits", fork_service_waits},
+      {"fork_waiters", fork_waiters},
+      {"fork_during_mapping", fork_during_mapping},
+      {"fork_group_exit", fork_group_exit},
+      {"fork_join", fork_join},
+      {"fork_contention", fork_contention},
       {"oom_score_adj", oom_score_adj}, {"fork_wait", fork_wait},     {"fork_new_code", fork_new_code},
       {"pipe_echo", pipe_echo},     {"mount_ns", mount_ns},
+      {"vfork_wait", vfork_wait},
+      {"exec_edges", exec_edges},
+      {"queue_survivors", queue_survivors},
+      {"kqueue_host_exec", kqueue_host_exec},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},
       {"exec_script", exec_script}, {"exec_state", exec_state},
       {"waitid_variants", waitid_variants},

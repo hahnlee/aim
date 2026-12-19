@@ -33,7 +33,7 @@
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::disk::{self, Attach};
 
@@ -226,6 +226,17 @@ pub const EMPTY_TEMPLATE: &str = "empty.asif";
 /// places them, once their directories have their file-based encryption
 /// policies, which a new data directory's keys make (ADR 0016).
 pub const TEMPLATE_FILES: &str = "template";
+/// A clone has no guest state until its image and SKU are confirmed.
+pub const PENDING_TEMPLATE: &str = "pending-template";
+pub const PARSER_CACHE: &str = "data/system/package_cache";
+pub const PARSER_CONFIG: &str = "parser-config";
+
+/// PMS resolves resources during parsing, before it writes its parcels.
+pub fn parser_config(locale: Option<String>, density: Option<String>) -> Option<String> {
+    let locale = locale?;
+    let density = density?.parse::<u32>().ok()?;
+    (!locale.is_empty() && density > 0).then(|| format!("{locale}\n{density}"))
+}
 
 /// The name of the data template a build-time first boot of the system
 /// image of identity `image` made for a device of `sku` (the SKU makes
@@ -233,9 +244,57 @@ pub const TEMPLATE_FILES: &str = "template";
 pub fn template_name(image: &str, sku: Option<&str>) -> String {
     let image = &image[..image.len().min(16)];
     match sku {
-        Some(sku) => format!("userdata-{image}-{sku}.asif"),
-        None => format!("userdata-{image}.asif"),
+        Some(sku) => format!("userdata-v2-{image}-{sku}.asif"),
+        None => format!("userdata-v2-{image}.asif"),
     }
+}
+
+/// A single staged variant can attach while the host discovers its SKU.
+/// With multiple variants, select the exact one before cloning.
+pub fn sole_template(dir: &Path, image: &str) -> Option<PathBuf> {
+    let name = template_name(image, None);
+    let prefix = name.strip_suffix(".asif")?;
+    let mut found = None;
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let file = entry.file_name();
+        let Some(suffix) = file.to_str()?.strip_prefix(prefix) else {
+            continue;
+        };
+        if suffix == ".asif" || (suffix.starts_with('-') && suffix.ends_with(".asif")) {
+            if found.is_some() || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            found = Some(entry.path());
+        }
+    }
+    found
+}
+
+/// Atomically admit the matching tree. An interrupted clone remains gated
+/// on restart, and a rejected tree is never visible to template placement.
+pub fn admit_template(
+    volume: &Path,
+    expected: impl FnOnce() -> Option<String>,
+) -> std::io::Result<()> {
+    let pending = volume.join(PENDING_TEMPLATE);
+    if !pending.try_exists()? {
+        return Ok(());
+    }
+    let expected = expected();
+    for entry in fs::read_dir(&pending)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if expected.as_deref().map(std::ffi::OsStr::new) == Some(name.as_os_str())
+            && entry.file_type()?.is_dir()
+        {
+            fs::rename(entry.path(), volume.join(TEMPLATE_FILES))?;
+        } else if name != "rejected" {
+            // A crash during deletion must not leave an admissible partial tree.
+            fs::rename(entry.path(), pending.join("rejected"))?;
+        }
+    }
+    fs::remove_dir_all(pending)
 }
 
 /// The data template in `dir` (the `userdata` build node's output) a new
@@ -272,10 +331,65 @@ fn copy_template(template: &Path, image: &Path) -> Result<(), String> {
     fs::rename(&part, image).map_err(|e| format!("{}: {e}", image.display()))
 }
 
+/// Boundaries of a successful split attach. Combined recovery commands
+/// cannot distinguish device attachment from mounting.
+pub struct AttachTiming {
+    pub start: Instant,
+    pub attached: Instant,
+    pub mounted: Instant,
+}
+
+/// Mount the single APFS volume once diskutil attaches the device.
+/// Keep the combined command for recovery and older layouts.
+fn attach_volume(image: &Path, dir: &Path) -> Result<(String, Option<AttachTiming>), String> {
+    let how = Attach::data(dir);
+    let start = Instant::now();
+    let attempt = match disk::attach(image, Attach::default()) {
+        Ok(device) => {
+            let attached = Instant::now();
+            if let Err(error) = disk::mount_data(image, &device, dir) {
+                // Never eject a reused device number or a foreign mount.
+                let current = disk::attachments_of(image)?;
+                if !current.iter().any(|a| {
+                    a.device == device && a.shadow.is_none() && a.mounts.iter().all(|m| m == dir)
+                }) {
+                    return Err(format!("{error}; cannot confirm ownership of {device}"));
+                }
+                disk::detach(&device, PATIENCE).map_err(|e| format!("{error}; detach: {e}"))?;
+                eprintln!("aim-storage: {error}; retrying with diskutil");
+                disk::attach(image, how).map(|device| (device, None))
+            } else {
+                Ok((
+                    device,
+                    Some(AttachTiming {
+                        start,
+                        attached,
+                        mounted: Instant::now(),
+                    }),
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    };
+    attempt.or_else(|first| {
+        // A volume a crash left inconsistent: repair it, then retry.
+        repair(image).map_err(|e| format!("{first}; repair: {e}"))?;
+        disk::attach(image, how).map(|device| (device, None))
+    })
+}
+
 impl DataImage {
     /// Attaches the image of `dir` at `dir`, making it first if needed: a
     /// copy of `template` where there is one, or an empty image.
     pub fn attach(dir: &Path, template: Option<&Path>) -> Result<Self, String> {
+        Self::attach_timed(dir, template).map(|(image, _)| image)
+    }
+
+    /// Like attach, with phase boundaries for the boot trace.
+    pub fn attach_timed(
+        dir: &Path,
+        template: Option<&Path>,
+    ) -> Result<(Self, Option<AttachTiming>), String> {
         let dir = mount_point(dir)?;
         let image = image_of(&dir);
         let ceiling = ceiling(&image)?;
@@ -297,18 +411,7 @@ impl DataImage {
         }
         detach_image(&dir, Leftover::Stale)?;
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let how = Attach {
-            mount: Some(&dir),
-            ..Default::default()
-        };
-        let device = match disk::attach(&image, how) {
-            Ok(device) => device,
-            Err(first) => {
-                // A volume a crash left inconsistent: repair it, then retry.
-                repair(&image).map_err(|e| format!("{first}; repair: {e}"))?;
-                disk::attach(&image, how)?
-            }
-        };
+        let (device, mut timing) = attach_volume(&image, &dir)?;
         // Own the attachment before any further fallible operation.
         let mut attached = Self {
             dir,
@@ -321,16 +424,11 @@ impl DataImage {
         if disk::capacity(&attached.dir).is_some_and(|size| size < ceiling) {
             disk::detach(attached.device.as_ref().unwrap(), PATIENCE)?;
             attached.device = None;
+            timing = None;
             disk::resize(&attached.image, ceiling)?;
-            attached.device = Some(disk::attach(
-                &attached.image,
-                Attach {
-                    mount: Some(&attached.dir),
-                    ..Default::default()
-                },
-            )?);
+            attached.device = Some(disk::attach(&attached.image, Attach::data(&attached.dir))?);
         }
-        Ok(attached)
+        Ok((attached, timing))
     }
 
     /// The mount point: the data directory.
@@ -597,10 +695,10 @@ mod tests {
         fs::write(dir.join(EMPTY_TEMPLATE), "").unwrap();
         let empty = Some(dir.join("empty.asif"));
         assert_eq!(template(&dir, Some(image), Some("light")), empty);
-        fs::write(dir.join("userdata-1104a3eb1b9101e6-light.asif"), "").unwrap();
+        fs::write(dir.join("userdata-v2-1104a3eb1b9101e6-light.asif"), "").unwrap();
         assert_eq!(
             template(&dir, Some(image), Some("light")),
-            Some(dir.join("userdata-1104a3eb1b9101e6-light.asif"))
+            Some(dir.join("userdata-v2-1104a3eb1b9101e6-light.asif"))
         );
         assert_eq!(template(&dir, Some(image), None), empty);
         assert_eq!(
@@ -609,6 +707,36 @@ mod tests {
         );
         assert_eq!(template(&dir, None, Some("light")), empty);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staged_template_requires_an_exact_match_even_after_interruption() {
+        let dir = std::env::temp_dir().join(format!("aim-staged-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let name = template_name("abcd", None);
+        fs::write(dir.join(&name), "").unwrap();
+        assert_eq!(sole_template(&dir, "abcd"), Some(dir.join(&name)));
+        assert_eq!(sole_template(&dir, "ffff"), None);
+        let other = template_name("abcd", Some("light"));
+        fs::write(dir.join(&other), "").unwrap();
+        assert_eq!(sole_template(&dir, "abcd"), None);
+        let pending = dir.join(PENDING_TEMPLATE);
+        let staged = dir.join(TEMPLATE_FILES);
+        for (source, expected) in [
+            (&*name, Some(other)),
+            (&*name, None),
+            ("rejected", Some(name.clone())),
+        ] {
+            fs::create_dir_all(pending.join(source)).unwrap();
+            admit_template(&dir, || expected).unwrap();
+            assert!(!staged.exists() && !pending.exists());
+        }
+        fs::create_dir_all(pending.join(&name)).unwrap();
+        fs::write(pending.join(&name).join("file"), "ok").unwrap();
+        admit_template(&dir, || Some(name)).unwrap();
+        admit_template(&dir, || panic!("already admitted")).unwrap();
+        assert_eq!(fs::read_to_string(staged.join("file")).unwrap(), "ok");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

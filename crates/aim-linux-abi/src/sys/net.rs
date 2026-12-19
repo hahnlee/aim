@@ -12,7 +12,7 @@
 //!   program) is delivered unchanged.
 //! - **Credentials:** SCM_CREDENTIALS (with SO_PASSCRED) and SO_PEERCRED
 //!   report guest identities: the sender's own for framed messages, the
-//!   peer pid's `<runtime>/identity/by-pid/<pid>` for stream peers
+//!   peer's shared process identity for stream peers
 //!   (`docs/guest-init-contract.md` section 4).
 //! - **Names:** filesystem paths go through the path map. Host paths can
 //!   exceed Darwin's 104-byte `sun_path`, so bind/connect use the short name
@@ -42,13 +42,13 @@ use crate::vfs;
 mod link_udp;
 mod proc_table;
 mod regular_scm;
-mod socket_inode;
+pub(super) mod socket_inode;
 mod socket_scm;
 mod traffic;
 pub(super) use link_udp::deliver as deliver_link_udp;
 pub(super) use proc_table::{
-    SocketMetadata, metadata as proc_metadata, socket_identity as proc_socket_identity,
-    table as proc_table,
+    SocketMetadata, UnixMetadata, metadata as proc_metadata,
+    socket_identity as proc_socket_identity, table as proc_table, unix_metadata,
 };
 pub(crate) use socket_inode::install as install_socket_receipt;
 pub(crate) use socket_inode::is_socket as is_socket_inode;
@@ -383,7 +383,8 @@ impl<'a> SocketInput<'a> {
         if !input.pin.socket_allowed() {
             return Err(-ENOTSOCK);
         }
-        is_socket(input.fd())?;
+        // pin_guest checked S_IFSOCK and excluded typed owners before
+        // handing us a stable duplicate. The public fd may already be gone.
         super::close_effects::observe_socket().map_err(|error| -(error as i64))?;
         Ok(input)
     }
@@ -1192,6 +1193,7 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
     if let Err(error) = super::user_memory::prepare_write(sv, std::mem::size_of_val(&fds)) {
         return -(error as i64);
     }
+    let txn = user_try!(super::shared_files::begin(false));
     // SAFETY: socketpair into a local array.
     if unsafe { libc::socketpair(libc::AF_UNIX, host_ty, 0, fds.as_mut_ptr()) } < 0 {
         return -(errno::last() as i64);
@@ -1211,42 +1213,7 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
-    let publication = {
-        let _admission = fdtab::lifecycle();
-        let mut result = Ok(());
-        for (index, &fd) in fds.iter().enumerate() {
-            if let Err(error) = fdtab::publish_guest(fd) {
-                for &published in &fds[..index] {
-                    fdtab::withdraw_guest(published)
-                        .expect("socketpair publication owns visibility");
-                }
-                result = Err(error);
-                break;
-            }
-        }
-        if result.is_ok() {
-            // SAFETY: guest int[2], before another thread can close its slots.
-            result = unsafe { super::user_memory::write_value(sv, &fds) };
-            if result.is_err() {
-                for &fd in &fds {
-                    fdtab::withdraw_guest(fd).expect("socketpair owns unpublished result");
-                }
-            }
-        }
-        result
-    };
-    match publication {
-        Ok(()) => 0,
-        Err(error) => {
-            for fd in fds {
-                fdtab::on_close(fd);
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-            -(error as i64)
-        }
-    }
+    super::shared_files::pair(txn, fds, sv)
 }
 
 /// Whether `fd` is a file the layer keeps as a host socket that is no
@@ -1722,19 +1689,45 @@ pub fn accept4(a: [u64; 6]) -> i64 {
     if flags & !(L_SOCK_NONBLOCK | L_SOCK_CLOEXEC) != 0 {
         return -(EINVAL as i64);
     }
+    if let Err(error) = fdtab::check_capacity() {
+        return -(error as i64);
+    }
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
-    // SAFETY: accept into local storage.
-    let nfd = unsafe {
-        libc::accept(
-            fd,
-            (&mut sa as *mut libc::sockaddr_storage).cast(),
-            &mut len,
-        )
+    let mut input = input;
+    let nfd = loop {
+        let peer = super::thread::current().filter(|_| super::fork::native::enabled());
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
+        // SAFETY: accept into local storage.
+        let nfd = unsafe {
+            libc::accept(
+                fd,
+                (&mut sa as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        };
+        let err = errno::last();
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+        {
+            if nfd < 0 && err == errno::EINTR {
+                input = th.fork_wait.hold_resources(th, input);
+                if !super::signal::interrupted(th) {
+                    len = std::mem::size_of_val(&sa) as u32;
+                    continue;
+                }
+            } else {
+                // A new socket must be published before a child can inherit it.
+                th.fork_wait.cancel_poll();
+            }
+        }
+        if nfd < 0 {
+            return -(err as i64);
+        }
+        break nfd;
     };
-    if nfd < 0 {
-        return -(errno::last() as i64);
-    }
     // Darwin accepted sockets inherit O_NONBLOCK; Linux's do not.
     // SAFETY: plain fcntl on the new fd.
     unsafe {
@@ -1803,14 +1796,7 @@ pub fn accept4(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
-    if let Err(error) = fdtab::publish_guest(nfd) {
-        fdtab::on_close(nfd);
-        unsafe {
-            libc::close(nfd);
-        }
-        return -(error as i64);
-    }
-    nfd as i64
+    super::shared_files::opened(nfd as i64)
 }
 
 fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
@@ -2070,9 +2056,6 @@ impl IncomingControl {
             }
         }
     }
-    fn deliver(&mut self, fd: i32) {
-        self.owned.retain(|entry| entry.0 != fd);
-    }
 }
 impl std::ops::Deref for IncomingControl {
     type Target = [u8];
@@ -2197,7 +2180,7 @@ fn control_to_guest(
     msgs.extend(ip);
     let received: Vec<i32> = msgs
         .iter()
-        .filter(|(_, ty, _)| *ty == L_SCM_RIGHTS)
+        .filter(|(level, ty, _)| (*level, *ty) == (L_SOL_SOCKET, L_SCM_RIGHTS))
         .flat_map(|(_, _, data)| {
             data.chunks_exact(4)
                 .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
@@ -2216,56 +2199,109 @@ fn control_to_guest(
             return Err(-(errno::last() as i64));
         }
     }
-    if let Some(c) = cred {
-        let mut d = c.pid.to_le_bytes().to_vec();
-        d.extend_from_slice(&c.uid.to_le_bytes());
-        d.extend_from_slice(&c.gid.to_le_bytes());
-        msgs.push((L_SOL_SOCKET, L_SCM_CREDENTIALS, d));
-    }
-    let _admission = (!received.is_empty()).then(fdtab::lifecycle);
+    let txn = if received.is_empty() {
+        None
+    } else {
+        user_try!(super::shared_files::begin(false))
+    };
+    let mut admission = (!received.is_empty()).then(fdtab::lifecycle);
     let mut planned = 0;
-    for (_, ty, data) in &msgs {
-        let clen = 16 + data.len();
-        if out != 0 && planned + clen <= cap {
-            if *ty == L_SCM_RIGHTS {
-                for raw in data.chunks_exact(4) {
-                    if let Err(error) = host.publish(i32::from_ne_bytes(raw.try_into().unwrap())) {
-                        host.withdraw_publication();
-                        return Err(error);
-                    }
+    let mut flags = 0;
+    for (level, ty, data) in &mut msgs {
+        if (*level, *ty) == (L_SOL_SOCKET, L_SCM_RIGHTS) {
+            // Linux delivers as many whole descriptors as fit, even when
+            // there is no room for the last record's alignment padding.
+            let room = if out == 0 {
+                0
+            } else {
+                cap.saturating_sub(planned + 16) & !3
+            };
+            if data.len() > room {
+                flags |= L_MSG_CTRUNC;
+                data.truncate(room);
+            }
+            if data.is_empty() {
+                continue;
+            }
+            for raw in data.chunks_exact(4) {
+                if let Err(error) = host.publish(i32::from_ne_bytes(raw.try_into().unwrap())) {
+                    host.withdraw_publication();
+                    return Err(error);
                 }
             }
+        }
+        let clen = 16 + data.len();
+        if out != 0 && planned + clen <= cap {
             planned += ((clen + 7) & !7).min(cap - planned);
         }
     }
-    let (mut w, mut flags) = (0usize, 0);
-    for (level, ty, data) in msgs {
+    let mut batch = txn.as_ref().map(|txn| txn.batch());
+    if let Some(batch) = &mut batch {
+        // Pinning and moving slots take lifecycle admission internally.
+        // Update the owner even on failure so Drop closes the final slot.
+        drop(admission.take());
+        for (level, ty, data) in &mut msgs {
+            if (*level, *ty) != (L_SOL_SOCKET, L_SCM_RIGHTS) {
+                continue;
+            }
+            for raw in data.chunks_exact_mut(4) {
+                let old = i32::from_ne_bytes(raw[..].try_into().unwrap());
+                let entry = host.owned.iter_mut().find(|e| e.0 == old).unwrap();
+                user_try!(batch.install(&mut entry.0));
+                raw.copy_from_slice(&entry.0.to_ne_bytes());
+            }
+        }
+    }
+    let mut w = 0usize;
+    // Credentials come last and carry no descriptors to publish. Keep
+    // the common credentials-only receive entirely on the stack here.
+    let credentials = cred.map(|c| {
+        let mut bytes = [0; 12];
+        bytes[..4].copy_from_slice(&c.pid.to_le_bytes());
+        bytes[4..8].copy_from_slice(&c.uid.to_le_bytes());
+        bytes[8..].copy_from_slice(&c.gid.to_le_bytes());
+        bytes
+    });
+    let records = msgs
+        .iter()
+        .map(|(level, ty, d)| (*level, *ty, d.as_slice()));
+    for (level, ty, data) in records.chain(
+        credentials
+            .as_ref()
+            .map(|d| (L_SOL_SOCKET, L_SCM_CREDENTIALS, d.as_slice())),
+    ) {
         let clen = 16 + data.len();
         let space = (clen + 7) & !7;
-        if out == 0 || w + clen > cap {
+        if out == 0
+            || w + clen > cap
+            || (level == L_SOL_SOCKET && ty == L_SCM_RIGHTS && data.is_empty())
+        {
             flags |= L_MSG_CTRUNC;
             continue;
         }
-        let mut rec = vec![0u8; space.min(cap - w)];
+        let len = space.min(cap - w);
+        let mut small = [0u8; 32];
+        let mut large;
+        let rec = if len <= small.len() {
+            &mut small[..len]
+        } else {
+            large = vec![0u8; len];
+            &mut large[..]
+        };
         rec[0..8].copy_from_slice(&(clen as u64).to_le_bytes());
         rec[8..12].copy_from_slice(&level.to_le_bytes());
         rec[12..16].copy_from_slice(&ty.to_le_bytes());
-        rec[16..clen].copy_from_slice(&data);
-        // SAFETY: inside the guest control buffer.
-        user_try!(unsafe {
-            crate::sys::user_memory::copy_bytes(
-                rec.as_ptr() as *const u8,
-                out.wrapping_add(w as u64) as *mut u8,
-                rec.len(),
-            )
-        });
-        if ty == L_SCM_RIGHTS {
-            for raw in data.chunks_exact(4) {
-                host.deliver(i32::from_ne_bytes(raw.try_into().unwrap()));
-            }
-        }
+        rec[16..clen].copy_from_slice(data);
+        user_try!(super::user_memory::write_exact(
+            out.wrapping_add(w as u64),
+            rec
+        ));
         w += rec.len();
     }
+    if let Some(batch) = batch {
+        batch.commit();
+    }
+    host.owned.retain(|&(_, published)| !published);
     Ok((w, flags))
 }
 
@@ -2475,34 +2511,16 @@ fn sendmsg_host(
     errno::check(unsafe { libc::sendmsg(fd, &m, flags) } as i64)
 }
 
-/// Guest iovecs as host iovecs (same layout: base, len).
-fn guest_iov(ptr: u64, n: u64) -> Result<Vec<libc::iovec>, i64> {
-    if n > 1024 {
-        return Err(-(EINVAL as i64));
-    }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    // SAFETY: guest iovec array of n entries.
-    {
-        let mut vectors = Vec::with_capacity(n as usize);
-        for index in 0..n {
-            vectors.push(user_read!(ptr + index * 16, libc::iovec));
-        }
-        Ok(vectors)
-    }
-}
-
 fn iov_len(iov: &[libc::iovec]) -> usize {
     iov.iter().map(|v| v.iov_len).sum()
 }
 
 /// Drop the first `n` bytes of an iovec list.
-fn advance(iov: &mut Vec<libc::iovec>, mut n: usize) {
+fn advance(mut iov: &mut [libc::iovec], mut n: usize) -> &mut [libc::iovec] {
     while n > 0 && !iov.is_empty() {
         if iov[0].iov_len <= n {
             n -= iov[0].iov_len;
-            iov.remove(0);
+            iov = &mut iov[1..];
         } else {
             // SAFETY: moving inside the same guest buffer.
             iov[0].iov_base = (iov[0].iov_base as *mut u8).wrapping_add(n).cast();
@@ -2510,6 +2528,7 @@ fn advance(iov: &mut Vec<libc::iovec>, mut n: usize) {
             n = 0;
         }
     }
+    iov
 }
 
 /// The part of an iovec list that holds its first `n` bytes.
@@ -2597,6 +2616,55 @@ fn send(
     r
 }
 
+// Native datagram receivers may require a credential-bound tag. The endpoint
+// is published by init before any guest processes start. Guest socket pairs
+// and normal Android receivers retain the original wire format.
+fn authenticated_destination(socket: &Sock, destination: Option<&[u8]>) -> bool {
+    static ENDPOINT: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    let Some(table) = super::cred::by_pid_dir() else {
+        return false;
+    };
+    let Some(endpoint) = ENDPOINT.get_or_init(|| {
+        let path = std::fs::read(table.join(aim_storage::datagram_auth::ENDPOINT)).ok()?;
+        let mut addr = L_AF_UNIX.to_le_bytes().to_vec();
+        addr.extend(path);
+        addr.push(0);
+        Some(addr)
+    }) else {
+        return false;
+    };
+    match destination {
+        Some(addr) => addr == endpoint,
+        None => socket.peer.lock().unwrap().as_deref() == Some(endpoint.as_slice()),
+    }
+}
+
+fn sender_signer(header: &[u8; FRAME]) -> std::io::Result<aim_storage::datagram_auth::Signer> {
+    use aim_storage::datagram_auth as auth;
+    use std::io::{self, Read};
+    // Refresh on fork, exec or effective-credential changes.
+    static CACHE: Mutex<Option<([u8; FRAME], auth::Signer)>> = Mutex::new(None);
+    if let Some((ids, signer)) = &*CACHE.lock().unwrap()
+        && ids == header
+    {
+        return Ok(signer.clone());
+    }
+    let table = super::cred::by_pid_dir().ok_or(io::ErrorKind::PermissionDenied)?;
+    let _guard = super::fork::spawn::own_fds();
+    let mut stream = aim_host_display::unixsock::connect_at(table, auth::ISSUER)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+    let mut ids = [0; 12];
+    stream.read_exact(&mut ids)?;
+    if ids != header[4..] {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut key = [0; 32];
+    stream.read_exact(&mut key)?;
+    let signer = auth::Signer::new(&key);
+    *CACHE.lock().unwrap() = Some((*header, signer.clone()));
+    Ok(signer)
+}
+
 fn transmit(
     input: &SocketInput,
     iov: &[libc::iovec],
@@ -2609,14 +2677,15 @@ fn transmit(
         return r;
     }
     let s = sock(&input);
-    let (target, abstract_target) = match name {
+    let (target, destination) = match name {
         Some((p, l)) if p != 0 => match target_of(p, l, false) {
             Ok((_, n)) if family_mismatch(fd, &n) => return -EAFNOSUPPORT,
-            Ok((t, n)) => (Some(t), is_abstract(&n)),
+            Ok((t, n)) => (Some(t), Some(n)),
             Err(e) => return e,
         },
-        _ => (None, false),
+        _ => (None, None),
     };
+    let abstract_target = destination.as_deref().is_some_and(is_abstract);
     let mut control = match ctrl {
         Some((p, l)) if p != 0 && l > 0 => match control_to_host(p, l) {
             Ok(c) => c,
@@ -2624,13 +2693,17 @@ fn transmit(
         },
         _ => HostControl::default(),
     };
-    let hflags = host_send_flags(flags);
+    let mut hflags = host_send_flags(flags);
     let total = iov_len(iov);
     let ty = s.as_ref().map(|s| s.ty);
-    let mut full: Vec<libc::iovec> = Vec::with_capacity(iov.len() + 1);
+    let mut full = smallvec::SmallVec::<[libc::iovec; 8]>::new();
     let mut hdr = [0u8; FRAME];
     match ty {
-        Some(SockType::SeqPacket) => hdr = header(total as u32, own_cred()),
+        Some(SockType::SeqPacket) => {
+            // The frame marks the record boundary. Darwin rejects MSG_EOR on its stream carrier.
+            hflags &= !libc::MSG_EOR;
+            hdr = header(total as u32, own_cred());
+        }
         Some(SockType::Dgram) => hdr = header(DGRAM_MAGIC, own_cred()),
         _ => {}
     }
@@ -2640,7 +2713,29 @@ fn transmit(
             iov_len: FRAME,
         });
     }
-    full.extend_from_slice(iov);
+    let mut signed;
+    let authenticated = ty == Some(SockType::Dgram)
+        && authenticated_destination(s.as_ref().unwrap(), destination.as_deref());
+    if authenticated {
+        if total > 65535 {
+            return -(errno::from_darwin(libc::EMSGSIZE) as i64);
+        }
+        let Ok(signer) = sender_signer(&hdr) else {
+            return -(errno::EACCES as i64);
+        };
+        // Sign and send the same copy even if another thread changes guest memory.
+        signed = user_try!(super::user_memory::gather_reserved(
+            iov,
+            total + aim_storage::datagram_auth::TAG
+        ));
+        signed.extend_from_slice(&signer.sign(&signed));
+        full.push(libc::iovec {
+            iov_base: signed.as_mut_ptr().cast(),
+            iov_len: signed.len(),
+        });
+    } else {
+        full.extend_from_slice(iov);
+    }
     let r = match &target {
         Some(t) => with_target(t, |sa, len| {
             sendmsg_host(fd, &mut full, Some((sa, len)), &mut control.bytes, hflags)
@@ -2661,9 +2756,9 @@ fn transmit(
             // A frame must go out whole: finish a partial one, waiting.
             let want = FRAME + total;
             let mut sent = r as usize;
-            advance(&mut full, sent);
+            let mut remaining = advance(&mut full, sent);
             while sent < want {
-                let n = sendmsg_host(fd, &mut full, None, &mut [], 0);
+                let n = sendmsg_host(fd, remaining, None, &mut [], 0);
                 if n == -(EAGAIN as i64) {
                     let w = fdtab::wait_for(fd, libc::POLLOUT);
                     if w < 0 && w != -4 {
@@ -2674,12 +2769,12 @@ fn transmit(
                 if n < 0 {
                     return epipe(n, flags);
                 }
-                advance(&mut full, n as usize);
+                remaining = advance(remaining, n as usize);
                 sent += n as usize;
             }
             total as i64
         }
-        Some(SockType::Dgram) => (r as usize).saturating_sub(FRAME) as i64,
+        Some(SockType::Dgram) => (r as usize).saturating_sub(FRAME).min(total) as i64,
         _ => r,
     }
 }
@@ -3062,12 +3157,13 @@ fn queued_records(fd: i32) -> Result<i32, i64> {
 fn recv_exact(fd: i32, mut iov: Vec<libc::iovec>, flags: i32) -> Result<usize, i64> {
     let mut got = 0;
     iov.retain(|v| v.iov_len > 0);
-    while !iov.is_empty() {
-        match recvmsg_host(fd, &mut iov, &mut [], false, flags | libc::MSG_WAITALL) {
+    let mut remaining = iov.as_mut_slice();
+    while !remaining.is_empty() {
+        match recvmsg_host(fd, remaining, &mut [], false, flags | libc::MSG_WAITALL) {
             Ok((0, ..)) => break,
             Ok((n, ..)) => {
                 got += n;
-                advance(&mut iov, n);
+                remaining = advance(remaining, n);
             }
             Err(e) if e == -(EAGAIN as i64) || e == -4 => {
                 let w = fdtab::wait_for(fd, libc::POLLIN);
@@ -3123,12 +3219,11 @@ fn recv(
     // queue is empty, where Darwin's receive waits; a non-blocking one
     // fails with EAGAIN as Darwin's does (`__skb_wait_for_more_packets`,
     // `__unix_dgram_recvmsg`).
-    let waits = flags & L_MSG_DONTWAIT == 0
-        // SAFETY: F_GETFL on the socket.
-        && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0;
     if shut
-        && waits
         && socket.as_ref().is_some_and(|s| s.ty == SockType::Dgram)
+        && flags & L_MSG_DONTWAIT == 0
+        // SAFETY: F_GETFL on the pinned socket.
+        && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0
         && socket_info(input.fd()).is_some_and(|info| {
             u32::from_ne_bytes(info[SBI_CC..SBI_CC + 4].try_into().unwrap()) == 0
         })
@@ -3235,10 +3330,11 @@ fn receive(
         }
         SockType::Dgram => {
             let mut hdr = [0u8; FRAME];
-            let mut v = vec![libc::iovec {
+            let mut v = Vec::with_capacity(1 + iov.len());
+            v.push(libc::iovec {
                 iov_base: hdr.as_mut_ptr().cast(),
                 iov_len: FRAME,
-            }];
+            });
             v.extend_from_slice(iov);
             let (n, f, cl, name) = recvmsg_host(fd, &mut v, &mut hctrl, want_name, hflags)?;
             hctrl.truncate(cl);
@@ -3452,7 +3548,7 @@ struct LinuxMsghdr {
 const _: () = assert!(std::mem::size_of::<LinuxMsghdr>() == 56);
 
 fn sendmsg_one(input: &SocketInput, m: &LinuxMsghdr, flags: u64) -> i64 {
-    let iov = match guest_iov(m.iov, m.iovlen) {
+    let iov = match super::user_memory::iovs(m.iov, m.iovlen) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3468,7 +3564,7 @@ fn sendmsg_one(input: &SocketInput, m: &LinuxMsghdr, flags: u64) -> i64 {
 fn recvmsg_one(input: &SocketInput, mp: u64, flags: u64) -> i64 {
     // SAFETY: guest struct msghdr.
     let mut m = user_read!(mp, LinuxMsghdr);
-    let iov = match guest_iov(m.iov, m.iovlen) {
+    let iov = match super::user_memory::iovs(m.iov, m.iovlen) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -3599,6 +3695,34 @@ pub(super) fn socket_chowned(fd: i32, uid: u32) {
     {
         owner.uid = uid;
     }
+}
+
+// Stream reads consume no framing bytes before returning EINTR. A
+// timed receive cannot be restarted with a new full timeout.
+pub(super) fn can_pause_read(pin: &fdtab::Pinned) -> bool {
+    use std::os::fd::AsRawFd;
+    if !pin.socket_allowed()
+        || !matches!(pin.kind(), Some(Kind::Sock(s)) if s.ty == SockType::Stream
+            && matches!(s.family, Family::Unix | Family::Inet(_)))
+    {
+        return false;
+    }
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of_val(&tv) as libc::socklen_t;
+    // SAFETY: a pinned socket and a writable timeval.
+    let rc = unsafe {
+        libc::getsockopt(
+            pin.descriptor().as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw mut tv).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && tv.tv_sec == 0 && tv.tv_usec == 0
 }
 
 /// read/readv on a socket with Linux state (a plain host read, accounted,
@@ -4615,840 +4739,13 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
-    /// A fork child's copy of a socket keeps the shutdowns recorded where
-    /// Darwin's failed and the error a recvmmsg kept, which Linux keeps in
-    /// the `struct sock` the child shares.
-    #[test]
-    fn a_fork_keeps_a_sockets_recorded_shutdown_and_kept_error() {
-        use super::*;
-        let s = Sock::of(SockType::Stream, Family::Unix);
-        s.shutdown.store(RCV_SHUTDOWN + 4, Ordering::Relaxed);
-        s.kept_error.store(104, Ordering::Relaxed);
-        let mut writer = super::super::fork_state::Writer::default();
-        save_sock(&s, &mut writer);
-        let saved = writer.into_bytes();
-        let child = load_sock(&mut super::super::fork_state::Reader::new(&saved));
-        assert_eq!(child.shutdown.load(Ordering::Relaxed), RCV_SHUTDOWN + 4);
-        assert_eq!(child.kept_error.load(Ordering::Relaxed), 104);
-    }
-
-    /// An error a recvmmsg kept comes before what is queued on an AF_UNIX
-    /// datagram or seqpacket socket (`__skb_try_recv_datagram`), after it
-    /// on a stream one (`unix_stream_read_generic`).
-    #[test]
-    fn a_unix_kept_error_comes_before_or_after_the_queue_by_type() {
-        use super::*;
-        let _view = crate::vfs::test_view();
-        for (ty, first) in [(2u64, true), (5, true), (1, false)] {
-            let mut pair = [0i32; 2];
-            assert_eq!(
-                socketpair([
-                    1,
-                    ty | 0o4000 | 0o2000000,
-                    0,
-                    pair.as_mut_ptr() as u64,
-                    0,
-                    0
-                ]),
-                0
-            );
-            let (fd, peer) = (pair[0] as u64, pair[1] as u64);
-            assert_eq!(sendto([peer, b"q".as_ptr() as u64, 1, 0, 0, 0]), 1);
-            let Some(Kind::Sock(s)) = fdtab::get(fd as i32) else {
-                panic!("type {ty}: no socket");
-            };
-            s.kept_error.store(104, Ordering::Relaxed);
-            let mut buffer = [0u8; 4];
-            let mut receive = || recvfrom([fd, buffer.as_mut_ptr() as u64, 4, 0, 0, 0]);
-            let order = if first { [-104, 1] } else { [1, -104] };
-            assert_eq!([receive(), receive()], order, "type {ty}");
-            for fd in [fd, peer] {
-                assert_eq!(super::super::fs::close([fd, 0, 0, 0, 0, 0]), 0);
-            }
-        }
-    }
-
-    /// A raw socket's read() is `raw_recvmsg`'s, which returns a pending
-    /// error before any datagram (`skb_recv_datagram`). Darwin opens raw
-    /// sockets only for root, so the raw socket here is a UDP host socket
-    /// with a raw socket's Linux state, and its error one a recvmmsg kept.
-    #[test]
-    fn a_raw_socket_read_returns_its_pending_error_first() {
-        use super::*;
-        let _view = crate::vfs::test_view();
-        let fd = socket([2, 2 | 0o4000, 0, 0, 0, 0]);
-        assert!(fd >= 0, "socket {fd}");
-        let raw = Sock::of(SockType::Raw, Family::Inet(InetOpts::default()));
-        raw.kept_error.store(111, Ordering::Relaxed);
-        fdtab::insert(fd as i32, Kind::Sock(raw));
-        let mut buffer = [0u8; 4];
-        let read = |buffer: &mut [u8; 4]| {
-            super::super::fs::read([fd as u64, buffer.as_mut_ptr() as u64, 4, 0, 0, 0])
-        };
-        assert_eq!(read(&mut buffer), -111);
-        assert_eq!(read(&mut buffer), -11);
-        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
-    }
-
-    #[test]
-    fn proxy_scm_receipt_reexport_dup_and_revocation_keep_owner_class() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::net::tests::proxy_scm_receipt_reexport_dup_and_revocation_keep_owner_class",
-        ) {
-            return;
-        }
-        use aim_binder_host::{proxy_file, server::Server};
-        use std::os::fd::{AsRawFd, IntoRawFd};
-        use std::os::unix::net::UnixStream;
-        let name = format!("dev.aim.test.proxy-registry.{}", std::process::id());
-        let _server = Server::start(&name).unwrap();
-        super::super::binder::init(&name).unwrap();
-        let path = std::env::temp_dir().join(format!("aim-linux-proxy-scm-{}", std::process::id()));
-        let file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let (owner, capability, worker) = proxy_file::open(file).unwrap();
-        let fd = capability.into_raw_fd();
-        super::fdtab::insert(fd, super::Kind::ProxyFile);
-        let (sender, receiver) = UnixStream::pair().unwrap();
-        super::fdtab::publish_guest(fd).unwrap();
-        super::fdtab::publish_guest(sender.as_raw_fd()).unwrap();
-        super::fdtab::publish_guest(receiver.as_raw_fd()).unwrap();
-        let transfer = |fd: i32| {
-            super::fdtab::publish_guest(fd).unwrap();
-            let mut control = [0u8; 24];
-            control[..8].copy_from_slice(&20u64.to_ne_bytes());
-            control[8..12].copy_from_slice(&1i32.to_ne_bytes());
-            control[12..16].copy_from_slice(&1i32.to_ne_bytes());
-            control[16..20].copy_from_slice(&fd.to_ne_bytes());
-            let mut payload = [b'x'];
-            let iov = libc::iovec {
-                iov_base: payload.as_mut_ptr().cast(),
-                iov_len: 1,
-            };
-            let mut msg = super::LinuxMsghdr {
-                name: 0,
-                namelen: 0,
-                _pad: 0,
-                iov: &iov as *const _ as u64,
-                iovlen: 1,
-                control: control.as_mut_ptr() as u64,
-                controllen: 24,
-                flags: 0,
-                _pad2: 0,
-            };
-            assert_eq!(
-                super::sendmsg_one(
-                    &super::SocketInput::capture(sender.as_raw_fd()).unwrap(),
-                    &msg,
-                    0
-                ),
-                1
-            );
-            control.fill(0);
-            assert_eq!(
-                super::recvmsg_one(
-                    &super::SocketInput::capture(receiver.as_raw_fd()).unwrap(),
-                    &mut msg as *mut _ as u64,
-                    super::L_MSG_CMSG_CLOEXEC
-                ),
-                1
-            );
-            assert_eq!(msg.flags & super::L_MSG_CTRUNC, 0);
-            let received = i32::from_ne_bytes(control[16..20].try_into().unwrap());
-            assert!(super::super::proxy_file::is_proxy(received));
-            assert!(unsafe { libc::fcntl(received, libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
-            received
-        };
-        let received = transfer(fd);
-        super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]);
-        let exported = transfer(received);
-        let duplicate = super::super::fs::dup([exported as u64, 0, 0, 0, 0, 0]) as i32;
-        assert!(super::super::proxy_file::is_proxy(duplicate));
-        let bytes = b"typed";
-        assert_eq!(
-            super::super::fs::write([received as u64, bytes.as_ptr() as u64, 5, 0, 0, 0]),
-            5
-        );
-        assert_eq!(super::super::proxy_file::seek(duplicate, 0, 1), 5);
-        owner.revoke();
-        assert_eq!(super::super::proxy_file::sync(exported), -1);
-        for fd in [received, exported, duplicate] {
-            super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]);
-        }
-        for endpoint in [sender.as_raw_fd(), receiver.as_raw_fd()] {
-            super::fdtab::withdraw_guest(endpoint).unwrap();
-            super::fdtab::on_close(endpoint);
-        }
-        drop(worker);
-        std::fs::remove_file(path).unwrap();
-    }
-    use super::*;
-
-    #[test]
-    fn abstract_names_round_trip() {
-        for n in [&b"logd"[..], b"jdwp-control", b"a/b c\0d"] {
-            assert_eq!(unescape(&escape(n)), n);
-        }
-    }
-
-    #[test]
-    fn multicast_all_is_recorded_per_socket() {
-        if fdtab::isolated_kernel_test("sys::net::tests::multicast_all_is_recorded_per_socket") {
-            return;
-        }
-        let (_view, _directory) = crate::vfs::test_view();
-        let fd = socket([L_AF_INET6 as u64, L_SOCK_DGRAM, 0, 0, 0, 0]) as i32;
-        assert!(fd >= 0);
-        let get = || {
-            let (mut v, mut l) = (-1i32, 4u32);
-            let r = getsockopt([
-                fd as u64,
-                IPPROTO_IP,
-                L_IP_MULTICAST_ALL,
-                &mut v as *mut i32 as u64,
-                &mut l as *mut u32 as u64,
-                0,
-            ]);
-            (r, v)
-        };
-        let set = |v: i32, len: u64| {
-            setsockopt([
-                fd as u64,
-                IPPROTO_IP,
-                L_IP_MULTICAST_ALL,
-                &v as *const i32 as u64,
-                len,
-                0,
-            ])
-        };
-        assert_eq!(get(), (0, 1));
-        assert_eq!(set(0, 4), 0);
-        assert_eq!(get(), (0, 0));
-        assert_eq!(set(2, 4), -(EINVAL as i64));
-        assert_eq!(set(1, 1), 0);
-        assert_eq!(get(), (0, 1));
-        assert_eq!(set(0, 0), -(EINVAL as i64));
-        fdtab::withdraw_guest(fd).unwrap();
-        fdtab::on_close(fd);
-        // SAFETY: our socket.
-        unsafe { libc::close(fd) };
-    }
-
-    #[test]
-    fn tcp_user_timeout_round_trips() {
-        if fdtab::isolated_kernel_test("sys::net::tests::tcp_user_timeout_round_trips") {
-            return;
-        }
-        // SAFETY: a host socket this test owns.
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-        assert!(fd >= 0);
-        let prior = match fdtab::get(fd) {
-            Some(Kind::Sock(socket)) => match socket.family {
-                Family::Inet(_) => "Inet",
-                Family::Unix => "Unix",
-                Family::Netlink(_) => "Netlink",
-                Family::Packet(_) => "Packet",
-            },
-            Some(_) => "nonSocket",
-            None => "none",
-        };
-        assert_eq!(
-            prior,
-            "none",
-            "fresh native TCP fd inherited unrelated metadata: fd={fd} visible={} hidden={}",
-            fdtab::visible(fd),
-            fdtab::is_hidden(fd)
-        );
-        adopt(fd);
-        fdtab::publish_guest(fd).unwrap();
-        assert!(
-            matches!(fdtab::get(fd),Some(Kind::Sock(socket)) if matches!(socket.family,Family::Inet(_))),
-            "actual TCP socket did not receive Inet state"
-        );
-        let get = || {
-            let (mut v, mut l) = (-1i32, 4u32);
-            let r = getsockopt([
-                fd as u64,
-                IPPROTO_TCP,
-                L_TCP_USER_TIMEOUT,
-                &mut v as *mut i32 as u64,
-                &mut l as *mut u32 as u64,
-                0,
-            ]);
-            (r, v)
-        };
-        let set = |v: i32| {
-            setsockopt([
-                fd as u64,
-                IPPROTO_TCP,
-                L_TCP_USER_TIMEOUT,
-                &v as *const i32 as u64,
-                4,
-                0,
-            ])
-        };
-        assert_eq!(get(), (0, 0));
-        assert_eq!(set(1500), 0);
-        assert_eq!(get(), (0, 1500));
-        assert_eq!(
-            get_int(fd, libc::IPPROTO_TCP, TCP_RXT_CONNDROPTIME),
-            Some(2)
-        );
-        assert_eq!(set(-1), -(EINVAL as i64));
-        fdtab::withdraw_guest(fd).unwrap();
-        fdtab::on_close(fd);
-        // SAFETY: our socket.
-        unsafe { libc::close(fd) };
-    }
-
-    #[test]
-    fn frame_header_round_trips() {
-        let c = Cred {
-            pid: 42,
-            uid: 1036,
-            gid: 1037,
-        };
-        let (len, d) = parse_header(&header(99, c));
-        assert_eq!((len, d.pid, d.uid, d.gid), (99, 42, 1036, 1037));
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod hidden_net_boundary_tests {
-    use super::*;
-    #[test]
-    fn hidden_proof_descriptors_cannot_be_used_or_sent_as_guest_sockets() {
-        if fdtab::isolated_kernel_test(
-            "sys::net::hidden_net_boundary_tests::hidden_proof_descriptors_cannot_be_used_or_sent_as_guest_sockets",
-        ) {
-            return;
-        }
-        use std::os::fd::AsRawFd;
-        let (proof, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let fd = proof.as_raw_fd();
-        fdtab::keep_hidden(fd);
-        struct Hidden(i32);
-        impl Drop for Hidden {
-            fn drop(&mut self) {
-                fdtab::unhide(self.0);
-            }
-        }
-        let _hidden = Hidden(fd);
-        let args = [fd as u64, 0, 0, 0, 0, 0];
-        for (name, call) in [
-            ("bind", bind as fn([u64; 6]) -> i64),
-            ("connect", connect),
-            ("listen", listen),
-            ("accept4", accept4),
-            ("getsockname", getsockname),
-            ("getpeername", getpeername),
-            ("shutdown", shutdown),
-            ("sendto", sendto),
-            ("recvfrom", recvfrom),
-            ("sendmsg", sendmsg),
-            ("recvmsg", recvmsg),
-            ("sendmmsg", sendmmsg),
-            ("recvmmsg", recvmmsg),
-            ("setsockopt", setsockopt),
-            ("getsockopt", getsockopt),
-        ] {
-            assert_eq!(
-                call(args),
-                -(EBADF as i64),
-                "hidden descriptor accepted by {name}: roleVisible={} hidden={}",
-                fdtab::visible(fd),
-                fdtab::is_hidden(fd)
-            );
-        }
-        assert_eq!(
-            super::super::fs::read([fd as u64, 0, 0, 0, 0, 0]),
-            -(EBADF as i64)
-        );
-        assert_eq!(
-            super::super::fs::write([fd as u64, 0, 0, 0, 0, 0]),
-            -(EBADF as i64)
-        );
-        let mut rights = [0u8; 24];
-        rights[..8].copy_from_slice(&20u64.to_ne_bytes());
-        rights[8..12].copy_from_slice(&(L_SOL_SOCKET as i32).to_ne_bytes());
-        rights[12..16].copy_from_slice(&L_SCM_RIGHTS.to_ne_bytes());
-        rights[16..20].copy_from_slice(&fd.to_ne_bytes());
-        assert!(
-            matches!(control_to_host(rights.as_ptr() as u64,rights.len()), Err(error) if error == -(EBADF as i64))
-        );
-        assert!(super::super::procfs::fd_link(fd).is_none());
-        // Kernel libc still owns a usable proof socket; guest checks did not
-        // shut it down or alter its data while rejecting the guessed number.
-        assert_eq!(unsafe { libc::write(fd, b"k".as_ptr().cast(), 1) }, 1);
-        let mut byte = 0u8;
-        assert_eq!(
-            unsafe { libc::read(peer.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) },
-            1
-        );
-        assert_eq!(byte, b'k');
-    }
-}
+mod hidden_net_boundary_tests;
 
 #[cfg(test)]
-mod path_scm_boundary_tests {
-    use super::*;
-    #[test]
-    fn path_scm_keeps_single_fd_payload_flags_and_proof_alive_after_sender_close() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::net::path_scm_boundary_tests::path_scm_keeps_single_fd_payload_flags_and_proof_alive_after_sender_close",
-        ) {
-            return;
-        }
-        use std::os::fd::AsRawFd;
-        let (_view, directory) = vfs::test_view();
-        let name = format!("dev.aim.test.path-scm.{}", std::process::id());
-        let _server = aim_binder_host::server::Server::start(&name).unwrap();
-        super::super::binder::init(&name).unwrap();
-        let file = directory.join("data/path-scm-input");
-        std::fs::write(&file, b"original").unwrap();
-        let path = c"/data/path-scm-input";
-        let fd = super::super::fs::openat([
-            vfs::LINUX_AT_FDCWD as u64,
-            path.as_ptr() as u64,
-            0o10000000u64 | super::super::fs::O_CLOEXEC,
-            0,
-            0,
-            0,
-        ]) as i32;
-        assert!(fd >= 0);
-        let rights = |fd: i32| {
-            let mut value = [0u8; 24];
-            value[..8].copy_from_slice(&20u64.to_ne_bytes());
-            value[8..12].copy_from_slice(&1i32.to_ne_bytes());
-            value[12..16].copy_from_slice(&1i32.to_ne_bytes());
-            value[16..20].copy_from_slice(&fd.to_ne_bytes());
-            value
-        };
-        let mut original = rights(fd);
-        let mut exported = control_to_host(original.as_ptr() as u64, original.len()).unwrap();
-        assert_eq!(exported.bytes.len(), 16);
-        let proof = i32::from_ne_bytes(exported.bytes[12..16].try_into().unwrap());
-        assert_ne!(proof, fd);
-        assert!(fdtab::is_hidden(proof));
-        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
-        assert!(unsafe { libc::fcntl(proof, libc::F_GETFD) } >= 0);
-        let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
-        fdtab::publish_guest(sender.as_raw_fd()).unwrap();
-        fdtab::publish_guest(receiver.as_raw_fd()).unwrap();
-        let mut payload = [b'p'];
-        let mut iov = [libc::iovec {
-            iov_base: payload.as_mut_ptr().cast(),
-            iov_len: 1,
-        }];
-        assert_eq!(
-            sendmsg_host(sender.as_raw_fd(), &mut iov, None, &mut exported.bytes, 0),
-            1
-        );
-        drop(exported);
-        original.fill(0);
-        let mut message = LinuxMsghdr {
-            name: 0,
-            namelen: 0,
-            _pad: 0,
-            iov: iov.as_ptr() as u64,
-            iovlen: 1,
-            control: original.as_mut_ptr() as u64,
-            controllen: 24,
-            flags: 0,
-            _pad2: 0,
-        };
-        assert_eq!(
-            recvmsg_one(
-                &SocketInput::capture(receiver.as_raw_fd()).unwrap(),
-                &mut message as *mut _ as u64,
-                L_MSG_CMSG_CLOEXEC
-            ),
-            1
-        );
-        assert_eq!(payload, [b'p']);
-        assert_eq!(message.controllen, 24);
-        assert_eq!(message.flags & L_MSG_CTRUNC, 0);
-        let received = i32::from_ne_bytes(original[16..20].try_into().unwrap());
-        assert!(matches!(fdtab::get(received), Some(Kind::Path(_))));
-        assert_eq!(
-            super::super::fs::fcntl([received as u64, 3, 0, 0, 0, 0]) as u64,
-            0o10000000u64
-        );
-        let mut byte = 0u8;
-        assert_eq!(
-            super::super::fs::read([received as u64, (&mut byte as *mut u8) as u64, 1, 0, 0, 0]),
-            -(EBADF as i64)
-        );
-        super::super::fs::close([received as u64, 0, 0, 0, 0, 0]);
-        let ordinary = std::fs::File::open(&file).unwrap();
-        fdtab::publish_guest(ordinary.as_raw_fd()).unwrap();
-        let normal = rights(ordinary.as_raw_fd());
-        let control = control_to_host(normal.as_ptr() as u64, normal.len()).unwrap();
-        let held = i32::from_ne_bytes(control.bytes[12..16].try_into().unwrap());
-        let mut original_stat: libc::stat = unsafe { std::mem::zeroed() };
-        let mut held_stat: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::fstat(ordinary.as_raw_fd(), &mut original_stat) },
-            0
-        );
-        assert_eq!(unsafe { libc::fstat(held, &mut held_stat) }, 0);
-        assert_eq!(
-            (held_stat.st_dev, held_stat.st_ino),
-            (original_stat.st_dev, original_stat.st_ino)
-        );
-        assert_eq!(unsafe { libc::lseek(held, 2, libc::SEEK_SET) }, 2);
-        assert_eq!(
-            unsafe { libc::lseek(ordinary.as_raw_fd(), 0, libc::SEEK_CUR) },
-            2
-        );
-        for endpoint in [
-            sender.as_raw_fd(),
-            receiver.as_raw_fd(),
-            ordinary.as_raw_fd(),
-        ] {
-            fdtab::withdraw_guest(endpoint).unwrap();
-            fdtab::on_close(endpoint);
-        }
-        std::fs::remove_file(file).unwrap();
-    }
-}
+mod path_scm_boundary_tests;
 
 #[cfg(test)]
-mod incoming_control_tests {
-    use super::*;
-    use std::os::fd::AsRawFd;
-
-    fn rights(fd: i32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&16u32.to_ne_bytes());
-        bytes.extend_from_slice(&libc::SOL_SOCKET.to_ne_bytes());
-        bytes.extend_from_slice(&libc::SCM_RIGHTS.to_ne_bytes());
-        bytes.extend_from_slice(&fd.to_ne_bytes());
-        bytes
-    }
-    fn receive_control(sender: i32, receiver: i32, fd: i32) -> IncomingControl {
-        let mut byte = [1u8];
-        let mut iov = [libc::iovec {
-            iov_base: byte.as_mut_ptr().cast(),
-            iov_len: 1,
-        }];
-        let mut control = rights(fd);
-        assert_eq!(sendmsg_host(sender, &mut iov, None, &mut control, 0), 1);
-        let mut incoming = IncomingControl::buffer(128);
-        let (n, _, len, _) = recvmsg_host(receiver, &mut iov, &mut incoming, false, 0).unwrap();
-        assert_eq!(n, 1);
-        incoming.truncate(len);
-        assert_eq!(incoming.owned.len(), 1);
-        incoming
-    }
-    #[test]
-    fn incoming_control_closes_rights_after_rest_read_error_and_truncation() {
-        if fdtab::isolated_kernel_test(
-            "sys::net::incoming_control_tests::incoming_control_closes_rights_after_rest_read_error_and_truncation",
-        ) {
-            return;
-        }
-        let name = format!("dev.aim.test.incoming-scm.{}", std::process::id());
-        let _server = aim_binder_host::server::Server::start(&name).unwrap();
-        super::super::binder::init(&name).unwrap();
-        let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (proof, observer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let incoming = receive_control(sender.as_raw_fd(), receiver.as_raw_fd(), proof.as_raw_fd());
-        let received = incoming.owned[0].0;
-        assert!(!fdtab::visible(received));
-        assert_eq!(
-            unsafe { libc::fcntl(received, libc::F_GETFD) } & libc::FD_CLOEXEC,
-            0,
-            "ordinary raw SCM receipt remains inheritable in this kernel instance"
-        );
-        drop(proof);
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let mut byte = 0u8;
-        let result = (|| -> Result<(), i64> {
-            let _control = incoming;
-            recv_exact(
-                file.as_raw_fd(),
-                vec![libc::iovec {
-                    iov_base: (&mut byte as *mut u8).cast(),
-                    iov_len: 1,
-                }],
-                0,
-            )?;
-            Ok(())
-        })();
-        assert!(result.is_err());
-        assert_eq!(unsafe { libc::fcntl(received, libc::F_GETFD) }, -1);
-        assert_eq!(
-            unsafe {
-                libc::recv(
-                    observer.as_raw_fd(),
-                    (&mut byte as *mut u8).cast(),
-                    1,
-                    libc::MSG_DONTWAIT,
-                )
-            },
-            0
-        );
-
-        let (proof, observer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut incoming =
-            receive_control(sender.as_raw_fd(), receiver.as_raw_fd(), proof.as_raw_fd());
-        let received = incoming.owned[0].0;
-        drop(proof);
-        assert_eq!(
-            control_to_guest(&mut incoming, None, 0, false, 0, 0).unwrap(),
-            (0, L_MSG_CTRUNC)
-        );
-        drop(incoming);
-        assert_eq!(unsafe { libc::fcntl(received, libc::F_GETFD) }, -1);
-        assert_eq!(
-            unsafe {
-                libc::recv(
-                    observer.as_raw_fd(),
-                    (&mut byte as *mut u8).cast(),
-                    1,
-                    libc::MSG_DONTWAIT,
-                )
-            },
-            0
-        );
-    }
-    #[test]
-    fn incoming_control_inherited_inet_retains_transport_without_guessing_creation_owner() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::net::incoming_control_tests::incoming_control_inherited_inet_retains_transport_without_guessing_creation_owner",
-        ) {
-            return;
-        }
-        for bind_address in ["127.0.0.1:0", "[::1]:0"] {
-            let socket = std::net::UdpSocket::bind(bind_address).unwrap();
-            let fd = socket.as_raw_fd();
-            adopt(fd);
-            fdtab::publish_guest(fd).unwrap();
-            let input = SocketInput::capture(fd).unwrap();
-            let state = any_sock(&input).unwrap();
-            assert!(matches!(state.family, Family::Inet(_)));
-            assert!(state.inet_owner.lock().unwrap().is_none());
-            let mut destination = vec![
-                0u8;
-                if socket.local_addr().unwrap().is_ipv4() {
-                    16
-                } else {
-                    28
-                }
-            ];
-            let family = if destination.len() == 16 {
-                L_AF_INET
-            } else {
-                L_AF_INET6
-            };
-            destination[..2].copy_from_slice(&family.to_ne_bytes());
-            if family == L_AF_INET {
-                destination[4..8].copy_from_slice(&[127, 0, 0, 1]);
-            } else {
-                destination[23] = 1;
-            }
-            assert_eq!(
-                connect([
-                    fd as u64,
-                    destination.as_ptr() as u64,
-                    destination.len() as u64,
-                    0,
-                    0,
-                    0
-                ]),
-                0
-            );
-            let mut peer = [0u8; 28];
-            let mut len = peer.len() as u32;
-            assert_eq!(
-                getpeername([
-                    fd as u64,
-                    peer.as_mut_ptr() as u64,
-                    &mut len as *mut _ as u64,
-                    0,
-                    0,
-                    0
-                ]),
-                0
-            );
-            assert_eq!(&peer[2..4], &[0, 0]);
-            assert!(state.inet_owner.lock().unwrap().is_none());
-            drop(input);
-            fdtab::withdraw_guest(fd).unwrap();
-            fdtab::on_close(fd);
-        }
-    }
-
-    #[test]
-    fn incoming_control_socket_input_retains_original_description_after_close_reuse() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::net::incoming_control_tests::incoming_control_socket_input_retains_original_description_after_close_reuse",
-        ) {
-            return;
-        }
-        use std::os::fd::IntoRawFd;
-        let (original, original_peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let (replacement, replacement_peer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let fd = original.into_raw_fd();
-        let state = Sock::new(SockType::Stream);
-        fdtab::insert(fd, Kind::Sock(state.clone()));
-        fdtab::publish_guest(fd).unwrap();
-        let input = SocketInput::capture(fd).unwrap();
-        {
-            let _guard = fdtab::lifecycle();
-            fdtab::withdraw_guest(fd).unwrap();
-            fdtab::on_close(fd);
-            assert_eq!(unsafe { libc::close(fd) }, 0);
-            assert_eq!(unsafe { libc::dup2(replacement.as_raw_fd(), fd) }, fd);
-            fdtab::insert(fd, Kind::Sock(Sock::new(SockType::Dgram)));
-            fdtab::publish_guest(fd).unwrap();
-        }
-        assert!(Arc::ptr_eq(&any_sock(&input).unwrap(), &state));
-        assert!(matches!(sock(&input).unwrap().ty, SockType::Stream));
-        assert_eq!(
-            unsafe { libc::write(original_peer.as_raw_fd(), b"o".as_ptr().cast(), 1) },
-            1
-        );
-        assert_eq!(
-            unsafe { libc::write(replacement_peer.as_raw_fd(), b"r".as_ptr().cast(), 1) },
-            1
-        );
-        let mut byte = 0u8;
-        let iov = [libc::iovec {
-            iov_base: (&mut byte as *mut u8).cast(),
-            iov_len: 1,
-        }];
-        assert_eq!(recv(&input, &iov, false, 0, 0).unwrap().n, 1);
-        assert_eq!(byte, b'o');
-        assert_eq!(
-            unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) },
-            1
-        );
-        assert_eq!(byte, b'r');
-        drop(input);
-        assert_eq!(
-            unsafe {
-                libc::recv(
-                    original_peer.as_raw_fd(),
-                    (&mut byte as *mut u8).cast(),
-                    1,
-                    libc::MSG_DONTWAIT,
-                )
-            },
-            0
-        );
-        fdtab::withdraw_guest(fd).unwrap();
-        fdtab::on_close(fd);
-        unsafe {
-            libc::close(fd);
-        }
-    }
-
-    #[test]
-    fn incoming_control_fragmented_seqpacket_eof_closes_undeliverable_rights() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::net::incoming_control_tests::incoming_control_fragmented_seqpacket_eof_closes_undeliverable_rights",
-        ) {
-            return;
-        }
-        let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
-        let fd = receiver.as_raw_fd();
-        fdtab::insert(fd, Kind::Sock(Sock::new(SockType::SeqPacket)));
-        let (proof, observer) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut byte = [1u8];
-        let mut iov = [libc::iovec {
-            iov_base: byte.as_mut_ptr().cast(),
-            iov_len: 1,
-        }];
-        let mut control = rights(proof.as_raw_fd());
-        assert_eq!(
-            sendmsg_host(sender.as_raw_fd(), &mut iov, None, &mut control, 0),
-            1
-        );
-        drop(proof);
-        sender.shutdown(std::net::Shutdown::Write).unwrap();
-        fdtab::publish_guest(fd).unwrap();
-        let input = SocketInput::capture(fd).unwrap();
-        let received = recv(&input, &iov, false, 128, 0).unwrap();
-        assert_eq!(received.n, 0);
-        assert!(received.ctrl.owned.is_empty());
-        assert_eq!(
-            unsafe {
-                libc::recv(
-                    observer.as_raw_fd(),
-                    byte.as_mut_ptr().cast(),
-                    1,
-                    libc::MSG_DONTWAIT,
-                )
-            },
-            0
-        );
-        fdtab::withdraw_guest(fd).unwrap();
-        fdtab::on_close(fd);
-    }
-
-    #[test]
-    fn incoming_control_publication_and_partial_rollback_preserve_ownership() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::net::incoming_control_tests::incoming_control_publication_and_partial_rollback_preserve_ownership",
-        ) {
-            return;
-        }
-        let name = format!("dev.aim.test.incoming-publish.{}", std::process::id());
-        let _server = aim_binder_host::server::Server::start(&name).unwrap();
-        super::super::binder::init(&name).unwrap();
-        let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
-        let proof = std::fs::File::open("/dev/null").unwrap();
-        let mut incoming =
-            receive_control(sender.as_raw_fd(), receiver.as_raw_fd(), proof.as_raw_fd());
-        let fd = incoming.owned[0].0;
-        let mut output = [0u8; 24];
-        assert_eq!(
-            control_to_guest(&mut incoming, None, 0, true, output.as_mut_ptr() as u64, 24).unwrap(),
-            (24, 0)
-        );
-        assert!(fdtab::visible(fd));
-        assert!(incoming.owned.is_empty());
-        drop(incoming);
-        assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
-        fdtab::withdraw_guest(fd).unwrap();
-        fdtab::on_close(fd);
-        unsafe {
-            libc::close(fd);
-        }
-
-        let mut first =
-            receive_control(sender.as_raw_fd(), receiver.as_raw_fd(), proof.as_raw_fd());
-        let mut second =
-            receive_control(sender.as_raw_fd(), receiver.as_raw_fd(), proof.as_raw_fd());
-        let a = first.owned[0].0;
-        let b = second.owned[0].0;
-        first.bytes.extend_from_slice(&second.bytes);
-        first.owned.append(&mut second.owned);
-        fdtab::keep_hidden(b);
-        let mut failed_output = [0xabu8; 48];
-        assert_eq!(
-            control_to_guest(
-                &mut first,
-                None,
-                0,
-                false,
-                failed_output.as_mut_ptr() as u64,
-                48
-            ),
-            Err(-(EBADF as i64))
-        );
-        drop(first);
-        fdtab::unhide(b);
-        assert!(!fdtab::visible(a));
-        assert_eq!(unsafe { libc::fcntl(a, libc::F_GETFD) }, -1);
-        assert_eq!(unsafe { libc::fcntl(b, libc::F_GETFD) }, -1);
-        assert_eq!(failed_output, [0xab; 48]);
-    }
-}
+mod incoming_control_tests;

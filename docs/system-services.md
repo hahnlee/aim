@@ -1,9 +1,11 @@
 # System services
 
-The living record of ADR 0013's migration: which of Android's system
-services run as native implementations on the Mac, how they are replaced,
-what apps use, and how each replacement conforms. Keep it current with
-every step: replace superseded facts instead of appending a log.
+See [ADR 0013](adr/0013-native-system-services.md) for the migration policy.
+For a new service, start with [replacement steps](#how-a-service-is-replaced),
+[mirrored state](#mirrored-state) and [conformance](#conformance).
+For existing implementations, see [clipboard](#the-clipboard-m1-pilot),
+[vibrator](#the-vibrator), [location](#the-location-service),
+[thermal](#the-thermal-service) and [UI mode](#the-uimode-service).
 
 ## Status
 
@@ -134,7 +136,7 @@ this classification.
    dex checksums and the jar's CRC are recomputed and nothing else changes
    (`aim_android_image::system_server`, the `system-server` node, ADR 0013
    "Steps"). The `oat` node compiles the jar's `services.{odex,vdex,art}`
-   again with the rebuilt dex2oat64 (`speed-profile` as the original, its
+   again with the rebuilt dex2oat64 (`speed` with the original
    profile converted to the edited jar, against the regenerated boot
    image): the image's name the jar's entries by CRC, and without matching
    ones system_server verifies all of services.jar at run time (ANRs, and
@@ -175,13 +177,10 @@ are then verified as ART opens them (the build tools' `dexdump -c`, ART's
 redirects eight calls of SystemServer and UserManagerService in the
 pinned services.jar to a fixture class and compares dexdump's
 disassembly of every dex before and after: only the redirected calls
-differ. The M4 C branch's first entry attaches the synchronous package-policy
+differ. The first entry attaches the synchronous package-policy
 bridge at PMS `main`, after original PlatformCompat registration and before
-original scanning (#834). The wrapper continues into original PMS until the
-complete facade and C acceptance gates pass (#798); attachment failure stops
-bootstrap. Remaining users are M4's slice C
-(m4-packagemanager.md, "The call sites") and a native `power` (#668, in
-the core milestone). services.jar's class loader context does not hold
+original scanning (#834). The wrapper calls original PMS after successful
+attachment. Attachment failure stops bootstrap. services.jar's class loader context does not hold
 aim-services.jar, so the `oat` node compiles a redirected call against an
 unresolved method; what that costs the caller's class is measured with
 the first entry (#757).
@@ -751,7 +750,7 @@ isolated compilation, contextual search and system captions (no
 
 | Service | Start ms | Calls | How a device without it avoids it | CTS and app impact |
 | --- | --- | --- | --- | --- |
-| Wi-Fi: `wifi`, `wifiscanner`, `wifip2p` (WifiService, WifiScanningService, WifiP2pService) | 133 / 45 | 3 / 1 / 3 | feature `android.hardware.wifi` (`/vendor/etc/permissions`; Direct and Passpoint are removed); init's `wificond` has its own script | The guest's network is `eth0`; Android's Wi-Fi has no HAL here and never connects. The app host's `wifi` is B: it reports the Mac's Wi-Fi (CoreWLAN), its radio first (#1686); the original stack over a HAL is #265. |
+| Wi-Fi: `wifi`, `wifiscanner`, `wifip2p` (WifiService, WifiScanningService, WifiP2pService) | 133 / 45 | 3 / 1 / 3 | feature `android.hardware.wifi` (`/vendor/etc/permissions`; Direct and Passpoint are removed); init's `wificond` has its own script | The guest's network is `eth0`; Android's Wi-Fi has no HAL here and never connects. The original stack over a HAL is #265. |
 | `usb` (UsbService) | 2 / 0 | 0 / 3 / 0 | feature `android.hardware.usb.host` (no accessory feature is declared) | No USB device reaches the guest. UsbManager has no service behind it; USB tests require the feature. Settings asks it 3 times at start. |
 | `network_time_update_service` (NetworkTimeUpdateService) | 0 / 0 | - | build property `config.disable_networktime=true` | The Mac owns the clock. Time detection keeps its other sources. |
 | `otadexopt` (OtaDexOptService) | 0 / 0 | - | build property `config.disable_otadexopt=true` | A/B OTA dexopt; the image is updated by `cargo aim`, never by OTA. |
@@ -956,8 +955,7 @@ clears the Mac's pasteboard only while it still holds that clip.
 
 Clipped content URIs and intent data are checked against the source uid,
 then granted read access on each package's first paste and revoked when the
-clip changes, clears or expires (#429). The app host's existing URI grant
-owner holds these modes; with system_server, the system-uid-only device
+clip changes, clears or expires (#429). The system-UID-only device
 bridge creates the original permission owner and revokes its exact URI
 read grants, while granting uses `IUriGrantsManager`. Related profile
 copies qualify their URIs with the source user. A source permission failure

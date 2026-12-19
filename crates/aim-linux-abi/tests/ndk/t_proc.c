@@ -2,6 +2,8 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/uio.h>
 #include <limits.h>
 #include <pthread.h>
 #include <sched.h>
@@ -35,6 +37,45 @@ static ssize_t slurp(const char* path, char* buf, size_t cap) {
 }
 
 static char big[1 << 20];
+
+static void shared_snapshot(void) {
+  int fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC);
+  CHECK(fd >= 0);
+  struct stat st;
+  CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 8);
+  CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+  CHECK(write(fd, "x", 1) == -1 && errno == EBADF);
+  CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED && errno == ENODEV);
+  struct pollfd p = {fd, POLLIN, 0};
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+  char expected[8], actual[8];
+  CHECK(pread(fd, expected, sizeof expected, 0) == sizeof expected);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 0);
+  int alias = dup(fd);
+  CHECK(alias >= 0);
+  struct iovec iov[] = {{actual, 2}, {actual + 2, 2}};
+  CHECK(readv(alias, iov, 2) == 4);
+  CHECK(read(fd, actual + 4, 4) == 4 && !memcmp(actual, expected, sizeof actual));
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  int other = open(link, O_RDONLY);
+  CHECK(other >= 0 && lseek(other, 0, SEEK_CUR) == 0);
+  close(other);
+  FORK_OR_SKIP(child);
+  if (child == 0) {
+    char number[32];
+    snprintf(number, sizeof number, "%d", alias);
+    execl(self_path, self_path, "snapshot", number, (char*)NULL);
+    _exit(2);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 9);
+  CHECK(lseek(fd, -1, SEEK_END) == st.st_size - 1 && read(alias, actual, 8) == 1);
+  CHECK(read(fd, actual, 8) == 0);
+  close(alias);
+  close(fd);
+}
 
 static void maps_and_main_stack(void) {
   CHECK(slurp("/proc/self/maps", big, sizeof big) > 0);
@@ -183,6 +224,10 @@ static void setproctitle_area(void) {
 }
 
 static void fds_and_links(void) {
+  struct stat dir;
+  CHECK(stat("/proc", &dir) == 0 && S_ISDIR(dir.st_mode));
+  CHECK(stat("/proc/self/fd", &dir) == 0 && S_ISDIR(dir.st_mode));
+  CHECK(stat("/proc/self/task", &dir) == 0 && S_ISDIR(dir.st_mode));
   char link[256];
   ssize_t n = readlink("/proc/self/exe", link, sizeof link - 1);
   CHECK(n > 0);
@@ -214,7 +259,14 @@ static void fds_and_links(void) {
   snprintf(path, sizeof path, "/proc/self/fd/%d", p[0]);
   n = readlink(path, link, sizeof link - 1);
   CHECK(n > 5 && strncmp(link, "pipe:[", 6) == 0);
+  // Reusing the descriptor must immediately change the same proc link.
+  CHECK(dup2(fd, p[0]) == p[0]);
+  n = readlink(path, link, sizeof link - 1);
+  CHECK(n > 0);
+  link[n] = 0;
+  CHECK(strcmp(link, "/system/build.prop") == 0);
   close(p[0]);
+  CHECK(readlink(path, link, sizeof link) == -1 && errno == ENOENT);
   close(p[1]);
   close(fd);
   CHECK(access("/proc/self/maps", R_OK) == 0);
@@ -358,6 +410,8 @@ static void proc_dirs(void) {
   struct stat st;
   CHECK(stat("/proc/self", &st) == 0 && S_ISDIR(st.st_mode));
   CHECK(lstat("/proc/self", &st) == 0 && S_ISLNK(st.st_mode));
+  CHECK(stat("/proc/thread-self", &st) == 0 && S_ISDIR(st.st_mode));
+  CHECK(lstat("/proc/thread-self", &st) == 0 && S_ISLNK(st.st_mode));
   CHECK(stat("/proc/self/maps", &st) == 0 && S_ISREG(st.st_mode));
   int dfd = open("/proc/self", O_RDONLY | O_DIRECTORY);
   CHECK(dfd >= 0);
@@ -378,6 +432,20 @@ static void proc_dirs(void) {
   char real[PATH_MAX], want[64];
   snprintf(want, sizeof want, "/proc/%d/fd", getpid());
   CHECK(realpath("/proc/self/fd", real) != NULL && !strcmp(real, want));
+
+  // A cached translation must not replace a path reference to the image ELF.
+  const char* lib = "/apex/com.android.runtime/lib64/bionic/libc.so";
+  int path = open(lib, O_PATH | O_CLOEXEC);
+  CHECK(path >= 0 && fcntl(path, F_GETFL) == O_PATH);
+  CHECK(fcntl(path, F_GETFD) == FD_CLOEXEC);
+  CHECK(read(path, real, 1) == -1 && errno == EBADF);
+  struct stat original;
+  CHECK(stat(lib, &original) == 0 && fstat(path, &st) == 0);
+  CHECK(st.st_dev == original.st_dev && st.st_ino == original.st_ino);
+  snprintf(want, sizeof want, "/proc/self/fd/%d", path);
+  ssize_t len = readlink(want, real, sizeof real);
+  CHECK(len == (ssize_t)strlen(lib) && !memcmp(real, lib, len));
+  CHECK(close(path) == 0);
 }
 
 // vold, netd and libprocessgroup read the mount table.
@@ -408,11 +476,20 @@ static void on_usr1(int sig) {
   if (gettid() == worker_tid) worker_hits++;
 }
 
-static void* worker(void* arg) {
-  (void)arg;
+static void check_worker(void) {
+  int initial = prctl(PR_GET_TIMERSLACK);
   worker_tid = gettid();
   char c;
   read(worker_go[0], &c, 1);
+  CHECK(initial == 61234);
+  CHECK(prctl(PR_GET_TIMERSLACK) == 72500);
+  CHECK(prctl(PR_SET_TIMERSLACK, 0UL) == 0);
+  CHECK(prctl(PR_GET_TIMERSLACK) == 61234);
+}
+
+static void* worker(void* arg) {
+  (void)arg;
+  check_worker();
   return NULL;
 }
 
@@ -422,6 +499,7 @@ static void threads_and_names(void) {
   CHECK(pipe(worker_go) == 0);
   signal(SIGUSR1, on_usr1);
   pthread_t t;
+  CHECK(prctl(PR_SET_TIMERSLACK, 61234UL) == 0);
   CHECK(pthread_create(&t, NULL, worker, NULL) == 0);
   while (!__atomic_load_n(&worker_tid, __ATOMIC_SEQ_CST)) usleep(1000);
   CHECK(worker_tid > 0 && worker_tid < (1 << 22));
@@ -443,9 +521,13 @@ static void threads_and_names(void) {
   // A value written for a thread (task profiles' timer slack) is kept, and
   // the thread stays out of /proc's list of processes.
   snprintf(path, sizeof path, "/proc/%d/timerslack_ns", worker_tid);
-  int slack = open(path, O_WRONLY | O_CLOEXEC);
-  CHECK(slack >= 0 && write(slack, "50000", 5) == 5);
-  close(slack);
+  int slack = open(path, O_RDWR | O_CLOEXEC);
+  CHECK(slack >= 0 && write(slack, "72500", 5) == 5);
+  CHECK(write(slack, "-1", 2) == -1 && errno == EINVAL);
+  CHECK(read(slack, big, sizeof big) == 6 && !memcmp(big, "72500\n", 6));
+  CHECK(slurp(path, big, sizeof big) > 0 && !strcmp(big, "72500\n"));
+  CHECK(prctl(PR_GET_TIMERSLACK) == 61234);
+  CHECK(prctl(PR_SET_TIMERSLACK, 0UL) == 0);
   CHECK(stat(path, &st) == 0);
   listed = 0;
   d = opendir("/proc");
@@ -477,6 +559,8 @@ static void threads_and_names(void) {
   CHECK(write(worker_go[1], "x", 1) == 1);
   CHECK(pthread_join(t, NULL) == 0);
   CHECK(syscall(SYS_tgkill, getpid(), worker_tid, 0) == -1 && errno == ESRCH);
+  CHECK(write(slack, "1", 1) == -1 && errno == ESRCH);
+  close(slack);
   // The value goes with the thread.
   snprintf(path, sizeof path, "/proc/%d/timerslack_ns", worker_tid);
   CHECK(stat(path, &st) == -1 && errno == ENOENT);
@@ -525,9 +609,12 @@ static void selinuxfs_and_tracing(void) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 3 && !strcmp(argv[1], "snapshot"))
+    return lseek(atoi(argv[2]), 1, SEEK_CUR) == 9 ? 0 : 1;
   args = argv;
   nargs = argc;
   snprintf(self_path, sizeof self_path, "%s", argv[0]);
+  RUN(shared_snapshot);
   RUN(maps_and_main_stack);
   RUN(status_stat_cmdline);
   RUN(smaps);

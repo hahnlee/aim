@@ -20,6 +20,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 use aim_storage::cgroup_v1::{self, Controller};
 
@@ -114,11 +115,15 @@ fn inherit(host: &Path) -> std::io::Result<()> {
     }
 }
 
+use aim_storage::kernfs::InodeState;
+
 pub struct FsOps {
     pub map: PathMap,
     /// Perform changes; a dry run only describes them.
     pub apply: bool,
     attrs_file: PathBuf,
+    generation: Option<InodeState>,
+    attrs_writer: Option<fs::File>,
     kernfs_values: Vec<(String, String)>,
     attrs: Vec<AttrRecord>,
     /// Mount points of kernel filesystems that are not mounted here
@@ -166,6 +171,8 @@ impl FsOps {
             map,
             apply,
             attrs_file,
+            generation: None,
+            attrs_writer: None,
             kernfs_values: Vec::new(),
             attrs: Vec::new(),
             unmounted: Vec::new(),
@@ -184,6 +191,7 @@ impl FsOps {
         let Some(file) = &self.path_map_file else {
             return Ok(());
         };
+        crate::mount_namespace::publish_path_map(file, &self.map)?;
         let Some(runtime) = file.parent() else {
             return Err("path-map has no owner directory".into());
         };
@@ -271,10 +279,7 @@ impl FsOps {
         for entry in below {
             self.map.add(entry);
         }
-        if self.apply
-            && let Some(file) = &self.path_map_file
-        {
-            fs::write(file, self.map.to_file_text()).map_err(|e| e.to_string())?;
+        if self.apply && self.path_map_file.is_some() {
             if let Some(owner) = &self.namespaces {
                 owner.publish_bind(&self.map, &to.guest)?;
             } else {
@@ -315,9 +320,6 @@ impl FsOps {
             kind: MapKind::Cgroup(controller),
         });
         if self.apply {
-            if let Some(file) = &self.path_map_file {
-                fs::write(file, self.map.to_file_text()).map_err(|e| e.to_string())?;
-            }
             self.publish_mount_owner()?;
         }
         if fresh {
@@ -343,7 +345,12 @@ impl FsOps {
         for (file, mode) in made {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
             let resolved = self.resolve(&format!("{dir}/{name}"), false)?;
-            self.record_attrs(&resolved, Some(uid), Some(gid), Some(*mode));
+            self.attrs.push(AttrRecord {
+                guest: resolved.guest,
+                uid: Some(uid),
+                gid: Some(gid),
+                mode: Some(*mode),
+            });
         }
         Ok(())
     }
@@ -378,7 +385,11 @@ impl FsOps {
         content: &str,
     ) -> FsResult {
         let failed = |errno| format!("Unable to write to file '{path}': {}", errno_text(errno));
-        let Some(dir) = resolved.host.parent().filter(|_| resolved.host.is_file()) else {
+        let Some(dir) = resolved
+            .host
+            .parent()
+            .filter(|_| aim_storage::kernfs::attrs(&resolved.host).is_ok())
+        else {
             return Err(failed(if resolved.host.is_dir() {
                 libc::EISDIR
             } else {
@@ -393,7 +404,8 @@ impl FsOps {
         let file = cgroup_v1::file(controller, dir == root, &name)
             .ok_or_else(|| failed(cgroup_v1::EACCES))?;
         if self.apply {
-            let populated = fs::read_to_string(cgroup_v1::state_path(root))
+            let populated = fs::File::open(root)
+                .and_then(|dir| cgroup_v1::membership(&dir))
                 .map(|text| {
                     cgroup_v1::Membership::parse(&text).names(&cgroup_v1::group_path(dir, root))
                 })
@@ -422,14 +434,16 @@ impl FsOps {
             }));
         }
         let group = cgroup_v1::group_path(&resolved.host, root);
-        let tasks = fs::read_to_string(cgroup_v1::state_path(root))
+        let tasks = fs::File::open(root)
+            .and_then(|dir| cgroup_v1::membership(&dir))
             .map(|text| cgroup_v1::Membership::parse(&text).names(&group))
             .unwrap_or(false);
         if resolved.host == root || tasks || !cgroup_v1::children(&resolved.host).is_empty() {
             return Err(failed(cgroup_v1::EBUSY));
         }
         if self.apply {
-            fs::remove_dir_all(&resolved.host).map_err(|e| format!("{verb}() failed: {e}"))?;
+            aim_storage::kernfs::remove_group(&resolved.host)
+                .map_err(|e| format!("{verb}() failed: {e}"))?;
         }
         Ok(Effect::Applied(format!("{verb} {}", resolved.guest)))
     }
@@ -492,68 +506,46 @@ impl FsOps {
         };
         if self.apply {
             let on_inode = matches!(resolved.area, Area::Writable { .. } | Area::Kernfs { .. })
-                && fs::symlink_metadata(&resolved.host).is_ok()
                 && crate::guest_inode::change(
                     &resolved.host,
                     crate::guest_inode::GuestInode { uid, gid, mode },
                 )
                 .is_ok();
-            if !on_inode
-                && let Ok(mut file) = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.attrs_file)
-            {
-                let _ = file.write_all(record.line().as_bytes());
+            if !on_inode && let Err(error) = self.append_attrs(&record) {
+                self.attrs_writer = None;
+                eprintln!("guest-init: fs-attrs: {error}");
             }
-            self.advance_metadata_generation();
+            if let Err(error) = self.advance_metadata_generation() {
+                eprintln!("guest-init: metadata generation: {error}");
+            }
         }
         self.attrs.push(record);
     }
 
-    /// Moves the syscall layer's metadata generation, the native u64 in
-    /// `<runtime>/inode-mode-epoch`, after a recording, as the layer's own
-    /// recordings do: its processes look at owners, modes and the table
-    /// again only when it moves.
-    fn advance_metadata_generation(&self) {
-        let Some(runtime) = self.attrs_file.parent() else {
-            return;
+    // The table is append-only and shared with guest processes.
+    fn append_attrs(&mut self, record: &AttrRecord) -> std::io::Result<()> {
+        let writer = match &mut self.attrs_writer {
+            Some(file) => file,
+            None => self.attrs_writer.insert(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.attrs_file)?,
+            ),
         };
-        let advanced = (|| -> std::io::Result<()> {
-            use std::os::fd::AsRawFd;
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(runtime.join("inode-mode-epoch"))?;
-            if file.metadata()?.len() < 8 {
-                file.set_len(8)?;
-            }
-            // SAFETY: a shared mapping of the file's first aligned word,
-            // unmapped below.
-            let address = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    8,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if address == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: the word mapped above.
-            unsafe { &*(address as *const std::sync::atomic::AtomicU64) }
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-            unsafe { libc::munmap(address, 8) };
-            Ok(())
-        })();
-        if let Err(error) = advanced {
-            eprintln!("guest-init: metadata generation: {error}");
-        }
+        writer.write_all(record.line().as_bytes())
+    }
+
+    fn advance_metadata_generation(&mut self) -> std::io::Result<()> {
+        let Some(runtime) = self.attrs_file.parent() else {
+            return Ok(());
+        };
+        let generation = match &self.generation {
+            Some(generation) => generation,
+            None => self.generation.insert(InodeState::open(runtime)?),
+        };
+        generation.epoch().fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     fn record_kernfs(&mut self, resolved: &Resolved, content: &str) -> FsResult {
@@ -563,7 +555,11 @@ impl FsOps {
             if let Some(parent) = resolved.host.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            fs::write(&resolved.host, content).map_err(|e| e.to_string())?;
+            if !aim_storage::kernfs::create(&resolved.host, 0o644, content)
+                .map_err(|e| e.to_string())?
+            {
+                aim_storage::kernfs::write(&resolved.host, content).map_err(|e| e.to_string())?;
+            }
         }
         Ok(Effect::Recorded(format!(
             "{} = {:?} (kernfs value for the syscall layer's {} emulation)",
@@ -604,7 +600,7 @@ impl FsOps {
                         }
                         Err(e) => return Err(format!("mkdir() failed on {path}: {e}")),
                     }
-                    fs::set_permissions(&resolved.host, host_permissions(mode, &resolved.host))
+                    fs::set_permissions(&resolved.host, fs::Permissions::from_mode(mode | 0o700))
                         .map_err(|e| format!("fchmodat() failed on {path}: {e}"))?;
                 }
                 if let Some((controller, root)) = self.cgroup_of(&resolved)
@@ -677,12 +673,57 @@ impl FsOps {
         }
     }
 
+    fn control_attrs(
+        &mut self,
+        r: &Resolved,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mode: Option<u32>,
+    ) -> Result<bool, String> {
+        if !self.apply
+            || !matches!(r.area, Area::Writable { .. } | Area::Kernfs { .. })
+            || r.host.exists()
+        {
+            return Ok(false);
+        }
+        if !matches!(r.area, Area::Kernfs { .. })
+            && self.cgroup_of(r).is_none()
+            && !self.map.entries().iter().any(|e| {
+                matches!(e.kind, crate::paths::MapKind::Cgroup2) && r.host.starts_with(&e.host)
+            })
+        {
+            return Ok(false);
+        }
+        match aim_storage::kernfs::change(
+            &r.host,
+            crate::guest_inode::GuestInode { uid, gid, mode },
+        ) {
+            Ok(()) => {
+                self.attrs.push(AttrRecord {
+                    guest: r.guest.clone(),
+                    uid,
+                    gid,
+                    mode,
+                });
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{}: {e}", r.guest)),
+        }
+    }
+
     /// `do_chmod`.
     pub fn chmod(&mut self, mode: u32, path: &str) -> FsResult {
         if let Some(effect) = self.cgroup_noop("chmod", path) {
             return Ok(effect);
         }
         let resolved = self.resolve(path, true)?;
+        if self.control_attrs(&resolved, None, None, Some(mode))? {
+            return Ok(Effect::Applied(format!(
+                "chmod {mode:o} {}",
+                resolved.guest
+            )));
+        }
         match &resolved.area {
             Area::Writable { .. } => {
                 if self.apply {
@@ -712,6 +753,9 @@ impl FsOps {
             return Ok(effect);
         }
         let resolved = self.resolve(path, true)?;
+        if self.control_attrs(&resolved, Some(uid), gid, None)? {
+            return Ok(Effect::Recorded(format!("chown {uid} {}", resolved.guest)));
+        }
         if self.apply
             && matches!(resolved.area, Area::Writable { .. })
             && fs::symlink_metadata(&resolved.host).is_err()
@@ -770,6 +814,10 @@ impl FsOps {
     fn read_source(&self, source: &str) -> Result<(Resolved, Option<Vec<u8>>), String> {
         let resolved = self.resolve(source, true)?;
         let bytes = match resolved.area {
+            _ if self.cgroup_of(&resolved).is_some() => Some(
+                aim_storage::kernfs::read(&resolved.host)
+                    .map_err(|e| format!("Could not read input file '{source}': {e}"))?,
+            ),
             // /proc and /sys contents come from the syscall layer, not from
             // this tree.
             Area::Kernfs { .. } | Area::HostDevice => None,
@@ -918,10 +966,7 @@ impl FsOps {
                 kind,
                 options.iter().any(|option| option == "rec"),
             );
-            if self.apply
-                && let Some(file) = &self.path_map_file
-            {
-                fs::write(file, self.map.to_file_text()).map_err(|error| error.to_string())?;
+            if self.apply && self.path_map_file.is_some() {
                 self.publish_mount_owner()?;
             }
             return Ok(Effect::Applied(format!(
@@ -991,7 +1036,10 @@ impl FsOps {
     /// view either exists already or never will.
     pub fn wait(&mut self, path: &str) -> FsResult {
         let resolved = self.resolve(path, true)?;
-        if resolved.area == Area::HostDevice || resolved.host.exists() {
+        if resolved.area == Area::HostDevice
+            || resolved.host.exists()
+            || aim_storage::kernfs::attrs(&resolved.host).is_ok()
+        {
             Ok(Effect::Applied(format!("wait {path}: present")))
         } else {
             Ok(Effect::NoOp(format!(
@@ -1025,6 +1073,29 @@ mod tests {
     }
 
     #[test]
+    fn metadata_updates_are_visible_between_writers_and_retry_failed_opens() {
+        let (_root, layout) = temp_layout("metadata");
+        let table = layout.fs_attrs_file();
+        let state = InodeState::open(&layout.runtime).unwrap();
+        let mut first = FsOps::new(layout.path_map(), table.clone(), true);
+        let mut second = FsOps::new(layout.path_map(), table.clone(), true);
+        fs::create_dir(&table).unwrap();
+        first.chmod(0o755, "/system/bin").unwrap();
+        assert!(first.attrs_writer.is_none());
+        assert!(first.generation.is_some());
+        fs::remove_dir(&table).unwrap();
+        state.epoch().store(7, Ordering::Release);
+        let mut expected = String::new();
+        for i in 0..3 {
+            let writer = if i == 1 { &mut second } else { &mut first };
+            writer.chmod(0o700 + i as u32, "/system/bin").unwrap();
+            expected.push_str(&writer.attrs().last().unwrap().line());
+            assert_eq!(fs::read_to_string(&table).unwrap(), expected);
+            assert_eq!(state.epoch().load(Ordering::Acquire), 8 + i as u64);
+        }
+    }
+
+    #[test]
     fn init_storage_bind_and_slave_keep_explicit_namespace_relations() {
         let (_root, layout) = temp_layout("storage-propagation");
         let mut ops = FsOps::new(layout.path_map(), layout.fs_attrs_file(), true);
@@ -1038,8 +1109,13 @@ mod tests {
             &["bind".into(), "rec".into()],
         )
         .unwrap();
+        let mut snapshot = fs::File::open(layout.path_map_file()).unwrap();
+        let before = fs::read_to_string(layout.path_map_file()).unwrap();
         ops.mount("none", "none", "/storage", &["slave".into(), "rec".into()])
             .unwrap();
+        let mut retained = String::new();
+        std::io::Read::read_to_string(&mut snapshot, &mut retained).unwrap();
+        assert_eq!(retained, before);
         // Later original init binds reorder map entries but retain all prior
         // namespace relationships and policies.
         ops.mkdir("/data/user_de", Some(0o755), None, None).unwrap();
@@ -1150,7 +1226,10 @@ mod tests {
         let recorded = ops.write("/proc/sys/vm/overcommit_memory", "1").unwrap();
         assert!(matches!(recorded, Effect::Recorded(_)));
         assert_eq!(
-            fs::read_to_string(layout.kernfs_dir().join("proc/sys/vm/overcommit_memory")).unwrap(),
+            aim_storage::kernfs::read_to_string(
+                layout.kernfs_dir().join("proc/sys/vm/overcommit_memory")
+            )
+            .unwrap(),
             "1"
         );
         ops.chown(1036, Some(1036), "/data/misc/x").unwrap();
@@ -1177,8 +1256,8 @@ mod tests {
         assert!(!table.contains("/data/"), "{table}");
         assert!(table.contains("\t0\t0\t755\n"), "{table}");
         // Each recording moved the layer's metadata generation.
-        let generation = fs::read(layout.runtime.join("inode-mode-epoch")).unwrap();
-        assert!(u64::from_ne_bytes(generation[..8].try_into().unwrap()) >= 3);
+        let state = InodeState::open(&layout.runtime).unwrap();
+        assert!(state.epoch().load(Ordering::Acquire) >= 3);
         assert!(matches!(
             ops.mount("tmpfs", "tmpfs", "/mnt/x", &[]).unwrap(),
             Effect::Applied(_)

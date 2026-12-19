@@ -5,11 +5,10 @@
 //! and only an empty one can be removed.
 //!
 //! Which group each task is in is kernel state shared by the processes of a
-//! boot: a text file next to the hierarchy ([`cgroup_v1::state_path`]),
-//! read and changed under `flock`, with per-process thread-inheritance fragments
-//! (`state`) so births in different processes can proceed concurrently,
-//! naming the groups of processes that left
-//! the root and of threads moved alone. A thread is in its process's group
+//! boot: a snapshot on the hierarchy directory,
+//! changed under `flock`, naming the groups
+//! of processes that left the root and of threads moved alone. A thread
+//! is in its process's group
 //! unless it was moved alone; a new thread is in its creator's, a fork
 //! child in its forking thread's. Entries name the process by its start
 //! time too, so that a reused pid is not taken for one that exited; exited
@@ -24,9 +23,7 @@ pub(super) use host::qos as clamp_qos;
 pub(crate) use host::{Policy, apply as apply_policy};
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
-use std::os::fd::AsRawFd as _;
-use std::os::unix::ffi::OsStrExt as _;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -51,10 +48,13 @@ pub struct Open {
     file: File,
     name: String,
     opener: super::cred::Identity,
-    pos: Mutex<u64>,
+    io: Mutex<()>,
 }
 
 impl Open {
+    pub(super) fn host(&self) -> PathBuf {
+        self.dir.join(&self.name)
+    }
     fn new(
         controller: Option<Controller>,
         root: PathBuf,
@@ -74,7 +74,7 @@ impl Open {
             file,
             name,
             opener,
-            pos: Mutex::new(0),
+            io: Mutex::new(()),
         })
     }
 }
@@ -157,12 +157,15 @@ fn prune(m: &mut Membership) {
 
 /// The group of thread `tid`: its own, else its process's, else the root.
 fn group_of(m: &Membership, tid: i32) -> String {
-    let owner = super::thread::owner(tid);
+    group_for_owner(m, tid, super::thread::owner(tid)).to_owned()
+}
+
+fn group_for_owner(m: &Membership, tid: i32, owner: i32) -> &str {
     m.threads
         .iter()
         .find(|(t, ..)| *t == tid)
         .or_else(|| m.processes.iter().find(|(p, ..)| *p == owner))
-        .map_or_else(|| "/".to_string(), |(.., g)| g.clone())
+        .map_or("/", |(.., g)| g.as_str())
 }
 
 /// The membership of the hierarchy at `root`, read under a shared lock.
@@ -183,24 +186,29 @@ fn checked_state(root: &Path) -> Result<Membership, Errno> {
 /// Runs `f` on the membership of the hierarchy at `root` under its lock,
 /// with exited tasks dropped, and writes back what changed.
 fn transact<R>(
+    controller: Option<Controller>,
     root: &Path,
     f: impl FnOnce(&mut Membership) -> Result<R, Errno>,
 ) -> Result<R, Errno> {
     let _own = super::fork::spawn::own_fds();
     let _policy = state::policy_lock(root, libc::LOCK_EX)?;
-    let mut file = state::lock_file(&cgroup_v1::state_path(root), libc::LOCK_EX)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(io_error)?;
+    let file = state::lock_file(root, libc::LOCK_EX)?;
+    let text = state::text(&file)?;
     let mut m = Membership::parse(&text);
-    let fragments = state::fragments(root, &mut m)?;
     prune(&mut m);
     let old = m.clone();
     let r = f(&mut m)?;
     let new = m.text();
     if new != text {
-        host::update(root, &old, &m, None)?;
-        if let Err(error) = state::commit(&mut file, &text, &new, &fragments) {
-            host::update(root, &m, &old, None)?;
+        let apply = |from, to| {
+            if host::affects_policy(controller) {
+                host::update(root, from, to, None)?;
+            }
+            Ok::<_, Errno>(())
+        };
+        apply(&old, &m)?;
+        if let Err(error) = state::replace(&file, new.as_bytes()) {
+            apply(&m, &old)?;
             return Err(error);
         }
     }
@@ -312,7 +320,7 @@ fn content(open: &Open) -> Result<Vec<u8>, Errno> {
             Ok(format!("populated {}\n", u8::from(populated)).into_bytes())
         }
         File::Controllers | File::SubtreeControl => Ok(Vec::new()),
-        _ => std::fs::read(open.dir.join(&open.name))
+        _ => aim_storage::kernfs::read(open.dir.join(&open.name))
             .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO))),
     }
 }
@@ -354,9 +362,9 @@ fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
     }
     // cpuset_can_attach_check: a cpuset with no cpus or mems takes no task.
     if open.controller == Some(Controller::Cpuset)
-        && ["cpus", "mems"]
-            .iter()
-            .any(|f| std::fs::read_to_string(open.dir.join(f)).is_ok_and(|v| v.trim().is_empty()))
+        && ["cpus", "mems"].iter().any(|f| {
+            aim_storage::kernfs::read_to_string(open.dir.join(f)).is_ok_and(|v| v.trim().is_empty())
+        })
     {
         return Err(ENOSPC);
     }
@@ -380,7 +388,7 @@ fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
         .iter()
         .map(|pid| Ok((*pid, start_of(*pid).ok_or(ESRCH)?)))
         .collect::<Result<Vec<_>, Errno>>()?;
-    transact(&open.root, |m| {
+    transact(open.controller, &open.root, |m| {
         if open.controller.is_none() {
             // cgroup_procs_write_permission uses the opener's credentials
             // at the common ancestor, not the migrating process's uid.
@@ -443,9 +451,9 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
         File::Events | File::Controllers => Err(EACCES),
         // cgroup_release_agent_write: the agent runs with every capability.
         File::ReleaseAgent if !super::cred::capable(CAP_SYS_ADMIN) => Err(EPERM),
-        file => transact(&open.root, |m| {
+        file => transact(open.controller, &open.root, |m| {
             let path = open.dir.join(&open.name);
-            let before = std::fs::read(&path).map_err(io_error)?;
+            let before = aim_storage::kernfs::read(&path).map_err(io_error)?;
             let effective = match file {
                 File::Cpus => Some(open.dir.join("effective_cpus")),
                 File::Mems => Some(open.dir.join("effective_mems")),
@@ -453,7 +461,7 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
             };
             let effective_before = effective
                 .as_ref()
-                .map(std::fs::read)
+                .map(aim_storage::kernfs::read)
                 .transpose()
                 .map_err(io_error)?;
             cgroup_v1::write(
@@ -469,8 +477,7 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
             )?;
             let affects_policy = matches!(
                 file,
-                File::Cpus
-                    | File::Shares
+                File::Shares
                     | File::Idle
                     | File::UclampMin
                     | File::UclampMax
@@ -478,9 +485,9 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
                     | File::PrioClass
             );
             if affects_policy && let Err(error) = host::update(&open.root, m, m, Some(&open.dir)) {
-                std::fs::write(path, before).map_err(io_error)?;
+                aim_storage::kernfs::write(path, before).map_err(io_error)?;
                 if let Some((path, before)) = effective.zip(effective_before) {
-                    std::fs::write(path, before).map_err(io_error)?;
+                    aim_storage::kernfs::write(path, before).map_err(io_error)?;
                 }
                 host::update(&open.root, m, m, Some(&open.dir))?;
                 return Err(error);
@@ -503,46 +510,26 @@ fn scatter(iov: &[libc::iovec], bytes: &[u8]) -> Result<usize, i32> {
 }
 
 /// A read at `pos` (the file's position when None).
-pub fn read(open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
-    let bytes = match content(open) {
-        Ok(b) => b,
-        Err(e) => return -(e as i64),
-    };
-    let mut cur = open.pos.lock().unwrap();
-    let at = pos.unwrap_or(*cur).min(bytes.len() as u64) as usize;
-    let n = user_try!(scatter(iov, &bytes[at..]));
-    if pos.is_none() {
-        *cur = (at + n) as u64;
-    }
-    n as i64
+pub fn read(fd: i32, open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
+    let bytes = user_try!(content(open));
+    let _guard = open.io.lock().unwrap();
+    super::control::at_offset(fd, pos, |at| {
+        let at = at.min(bytes.len() as u64) as usize;
+        user_try!(scatter(iov, &bytes[at..])) as i64
+    })
 }
 
-/// A write at `pos` (the file's position when None): each one is a value
-/// of its own (`cgroup_file_write`).
-pub fn write(open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
+/// Each write is a value of its own (`cgroup_file_write`).
+pub fn write(fd: i32, open: &Open, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
     let input = user_try!(gather(iov));
-    let mut cur = open.pos.lock().unwrap();
-    let offset = pos.unwrap_or(*cur);
-    let r = write_at(open, &input, offset);
-    if r > 0 && pos.is_none() {
-        *cur += r as u64;
-    }
-    r
+    let _guard = open.io.lock().unwrap();
+    super::control::at_offset(fd, pos, |offset| write_at(open, &input, offset))
 }
 
 /// `seq_lseek`: SEEK_SET and SEEK_CUR.
-pub fn lseek(open: &Open, offset: i64, whence: i32) -> i64 {
-    let mut cur = open.pos.lock().unwrap();
-    let new = match whence {
-        libc::SEEK_SET => offset,
-        libc::SEEK_CUR => *cur as i64 + offset,
-        _ => return -(EINVAL as i64),
-    };
-    if new < 0 {
-        return -(EINVAL as i64);
-    }
-    *cur = new as u64;
-    new
+pub fn lseek(fd: i32, open: &Open, offset: i64, whence: i32) -> i64 {
+    let _guard = open.io.lock().unwrap();
+    super::control::seek(fd, None, offset, whence)
 }
 
 /// Makes `fd`, a file `open` just opened at `host` in the hierarchy of
@@ -552,34 +539,6 @@ pub(super) fn opened(fd: i32, host: &Path, controller: Option<Controller>, root:
     if let Some(open) = Open::new(controller, root, host, opener) {
         fdtab::insert(fd, Kind::Cgroup(Arc::new(open)));
     }
-}
-
-/// `fd`, an inherited or received descriptor, is a control file if its
-/// host file is one; the caller's credentials stand for the opener's.
-pub(super) fn adopt(fd: i32) -> bool {
-    let hierarchies = hierarchies();
-    if hierarchies.is_empty() {
-        return false;
-    }
-    let mut buf = vec![0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH into a PATH_MAX buffer.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
-        return false;
-    }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let host = PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len]));
-    let Some((controller, root)) = hierarchies.into_iter().find(|(_, root)| {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        host.starts_with(&root)
-    }) else {
-        return false;
-    };
-    let root = std::fs::canonicalize(&root).unwrap_or(root);
-    if !host.is_file() {
-        return false;
-    }
-    opened(fd, &host, controller, root);
-    matches!(fdtab::get(fd), Some(Kind::Cgroup(_)))
 }
 
 /// After a mkdir at `host` (guest `guest`) in the hierarchy: the new
@@ -597,18 +556,18 @@ pub(super) fn made_group(host: &Path, guest: &str) -> Result<(), Errno> {
     .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
     let id = super::cred::current();
     let (uid, gid) = (id.uid[3], id.gid[3]);
-    for (file, mode) in made {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        let path = std::ffi::CString::new(file.as_os_str().as_bytes()).map_err(|_| EINVAL)?;
-        super::attrs::record(
-            super::attrs::Host::Path(&path),
-            || format!("{guest}/{name}"),
-            super::attrs::Attr {
-                uid: Some(uid),
-                gid: Some(gid),
-                mode: Some(mode),
-            },
-        );
+    if uid != 0 || gid != 0 {
+        for (file, _) in made {
+            aim_storage::kernfs::change(
+                &file,
+                aim_storage::guest_inode::GuestInode {
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    mode: None,
+                },
+            )
+            .map_err(io_error)?;
+        }
     }
     Ok(())
 }
@@ -627,7 +586,7 @@ pub(super) fn remove(guest: &str, host: &Path, directory: bool) -> Option<i64> {
     if host == root || !cgroup_v1::children(host).is_empty() || populated(&root, host) {
         return Some(-(EBUSY as i64));
     }
-    Some(match std::fs::remove_dir_all(host) {
+    Some(match aim_storage::kernfs::remove_group(host) {
         Ok(()) => 0,
         Err(e) => -(crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64),
     })
@@ -661,7 +620,7 @@ pub(super) fn rename(old_guest: &str, old: &Path, new_guest: &str, new: &Path) -
         cgroup_v1::group_path(old, &root),
         cgroup_v1::group_path(new, &root),
     );
-    let result = transact(&root, |m| {
+    let result = transact(controller, &root, |m| {
         std::fs::rename(old, new)
             .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
         for (.., g) in m.processes.iter_mut().chain(m.threads.iter_mut()) {
@@ -699,12 +658,12 @@ pub fn proc_cgroup(_pid: i32, tid: i32) -> String {
 pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
     let _own = super::fork::spawn::own_fds();
     let roots = hierarchies();
-    if roots.is_empty() {
-        return Ok(());
-    }
-    let start = own_start().ok_or(ESRCH)?;
-    for (_, root) in roots {
-        state::inherit(&root, creator, tid, start)?;
+    let _policy = state::inherit(&roots, creator, tid)?;
+    if roots.iter().any(|(controller, _)| controller.is_some()) {
+        // Writers publish the creator's constraints under the exclusive
+        // policy lock. The child belongs to exactly the same groups.
+        let parent = super::thread::find(creator).ok_or(ESRCH)?;
+        host::refresh(&[(tid, host::Policy::of(&parent))])?;
     }
     Ok(())
 }
@@ -713,11 +672,8 @@ pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
 /// process, which must not inherit its group.
 pub fn thread_gone(tid: i32) {
     for (_, root) in hierarchies() {
-        if snapshot(&root).threads.iter().any(|(t, ..)| *t == tid) {
-            let _ = transact(&root, |m| {
-                m.threads.retain(|(t, ..)| *t != tid);
-                Ok(())
-            });
+        if let Err(error) = state::remove_thread(&root, tid) {
+            eprintln!("cgroup thread removal failed for tid {tid}: errno={error}");
         }
     }
 }
@@ -727,9 +683,9 @@ pub fn thread_gone(tid: i32) {
 pub fn exec_reset() {
     let pid = me();
     let other = |t: i32| t != pid && super::thread::owner(t) == pid;
-    for (_, root) in hierarchies() {
+    for (controller, root) in hierarchies() {
         if snapshot(&root).threads.iter().any(|(t, ..)| other(*t)) {
-            let _ = transact(&root, |m| {
+            let _ = transact(controller, &root, |m| {
                 m.threads.retain(|(t, ..)| !other(*t));
                 Ok(())
             });
@@ -765,7 +721,7 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
         let Some((_, group)) = groups.iter().find(|(name, _)| name == controller_name(c)) else {
             continue;
         };
-        if let Err(error) = transact(&root, |m| {
+        if let Err(error) = transact(c, &root, |m| {
             m.processes.retain(|(p, ..)| *p != pid);
             m.threads.retain(|(t, ..)| super::thread::owner(*t) != pid);
             m.processes.push((pid, start, group.clone()));
@@ -777,26 +733,26 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     }
 }
 
-/// Rebuild derived host policy after a new host thread/process starts.
+/// Rebuild host policy at process startup and on scheduler changes.
 /// The membership remains the owner; these cache fields are not fork state.
 pub fn refresh_own() -> Result<(), Errno> {
     let Some((_, root)) = vfs::cgroup_v1_hierarchies().into_iter().next() else {
         return Ok(());
     };
     let _own = super::fork::spawn::own_fds();
-    let _policy = state::policy_lock(&root, libc::LOCK_SH)?;
+    // A full refresh must not publish a snapshot taken partway through
+    // another thread's inheritance across hierarchies.
+    let _policy = state::policy_lock(&root, libc::LOCK_EX)?;
     let state = checked_state(&root)?;
-    host::apply(&host::policies(&root, &state, me())?).map(|_| ())
+    host::refresh(&host::policies(&root, &state, me())?)
 }
 
-/// Fork of an open control file: what it is, its opener's uid and
-/// position.
+/// Fork carries the opener's credentials. The inherited descriptor owns the offset.
 pub(super) fn save_open(w: &mut super::fork_state::Writer, open: &Open) {
     w.str(controller_name(open.controller));
     w.path(&open.root);
     w.path(&open.dir.join(&open.name));
     w.str(&open.opener.to_text());
-    w.u64(*open.pos.lock().unwrap());
 }
 
 pub(super) fn restore_open(r: &mut super::fork_state::Reader) -> Option<Arc<Open>> {
@@ -809,9 +765,7 @@ pub(super) fn restore_open(r: &mut super::fork_state::Reader) -> Option<Arc<Open
     let root = r.path();
     let host = r.path();
     let opener = super::cred::Identity::parse(&r.str()).ok()?;
-    let pos = r.u64();
     let open = Open::new(controller, root, &host, opener)?;
-    *open.pos.lock().unwrap() = pos;
     Some(Arc::new(open))
 }
 
@@ -833,6 +787,20 @@ mod tests {
             threads: Vec::new(),
         };
         assert_eq!(group_of(&only_process, owner), "/background");
+    }
+
+    #[test]
+    fn verified_owner_supplies_the_group_only_without_a_thread_override() {
+        let m = Membership {
+            processes: vec![
+                (10, (0, 0), "/background".into()),
+                (20, (0, 0), "/other".into()),
+            ],
+            threads: vec![(21, (0, 0), "/".into())],
+        };
+        assert_eq!(group_for_owner(&m, 23, 10), "/background");
+        assert_eq!(group_for_owner(&m, 21, 10), "/");
+        assert_eq!(group_for_owner(&m, 22, 30), "/");
     }
 
     /// A membership change affects the tasks whose first entry it changes,

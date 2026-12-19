@@ -92,6 +92,11 @@ fn selected(guest: &str) -> Result<SessionKey, Errno> {
         .map(|(_, key)| key)
         .ok_or(ENOENT)
 }
+fn below_root(guest: &str) -> bool {
+    guest
+        .strip_prefix(ROOT)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
 pub fn node(guest: &str) -> Option<Result<Node, Errno>> {
     if guest == "/sys/fs/fuse" {
         return Some(Ok(Node::Dir(vec![Entry::new(
@@ -110,7 +115,7 @@ pub fn node(guest: &str) -> Option<Result<Node, Errno>> {
             )
         }));
     }
-    if !guest.starts_with(&format!("{ROOT}/")) {
+    if !below_root(guest) {
         return None;
     }
     Some((|| {
@@ -127,7 +132,7 @@ pub fn node(guest: &str) -> Option<Result<Node, Errno>> {
     })())
 }
 pub fn open(guest: &str, flags: u64) -> Option<i64> {
-    if !guest.starts_with(&format!("{ROOT}/")) || !guest.ends_with("/abort") {
+    if !below_root(guest) || !guest.ends_with("/abort") {
         return None;
     }
     let key = match selected(guest) {
@@ -140,9 +145,10 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
     if super::cred::current().uid[3] != 0 {
         return Some(-(crate::errno::EACCES as i64));
     }
-    Some(super::knob::open(
+    Some(super::control::transaction(
+        guest,
         &[],
-        flags & 0o2000000 != 0,
-        super::knob::Knob::FuseAbort(key),
+        flags,
+        Some(super::knob::Knob::FuseAbort(key)),
     ))
 }

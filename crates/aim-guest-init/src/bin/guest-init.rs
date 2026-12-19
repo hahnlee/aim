@@ -1,9 +1,9 @@
 //! `guest-init --image <derived-root> --data <writable-root> --dry-run|--run
 //! [--only svc1,svc2] [--exclude svc1,svc2] [--runtime DIR] [--linux-run PATH]
-//! [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]
+//! [--gpu DIR | --gpu-daemon DIR] [--vulkan DIR] [--display SOCKET] [--trace]
 //! [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]]
 //! [--binder-shadow SERVICES --binder-shadow-log FILE] [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]
-//! [--ce-keychain FILE]`
+//! [--image-logd PATH] [--android-logd | --private-logd PATH]`
 //!
 //! Development entry point for aimd's init role. With `--run`, the data
 //! directory's persistent content lives in a case-sensitive disk image
@@ -15,9 +15,6 @@
 //! (`sys.powerctl` `reboot,...`) boots again in the same process.
 //! `--package-constructor-capture` captures the initial construction only;
 //! automatic reboots consume the option and preserve its immutable output.
-//! `--ce-keychain` keeps the users' CE secrets in that keychain file, made
-//! if missing, instead of the Mac user's keychain: a throwaway data
-//! directory's (`aim_storage::data::keychain_of`, ADR 0016).
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -32,10 +29,10 @@ use aim_guest_init::{Boot, BootOptions, RunMode, boot};
 fn usage() -> ! {
     eprintln!(
         "usage: guest-init --image DIR --data DIR (--dry-run | --run) [--only a,b] [--exclude a,b] [--runtime DIR]\n\
-         \x20                 [--linux-run PATH] [--gpu DIR] [--vulkan DIR] [--display SOCKET] [--trace]\n\
+         \x20                 [--linux-run PATH] [--gpu DIR | --gpu-daemon DIR] [--vulkan DIR] [--display SOCKET] [--trace]\n\
          \x20                 [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]] [--binder-shadow a,b --binder-shadow-log FILE]\n\
          \x20                 [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]\n\
-         \x20                 [--ce-keychain FILE]\n\
+         \x20                 [--image-logd PATH] [--android-logd | --private-logd PATH]\n\
          \x20 --package-constructor-capture DIR captures the initial construction once; automatic reboots preserve the output and omit this option."
     );
     std::process::exit(2);
@@ -84,6 +81,7 @@ fn main() {
     let mut only = None;
     let mut exclude = BTreeSet::new();
     let mut linux_run = None;
+    let mut gpu_daemon = None;
     let (mut gpu, mut vulkan, mut display) = (None, None, None);
     let mut trace = false;
     let mut binder_trace = None;
@@ -93,12 +91,17 @@ fn main() {
     let mut androidboot = Vec::new();
     let mut quiet = false;
     let mut userdata = None;
-    let mut ce_keychain = None;
+    let mut private_logd = None;
+    let mut image_logd = None;
+    let mut android_logd = false;
     let mut package_constructor_capture = None;
     while let Some(arg) = args.next() {
         let option_index = argument_count - args.len() - 1;
         let mut value = || args.next().unwrap_or_else(|| usage());
         match arg.as_str() {
+            "--image-logd" => image_logd = Some(PathBuf::from(value())),
+            "--android-logd" => android_logd = true,
+            "--private-logd" => private_logd = Some(PathBuf::from(value())),
             "--image" => image = Some(PathBuf::from(value())),
             "--data" => data = Some(PathBuf::from(value())),
             "--runtime" => runtime = Some(PathBuf::from(value())),
@@ -121,6 +124,7 @@ fn main() {
             ),
             "--linux-run" => linux_run = Some(PathBuf::from(value())),
             "--gpu" => gpu = Some(PathBuf::from(value())),
+            "--gpu-daemon" => gpu_daemon = Some(PathBuf::from(value())),
             "--vulkan" => vulkan = Some(PathBuf::from(value())),
             "--display" => display = Some(PathBuf::from(value())),
             "--trace" => trace = true,
@@ -146,7 +150,6 @@ fn main() {
             "--binder-shadow-log" => binder_shadow_log = Some(PathBuf::from(value())),
             "--quiet" => quiet = true,
             "--userdata" => userdata = Some(PathBuf::from(value())),
-            "--ce-keychain" => ce_keychain = Some(PathBuf::from(value())),
             "--package-constructor-capture" => {
                 package_constructor_capture = Some(PathBuf::from(value()));
                 capture_arguments.push(option_index);
@@ -170,8 +173,16 @@ fn main() {
     let mut options = BootOptions::new(image, data, mode);
     options.runtime = runtime;
     options.only = only;
+    let full_boot = mode == RunMode::Run && options.only.is_none() && !exclude.contains("logd");
+    if private_logd.is_some() && (android_logd || !full_boot) {
+        usage();
+    }
     options.exclude = exclude;
     options.linux_run = linux_run;
+    if gpu.is_some() && gpu_daemon.is_some() {
+        usage();
+    }
+    options.gpu_daemon = gpu_daemon;
     options.gpu = gpu;
     options.vulkan = vulkan;
     options.display = display;
@@ -189,7 +200,6 @@ fn main() {
     };
     options.timeout = timeout;
     options.userdata = userdata;
-    options.ce_keychain = ce_keychain;
     options.merge_androidboot(androidboot);
     let mut boot = match Boot::prepare(options) {
         Ok(boot) => boot,
@@ -203,6 +213,18 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if full_boot
+        && !android_logd
+        && private_logd.is_none()
+        && boot.property("ro.vendor.aim.logd").as_deref() == Some("native")
+    {
+        private_logd = image_logd;
+    }
+    if let Some(program) = private_logd {
+        if let Err(error) = boot.start_private_logd(&program) {
+            boot.executor.fatal = Some(format!("private logd: {error}"));
+        }
+    }
     let report = boot.run().clone();
     // A process generation can retain kernel mappings after its Rust owners
     // have shut down. Its parent detaches after exit; on reboot, the next

@@ -1,0 +1,53 @@
+// Fixed-width GLES commands. Pointer-sized values here are offsets in
+// bound GPU buffers. The server checks the binding before using them.
+commands! {
+    glActiveTexture(texture: u32);
+    glBindRenderbuffer(target: u32, renderbuffer: u32);
+    glBindSampler(unit: u32, sampler: u32);
+    glBindTexture(target: u32, texture: u32);
+    glBlendEquation(mode: u32);
+    glBlendEquationSeparate(modeRGB: u32, modeAlpha: u32);
+    glBlendFunc(sfactor: u32, dfactor: u32);
+    glBlendFuncSeparate(sfactorRGB: u32, dfactorRGB: u32, sfactorAlpha: u32, dfactorAlpha: u32);
+    glClearDepthf(d: f32);
+    glClearStencil(s: i32);
+    glColorMask(red: u8, green: u8, blue: u8, alpha: u8);
+    glCullFace(mode: u32);
+    glDeleteProgram(program: u32);
+    glDeleteShader(shader: u32);
+    glDepthFunc(func: u32);
+    glDepthMask(flag: u8);
+    glDepthRangef(n: f32, f: f32);
+    glDetachShader(program: u32, shader: u32);
+    glFramebufferRenderbuffer(target: u32, attachment: u32, renderbuffertarget: u32, renderbuffer: u32);
+    glFramebufferTexture2D(target: u32, attachment: u32, textarget: u32, texture: u32, level: i32);
+    glFramebufferTexture2DMultisampleEXT(target: u32, attachment: u32, textarget: u32, texture: u32, level: i32, samples: i32);
+    glFrontFace(mode: u32);
+    glGenerateMipmap(target: u32);
+    glLineWidth(width: f32);
+    glProgramParameteri(program: u32, pname: u32, value: i32);
+    glRenderbufferStorage(target: u32, internalformat: u32, width: i32, height: i32);
+    glRenderbufferStorageMultisampleEXT(target: u32, samples: i32, internalformat: u32, width: i32, height: i32);
+    glSamplerParameterf(sampler: u32, pname: u32, param: f32);
+    glSamplerParameteri(sampler: u32, pname: u32, param: i32);
+    glStencilFunc(func: u32, r#ref: i32, mask: u32);
+    glStencilFuncSeparate(face: u32, func: u32, r#ref: i32, mask: u32);
+    glStencilMask(mask: u32);
+    glStencilMaskSeparate(face: u32, mask: u32);
+    glStencilOp(fail: u32, zfail: u32, zpass: u32);
+    glStencilOpSeparate(face: u32, sfail: u32, dpfail: u32, dppass: u32);
+    glTexParameterf(target: u32, pname: u32, param: f32);
+    glTexParameteri(target: u32, pname: u32, param: i32);
+    glTexStorage2D(target: u32, levels: i32, internalformat: u32, width: i32, height: i32);
+    glUniform1f(location: i32, v0: f32);
+    glUniform1i(location: i32, v0: i32);
+    glUniform2f(location: i32, v0: f32, v1: f32);
+    glUniform2i(location: i32, v0: i32, v1: i32);
+    glUniform3f(location: i32, v0: f32, v1: f32, v2: f32);
+    glUniform3i(location: i32, v0: i32, v1: i32, v2: i32);
+    glUniform4f(location: i32, v0: f32, v1: f32, v2: f32, v3: f32);
+    glUniform4i(location: i32, v0: i32, v1: i32, v2: i32, v3: i32);
+    glValidateProgram(program: u32);
+    glVertexAttribDivisor(index: u32, divisor: u32);
+    glVertexAttribIPointer(index: u32, size: i32, r#type: u32, stride: i32, pointer: usize) requires 0x8894;
+}

@@ -557,6 +557,7 @@ impl Layout {
         // A SIGKILLed boot's watcher is still killing its processes, which
         // would otherwise run beside this boot's.
         aim_storage::process_namespace::wait_for_watcher(&self.identity_dir().join("by-pid"))?;
+        aim_storage::kernfs::retire(&self.runtime)?;
         let swept = self.runtime.with_file_name(format!(".{name}.swept"));
         fs::create_dir_all(&swept)?;
         let stamp = std::time::SystemTime::now()
@@ -588,8 +589,7 @@ impl Layout {
                 )));
             }
             if ours {
-                make_writable_recursive(&self.runtime);
-                fs::remove_dir_all(&self.runtime)?;
+                remove_runtime(&self.runtime)?;
             }
         }
         fs::create_dir_all(&self.runtime)?;
@@ -616,17 +616,13 @@ impl Layout {
         ] {
             fs::create_dir_all(dir)?;
         }
-        // The syscall layer's own unnamed files (`vfs::unnamed_file`),
-        // made here so that no guest umask decides its mode.
-        let scratch = self.runtime.join("scratch");
-        fs::create_dir(&scratch)?;
-        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700))?;
+        // Init owns the namespace for the lifetime of this boot.
+        aim_storage::kernfs::InodeState::open(&self.identity_dir().join("by-pid"))?;
         // The kernel log: the syscall layer keeps its ring in /dev/kmsg,
         // and knows /proc/kmsg by this file (`sys/kmsg.rs`).
         fs::write(self.dev_dir().join("kmsg"), b"")?;
         let proc_kmsg = self.kernfs_dir().join("proc/kmsg");
-        fs::write(&proc_kmsg, b"")?;
-        fs::set_permissions(&proc_kmsg, fs::Permissions::from_mode(0o400))?;
+        aim_storage::kernfs::create(&proc_kmsg, 0o400, [])?;
         Ok(())
     }
 
@@ -669,8 +665,19 @@ fn remove_in_background(dir: PathBuf) -> io::Result<Sweep> {
     let thread = std::thread::Builder::new()
         .name("runtime-sweep".into())
         .spawn(move || {
-            make_writable_recursive(&dir);
-            let _ = fs::remove_dir_all(&dir);
+            // Cleanup shares the host volume with DATA attachment and boot I/O.
+            let error = unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0)
+            };
+            if error != 0 {
+                eprintln!(
+                    "guest-init: sweep QoS: {}",
+                    io::Error::from_raw_os_error(error)
+                );
+            }
+            if let Err(error) = remove_runtime(&dir) {
+                eprintln!("guest-init: sweeping {}: {error}", dir.display());
+            }
         })?;
     Ok(Sweep(Some(thread)))
 }
@@ -687,23 +694,35 @@ impl Drop for Sweep {
     }
 }
 
-fn make_writable_recursive(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.file_type().is_symlink() {
-        return;
+// Darwin checks the parent directory on unlink. A file can have another
+// name outside the retired tree, so never change its permissions.
+fn remove_runtime(path: &Path) -> io::Result<()> {
+    aim_storage::kernfs::retire(path)?;
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            allow_directory_removal(path)?;
+            fs::remove_dir_all(path)
+        }
+        result => result,
+    }
+}
+
+fn allow_directory_removal(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(());
     }
     let mode = metadata.permissions().mode();
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
-    if metadata.is_dir()
-        && let Ok(read) = fs::read_dir(path)
-    {
-        for entry in read.flatten() {
-            make_writable_recursive(&entry.path());
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            allow_directory_removal(&entry.path())?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -750,6 +769,28 @@ mod tests {
     }
 
     #[test]
+    fn runtime_cleanup_preserves_linked_files_and_handles_restricted_directories() {
+        let dir = std::env::temp_dir().join(format!("aim-runtime-cleanup-{}", std::process::id()));
+        let runtime = dir.join("runtime");
+        let nested = runtime.join("restricted");
+        fs::create_dir_all(&nested).unwrap();
+        let original = dir.join("original");
+        fs::write(&original, b"keep").unwrap();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::hard_link(&original, nested.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&dir, nested.join("outside")).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o000)).unwrap();
+        remove_runtime(&runtime).unwrap();
+        assert!(!runtime.exists());
+        assert_eq!(fs::read(&original).unwrap(), b"keep");
+        assert_eq!(
+            fs::metadata(&original).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn prepared_runtime_contains_the_actual_pty_namespace_directory() {
         let dir = std::env::temp_dir().join(format!("aim-runtime-pts-{}", std::process::id()));
         let layout = Layout::new(
@@ -760,8 +801,7 @@ mod tests {
         layout.prepare_runtime().unwrap();
         let pts = layout.dev_dir().join("pts");
         assert!(fs::metadata(&pts).unwrap().is_dir());
-        let scratch = fs::metadata(layout.runtime.join("scratch")).unwrap();
-        assert_eq!(scratch.permissions().mode() & 0o7777, 0o700);
+        assert!(!layout.runtime.join("scratch").exists());
         assert_eq!(layout.path_map().lookup("/dev/pts/3").0, pts.join("3"));
         fs::remove_dir_all(dir).unwrap();
     }

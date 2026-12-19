@@ -50,10 +50,15 @@ impl Guest {
         }
         // A value init wrote (docs/guest-init-contract.md section 7).
         std::fs::create_dir_all(runtime.join("kernfs/proc/sys/kernel")).unwrap();
-        std::fs::write(runtime.join("kernfs/proc/sys/kernel/panic_on_oops"), "1\n").unwrap();
+        aim_storage::kernfs::create(
+            &runtime.join("kernfs/proc/sys/kernel/panic_on_oops"),
+            0o644,
+            "1\n",
+        )
+        .unwrap();
         // The kernel log's ring and /proc/kmsg, as guest-init makes them.
         std::fs::write(runtime.join("dev/kmsg"), b"").unwrap();
-        std::fs::write(runtime.join("kernfs/proc/kmsg"), b"").unwrap();
+        aim_storage::kernfs::create(&runtime.join("kernfs/proc/kmsg"), 0o400, b"").unwrap();
         let map = runtime.join("path-map");
         let r = runtime.display();
         std::fs::write(
@@ -183,6 +188,19 @@ impl Drop for Guest {
 }
 
 fn check(name: &str, args: &[&str]) {
+    check_output(name, args, |_| {});
+}
+
+fn native_children(out: &str, count: usize) {
+    assert_eq!(
+        out.matches("[native-fork] ready pid=").count(),
+        count,
+        "{out}"
+    );
+    assert!(!out.contains("[native-fork] fallback"), "{out}");
+}
+
+fn check_output(name: &str, args: &[&str], verify: impl FnOnce(&str)) {
     let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
         aim_paths::skip("the pinned NDK or the extracted image is missing");
         return;
@@ -194,6 +212,37 @@ fn check(name: &str, args: &[&str]) {
     let (ok, out) = g.run(&argv);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "{name} failed:\n{out}");
+    verify(&out);
+}
+
+#[test]
+fn bionic_runtime() {
+    let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
+        aim_paths::skip("the pinned NDK or the extracted image is missing");
+        return;
+    };
+    for variant in [None, Some("control/libc.so"), Some("libc.so")] {
+        let guest = Guest::new(&image, "t_bionic");
+        if let Some(name) = variant {
+            let file = aim_paths::out().join("bionic").join(name);
+            let Some(lib) = aim_paths::input(file, "bionic") else {
+                return;
+            };
+            guest.map("/apex/com.android.runtime/lib64/bionic/libc.so", &lib);
+        }
+        let program = guest.build(&clang, "t_bionic");
+        let (ok, out) = guest.run(&[&program]);
+        assert!(ok && out.contains("PASS"), "{variant:?}: {out}");
+
+        let cpus = guest.runtime.join("possible");
+        std::fs::write(&cpus, "0,2-4,6\n").unwrap();
+        guest.map("/sys/devices/system/cpu/possible", &cpus);
+        let online = guest.runtime.join("online");
+        std::fs::write(&online, "0,2-3\n").unwrap();
+        guest.map("/sys/devices/system/cpu/online", &online);
+        let (ok, out) = guest.run(&[&program, "redirected"]);
+        assert!(ok && out.contains("PASS"), "{variant:?}: {out}");
+    }
 }
 
 #[test]
@@ -223,7 +272,7 @@ fn posix_record_locks() {
 
 #[test]
 fn posix_record_lock_stress() {
-    check("t_posix_lock_stress", &[]);
+    check_output("t_posix_lock_stress", &[], |out| native_children(out, 6));
 }
 
 #[test]
@@ -325,6 +374,9 @@ fn pseudo_terminals() {
             ok && output.contains("PASS"),
             "PTY owner process lifecycle failed: {output}"
         );
+        if args.len() == 1 {
+            native_children(&output, 7);
+        }
     }
 }
 
@@ -357,6 +409,11 @@ fn pseudo_terminal_exec_hangup() {
         output.contains("stage=in-place.close-on-exec"),
         "in-place exec was not exercised: {output}"
     );
+}
+
+#[test]
+fn abstract_unix_socket_inventory() {
+    check("t_proc_unix", &[]);
 }
 
 #[test]
@@ -548,7 +605,7 @@ fn cpu_timers() {
 
 #[test]
 fn interval_timers() {
-    check("t_itimer", &[]);
+    check_output("t_itimer", &[], |out| native_children(out, 3));
 }
 
 /// A process that dies of a fault its crash handler took (debuggerd's,
@@ -599,8 +656,55 @@ fn jit() {
 }
 
 #[test]
+fn memfd_broker() {
+    let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
+        aim_paths::skip("the pinned NDK or the extracted image is missing");
+        return;
+    };
+    let guest = Guest::new(&image, "memfd_broker");
+    let program = guest.build(&clang, "t_memfd");
+    let name = format!("dev.aim.test.extent.{}", std::process::id());
+    let _server = aim_binder_host::server::Server::start(&name).unwrap();
+    let (ok, out) = guest.run(&["--binder", &name, &program, "--transfer"]);
+    println!("{out}");
+    assert!(
+        ok && out.contains("ok daemon_description")
+            && out.contains("ok executable_transfer")
+            && out.contains("PASS"),
+        "{out}"
+    );
+}
+
+#[test]
 fn memfd() {
-    check("t_memfd", &[]);
+    check("t_memfd", &["--transfer"]);
+}
+
+#[test]
+fn memfd_exec_with_and_without_a_live_descriptor() {
+    let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
+        aim_paths::skip("the pinned NDK or the extracted image is missing");
+        return;
+    };
+    let name = format!("dev.aim.test.memfd.exec.{}", std::process::id());
+    let _server = aim_binder_host::server::Server::start(&name).unwrap();
+    let guest = Guest::new(&image, "memfd_exec");
+    let program = guest.build(&clang, "t_memfd");
+    for (mode, stage) in [
+        ("--closed", "stage=in-place.close-on-exec"),
+        ("--open", "stage=relaunch.host-exec"),
+    ] {
+        let (ok, out) = guest.run(&["--binder", &name, "--trace", &program, mode]);
+        assert!(
+            ok && out.contains("PASS") && out.contains(stage),
+            "daemon {mode}: {out}"
+        );
+        let (ok, out) = guest.run(&["--trace", &program, mode]);
+        assert!(
+            ok && out.contains("PASS") && out.contains(stage),
+            "{mode}: {out}"
+        );
+    }
 }
 
 /// vm.memfd_noexec at each scope, as init would write it.
@@ -615,7 +719,8 @@ fn memfd_noexec() {
     std::fs::create_dir_all(&vm).unwrap();
     let prog = g.build(&clang, "t_memfd");
     for scope in ["0", "1", "2"] {
-        std::fs::write(vm.join("memfd_noexec"), format!("{scope}\n")).unwrap();
+        aim_storage::kernfs::create(&vm.join("memfd_noexec"), 0o644, []).unwrap();
+        aim_storage::kernfs::write(vm.join("memfd_noexec"), format!("{scope}\n")).unwrap();
         let (ok, out) = g.run(&[&prog, "--noexec", scope]);
         println!("{out}");
         assert!(
@@ -637,7 +742,8 @@ fn protected_hardlinks() {
     std::fs::create_dir_all(&fs).unwrap();
     let prog = g.build(&clang, "t_hardlink");
     for value in ["0", "1"] {
-        std::fs::write(fs.join("protected_hardlinks"), format!("{value}\n")).unwrap();
+        aim_storage::kernfs::create(&fs.join("protected_hardlinks"), 0o644, []).unwrap();
+        aim_storage::kernfs::write(fs.join("protected_hardlinks"), format!("{value}\n")).unwrap();
         let (ok, out) = g.run(&[&prog, "/data/local/tmp", value]);
         println!("{out}");
         assert!(
@@ -688,6 +794,16 @@ fn cgroup_v1_hierarchies() {
     let (ok, out) = g.run(&[&prog]);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_cgroup failed:\n{out}");
+    fn directories_only(root: &std::path::Path) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(path.is_dir(), "unexpected host file {path:?}");
+            directories_only(&path);
+        }
+    }
+    directories_only(&unified);
+    directories_only(&g.runtime.join("cgroup-v1"));
+    assert!(!g.runtime.join("cgroup.tasks").exists());
 }
 
 /// The native scheduler sees cgroup transitions, including another process.
@@ -814,7 +930,7 @@ fn netlink_audit_and_generic() {
 
 #[test]
 fn netlink_user_unicast() {
-    check("t_nlunicast", &[]);
+    check_output("t_nlunicast", &[], |out| native_children(out, 3));
 }
 
 #[test]
@@ -859,6 +975,7 @@ fn lmkd() {
     let (ok, out) = g.run(&[&prog, "/data/local/tmp/lmkd"]);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_lmkd failed:\n{out}");
+    native_children(&out, 2);
 }
 
 /// The host priority of the thread of `pid` named `name`.
@@ -1003,7 +1120,7 @@ fn remote_nice_steps(
         std::fs::create_dir_all(&group).unwrap();
         populate(Controller::Cpu, &root, None).unwrap();
         populate(Controller::Cpu, &group, Some(&root)).unwrap();
-        std::fs::write(group.join(name), value).unwrap();
+        aim_storage::kernfs::write(group.join(name), value).unwrap();
         let mut map = std::fs::OpenOptions::new()
             .append(true)
             .open(&g.map)
@@ -1201,6 +1318,25 @@ fn apk_library() {
     let at = apk.windows(4).position(|w| w == b"\x7fELF").unwrap() as u64;
     let host = g.runtime.join("data/local/tmp/app.apk");
     std::fs::write(&host, &apk).unwrap();
+    // Neither fd went through guest open. The same sites must be found
+    // in the standalone ELF and at their relocated offsets in the APK.
+    let sites_at = |path: &Path, offset| {
+        let file = std::fs::File::open(path).unwrap();
+        let aim_linux_abi::xrt::ExecSource::LoadTime(Some(sites)) =
+            aim_linux_abi::xrt::exec_source(file.as_raw_fd(), offset)
+        else {
+            panic!("missing sites for {}", path.display());
+        };
+        sites
+    };
+    let plain = sites_at(&so, 0);
+    let embedded = sites_at(&host, at);
+    assert!(!plain.sites.is_empty());
+    assert_eq!(plain.sites.len(), embedded.sites.len());
+    for (&(offset, kind, rt), &actual) in plain.sites.iter().zip(&embedded.sites) {
+        assert_eq!((at + offset, kind, rt), actual);
+    }
+
     for run in 0..2 {
         let (ok, out) = g.run(&[&prog, "/data/local/tmp/app.apk!/lib/arm64-v8a/libapk.so"]);
         println!("{out}");
@@ -1341,13 +1477,14 @@ fn uevents() {
     let g = Guest::new(&image, "t_uevent");
     let usb = g.runtime.join("kernfs/sys/class/android_usb/android0");
     std::fs::create_dir_all(&usb).unwrap();
-    std::fs::write(usb.join("enable"), "0").unwrap();
+    aim_storage::kernfs::create(&usb.join("enable"), 0o644, "0").unwrap();
     let prog = g.build(&clang, "t_uevent");
     let socket = g.runtime.join("display.sock");
     let _devs = Devices::create(&device_dir(&socket), devices(1080, 1920, 254.0, 254.0)).unwrap();
     let (ok, out) = g.run(&["--display", socket.to_str().unwrap(), &prog]);
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_uevent failed:\n{out}");
+    native_children(&out, 1);
 }
 
 #[test]
@@ -1394,6 +1531,7 @@ fn uevents_hotplug() {
         vec![guest.into()],
     );
     assert_eq!(controller.join().unwrap(), b"arq");
+    native_children(&out, 1);
     println!("{out}");
     assert!(
         ok && out.contains("PASS"),
@@ -1457,3 +1595,6 @@ fn inherited_init_sockets() {
     println!("{out}");
     assert!(ok && out.contains("PASS"), "t_inherit failed:\n{out}");
 }
+
+#[path = "ndk/log_ingress.rs"]
+mod log_ingress;

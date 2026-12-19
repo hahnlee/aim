@@ -5,18 +5,19 @@
 mod aidl;
 mod angle;
 mod art;
+mod bionic;
 mod boot_image;
 mod cts;
 mod cts_host_tools;
 mod derived_image;
 mod device_services;
 mod image;
+mod init_rc;
 pub(crate) mod java;
 mod moltenvk;
 mod oat;
 mod product_properties;
 pub(crate) mod service_aidl;
-mod sync_seam;
 mod system_server;
 mod translation_cache;
 pub(crate) mod userdata;
@@ -31,13 +32,16 @@ use std::path::PathBuf;
 pub fn declare(mut built: Vec<Node>) -> Result<Vec<Node>, String> {
     built.extend([
         image::node(),
+        init_rc::node(),
         product_properties::node(),
         aidl::node()?,
         xsdc::node(),
         cts_host_tools::node(),
         art::node(),
+        bionic::node(),
         boot_image::node(),
         angle::node(),
+        angle::daemon(),
         moltenvk::node(),
         system_server::node(),
         device_services::node(),
@@ -61,14 +65,21 @@ pub fn run(node: &Node, ctx: &Ctx, log: &mut Log) -> Result<Vec<PathBuf>, String
         Action::Xsdc => xsdc::run(log)?,
         Action::CtsHostTools => cts_host_tools::run(log)?,
         Action::Cts { tradefed } => cts::run(log, tradefed)?,
+        Action::Bionic => bionic::run(log)?,
         Action::Art => {
             art::run(log)?;
             return crate::n2db::repository_deps(&aim_paths::art());
         }
         Action::BootImage => boot_image::run(ctx, log)?,
         Action::Angle => angle::run(log)?,
+        Action::GpuDaemon => log.run(
+            std::process::Command::new("sh")
+                .arg(repo("tools/gpu-study/build.sh"))
+                .arg("--boot"),
+        )?,
         Action::MoltenVk => moltenvk::run(log)?,
         Action::SystemServer => system_server::run(log)?,
+        Action::InitRc => init_rc::run(log)?,
         Action::ProductProperties => product_properties::run(log)?,
         Action::DeviceServices => device_services::run(log)?,
         Action::Oat => oat::run(ctx, log)?,
@@ -120,13 +131,15 @@ pub fn clean(node: &Node) -> Result<(), String> {
         Action::Xsdc => vec![xsdc::out()],
         Action::CtsHostTools => vec![cts_host_tools::out()],
         Action::Cts { .. } => Vec::new(),
+        Action::Bionic => vec![bionic::out()],
         Action::Art => vec![aim_paths::art()],
         Action::BootImage => vec![aim_paths::boot_image()],
         // The build tree of a checkout other checkouts may share.
         Action::Angle => Vec::new(),
+        Action::GpuDaemon => vec![aim_paths::gpu_daemon()],
         Action::MoltenVk => vec![aim_paths::moltenvk()],
         Action::SystemServer => vec![system_server::out()],
-        Action::ProductProperties => node.outputs.clone(),
+        Action::InitRc | Action::ProductProperties => node.outputs.clone(),
         Action::DeviceServices => vec![device_services::out()],
         Action::Oat => vec![oat::out()],
         Action::EmptyUserdata => vec![userdata::out().join(aim_storage::data::EMPTY_TEMPLATE)],

@@ -47,8 +47,6 @@ fn remove_mount(guest: &str, flags: u64) -> Result<bool, crate::errno::Errno> {
 }
 
 pub fn unshare(a: [u64; 6]) -> i64 {
-    // A process's files, cwd, SysV semaphore undo list and mount table are
-    // already its own.
     if a[0] & !(CLONE_FILES | CLONE_FS | CLONE_SYSVSEM | CLONE_NEWNS) != 0 {
         return -(EINVAL as i64);
     }
@@ -59,6 +57,11 @@ pub fn unshare(a: [u64; 6]) -> i64 {
         if let Err(error) = vfs::private_mount_namespace() {
             return -(error as i64);
         }
+    }
+    if a[0] & CLONE_FILES != 0
+        && let Err(error) = super::shared_files::unshare()
+    {
+        return -(error as i64);
     }
     0
 }

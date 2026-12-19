@@ -43,6 +43,20 @@ pub(super) const PRIORITY: u32 = 22;
 pub(super) const CGROUP_POLICY: u32 = 23;
 pub(super) const SCHED: u32 = 24;
 pub(super) const CPU_TIMES: u32 = 25;
+pub(super) const UNIX_SOCKET_METADATA: u32 = 26;
+pub(super) const FILE_CHANGE: u32 = 27;
+pub(super) const FILE_INSTALL: u32 = 28;
+pub(super) const EPOLL_CHANGE: u32 = 29;
+pub(super) const WATCH: u32 = 30;
+pub(super) const CONSUMED: u32 = 31;
+pub(super) const PIDFD: u32 = 32;
+pub(super) const EPOLL_EDGES: u32 = 33;
+pub(super) const EPOLL_TAKE: u32 = 34;
+pub(super) const EPOLL_ARM: u32 = 35;
+pub(super) const INOTIFY_ASYNC: u32 = 36;
+
+pub(super) const TIMER_SLACK: u32 = 37;
+pub(super) const MEMFD_REVALIDATE: u32 = 38;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -301,6 +315,10 @@ pub fn start() {
     if crate::sys::cred::by_pid_dir().is_none() {
         return;
     }
+    if crate::sys::fork::native::enabled() {
+        crate::sys::signal::watch_agent();
+        return;
+    }
     // SAFETY: a signal source on a global queue, kept for the process's
     // life; its handler is a plain function.
     unsafe {
@@ -320,6 +338,10 @@ pub fn start() {
 
 /// A peer rang: listen, once.
 extern "C" fn rung(_: *mut libc::c_void) {
+    answer_request();
+}
+
+pub(crate) fn answer_request() {
     let mut listening = lock(&LISTENING);
     if *listening {
         return;
@@ -334,8 +356,80 @@ extern "C" fn rung(_: *mut libc::c_void) {
     }
 }
 
+// A listening socket and each accepted stream have exactly one reader.
+// Only poll between requests and lock-free status waits can pause without
+// holding locks, copying partial frames or accepting a descriptor.
+static IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn change_idle(delta: i32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    while IDLE
+        .fetch_update(SeqCst, SeqCst, |n| (n >= 0).then_some(n + delta))
+        .is_err()
+    {
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+fn idle_poll<const N: usize>(slots: [i32; N]) -> Result<(), i32> {
+    let mut fds = slots.map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    change_idle(1);
+    let result = loop {
+        // SAFETY: the local array has N initialized poll slots.
+        if unsafe { libc::poll(fds.as_mut_ptr(), N as u32, -1) } >= 0 {
+            break Ok(());
+        }
+        let error = crate::errno::last();
+        if error != crate::errno::EINTR {
+            break Err(error);
+        }
+    };
+    change_idle(-1);
+    result
+}
+
+fn readable(fd: i32) -> bool {
+    !crate::sys::fork::native::enabled() || idle_poll([fd]).is_ok()
+}
+
+pub(in crate::sys) struct IdleAgents(pub i32);
+
+impl IdleAgents {
+    pub(in crate::sys) fn hold(count: i32) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if count < 0 {
+            return None;
+        }
+        IDLE.compare_exchange(count, -1, SeqCst, SeqCst)
+            .ok()
+            .map(Self)
+    }
+
+    pub(in crate::sys) fn reset_child(mut self) -> Result<(), i32> {
+        self.0 = 0;
+        *lock(&LISTENING) = false;
+        lock(&super::CONNS).clear();
+        super::TRACER.store(false, std::sync::atomic::Ordering::Relaxed);
+        tracee::reset_child();
+        for fd in std::mem::take(&mut *lock(&OWN)) {
+            fdtab::close_fork_private(fd)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for IdleAgents {
+    fn drop(&mut self) {
+        IDLE.store(self.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn accept_loop(l: i32) {
-    loop {
+    while readable(l) {
         // SAFETY: accepting on our listener.
         let c = unsafe { libc::accept(l, std::ptr::null_mut(), std::ptr::null_mut()) };
         if c < 0 {
@@ -355,7 +449,7 @@ fn accept_loop(l: i32) {
     }
 }
 
-fn peer_pid(fd: i32) -> i32 {
+pub(super) fn peer_pid(fd: i32) -> i32 {
     let mut pid = 0i32;
     let mut len = 4 as libc::socklen_t;
     // SAFETY: an int option into our local.
@@ -373,11 +467,73 @@ fn peer_pid(fd: i32) -> i32 {
 
 fn connection(fd: i32) {
     let peer = peer_pid(fd);
-    while let Some(req) = recv(fd) {
+    while readable(fd)
+        && let Some(req) = recv(fd)
+    {
         let mut r = Reader::new(&req);
         let op = r.u32();
+        if op == FILE_INSTALL || op == WATCH {
+            use crate::sys::shared_files;
+            let target = r.i32();
+            let flags = r.i32();
+            let kind = r.u32();
+            if !r.ok() || shared_files::authorize(peer).is_err() {
+                break;
+            }
+            let mut files = Vec::new();
+            // SAFETY: this thread owns the accepted stream until close below.
+            let socket = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+            if !matches!(
+                aim_host_display::wire::recv(socket, &mut [0], &mut files),
+                Ok(true)
+            ) || files.is_empty()
+            {
+                break;
+            }
+            let result = if op == WATCH {
+                if files.len() != 1 {
+                    break;
+                }
+                shared_files::authorize(peer).and_then(|()| {
+                    crate::sys::inotify::install_watch(target, flags, kind, files.pop().unwrap())
+                })
+            } else {
+                shared_files::install(peer, target, flags, kind, files)
+            };
+            if !send(fd, &result.map_or_else(err, |()| reply(0, |_| {}))) {
+                break;
+            }
+            continue;
+        }
+        if op == EPOLL_ARM {
+            let group = r.u64();
+            let slot = if r.ok() && group != 0 {
+                crate::sys::epoll::peer_slot(peer, group, -1)
+            } else {
+                Err(crate::errno::EINVAL)
+            };
+            drop(req);
+            match slot {
+                Ok(epfd) => {
+                    // Closing this stream wakes the waiter. Closure at the
+                    // other end cancels our poll. Neither consumes a knote.
+                    if send(fd, &reply(0, |_| {}))
+                        && let Err(error) = idle_poll([fd, epfd])
+                    {
+                        crate::diag!("epoll subscription poll: errno {error}");
+                    }
+                }
+                Err(e) => {
+                    send(fd, &err(e));
+                }
+            }
+            close(fd);
+            return;
+        }
         if op == NOTIFY {
-            notify(fd, peer, r.i32());
+            let tid = r.i32();
+            drop(req);
+            notify(fd, peer, tid);
             close(fd);
             return;
         }
@@ -473,6 +629,115 @@ pub(super) fn signals_answered() {
 fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
     use crate::errno::{EINVAL, EIO, ENOENT, EPERM, ESRCH};
     match op {
+        MEMFD_REVALIDATE => {
+            let k = (r.u64(), r.u64());
+            if !r.ok() || !crate::sys::pidns::contains(peer) {
+                return err(EPERM);
+            }
+            crate::sys::memfd::eof::revalidate(k).map_or_else(err, |()| reply(0, |_| {}))
+        }
+        CONSUMED => {
+            let fd = r.i32();
+            let events = r.bytes();
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            if let Err(e) = crate::sys::shared_files::authorize(peer) {
+                return err(e);
+            }
+            reply(crate::sys::inotify::consume(fd, &events), |_| {})
+        }
+        INOTIFY_ASYNC => {
+            let (id, guest, on) = (r.u64(), r.i32(), r.bool());
+            if !r.ok() || guest < 0 {
+                return err(EINVAL);
+            }
+            crate::sys::inotify::peer_async(peer, id, guest, on)
+                .map_or_else(err, |()| reply(0, |_| {}))
+        }
+        EPOLL_TAKE => {
+            let group = r.u64();
+            let limit = r.i32();
+            if !r.ok() || group == 0 || limit <= 0 {
+                return err(EINVAL);
+            }
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, -1) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            match crate::sys::epoll::take(epfd, limit as usize) {
+                Ok(events) => reply(0, |w| {
+                    w.seq(events.iter(), |w, e| {
+                        w.i32(e.fd);
+                        w.u32(e.bits);
+                        w.u64(e.data);
+                        w.i32(e.key.0);
+                        w.u64(e.key.1);
+                        w.u32(e.oneshot as u32);
+                        w.seq(e.filters.iter(), |w, f| w.i32(*f as i32));
+                    })
+                }),
+                Err(e) => err(e),
+            }
+        }
+        EPOLL_EDGES => {
+            let group = r.u64();
+            let epfd = r.i32();
+            let edges = r.seq(|r| ((r.i32(), r.u64()), r.i32(), r.i32() as i16));
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, epfd) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            // A process without the watched file has no local knote to drain.
+            let edges = edges
+                .into_iter()
+                .filter_map(|(key, fd, filter)| {
+                    crate::sys::epoll::peer_target(group, fd, key).map(|fd| (fd, filter))
+                })
+                .collect::<Vec<_>>();
+            if edges.is_empty() {
+                return reply(0, |_| {});
+            }
+            reply(crate::sys::epoll::consume_edges(epfd, &edges), |_| {})
+        }
+        EPOLL_CHANGE => {
+            let key = (r.i32(), r.u64());
+            let group = r.u64();
+            let (epfd, op, fd, raw) = (r.i32(), r.u64(), r.i32(), [r.u64(), r.u64()]);
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            let epfd = match crate::sys::epoll::peer_slot(peer, group, epfd) {
+                Ok(fd) => fd,
+                Err(e) => return err(e),
+            };
+            let Some(fd) = crate::sys::epoll::peer_target(group, fd, key) else {
+                return reply(crate::sys::epoll::missing_target(epfd, op), |_| {});
+            };
+            reply(crate::sys::epoll::remote(epfd, op, fd, raw), |_| {})
+        }
+        PIDFD => {
+            let (target, nonblock) = (r.i32(), r.u32());
+            let file = crate::sys::wait::PidFd::load(r);
+            if !r.ok() || nonblock > 1 {
+                return err(EINVAL);
+            }
+            crate::sys::shared_files::install_pidfd(peer, target, nonblock != 0, file)
+                .map_or_else(err, |()| reply(0, |_| {}))
+        }
+        FILE_CHANGE => {
+            let change = [r.i32(), r.i32(), r.i32()];
+            if !r.ok() {
+                return err(EINVAL);
+            }
+            match crate::sys::shared_files::receive(peer, change) {
+                Ok(()) => reply(0, |_| {}),
+                Err(e) => err(e),
+            }
+        }
         CGROUP_POLICY => {
             let policies = r.seq(|r| {
                 (
@@ -645,6 +910,22 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                 None => err(crate::errno::EIO),
             }
         }
+        TIMER_SLACK => {
+            let (tid, ns) = (r.i32(), r.opt(|r| r.u64()));
+            if !crate::sys::pidns::contains(peer) {
+                return err(ESRCH);
+            }
+            let Some(caller) = crate::sys::cred::identity_of(peer) else {
+                return err(ESRCH);
+            };
+            if !caller.capable(crate::sys::cred::CAP_SYS_NICE) {
+                return err(crate::errno::EPERM);
+            }
+            let Some(th) = thread::find(tid) else {
+                return err(ESRCH);
+            };
+            reply(0, |w| w.u64(th.timer_slack(ns)))
+        }
         PRIORITY => {
             let (tid, nice) = (r.i32(), r.opt(|r| r.i32()));
             if !crate::sys::pidns::contains(peer) {
@@ -682,6 +963,24 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
         FDS => {
             let fds = crate::sys::fd_visibility::visible();
             reply(0, |w| w.seq(fds.into_iter(), |w, fd| w.i32(fd)))
+        }
+        UNIX_SOCKET_METADATA => {
+            if !crate::sys::pidns::contains(peer) {
+                return err(EPERM);
+            }
+            let sockets = match crate::sys::net::unix_metadata() {
+                Ok(sockets) => sockets,
+                Err(error) => return err(error),
+            };
+            reply(0, |w| {
+                w.seq(sockets.into_iter(), |w, s| {
+                    w.u64(s.inode);
+                    w.u32(s.kind);
+                    w.u32(s.flags);
+                    w.u32(s.state);
+                    w.bytes(&s.name);
+                })
+            })
         }
         NET_SOCKET_METADATA => {
             if !crate::sys::pidns::contains(peer) {
@@ -742,6 +1041,32 @@ fn wait_status(fd: i32, peer: i32, tid: i32) -> bool {
     }
 }
 
+// Wait outside the tracee mutex so a tracer blocked in waitpid can
+// receive a clone event without leaving an inherited condvar waiter.
+static STATUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "C" {
+    fn os_sync_wait_on_address_with_timeout(
+        addr: *mut libc::c_void,
+        value: u64,
+        size: usize,
+        flags: u32,
+        clock: u32,
+        ns: u64,
+    ) -> i32;
+    fn os_sync_wake_by_address_all(addr: *mut libc::c_void, size: usize, flags: u32) -> i32;
+}
+
+pub(super) fn status_changed() {
+    if crate::sys::fork::native::enabled() {
+        STATUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: the generation is a permanent aligned 32-bit word.
+        unsafe {
+            os_sync_wake_by_address_all(STATUS.as_ptr().cast(), 4, 0);
+        }
+    }
+}
+
 /// Wake once thread `tid` has a status for `peer`. Only WAIT consumes it:
 /// an interrupted NOTIFY must leave the exit report available for retry.
 fn notify(fd: i32, peer: i32, tid: i32) {
@@ -751,6 +1076,30 @@ fn notify(fd: i32, peer: i32, tid: i32) {
             Some(t) if t.tracer != peer => err(crate::errno::ESRCH),
             Some(t) if t.report.is_some() => reply(0, |_| {}),
             Some(_) => {
+                if crate::sys::fork::native::enabled() {
+                    let seen = STATUS.load(std::sync::atomic::Ordering::SeqCst);
+                    drop(g);
+                    change_idle(1);
+                    // SAFETY: the generation was sampled under the state lock.
+                    // Recheck the predicate on every wake, including timeout.
+                    const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
+                    unsafe {
+                        os_sync_wait_on_address_with_timeout(
+                            STATUS.as_ptr().cast(),
+                            seen.into(),
+                            4,
+                            0,
+                            OS_CLOCK_MACH_ABSOLUTE_TIME,
+                            NOTIFY_POLL.as_nanos() as u64,
+                        );
+                    }
+                    change_idle(-1);
+                    if caller_left(fd) {
+                        return;
+                    }
+                    g = tracee::lock();
+                    continue;
+                }
                 g = tracee::wait(g, NOTIFY_POLL);
                 if caller_left(fd) {
                     return;

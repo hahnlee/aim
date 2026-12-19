@@ -24,7 +24,7 @@
 //! layers are.
 
 use std::ffi::c_void;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -508,19 +508,8 @@ impl Renderer {
             return Err(format!("layout {i:?}"));
         }
         // SAFETY: a shared read-only mapping of the buffer's memfd.
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                length,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if map == libc::MAP_FAILED {
-            return Err(format!("mmap: {}", std::io::Error::last_os_error()));
-        }
+        let map = aim_binder_host::memfd::map_graphics(fd.as_fd(), length, false)
+            .map_err(|e| format!("buffer import: errno {e}"))?;
         let _pool = Pool::new();
         let buffer = send!(self.device, c"newBufferWithBytesNoCopy:length:options:deallocator:" => Id,
             *mut c_void = map, usize = length, usize = MTL_STORAGE_MODE_SHARED,

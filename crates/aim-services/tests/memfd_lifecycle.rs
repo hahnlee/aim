@@ -1,4 +1,4 @@
-//! Instance shutdown/startup reclaims short-lived memfd backing names (#1008).
+//! Memfds never create host backing names, including across shutdown (#1008).
 mod common {
     pub mod runtime;
 }
@@ -6,14 +6,14 @@ use common::runtime::{Boot, Data, run};
 use std::{fs, process::Command, time::Duration};
 
 fn ready(boot: &Boot) {
-    run(boot.start_command().args(["start", "--windows"]));
+    run(boot.start_command().args(["start", "--headless"]));
     boot.wait_ready(Duration::from_secs(300))
         .expect("memfd_lifecycle oracle boot readiness");
 }
 
 #[test]
 #[ignore = "requires derived image, rebuilt aimctl/guest-init/linux-run and pinned NDK"]
-fn stop_and_crash_start_reclaim_memfd_backings() {
+fn memfds_leave_no_backing_names() {
     let Some(clang) = aim_paths::ndk_clang(35) else {
         aim_paths::skip("pinned NDK missing");
         return;
@@ -32,6 +32,17 @@ fn stop_and_crash_start_reclaim_memfd_backings() {
         aim_paths::root().join("target/release/aimctl"),
         data.0.join("g"),
     );
+    let names = || {
+        let dir = std::env::temp_dir().join("aim-memfd");
+        match fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|e| e.unwrap().file_name())
+                .collect::<std::collections::HashSet<_>>(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let before = names();
     ready(&boot);
     fs::copy(&program, boot.data.join("data/local/tmp/memfd-probe")).unwrap();
     struct ChildGuard(std::process::Child);
@@ -54,69 +65,9 @@ fn stop_and_crash_start_reclaim_memfd_backings() {
         .read_line(&mut line)
         .unwrap();
     assert_eq!(line.trim(), "ready");
-    let before = fs::read_dir(std::env::temp_dir().join("aim-memfd"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect::<Vec<_>>();
+    assert!(names().is_subset(&before));
     child.0.kill().unwrap();
     child.0.wait().unwrap();
     run(boot.command().arg("stop"));
-    let sweep =
-        run(Command::new(aim_paths::root().join("target/release/linux-run")).arg("--sweep-memfds"));
-    assert_eq!(
-        String::from_utf8_lossy(&sweep.stdout).trim(),
-        "reclaimed 0 unused memfd backing files",
-        "shutdown left unreferenced backings among {} files",
-        before.len()
-    );
-    ready(&boot);
-    let state = fs::read_to_string(format!("{}.aimctl/state", boot.data.display())).unwrap();
-    let keeper: i32 = state
-        .lines()
-        .find_map(|s| s.strip_prefix("pid="))
-        .unwrap()
-        .parse()
-        .unwrap();
-    let guest = state
-        .lines()
-        .find_map(|s| s.strip_prefix("guest="))
-        .unwrap();
-    let binder = format!("--binder dev.aim.guest-init.{guest}.binder");
-    let processes = run(Command::new("ps").args(["-axo", "pid=,command="]));
-    let owned: Vec<i32> = String::from_utf8_lossy(&processes.stdout)
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let (pid, command) = line.split_once(' ')?;
-            (command.trim_start().starts_with(
-                aim_paths::root()
-                    .join("target/release/linux-run")
-                    .to_str()
-                    .unwrap(),
-            ) && command.contains(boot.data.to_str().unwrap())
-                && command.contains(&binder))
-            .then(|| pid.parse().unwrap())
-        })
-        .collect();
-    let crashed_backings: Vec<_> = fs::read_dir(std::env::temp_dir().join("aim-memfd"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert!(!crashed_backings.is_empty());
-    assert_eq!(unsafe { libc::getpgid(keeper) }, keeper);
-    assert_ne!(unsafe { libc::getpgrp() }, keeper);
-    assert_eq!(unsafe { libc::killpg(keeper, libc::SIGKILL) }, 0);
-    for pid in owned {
-        let status = unsafe { libc::kill(pid, libc::SIGKILL) };
-        assert!(status == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
-    }
-    run(boot.command().arg("stop"));
-    ready(&boot);
-    for backing in crashed_backings {
-        assert!(
-            !backing.exists(),
-            "startup retained crashed backing {}",
-            backing.display()
-        );
-    }
+    assert!(names().is_subset(&before));
 }

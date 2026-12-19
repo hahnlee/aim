@@ -1,0 +1,135 @@
+--- Shader.cpp
++++ Shader.cpp
+@@ -34,11 +34,26 @@
+ #include "libANGLE/trace.h"
+ #include "platform/autogen/FrontendFeatures_autogen.h"
+
++namespace rx
++{
++gl::SharedCompiledShaderState FindMetalTranslation(gl::Shader *shader);
++void SaveMetalTranslation(gl::Shader *shader);
++}  // namespace rx
++
+ namespace gl
+ {
+
+ namespace
+ {
++bool CanReuseTranslation(const Context *context, ShaderType type, ShShaderOutput output)
++{
++    const auto &features = context->getFrontendFeatures();
++    return output == SH_MSL_METAL_OUTPUT &&
++           (type == ShaderType::Vertex || type == ShaderType::Fragment) &&
++           !features.enableTranslatedShaderSubstitution.enabled &&
++           !features.dumpTranslatedShaders.enabled;
++}
++
+ constexpr uint32_t kShaderCacheIdentifier = 0x12345678;
+
+ // Environment variable (and associated Android property) for the path to read and write shader
+@@ -715,6 +730,20 @@
+     std::shared_ptr<rx::ShaderTranslateTask> translateTask =
+         mImplementation->compile(context, &options);
+
++    // Metal also needs the translator reflection, absent from shader binaries.
++    // Include the options filled in by ShaderMtl::compile in the cache key.
++    if (CanReuseTranslation(context, getType(), compilerInstance.getShaderOutputType()))
++    {
++        setShaderKey(context, options, SH_MSL_METAL_OUTPUT, compiler->getBuiltInResources());
++        if (auto cached = rx::FindMetalTranslation(this))
++        {
++            mState.mCompiledState = std::move(cached);
++            mState.mCompileStatus = CompileStatus::COMPILED;
++            mBoundCompiler->putInstance(std::move(compilerInstance));
++            return;
++        }
++    }
++
+     // Prepare the complete compile task
+     const size_t maxComputeWorkGroupInvocations =
+         static_cast<size_t>(context->getCaps().maxComputeWorkGroupInvocations);
+@@ -773,6 +802,11 @@
+         // Only save this shader to the cache if it was a compile from source (not load from binary)
+         if (success)
+         {
++            if (mInfoLog.empty() && CanReuseTranslation(
++                    context, getType(), mCompileJob->shCompilerInstance.getShaderOutputType()))
++            {
++                rx::SaveMetalTranslation(this);
++            }
+             MemoryShaderCache *shaderCache = context->getMemoryShaderCache();
+             if (shaderCache != nullptr)
+             {
+--- ShaderMtl.mm
++++ ShaderMtl.mm
+@@ -9,6 +9,7 @@
+
+ #include "libANGLE/renderer/metal/ShaderMtl.h"
+
++#include "anglebase/no_destructor.h"
+ #include "common/WorkerThread.h"
+ #include "common/debug.h"
+ #include "libANGLE/Context.h"
+@@ -21,6 +22,27 @@
+ {
+ namespace
+ {
++// Only immutable translation results are shared. No GL names, contexts,
++// compiler handles or Metal resources survive in this process-local cache.
++struct Translation
++{
++    std::string source;
++    std::shared_ptr<const gl::CompiledShaderState> state;
++    std::shared_ptr<const CompiledShaderStateMtl> metal;
++};
++
++struct Translations
++{
++    std::mutex mutex;
++    angle::SizedMRUCache<egl::BlobCache::Key, Translation> entries{8 * 1024 * 1024};
++};
++
++Translations &GetTranslations()
++{
++    static angle::base::NoDestructor<Translations> cache;
++    return *cache;
++}
++
+ class ShaderTranslateTaskMtl final : public ShaderTranslateTask
+ {
+   public:
+@@ -43,7 +65,34 @@
+     SharedCompiledShaderStateMtl mShader;
+ };
+ }  // anonymous namespace
++
++gl::SharedCompiledShaderState FindMetalTranslation(gl::Shader *shader)
++{
++    auto &cache = GetTranslations();
++    std::lock_guard<std::mutex> lock(cache.mutex);
++    const Translation *entry = nullptr;
++    if (!cache.entries.get(shader->getShaderHash(), &entry) ||
++        entry->source != shader->getSourceString())
++    {
++        return nullptr;
++    }
++    auto *metal = static_cast<ShaderMtl *>(shader->getImplementation());
++    metal->getCompiledState()->translatorMetalReflection = entry->metal->translatorMetalReflection;
++    return std::make_shared<gl::CompiledShaderState>(*entry->state);
++}
++
++void SaveMetalTranslation(gl::Shader *shader)
++{
++    const auto &state = shader->getState().getCompiledState();
++    const auto &source = shader->getSourceString();
++    // Charge at least 64 KiB per entry to cap metadata retention at 128 entries.
++    const size_t cost = 65536 + source.size() + state->translatedSource->size();
++    auto *metal = static_cast<ShaderMtl *>(shader->getImplementation());
++    auto &cache = GetTranslations();
++    std::lock_guard<std::mutex> lock(cache.mutex);
++    cache.entries.put(shader->getShaderHash(), {source, state, metal->getCompiledState()}, cost);
++}
+
+ ShaderMtl::ShaderMtl(const gl::ShaderState &state) : ShaderImpl(state) {}
+
+ ShaderMtl::~ShaderMtl() {}

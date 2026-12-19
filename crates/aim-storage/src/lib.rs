@@ -14,12 +14,20 @@ pub mod copy;
 pub mod data;
 pub mod disk;
 pub mod guest_inode;
+pub mod image_attrs;
+pub mod kernfs;
 pub mod system;
+pub mod translation_cache;
 
 pub mod boot_id;
+pub mod shm;
 pub mod mount_namespace;
+pub mod process_identity;
 pub mod process_namespace;
+pub mod process_record;
 
+pub mod datagram_auth;
+mod shared_table;
 pub mod socket_inode;
 
 pub mod inode_lease;

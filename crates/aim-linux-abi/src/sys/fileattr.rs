@@ -362,7 +362,7 @@ mod tests {
         none(read.as_raw_fd());
         drop((read, write));
         // Device nodes whose host files are regular: ashmem and dma-buf.
-        let region = aim_ashmem::read_only_region(b"region").unwrap();
+        let region = aim_ashmem::read_only_region(b"region",0).unwrap();
         none(region.as_raw_fd());
         let heap = super::super::dma_heap::open("/dev/dma_heap/system", 0).unwrap();
         none(heap as i32);
@@ -375,7 +375,11 @@ mod tests {
         let buffer = u32::from_le_bytes(allocation[8..12].try_into().unwrap()) as i32;
         none(buffer);
         // A synthesized /proc file, and a sysfs directory with a host tree.
-        let content = super::super::procfs::content_fd(b"status", true) as i32;
+        let content = super::super::shared_files::opened(super::super::control::snapshot(
+            "/proc/self/status",
+            b"status",
+            0,
+        )) as i32;
         none(content);
         let sys = view.join("fileattr-sys");
         std::fs::create_dir_all(sys.join("fs")).unwrap();

@@ -90,6 +90,17 @@ pub mod vm {
     /// Protection, max protection and "shared" of the region containing (or
     /// following) `addr`, with its bounds.
     pub fn region(addr: u64) -> Option<(u64, u64, i32, bool)> {
+        basic_region(addr).map(|(lo, hi, info)| (lo, hi, info[0], info[3] != 0))
+    }
+
+    /// Only prove write eligibility when one region covers the whole request.
+    pub fn permits_write(lo: u64, hi: u64) -> bool {
+        basic_region(lo).is_some_and(|(start, end, info)| {
+            start <= lo && hi <= end && info[1] & libc::PROT_WRITE != 0
+        })
+    }
+
+    fn basic_region(addr: u64) -> Option<(u64, u64, [i32; 9])> {
         let mut a = addr;
         let mut size = 0u64;
         let mut info = [0i32; 9];
@@ -107,7 +118,7 @@ pub mod vm {
                 &mut obj,
             )
         };
-        (kr == 0).then_some((a, a + size, info[0], info[3] != 0))
+        (kr == 0).then_some((a, a + size, info))
     }
 
     /// Map a second, shared view of `[src, src+len)` and give it `prot`.
@@ -213,20 +224,9 @@ fn in_range(a: u64, b: u64) -> bool {
     d.abs() < a64::BRANCH_RANGE - ISLAND_SIZE as i64
 }
 
-fn new_island(hint: u64) -> Option<Island> {
+fn new_island(hint: u64, site: u64) -> Option<Island> {
     // SAFETY: fresh anonymous mappings; the hint only steers placement.
     unsafe {
-        let rw = libc::mmap(
-            std::ptr::null_mut(),
-            ISLAND_SIZE as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        );
-        if rw == libc::MAP_FAILED {
-            return None;
-        }
         let spot = libc::mmap(
             hint as *mut _,
             ISLAND_SIZE as usize,
@@ -236,7 +236,24 @@ fn new_island(hint: u64) -> Option<Island> {
             0,
         );
         if spot == libc::MAP_FAILED {
-            libc::munmap(rw, ISLAND_SIZE as usize);
+            return None;
+        }
+        // Darwin may satisfy the hint outside the branch's reach. Avoid
+        // backing and aliasing a reservation that no stub can use here.
+        if !in_range(spot as u64, site) {
+            libc::munmap(spot, ISLAND_SIZE as usize);
+            return None;
+        }
+        let rw = libc::mmap(
+            std::ptr::null_mut(),
+            ISLAND_SIZE as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        );
+        if rw == libc::MAP_FAILED {
+            libc::munmap(spot, ISLAND_SIZE as usize);
             return None;
         }
         match vm::alias(
@@ -269,6 +286,21 @@ pub(crate) fn exec_reset() {
             libc::munmap(isl.rx as *mut _, ISLAND_SIZE as usize);
         }
     }
+}
+
+pub(crate) fn realias_after_fork() -> Result<(), i32> {
+    // Darwin copies the two views independently. New stubs written in
+    // the child must be visible at their inherited executable addresses.
+    for island in ISLANDS.lock().unwrap().iter() {
+        vm::alias(
+            island.rw,
+            ISLAND_SIZE,
+            Some(island.rx),
+            libc::PROT_READ | libc::PROT_EXEC,
+        )
+        .ok_or(crate::errno::ENOMEM)?;
+    }
+    Ok(())
 }
 
 /// Fork: the islands. The child gets a copy of each executable view with
@@ -324,17 +356,14 @@ fn alloc_stub(islands: &mut Vec<Island>, site: u64, lo: u64, hi: u64, bytes: u64
     }
     let hi_hint = (hi + PAGE - 1) & !(PAGE - 1);
     let lo_hint = page_down(lo).saturating_sub(4 * ISLAND_SIZE);
-    for hint in [hi_hint, lo_hint, site] {
-        if let Some(isl) = new_island(hint) {
-            if in_range(isl.rx, site) {
-                islands.push(isl);
-                return Some(islands.len() - 1);
-            }
-            // SAFETY: dropping both views of the island we just created.
-            unsafe {
-                libc::munmap(isl.rx as *mut _, ISLAND_SIZE as usize);
-                libc::munmap(isl.rw as *mut _, ISLAND_SIZE as usize);
-            }
+    // A large neighboring mapping can cover both ends of the image.
+    // Also try the lower edge of the site's reachable window.
+    let reach = a64::BRANCH_RANGE as u64 - ISLAND_SIZE;
+    let low = page_down(site.saturating_sub(reach)) + PAGE;
+    for hint in [hi_hint, lo_hint, low] {
+        if let Some(isl) = new_island(hint, site) {
+            islands.push(isl);
+            return Some(islands.len() - 1);
         }
     }
     None

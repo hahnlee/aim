@@ -3,13 +3,9 @@ use super::super::attrs::Attr;
 use super::*;
 use crate::errno::{EIO, Errno};
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd},
-        unix::fs::OpenOptionsExt,
-    },
-    path::{Path, PathBuf},
+    fs::File,
+    os::fd::{AsRawFd, FromRawFd, IntoRawFd},
+    path::PathBuf,
 };
 fn io_error(error: std::io::Error) -> Errno {
     error.raw_os_error().map(errno::from_darwin).unwrap_or(EIO)
@@ -24,9 +20,6 @@ impl Private {
     fn file(&self) -> &File {
         self.0.as_ref().unwrap()
     }
-    fn file_mut(&mut self) -> &mut File {
-        self.0.as_mut().unwrap()
-    }
 }
 impl Drop for Private {
     fn drop(&mut self) {
@@ -35,96 +28,47 @@ impl Drop for Private {
         drop(file);
     }
 }
-struct Locked(Private);
-impl Drop for Locked {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.file().as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
+type Locked = aim_storage::socket_inode::Table;
 impl AsRawFd for Private {
     fn as_raw_fd(&self) -> i32 {
         self.file().as_raw_fd()
     }
 }
-impl Write for Private {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.file_mut().write(bytes)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file_mut().flush()
-    }
-}
 fn directory() -> PathBuf {
-    vfs::runtime_dir()
-        .map(|path| path.join("socket-inodes"))
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("aim-socket-inodes-{}", unsafe { libc::getuid() }))
-        })
+    vfs::runtime_dir().map(PathBuf::from).unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("aim-socket-inodes-{}", unsafe { libc::getuid() }))
+    })
 }
-fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<(Locked, PathBuf), Errno> {
-    let dir = directory();
-    std::fs::create_dir_all(&dir).map_err(io_error)?;
-    let path = dir.join(receipt.name());
-    let file = Private::new(
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path.with_extension("lock"))
-            .map_err(io_error)?,
-    );
-    loop {
-        if unsafe { libc::flock(file.file().as_raw_fd(), libc::LOCK_EX) } == 0 {
-            break;
-        }
-        let error = errno::last();
-        if error != errno::EINTR {
-            return Err(error);
-        }
-    }
-    Ok((Locked(file), path))
+fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<Locked, Errno> {
+    Locked::lock(&directory(), receipt).map_err(io_error)
 }
-fn read(path: &Path, receipt: aim_storage::socket_inode::Receipt) -> Result<Option<Attr>, Errno> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(error)),
+pub(crate) fn final_receipt(fd: i32, socket: &Sock) -> Option<aim_storage::socket_inode::Receipt> {
+    let receipt = (*socket.inode_allocation.lock().unwrap())?;
+    aim_storage::socket_inode::sole_reference(fd, receipt).then_some(receipt)
+}
+pub(crate) fn reclaim(receipt: aim_storage::socket_inode::Receipt) -> Result<(), Errno> {
+    let _fds = super::super::fork::spawn::own_fds();
+    let mut table = lock(receipt)?;
+    table.remove().map_err(io_error)
+}
+fn read(table: &mut Locked) -> Result<Option<Attr>, Errno> {
+    let Some(record) = table.read().map_err(io_error)? else {
+        return Ok(None);
     };
-    let mut file = Private::new(file);
-    let mut bytes = Vec::new();
-    file.file_mut().read_to_end(&mut bytes).map_err(io_error)?;
-    let record = aim_storage::socket_inode::decode(&bytes, receipt).map_err(io_error)?;
     Ok(Some(Attr {
         uid: Some(record.uid),
         gid: Some(record.gid),
         mode: Some(record.mode),
     }))
 }
-fn write(
-    path: &Path,
-    receipt: aim_storage::socket_inode::Receipt,
-    attributes: Attr,
-) -> Result<(), Errno> {
-    aim_storage::socket_inode::publish(
-        path,
-        receipt,
-        aim_storage::socket_inode::Record {
+fn write(table: &mut Locked, attributes: Attr) -> Result<(), Errno> {
+    table
+        .write(aim_storage::socket_inode::Record {
             uid: attributes.uid.ok_or(EIO)?,
             gid: attributes.gid.ok_or(EIO)?,
             mode: attributes.mode.ok_or(EIO)?,
-        },
-        Private::new,
-    )
-    .map_err(io_error)
+        })
+        .map_err(io_error)
 }
 
 fn copied(fd: i32) -> Result<Private, Errno> {
@@ -180,20 +124,11 @@ pub(crate) fn install(fd: i32, receipt: aim_storage::socket_inode::Receipt) -> R
     let _fds = super::super::fork::spawn::own_fds();
     let (copy, owner) = capture(fd)?;
     receipt.validate(copy.as_raw_fd()).map_err(io_error)?;
-    let (_lock, path) = lock(receipt)?;
-    read(&path, receipt)?.ok_or(61)?;
+    let mut table = lock(receipt)?;
+    read(&mut table)?.ok_or(61)?;
     let socket = owner.ok_or(61)?;
     if let Family::Inet(options) = &socket.family {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path.with_extension("bpf"))
-            .map_err(io_error)?;
-        let mut file = Private::new(file);
-        let mut groups = String::new();
-        file.file_mut()
-            .read_to_string(&mut groups)
-            .map_err(io_error)?;
+        let groups = table.groups().map_err(io_error)?;
         *options.bpf_groups.lock().unwrap() = groups.lines().map(str::to_owned).collect();
     }
     let mut previous = socket.inode_allocation.lock().unwrap();
@@ -208,11 +143,10 @@ pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
     let (copy, owner) = capture(fd)?;
     let socket = owner.ok_or(61)?;
     let receipt = aim_storage::socket_inode::Receipt::mint(copy.as_raw_fd()).map_err(io_error)?;
-    let (_lock, path) = lock(receipt)?;
+    let mut table = lock(receipt)?;
     let identity = super::super::cred::current();
     write(
-        &path,
-        receipt,
+        &mut table,
         Attr {
             uid: Some(identity.uid[3]),
             gid: Some(identity.gid[3]),
@@ -222,16 +156,10 @@ pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
     if let Family::Inet(options) = &socket.family {
         // Allocation receipt identity carries socket cgroup ownership across
         // SCM_RIGHTS/binder adoption; never reconstruct it from the receiver.
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path.with_extension("bpf"))
-            .map_err(io_error)?;
-        Private::new(file)
-            .write_all(options.bpf_groups.lock().unwrap().join("\n").as_bytes())
-            .map_err(io_error)?;
+        if let Err(e) = table.publish_groups(&options.bpf_groups.lock().unwrap().join("\n")) {
+            table.remove().map_err(io_error)?;
+            return Err(io_error(e));
+        }
     }
     let mut owner = socket.inode_allocation.lock().unwrap();
     if owner.is_some() {
@@ -265,8 +193,8 @@ pub(crate) fn with<T>(
     let (copy, owner) = capture(fd)?;
     let (_owner, receipt) = allocation(owner)?;
     receipt.validate(copy.as_raw_fd()).map_err(io_error)?;
-    let (_lock, path) = lock(receipt)?;
-    let old = read(&path, receipt)?.ok_or(61)?;
+    let mut table = lock(receipt)?;
+    let old = read(&mut table)?.ok_or(61)?;
     let mut attributes = old;
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(copy.file().as_raw_fd(), &mut stat) } < 0 {
@@ -278,7 +206,7 @@ pub(crate) fn with<T>(
     stat.st_mode = libc::S_IFSOCK | attributes.mode.ok_or(EIO)? as u16;
     let result = action(&stat, &mut attributes)?;
     if attributes != old {
-        write(&path, receipt, attributes)?;
+        write(&mut table, attributes)?;
     }
     Ok(result)
 }
@@ -427,6 +355,7 @@ mod tests {
         );
         install(transferred.as_raw_fd(), exported.receipt).unwrap();
         fdtab::publish_guest(transferred.as_raw_fd()).unwrap();
+        let receipt = exported.receipt;
         drop(exported);
         assert_eq!(
             (
@@ -462,6 +391,12 @@ mod tests {
                 0
             );
         }
+        let mut table = lock(receipt).unwrap();
+        assert!(table.read().unwrap().is_none());
+        assert_eq!(
+            table.groups().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 }
 
@@ -503,45 +438,21 @@ mod creator_tests {
             ),
             -(errno::EPERM as i64)
         );
-        let (_lock, path) = lock(receipt).unwrap();
-        let hidden = _lock.0.file().as_raw_fd();
-        assert!(fdtab::is_hidden(hidden));
-        assert_eq!(
-            super::super::super::fs::close([hidden as u64, 0, 0, 0, 0, 0]),
-            -(errno::EBADF as i64)
-        );
-        drop(_lock);
-        // A parallel test may take the freed number and hide it again; a
-        // leaked entry is one that stays hidden while the number is closed.
-        assert!((0..1000).any(|_| {
-            std::thread::yield_now();
-            !fdtab::is_hidden(hidden) || unsafe { libc::fcntl(hidden, libc::F_GETFD) } >= 0
-        }));
-        // Atomic publication failures leave the previous actual owner intact.
-        let broken = path.with_extension("owned-directory-error");
-        std::fs::create_dir(&broken).unwrap();
+        let mut table = lock(receipt).unwrap();
+        assert!(!directory().join("socket-inodes/records.map").exists());
         assert!(
             write(
-                &broken,
-                receipt,
+                &mut table,
                 Attr {
                     uid: Some(40001),
                     gid: Some(40001),
-                    mode: Some(0o600)
+                    mode: Some(0o10000)
                 }
             )
             .is_err()
         );
+        drop(table);
         assert_eq!(stat(socket.as_raw_fd()).unwrap().unwrap().st_uid, 0);
-        std::fs::remove_dir(broken).unwrap();
-        let directory = directory();
-        assert!(!std::fs::read_dir(directory).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .path()
-                .extension()
-                .is_some_and(|value| value == "new")
-        }));
         assert!(aim_storage::socket_inode::identity(-1).is_err());
         fdtab::withdraw_guest(socket.as_raw_fd()).unwrap();
         fdtab::on_close(socket.as_raw_fd());

@@ -19,39 +19,16 @@ pub struct MountRecord {
 }
 
 fn allocate(owner: &Namespace, count: usize) -> io::Result<Vec<u64>> {
-    let mut file = crate::private_fd::PrivateFile::allocate(|| {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(owner.directory().join("mount-ids"))
-    })?;
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            break;
-        }
-        let failure = io::Error::last_os_error();
-        if failure.kind() != io::ErrorKind::Interrupted {
-            return Err(failure);
-        }
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let old = if bytes.is_empty() {
-        0
-    } else {
-        u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| protocol())?)
-    };
-    let next = old
-        .checked_add(count as u64)
-        .filter(|next| *next <= i32::MAX as u64)
-        .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(&next.to_le_bytes())?;
-    file.sync_all()?;
+    use std::sync::atomic::Ordering::Relaxed;
+    let state = InodeState::open(owner.runtime())?;
+    let old = state
+        .mount_ids()
+        .try_update(Relaxed, Relaxed, |n| {
+            n.checked_add(count as u64)
+                .filter(|v| *v <= i32::MAX as u64)
+        })
+        .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+    let next = old + count as u64;
     Ok((old + 1..=next).collect())
 }
 
@@ -437,39 +414,23 @@ pub(super) fn propagated_group(
     if source == 0 || parent_group == 0 {
         return Err(protocol());
     }
-    let mut file = crate::private_fd::PrivateFile::allocate(|| {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(
-                owner
-                    .directory()
-                    .join(format!("propagate-{source}-{parent_group}")),
-            )
-    })?;
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if !bytes.is_empty() {
-        let group = u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| protocol())?);
+    // The pair is the key, independent of the receiving namespace.
+    // Hold the registry lock across ID allocation and publication.
+    let mut groups = MemoryStripe::<28>(Records::open(owner.runtime(), Kind::Groups, true)?);
+    let mut record = [0; 28];
+    record[..8].copy_from_slice(&source.to_le_bytes());
+    record[8..16].copy_from_slice(&parent_group.to_le_bytes());
+    if let Some(group) = groups.access(None, false, |bytes| {
+        Ok((bytes[..16] == record[..16])
+            .then(|| u64::from_le_bytes(bytes[16..24].try_into().unwrap())))
+    })? {
         if group == 0 || group > i32::MAX as u64 {
             return Err(protocol());
         }
         return Ok(group);
     }
     let group = allocate(owner, 1)?[0];
-    file.write_all(&group.to_le_bytes())?;
-    file.sync_all()?;
+    record[16..24].copy_from_slice(&group.to_le_bytes());
+    groups.access::<()>(Some(&record), false, |_| Ok(None))?;
     Ok(group)
 }

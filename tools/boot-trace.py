@@ -11,12 +11,13 @@ of N=V (any of `&&`-joined terms), `lane:L` to lane L at the wait's end,
 `stage:S` to the latest span named S. Time on a lane between its events
 is named after the span that encloses it, else `(untraced)`.
 
-Usage: boot-trace.py [--to NAME=VALUE] [--timeline] DATA|DATA.run|TRACE
+Usage: boot-trace.py [--to NAME=VALUE] [--timeline] [--logcat FILE] DATA|DATA.run|TRACE
 """
 
 import argparse
 import bisect
 import os
+import re
 import sys
 from collections import defaultdict
 
@@ -177,6 +178,23 @@ def ms(us):
     return f"{us / 1000:9.1f}"
 
 
+def data_summary(trace, before):
+    """Separate the attach worker's duration from the time init waited for it."""
+    for attach in trace.named.get("data image attach", []):
+        if attach.lane != "data-attach" or attach.end > before:
+            continue
+        wait = next((e for e in trace.named.get("wait", [])
+                     if e.lane == "init" and e.on == "stage:data image attach"
+                     and e.start <= attach.end <= e.end <= before), None)
+        blocked = (f"init waited {(wait.end - wait.start) / 1000:.1f} ms"
+                   if wait else "no recorded init wait")
+        phases = [f"{e.what} {(e.end - e.start) / 1000:.1f} ms"
+                  for e in trace.lanes.get("data-phases", [])
+                  if attach.start <= e.start <= e.end <= attach.end]
+        detail = " (" + ", ".join(phases) + ")" if phases else ""
+        return f"DATA attach {(attach.end - attach.start) / 1000:.1f} ms, {blocked}{detail}"
+
+
 def print_path(trace, target, to):
     steps = trace.critical_path(target)
     print(f"critical path to {to} at {target.end / 1e6:.3f} s ({target.lane})")
@@ -208,10 +226,85 @@ def print_timeline(trace):
         print(f"{ms(e.start)} {ms(e.end - e.start)}  {e.lane}: {e.what}{on}")
 
 
+def framework_summary(trace, lines):
+    """Match logcat records to the primary Zygote and boot property writer."""
+    boot = trace.latest_set("sys.boot_completed=1", float("inf"))
+    if not boot or not boot.lane.startswith("pid/"):
+        return ["No system_server PID in trace"]
+    pid = boot.lane[4:]
+    zygote = next((e.what.removeprefix("start pid ")
+                   for e in reversed(trace.lanes.get("svc/zygote", []))
+                   if e.end <= boot.start and e.what.startswith("start pid ")), None)
+    record = re.compile(r"^\s*(?:\d+-\d+\s+)?[0-9:.]+\s+(\d+)\s+\d+\s+I\s+(\w+)\s*:\s*(.*)")
+    # Android 16 logs the start of each callback, without an end marker.
+    user_start = re.compile(r"^\s*(\d+)\.(\d{3})\s+" + re.escape(pid)
+                            + r"\s+(\d+)\s+D\s+SystemServerTimingAsync\s*:\s*"
+                              r"ssm\.onStartUser-0_(\S+)\s*$")
+    odsign = next((e.what.removeprefix("start pid ")
+                   for e in reversed(trace.lanes.get("svc/odsign", []))
+                   if e.end <= boot.start and e.what.startswith("start pid ")), None)
+    signing = {}
+    art_cache_removed = False
+    previous = role_ms = None
+    times = {}
+    reasons = set()
+    for line in lines:
+        if role_ms is None and (service := user_start.match(line)):
+            seconds, millis, tid, name = service.groups()
+            at = int(seconds) * 1000 + int(millis)
+            if (name == "com.android.server.supervision.SupervisionService$Lifecycle"
+                    and previous and previous[0] == tid and at >= previous[1]):
+                role_ms = at - previous[1]
+            previous = (tid, at) if name == "com.android.role.RoleService" else None
+            continue
+        match = record.match(line)
+        if not match:
+            continue
+        writer, tag, message = match.groups()
+        if writer == odsign and tag == "odsign":
+            if re.fullmatch(r"Removed [1-9]\d* entries from /data/misc/apexdata/com\.android\.art/dalvik-cache", message):
+                art_cache_removed = True
+            if stamp := re.match(r"^\s*(\d+)\.(\d{3})\s", line):
+                signing.setdefault(message, int(stamp[1]) * 1000 + int(stamp[2]))
+        elif tag.startswith("boot_progress_") and message.isdecimal():
+            phase = tag.removeprefix("boot_progress_")
+            owner = zygote if phase in ("start", "preload_start", "preload_end") else pid
+            if writer == owner:
+                times.setdefault(phase, int(message))
+        elif writer == pid and tag == "PackageManager":
+            if message.startswith(("Partitions fingerprint changed", "Build fingerprint changed")):
+                reasons.add("fingerprint changed")
+            elif message.startswith("Starting boot dexopt for reason "):
+                reasons.add(message.split()[-1])
+    result = []
+    if reasons:
+        result.append("Exclude from repeat boots (" + ", ".join(sorted(reasons)) + ")")
+    for start, end in [("start", "preload_start"), ("preload_start", "preload_end"),
+                       ("preload_end", "system_run"), ("system_run", "pms_start"),
+                       ("pms_start", "pms_ready"), ("pms_ready", "ams_ready"),
+                       ("ams_ready", "enable_screen")]:
+        if start in times and end in times and times[end] >= times[start]:
+            result.append(f"{start} to {end} {times[end] - times[start]} ms")
+    initialized = "Initialized Keystore key."
+    for start, end, label in [
+        ("Trying to retrieve existing HMAC key...", initialized, "key setup"),
+        ("Existing keystore key not found or invalid, creating new key", initialized, "new keystore key to ready"),
+        (initialized, "On-device signing done.", "verification and signing"),
+    ]:
+        if start in signing and end in signing and signing[end] >= signing[start]:
+            result.append(f"odsign {label} {signing[end] - signing[start]} ms")
+    if art_cache_removed:
+        result.append("odsign removed ART cache entries; check the next boot for regeneration")
+    if role_ms is not None:
+        result.append(f"user 0 RoleService to SupervisionService {role_ms} ms")
+    return result or [f"No matching boot markers for system_server PID {pid}"]
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--to", default="sys.boot_completed=1")
     parser.add_argument("--timeline", action="store_true")
+    parser.add_argument("--logcat", help="add framework phases and upgrade warnings from the same boot (-b all -v monotonic)")
     parser.add_argument("path")
     args = parser.parse_args(argv)
     path = args.path.rstrip("/")
@@ -222,6 +315,10 @@ def main(argv):
     try:
         with open(path) as f:
             trace = Trace(parse(f.read()))
+        if args.logcat:
+            with open(args.logcat, errors="replace") as f:
+                for line in framework_summary(trace, f):
+                    print(line)
     except OSError as error:
         print(f"boot-trace: {error}", file=sys.stderr)
         return 1
@@ -232,6 +329,8 @@ def main(argv):
     if target is None:
         print(f"{path}: no set of {args.to}", file=sys.stderr)
         return 1
+    if summary := data_summary(trace, target.end):
+        print(summary)
     print_path(trace, target, args.to)
     return 0
 

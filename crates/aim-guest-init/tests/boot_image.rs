@@ -45,6 +45,21 @@ fn assert_in_order(report: &BootReport, chain: &[&str]) {
 }
 
 #[test]
+fn explicit_bootloader_sku_reaches_android_properties() {
+    let root = common::temp_dir("boot-explicit-sku");
+    let image = common::fixture_image(&root);
+    let mut options = BootOptions::new(image, root.join("data"), RunMode::DryRun);
+    options
+        .androidboot
+        .push((aim_guest_init::sku::KEY.into(), "hinge_front".into()));
+    let boot = Boot::prepare(options).unwrap();
+    assert_eq!(
+        boot.property("ro.boot.product.vendor.sku").as_deref(),
+        Some("hinge_front")
+    );
+}
+
+#[test]
 fn fixture_image_dry_run_boot() {
     let root = common::temp_dir("boot-fixture");
     let image = common::fixture_image(&root);
@@ -159,6 +174,27 @@ fn a_boot_without_installkey_s_vdc_ends_there() {
     );
 }
 
+#[test]
+fn slotted_image_verifies_before_zygote() {
+    let Some(image) = derived_image() else { return };
+    let root = common::temp_dir("boot-slot");
+    let mut boot =
+        Boot::prepare(BootOptions::new(image, root.join("data"), RunMode::DryRun)).unwrap();
+    boot.properties()
+        .borrow_mut()
+        .init_set("ro.boot.slot_suffix", "_a");
+    let report = boot.run();
+    assert!(report.fatal.is_none(), "{:?}", report.fatal);
+    let order: Vec<_> = boot
+        .executor
+        .launches
+        .iter()
+        .map(|launch| launch.spec.service.as_str())
+        .filter(|s| matches!(*s, "odsign" | "update_verifier" | "statsd" | "zygote"))
+        .collect();
+    assert_eq!(order, ["odsign", "update_verifier", "statsd", "zygote"]);
+}
+
 /// The full boot of the derived image as a dry run. Prints the statistics.
 #[test]
 fn real_image_dry_run_boot() {
@@ -208,6 +244,32 @@ fn real_image_dry_run_boot() {
             "{service} not launched: {launched:?}"
         );
     }
+    let expected = [
+        "servicemanager",
+        "vendor.keymint-default",
+        "vendor.gatekeeper_nonsecure",
+        "system_aconfigd_platform_init",
+        "keystore2",
+        "bpfloader",
+        "system_aconfigd_mainline_init",
+        "mainline_aconfigd_init",
+        "derive_sdk",
+        "art_boot",
+        "derive_classpath",
+        "mainline_aconfigd_socket_service",
+        "odsign",
+        "netd",
+        "zygote",
+    ];
+    let order = boot
+        .executor
+        .launches
+        .iter()
+        .map(|launch| launch.spec.service.as_str())
+        .filter(|s| expected.contains(s))
+        .collect::<Vec<_>>();
+    assert_eq!(order, expected);
+    assert!(!launched.contains("update_verifier"));
     // Roles: no ueventd process; apexd only serves apexservice.
     assert!(!launched.contains("ueventd"));
     assert!(!launched.contains("apexd-bootstrap"));

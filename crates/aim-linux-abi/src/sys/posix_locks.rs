@@ -176,7 +176,7 @@ impl Client {
         {
             return Err(errno::EBADF);
         }
-        let key = Identity::from_fd(fd).map_err(io)?;
+        let key = Identity::from_stat(&stat);
         // A close must not retire this ticket between lookup and dispatch. Do
         // not hold admission while waiting: another thread may unlock or close.
         let mut tickets = self.tickets.lock().unwrap();
@@ -184,8 +184,8 @@ impl Client {
         let mut frame = Frame::new(
             match cmd {
                 5 => Operation::Get,
-                6 => Operation::Set,
-                _ => Operation::Wait,
+                7 if range.kind != 2 => Operation::Wait,
+                _ => Operation::Set,
             },
             self.request()?,
         );
@@ -284,19 +284,43 @@ static FORK_LOCATOR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 pub fn set_fork_locator(locator: Option<std::path::PathBuf>) {
     *FORK_LOCATOR.lock().unwrap() = locator;
 }
-pub fn attach_fork() -> Result<(), Errno> {
+/// Once init retires the PID namespace, no new child can attach. The
+/// child still authenticates independently if shutdown races with fork.
+pub(super) fn check_fork_namespace() -> Result<(), Errno> {
+    if FORK_LOCATOR.lock().unwrap().is_none() {
+        return Ok(());
+    }
+    let table = super::cred::by_pid_dir().ok_or(errno::ESRCH)?;
+    let init =
+        aim_storage::process_namespace::InitRegistration::read(table).map_err(|error| match io(
+            error,
+        ) {
+            errno::ENOENT | errno::ESRCH => errno::ENOMEM,
+            error => error,
+        })?;
+    if init.process != current()?.controller {
+        return Err(errno::ENOMEM);
+    }
+    Ok(())
+}
+
+pub(super) fn attach_fork(while_pending: impl FnOnce() -> Result<(), Errno>) -> Result<(), Errno> {
     let locator = FORK_LOCATOR.lock().unwrap().clone();
-    start(locator.as_deref())
+    attach(locator.as_deref(), Operation::Attach, while_pending)
 }
 /// Attach to the native-admitted owner. Namespace init and the Mach reply
 /// authenticate the controller; a host PID alone is never a guest PID claim.
 pub fn start(locator: Option<&std::path::Path>) -> Result<(), Errno> {
-    attach(locator, Operation::Attach)
+    attach(locator, Operation::Attach, || Ok(()))
 }
 pub(crate) fn start_external(locator: Option<&std::path::Path>) -> Result<(), Errno> {
-    attach(locator, Operation::ExternalAttach)
+    attach(locator, Operation::ExternalAttach, || Ok(()))
 }
-fn attach(locator: Option<&std::path::Path>, operation: Operation) -> Result<(), Errno> {
+fn attach(
+    locator: Option<&std::path::Path>,
+    operation: Operation,
+    while_pending: impl FnOnce() -> Result<(), Errno>,
+) -> Result<(), Errno> {
     let failure = |stage: &str, error: Errno| {
         crate::diag!(
             "POSIX admission pid={} stage={stage} errno={error}",
@@ -333,10 +357,12 @@ fn attach(locator: Option<&std::path::Path>, operation: Operation) -> Result<(),
     let control = posix_control::Client::lookup(&config.endpoint)
         .map_err(|error| owner_io("endpoint-lookup", error))?;
     let frame = Frame::new(operation, 1);
+    let pending = control
+        .begin(frame, None)
+        .map_err(|error| owner_io("attach-send", error))?;
+    let prepared = while_pending();
     let reply = Client::reply(
-        control
-            .begin(frame, None)
-            .map_err(|error| owner_io("attach-send", error))?
+        pending
             .wait_authenticated(Duration::from_secs(5), config.process)
             .map_err(|error| owner_io("authenticated-reply", error))?,
     )
@@ -356,6 +382,7 @@ fn attach(locator: Option<&std::path::Path>, operation: Operation) -> Result<(),
     Arc::get_mut(&mut client).unwrap().inherited = reply.ticket != 0;
     // Attach consumed request1 in the same native owner incarnation.
     client.next.store(2, Ordering::Relaxed);
+    prepared?;
     install(client).map_err(|error| failure("install-owner", error))
 }
 
@@ -733,9 +760,14 @@ mod lifecycle_tests {
             )
             .is_err()
         );
+        set_fork_locator(Some(locator));
+        assert_eq!(check_fork_namespace(), Ok(()));
+        registration.remove(&table).unwrap();
+        assert_eq!(check_fork_namespace(), Err(errno::ENOMEM));
+        set_fork_locator(None);
+        assert_eq!(check_fork_namespace(), Ok(()));
         reset_fork();
         controller.shutdown().unwrap();
-        registration.remove(&table).unwrap();
         std::fs::remove_dir_all(root).unwrap();
         println!("POSIX_BOOTSTRAP_OWNER_EXECUTED");
     }

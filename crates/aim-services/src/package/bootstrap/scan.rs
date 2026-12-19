@@ -15,7 +15,7 @@ use crate::package::{
 
 /// The decisions the boot scan takes from outside the package model
 /// (#2021): the default image's system_server makes them through the
-/// bridge, the app host makes them itself.
+/// bridge.
 pub trait BootPolicy: SeInfoCompatibility {
     /// `PackageBackwardCompatibility`'s `bootClassPathContainsATB`.
     fn test_base_on_bootclasspath(&self) -> bool;

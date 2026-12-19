@@ -186,7 +186,15 @@ fn hardware_stream_follows_buffers_layers_and_subscription_lifetime() {
     let video = tmp.join("s.h264");
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_aim-display"))
-            .args(["--mode", "headless", "--size", "128x64", "--socket"])
+            .args([
+                "--mode",
+                "headless",
+                "--size",
+                "128x64",
+                "--refresh-rate",
+                "120",
+                "--socket",
+            ])
             .arg(&display)
             .arg("--video-stream")
             .stdout(Stdio::piped())
@@ -198,6 +206,10 @@ fn hardware_stream_follows_buffers_layers_and_subscription_lifetime() {
         .read_line(&mut banner)
         .unwrap();
     assert!(banner.contains("headless 128x64"), "{banner}");
+    assert!(
+        banner.contains(&format!("vsync {} ns", 1_000_000_000 / 120)),
+        "{banner}"
+    );
     assert_eq!(
         video.metadata().unwrap().permissions().mode() & 0o777,
         0o600

@@ -18,6 +18,10 @@ pub fn identity(fd: BorrowedFd<'_>) -> io::Result<[u8; 36]> {
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    identity_from_stat(&stat)
+}
+
+pub(crate) fn identity_from_stat(stat: &libc::stat) -> io::Result<[u8; 36]> {
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }

@@ -1,20 +1,19 @@
 //! Socket inode allocation shared by native init and the Linux syscall owner.
-use std::{
-    fs::{File, OpenOptions},
-    io::{self, Write},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::fs::OpenOptionsExt,
-    },
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use crate::shared_table::{Kind, MemoryStripe, Records};
+use std::{io, os::fd::RawFd, path::Path};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub inode: u64,
     pub cookie: u64,
 }
 pub fn identity(fd: RawFd) -> io::Result<Identity> {
+    socket_info(fd).map(|(identity, _)| identity)
+}
+/// Call under descriptor lifecycle exclusion before withdrawing the last fd.
+pub fn sole_reference(fd: RawFd, receipt: Receipt) -> bool {
+    socket_info(fd).is_ok_and(|(identity, shared)| identity == receipt.identity && !shared)
+}
+fn socket_info(fd: RawFd) -> io::Result<(Identity, bool)> {
     let mut bytes = [0u8; 792];
     let size =
         unsafe { libc::proc_pidfdinfo(libc::getpid(), fd, 3, bytes.as_mut_ptr().cast(), 792) };
@@ -28,10 +27,16 @@ pub fn identity(fd: RawFd) -> io::Result<Identity> {
     if cookie == 0 {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
-    Ok(Identity {
-        inode: cookie.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23),
-        cookie,
-    })
+    // proc_fileinfo.fi_status in Darwin's socket_fdinfo.
+    const PROC_FP_SHARED: u32 = 1;
+    let shared = u32::from_ne_bytes(bytes[4..8].try_into().unwrap()) & PROC_FP_SHARED != 0;
+    Ok((
+        Identity {
+            inode: cookie.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23),
+            cookie,
+        },
+        shared,
+    ))
 }
 /// A trusted allocation receipt travels with the actual socket capability.
 /// The opaque Darwin address cookie alone is never an adoption credential.
@@ -56,12 +61,6 @@ impl Receipt {
             identity,
             generation,
         })
-    }
-    pub fn name(self) -> String {
-        self.generation
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
     }
     pub fn validate(self, fd: RawFd) -> io::Result<()> {
         if identity(fd)? != self.identity {
@@ -102,15 +101,16 @@ pub struct Record {
     pub gid: u32,
     pub mode: u32,
 }
-pub fn encode(receipt: Receipt, record: Record) -> Vec<u8> {
-    let mut bytes = b"SOCKIN02".to_vec();
-    bytes.extend(receipt.to_bytes());
-    bytes.extend(record.uid.to_le_bytes());
-    bytes.extend(record.gid.to_le_bytes());
-    bytes.extend(record.mode.to_le_bytes());
+fn encode(receipt: Receipt, record: Record) -> [u8; 60] {
+    let mut bytes = [0; 60];
+    bytes[..8].copy_from_slice(b"SOCKIN02");
+    bytes[8..48].copy_from_slice(&receipt.to_bytes());
+    bytes[48..52].copy_from_slice(&record.uid.to_le_bytes());
+    bytes[52..56].copy_from_slice(&record.gid.to_le_bytes());
+    bytes[56..].copy_from_slice(&record.mode.to_le_bytes());
     bytes
 }
-pub fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
+fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
     if bytes.len() != 60
         || &bytes[..8] != b"SOCKIN02"
         || Receipt::from_bytes(&bytes[8..48])? != receipt
@@ -127,108 +127,227 @@ pub fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
         mode,
     })
 }
-/// Caller wraps every opened fd in its actual kernel-private descriptor owner.
-pub fn publish<H: Write + AsRawFd>(
-    path: &Path,
+const BLOCK: usize = 252;
+const PAYLOAD: usize = BLOCK - 56;
+
+/// Each receipt selects one allocation, even when Darwin reuses a socket address.
+pub struct Table {
+    stripe: MemoryStripe<BLOCK>,
     receipt: Receipt,
-    record: Record,
-    wrap: impl Fn(File) -> H,
-) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let (name, file) = loop {
-        let name = path.with_extension(format!(
-            "{}.{}.new",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&name)
+}
+impl Table {
+    pub fn lock(dir: &Path, receipt: Receipt) -> io::Result<Self> {
+        let records = match Records::open(dir, Kind::Sockets, true) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir)?;
+                Records::open(dir, Kind::Sockets, true)?
+            }
+            result => result?,
+        };
+        Ok(Self {
+            stripe: MemoryStripe(records),
+            receipt,
+        })
+    }
+    pub fn read(&mut self) -> io::Result<Option<Record>> {
+        self.access(None, false)
+    }
+    pub fn write(&mut self, record: Record) -> io::Result<()> {
+        if record.mode & !0o7777 != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        self.access(Some(record), false).map(drop)
+    }
+    /// Immutable INET cgroup ancestry. Publish block zero last so a failed
+    /// allocation cannot expose an incomplete list to a receiving process.
+    pub fn publish_groups(&mut self, groups: &str) -> io::Result<()> {
+        let len =
+            u32::try_from(groups.len()).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
+        let key = self.receipt.to_bytes();
+        if groups.len() > PAYLOAD
+            && self
+                .stripe
+                .access(None, false, |b| {
+                    Ok((&b[..8] == b"SOCKCG01" && b[8..48] == key).then_some(()))
+                })?
+                .is_some()
         {
-            Ok(file) => break (name, wrap(file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
-    };
-    let mut cleanup = Temporary(Some(name.clone()));
-    let mut file = file;
-    file.write_all(&encode(receipt, record))?;
-    if unsafe { libc::fsync(file.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
+        for index in (0..groups.len().div_ceil(PAYLOAD).max(1)).rev() {
+            let mut b = [0; BLOCK];
+            b[..8].copy_from_slice(b"SOCKCG01");
+            b[8..48].copy_from_slice(&key);
+            b[48..52].copy_from_slice(&(index as u32).to_le_bytes());
+            b[52..56].copy_from_slice(&len.to_le_bytes());
+            let part = &groups.as_bytes()[index * PAYLOAD..];
+            let n = part.len().min(PAYLOAD);
+            b[56..56 + n].copy_from_slice(&part[..n]);
+            self.stripe.access::<()>(Some(&b), false, |old| {
+                if old[..52] == b[..52] {
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
+                Ok(None)
+            })?;
+        }
+        Ok(())
     }
-    std::fs::rename(name, path)?;
-    cleanup.0 = None;
-    let directory =
-        wrap(File::open(path.parent().ok_or_else(|| {
-            io::Error::from_raw_os_error(libc::EINVAL)
-        })?)?);
-    if unsafe { libc::fsync(directory.as_raw_fd()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-struct Locked(File);
-impl Drop for Locked {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+    pub fn groups(&mut self) -> io::Result<String> {
+        let key = self.receipt.to_bytes();
+        let mut bytes = Vec::new();
+        let mut length = None;
+        loop {
+            let index = (bytes.len() / PAYLOAD) as u32;
+            let block = self
+                .stripe
+                .access(None, false, |b| {
+                    Ok((&b[..8] == b"SOCKCG01"
+                        && b[8..48] == key
+                        && b[48..52] == index.to_le_bytes())
+                    .then(|| *b))
+                })?
+                .ok_or_else(|| {
+                    io::Error::from_raw_os_error(if index == 0 { libc::ENOENT } else { libc::EIO })
+                })?;
+            let len = u32::from_le_bytes(block[52..56].try_into().unwrap()) as usize;
+            if *length.get_or_insert(len) != len {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            bytes.extend_from_slice(&block[56..56 + (len - bytes.len()).min(PAYLOAD)]);
+            if bytes.len() == len {
+                return String::from_utf8(bytes)
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EIO));
+            }
         }
     }
-}
-struct Temporary(Option<std::path::PathBuf>);
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
+    pub fn remove(&mut self) -> io::Result<()> {
+        let key = self.receipt.to_bytes();
+        while self
+            .stripe
+            .access(None, true, |b| {
+                Ok((&b[..8] == b"SOCKCG01" && b[8..48] == key).then_some(()))
+            })?
+            .is_some()
+        {}
+        self.access(None, true).map(drop)
+    }
+    fn access(&mut self, update: Option<Record>, remove: bool) -> io::Result<Option<Record>> {
+        let receipt = self.receipt;
+        let key = receipt.to_bytes();
+        let bytes = update.map(|record| {
+            let mut bytes = [0; BLOCK];
+            bytes[..60].copy_from_slice(&encode(receipt, record));
+            bytes
+        });
+        self.stripe.access(bytes.as_ref(), remove, |bytes| {
+            if bytes[8..48] != key || &bytes[..8] == b"SOCKCG01" {
+                return Ok(None);
+            }
+            decode(&bytes[..60], receipt).map(Some)
+        })
     }
 }
 /// Register only at actual allocation, with its Linux filesystem identity.
 /// Binding a pathname with another owner does not change this sockfs inode.
 pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Result<Receipt> {
     let receipt = Receipt::mint(fd)?;
-    let dir = runtime.join("socket-inodes");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(receipt.name());
-    let lock = Locked(
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(path.with_extension("lock"))?,
-    );
-    loop {
-        if unsafe { libc::flock(lock.0.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-    publish(
-        &path,
-        receipt,
-        Record {
-            uid: fsuid,
-            gid: fsgid,
-            mode: 0o777,
-        },
-        |file| file,
-    )?;
+    let dir = runtime;
+    Table::lock(&dir, receipt)?.write(Record {
+        uid: fsuid,
+        gid: fsgid,
+        mode: 0o777,
+    })?;
     Ok(receipt)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use std::os::fd::{FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[test]
+    fn shared_stripe_grows_and_ignores_uncommitted_copy() {
+        let root = std::env::temp_dir().join(format!("aim-socket-growth-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut receipt = Receipt::mint(socket.as_raw_fd()).unwrap();
+        for n in 0..=128u8 {
+            receipt.generation[0] = n;
+            Table::lock(&root, receipt)
+                .unwrap()
+                .write(Record {
+                    uid: n.into(),
+                    gid: 1,
+                    mode: 0o600,
+                })
+                .unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        receipt.generation[0] = 0;
+        let mut table = Table::lock(&root, receipt).unwrap();
+        // Simulate death after partially filling the inactive copy.
+        table.stripe.corrupt_inactive(0);
+        drop(table);
+        let mut table = Table::lock(&root, receipt).unwrap();
+        assert_eq!(table.read().unwrap().unwrap().uid, 0);
+        table
+            .write(Record {
+                uid: 999,
+                gid: 2,
+                mode: 0o640,
+            })
+            .unwrap();
+        drop(table);
+        for n in 0..=128u8 {
+            receipt.generation[0] = n;
+            let record = Table::lock(&root, receipt)
+                .unwrap()
+                .read()
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.uid, if n == 0 { 999 } else { n.into() });
+        }
+        receipt.generation[0] = 0;
+        let mut first = Table::lock(&root, receipt).unwrap();
+        let groups = "group/한글\n".repeat(90);
+        first.publish_groups(&groups).unwrap();
+        assert_eq!(first.groups().unwrap(), groups);
+        assert_eq!(
+            first.publish_groups(&groups).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(first.read().unwrap().unwrap().uid, 999);
+        first.remove().unwrap();
+        assert_eq!(first.groups().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(first.read().unwrap().is_none());
+        drop(first);
+        receipt.generation[0] = 128;
+        assert_eq!(
+            Table::lock(&root, receipt)
+                .unwrap()
+                .read()
+                .unwrap()
+                .unwrap()
+                .uid,
+            128
+        );
+        receipt.generation[3] ^= 1;
+        for n in 129..=512u16 {
+            receipt.generation[1..3].copy_from_slice(&n.to_le_bytes());
+            let mut table = Table::lock(&root, receipt).unwrap();
+            table
+                .write(Record {
+                    uid: 123,
+                    gid: 2,
+                    mode: 0o600,
+                })
+                .unwrap();
+            assert_eq!(table.stripe.0.len(), 5 * crate::shared_table::PAGE);
+            table.remove().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn actual_allocation_receipt_records_do_not_retain_socket_or_accept_foreign_generation() {
         let mut sockets = [0; 2];
@@ -255,8 +374,21 @@ mod tests {
         assert_eq!(Receipt::from_bytes(&receipt.to_bytes()).unwrap(), receipt);
         receipt.validate(source.as_raw_fd()).unwrap();
         assert!(receipt.validate(peer.as_raw_fd()).is_err());
-        let bytes = std::fs::read(root.join("socket-inodes").join(receipt.name())).unwrap();
-        let record = decode(&bytes, receipt).unwrap();
+        let dir = root.clone();
+        let mut collision = receipt;
+        collision.generation[15] ^= 1;
+        let mut table = Table::lock(&dir, collision).unwrap();
+        assert!(table.read().unwrap().is_none());
+        table
+            .write(Record {
+                uid: 42,
+                gid: 43,
+                mode: 0o600,
+            })
+            .unwrap();
+        drop(table);
+        let record = Table::lock(&dir, receipt).unwrap().read().unwrap().unwrap();
+        let bytes = encode(receipt, record);
         assert_eq!(record.uid, unsafe { libc::getuid() });
         let other = Receipt::mint(peer.as_raw_fd()).unwrap();
         assert_ne!(receipt.generation, other.generation);

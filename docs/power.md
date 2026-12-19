@@ -136,14 +136,6 @@ them on its own.
   Mac's display is awake, and keep the original's timeout for an
   explicit `goToSleep`, `wakeUp` and the CTS's key events.
 
-The app host's native `setStayOnSetting` (#2628) applies the pinned caller
-check, writes `Settings.Global.STAY_ON_WHILE_PLUGGED_IN` as the system and
-notifies settings observers. The Mac owns the screen-off timeout; the native
-power owner has no Android screen-timeout to suppress. Stay-on schedules no
-guest sleep and creates no host power assertion. Once #670 brings the
-Mac-owned timeout model, the persisted stay-on setting feeds into that model.
-Mac input does not yet feed Android user activity, so a guest timeout would
-put the guest to sleep while the user is active.
 
 Sleep follows the original's order (#2954). Going to sleep, the display
 owner has SurfaceFlinger power the default display off
@@ -177,8 +169,7 @@ owner of its own.
 | Android | The Mac | Owner | Issue |
 | --- | --- | --- | --- |
 | Partial wake locks (PowerManagerService's `PowerManagerService.WakeLocks` suspend blocker, any process's `ISystemSuspend` wake lock) | an `IOPMAssertion` of type `PreventUserIdleSystemSleep`, held while any blocker is held | the system suspend service: a native `ISystemSuspend` in the service host, in `system_suspend`'s place (on a device, the kernel's autosuspend) | #669 |
-| Wakefulness: asleep when the Mac's display sleeps or its session locks, awake when it wakes | NSWorkspace `screensDidSleep`/`screensDidWake`, the session's `com.apple.screenIsLocked`/`Unlocked` (aim-display's `watch_screen`) | the device side: the keyboard's System Sleep and Wake Up keys (`KEY_SLEEP`, `KEY_WAKEUP`, `crates/aim-host-display/src/input/translate.rs`), which the original PhoneWindowManager turns into `goToSleep(GO_TO_SLEEP_REASON_SLEEP_BUTTON)` and `wakeUp(WAKE_REASON_WAKE_KEY)`; the app host's agent does the same with its power service | #670 |
-| Screen wake locks, `FLAG_KEEP_SCREEN_ON` | an `IOPMAssertion` of type `PreventUserIdleDisplaySleep` | the app host's PowerManagerService: its screen wake locks and the window manager's hold screen (a visible keep-screen-on window), `crates/aim-services/src/power_assertion.rs`; the default image's original PowerManagerService keeps none | #671 |
+| Wakefulness: asleep when the Mac's display sleeps or its session locks, awake when it wakes | NSWorkspace `screensDidSleep`/`screensDidWake`, the session's `com.apple.screenIsLocked`/`Unlocked` (aim-display's `watch_screen`) | the device side: the keyboard's System Sleep and Wake Up keys (`KEY_SLEEP`, `KEY_WAKEUP`, `crates/aim-host-display/src/input/translate.rs`), which the original PhoneWindowManager turns into `goToSleep(GO_TO_SLEEP_REASON_SLEEP_BUTTON)` and `wakeUp(WAKE_REASON_WAKE_KEY)` | #670 |
 | Battery saver | Low Power Mode (`NSProcessInfo.isLowPowerModeEnabled` and its notification), read only: Android's own choice holds until the Mac's mode changes, as for the appearance and the languages | the bridge, with `setPowerSaveModeEnabled` as Settings calls it | #672 |
 | Thermal status | already native (`thermalservice`); its `SHUTDOWN` temperature calls `IPowerManager.shutdown`, which shuts down the guest, never the Mac | | |
 | Battery and power source | the health HAL (IOPowerSources); a Mac without a battery is on mains | `vendor.health-aim` | |

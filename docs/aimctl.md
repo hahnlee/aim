@@ -9,7 +9,7 @@ pid namespace. Apps are installed, opened and removed by Android's own
 `pm` and `am`, run in the guest.
 
 ```sh
-aimctl start [--windows] [--video-stream]  # the guest in the background
+aimctl start [--video-stream]  # the guest in the background
 aimctl status                 # boot state, uptime, CPU, memory, data image
 aimctl shell [COMMAND...]     # a shell in the guest, or one command
 aimctl apps                   # the launcher apps: package and label
@@ -18,13 +18,24 @@ aimctl uninstall PACKAGE      # pm uninstall
 aimctl open PACKAGE           # the app, in its own window in window mode
 aimctl logs [--follow] [LOGCAT OPTION...]
 aimctl stop
-aimctl run [--windows] [--video-stream]    # what start runs: the guest in the foreground
+aimctl run [--video-stream]   # what start runs: the guest in the foreground
 ```
+
+Both `start` and `run` open a device window by default. Use `--windows`
+for one window per app, or `--headless` for a 1080×1920 virtual display.
+For example, `aimctl start --headless --refresh-rate 120` requests a
+120 Hz guest vsync clock. The headless rate accepts integers from 1 to
+1000 Hz and defaults to 60 Hz. Both visible modes follow the Mac display.
+
+Full AIM boots use native `aim-logd`. Use `aimctl start --android-logd`
+or `aimctl run --android-logd` for Android's original service, including
+its full access policy, statistics and pruning. The choice lasts one boot.
+The legacy `--private-logd` option forces the native daemon on full images.
 
 Every command takes `--data DIR`, the data directory; the default is
 `~/Library/Application Support/aim/data`. Tests and checks use a
 disposable one. `aimctl` runs the programs beside it (`guest-init`,
-`aim-display`, `aim-apps`, `linux-run`, as `cargo aim build` puts them in
+`aim-display`, `aim-apps`, `aim-logd`, `linux-run`, as `cargo aim build` puts them in
 `target/release`) on the derived image, ANGLE and MoltenVK that `cargo aim
 build` built (docs/build.md).
 
@@ -38,7 +49,7 @@ the saved selection. Existing state files without a selection use the
 normal build paths.
 
 Pass `--video-stream` to `start` or `run` to publish the Metal display
-on a private local H.264 socket. See the [wire protocol](composer.md#native-h264-stream-on-macos)
+on a private local H.264 socket in any display mode. See the [wire protocol](composer.md#native-h264-stream-on-macos)
 for the socket name, encoder requirements and client settings.
 
 Captured guest commands preserve unsuccessful exit status and stderr. Their
@@ -48,8 +59,7 @@ session fallback is not covered by this command-runner correction.
 
 ## The resident guest
 
-`aimctl run` is the guest's keeper: it starts aim-display (a device window
-of 1080×1920, or window mode with `--windows`) and, beside it, guest-init
+`aimctl run` is the guest's keeper: it starts aim-display in the selected mode and, beside it, guest-init
 on the data directory (which waits for the display server's socket before
 anything that connects to it), then in window mode `aim-apps shims
 --watch` (a shim per launcher app, following installs), and stops them when guest-init ends or
@@ -58,6 +68,20 @@ detaches the data image (three minutes at most, then it is killed), then
 the display server and the shims' keeper get SIGTERM (ten seconds, then
 SIGKILL; an app-modal alert of the display server is ended first). The
 shims quit with the display server.
+
+Before final DATA cleanup, the keeper allows up to ten seconds within
+the remaining cleanup budget for registered processes to exit. It checks
+both PID and birth time and scans the registry again after waiting.
+Registration alone never authorizes a signal. A live worker at the
+deadline prevents detach and makes the cleanup receipt report failure.
+
+On a stop request the keeper first checks `sys.boot_completed` (one
+second). If set to 1, it asks PackageManager to flush user 0's pending
+package restrictions through `IPackageManager.flushPackageRestrictionsAsUser`
+(two seconds). Both commands run inside the stop deadline. A missing
+service, timeout or Binder error is logged and teardown continues.
+This saves package settings independently of the permission module's
+role updates.
 
 `aimctl start` runs `aimctl run` in a session of its own, with its output
 in the log, and returns once guest-init has laid out the guest (the first
@@ -83,23 +107,6 @@ holds `lock`; a `state` left by a keeper that was killed is not one.
 `start` and `run` refuse a data directory with a resident guest, and one
 whose data image another guest-init holds (`DATA.lock`, as `cargo aim
 boot` on it does).
-
-## The app host
-
-With `--image` an app host image ([app-host.md](app-host.md),
-`tools/app-host-image.sh`), the resident guest boots without
-system_server: guest-init starts only the services the image lists in
-`/system/etc/aim/app-host-services` (`--only`). `aimctl status` says
-`running` once UserManager reports user 0 unlocking or unlocked. Agent
-startup precedes package construction and CE storage preparation; until the
-user unlocks, Android resolves only direct-boot-aware activities. `aimctl
-open PACKAGE` asks the app host to start the package's launch activity
-(`aim.app_host`), which it resolves as `getLaunchIntentForPackage` does;
-it returns in about 0.3 s, and the app's first frame follows about 0.6 s
-after the command (Calculator, 2026-10-17). With `--windows` the app
-host is the display server's task bridge ([windows.md](windows.md), "The
-app host"): each app opens in its own window, and `open` opens its shim
-as with a whole Android.
 
 ## Talking to the guest
 

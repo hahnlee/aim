@@ -45,7 +45,18 @@ pub fn run(
         now.apps = Some((apps.id(), binary, dir.join("apps")));
         stop::running(now.clone());
     }
-    let mut init = guest_init(ctx, &data, &dir.join("display"))
+    let display_socket = dir.join("display");
+    let mut command = if extra
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--gpu" | "--gpu-daemon"))
+    {
+        guest_init_base(ctx, &data, &display_socket)
+    } else {
+        guest_init(ctx, &data, &display_socket)
+    };
+    let mut init = command
+        .arg("--image-logd")
+        .arg(ctx.workspace.host_bin("aim-logd"))
         .args(extra)
         .process_group(0)
         .spawn()
@@ -100,6 +111,12 @@ fn spawn_display(mut command: Command, dir: &Path, mode: &str) -> Result<Child, 
 
 /// guest-init with the standard flags of docs/boot-status.md.
 pub fn guest_init(ctx: &Ctx, data: &Path, display: &Path) -> Command {
+    let mut command = guest_init_base(ctx, data, display);
+    command.arg("--gpu-daemon").arg(aim_paths::gpu_daemon());
+    command
+}
+
+fn guest_init_base(ctx: &Ctx, data: &Path, display: &Path) -> Command {
     let mut command = Command::new(ctx.workspace.host_bin("guest-init"));
     command
         .arg("--image")
@@ -107,8 +124,6 @@ pub fn guest_init(ctx: &Ctx, data: &Path, display: &Path) -> Command {
         .arg("--data")
         .arg(data)
         .arg("--run")
-        .arg("--gpu")
-        .arg(aim_paths::angle())
         .arg("--vulkan")
         .arg(aim_paths::moltenvk())
         .arg("--display")

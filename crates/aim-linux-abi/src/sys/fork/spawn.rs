@@ -21,7 +21,7 @@
 //!   The copies are taken before the parent returns, so what it writes
 //!   afterwards stays its own.
 //! - **Handover.** The parent gives the child a send right to a port of its
-//!   own (the child's registered ports) and serves it on a host thread. The
+//!   own (the child's registered ports) and serves it on the caller. The
 //!   child sends its reply port, gets the memory entries and state blob
 //!   (`state`) in one message, and acknowledges that it restored them before
 //!   the parent's `fork` returns. When the child dies first, the no-senders
@@ -35,8 +35,10 @@
 //! - **The thread.** Its registers, thread pointer and shadow call stack (a
 //!   host mapping, copied) go in the blob.
 
+use parking_lot::{RwLock, RwLockReadGuard};
+use std::collections::HashSet;
 use std::ffi::CString;
-use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::state::{self, Reader, Writer};
@@ -584,13 +586,14 @@ static OWN_FDS: RwLock<()> = RwLock::new(());
 
 /// Keep forks out while the layer has a locked fd of its own open.
 pub fn own_fds() -> RwLockReadGuard<'static, ()> {
-    OWN_FDS.read().unwrap_or_else(|e| e.into_inner())
+    OWN_FDS.read()
 }
 
 // ---- the parent ---------------------------------------------------------------------
 
 /// What the forking `clone` asked for, as the child applies it.
 pub struct ChildSetup {
+    pub shared_files: Option<i32>,
     pub new_mount_namespace: bool,
     /// New stack pointer (0: the parent's).
     pub stack: u64,
@@ -654,6 +657,50 @@ fn shadow_stack() -> Vec<u8> {
     }
 }
 
+pub(super) fn mapping_lease() -> Result<
+    (
+        Option<aim_storage::verity_control::ForkLease>,
+        super::super::verity_pager::VmExclusive,
+    ),
+    i64,
+> {
+    let io = |error: std::io::Error| {
+        -(crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
+    };
+    // From here until the memory and its records are copied, no mapping
+    // changes, as Linux holds mmap_lock for writing while it copies the
+    // mappings. The lease is taken first: it waits for enables in
+    // progress, which hold the epoch; a verified mapping made meanwhile
+    // needs another one.
+    loop {
+        let tracked = super::super::verity_pager::tracked_identities().map_err(io)?;
+        let identity_count = tracked.len();
+        // Without verified mappings there is nothing to hand over.
+        let fork_lease = (!tracked.is_empty())
+            .then(crate::verity_client)
+            .flatten()
+            .map(|client| client.fork_lease(tracked.iter().copied()))
+            .transpose()
+            .map_err(|error| {
+                crate::diag!(
+                    "[linux-abi] fork mapping admission ({identity_count} identities): {error}"
+                );
+                io(error)
+            })?;
+        let epoch = super::super::verity_pager::exclusive_mutation();
+        if super::super::verity_pager::tracked_identities()
+            .map_err(io)?
+            .is_subset(&tracked)
+        {
+            return Ok((fork_lease, epoch));
+        }
+        drop(epoch);
+        if let Some(lease) = fork_lease {
+            lease.abort().map_err(io)?;
+        }
+    }
+}
+
 fn save_vfork(w: &mut Writer, pipe: Option<(i32, i32)>) {
     w.opt(pipe, |w, (rd, wr)| {
         w.retain_private(rd);
@@ -678,6 +725,7 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
         w.u64(options);
     });
     w.opt(setup.thread_of, |w, p| w.i32(p));
+    w.opt(setup.shared_files, |w, fd| w.i32(fd));
     save_context(&mut w, ctx);
     w.u64(context::guest_tp());
     w.bytes(&shadow_stack());
@@ -690,68 +738,38 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
     let io = |error: std::io::Error| {
         -(crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
     };
-    // From here until the memory and its records are copied, no mapping
-    // changes, as Linux holds mmap_lock for writing while it copies the
-    // mappings. The lease is taken first: it waits for enables in
-    // progress, which hold the epoch; a verified mapping made meanwhile
-    // needs another one.
-    let (fork_lease, epoch) = loop {
-        let tracked = super::super::verity_pager::tracked_identities().map_err(io)?;
-        let identity_count = tracked.len();
-        // Without verified mappings there is nothing to hand over.
-        let fork_lease = (!tracked.is_empty())
-            .then(crate::verity_client)
-            .flatten()
-            .map(|client| client.fork_lease(tracked.iter().copied()))
-            .transpose()
-            .map_err(|error| {
-                crate::diag!(
-                    "[linux-abi] fork mapping admission ({identity_count} identities): {error}"
-                );
-                io(error)
-            })?;
-        let epoch = super::super::verity_pager::exclusive_mutation();
-        if super::super::verity_pager::tracked_identities()
-            .map_err(io)?
-            .is_subset(&tracked)
-        {
-            break (fork_lease, epoch);
-        }
-        drop(epoch);
-        if let Some(lease) = fork_lease {
-            lease.abort().map_err(io)?;
-        }
-    };
+    let (fork_lease, epoch) = mapping_lease()?;
     let mut pager = super::super::verity_pager::ForkSnapshot::capture().map_err(io)?;
-    let own = OWN_FDS.write().unwrap_or_else(|e| e.into_inner());
+    let own = OWN_FDS.write();
     let fd_guard = fdtab::lifecycle();
-    let writer_receipts = fdtab::fork_writer_receipts().map_err(|error| -(error as i64))?;
-    let (fds, guest_receipts) = fdtab::fork_guest_snapshot().map_err(|error| -(error as i64))?;
-    super::super::procfs::fork_prepare();
-    state::save_files(&mut w, &mount_text);
+    let files = fdtab::fork_guest_snapshot().map_err(|error| -(error as i64))?;
+    state::save_files(&mut w, &mount_text, &files.slots);
+    crate::sys::epoll::save_edges(&mut w).map_err(|error| -(error as i64))?;
     let diag = crate::diag::log_fd();
-    if !fds.iter().any(|(fd, ..)| *fd == diag) {
+    if !files.slots.contains(&diag) {
         w.retain_private(diag);
     }
     let private_receipts = w.take_private().map_err(|error| -(error as i64))?;
     let mut transfers = pager.private_fds();
     {
         use std::os::fd::AsRawFd;
-        for receipt in writer_receipts
-            .iter()
-            .chain(private_receipts.iter())
-            .chain(guest_receipts.iter())
-        {
-            if !transfers
-                .iter()
-                .any(|(_, target)| *target == receipt.target())
-            {
+        let mut targets: HashSet<_> = transfers.iter().map(|&(_, target)| target).collect();
+        targets.reserve(private_receipts.len() + files.owners.len());
+        for receipt in private_receipts.iter().chain(&files.owners) {
+            if targets.insert(receipt.target()) {
                 transfers.push((receipt.source().as_raw_fd(), receipt.target()));
             }
         }
     }
+    // Exit must see the handover before a child can own our send right.
+    let _pending = Pending::begin();
+    if super::super::thread::group_exiting() {
+        return Err(-(EAGAIN as i64));
+    }
     let port = new_port()?;
-    let spawned = spawn(exe, runtime, &fds, &transfers, port);
+    let mut inherited = crate::sys::epoll::group_files(&files.slots);
+    inherited.extend(setup.shared_files);
+    let spawned = spawn(exe, runtime, &files, &transfers, port, &inherited);
     // Its reclaim would wait for the epoch this thread holds.
     debug_assert!(!fdtab::reclaim_pending());
     drop(fd_guard);
@@ -764,7 +782,10 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
                 return Err(-(error as i64));
             }
             // Before the handover: the child keeps this entry.
-            crate::sys::cred::note_child(pid);
+            if let Err(error) = crate::sys::cred::note_child(pid) {
+                abandon(pid, port);
+                return Err(-(error as i64));
+            }
             if let Err(error) = crate::sys::pty_owner::inherit_child(pid) {
                 abandon(pid, port);
                 return Err(-(error as i64));
@@ -810,69 +831,35 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
         abandon(pid, port);
         return Err(io(error));
     }
-    w.seq(fds.iter(), |w, (fd, cloexec, status)| {
+    w.seq(files.flags.iter(), |w, (fd, cloexec, status)| {
         w.i32(*fd);
         w.bool(*cloexec);
         w.i32(*status);
     });
     let mut blob = w.into_bytes();
     blob.splice(head..head, memory.into_bytes());
-    // Only the child holds a send right now: its exit is a no-senders
-    // notification.
-    // SAFETY: our port; the notification comes to the port itself.
-    unsafe {
-        mach_port_deallocate(task(), port);
-        let mut prev = 0;
-        mach_port_request_notification(
-            task(),
-            port,
-            MACH_NOTIFY_NO_SENDERS,
-            0,
-            port,
-            MACH_MSG_TYPE_MAKE_SEND_ONCE,
-            &mut prev,
-        );
+    // The caller cannot return until the child has restored its task.
+    // Serve it here so a failed transfer cannot look like a successful fork.
+    if let Err(error) = serve(port, snap, blob, fork_lease) {
+        reap_unpublished(pid);
+        return Err(error);
     }
-    *lock(&HANDOVERS.0) += 1;
-    let ready = std::sync::Arc::new(HandoverReady::default());
-    let started = std::thread::Builder::new()
-        .name("fork-handover".into())
-        .spawn({
-            let ready = ready.clone();
-            move || serve(port, snap, blob, fork_lease, ready)
-        });
-    if let Err(e) = started {
-        // The child finds no parent port and ends.
-        crate::diag!("[linux-abi] fork: no handover thread: {e}");
-        // SAFETY: dropping our receive right.
-        unsafe { mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1) };
-        handover_done();
-        ready.complete();
-    }
-    // The spawned host process is not a Linux child until its copied task
-    // state is restored. Do not publish the fork result before that boundary.
-    ready.wait();
     Ok(pid)
 }
 
-#[derive(Default)]
-struct HandoverReady {
-    complete: Mutex<bool>,
-    changed: Condvar,
-}
-impl HandoverReady {
-    fn complete(&self) {
-        *lock(&self.complete) = true;
-        self.changed.notify_all();
+pub(super) struct Pending;
+
+impl Pending {
+    pub(super) fn begin() -> Self {
+        *lock(&HANDOVERS.0) += 1;
+        Self
     }
-    fn wait(&self) {
-        let mut done = lock(&self.complete);
-        while !*done {
-            done = self
-                .changed
-                .wait(done)
-                .unwrap_or_else(|error| error.into_inner());
-        }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        *lock(&HANDOVERS.0) -= 1;
+        HANDOVERS.1.notify_all();
     }
 }
 
@@ -881,11 +868,6 @@ static HANDOVERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn handover_done() {
-    *lock(&HANDOVERS.0) -= 1;
-    HANDOVERS.1.notify_all();
 }
 
 /// Before this process ends or execs: let the children it forked take
@@ -908,12 +890,39 @@ pub fn wait_handovers() {
 /// Kill and reap a spawned child that is not handed its state, and drop
 /// our rights to its port.
 fn abandon(pid: i32, port: Port) {
-    // SAFETY: our own child, and our port's send and receive rights.
+    reap_unpublished(pid);
+    // SAFETY: our port's send and receive rights.
     unsafe {
-        libc::kill(pid, libc::SIGKILL);
-        while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0 && errno::last() == errno::EINTR {}
         mach_port_deallocate(task(), port);
         mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
+}
+
+pub(super) fn reap_unpublished(pid: i32) {
+    // Only signal a still-live child. It may already have died while
+    // restoring its descriptors, or have been collected by another waiter.
+    let mut options = libc::WNOHANG;
+    loop {
+        // SAFETY: waiting for the child created by this call.
+        let result = unsafe { libc::waitpid(pid, std::ptr::null_mut(), options) };
+        if result == pid {
+            super::super::cred::forget(pid);
+            return;
+        }
+        if result == 0 {
+            // SAFETY: this is our unpublished child.
+            if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                let error = errno::last();
+                if error != errno::ESRCH {
+                    crate::diag!("[linux-abi] fork cleanup kill pid={pid} errno={error}");
+                    return;
+                }
+            }
+            options = 0;
+        } else if errno::last() != errno::EINTR {
+            crate::diag!("[linux-abi] fork cleanup pid={pid} errno={}", errno::last());
+            return;
+        }
     }
 }
 
@@ -938,23 +947,27 @@ fn new_port() -> Result<Port, i64> {
 fn spawn(
     exe: &CString,
     runtime: &[CString],
-    fds: &[(i32, bool, i32)],
+    files: &fdtab::ForkFiles,
     private_fds: &[(i32, i32)],
     port: Port,
+    inherited: &[i32],
 ) -> Result<i32, i64> {
-    let kqueues = reservation_text(&fdtab::kqueue_fds(), fds, private_fds)?;
+    let kqueues = reservation_text(&files.queues, &files.flags, private_fds, inherited)?;
     let mut argv: Vec<*const libc::c_char> = vec![exe.as_ptr()];
     argv.extend(runtime.iter().map(|a| a.as_ptr()));
     let fork_child = c"--fork-child";
     argv.extend([fork_child.as_ptr(), kqueues.as_ptr(), std::ptr::null()]);
-    spawn_program_suspended(exe, &argv, private_fds, port, true)
+    spawn_program_suspended(exe, &argv, private_fds, port, true, inherited)
 }
 fn reservation_text(
     kqueues: &[i32],
     fds: &[(i32, bool, i32)],
     transfers: &[(i32, i32)],
+    inherited: &[i32],
 ) -> Result<CString, i64> {
-    validate_transfers(transfers)?;
+    // Only format numbers here. spawn_program_suspended validates the
+    // transfers under the fd lifecycle lock before installing file actions.
+    let guest: HashSet<_> = fds.iter().map(|&(fd, ..)| fd).collect();
     let queues = kqueues
         .iter()
         .map(i32::to_string)
@@ -968,8 +981,9 @@ fn reservation_text(
         .join(",");
     let private = transfers
         .iter()
-        .filter(|(_, target)| !fds.iter().any(|(fd, ..)| fd == target))
+        .filter(|(_, target)| !guest.contains(target))
         .map(|(_, target)| target.to_string())
+        .chain(inherited.iter().map(i32::to_string))
         .collect::<Vec<_>>()
         .join(",");
     CString::new(format!("{queues};{relocations};{private}"))
@@ -982,7 +996,7 @@ fn spawn_program(
     transfers: &[(i32, i32)],
     port: Port,
 ) -> Result<i32, i64> {
-    spawn_program_suspended(exe, argv, transfers, port, false)
+    spawn_program_suspended(exe, argv, transfers, port, false, &[])
 }
 fn spawn_program_suspended(
     exe: &CString,
@@ -990,8 +1004,19 @@ fn spawn_program_suspended(
     transfers: &[(i32, i32)],
     port: Port,
     suspended: bool,
+    inherited: &[i32],
 ) -> Result<i32, i64> {
     validate_transfers(transfers)?;
+    if inherited.iter().any(|&fd| {
+        !(3..10240).contains(&fd)
+            || !fdtab::is_hidden(fd)
+            || fdtab::visible(fd)
+            || transfers
+                .iter()
+                .any(|&(source, target)| source == fd || target == fd)
+    }) {
+        return Err(-(crate::errno::EBADF as i64));
+    }
     struct Setup {
         attr: libc::posix_spawnattr_t,
         actions: libc::posix_spawn_file_actions_t,
@@ -1044,6 +1069,14 @@ fn spawn_program_suspended(
             ports.as_mut_ptr(),
             1,
         ))?;
+        // Closing even a temporary duplicate releases the parent's
+        // process-scoped record locks on the shared file table.
+        for &fd in inherited {
+            checked(posix_spawn_file_actions_addinherit_np(
+                &mut setup.actions,
+                fd,
+            ))?;
+        }
         for &(source, target) in transfers {
             checked(if target >= 10240 {
                 posix_spawn_file_actions_addinherit_np(&mut setup.actions, source)
@@ -1118,7 +1151,7 @@ mod namespace_receipt_tests {
         let mut argv = args.iter().map(|arg| arg.as_ptr()).collect::<Vec<_>>();
         argv.push(std::ptr::null());
         let port = new_port().unwrap();
-        let pid = spawn_program_suspended(&exe, &argv, &[], port, true).unwrap();
+        let pid = spawn_program_suspended(&exe, &argv, &[], port, true, &[]).unwrap();
         let process = aim_storage::process_namespace::ProcessIdentity::running(pid).unwrap();
         aim_storage::process_namespace::register_mount_namespace(
             std::path::Path::new(&fields[0]),
@@ -1157,6 +1190,10 @@ mod namespace_receipt_tests {
             aim_storage::process_namespace::ProcessIdentity::running(unsafe { libc::getpid() })
                 .unwrap();
         aim_storage::process_namespace::InitRegistration::register(&table, actual, namespace.id())
+            .unwrap();
+        // As in guest-init, the namespace owner must create the mount
+        // table before the short-lived parent publishes its child.
+        aim_storage::process_namespace::register_mount_namespace(&table, actual, namespace.id())
             .unwrap();
         let output = root.join("executed");
         let marker = format!(
@@ -1237,14 +1274,50 @@ mod namespace_receipt_tests {
     }
 }
 
-/// Hand the child its state when it asks, on a host thread of the parent.
+/// Consume the parent's port rights whether or not the child reaches READY.
 fn serve(
+    port: Port,
+    snap: Snapshot,
+    blob: Vec<u8>,
+    mut lease: Option<aim_storage::verity_control::ForkLease>,
+) -> Result<(), i64> {
+    // SAFETY: the child's send right is now the only one. Its death must
+    // wake both the initial receive and the wait for restoration.
+    let kr = unsafe {
+        mach_port_deallocate(task(), port);
+        let mut prev = 0;
+        mach_port_request_notification(
+            task(),
+            port,
+            MACH_NOTIFY_NO_SENDERS,
+            0,
+            port,
+            MACH_MSG_TYPE_MAKE_SEND_ONCE,
+            &mut prev,
+        )
+    };
+    let result = if kr == 0 {
+        transfer(port, snap, blob, &mut lease)
+    } else {
+        crate::diag!("[linux-abi] fork no-senders registration: kr {kr:#x}");
+        Err(-(EAGAIN as i64))
+    };
+    if let Some(lease) = lease {
+        if let Err(error) = lease.abort() {
+            crate::diag!("[linux-abi] fork verity abort: {error}");
+        }
+    }
+    // SAFETY: dropping our receive right; the child's send right dies.
+    unsafe { mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1) };
+    result
+}
+
+fn transfer(
     port: Port,
     mut snap: Snapshot,
     blob: Vec<u8>,
-    mut fork_lease: Option<aim_storage::verity_control::ForkLease>,
-    ready: std::sync::Arc<HandoverReady>,
-) {
+    fork_lease: &mut Option<aim_storage::verity_control::ForkLease>,
+) -> Result<(), i64> {
     let mut hello: Received<Header> = Received {
         msg: Header::default(),
         trailer: [0; 128],
@@ -1262,121 +1335,115 @@ fn serve(
         )
     };
     let reply = hello.msg.remote;
-    if kr == 0 && hello.msg.id == HELLO && reply != 0 {
-        let mut msg = Payload {
-            header: Header {
-                bits: MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSGH_BITS_COMPLEX,
-                size: std::mem::size_of::<Payload>() as u32,
-                remote: reply,
-                ..Header::default()
-            },
-            descriptors: 2,
-            entries: OolPorts {
-                address: snap.entries.as_ptr() as u64,
-                deallocate: 0,
-                copy: MACH_MSG_VIRTUAL_COPY,
-                disposition: MACH_MSG_TYPE_MOVE_SEND as u8,
-                kind: MACH_MSG_OOL_PORTS_DESCRIPTOR,
-                count: snap.entries.len() as u32,
-            },
-            blob: Ool {
-                address: blob.as_ptr() as u64,
-                deallocate: 0,
-                copy: MACH_MSG_VIRTUAL_COPY,
-                pad: 0,
-                kind: MACH_MSG_OOL_DESCRIPTOR,
-                size: blob.len() as u32,
-            },
-        };
-        // SAFETY: sending our message; the entries' rights move with it.
-        let kr = unsafe {
-            mach_msg(
-                &mut msg.header,
-                MACH_SEND_MSG,
-                std::mem::size_of::<Payload>() as u32,
-                0,
-                0,
-                0,
-                0,
-            )
-        };
-        if kr == 0 {
-            snap.entries.clear();
-            let mut ready = Received {
-                msg: Ready::default(),
-                trailer: [0; 128],
-            };
-            let result = unsafe {
-                mach_msg(
-                    &mut ready.msg.header,
-                    MACH_RCV_MSG | MACH_RCV_TIMEOUT,
-                    0,
-                    std::mem::size_of::<Received<Ready>>() as u32,
-                    port,
-                    HANDOVER_TIMEOUT_MS,
-                    0,
-                )
-            };
-            let valid = result == 0 && ready.msg.header.id == READY && ready.msg.header.remote != 0;
-            let verified = if let Some(lease) = fork_lease.take() {
-                if valid && ready.msg.member != 0 {
-                    lease.child_published(ready.msg.member)
-                } else {
-                    let cleanup = lease.abort();
-                    cleanup.and_then(|_| Err(std::io::Error::from_raw_os_error(libc::EPROTO)))
-                }
-            } else if valid {
-                Ok(())
-            } else {
-                Err(std::io::Error::from_raw_os_error(libc::EPROTO))
-            };
-            if valid {
-                let error = verified
-                    .err()
-                    .map(|error| {
-                        crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-                    })
-                    .unwrap_or(0);
-                let mut ack = ReadyAck {
-                    header: Header {
-                        bits: MACH_MSG_TYPE_MOVE_SEND_ONCE,
-                        size: std::mem::size_of::<ReadyAck>() as u32,
-                        remote: ready.msg.header.remote,
-                        id: READY_ACK,
-                        ..Header::default()
-                    },
-                    error,
-                };
-                let sent = unsafe {
-                    mach_msg(
-                        &mut ack.header,
-                        MACH_SEND_MSG,
-                        std::mem::size_of::<ReadyAck>() as u32,
-                        0,
-                        0,
-                        0,
-                        0,
-                    )
-                };
-                if sent != 0 {
-                    crate::diag!("[linux-abi] fork ready acknowledgement: kr {sent:#x}");
-                }
-            }
-        } else {
-            crate::diag!("[linux-abi] fork: cannot send the child its state (kr {kr:#x})");
-        }
-    } else if kr != 0 {
-        crate::diag!("[linux-abi] fork: the child never asked for its state (kr {kr:#x})");
+    if kr != 0 || hello.msg.id != HELLO || reply == 0 {
+        let id = hello.msg.id;
+        crate::diag!("[linux-abi] fork: child did not request state (kr {kr:#x}, id {id})");
+        return Err(-(errno::EIO as i64));
     }
-    if let Some(lease) = fork_lease.take() {
-        if let Err(error) = lease.abort() {
-            crate::diag!("[linux-abi] fork verity abort: {error}");
-        }
+    let mut msg = Payload {
+        header: Header {
+            bits: MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSGH_BITS_COMPLEX,
+            size: std::mem::size_of::<Payload>() as u32,
+            remote: reply,
+            ..Header::default()
+        },
+        descriptors: 2,
+        entries: OolPorts {
+            address: snap.entries.as_ptr() as u64,
+            deallocate: 0,
+            copy: MACH_MSG_VIRTUAL_COPY,
+            disposition: MACH_MSG_TYPE_MOVE_SEND as u8,
+            kind: MACH_MSG_OOL_PORTS_DESCRIPTOR,
+            count: snap.entries.len() as u32,
+        },
+        blob: Ool {
+            address: blob.as_ptr() as u64,
+            deallocate: 0,
+            copy: MACH_MSG_VIRTUAL_COPY,
+            pad: 0,
+            kind: MACH_MSG_OOL_DESCRIPTOR,
+            size: blob.len() as u32,
+        },
+    };
+    // SAFETY: sending our message; the entries' rights move with it.
+    let kr = unsafe {
+        mach_msg(
+            &mut msg.header,
+            MACH_SEND_MSG,
+            std::mem::size_of::<Payload>() as u32,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if kr != 0 {
+        crate::diag!("[linux-abi] fork: cannot send the child its state (kr {kr:#x})");
+        return Err(-(errno::EIO as i64));
     }
-    // SAFETY: dropping our receive right; the child's send right dies.
-    unsafe { mach_port_mod_refs(task(), port, MACH_PORT_RIGHT_RECEIVE, -1) };
-    handover_done();
-    ready.complete();
+    snap.entries.clear();
+    let mut ready = Received {
+        msg: Ready::default(),
+        trailer: [0; 128],
+    };
+    let result = unsafe {
+        mach_msg(
+            &mut ready.msg.header,
+            MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+            0,
+            std::mem::size_of::<Received<Ready>>() as u32,
+            port,
+            HANDOVER_TIMEOUT_MS,
+            0,
+        )
+    };
+    if result != 0 || ready.msg.header.id != READY || ready.msg.header.remote == 0 {
+        let id = ready.msg.header.id;
+        crate::diag!(
+            "[linux-abi] fork: child did not acknowledge restore (kr {result:#x}, id {id})"
+        );
+        return Err(-(errno::EIO as i64));
+    }
+    let verified = match fork_lease.take() {
+        Some(lease) if ready.msg.member != 0 => lease.child_published(ready.msg.member),
+        Some(lease) => lease
+            .abort()
+            .and_then(|_| Err(std::io::Error::from_raw_os_error(libc::EPROTO))),
+        None => Ok(()),
+    };
+    let error = verified
+        .err()
+        .map(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))
+        .unwrap_or(0);
+    let mut ack = ReadyAck {
+        header: Header {
+            bits: MACH_MSG_TYPE_MOVE_SEND_ONCE,
+            size: std::mem::size_of::<ReadyAck>() as u32,
+            remote: ready.msg.header.remote,
+            id: READY_ACK,
+            ..Header::default()
+        },
+        error,
+    };
+    let sent = unsafe {
+        mach_msg(
+            &mut ack.header,
+            MACH_SEND_MSG,
+            std::mem::size_of::<ReadyAck>() as u32,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if sent != 0 {
+        crate::diag!("[linux-abi] fork ready acknowledgement: kr {sent:#x}");
+        return Err(-(errno::EIO as i64));
+    }
+    if error != 0 {
+        return Err(-(error as i64));
+    }
+    Ok(())
 }
 
 // ---- the child ----------------------------------------------------------------------
@@ -1487,8 +1554,8 @@ fn receive() -> Result<Handover, String> {
 /// with /dev/null until they are rebuilt, so nothing the runtime opens
 /// meanwhile takes them. First thing in a `linux-run --fork-child`.
 fn validate_transfers(transfers: &[(i32, i32)]) -> Result<(), i64> {
-    let mut sources = std::collections::HashSet::new();
-    let mut targets = std::collections::HashSet::new();
+    let mut sources = HashSet::with_capacity(transfers.len());
+    let mut targets = HashSet::with_capacity(transfers.len());
     for &(source, target) in transfers {
         if source < 3
             || source >= 10240
@@ -1558,7 +1625,13 @@ pub fn reserve_fds(list: &str) -> Result<(), crate::errno::Errno> {
         }
         let null = unsafe { OwnedFd::from_raw_fd(raw) };
         for fd in &queues {
-            if *fd == raw {
+            // Rust may have filled a missing standard stream before main.
+            // Only accept the same null device as our placeholder.
+            if *fd == raw
+                || (*fd < 3
+                    && crate::xrt::fd_path(*fd).as_deref()
+                        == Some(std::path::Path::new("/dev/null")))
+            {
                 continue;
             }
             if unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0 {
@@ -1614,7 +1687,11 @@ pub fn reserve_fds(list: &str) -> Result<(), crate::errno::Errno> {
 
 /// Give fd `fd` its close-on-exec flag and, for a kqueue made again here,
 /// its status flags (O_NONBLOCK and O_ASYNC, host bits).
-fn restore_descriptor_flags(fd: i32, cloexec: bool, status: i32) -> Result<(), errno::Errno> {
+pub(in crate::sys) fn restore_descriptor_flags(
+    fd: i32,
+    cloexec: bool,
+    status: i32,
+) -> Result<(), errno::Errno> {
     let flags = if cloexec { libc::FD_CLOEXEC } else { 0 };
     // SAFETY: plain fcntl.
     if unsafe { libc::fcntl(fd, libc::F_SETFD, flags) } < 0 {
@@ -1646,6 +1723,7 @@ fn become_child(h: Handover) -> String {
     let vfork = r.opt(|r| (r.i32(), r.i32()));
     let traced = r.opt(|r| (r.i32(), r.u64()));
     let thread_of = r.opt(|r| r.i32());
+    let shared_files = r.opt(|r| r.i32());
     let ctx = context::init_thread();
     // Traced before the agent serves (`state::restore`), and stopped before
     // the first guest instruction.
@@ -1675,6 +1753,8 @@ fn become_child(h: Handover) -> String {
         }
         return format!("fork child: damaged state ({})", r.diagnostic());
     }
+    r.stage("epoll-edges");
+    let cleared = crate::sys::epoll::load_edges(&mut r);
     let mut consumed = fdtab::take_restored_private_targets();
     r.stage("verity-pager");
     match super::super::verity_pager::ForkSnapshot::restore(&mut r) {
@@ -1690,10 +1770,11 @@ fn become_child(h: Handover) -> String {
     }
     r.stage("descriptor-flags");
     for (fd, cloexec, status) in r.seq(|r| (r.i32(), r.bool(), r.i32())) {
-        if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-            return "fork inherited descriptor missing".into();
-        }
+        // F_SETFD also checks that the inherited descriptor exists.
         if let Err(error) = restore_descriptor_flags(fd, cloexec, status) {
+            if error == errno::EBADF {
+                return "fork inherited descriptor missing".into();
+            }
             return format!("fork descriptor flags: errno {error}");
         }
     }
@@ -1706,6 +1787,12 @@ fn become_child(h: Handover) -> String {
     if let Err(error) = super::super::verity_pager::restore_memberships() {
         return format!("fork restored mapping publication: {error}");
     }
+    if let Err(error) = crate::sys::epoll::restore_edges(&cleared) {
+        return format!("fork epoll edges: errno {error}");
+    }
+    if let Err(error) = super::super::shared_files::child(shared_files) {
+        return format!("fork shared files: errno {error}");
+    }
     if let Err(error) = confirm_ready(
         h.parent,
         crate::started_verity_client()
@@ -1715,7 +1802,8 @@ fn become_child(h: Handover) -> String {
         return error;
     }
     drop(h);
-    if let Some((rd, _)) = vfork {
+    if let Some((rd, wr)) = vfork {
+        super::hold_vfork(wr);
         // SAFETY: the parent's end of its wait pipe, inherited.
         if let Err(error) = fdtab::close_fork_private(rd) {
             return format!("vfork reader close: errno {error}");
@@ -1800,24 +1888,95 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fork_result_waits_for_child_readiness() {
-        let ready = std::sync::Arc::new(HandoverReady::default());
-        let waiter = ready.clone();
+    fn reservation_keeps_transfer_order_and_excludes_guest_targets() {
+        let fds = [(7, false, 0), (11000, true, 0), (4, true, 0)];
+        let transfers = [(8, 11000), (9, 6), (10, 7), (11, 12000), (12, 3)];
+        let text = reservation_text(&[4], &fds, &transfers, &[]).unwrap();
+        assert_eq!(text.to_bytes(), b"4;8:11000,11:12000;6,12000,3");
+    }
+
+    #[test]
+    fn missing_inherited_descriptor_fails_flag_restore() {
+        assert_eq!(restore_descriptor_flags(-1, false, 0), Err(errno::EBADF));
+    }
+
+    #[test]
+    fn process_exit_waits_for_child_readiness() {
+        let pending = Pending::begin();
         let (entered, entered_rx) = std::sync::mpsc::channel();
         let (returned, returned_rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             entered.send(()).unwrap();
-            waiter.wait();
+            wait_handovers();
             returned.send(()).unwrap();
         });
         entered_rx.recv().unwrap();
         assert!(
             returned_rx.recv_timeout(Duration::from_millis(30)).is_err(),
-            "fork result escaped before child readiness"
+            "exit escaped before child readiness"
         );
-        ready.complete();
+        drop(pending);
         returned_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn child_exit_before_hello_rejects_fork() {
+        let port = new_port().unwrap();
+        let exe = CString::new("/usr/bin/true").unwrap();
+        let argv = [exe.as_ptr(), std::ptr::null()];
+        let pid = spawn_program(&exe, &argv, &[], port).unwrap();
+        let snap = Snapshot {
+            regions: Vec::new(),
+            entries: Vec::new(),
+        };
+        let result = serve(port, snap, Vec::new(), None);
+        reap_unpublished(pid);
+        assert_eq!(result, Err(-(errno::EIO as i64)));
+        // SAFETY: the failed handover owns no waitable child any more.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(errno::last(), errno::from_darwin(libc::ECHILD));
+    }
+
+    #[test]
+    #[ignore = "child runner with an inherited fork port"]
+    fn exit_after_receiving_state() {
+        let state = receive().unwrap();
+        assert_eq!(state.blob, b"state");
+        assert_eq!(state.entries.len(), 1);
+        // Drop the port without sending READY, as a failed restore does.
+    }
+
+    #[test]
+    fn child_exit_before_ready_rejects_fork() {
+        use std::os::unix::ffi::OsStrExt;
+        let exe = CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+        let args = [
+            exe.clone(),
+            CString::new("--exact").unwrap(),
+            CString::new("sys::fork::spawn::tests::exit_after_receiving_state").unwrap(),
+            CString::new("--ignored").unwrap(),
+        ];
+        let mut argv: Vec<_> = args.iter().map(|a| a.as_ptr()).collect();
+        argv.push(std::ptr::null());
+        let port = new_port().unwrap();
+        let entry = new_port().unwrap();
+        let pid = spawn_program(&exe, &argv, &[], port).unwrap();
+        let snap = Snapshot {
+            regions: Vec::new(),
+            entries: vec![entry],
+        };
+        let result = serve(port, snap, b"state".to_vec(), None);
+        let mut status = 0;
+        // SAFETY: only the receive right to our test entry remains here.
+        unsafe { mach_port_mod_refs(task(), entry, MACH_PORT_RIGHT_RECEIVE, -1) };
+        // SAFETY: wait for our test child and require its assertions to pass.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        assert_eq!(result, Err(-(errno::EIO as i64)));
     }
 
     #[test]
@@ -2144,10 +2303,16 @@ mod fd_owner_tests {
         let retired = aim_sync_file::inherited()[0];
         let mut writer = Writer::default();
         let guard = fdtab::lifecycle();
-        let (fds, guest_owners) = fdtab::fork_guest_snapshot().unwrap();
-        fdtab::fork_save(&mut writer);
+        let files = fdtab::fork_guest_snapshot().unwrap();
+        // A producer publishes after the transfer list is frozen. The
+        // child cannot restore a slot that posix_spawn never received.
+        let late = File::open("/dev/null").unwrap();
+        fdtab::publish_guest(late.as_raw_fd()).unwrap();
+        fdtab::fork_save_slots(&mut writer, &files.slots);
+        fdtab::withdraw_guest(late.as_raw_fd()).unwrap();
+        drop(late);
         crate::sys::sync_file::fork_save(&mut writer);
-        writer.seq(fds.iter(), |w, (fd, cloexec, status)| {
+        writer.seq(files.flags.iter(), |w, (fd, cloexec, status)| {
             w.i32(*fd);
             w.bool(*cloexec);
             w.i32(*status)
@@ -2159,14 +2324,15 @@ mod fd_owner_tests {
         let stderr =
             fdtab::hold_fork_private(unsafe { std::os::fd::BorrowedFd::borrow_raw(2) }).unwrap();
         let mut transfers = Vec::new();
-        for owner in guest_owners
+        for owner in files
+            .owners
             .iter()
             .chain(private.iter())
             .chain([&explicit, &stdout, &stderr])
         {
             transfers.push((owner.source().as_raw_fd(), owner.target()));
         }
-        let reservation = reservation_text(&fdtab::kqueue_fds(), &fds, &transfers).unwrap();
+        let reservation = reservation_text(&files.queues, &files.flags, &transfers, &[]).unwrap();
         drop(guard);
         let blob = directory.join("state");
         File::create(&blob)
@@ -2312,7 +2478,7 @@ mod fd_owner_tests {
                 .iter()
                 .map(|owner| (owner.source().as_raw_fd(), owner.target()))
                 .collect::<Vec<_>>();
-            let spec = reservation_text(&[], &[], &transfers).unwrap();
+            let spec = reservation_text(&[], &[], &transfers, &[]).unwrap();
             let completion =
                 std::env::temp_dir().join(format!("aim-vfork-owner-{}-{mode}", std::process::id()));
             let marker = format!(

@@ -78,8 +78,7 @@ background (`--notifications`, no Dock icon until a window opens), since a
 player may play with its window closed. A shim that loses the session
 clears its Now Playing.
 
-URI artwork is loaded by `MediaArtwork` in the original system server or
-the app host's Java system process, through `aim.media_artwork` (system UID
+URI artwork is loaded by `MediaArtwork` in system_server through `aim.media_artwork` (system UID
 only). Android's `ImageDecoder` reads `content:`, `file:` and
 `android.resource:` URIs as that process, scales to at most 256 pixels per
 side and returns PNG bytes. Failed loads are logged and the next URI or

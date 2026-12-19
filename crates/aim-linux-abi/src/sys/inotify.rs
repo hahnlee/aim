@@ -1,16 +1,14 @@
 //! inotify over kqueue EVFILT_VNODE.
 //!
 //! An inotify fd is a kqueue with one vnode knote per watch. Directory
-//! watches keep a snapshot of their entries; a vnode event rescans the
-//! directory and turns the differences into IN_CREATE, IN_DELETE and (for
-//! entries whose size or mtime changed) IN_MODIFY + IN_CLOSE_WRITE. A
+//! watches consume named mutations across AIM processes when the vnode generation matches.
+//! Other changes use a snapshot diff. A
 //! write into a file changes nothing of its directory's vnode on Darwin,
 //! so a directory watch that asks for IN_MODIFY or IN_CLOSE_WRITE also has
 //! a knote on each regular file in it, which reports them for that entry.
 //! A file watch reports IN_MODIFY/IN_CLOSE_WRITE on writes. Self events
 //! (IN_ATTRIB, IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED) come from the
-//! knote. Rename pairing (IN_MOVED_FROM/TO cookies) is not reported: a
-//! rename inside a watched directory shows as delete + create.
+//! knote. AIM renames carry paired move cookies.
 //!
 //! Events are decoded into a queue when read or polled; while the queue
 //! is not empty, a user event keeps the kqueue readable. A vnode note may
@@ -23,6 +21,7 @@
 //! on all of them (the inotify's own kqueue cannot be waited on for that: a
 //! nested kqueue that is already readable does not report another note).
 
+pub(super) mod direct;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, Weak};
@@ -83,6 +82,9 @@ struct Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
+        if self.dir.is_some() {
+            direct::unregister(self.fd);
+        }
         for fd in std::iter::once(self.fd).chain(self.entries.values().copied()) {
             if let Err(error) = fdtab::close_fork_private(fd) {
                 crate::diag!("inotify private watch close: errno {error}");
@@ -177,6 +179,8 @@ impl State {
 }
 
 pub struct Inotify {
+    pub(super) id: u64,
+    pub(super) group: std::sync::OnceLock<Arc<super::shared_files::Queue>>,
     state: Mutex<State>,
 }
 
@@ -270,35 +274,39 @@ fn sync_entries(kq: i32, wd: i32, w: &mut Watch, mirror: Option<i32>) {
         }
         keep
     });
-    for name in files.keys() {
-        if w.entries.contains_key(*name) {
-            continue;
-        }
-        let mut path = w.host.as_bytes().to_vec();
-        path.push(b'/');
-        path.extend_from_slice(name);
-        let Ok(path) = CString::new(path) else {
-            continue;
-        };
-        // SAFETY: an event-only open of the entry.
-        let efd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-            )
-        };
-        if efd < 0 {
-            continue;
-        }
-        if register_note(kq, efd, entry_udata(wd, efd), mirror) {
-            w.entries.insert((*name).clone(), efd);
-        } else {
-            // SAFETY: our entry fd.
-            unsafe { libc::close(efd) };
-        }
+    let missing: Vec<_> = files
+        .keys()
+        .filter(|n| !w.entries.contains_key(**n))
+        .map(|n| (**n).clone())
+        .collect();
+    for name in missing {
+        watch_entry(kq, wd, w, mirror, &name);
     }
 }
-
+fn watch_entry(kq: i32, wd: i32, w: &mut Watch, mirror: Option<i32>, name: &[u8]) {
+    let mut path = w.host.as_bytes().to_vec();
+    path.push(b'/');
+    path.extend_from_slice(name);
+    let Ok(path) = CString::new(path) else {
+        return;
+    };
+    // SAFETY: an event-only open of the entry.
+    let efd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if efd < 0 {
+        return;
+    }
+    if register_note(kq, efd, entry_udata(wd, efd), mirror) {
+        w.entries.insert(name.to_vec(), efd);
+    } else {
+        // SAFETY: our entry fd.
+        unsafe { libc::close(efd) };
+    }
+}
 /// Keep the kqueue readable while decoded events wait in the queue.
 fn signal_pending(kq: i32, on: bool) -> bool {
     let k = libc::kevent {
@@ -318,19 +326,19 @@ fn signal_pending(kq: i32, on: bool) -> bool {
 }
 
 pub fn inotify_init1(a: [u64; 6]) -> i64 {
-    let flags = a[0];
+    create(a[0], None)
+}
+pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
     if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
         return -(EINVAL as i64);
     }
-    // SAFETY: plain kqueue.
-    let kq = unsafe { libc::kqueue() };
-    if kq < 0 {
-        return -(errno::last() as i64);
-    }
+    let kq = user_try!(super::shared_files::queue(target));
     fdtab::set_flags(kq, flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
     fdtab::insert(
         kq,
         Kind::Inotify(Arc::new(Inotify {
+            id: super::epoll::queue_id(),
+            group: Default::default(),
             state: Mutex::new(State {
                 next_wd: 1,
                 ..Default::default()
@@ -358,6 +366,7 @@ fn inotify_of(fd: i32) -> Result<Arc<Inotify>, i64> {
 
 pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
     let (fd, mask) = (a[0] as i32, a[2] as u32);
+    let txn = user_try!(super::shared_files::begin(false));
     let ino = match inotify_of(fd) {
         Ok(i) => i,
         Err(e) => return e,
@@ -388,11 +397,16 @@ pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
     let mut s = ino.state.lock().unwrap();
     let mirror = s.mirror();
     if let Some((wd, w)) = s.watches.iter_mut().find(|(_, w)| w.dev_ino == dev_ino) {
-        w.mask = if mask & IN_MASK_ADD != 0 {
+        let previous = w.mask;
+        let next = if mask & IN_MASK_ADD != 0 {
             w.mask | mask
         } else {
             mask
         };
+        if let Some(txn) = txn {
+            user_try!(txn.watch(fd, *wd, w.fd, next, Some(previous)));
+        }
+        w.mask = next;
         sync_entries(fd, *wd, w, mirror);
         return *wd as i64;
     }
@@ -408,7 +422,10 @@ pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
         return -(errno::last() as i64);
     }
     s.next_wd += 1;
-    let dir = is_dir.then(|| snapshot(&r.host));
+    let dir = is_dir.then(|| {
+        direct::register(wfd, &r.host, false);
+        snapshot(&r.host)
+    });
     let mut w = Watch {
         fd: wfd,
         dev_ino,
@@ -418,8 +435,83 @@ pub fn inotify_add_watch(a: [u64; 6]) -> i64 {
         entries: HashMap::new(),
     };
     sync_entries(fd, wd, &mut w, mirror);
+    if let Some(txn) = txn
+        && let Err(error) = txn.watch(fd, wd, wfd, mask, None)
+    {
+        s.next_wd = wd;
+        return -(error as i64);
+    }
     s.watches.insert(wd, w);
     wd as i64
+}
+
+// The sender resolved the path in its own mount namespace. Transfer
+// its vnode, never a pathname to resolve in the receiver's namespace.
+pub(super) fn install_watch(
+    fd: i32,
+    wd: i32,
+    mask: u32,
+    file: std::os::fd::OwnedFd,
+) -> Result<(), i32> {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    if wd <= 0 || mask & IN_ALL_EVENTS == 0 || !fdtab::visible(fd) {
+        return Err(EINVAL);
+    }
+    let ino = inotify_of(fd).map_err(|error| -error as i32)?;
+    let raw = file.as_raw_fd();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: the transferred descriptor is owned and st is writable.
+    if unsafe { libc::fstat(raw, &mut st) } < 0
+        || unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(errno::last());
+    }
+    let dev_ino = (st.st_dev as u32 as u64, st.st_ino);
+    let mut s = ino.state.lock().unwrap();
+    let mirror = s.mirror();
+    if let Some(w) = s.watches.get_mut(&wd) {
+        if w.dev_ino != dev_ino {
+            return Err(errno::EIO);
+        }
+        w.mask = mask;
+        sync_entries(fd, wd, w, mirror);
+        return Ok(());
+    }
+    let host = crate::xrt::fd_path(raw).ok_or(errno::ENOENT)?;
+    let host = CString::new(host.as_os_str().as_encoded_bytes()).map_err(|_| EINVAL)?;
+    if !register(fd, wd, raw, mirror) {
+        return Err(errno::last());
+    }
+    let dir = (st.st_mode & libc::S_IFMT == libc::S_IFDIR).then(|| {
+        direct::register(raw, &host, false);
+        snapshot(&host)
+    });
+    let mut w = Watch {
+        fd: file.into_raw_fd(),
+        dev_ino,
+        mask,
+        host,
+        dir,
+        entries: HashMap::new(),
+    };
+    sync_entries(fd, wd, &mut w, mirror);
+    s.next_wd = s.next_wd.max(wd.saturating_add(1));
+    s.watches.insert(wd, w);
+    Ok(())
+}
+
+// A failed add never produced a Linux watch, so it must not emit IN_IGNORED.
+pub(super) fn undo_watch(fd: i32, wd: i32) -> i64 {
+    let ino = match inotify_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
+    };
+    let mut s = ino.state.lock().unwrap();
+    if s.next_wd != wd.saturating_add(1) || s.watches.remove(&wd).is_none() {
+        return -(EINVAL as i64);
+    }
+    s.next_wd = wd;
+    0
 }
 
 fn remove(fd: i32, s: &mut State, wd: i32) -> bool {
@@ -451,61 +543,110 @@ fn decode(fd: i32, s: &mut State, wd: i32, notes: u32) {
         return;
     };
     let mut out = Vec::new();
+    let mut touched = None;
     let dir_flag = if w.dir.is_some() { IN_ISDIR } else { 0 };
     if let Some(old) = &mut w.dir {
         if notes & (libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_ATTRIB) != 0 {
-            let new = snapshot(&w.host);
-            for (name, e) in &new {
-                let isdir = if e.3 { IN_ISDIR } else { 0 };
-                match old.get(name) {
-                    None => {
-                        out.push((IN_CREATE | isdir, name.clone()));
-                        // Written before its knote could see it.
-                        if !e.3 && e.1 > 0 {
-                            out.push((IN_MODIFY, name.clone()));
-                            out.push((IN_CLOSE_WRITE, name.clone()));
+            if let Some(changes) = direct::take(w.fd) {
+                use std::os::unix::ffi::OsStrExt;
+                use std::os::unix::fs::MetadataExt;
+                let base = std::path::Path::new(std::ffi::OsStr::from_bytes(w.host.as_bytes()));
+                let mut names = HashMap::new();
+                for c in changes {
+                    names.insert(c.name.clone(), c.mask);
+                    out.push((c.mask, c.name, c.cookie));
+                }
+                for (name, last) in &names {
+                    old.remove(name);
+                    if let Ok(m) = base
+                        .join(std::ffi::OsStr::from_bytes(name))
+                        .symlink_metadata()
+                    {
+                        old.insert(
+                            name.clone(),
+                            (
+                                m.ino(),
+                                m.size() as i64,
+                                m.mtime() * 1_000_000_000 + m.mtime_nsec(),
+                                m.is_dir(),
+                            ),
+                        );
+                        if m.is_file() && m.len() > 0 && last & IN_CREATE != 0 {
+                            out.push((IN_MODIFY, name.clone(), 0));
+                            out.push((IN_CLOSE_WRITE, name.clone(), 0));
                         }
                     }
-                    Some(o) if o.0 == e.0 && (o.1, o.2) != (e.1, e.2) && !e.3 => {
-                        out.push((IN_MODIFY, name.clone()));
-                        out.push((IN_CLOSE_WRITE, name.clone()));
-                    }
-                    Some(o) if o.0 != e.0 => {
-                        out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone()));
-                        out.push((IN_CREATE | isdir, name.clone()));
-                    }
-                    _ => {}
                 }
-            }
-            for (name, o) in old.iter() {
-                if !new.contains_key(name) {
-                    out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone()));
+                touched = Some(names);
+            } else {
+                let new = snapshot(&w.host);
+                for (name, e) in &new {
+                    let isdir = if e.3 { IN_ISDIR } else { 0 };
+                    match old.get(name) {
+                        None => {
+                            out.push((IN_CREATE | isdir, name.clone(), 0));
+                            // Written before its knote could see it.
+                            if !e.3 && e.1 > 0 {
+                                out.push((IN_MODIFY, name.clone(), 0));
+                                out.push((IN_CLOSE_WRITE, name.clone(), 0));
+                            }
+                        }
+                        Some(o) if o.0 == e.0 && (o.1, o.2) != (e.1, e.2) && !e.3 => {
+                            out.push((IN_MODIFY, name.clone(), 0));
+                            out.push((IN_CLOSE_WRITE, name.clone(), 0));
+                        }
+                        Some(o) if o.0 != e.0 => {
+                            out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone(), 0));
+                            out.push((IN_CREATE | isdir, name.clone(), 0));
+                        }
+                        _ => {}
+                    }
                 }
+                for (name, o) in old.iter() {
+                    if !new.contains_key(name) {
+                        out.push((IN_DELETE | if o.3 { IN_ISDIR } else { 0 }, name.clone(), 0));
+                    }
+                }
+                *old = new;
             }
-            *old = new;
         }
     } else if notes & (libc::NOTE_WRITE | libc::NOTE_EXTEND) != 0 {
-        out.push((IN_MODIFY, Vec::new()));
-        out.push((IN_CLOSE_WRITE, Vec::new()));
+        out.push((IN_MODIFY, Vec::new(), 0));
+        out.push((IN_CLOSE_WRITE, Vec::new(), 0));
     }
-    if w.dir.is_some() {
+    if let Some(names) = touched {
+        if w.mask & (IN_MODIFY | IN_CLOSE_WRITE) != 0 {
+            for name in names.into_keys() {
+                if let Some(entry) = w.entries.remove(&name) {
+                    if let Err(error) = fdtab::close_fork_private(entry) {
+                        crate::diag!("inotify private entry close: errno {error}");
+                    }
+                }
+                if w.dir.as_ref().unwrap().get(&name).is_some_and(|e| !e.3) {
+                    watch_entry(fd, wd, w, mirror, &name);
+                }
+            }
+        }
+    } else if w.dir.is_some() {
         sync_entries(fd, wd, w, mirror);
     }
     if notes & libc::NOTE_ATTRIB != 0 {
-        out.push((IN_ATTRIB | dir_flag, Vec::new()));
+        out.push((IN_ATTRIB | dir_flag, Vec::new(), 0));
     }
     if notes & libc::NOTE_RENAME != 0 {
-        out.push((IN_MOVE_SELF | dir_flag, Vec::new()));
+        out.push((IN_MOVE_SELF | dir_flag, Vec::new(), 0));
     }
     let gone = notes & (libc::NOTE_DELETE | libc::NOTE_REVOKE) != 0;
     if gone {
-        out.push((IN_DELETE_SELF | dir_flag, Vec::new()));
+        out.push((IN_DELETE_SELF | dir_flag, Vec::new(), 0));
     }
     let mask = w.mask;
     let mut fired = false;
-    for (m, name) in out {
+    for (m, name, cookie) in out {
         if m & mask & IN_ALL_EVENTS != 0 {
-            s.push(event(wd, m, &name));
+            let mut e = event(wd, m, &name);
+            e[8..12].copy_from_slice(&cookie.to_ne_bytes());
+            s.push(e);
             fired = true;
         }
     }
@@ -611,20 +752,73 @@ fn collect_some(fd: i32, s: &mut State, block: bool) -> i64 {
     n as i64
 }
 
-/// read(2) on an inotify fd; None when `fd` is not one.
-pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
-    let Kind::Inotify(ino) = fdtab::get(fd)? else {
-        return None;
+// A sibling read these events. Match whole records before removing
+// anything so a delayed notification never consumes an unrelated one.
+pub(super) fn consume(fd: i32, events: &[u8]) -> i64 {
+    if !fdtab::visible(fd) {
+        return -(EBADF as i64);
+    }
+    let ino = match inotify_of(fd) {
+        Ok(i) => i,
+        Err(e) => return e,
     };
     let mut s = ino.state.lock().unwrap();
-    loop {
+    let r = collect(fd, &mut s, false);
+    if r < 0 {
+        return r;
+    }
+    let mut remaining = events;
+    let mut count = 0;
+    for e in &s.queue {
+        if remaining.is_empty() {
+            break;
+        }
+        let Some(rest) = remaining.strip_prefix(e.as_slice()) else {
+            return -(errno::EIO as i64);
+        };
+        remaining = rest;
+        count += 1;
+    }
+    if !remaining.is_empty() {
+        return -(errno::EIO as i64);
+    }
+    for _ in 0..count {
+        s.pop();
+    }
+    signal_pending(fd, !s.queue.is_empty());
+    ino.unlock(s);
+    0
+}
+
+/// read(2) on an inotify fd; None when `fd` is not one.
+pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
+    read_with(fd, buf, len, || fdtab::wait_for(fd, libc::POLLIN))
+}
+
+pub(super) fn read_with(
+    fd: i32,
+    buf: u64,
+    len: usize,
+    mut wait: impl FnMut() -> i64,
+) -> Option<i64> {
+    let mut ino;
+    let (txn, mut s) = loop {
+        let Kind::Inotify(queue) = fdtab::get(fd)? else {
+            return None;
+        };
+        ino = queue;
+        let txn = match super::shared_files::begin(false) {
+            Ok(t) => t,
+            Err(e) => return Some(-(e as i64)),
+        };
+        let mut s = ino.state.lock().unwrap();
         let r = collect(fd, &mut s, false);
         if r < 0 {
             ino.unlock(s);
             return Some(r);
         }
         if !s.queue.is_empty() {
-            break;
+            break (txn, s);
         }
         if fdtab::nonblocking(fd) {
             signal_pending(fd, false);
@@ -632,13 +826,15 @@ pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
             return Some(-(EAGAIN as i64));
         }
         ino.unlock(s);
-        let r = fdtab::wait_for(fd, libc::POLLIN);
-        s = ino.state.lock().unwrap();
+        drop(txn);
+        // A vanished reader leaves no extra queue reference on its stack.
+        drop(ino);
+        let r = wait();
         if r < 0 {
-            ino.unlock(s);
             return Some(r);
         }
-    }
+    };
+    let mut consumed = Vec::new();
     let mut off = 0usize;
     let mut fault = None;
     while let Some(e) = s.queue.front() {
@@ -656,11 +852,26 @@ pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
             fault = Some(error);
             break;
         }
+        if txn.is_some() {
+            consumed.extend_from_slice(e);
+        }
         off += e.len();
         s.pop();
     }
     signal_pending(fd, !s.queue.is_empty());
     ino.unlock(s);
+    if let Some(txn) = txn
+        && !consumed.is_empty()
+    {
+        // read holds a private pin. Find a live shared alias of this queue.
+        let aliases =
+            fdtab::fds_where(|k| matches!(k,Kind::Inotify(other) if Arc::ptr_eq(other,&ino)));
+        if let Some((slot, _)) = aliases.into_iter().find(|(slot, _)| fdtab::visible(*slot))
+            && let Err(error) = txn.each(|peer| super::ptrace::consumed(peer, slot, &consumed))
+        {
+            return Some(-(error as i64));
+        }
+    }
     if let Some(error) = fault {
         return crate::sys::user_memory::CopyError::copy_error(error);
     }
@@ -669,6 +880,19 @@ pub fn read(fd: i32, buf: u64, len: usize) -> Option<i64> {
     } else {
         off as i64
     })
+}
+
+/// Drain vnode notes before Darwin discards the original kqueue.
+pub(super) fn collect_for_exec(fd: i32, ino: &Inotify) -> Result<(), errno::Errno> {
+    let mut s = ino.state.lock().unwrap();
+    let result = collect(fd, &mut s, false);
+    let ready = s.queue.is_empty() || signal_pending(fd, true);
+    let error = (!ready).then(errno::last);
+    ino.unlock(s);
+    if result < 0 {
+        return Err(-result as i32);
+    }
+    error.map_or(Ok(()), Err)
 }
 
 /// FIONREAD: bytes of decoded events ready.
@@ -696,6 +920,18 @@ pub fn readable(fd: i32) -> Option<bool> {
 }
 
 impl Inotify {
+    pub(super) fn discard_watcher(&self) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(armed) = s.fasync.as_mut().and_then(|f| f.armed.take()) {
+            fdtab::unhide(armed.kq);
+            fdtab::unhide(armed.mirror);
+        }
+    }
+
+    pub(super) fn share_owner(&self) -> Result<(), errno::Errno> {
+        self.state.lock().unwrap().owner.share()
+    }
+
     /// Release the state, then signal the owner for each event queued
     /// under O_ASYNC: sending can reach another process's agent, which the
     /// inotify must not wait on locked.
@@ -801,6 +1037,51 @@ fn disarm(armed: Armed) {
 /// F_SETFL's O_ASYNC change (Linux `inotify_fasync`) on inotify `ino`
 /// through guest fd `guest`, whose kqueue is `fd`.
 pub fn set_async(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<(), errno::Errno> {
+    let txn = ino.group.get().map(|g| g.begin()).transpose()?;
+    let old = ino.state.lock().unwrap().fasync.as_ref().map(|f| f.fd);
+    if old.is_some() != on {
+        let change = |enabled, number| {
+            if let Some(txn) = &txn {
+                txn.each(|peer| super::ptrace::inotify_async(peer, ino.id, number, enabled))?;
+            }
+            set_watcher(ino, fd, number, enabled)
+        };
+        if let Err(error) =
+            change(on, guest).and_then(|()| ino.state.lock().unwrap().owner.set_async(on))
+        {
+            if let Err(rollback) = change(!on, old.unwrap_or(guest)) {
+                crate::diag!("inotify O_ASYNC rollback: errno {rollback}");
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+// Arm before acknowledging F_SETFL, even if this holder never reads the
+// status flags. si_fd denotes the setter's number, not our surviving alias.
+pub(super) fn peer_async(peer: i32, id: u64, guest: i32, on: bool) -> Result<(), errno::Errno> {
+    use std::os::fd::AsRawFd;
+    for (fd, kind) in fdtab::fds_where(|k| matches!(k, Kind::Inotify(ino) if ino.id == id)) {
+        let Kind::Inotify(ino) = kind else {
+            unreachable!()
+        };
+        let Some(group) = ino.group.get() else {
+            continue;
+        };
+        group.authorize(peer)?;
+        if !fdtab::visible(fd) {
+            continue;
+        }
+        let pin = fdtab::pin_guest(fd)?;
+        if matches!(pin.kind(), Some(Kind::Inotify(current)) if Arc::ptr_eq(current, &ino)) {
+            return set_watcher(&ino, pin.descriptor().as_raw_fd(), guest, on);
+        }
+    }
+    Err(errno::EBADF)
+}
+
+fn set_watcher(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<(), errno::Errno> {
     let mut s = ino.state.lock().unwrap();
     match (on, s.fasync.is_some()) {
         (true, false) => {
@@ -818,7 +1099,7 @@ pub fn set_async(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<()
         }
         _ => {}
     }
-    s.owner.set_async(on)
+    Ok(())
 }
 
 /// Fork: an inotify is its watches (each on an inherited vnode fd), its
@@ -827,6 +1108,8 @@ pub fn set_async(ino: &Arc<Inotify>, fd: i32, guest: i32, on: bool) -> Result<()
 /// signals the owner).
 pub(super) fn save(ino: &Inotify, w: &mut super::fork_state::Writer) {
     use std::os::unix::ffi::OsStrExt;
+    w.u64(ino.id);
+    w.opt(ino.group.get(), |w, group| w.i32(group.fd()));
     let s = ino.state.lock().unwrap();
     w.seq(s.watches.iter(), |w, (wd, x)| {
         w.i32(*wd);
@@ -858,6 +1141,8 @@ pub(super) fn save(ino: &Inotify, w: &mut super::fork_state::Writer) {
 }
 
 pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
+    let id = r.u64();
+    let group = r.opt(|r| super::shared_files::Queue::load(r.i32(), id));
     let watches = r.seq(|r| {
         let wd = r.i32();
         let fd = r.i32();
@@ -873,6 +1158,9 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
             }),
             entries: r.seq(|r| (r.bytes(), r.i32())).into_iter().collect(),
         };
+        if watch.dir.is_some() {
+            direct::register(fd, &watch.host, true);
+        }
         (wd, watch)
     });
     let next_wd = r.i32();
@@ -890,6 +1178,8 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Arc<Inotify> {
         raised: 0,
     };
     Arc::new(Inotify {
+        id,
+        group: group.map(Into::into).unwrap_or_default(),
         state: Mutex::new(state),
     })
 }
@@ -914,6 +1204,9 @@ pub fn after_fork_child() -> Result<(), errno::Errno> {
                 libc::close(kq);
             }
             result?;
+        }
+        if let Some(group) = ino.group.get() {
+            group.join()?;
         }
         let mut s = ino.state.lock().unwrap_or_else(|e| e.into_inner());
         for (wd, w) in &s.watches {

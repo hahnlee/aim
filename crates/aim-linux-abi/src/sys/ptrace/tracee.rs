@@ -103,6 +103,13 @@ pub(super) fn wait(g: MutexGuard<'static, State>, d: Duration) -> MutexGuard<'st
         .map_or_else(|e| e.into_inner().0, |r| r.0)
 }
 
+pub(super) fn reset_child() {
+    // Only the caller could have been traced. Its stop and report belong
+    // to the parent. A new child stop is installed after thread rebinding.
+    lock().traced.clear();
+    TRACED.store(0, SeqCst);
+}
+
 impl State {
     pub fn attach(&mut self, tid: i32, t: Traced) {
         crate::sys::procrec::traced(tid, t.tracer);
@@ -116,6 +123,7 @@ impl State {
         TRACED.fetch_sub(1, SeqCst);
         crate::sys::procrec::traced(tid, 0);
         CHANGED.notify_all();
+        super::agent::status_changed();
         Some(t)
     }
 
@@ -156,6 +164,7 @@ fn stop(tid: i32, status: i32, cpu: &Cpu, message: Option<u64>) {
         t.message = m;
     }
     CHANGED.notify_all();
+    super::agent::status_changed();
     while g.traced.get(&tid).is_some_and(|t| t.stopped.is_some()) {
         g = CHANGED.wait(g).unwrap_or_else(|e| e.into_inner());
     }
@@ -171,7 +180,7 @@ pub struct CloneEvent {
 }
 
 pub fn clone_event(flags: u64) -> Option<CloneEvent> {
-    if TRACED.load(SeqCst) == 0 {
+    if flags & crate::sys::thread::CLONE_UNTRACED != 0 || TRACED.load(SeqCst) == 0 {
         return None;
     }
     let event = if flags & CLONE_VFORK != 0 {

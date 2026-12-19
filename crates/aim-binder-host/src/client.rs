@@ -91,6 +91,7 @@ const RESERVED_FD_BASE: i32 = 64;
 
 struct ThreadState {
     buf: Buffer,
+    request: Vec<u8>,
     reply: Port,
     /// Thread port by file port.
     threads: HashMap<Port, Port>,
@@ -107,7 +108,9 @@ impl Drop for ThreadState {
         for (_, port) in self.threads.drain() {
             mach::release_send(port);
         }
-        mach::destroy_receive(self.reply);
+        if self.reply != 0 {
+            mach::destroy_receive(self.reply);
+        }
     }
 }
 
@@ -125,6 +128,27 @@ fn identity(fd: i32) -> Option<(libc::dev_t, libc::ino_t)> {
     // SAFETY: fstat into a local buffer.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
+}
+
+/// Discard a peer's idle reservation pool before its pthread disappears
+/// from the fork child. The next Binder read replenishes it.
+pub fn release_placeholders() {
+    THREAD.with(|slot| {
+        if let Some(thread) = slot.borrow_mut().as_mut() {
+            thread.reserved.close();
+        }
+    });
+}
+
+/// Darwin fork copies the descriptor table but not the Mach port namespace.
+/// Do not release names that could already belong to the child.
+pub fn after_native_fork() {
+    THREAD.with(|slot| {
+        if let Some(mut old) = slot.borrow_mut().take() {
+            old.threads.clear();
+            old.reply = 0;
+        }
+    });
 }
 
 impl Placeholders {
@@ -200,6 +224,7 @@ fn with_thread<R>(f: impl FnOnce(&mut ThreadState) -> R) -> Result<R, Errno> {
             let reply = mach::new_port(false).map_err(|_| errno::ENOMEM)?;
             *t = Some(ThreadState {
                 buf: Buffer::default(),
+                request: Vec::new(),
                 reply,
                 threads: HashMap::new(),
                 reserved: Placeholders::default(),
@@ -243,26 +268,67 @@ fn status(r: &mach::Received) -> Result<Reader<'_>, Errno> {
 
 /// The daemon's service, looked up by its bootstrap name.
 pub struct Client {
+    sockets: std::sync::OnceLock<crate::socket_scm::status::View>,
     service: Port,
 }
 
 impl Client {
-    #[cfg(test)]
-    pub(crate) fn from_service_port(service: Port) -> Self {
-        Self { service }
+    pub fn release_service(self) {
+        mach::release_send(self.service);
     }
+    pub(crate) fn from_service_port(service: Port) -> Self {
+        Self {
+            service,
+            sockets: Default::default(),
+        }
+    }
+    /// A retirement barrier carries no rights. Use a private reply port
+    /// so a timeout cannot deliver a late reply to a later Binder call.
+    pub fn try_drain_sockets(&self, buf: &mut Buffer) -> Result<bool, Errno> {
+        // A mapped page outlives a dead daemon. Check its send right too.
+        if self.sockets.get().is_some_and(|view| view.empty()) && mach::live_send(self.service) {
+            return Ok(true);
+        }
+        let request = Msg {
+            id: wire::DRAIN_SOCKET_SCM,
+            ports: vec![],
+            data: vec![],
+        };
+        let port = mach::new_port(false).map_err(|_| errno::ENOMEM)?;
+        let reply = mach::call_bounded(buf, self.service, port, &request, 1000);
+        mach::destroy_receive(port);
+        let reply = reply.map_err(|_| EIO)?;
+        if !reply.ports.is_empty() || reply.id != wire::REPLY {
+            for port in reply.ports {
+                mach::release_send(port);
+            }
+            return Err(wire::EPROTO);
+        }
+        status(&reply)?;
+        match reply.data.get(4..) {
+            Some([0]) => Ok(false),
+            Some([1]) => Ok(true),
+            _ => Err(wire::EPROTO),
+        }
+    }
+
     pub fn socket_scm_endpoint(&self) -> Result<crate::socket_scm::Endpoint, Errno> {
         let request = Msg {
             id: wire::SOCKET_SCM_CHANNEL,
             ports: vec![],
-            data: vec![],
+            data: vec![1],
         };
         let reply = with_thread(|thread| call(thread, self.service, &request))??;
         let result = (|| {
             let mut reader = status(&reply)?;
             let endpoint = crate::socket_scm::Endpoint::decode(&mut reader)?;
-            if reader.remaining() != 0 || !reply.ports.is_empty() {
+            if reader.remaining() != 0 || reply.ports.len() > 1 {
                 return Err(wire::EPROTO);
+            }
+            if let [port] = reply.ports.as_slice()
+                && let Some(view) = crate::socket_scm::status::View::map(*port)
+            {
+                let _ = self.sockets.set(view);
             }
             Ok(endpoint)
         })();
@@ -380,7 +446,7 @@ impl Client {
         &self,
         fd: i32,
         flags: u32,
-        reference: Option<&crate::path_file::CharacterReference>,
+        reference: Option<&crate::path_file::PathReference>,
     ) -> Result<std::os::fd::OwnedFd, Errno> {
         use std::os::fd::FromRawFd;
         let port = mach::fd_to_port(fd).ok_or(errno::EBADF)?;
@@ -460,8 +526,92 @@ impl Client {
         status(&result??)?.u32()
     }
 
+    pub fn memfd_open(
+        &self,
+        id: i32,
+        fd: Option<i32>,
+        data: Vec<u8>,
+    ) -> Result<Vec<std::os::fd::OwnedFd>, Errno> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let file = fd
+            .map(|fd| {
+                mach::fd_to_port(fd)
+                    .map(crate::regular_scm::FilePort::new)
+                    .ok_or(errno::EBADF)
+            })
+            .transpose()?;
+        let msg = Msg {
+            id,
+            ports: file
+                .iter()
+                .map(|f| (f.as_port(), mach::COPY_SEND))
+                .collect(),
+            data,
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let rights: Vec<_> = reply
+            .ports
+            .iter()
+            .copied()
+            .map(crate::regular_scm::FilePort::new)
+            .collect();
+        status(&reply)?;
+        if reply.data.len() != 4 || rights.len() != if id == wire::MEMFD_RESOLVE { 2 } else { 3 } {
+            return Err(wire::EPROTO);
+        }
+        rights
+            .iter()
+            .map(|p| {
+                mach::port_to_fd(p.as_port())
+                    .map(|raw| unsafe { OwnedFd::from_raw_fd(raw) })
+                    .ok_or(errno::EBADF)
+            })
+            .collect()
+    }
+
+    pub fn truncate_memfd(&self, fd: i32, len: u64) -> Result<(), Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: wire::MEMFD_TRUNCATE,
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: len.to_le_bytes().to_vec(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        for &port in &reply.ports {
+            mach::release_send(port);
+        }
+        status(&reply)?;
+        if reply.data.len() != 4 || !reply.ports.is_empty() {
+            return Err(wire::EPROTO);
+        }
+        Ok(())
+    }
+
+    /// Request a shared executable extent. A fileport authenticates the
+    /// description independently for every request, including cache hits.
+    pub fn memfd_extent(&self, fd: i32, offset: u64) -> Result<(mach::Port, bool), Errno> {
+        let file = crate::regular_scm::FilePort::new(mach::fd_to_port(fd).ok_or(errno::EBADF)?);
+        let msg = Msg {
+            id: wire::MEMFD_EXTENT,
+            ports: vec![(file.as_port(), mach::COPY_SEND)],
+            data: offset.to_le_bytes().to_vec(),
+        };
+        let reply = with_thread(|t| call(t, self.service, &msg))??;
+        let result = status(&reply);
+        if result.is_err() || reply.data.len() != 5 || reply.ports.len() != 1 || reply.data[4] > 1 {
+            for &port in &reply.ports {
+                mach::release_send(port);
+            }
+            return Err(result.err().unwrap_or(wire::EPROTO));
+        }
+        Ok((reply.ports[0], reply.data[4] == 1))
+    }
+
     pub fn connect(name: &str) -> Option<Self> {
-        mach::look_up(name).ok().map(|service| Self { service })
+        mach::look_up(name).ok().map(|service| Self {
+            service,
+            sockets: Default::default(),
+        })
     }
 
     /// The files whose pages the daemon's process shares; each entry is a
@@ -492,6 +642,21 @@ impl Client {
                 return Ok(out);
             }
         }
+    }
+
+    /// Recover the file send right from the guest end of its socket after fork.
+    pub fn inherit(&self, fd: i32) -> Result<Port, Errno> {
+        let port = mach::fd_to_port(fd).ok_or(errno::EBADF)?;
+        let msg = Msg {
+            id: wire::INHERIT,
+            ports: vec![(port, mach::COPY_SEND)],
+            data: Vec::new(),
+        };
+        let result = with_thread(|t| call(t, self.service, &msg));
+        mach::release_send(port);
+        let reply = result??;
+        status(&reply)?;
+        reply.ports.first().copied().ok_or(wire::EPROTO)
     }
 
     /// `open("/dev/binder")`. Returns the file and the guest fd.
@@ -776,15 +941,29 @@ impl BinderFile {
                     t.reserved.refill(reserve);
                     io.grow = t.reserved.fds.len() >= reserve;
                 }
-                io.reserved = t.reserved.fds.iter().map(|fd| *fd as u32).collect();
                 let port = self.thread_port(t, tid)?;
+                let reserved = if reads {
+                    t.reserved.fds.as_slice()
+                } else {
+                    &[]
+                };
                 let msg = Msg {
                     id: wire::IOCTL,
                     ports,
-                    data: io.encode(),
+                    data: io.encode_into(
+                        std::mem::take(&mut t.request),
+                        reserved.iter().map(|&fd| fd as u32),
+                    ),
                 };
-                let r = call(t, port, &msg)?;
-                let reply = match IoctlReply::decode(&r.data) {
+                let r = match mach::call_thread(&mut t.buf, port, t.reply, &msg) {
+                    Ok(r) if r.id == wire::REPLY => r,
+                    _ => return Err(EIO),
+                };
+                // Keep one inline request per thread, never a large out-of-line parcel.
+                if msg.data.capacity() <= mach::INLINE_MAX {
+                    t.request = msg.data;
+                }
+                let reply = match IoctlReply::decode_with_arg(&r.data, io.arg) {
                     Ok(reply) => reply,
                     Err(error) => {
                         for port in r.ports {
@@ -973,29 +1152,27 @@ fn gather_writes(bwr: &WriteRead, mem: &mut dyn UserMemory, io: &mut Ioctl) {
     io.segments.push((start, stream));
 }
 
-fn read_segment(mem: &mut dyn UserMemory, addr: u64, len: u64, io: &mut Ioctl) -> Option<Vec<u8>> {
+fn read_segment(mem: &mut dyn UserMemory, addr: u64, len: u64) -> Option<Vec<u8>> {
     if len == 0 || len > MAX_MAPPING as u64 {
         return None;
     }
-    let bytes = mem.read(addr, len as usize).ok()?;
-    io.segments.push((addr, bytes.clone()));
-    Some(bytes)
+    mem.read(addr, len as usize).ok()
 }
 
 /// A transaction's data and offsets, its scatter-gather buffers, and the
 /// fds of its FD and FDA objects.
 fn gather_transaction(tr: &TransactionData, sg: bool, mem: &mut dyn UserMemory, io: &mut Ioctl) {
-    let data = read_segment(mem, tr.buffer, tr.data_size, io).unwrap_or_default();
-    let offsets = read_segment(mem, tr.offsets, tr.offsets_size, io).unwrap_or_default();
+    let data = read_segment(mem, tr.buffer, tr.data_size);
+    let offsets = read_segment(mem, tr.offsets, tr.offsets_size);
     let mut buffers: Vec<Option<(u64, Vec<u8>)>> = Vec::new();
     let add_fd = |fd: u32, io: &mut Ioctl| {
         if !io.fds.contains(&fd) {
             io.fds.push(fd);
         }
     };
-    for chunk in offsets.chunks_exact(8) {
+    for chunk in offsets.as_deref().unwrap_or_default().chunks_exact(8) {
         let off = u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
-        let object = |len: usize| data.get(off..off.checked_add(len)?);
+        let object = |len: usize| data.as_ref()?.get(off..off.checked_add(len)?);
         let mut buffer = None;
         match object(4).map(|k| u32::from_le_bytes(k.try_into().unwrap())) {
             Some(BINDER_TYPE_FD) => {
@@ -1006,7 +1183,7 @@ fn gather_transaction(tr: &TransactionData, sg: bool, mem: &mut dyn UserMemory, 
             Some(BINDER_TYPE_PTR) if sg => {
                 if let Some(o) = object(BUFFER_OBJECT_SIZE) {
                     let bp = BufferObject::decode(o);
-                    buffer = read_segment(mem, bp.buffer, bp.length, io).map(|b| (bp.buffer, b));
+                    buffer = read_segment(mem, bp.buffer, bp.length).map(|b| (bp.buffer, b));
                 }
             }
             Some(BINDER_TYPE_FDA) if sg => {
@@ -1024,13 +1201,87 @@ fn gather_transaction(tr: &TransactionData, sg: bool, mem: &mut dyn UserMemory, 
             }
             _ => {}
         }
-        buffers.push(buffer);
+        if sg {
+            buffers.push(buffer);
+        }
     }
+    // Move the original snapshots into wire order after the last FDA
+    // object has had a chance to reference an earlier buffer.
+    if let Some(data) = data {
+        io.segments.push((tr.buffer, data));
+    }
+    if let Some(offsets) = offsets {
+        io.segments.push((tr.offsets, offsets));
+    }
+    io.segments.extend(buffers.into_iter().flatten());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_transaction_moves_snapshots_in_wire_order() {
+        struct Memory(HashMap<u64, Vec<u8>>);
+        impl UserMemory for Memory {
+            fn read(&mut self, address: u64, len: usize) -> Result<Vec<u8>, Errno> {
+                let bytes = self.0.remove(&address).unwrap();
+                assert_eq!(bytes.len(), len);
+                Ok(bytes)
+            }
+            fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Errno> {
+                unreachable!()
+            }
+        }
+
+        let mut data = FlatBinderObject {
+            kind: BINDER_TYPE_FD,
+            binder: 7,
+            ..Default::default()
+        }
+        .encode()
+        .to_vec();
+        let mut offsets = Writer::default();
+        offsets.u64(0).u64(data.len() as u64);
+        let ptr = BufferObject {
+            buffer: 0x3000,
+            length: 8,
+            ..Default::default()
+        };
+        data.extend(ptr.encode());
+        offsets.u64(data.len() as u64);
+        let array = FdArrayObject {
+            num_fds: 2,
+            parent: 1,
+            parent_offset: 0,
+        };
+        data.extend(array.encode());
+        let tr = TransactionData {
+            buffer: 0x1000,
+            data_size: data.len() as u64,
+            offsets: 0x2000,
+            offsets_size: offsets.0.len() as u64,
+            ..Default::default()
+        };
+        let mut parent = Writer::default();
+        parent.u32(7).u32(9);
+        let parts = [
+            (tr.buffer, data),
+            (tr.offsets, offsets.0),
+            (ptr.buffer, parent.0),
+        ];
+        let original = parts
+            .each_ref()
+            .map(|(addr, bytes)| (*addr, bytes.as_ptr()));
+        let mut mem = Memory(HashMap::from(parts));
+        let mut io = Ioctl::default();
+        gather_transaction(&tr, true, &mut mem, &mut io);
+        assert_eq!(io.fds, [7, 9]);
+        assert_eq!(io.segments.len(), original.len());
+        for ((addr, bytes), expected) in io.segments.iter().zip(original) {
+            assert_eq!((*addr, bytes.as_ptr()), expected);
+        }
+    }
 
     fn is_socket(fd: i32) -> bool {
         // SAFETY: fstat into a local buffer.

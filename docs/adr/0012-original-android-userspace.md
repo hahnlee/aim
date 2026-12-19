@@ -29,7 +29,7 @@ Run the pinned Android userspace **unmodified**, the way Wine runs Windows
 programs, and implement only what lies below it.
 
 1. **Guest world, all arm64 ELF.**
-   - The original binaries of the pinned image: `linker64`, bionic, ART
+   - The pinned image with the exceptions below, including `linker64`, bionic, ART
      (libart and the image's own boot image), framework and services,
      SurfaceFlinger, inputflinger, audioserver, servicemanager, logd, and apps.
    - They are loaded by the original Android dynamic linker, with the image's
@@ -58,17 +58,34 @@ programs, and implement only what lies below it.
    as-is, we patch or rebuild it from AOSP source with the smallest
    maintainable change, and list it as a `replace` in the overlay manifest.
    Reflection-style bypasses are never an option.
+   - **Runtime APEX libc:** Native and Java callers share bionic's
+     [realpath query](https://github.com/hahnlee/aim/issues/3196). The
+     [Mac build](../build.md#arm64-bionic) produces an arm64 Android ELF.
+     The VFS can confirm an already canonical path on the immutable image
+     in one host call. For every other result, including an unavailable
+     module, bionic runs its original descriptor walk. `get_nprocs_conf` and
+     `get_nprocs` can [query their sysfs CPU counts](../host-call.md#cpu-topology)
+     directly, falling back to the original file parser. The linker,
+     bootstrap libc and libopenjdk stay original. The NDK archive shares
+     private interfaces with Android 16 dynamic startup code, so matching
+     the public ABI and booting alone cannot establish
+     [compatibility](https://github.com/hahnlee/aim/issues/3197).
    - **ART:** macOS arm64 cannot map anything below 4 GiB (a fixed
      `__PAGEZERO`), but ART stores managed references as absolute 32-bit
      addresses. `libart` (with its compiler and dex2oat) is therefore built
      from AOSP source with the base-relative compressed-reference patches, as
-     Android ELF. The boot image is regenerated with it. The patch series, its
+     Android ELF. The copying collector batches adjacent free regions in
+     one discard per run under its region lock, preserving the release
+     policy and ranges. The regenerated primary boot image uses `speed` to compile
+     more framework code ahead of time, keeping the original profiles for
+     image layout. Mainline extensions retain `verify`. The patch series, its
      build and the boot image plan are in `docs/art-exception-patches.md`.
      An oat file with code is valid only for the boot image and runtime it
      was compiled against, so ART rejects the code of the image's other
      compiled oat files too (29 of 168: the system_server class path,
      `org.apache.http.legacy` and six `speed` apps); the `oat` node
-     compiles those again as each original's header records, into an
+     uses each original header except for the services.jar filter
+     (`speed` for full AOT coverage). It writes an
      overlay manifest `image/overlay.toml` includes. The `verify` ones stay:
      their vdex is used as it is. The runtime still differs from the
      original's in one respect: without userfaultfd it uses the copying
@@ -169,10 +186,9 @@ programs, and implement only what lies below it.
      takes 7.8 ms against 12.2 ms with load-time patching. Text pages are
      shared across processes (same vnode and VM object).
 
-Performance is handled as explicit exceptions, never by patching the original
-userspace. A gap is closed in the syscall layer, the binder driver, a HAL or
-the graphics libraries. The goal is running Android apps with the least code
-of our own.
+Performance changes to guest code require an explicit overlay exception.
+A gap is closed in the syscall layer, the binder driver, a HAL or the graphics
+libraries. The goal is running Android apps with the least code of our own.
 
 ## Consequences
 
@@ -387,7 +403,7 @@ is `crates/aim-linux-abi/tests/art.rs`.
 
 ## P3 SystemServer (2026-09-28)
 
-Details in [boot-status.md](../boot-status.md), "Java world".
+Details in [Java world](../boot-status/early-boot.md#java-world-p3-2026-09-28).
 
 - **The original zygote and system_server run.** zygote preloads 18,367
   classes in 0.31 s and forks system_server; system_server runs its
@@ -417,13 +433,12 @@ Details in [boot-status.md](../boot-status.md), "Java world".
   as path-map entries, cgroup v2 and bpffs as path-map areas, xattrs with
   SELinux labels (from the original inodes and `genfscon`), and threads with
   their own file table (as processes).
-- **Fork on Darwin:** a guest fork is not a Darwin `fork()`, whose child
-  cannot reach XPC services (Metal's shader compiler among them; #233). The
-  parent spawns a fresh `linux-run` and hands it a copy-on-write snapshot
-  of the guest memory as Mach memory entries, plus the layer's state
-  (`docs/fork.md`). This replaced a Darwin fork with the layer's locks held
-  across it and `__objc_fork_ok`. Guest memory therefore lives in a fixed
-  range above the host's allocations.
+- **Fork on Darwin.** Standard Android boots use Darwin `fork()` when
+  guest peers and host workers can pause safely. A separate GPU daemon
+  owns Metal and access to XPC shader compilation (#233). Direct Metal
+  and other [ineligible states](../fork.md#android-zygote-study) still
+  spawn a fresh `linux-run` with the layer's state and a copy-on-write
+  snapshot of guest memory in a fixed range above host allocations.
 - **Measured:** system_server reaches `startOtherServices` 8 s after its
   fork and ActivityManager's ready phase at 15 s; system_server's RSS is
   about 220 MB, and 52 guest processes about 730 MB together.
@@ -483,7 +498,7 @@ Details in [composer.md](../composer.md).
 
 ## P3–P5 acceptance (2026-09-28)
 
-Details in [boot-status.md](../boot-status.md), "P3–P5 acceptance". On the
+Details in [P3–P5 acceptance](../boot-status/acceptance.md#p3p5-acceptance-2026-09-28-third-part). On the
 spawned fork, a first boot reaches `sys.boot_completed` in 50 s; Settings
 resumes after `am start -W` and draws in the macOS window (#233 fixed by
 the spawned fork); acore, the launcher and GMS no longer crash-loop (#234);
@@ -553,10 +568,21 @@ code), as a device vendor's settings component would. Android's
 `KeyboardLayoutManager` still picks and applies the layout; nothing in the
 framework is patched ([input.md](../input.md), "Layouts").
 
+### Native logging
+
+The vendor/build.prop replacement selects `ro.vendor.aim.logd=native`
+for full AIM boots. Init passes the original logd.rc sockets to aim-logd
+and excludes only the logd service. Android's logd-reinit still runs.
+This reduces CPU spent processing logs. Template generation keeps its
+existing service selection. Use `--android-logd` for Android's
+original access policy, audit inputs, pruning and statistics.
+See [limitations and measurements](../boot-status/logging.md#native-logging)
+and [#3110](https://github.com/hahnlee/aim/issues/3110).
+
 ### Kept original on the syscall layer
 
-servicemanager, logd, installd, zygote/app_process (`fork` spawns a fresh
-`linux-run` that takes over the parent, `docs/fork.md`), SurfaceFlinger,
+servicemanager, installd, zygote/app_process (see [guest fork](../fork.md)),
+SurfaceFlinger,
 inputflinger, audioserver, cameraserver, MediaProvider and DnsResolver.
 
 - **Scoped storage:** the original MediaProvider FUSE daemon serves
@@ -642,7 +668,48 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   name or duplicating Android permission policy. The original tethering
   APEX NetBpfLoad overrides init's `bpfloader` service, loads and pins its
   networking programs, then chains through the remaining loaders before
-  `bpf.progs_loaded=1`; replacement netd waits for that completion and
+  `bpf.progs_loaded=1`. The derived image replaces the pinned system
+  `init.rc`. Three explicit `aim_vold` commands replace system-UID vdc
+  checkpoint and early-boot invocations. The `installkey` and `init_user0`
+  builtins issue their root calls directly. Init calls the original vold
+  over Binder as PID 1, waits for its reply while servicing properties,
+  and preserves recovery on encryption failure. The original vdc remains
+  available for other callers and simulated or filtered boots.
+  The derived `otapreopt.rc` uses a nonempty `ro.boot.slot_suffix`
+  trigger for the original A/B artifact mover. The generated init.rc uses
+  the same condition for the A/B update verifier, matching the early
+  return in Android 16's `update_verifier_main.cpp`. Init always waits
+  for odsign verification before the conditional verifier and starts
+  statsd and Zygote after it.
+  AIM has no boot slots. Cache relabeling remains unconditional.
+  After APEX configuration, init sets up the DATA mirrors while the
+  original system aconfigd mainline oneshot checks the flag configuration.
+  It uses no mirrors. Init waits for its exit before starting the system
+  socket service or the mainline writer. Once the binds are complete,
+  the original mainline aconfigd initializes flags in `/metadata/aconfig`
+  while `derive_sdk` reads extension versions from immutable APEXes.
+  Init relabels `/data/media` and waits for the original casefold
+  request during flag initialization. The earlier data mirrors do not
+  bind that directory. Only then does vold prepare user 0 under
+  `/data` (#529, #3231). After vold returns, `derive_classpath` writes
+  to the already labeled `/data/system/environ` while the pinned
+  `art_boot` reads `persist.device_config.runtime_native_boot.useartservice`
+  and updates `dalvik.vm.useartservice`. Persistent properties are loaded
+  before APEX activation. Init waits for mainline initialization before
+  starting its socket service and for SDK and classpath generation before
+  recursive restorecon and DE readiness. It loads the classpath and waits
+  for `art_boot` to stop before starting odsign. AIM uses
+  flattened APEXes and has no DE rollback snapshot to restore. Once
+  snapshotde publishes APEX readiness, init starts the arm64 Conscrypt
+  self-test alongside odsign as a disabled oneshot with its original
+  `reboot_on_failure`. The original APEX-ready trigger waits for the
+  test to stop. The earlier system self-test stays synchronous. Init
+  starts the original BPF loader once KeyMint has received module info
+  and full APEX configuration has installed the override. The pinned
+  loaders read system and APEX objects and publish to bpffs independently
+  of user DE storage. The original load trigger waits for BPF publication
+  and service exit before netd and slot verification. The APEX service retains
+  `reboot_on_failure`. Replacement netd
   attaches the pinned socket-create and bind4/bind6 programs to the cgroup2 root.
   Bind returns EPERM on denial, before address validation or host binding;
   raw sockets keep their protocol-specific bind path. Socket cgroup ancestry
@@ -697,7 +764,9 @@ the remaining original daemons use, evdev, and memfd/ashmem.
 - **A thread with its own file table** (bionic's debuggerd pseudothread)
   runs as a process, listed among its parent's tasks; its children's
   parent is the parent's process. `clone(CLONE_FILES)` without CLONE_VM is
-  a fork with a copied file table (#595).
+  a process clone. Process agents propagate descriptor changes across
+  its group on both paths. See [coverage and limits](../fork.md#shared-file-tables)
+  (#595).
 - **A process's agent** (`sys/ptrace/`): Darwin lets no process stop,
   read or write another, so each process serves its peers through a
   socket next to its by-pid entry: ptrace (SEIZE, INTERRUPT, CONT, DETACH,

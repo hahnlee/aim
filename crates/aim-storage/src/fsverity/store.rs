@@ -2,7 +2,7 @@ use super::{Descriptor, EINVAL, EIO, ENODATA, EOVERFLOW, Error, Result, tree};
 use crate::inode_lease::{EnableSlot, ExclusiveLease, Identity, Inode, WriterLease};
 use crate::private_fd::{PrivateFd, PrivateFile};
 use sha2::{Digest, Sha256};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::{
     fs::{self, File},
     os::unix::fs::OpenOptionsExt,
@@ -183,6 +183,24 @@ impl Metadata {
     }
 }
 
+/// A descriptor and its own fstat result, kept together so admission
+/// cannot use metadata from a path lookup or another descriptor.
+pub struct InspectedFile<'a> {
+    fd: BorrowedFd<'a>,
+    stat: libc::stat,
+}
+impl<'a> InspectedFile<'a> {
+    pub fn new(fd: BorrowedFd<'a>) -> Result<Self> {
+        Ok(Self {
+            fd,
+            stat: tree::stat(&fd)?,
+        })
+    }
+    pub fn stat(&self) -> &libc::stat {
+        &self.stat
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
@@ -200,7 +218,10 @@ impl Store {
         })
     }
     pub fn lock_inode(&self, data: &impl AsFd) -> Result<Admission> {
-        let inode = self.open_inode(data)?;
+        self.lock_inspected(InspectedFile::new(data.as_fd())?)
+    }
+    pub fn lock_inspected(&self, file: InspectedFile<'_>) -> Result<Admission> {
+        let inode = self.open_inspected(file)?;
         let admission = inode.admission()?;
         Ok(Admission {
             store: self.clone(),
@@ -212,17 +233,20 @@ impl Store {
     /// read-only open needs, as a Linux open for reading waits for no
     /// enable (only one for writing is refused while an enable runs).
     pub fn open_inode(&self, data: &impl AsFd) -> Result<Inode> {
-        let metadata = tree::stat(data)?;
+        self.open_inspected(InspectedFile::new(data.as_fd())?)
+    }
+    pub fn open_inspected(&self, file: InspectedFile<'_>) -> Result<Inode> {
+        let InspectedFile { fd, stat: metadata } = file;
         if metadata.st_mode & libc::S_IFMT == libc::S_IFDIR {
             return Err(Error::Linux(21));
         }
         if metadata.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(Error::Linux(EINVAL));
         }
-        Ok(Inode::open(&self.runtime, data.as_fd())?)
+        Ok(Inode::open_regular(&self.runtime, fd, &metadata)?)
     }
     fn path(&self, identity: Identity) -> PathBuf {
-        self.directory.join(hex(&binding(identity)))
+        proof_path(&self.directory, &binding(identity))
     }
     pub fn lookup(&self, identity: Identity) -> Result<Option<Metadata>> {
         lookup_in(&self.directory, identity)
@@ -279,7 +303,8 @@ fn nonce() -> Result<String> {
 /// The proof of `identity` in the store `directory`, read only: what a
 /// store there finds (`Store::lookup`), for a reader that takes no leases.
 pub fn lookup_in(directory: &Path, identity: Identity) -> Result<Option<Metadata>> {
-    let path = directory.join(hex(&binding(identity)));
+    let key = binding(identity);
+    let path = proof_path(directory, &key);
     // Most files have no proof: an lstat says so without allocating a private
     // descriptor, whose registration serializes with every other one. A
     // proof published after it is one this lookup preceded.
@@ -288,14 +313,21 @@ pub fn lookup_in(directory: &Path, identity: Identity) -> Result<Option<Metadata
         Err(error) => return Err(error.into()),
         Ok(_) => {}
     }
-    match Metadata::open(&path, &binding(identity)) {
+    match Metadata::open(&path, &key) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn proof_path(directory: &Path, key: &[u8; 36]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = [0; 72];
+    for (&byte, pair) in key.iter().zip(name.chunks_exact_mut(2)) {
+        pair[0] = HEX[(byte >> 4) as usize];
+        pair[1] = HEX[(byte & 15) as usize];
+    }
+    directory.join(std::ffi::OsStr::from_bytes(&name))
 }
 fn binding(identity: Identity) -> [u8; 36] {
     identity.to_bytes()
@@ -510,6 +542,16 @@ impl EnableGuard {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+    #[test]
+    fn proof_paths_match_existing_lowercase_names() {
+        let directory = Path::new("fs-verity");
+        for start in 0..=u8::MAX {
+            let key = std::array::from_fn(|i| start.wrapping_add(i as u8));
+            let old: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(proof_path(directory, &key), directory.join(old));
+        }
+    }
+
     struct Data(PathBuf);
     impl Data {
         fn new() -> Self {
@@ -537,6 +579,32 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+    #[test]
+    fn open_inode_checks_type_and_pins_the_original_file() {
+        let root = Data::new();
+        let store = root.store();
+        let dir = File::open(&root.0).unwrap();
+        assert!(matches!(store.open_inode(&dir), Err(Error::Linux(21))));
+        let socket = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        assert!(matches!(
+            store.open_inode(&socket),
+            Err(Error::Linux(EINVAL))
+        ));
+
+        let path = root.0.join("data");
+        let file = File::create(&path).unwrap();
+        let inspected = InspectedFile::new(file.as_fd()).unwrap();
+        fs::remove_file(&path).unwrap();
+        let replacement = File::create(path).unwrap();
+        let inode = store.open_inspected(inspected).unwrap();
+        assert_eq!(inode.identity(), Identity::from_fd(file.as_fd()).unwrap());
+        drop(file);
+        assert_eq!(inode.identity(), Identity::from_fd(inode.source()).unwrap());
+        assert_ne!(
+            inode.identity(),
+            Identity::from_fd(replacement.as_fd()).unwrap()
+        );
     }
     fn proof(store: &Store, data: &File) -> Metadata {
         let admission = store.lock_inode(data).unwrap();

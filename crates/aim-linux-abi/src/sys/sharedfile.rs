@@ -23,15 +23,25 @@ const VM_PROT_READ: i32 = 1;
 const VM_INHERIT_SHARE: u32 = 0;
 
 /// (device, inode) -> (size, memory entry), fetched on first use.
-static FILES: OnceLock<HashMap<(u64, u64), (u64, Port)>> = OnceLock::new();
+type Entries = HashMap<(u64, u64), (u64, Port)>;
+static FILES: std::sync::Mutex<OnceLock<Entries>> = std::sync::Mutex::new(OnceLock::new());
 
-fn files() -> &'static HashMap<(u64, u64), (u64, Port)> {
-    FILES.get_or_init(|| {
-        super::binder::shared_files()
-            .into_iter()
-            .map(|f| ((f.dev, f.ino), (f.size, f.entry)))
-            .collect()
-    })
+pub(super) fn reset_child() {
+    // The mappings survive Darwin fork but memory entry port names do not.
+    FILES.lock().unwrap().take();
+}
+
+fn lookup(key: (u64, u64)) -> Option<(u64, Port)> {
+    let files = FILES.lock().unwrap();
+    files
+        .get_or_init(|| {
+            super::binder::shared_files()
+                .into_iter()
+                .map(|f| ((f.dev, f.ino), (f.size, f.entry)))
+                .collect()
+        })
+        .get(&key)
+        .copied()
 }
 
 /// `mmap(addr, len, prot, MAP_SHARED, fd, off)` of a shared file: at `addr`
@@ -61,19 +71,27 @@ pub fn map(
         }
         st
     };
-    let &(size, entry) = files().get(&(st.st_dev as u32 as u64, st.st_ino))?;
+    let (size, entry) = lookup((st.st_dev as u32 as u64, st.st_ino))?;
     if off.checked_add(len)? > size {
         return None;
     }
+    Some(map_entry(entry, addr, len, prot, fixed, off))
+}
+
+fn map_entry(
+    entry: Port,
+    addr: u64,
+    len: u64,
+    prot: i32,
+    fixed: bool,
+    off: u64,
+) -> Result<u64, i64> {
     let mut at = if fixed {
         addr
     } else {
-        match super::mem::allocate(len) {
-            Ok(a) => a,
-            Err(e) => return Some(Err(e)),
-        }
+        super::mem::allocate(len)?
     };
-    // SAFETY: mapping init's memory entry over guest range we own.
+    // SAFETY: mapping a shared memory entry over guest range we own.
     let kr = unsafe {
         mach_vm_map(
             task(),
@@ -85,16 +103,16 @@ pub fn map(
             off,
             0,
             prot,
-            VM_PROT_READ,
+            VM_PROT_READ | (prot & libc::PROT_WRITE),
             VM_INHERIT_SHARE,
         )
     };
     if kr == 0 {
-        return Some(Ok(at));
+        return Ok(at);
     }
     if !fixed {
         // SAFETY: the placeholder we allocated above.
         unsafe { libc::munmap(at as *mut _, len as usize) };
     }
-    Some(Err(-(ENOMEM as i64)))
+    Err(-(ENOMEM as i64))
 }

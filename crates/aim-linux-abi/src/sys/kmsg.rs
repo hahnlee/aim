@@ -14,7 +14,7 @@
 //! exclusive flock of the layer's own description. A blocking read waits
 //! on the file's vnode events.
 //!
-//! `/proc/kmsg` is guest-init's marker file in the runtime `/proc`; reads
+//! `/proc/kmsg` is a control in the runtime `/proc`; reads
 //! of a description of it take the shared syslog position. poll on either
 //! reports a regular file's readiness (#1944).
 
@@ -503,17 +503,17 @@ fn identity(guest: &str) -> Option<(libc::dev_t, libc::ino_t)> {
     (unsafe { libc::stat(c.as_ptr(), &mut st) } == 0).then_some((st.st_dev, st.st_ino))
 }
 
-static FILES: OnceLock<[Option<(libc::dev_t, libc::ino_t)>; 2]> = OnceLock::new();
+static DEVICE: OnceLock<Option<(libc::dev_t, libc::ino_t)>> = OnceLock::new();
 
 /// Gives `fd` the kernel log's semantics if it is a description of the
-/// runtime `/dev/kmsg` or `/proc/kmsg` (at open, and for an fd that
+/// runtime `/dev/kmsg` (at open, and for an fd that
 /// arrived from elsewhere). Whether it is.
 pub fn adopt(fd: i32) -> bool {
     if !vfs::initialized() {
         return false;
     }
-    let files = FILES.get_or_init(|| [identity("/dev/kmsg"), identity("/proc/kmsg")]);
-    if files.iter().all(Option::is_none) {
+    let device = DEVICE.get_or_init(|| identity("/dev/kmsg"));
+    if device.is_none() {
         return false;
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -522,38 +522,30 @@ pub fn adopt(fd: i32) -> bool {
         return false;
     }
     let id = Some((st.st_dev, st.st_ino));
-    let open = if id == files[0] {
-        Open::restore(false)
-    } else if id == files[1] {
-        Open::restore(true)
-    } else {
+    if id != *device {
         return false;
-    };
-    fdtab::insert(fd, Kind::Kmsg(Arc::new(open)));
+    }
+    fdtab::insert(fd, Kind::Kmsg(Arc::new(Open::restore(false))));
     true
 }
 
-/// open of `/proc/kmsg`: a description of guest-init's marker file.
-pub fn open_proc(flags: u64, host_flags: i32) -> i64 {
+pub fn open_proc(flags: u64) -> i64 {
     if let Err(error) = permitted(ACTION_OPEN) {
         return -(error as i64);
     }
     let (host, _) = vfs::lookup("/proc/kmsg");
-    let Ok(c) = std::ffi::CString::new(host.as_os_str().as_encoded_bytes()) else {
-        return -(EIO as i64);
-    };
+    if let Err(e) = aim_storage::kernfs::attrs(&host) {
+        return -(super::control::error(e) as i64);
+    }
     if flags & 3 != 0 {
         return -(crate::errno::EACCES as i64);
     }
-    // SAFETY: opening the marker.
-    let fd = unsafe { libc::open(c.as_ptr(), host_flags & !(libc::O_CREAT | libc::O_TRUNC)) };
-    if fd < 0 {
-        return -(crate::errno::last() as i64);
-    }
-    if !adopt(fd) {
-        // SAFETY: the fd just opened.
-        unsafe { libc::close(fd) };
-        return -(EIO as i64);
+    let fd = match super::control::carrier(&host, flags) {
+        Ok(fd) => fd,
+        Err(e) => return -(e as i64),
+    };
+    if flags & super::fs::O_PATH == 0 {
+        fdtab::insert(fd, Kind::Kmsg(Arc::new(Open::Proc)));
     }
     if let Err(error) = fdtab::publish_guest(fd) {
         fdtab::on_close(fd);
@@ -605,7 +597,7 @@ pub(super) fn printk_ratelimited(limit: &Mutex<Ratelimit>, site: &str, level: u3
 /// `/proc/sys/kernel/<name>` as init wrote it.
 fn sysctl(name: &str) -> Option<String> {
     let (host, _) = vfs::lookup(&format!("/proc/sys/kernel/{name}"));
-    std::fs::read_to_string(host)
+    aim_storage::kernfs::read_to_string(host)
         .ok()
         .map(|v| v.trim().to_string())
 }
@@ -706,7 +698,10 @@ fn parse_prefix(line: &[u8]) -> (u32, u32, &[u8]) {
 /// read/readv: `devkmsg_read` (one record) or `kmsg_read`.
 pub fn read(fd: i32, open: &Open, iov: &[libc::iovec]) -> i64 {
     let len: usize = iov.iter().map(|v| v.iov_len).sum();
-    let nonblock = fdtab::nonblocking(fd);
+    let nonblock = match open {
+        Open::Proc => user_try!(super::control::flags(fd, None)) & libc::O_NONBLOCK != 0,
+        Open::Dev(_) => fdtab::nonblocking(fd),
+    };
     let result = with_ring(|ring| match open {
         Open::Dev(_) => dev_read(ring, fd, iov, len, nonblock),
         Open::Proc => {

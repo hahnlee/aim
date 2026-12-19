@@ -397,7 +397,6 @@ fn changed_owners(before: &Snapshot, current: &Snapshot) -> Result<Option<Vec<u8
 }
 
 pub struct Endpoint {
-    install_retirement: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     lease: Mutex<Lease>,
     computer: Mutex<Option<ComputerLease>>,
     raw_metadata: bool,
@@ -451,7 +450,6 @@ impl Endpoint {
     }
     pub fn new(snapshot: Arc<Snapshot>) -> Self {
         Self {
-            install_retirement: Mutex::new(None),
             computer: Mutex::new(None),
             raw_metadata: false,
             lease: Mutex::new(Lease {

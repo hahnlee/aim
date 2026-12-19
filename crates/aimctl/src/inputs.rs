@@ -9,6 +9,7 @@ pub struct Selection {
     pub host_runtime: Option<PathBuf>,
     pub userdata: Option<PathBuf>,
     pub binder_trace: Option<PathBuf>,
+    pub private_logd: Option<bool>,
     pub adb_port: Option<u16>,
 }
 
@@ -18,6 +19,7 @@ pub struct Inputs {
     pub host_runtime: PathBuf,
     pub userdata: PathBuf,
     pub binder_trace: Option<PathBuf>,
+    pub private_logd: Option<bool>,
     pub adb_port: Option<u16>,
 }
 
@@ -28,6 +30,7 @@ impl Default for Inputs {
             host_runtime: crate::program("guest-init").parent().unwrap().to_path_buf(),
             userdata: aim_paths::userdata(),
             binder_trace: None,
+            private_logd: None,
             adb_port: None,
         }
     }
@@ -95,35 +98,15 @@ impl Selection {
                     Ok(path)
                 })
                 .transpose()?,
+            private_logd: self.private_logd,
             adb_port: self.adb_port,
         })
     }
 }
 
-/// Where an app host image (docs/app-host.md) lists the services init
-/// starts for it.
-const APP_HOST_SERVICES: &str = "system/etc/aim/app-host-services";
-
 impl Inputs {
     pub fn program(&self, name: &str) -> PathBuf {
         self.host_runtime.join(name)
-    }
-
-    /// The services an app host image starts, one per line (`#` begins a
-    /// comment); None for an image that boots Android whole.
-    pub fn app_host_services(&self) -> Result<Option<Vec<String>>, String> {
-        let path = self.image.join(APP_HOST_SERVICES);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Ok(Some(
-                text.lines()
-                    .map(|l| l.split('#').next().unwrap().trim())
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", path.display())),
-        }
     }
 
     pub fn arguments(&self) -> Vec<std::ffi::OsString> {
@@ -140,6 +123,16 @@ impl Inputs {
         }
         if let Some(port) = self.adb_port {
             args.extend(["--adb-port".into(), port.to_string().into()]);
+        }
+        if let Some(native) = self.private_logd {
+            args.push(
+                if native {
+                    "--private-logd"
+                } else {
+                    "--android-logd"
+                }
+                .into(),
+            );
         }
         args
     }
@@ -164,10 +157,24 @@ impl Inputs {
         if let Some(port) = self.adb_port {
             text.push_str(&format!("adb_port={port}\n"));
         }
+        if let Some(native) = self.private_logd {
+            text.push_str(if native {
+                "private_logd=1\n"
+            } else {
+                "private_logd=0\n"
+            });
+        }
         text
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
+        let mut flags = text.lines().filter_map(|s| s.strip_prefix("private_logd="));
+        let private_logd = match (flags.next(), flags.next()) {
+            (None, None) => None,
+            (Some("1"), None) => Some(true),
+            (Some("0"), None) => Some(false),
+            _ => return Err("state: invalid private_logd".into()),
+        };
         let ports = text
             .lines()
             .filter_map(|line| line.strip_prefix("adb_port="))
@@ -182,7 +189,8 @@ impl Inputs {
             .iter()
             .all(|name| field(name).is_none())
         {
-            if field("binder_trace_hex=").is_some() || adb_port.is_some() {
+            if field("binder_trace_hex=").is_some() || adb_port.is_some() || private_logd.is_some()
+            {
                 return Err("state: trace without selected inputs".into());
             }
             return Ok(Self::default());
@@ -217,6 +225,7 @@ impl Inputs {
             } else {
                 None
             },
+            private_logd,
             adb_port,
         })
     }
@@ -225,6 +234,22 @@ impl Inputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn android_logd_survives_detached_start_and_resident_state() {
+        let inputs = Inputs {
+            private_logd: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(Inputs::parse(&inputs.to_text()).unwrap(), inputs);
+        assert!(inputs.arguments().iter().any(|arg| arg == "--android-logd"));
+        assert!(
+            !Inputs::default()
+                .arguments()
+                .iter()
+                .any(|arg| arg == "--android-logd")
+        );
+    }
+
     #[test]
     fn adb_port_roundtrips_resident_state_and_detached_start_arguments() {
         let mut selected = Inputs::default();
@@ -258,10 +283,14 @@ mod tests {
             host_runtime: PathBuf::from(std::ffi::OsString::from_vec(b"/runtime-\xff".to_vec())),
             userdata: "/templates".into(),
             binder_trace: Some("/trace with space\noutput.tsv".into()),
+            private_logd: Some(true),
             adb_port: Some(5637),
         };
         assert_eq!(Inputs::parse(&selected.to_text()).unwrap(), selected);
         assert_eq!(Inputs::parse("pid=1\n").unwrap(), Inputs::default());
+        assert!(selected.arguments().iter().any(|a| a == "--private-logd"));
+        assert!(Inputs::parse("private_logd=1\n").is_err());
+        assert!(Inputs::parse(&(selected.to_text() + "private_logd=1\n")).is_err());
         assert!(selected.arguments().windows(2).any(|pair| pair
             == [
                 std::ffi::OsString::from("--binder-trace"),

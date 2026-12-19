@@ -19,6 +19,7 @@ fn startup_parallel() {
         Some(&root.join("cpu")),
     )
     .unwrap();
+    aim_storage::kernfs::write(root.join("cpu/startup/cpu.uclamp.max"), "40.00\n").unwrap();
     std::fs::write(
         root.join("map"),
         format!(
@@ -75,13 +76,14 @@ fn startup_parallel() {
         readers.push(reader);
     }
     // Model libprocessgroup moving each app's main task alone before clone.
-    std::fs::write(
-        cgroup_v1::state_path(&root.join("cpu")),
+    cgroup_v1::set_membership(
+        &std::fs::File::open(root.join("cpu")).unwrap(),
         Membership {
             processes: Vec::new(),
             threads: entries,
         }
-        .text(),
+        .text()
+        .as_bytes(),
     )
     .unwrap();
     let start = Instant::now();
@@ -130,6 +132,7 @@ fn startup_worker() {
     std::io::stdout().flush().unwrap();
     let mut go = String::new();
     std::io::stdin().read_line(&mut go).unwrap();
+    cgroup::refresh_own().unwrap();
     let start = Instant::now();
     let barrier = std::sync::Barrier::new(8);
     std::thread::scope(|s| {
@@ -162,7 +165,10 @@ fn startup_worker() {
                     });
                     cgroup::thread_created(pid(), th.tid).unwrap();
                     assert!(cgroup::proc_cgroup(pid(), th.tid).contains(":cpu:/startup\n"));
-                    cgroup::refresh_own().unwrap();
+                    assert_eq!(
+                        th.sched.cgroup_max.load(SeqCst),
+                        libc::qos_class_t::QOS_CLASS_DEFAULT as i32
+                    );
                     for _ in 0..32 {
                         assert_eq!(cred::setpriority([0, th.tid as u64, 0, 0, 0, 0]), 0);
                     }

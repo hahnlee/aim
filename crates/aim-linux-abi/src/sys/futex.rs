@@ -97,6 +97,14 @@ static BUCKETS: [Bucket; NBUCKETS] = [const {
     }
 }; NBUCKETS];
 
+pub(super) fn discard_parent_waiters() {
+    for bucket in &BUCKETS {
+        // SAFETY: the fork child is single-threaded. The links point into
+        // parent pthread stacks, which may already be unmapped.
+        unsafe { *bucket.head.get() = std::ptr::null_mut() };
+    }
+}
+
 fn bucket(addr: u64) -> &'static Bucket {
     &BUCKETS[((addr >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize % NBUCKETS]
 }
@@ -175,6 +183,19 @@ unsafe fn link(b: &Bucket, w: *mut Waiter) {
     }
 }
 
+/// # Safety
+/// The waiter is unlinked and alive under its bucket lock. Retain the
+/// thread before publishing the wake, after which the waiter may be gone.
+unsafe fn claim_waiter(w: *mut Waiter) -> Arc<Thread> {
+    // SAFETY: caller contract; `thread` came from Arc::into_raw.
+    unsafe {
+        Arc::increment_strong_count((*w).thread);
+        let thread = Arc::from_raw((*w).thread);
+        (*w).woken.store(1, SeqCst);
+        thread
+    }
+}
+
 /// Wake unlinked waiters. Claim under the lock, unpark after: a claimed
 /// waiter may return (and its stack frame die) at once, so only its
 /// thread (kept alive by a reference taken under the lock) is touched.
@@ -184,12 +205,8 @@ impl Wakes {
     /// # Safety
     /// `w` is unlinked and alive; the caller holds its bucket's lock.
     unsafe fn claim(&mut self, w: *mut Waiter) {
-        // SAFETY: caller contract; `thread` came from Arc::into_raw.
-        unsafe {
-            Arc::increment_strong_count((*w).thread);
-            self.0.push(Arc::from_raw((*w).thread));
-            (*w).woken.store(1, SeqCst);
-        }
+        // SAFETY: caller contract.
+        self.0.push(unsafe { claim_waiter(w) });
     }
 
     fn run(self) {
@@ -239,7 +256,11 @@ fn table_wait(
         if signal::interrupted(th) {
             break -(EINTR as i64);
         }
-        th.park.park(th.tid, deadline);
+        if pi {
+            th.park.park(th.tid, deadline);
+        } else {
+            th.park_for_fork(deadline);
+        }
     };
     if r == 0 {
         return 0;
@@ -264,6 +285,29 @@ fn table_wait(
 
 fn table_wake(addr: u64, n: u32, bitset: u32) -> i64 {
     let b = bucket(addr);
+    let matches = |w: &Waiter| !w.pi && w.addr.load(SeqCst) == addr && w.bitset & bitset != 0;
+    if n == 1 {
+        // Stop at the first match without allocating either wake list.
+        let lock = Locked::one(b);
+        // SAFETY: the bucket lock protects the links through removal.
+        let thread = unsafe {
+            let mut link = b.head.get();
+            loop {
+                let w = *link;
+                if w.is_null() {
+                    return 0;
+                }
+                if matches(&*w) {
+                    *link = (*w).next;
+                    break claim_waiter(w);
+                }
+                link = &mut (*w).next;
+            }
+        };
+        drop(lock);
+        thread.park.unpark();
+        return 1;
+    }
     let mut wakes = Wakes(Vec::new());
     {
         let _l = Locked::one(b);
@@ -271,8 +315,7 @@ fn table_wake(addr: u64, n: u32, bitset: u32) -> i64 {
         // SAFETY: under the lock.
         for w in unsafe {
             drain(b, |w| {
-                let hit =
-                    left > 0 && !w.pi && w.addr.load(SeqCst) == addr && w.bitset & bitset != 0;
+                let hit = left > 0 && matches(w);
                 left -= hit as u32;
                 hit
             })
@@ -524,6 +567,10 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
             },
             None => 0,
         };
+        let peer = th.filter(|_| super::fork::native::enabled());
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
         armed.store(true, SeqCst);
         let r = if th.is_some_and(|t| t.sig.attn.load(SeqCst) != 0) {
             -libc::EINTR
@@ -540,6 +587,11 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
             }
         };
         armed.store(false, SeqCst);
+        // A fork carrier interrupts the kernel wait without consuming a
+        // futex wake. Disarm before pausing, then reuse the same deadline.
+        if let Some(th) = peer {
+            th.fork_wait.finish_wait(th);
+        }
         match -r {
             _ if r >= 0 => return 0,
             libc::ETIMEDOUT => {}

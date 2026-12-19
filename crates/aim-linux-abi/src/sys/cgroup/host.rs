@@ -17,6 +17,17 @@ pub(crate) struct Policy {
     pub io: i32,
 }
 
+impl Policy {
+    pub(super) fn of(th: &super::super::thread::Thread) -> Self {
+        Policy {
+            min: th.sched.cgroup_min.load(SeqCst),
+            max: th.sched.cgroup_max.load(SeqCst),
+            fair_max: th.sched.cgroup_fair_max.load(SeqCst),
+            io: th.sched.cgroup_io.load(SeqCst),
+        }
+    }
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -29,7 +40,7 @@ impl Default for Policy {
 }
 
 fn value(dir: &Path, name: &str) -> Result<String, Errno> {
-    std::fs::read_to_string(dir.join(name)).map_err(io_error)
+    aim_storage::kernfs::read_to_string(dir.join(name)).map_err(io_error)
 }
 
 fn number(dir: &Path, name: &str) -> Result<f64, Errno> {
@@ -90,9 +101,16 @@ fn constrain(p: &mut Policy, c: Controller, dir: &Path, root: &Path) -> Result<(
     Ok(())
 }
 
+// Only these controllers feed constrain(). Cpuset tracks placement and
+// the unified hierarchy has no enabled controllers.
+pub(super) fn affects_policy(controller: Option<Controller>) -> bool {
+    matches!(controller, Some(Controller::Cpu | Controller::Blkio))
+}
+
 pub(super) fn policies(root: &Path, m: &Membership, pid: i32) -> Result<Vec<(i32, Policy)>, Errno> {
     let hierarchies: Vec<_> = vfs::cgroup_v1_hierarchies()
         .into_iter()
+        .filter(|(c, _)| affects_policy(Some(*c)))
         .map(|(c, r)| {
             let state = if r == root {
                 m.clone()
@@ -104,14 +122,15 @@ pub(super) fn policies(root: &Path, m: &Membership, pid: i32) -> Result<Vec<(i32
         .collect::<Result<_, Errno>>()?;
     // A policy follows from the thread's group in each hierarchy alone, so
     // the threads of one group (most of a process's) read its values once.
-    let mut known: std::collections::HashMap<Vec<String>, Policy> = Default::default();
+    let mut known: std::collections::HashMap<Vec<&str>, Policy> = Default::default();
     tids(pid)
         .into_iter()
         .filter(|tid| super::super::thread::owner(*tid) == pid)
         .map(|tid| {
-            let groups: Vec<String> = hierarchies
+            // The owner check above covers every hierarchy in this snapshot.
+            let groups: Vec<&str> = hierarchies
                 .iter()
-                .map(|(_, _, state)| group_of(state, tid))
+                .map(|(_, _, state)| group_for_owner(state, tid, pid))
                 .collect();
             if let Some(p) = known.get(&groups) {
                 return Ok((tid, *p));
@@ -165,24 +184,26 @@ unsafe extern "C" {
 /// policy changes. Process backgrounding takes effect immediately, including
 /// CPU-bound threads which have not entered the syscall layer again.
 pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Errno> {
-    let before = super::super::thread::with_table(|threads| {
-        threads
-            .values()
-            .map(|th| {
-                (
-                    th.tid,
-                    Policy {
-                        min: th.sched.cgroup_min.load(SeqCst),
-                        max: th.sched.cgroup_max.load(SeqCst),
-                        fair_max: th.sched.cgroup_fair_max.load(SeqCst),
-                        io: th.sched.cgroup_io.load(SeqCst),
-                    },
-                )
-            })
-            .collect()
-    });
-    let all_bg = super::super::thread::with_table(|threads| {
-        !threads.is_empty()
+    let mut before = Vec::new();
+    install(policies, Some(&mut before))?;
+    Ok(before)
+}
+
+/// A birth or refresh has no later commit step that could need rollback.
+pub(super) fn refresh(policies: &[(i32, Policy)]) -> Result<(), Errno> {
+    install(policies, None)
+}
+
+fn install(
+    policies: &[(i32, Policy)],
+    rollback: Option<&mut Vec<(i32, Policy)>>,
+) -> Result<(), Errno> {
+    // Concurrent births must see each other's policy when deciding the task cap.
+    super::super::thread::with_table_mut(|threads| {
+        if let Some(before) = rollback {
+            before.extend(threads.values().map(|th| (th.tid, Policy::of(th))));
+        }
+        let all_bg = !threads.is_empty()
             && threads.values().all(|th| {
                 let (max, fair_max) = policies.iter().find(|(tid, _)| *tid == th.tid).map_or_else(
                     || {
@@ -199,8 +220,24 @@ pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Er
                     max.min(fair_max)
                 };
                 cap == BACKGROUND
-            })
-    });
+            });
+        suppress(all_bg)?;
+        for (tid, p) in policies {
+            if let Some(th) = threads.get(tid) {
+                th.sched.cgroup_min.store(p.min, SeqCst);
+                th.sched.cgroup_max.store(p.max, SeqCst);
+                th.sched.cgroup_fair_max.store(p.fair_max, SeqCst);
+                th.sched.cgroup_io.store(p.io, SeqCst);
+            }
+        }
+        for th in threads.values() {
+            th.sched.host_stale.store(true, SeqCst);
+        }
+        Ok(())
+    })
+}
+
+fn suppress(all_bg: bool) -> Result<(), Errno> {
     let mut policy = Suppression {
         active: i32::from(all_bg),
         lowpri_cpu: i32::from(all_bg),
@@ -223,19 +260,7 @@ pub(crate) fn apply(policies: &[(i32, Policy)]) -> Result<Vec<(i32, Policy)>, Er
             _ => EIO,
         });
     }
-    super::super::process::task_priority_changed();
-    super::super::thread::with_table(|threads| {
-        for (tid, p) in policies {
-            if let Some(th) = threads.get(tid) {
-                th.sched.cgroup_min.store(p.min, SeqCst);
-                th.sched.cgroup_max.store(p.max, SeqCst);
-                th.sched.cgroup_fair_max.store(p.fair_max, SeqCst);
-                th.sched.cgroup_io.store(p.io, SeqCst);
-                th.sched.host_stale.store(true, SeqCst);
-            }
-        }
-    });
-    Ok(before)
+    Ok(())
 }
 
 pub(super) fn update(
@@ -280,7 +305,7 @@ pub(super) fn update(
             Err(error) => {
                 for (pid, policy) in done {
                     if pid == me() {
-                        apply(&policy)?;
+                        refresh(&policy)?;
                     } else {
                         super::super::ptrace::remote_cgroup_policy(pid, &policy)?;
                     }
@@ -323,8 +348,8 @@ mod tests {
         let child = dir.join("child");
         cgroup_v1::populate(Controller::Cpu, &dir, Some(&root)).unwrap();
         cgroup_v1::populate(Controller::Cpu, &child, Some(&dir)).unwrap();
-        std::fs::write(dir.join("cpu.uclamp.max"), "20.00\n").unwrap();
-        std::fs::write(child.join("cpu.uclamp.min"), "80.00\n").unwrap();
+        aim_storage::kernfs::write(dir.join("cpu.uclamp.max"), "20.00\n").unwrap();
+        aim_storage::kernfs::write(child.join("cpu.uclamp.min"), "80.00\n").unwrap();
         let mut p = Policy {
             min: INTERACTIVE,
             ..Policy::default()
@@ -347,14 +372,14 @@ mod tests {
         std::fs::create_dir_all(&io).unwrap();
         cgroup_v1::populate(Controller::Cpuset, &cpus, None).unwrap();
         cgroup_v1::populate(Controller::Cpuset, &child, Some(&cpus)).unwrap();
-        std::fs::write(cpus.join("cpus"), "0-3\n").unwrap();
-        std::fs::write(child.join("cpus"), "0-1\n").unwrap();
+        aim_storage::kernfs::write(cpus.join("cpus"), "0-3\n").unwrap();
+        aim_storage::kernfs::write(child.join("cpus"), "0-1\n").unwrap();
         let mut p = Policy::default();
         constrain(&mut p, Controller::Cpuset, &child, &cpus).unwrap();
         assert_eq!(p, Policy::default());
         cgroup_v1::populate(Controller::Blkio, &io, None).unwrap();
         for (value, want) in [("promote-to-rt", 1), ("restrict-to-be", 4), ("idle", 3)] {
-            std::fs::write(io.join("blkio.prio.class"), value).unwrap();
+            aim_storage::kernfs::write(io.join("blkio.prio.class"), value).unwrap();
             constrain(&mut p, Controller::Blkio, &io, &io).unwrap();
             assert_eq!(p.io, want);
         }
@@ -401,7 +426,11 @@ mod tests {
         }
         let foreground = cpu.join("foreground");
         let mask = cpuset.join("foreground/cpus");
-        std::fs::copy(cpuset.join("cpus"), &mask).unwrap();
+        aim_storage::kernfs::write(
+            &mask,
+            aim_storage::kernfs::read(cpuset.join("cpus")).unwrap(),
+        )
+        .unwrap();
         let policy = || {
             let mut p = Policy {
                 min: INTERACTIVE,
@@ -431,10 +460,10 @@ mod tests {
         // Device CPU masks and utilization caps can change without changing
         // these profiles. They cannot demote normal or urgent audio threads,
         // nor request task suppression (max/fair_max == BACKGROUND).
-        std::fs::write(cpuset.join("cpus"), "0-3\n").unwrap();
-        std::fs::write(&mask, "0-1\n").unwrap();
+        aim_storage::kernfs::write(cpuset.join("cpus"), "0-3\n").unwrap();
+        aim_storage::kernfs::write(&mask, "0-1\n").unwrap();
         for max in ["max", "50", "25", "0"] {
-            std::fs::write(foreground.join("cpu.uclamp.max"), max).unwrap();
+            aim_storage::kernfs::write(foreground.join("cpu.uclamp.max"), max).unwrap();
             let p = policy();
             assert!(p.max >= DEFAULT && p.fair_max >= DEFAULT, "{max}: {p:?}");
             assert_eq!(p.io, 0, "{max}");

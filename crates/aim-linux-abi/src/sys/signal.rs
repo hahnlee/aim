@@ -56,7 +56,7 @@ const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
 
 /// The host signal that pokes a guest thread.
-const CARRIER: i32 = libc::SIGEMT;
+pub(super) const CARRIER: i32 = libc::SIGEMT;
 /// Host signals the kernel raises on the thread whose syscall caused them.
 const THREAD_DIRECTED: u64 = bit(13) | bit(25); // SIGPIPE, SIGXFSZ
 /// Queued signals per queue; beyond it sigqueue fails with EAGAIN.
@@ -128,13 +128,7 @@ fn ignored(sig: i32, act: &KSigaction) -> bool {
 /// (`wait::status_of`). Only a process of a pid namespace has a record
 /// (`procrec`); without one its parent sees the exit.
 pub fn die(sig: i32) -> ! {
-    // Another thread is ending the group (Linux checks SIGNAL_GROUP_EXIT).
-    if !thread::begin_group_exit() {
-        loop {
-            // SAFETY: waiting for the process to end.
-            unsafe { libc::pause() };
-        }
-    }
+    thread::begin_group_exit();
     crate::diag::report_death(sig);
     super::ptrace::process_ending(sig);
     super::fork::spawn::wait_handovers();
@@ -330,13 +324,18 @@ fn wake_locked(th: &Thread, interrupt_host: bool) {
     }
     th.sig.attn.store(1, SeqCst);
     th.park.unpark();
+    wake_io(th);
+    if interrupt_host && !thread::is_current(th) {
+        th.raise_host_locked(CARRIER);
+    }
+}
+
+/// Interrupt the registered I/O wait without queuing a guest signal.
+pub(super) fn wake_io(th: &Thread) {
     if let Some(w) = lock(&th.sig.waker).as_ref() {
         // SAFETY: registered by `interruptible`, which clears it (under this
         // lock) before the closure ends.
         unsafe { (*w.0)() };
-    }
-    if interrupt_host && !thread::is_current(th) {
-        th.raise_host_locked(CARRIER);
     }
 }
 
@@ -658,6 +657,12 @@ fn unkillable_drops(pid: i32, sig: i32) -> bool {
 fn route_external() {
     loop {
         EXTERNAL_ROUTER.park(0, None);
+        if STOP_ROUTER.load(SeqCst) {
+            return;
+        }
+        if AGENT_REQUEST.swap(false, SeqCst) {
+            super::ptrace::answer_request();
+        }
         drain_external();
         let fatal = GROUP_FATAL.load(SeqCst);
         if fatal != 0 {
@@ -702,6 +707,9 @@ fn drain_external() {
 fn take(th: &Thread) -> Option<Taken> {
     th.sig.attn.store(0, SeqCst);
     if !th.accepts_signals() {
+        if thread::exiting_peer() {
+            th.sig.attn.store(1, SeqCst);
+        }
         return None;
     }
     drain_external();
@@ -989,11 +997,18 @@ extern "C" fn linux_abi_deliver(ctx: *mut GuestContext) {
             return;
         };
         if !th.accepts_signals() {
+            if thread::exiting_peer() {
+                thread::await_group_exit();
+            }
             th.sig.attn.store(0, SeqCst);
             return;
         }
+        th.fork_wait.checkpoint(th);
         super::ptrace::trap_stop(th.tid, &Cpu::from_ctx(ctx));
         let taken = lock(&th.sig.stash).take().or_else(|| take(th));
+        if thread::exiting_peer() {
+            thread::await_group_exit();
+        }
         let restart = th.sig.restart_nr.swap(0, Relaxed);
         let Some(t) = taken else {
             if let Some(m) = lock(&th.sig.saved_mask).take() {
@@ -1046,7 +1061,8 @@ fn deliver_to_mc(th: &Thread, m: &mut DarwinMcontext) {
 /// # Safety
 /// `ctx` is this thread's live context and `m` its interrupted state.
 unsafe fn act_now(ctx: *mut GuestContext, m: &mut DarwinMcontext) {
-    if !unsafe { thread_of(&*ctx) }.is_some_and(Thread::accepts_signals) {
+    let exiting = thread::exiting_peer();
+    if !exiting && !unsafe { thread_of(&*ctx) }.is_some_and(Thread::accepts_signals) {
         return;
     }
     let pc = m.pc;
@@ -1065,8 +1081,21 @@ unsafe fn act_now(ctx: *mut GuestContext, m: &mut DarwinMcontext) {
         // SAFETY: caller contract.
         context::Region::Other if unsafe { (*ctx).in_host } != 0 => {}
         context::Region::Other => {
+            // Never strand a host lock. Only stop interrupted guest code
+            // here. A host syscall stops at its trampoline exit instead.
+            if exiting {
+                if super::arena::contains(pc, 4) {
+                    thread::await_group_exit();
+                }
+                return;
+            }
             // SAFETY: caller contract.
             if let Some(th) = thread_of(unsafe { &*ctx }) {
+                // A guest loop may never cross the syscall trampoline.
+                // No host activation or runtime lock is live at this PC.
+                if super::arena::contains(pc, 4) {
+                    th.fork_wait.checkpoint(th);
+                }
                 deliver_to_mc(th, m);
             }
         }
@@ -1210,6 +1239,11 @@ impl Drop for HostErrno {
 extern "C" fn host_handler(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
     // A signal can arrive between a host syscall and its errno read.
     let _errno = HostErrno::save();
+    if sig == libc::SIGINFO {
+        AGENT_REQUEST.store(true, SeqCst);
+        EXTERNAL_ROUTER.unpark();
+        return;
+    }
     // SAFETY: SA_SIGINFO handler arguments from the kernel.
     unsafe {
         if sig == libc::SIGTRAP && crate::patch::handle_brk(uc as *mut libc::ucontext_t) {
@@ -1336,12 +1370,36 @@ fn guest_fault(
         );
     }
     let th = thread_of(ctx)?;
-    if !th.accepts_signals() {
+    if th.retiring() {
         return Some(sig);
     }
-    let act = action(sig);
+    let act = if thread::group_exiting() {
+        // Teardown must not wait for an interrupted disposition writer.
+        let Ok(actions) = ACTIONS.try_lock() else {
+            return Some(sig);
+        };
+        actions[sig as usize - 1]
+    } else {
+        action(sig)
+    };
     let mask = th.sig.mask();
     if act.handler == SIG_DFL || act.handler == SIG_IGN || mask & bit(sig) != 0 {
+        return Some(sig);
+    }
+    // A synchronous exception can beat the exit carrier to a running
+    // guest. Stop at this boundary without entering its installed handler.
+    if thread::group_exiting() {
+        if thread::exiting_peer() && super::arena::contains(m.pc, 4) {
+            crate::diag!(
+                "[linux-abi] group exit interrupted guest fault pid={} tid={} sig={sig} pc={:#x} addr={:#x} handler={:#x}",
+                libc_getpid(),
+                th.tid,
+                m.pc,
+                f.fault_address,
+                act.handler
+            );
+            thread::await_group_exit();
+        }
         return Some(sig);
     }
     crate::diag::note_fault(crate::diag::Fault {
@@ -1399,6 +1457,44 @@ fn forward(hsig: i32, extra: i32) {
     );
 }
 
+// Dispatch sources do not survive fork. Route SIGINFO to the same
+// listener from the signal router, outside the signal handler.
+pub(crate) fn watch_agent() {
+    forward(libc::SIGINFO, 0);
+}
+
+static AGENT_REQUEST: AtomicBool = AtomicBool::new(false);
+static STOP_ROUTER: AtomicBool = AtomicBool::new(false);
+static ROUTER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn start_router() {
+    let handle = std::thread::Builder::new()
+        .name("linux-abi-signals".into())
+        .spawn(route_external)
+        .expect("the external signal router thread");
+    {
+        *ROUTER.lock().unwrap() = Some(handle);
+    }
+}
+
+pub(super) fn stop_router() {
+    STOP_ROUTER.store(true, SeqCst);
+    EXTERNAL_ROUTER.unpark();
+    ROUTER.lock().unwrap().take().unwrap().join().unwrap();
+}
+
+pub(super) fn restart_router(child: bool) {
+    if child {
+        *process() = Pending::new();
+        EXTERNAL.store(0, SeqCst);
+        GROUP_FATAL.store(0, SeqCst);
+        AGENT_REQUEST.store(false, SeqCst);
+    }
+    STOP_ROUTER.store(false, SeqCst);
+    start_router();
+    EXTERNAL_ROUTER.unpark();
+}
+
 /// Install the host handlers: faults, the carrier, and a forwarder for
 /// every signal whose Linux default is not "ignore" (a forwarded signal the
 /// guest blocks must stay pending instead of taking the host default), and
@@ -1410,10 +1506,7 @@ fn forward(hsig: i32, extra: i32) {
 pub fn install_host_handlers() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        std::thread::Builder::new()
-            .name("linux-abi-signals".into())
-            .spawn(route_external)
-            .expect("the external signal router thread");
+        start_router();
         forward(CARRIER, 0);
         for sig in 1..32 {
             let h = to_host(sig);
@@ -1542,6 +1635,12 @@ pub fn rt_sigpending(a: [u64; 6]) -> i64 {
     0
 }
 
+// A handler entered from a temporarily masked wait runs with the wait
+// mask, but sigreturn restores the mask from before the syscall.
+pub(super) fn save_wait_mask(old: u64) {
+    lock(&current().sig.saved_mask).get_or_insert(old);
+}
+
 pub fn rt_sigsuspend(a: [u64; 6]) -> i64 {
     if a[1] != 8 {
         return -(EINVAL as i64);
@@ -1549,11 +1648,11 @@ pub fn rt_sigsuspend(a: [u64; 6]) -> i64 {
     let th = current();
     // SAFETY: guest sigset.
     let new = user_read!(a[0], u64) & !UNBLOCKABLE;
-    lock(&th.sig.saved_mask).get_or_insert(th.sig.mask());
+    save_wait_mask(th.sig.mask());
     th.sig.mask.store(new, SeqCst);
     th.sig.attn.store(1, SeqCst);
     while !interrupted(th) {
-        th.park.park(th.tid, None);
+        th.park_for_fork(None);
     }
     -(EINTR as i64)
 }
@@ -1608,17 +1707,11 @@ pub(super) fn wake_readers() {
 /// unless `nonblock`. The wait does not make the mask routable here, as
 /// another process may change it meanwhile: any signal sent to the process
 /// wakes it to read the mask again (`signalfd_dequeue`).
-pub(super) fn read_signal(
-    mask: impl Fn() -> Result<u64, crate::errno::Errno>,
-    nonblock: bool,
-) -> Result<Siginfo, i64> {
+pub(super) fn read_signal(mask: impl Fn() -> u64, nonblock: bool) -> Result<Siginfo, i64> {
     let th = current();
     th.sig.reading.store(true, SeqCst);
     let result = loop {
-        let set = match mask() {
-            Ok(set) => set,
-            Err(error) => break Err(-(error as i64)),
-        };
+        let set = mask();
         if let Some(info) = dequeue(th, set) {
             break Ok(info);
         }
@@ -1667,7 +1760,7 @@ pub fn rt_sigtimedwait(a: [u64; 6]) -> i64 {
         if interrupted(th) {
             break -(EINTR as i64);
         }
-        th.park.park(th.tid, deadline);
+        th.park_for_fork(deadline);
     };
     th.sig.waitset.store(0, SeqCst);
     r
@@ -2273,9 +2366,10 @@ mod exit_tests {
     #[test]
     fn retired_guest_state_never_receives_a_handler() {
         const TEST: &str = "sys::signal::exit_tests::retired_guest_state_never_receives_a_handler";
-        let mode = std::env::args().find(|a| a == "__thread_exit" || a == "__group_exit");
+        let modes = ["__thread_exit", "__group_exit", "__group_fault"];
+        let mode = std::env::args().find(|a| modes.contains(&a.as_str()));
         let Some(mode) = mode else {
-            for mode in ["__thread_exit", "__group_exit"] {
+            for mode in modes {
                 let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", TEST, "--skip", mode, "--nocapture"])
                     .spawn()
@@ -2308,7 +2402,44 @@ mod exit_tests {
         if mode == "__thread_exit" {
             th.begin_exit();
         } else {
+            // This subprocess owns both contexts. A peer in a host call
+            // must finish that call but must never resume its guest.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let peer = context::init_thread();
+                tx.send(0).unwrap();
+                wait.recv().unwrap();
+                let peer_thread = thread::current().unwrap();
+                assert!(thread::exiting_peer());
+                assert_eq!(peer_thread.sig.attn.load(SeqCst), 1);
+                assert!(take(peer_thread).is_none());
+                if mode == "__group_fault" {
+                    // SAFETY: the peer owns this context and synthetic fault.
+                    unsafe {
+                        let mut mc: DarwinMcontext = std::mem::zeroed();
+                        mc.pc = super::super::arena::LO;
+                        mc.esr = 0x9200_0006;
+                        peer_thread.sig.mask.store(bit(11), SeqCst);
+                        assert_eq!(guest_fault(&*peer, libc::SIGSEGV, 1, 0, &mut mc), Some(11));
+                        peer_thread.sig.mask.store(0, SeqCst);
+                        tx.send(peer_thread.sig.attn.load(SeqCst)).unwrap();
+                        let _ = guest_fault(&*peer, libc::SIGSEGV, 1, 0, &mut mc);
+                    }
+                } else {
+                    tx.send(peer_thread.sig.attn.load(SeqCst)).unwrap();
+                    linux_abi_deliver(peer);
+                }
+                tx.send(2).unwrap();
+            });
+            assert_eq!(rx.recv().unwrap(), 0);
             thread::begin_group_exit();
+            resume.send(()).unwrap();
+            assert_eq!(rx.recv().unwrap(), 1);
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_millis(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
         }
         // The guest stack is gone. Both syscall-exit and real host-carrier
         // delivery must leave it untouched, including the stashed handler.

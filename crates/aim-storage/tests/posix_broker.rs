@@ -490,16 +490,21 @@ fn fork_attach_in_namespace(child_namespace: &str) {
             guest_pid: 1,
         })
         .unwrap();
-    std::fs::remove_file(table.join(format!("{}.mount-namespace", actor.process.host_pid)))
-        .unwrap();
+    aim_storage::process_namespace::retire_mount_namespace(&table, actor.process).unwrap();
     assert_eq!(
         child.call("attach")[0] as i32,
         libc::EPERM,
         "no receipt cannot be guessed from ppid"
     );
-    let receipt = table.join(format!("{}.mount-namespace", actor.process.host_pid));
-    std::fs::write(
-        &receipt,
+    aim_storage::process_namespace::register_mount_namespace(
+        &table,
+        actor.process,
+        child_namespace,
+    )
+    .unwrap();
+    mount_fixture::overwrite(
+        &table,
+        actor.process.host_pid,
         format!(
             "AIMPROCNS1\t{}\t{}\t{}\tchild-new-mount\n",
             actor.process.host_pid,
@@ -514,8 +519,9 @@ fn fork_attach_in_namespace(child_namespace: &str) {
         "a new mount namespace still needs the child's exact birth"
     );
     for namespace in ["", "../foreign", "bad\0namespace", "bad\nnamespace"] {
-        std::fs::write(
-            &receipt,
+        mount_fixture::overwrite(
+            &table,
+            actor.process.host_pid,
             format!(
                 "AIMPROCNS1\t{}\t{}\t{}\t{namespace}\n",
                 actor.process.host_pid,
@@ -591,4 +597,12 @@ fn fork_attach_in_namespace(child_namespace: &str) {
     controller.guest_exited(actor).unwrap();
     controller.shutdown().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(test)]
+mod mount_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aim-storage/tests/support/mount_fixture.rs"
+    ));
 }

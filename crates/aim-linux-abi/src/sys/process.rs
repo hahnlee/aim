@@ -1,6 +1,6 @@
 //! Process identity and lifetime syscalls.
 
-use std::sync::RwLock;
+use parking_lot::RwLock;
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -19,14 +19,11 @@ static EXE: RwLock<Option<Exe>> = RwLock::new(None);
 
 /// Record the program being run, for `/proc/self/exe`.
 pub fn set_exe(guest: String, host: String) {
-    *EXE.write().unwrap_or_else(|e| e.into_inner()) = Some(Exe { guest, host });
+    *EXE.write() = Some(Exe { guest, host });
 }
 
 fn exe<R>(f: impl FnOnce(&Exe) -> R) -> Option<R> {
-    EXE.read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(f)
+    EXE.read().as_ref().map(f)
 }
 
 /// Fork: the program, for `/proc/self/exe`.
@@ -249,7 +246,7 @@ fn apply_host_qos(qos: libc::qos_class_t) -> Result<(), errno::Errno> {
 /// process's nice value moves (a job a shell starts in the background runs
 /// at nice 5); a Linux thread's priority is its own, so the importance is
 /// taken from the task's base priority as it is, and threads apply theirs
-/// again when it changes ([`task_priority_changed`]).
+/// again when it changes.
 pub fn apply_host_sched(nice: i32, policy: i32) -> Result<(), crate::errno::Errno> {
     let th = thread::current();
     let (floor, ceiling, io) = th.map_or((0, 33, 0), |th| {
@@ -279,12 +276,17 @@ pub fn apply_host_sched(nice: i32, policy: i32) -> Result<(), crate::errno::Errn
         || floor >= 25
         || io != 0;
     if !needs_policy && !HOST_POLICY.get() {
-        apply_host_qos(super::cgroup::clamp_qos(
+        match apply_host_qos(super::cgroup::clamp_qos(
             host_qos(nice, policy) as i32,
             floor,
             ceiling,
-        ))?;
-        return apply_host_io(io);
+        )) {
+            Ok(()) => return apply_host_io(io),
+            // A fork child can inherit a thread already opted out of QoS.
+            // Apply the same bounds through explicit pthread policy below.
+            Err(errno::EPERM) => {}
+            Err(error) => return Err(error),
+        }
     }
     let (policy, priority) = match policy {
         SCHED_FIFO => (libc::SCHED_FIFO, 47),
@@ -331,16 +333,6 @@ pub fn apply_host_sched(nice: i32, policy: i32) -> Result<(), crate::errno::Errn
         )
     })?;
     apply_host_io(io)
-}
-
-/// Task suppression changed the base priority: every guest thread applies
-/// its own scheduling again at its next syscall.
-pub fn task_priority_changed() {
-    thread::with_table(|t| {
-        for th in t.values() {
-            th.sched.host_stale.store(true, SeqCst);
-        }
-    });
 }
 
 /// Apply the calling thread's scheduling, changed by another thread, to

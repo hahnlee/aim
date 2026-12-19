@@ -13,9 +13,8 @@
 //! for its table ([`watch_init`]). A shell joins a boot's namespace with
 //! `--by-pid`.
 //!
-//! An entry names a member only if its process started before the entry
-//! was written: a pid the Mac reused after a member died without removing
-//! its entry names a stranger. The caller's children (all forked by the
+//! Shared entries must match the exact Darwin start time. Bootstrap links
+//! must postdate process creation. The caller's children (all forked by the
 //! guest) are members, zombies included, as they are until reaped.
 
 use std::io::{self, Read, Write};
@@ -179,7 +178,10 @@ pub fn watch(init: ProcessIdentity) -> io::Result<()> {
 /// members along when it dies, even by SIGKILL.
 pub fn watch_init(dir: &Path, init: ProcessIdentity) -> io::Result<()> {
     detach()?;
-    watch_existing_table(dir, init, report_ready)
+    watch_existing_table(dir, init, || {
+        super::event::relay_clock(dir)?;
+        report_ready()
+    })
 }
 
 /// Leave the starting process: the watcher belongs to launchd, outside
@@ -207,9 +209,8 @@ fn report_ready() -> io::Result<()> {
     ready.write_all(&[1])
 }
 
-/// A kqueue with `init`'s exit registered, once `init` is known to run.
-/// NOTE_EXIT survives exec and PID reuse.
-fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
+/// Register before signalling readiness, while the PID still names init.
+fn init_queue(init: ProcessIdentity, events: u32) -> io::Result<OwnedFd> {
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         return Err(io::Error::last_os_error());
@@ -219,7 +220,7 @@ fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
     event.ident = init.host_pid as usize;
     event.filter = libc::EVFILT_PROC;
     event.flags = libc::EV_ADD | libc::EV_ONESHOT;
-    event.fflags = libc::NOTE_EXIT;
+    event.fflags = events;
     if unsafe {
         libc::kevent(
             kq.as_raw_fd(),
@@ -239,7 +240,7 @@ fn exit_queue(init: ProcessIdentity) -> io::Result<OwnedFd> {
     Ok(kq)
 }
 
-fn wait_exit(kq: &OwnedFd) -> io::Result<()> {
+fn wait_init_event(kq: &OwnedFd) -> io::Result<()> {
     let mut event: libc::kevent = unsafe { std::mem::zeroed() };
     loop {
         match unsafe {
@@ -292,7 +293,9 @@ fn watch_existing_table(
     init: ProcessIdentity,
     ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    let kq = exit_queue(init)?;
+    // Native guest-init re-execs itself on reboot. The replacement keeps
+    // its PID and waits for this watcher before sweeping the old table.
+    let kq = init_queue(init, libc::NOTE_EXIT | libc::NOTE_EXEC)?;
     // Retain the directory: teardown walks this one, wherever it is by then.
     let directory = std::fs::File::open(dir)?;
     let _holder = hold_watcher_lock(
@@ -304,7 +307,7 @@ fn watch_existing_table(
             .open(dir.join(WATCHER)),
     )?;
     ready()?;
-    let result = wait_exit(&kq);
+    let result = wait_init_event(&kq);
     kill_members(&directory, init.host_pid)?;
     result
 }
@@ -316,7 +319,8 @@ fn watch_table<T>(
 ) -> io::Result<()> {
     // Register before creating the table: even death during startup leaves
     // either no table or a watcher.
-    let kq = exit_queue(init)?;
+    // A Linux init can exec a new program within the same namespace.
+    let kq = init_queue(init, libc::NOTE_EXIT)?;
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new().mode(0o700).create(dir)?;
     // Retain the directory so its inode cannot be recycled under this watcher.
@@ -330,7 +334,7 @@ fn watch_table<T>(
     )
     .and_then(|_holder| {
         let _owner = ready()?;
-        wait_exit(&kq)
+        wait_init_event(&kq)
     });
     kill_members(&directory, init.host_pid)?;
     // Normal exit may already have removed it.
@@ -468,9 +472,10 @@ fn wait_exits(pids: &[i32]) -> bool {
 
 /// Whether the table's entry for `pid` names the running process `info`.
 fn entry_names(dir: &std::path::Path, pid: i32, info: &libc::proc_bsdinfo) -> bool {
-    std::fs::symlink_metadata(dir.join(pid.to_string()))
-        .and_then(|m| m.modified())
-        .is_ok_and(|written| written_after_start(written, info))
+    aim_storage::process_identity::lookup(dir, pid).is_ok_and(|v| v.is_some())
+        || std::fs::symlink_metadata(dir.join(pid.to_string()))
+            .and_then(|m| m.modified())
+            .is_ok_and(|written| written_after_start(written, info))
 }
 
 /// Whether an entry `written` then names the running process `info`.
@@ -486,14 +491,8 @@ fn written_after_start(written: SystemTime, info: &libc::proc_bsdinfo) -> bool {
 fn members_info() -> Option<Vec<(i32, libc::proc_bsdinfo)>> {
     let dir = super::cred::by_pid_dir()?;
     let me = me();
-    let mut v: Vec<(i32, libc::proc_bsdinfo)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-        .filter(|&p: &i32| p > 0 && p != me)
-        .filter_map(|p| Some((p, bsd_info(p)?)))
-        .filter(|(p, info)| entry_names(dir, *p, info))
-        .collect();
+    let mut v = table_members_info(&std::fs::File::open(dir).ok()?).ok()?;
+    v.retain(|(p, _)| *p != me);
     v.extend(bsd_info(me).map(|i| (me, i)));
     v.sort_unstable_by_key(|m| m.0);
     Some(v)
@@ -534,6 +533,17 @@ fn table_members_info(directory: &std::fs::File) -> io::Result<Vec<(i32, libc::p
             members.push((pid, info));
         }
     }
+    for actor in aim_storage::process_identity::entries(directory)? {
+        let pid = actor.host_pid;
+        if let Some(info) = bsd_info(pid)
+            && actor.start_seconds == info.pbi_start_tvsec
+            && actor.start_microseconds == info.pbi_start_tvusec
+        {
+            members.push((pid, info));
+        }
+    }
+    members.sort_unstable_by_key(|m| m.0);
+    members.dedup_by_key(|m| m.0);
     Ok(members)
 }
 
@@ -734,19 +744,9 @@ pub(super) fn tty_group_members(
 ) -> Result<Vec<aim_storage::process_namespace::ProcessIdentity>, crate::errno::Errno> {
     let table = super::cred::by_pid_dir().ok_or(crate::errno::ESRCH)?;
     let mut members = Vec::new();
-    for entry in std::fs::read_dir(table)
+    for pid in aim_storage::process_identity::pids(table)
         .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?
     {
-        let entry = entry.map_err(|error| {
-            crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-        })?;
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<i32>().ok())
-        else {
-            continue;
-        };
         if pid <= 1 {
             continue;
         }
@@ -900,7 +900,8 @@ mod registration_tests {
         });
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(!retired.load(std::sync::atomic::Ordering::SeqCst));
-        std::fs::write(table.join(member.0.id().to_string()), "member").unwrap();
+        aim_storage::process_identity::publish(&table, member.0.id() as i32, "uid\t1000\n")
+            .unwrap();
         init.0.kill().unwrap();
         init.0.wait().unwrap();
         watcher.join().unwrap().unwrap();

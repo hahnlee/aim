@@ -48,6 +48,30 @@ fn resolve_w_bytes(dirfd: u64, p: &[u8], follow: bool) -> Result<Resolved, i64> 
     Ok(r)
 }
 
+/// The creation walk already followed parent symlinks. Reuse that path
+/// only when the guest parent maps to the actual host parent. Mount roots
+/// and translated fscrypt names can require a separate walk.
+fn mkdir_parent(r: &Resolved) -> Option<(std::ffi::CString, libc::stat)> {
+    if !attrs::recording() {
+        return None;
+    }
+    let (name, _) = r.guest.rsplit_once('/')?;
+    let name = if name.is_empty() { "/" } else { name };
+    let (mapped, _) = vfs::lookup(name);
+    let child = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
+    if child.parent()? != mapped {
+        return None;
+    }
+    let path = std::ffi::CString::new(mapped.as_os_str().as_bytes()).ok()?;
+    let host = Host::Path(&path);
+    let mut stat = attrs::host_stat(host).ok()?;
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return None;
+    }
+    attrs::apply(host, || name.to_owned(), &mut stat);
+    Some((path, stat))
+}
+
 pub fn mkdirat(a: [u64; 6]) -> i64 {
     match resolve_new(a[0], a[1]) {
         Ok(r) => {
@@ -68,27 +92,25 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
             let want = a[2] as u32 & 0o7777;
             let mode = host_mode(want, libc::S_IFDIR);
             // SAFETY: host path.
-            let res = errno::check(unsafe { libc::mkdir(r.host.as_ptr(), mode) } as i64);
+            let res = errno::check(super::inotify::direct::create(&r.host, true, || unsafe {
+                libc::mkdir(r.host.as_ptr(), mode)
+            }) as i64);
             if res == 0 {
                 let host = Host::Path(&r.host);
                 // The host's group and other bits (its umask applied), the
                 // owner bits and S_ISVTX the guest asked for.
-                let guest_mode = if attrs::recording() {
-                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                    // SAFETY: host path, local buffer.
-                    if unsafe { libc::lstat(r.host.as_ptr(), &mut st) } < 0 {
-                        return -(errno::last() as i64);
-                    }
-                    let made = st.st_mode as u32 & 0o7777;
-                    Some(
-                        (made & (0o077 | libc::S_ISGID as u32))
-                            | (want & 0o700)
-                            | (want & libc::S_ISVTX as u32),
-                    )
-                } else {
-                    None
-                };
-                if let Err(error) = attrs::created(host, || r.guest.clone(), guest_mode) {
+                let parent = mkdir_parent(&r);
+                if let Err(error) = attrs::created_with(
+                    host,
+                    || r.guest.clone(),
+                    parent.as_ref().map(|(path, stat)| (path.as_c_str(), stat)),
+                    |made| {
+                        Some(
+                            (made as u32 & (0o077 | libc::S_ISGID as u32))
+                                | (want & (0o700 | libc::S_ISVTX as u32)),
+                        )
+                    },
+                ) {
                     return -(error as i64);
                 }
                 let dir = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
@@ -119,9 +141,12 @@ pub fn mknodat(a: [u64; 6]) -> i64 {
     let res = mknod_host(&r, mode);
     if res == 0 {
         let host = Host::Path(&r.host);
-        if let Err(error) = super::fs::created_mode(host, mode)
-            .and_then(|mode| attrs::created(host, || r.guest.clone(), mode))
-        {
+        if let Err(error) = attrs::created_with(
+            host,
+            || r.guest.clone(),
+            None,
+            |made| Some(super::fs::created_mode(made, mode)),
+        ) {
             return -(error as i64);
         }
     }
@@ -380,13 +405,14 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                 Err(error) => return -(error as i64),
             };
             // SAFETY: resolved host path.
-            let result = unsafe {
-                if a[2] & AT_REMOVEDIR != 0 {
-                    libc::rmdir(r.host.as_ptr())
-                } else {
-                    libc::unlink(r.host.as_ptr())
-                }
-            };
+            let result =
+                super::inotify::direct::delete(&r.host, a[2] & AT_REMOVEDIR != 0, || unsafe {
+                    if a[2] & AT_REMOVEDIR != 0 {
+                        libc::rmdir(r.host.as_ptr())
+                    } else {
+                        libc::unlink(r.host.as_ptr())
+                    }
+                });
             if result == 0 {
                 return super::fscrypt::removed(root)
                     .map(|_| 0)
@@ -431,7 +457,9 @@ pub fn symlinkat(a: [u64; 6]) -> i64 {
                     .unwrap_or_else(|error| -(error as i64));
             }
             // SAFETY: host path.
-            let res = errno::check(unsafe { libc::symlink(t.as_ptr(), r.host.as_ptr()) } as i64);
+            let res = errno::check(super::inotify::direct::create(&r.host, false, || unsafe {
+                libc::symlink(t.as_ptr(), r.host.as_ptr())
+            }) as i64);
             if res == 0 {
                 if let Err(error) = attrs::created(Host::Path(&r.host), || r.guest.clone(), None) {
                     return -(error as i64);
@@ -447,7 +475,7 @@ pub fn symlinkat(a: [u64; 6]) -> i64 {
 /// number.
 fn protected_hardlinks() -> bool {
     let (host, _) = vfs::lookup("/proc/sys/fs/protected_hardlinks");
-    std::fs::read_to_string(host)
+    aim_storage::kernfs::read_to_string(host)
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         == Some(1)
@@ -561,7 +589,9 @@ pub fn linkat(a: [u64; 6]) -> i64 {
             if let Err(error) = super::fscrypt::link(Host::Path(&old.host), &new.host) {
                 return -(error as i64);
             }
-            errno::check(unsafe { libc::link(old.host.as_ptr(), new.host.as_ptr()) } as i64)
+            errno::check(super::inotify::direct::create(&new.host, false, || unsafe {
+                libc::link(old.host.as_ptr(), new.host.as_ptr())
+            }) as i64)
         }
         (None, None) => unreachable!(),
     }
@@ -649,7 +679,12 @@ pub fn renameat2(a: [u64; 6]) -> i64 {
         0
     };
     // SAFETY: host paths.
-    let r = unsafe { libc::renamex_np(old.host.as_ptr(), new.host.as_ptr(), hflags) };
+    let op = || unsafe { libc::renamex_np(old.host.as_ptr(), new.host.as_ptr(), hflags) };
+    let r = if hflags == libc::RENAME_SWAP {
+        op()
+    } else {
+        super::inotify::direct::rename(&old.host, &new.host, op)
+    };
     if r < 0 {
         let e = errno::last();
         return if e == libc::EXDEV {
@@ -730,18 +765,28 @@ pub(super) fn inode_mutation(
     follow: bool,
     change: impl FnOnce(&libc::stat) -> i64,
 ) -> i64 {
-    let initial = match metadata_stat(host, guest, follow) {
-        Ok(stat) => stat,
-        Err(error) => return error,
-    };
-    attrs::with_inode_lock(host, &initial, || {
-        let stat = metadata_stat(host, guest, follow).map_err(|error| (-error) as i32)?;
+    let apply = |stat: libc::stat| {
         let result = change(&stat);
         if result < 0 {
             Err((-result) as i32)
         } else {
             Ok(result)
         }
+    };
+    if let Host::Fd(fd) = host {
+        return attrs::with_fd_stat(fd, |mut stat| {
+            attrs::apply(host, || guest.to_owned(), &mut stat);
+            apply(stat)
+        })
+        .unwrap_or_else(|error| -(error as i64));
+    }
+    let initial = match metadata_identity(host, follow) {
+        Ok(stat) => stat,
+        Err(error) => return error,
+    };
+    attrs::with_inode_lock(host, &initial, || {
+        let stat = metadata_stat(host, guest, follow).map_err(|error| (-error) as i32)?;
+        apply(stat)
     })
     .unwrap_or_else(|error| -(error as i64))
 }
@@ -749,7 +794,7 @@ pub(super) fn inode_mutation(
 // the allocation identity again under the inode lock before using its name.
 fn character_mutation(
     fd: i32,
-    reference: &aim_binder_host::path_file::CharacterReference,
+    reference: &aim_binder_host::path_file::PathReference,
     change: impl FnOnce(Host, &libc::stat) -> i64,
 ) -> i64 {
     let failure = |error: std::io::Error| {
@@ -823,7 +868,7 @@ fn metadata_anchor(resolved: &Resolved, follow: bool, write: bool) -> Result<Met
     }
     Ok(writable)
 }
-fn metadata_stat(host: Host, guest: &str, follow: bool) -> Result<libc::stat, i64> {
+fn metadata_identity(host: Host, follow: bool) -> Result<libc::stat, i64> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let result = unsafe {
         match host {
@@ -840,6 +885,10 @@ fn metadata_stat(host: Host, guest: &str, follow: bool) -> Result<libc::stat, i6
     if result < 0 {
         return Err(-(errno::last() as i64));
     }
+    Ok(stat)
+}
+fn metadata_stat(host: Host, guest: &str, follow: bool) -> Result<libc::stat, i64> {
+    let mut stat = metadata_identity(host, follow)?;
     attrs::apply(host, || guest.to_owned(), &mut stat);
     Ok(stat)
 }
@@ -872,6 +921,37 @@ pub(super) fn writable_fd_metadata(fd: i32, stat: &libc::stat) -> Result<(), i64
         return Err(-(crate::errno::EROFS as i64));
     }
     Ok(())
+}
+fn change_control(
+    host: &std::path::Path,
+    update: impl FnOnce(&libc::stat) -> Result<Attr, i64>,
+) -> i64 {
+    let st = match super::control::stat(host) {
+        Ok(st) => st,
+        Err(e) => return -(e as i64),
+    };
+    let attr = match update(&st) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    aim_storage::kernfs::change(
+        host,
+        aim_storage::guest_inode::GuestInode {
+            uid: attr.uid,
+            gid: attr.gid,
+            mode: attr.mode,
+        },
+    )
+    .map(|_| 0)
+    .unwrap_or_else(|e| -(super::control::error(e) as i64))
+}
+fn chmod_control(host: &std::path::Path, mode: u32, id: &super::cred::Identity) -> i64 {
+    change_control(host, |st| {
+        Ok(Attr {
+            mode: Some(chmod_mode(st, mode & 0o7777, id)?),
+            ..Default::default()
+        })
+    })
 }
 fn chmod_mode(stat: &libc::stat, mode: u32, id: &super::cred::Identity) -> Result<u32, i64> {
     // `may_setattr`: an immutable or append-only inode keeps its mode and
@@ -999,6 +1079,9 @@ fn fchmodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Ok(value) => value,
         Err(error) => return error,
     };
+    if let Some(host) = super::control::resolved(&resolved) {
+        return chmod_control(host, a[2] as u32, id);
+    }
     if let Some(fd) = procfs::current_fd_link(&resolved.guest) {
         return match fd {
             Ok(fd) => chmod_fd(fd, a[2] as u32, id, true),
@@ -1043,8 +1126,9 @@ fn fchmodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         if changed < 0 {
             return -(errno::last() as i64);
         }
-        attrs::record_checked(
+        attrs::record_mutation(
             host,
+            stat,
             || resolved.guest.clone(),
             Attr {
                 mode: Some(mode),
@@ -1059,40 +1143,52 @@ pub fn fchmod(a: [u64; 6]) -> i64 {
     fchmod_as(a, &super::cred::current())
 }
 pub(super) fn fchmod_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
-    let pinned = match super::fdtab::pin_guest(a[0] as i32) {
-        Ok(fd) => fd,
-        Err(error) => return -(error as i64),
-    };
-    chmod_fd_private(
-        pinned.descriptor().as_raw_fd(),
-        a[1] as u32,
-        id,
-        false,
-        true,
-    )
+    chmod_fd(a[0] as i32, a[1] as u32, id, false)
 }
 fn chmod_fd(fd: i32, mode: u32, id: &super::cred::Identity, magic_link: bool) -> i64 {
-    chmod_fd_private(fd, mode, id, magic_link, false)
+    let pin = match super::fdtab::pin_guest(fd) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    chmod_fd_private(&pin, mode, id, magic_link)
 }
 fn chmod_fd_private(
-    fd: i32,
+    pin: &super::fdtab::Pinned,
     mode: u32,
     id: &super::cred::Identity,
     magic_link: bool,
-    pinned: bool,
 ) -> i64 {
-    if !pinned {
-        let pin = match super::fdtab::pin_guest(fd) {
-            Ok(pin) => pin,
-            Err(error) => return -(error as i64),
+    let fd = pin.descriptor().as_raw_fd();
+    if let Some(o) = memfd::native::get(fd) {
+        let _g = match memfd::lock_mode(fd) {
+            Ok(g) => g,
+            Err(e) => return e,
         };
-        return chmod_fd_private(pin.descriptor().as_raw_fd(), mode, id, magic_link, true);
+        let stat = o.stat();
+        let mode = match chmod_mode(&stat, mode & 0o7777, id) {
+            Ok(mode) => mode,
+            Err(e) => return e,
+        };
+        if memfd::chmod_sealed(fd, stat.st_mode as u32, mode) {
+            return -EPERM;
+        }
+        o.inode
+            .mode
+            .store(mode & 0o7777, std::sync::atomic::Ordering::SeqCst);
+        return 0;
     }
     if !magic_link && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
+    if let Some(host) = super::control::path(fd).transpose() {
+        let host = match host {
+            Ok(host) => host,
+            Err(e) => return -(e as i64),
+        };
+        return chmod_control(&host, mode, id);
+    }
     // `anon_inode_setattr`: a bpf object's inode takes no attributes.
-    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
+    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf(_))) {
         return -(crate::errno::EOPNOTSUPP as i64);
     }
     if let Some(reference) = super::fdtab::character_reference(fd) {
@@ -1143,11 +1239,6 @@ fn chmod_fd_private(
         .map(|_| 0)
         .unwrap_or_else(|error| -(error as i64));
     }
-    let anchor = match metadata_fd_copy(fd) {
-        Ok(fd) => fd,
-        Err(error) => return error,
-    };
-    let fd = anchor.as_raw_fd();
     let _seals = match memfd::lock_mode(fd) {
         Ok(lock) => lock,
         Err(error) => return error,
@@ -1172,8 +1263,9 @@ fn chmod_fd_private(
         if unsafe { libc::fchmod(fd, host_mode(mode, stat.st_mode)) } < 0 {
             return -(errno::last() as i64);
         }
-        attrs::record_checked(
+        attrs::record_mutation(
             Host::Fd(fd),
+            stat,
             || guest.clone(),
             Attr {
                 mode: Some(mode),
@@ -1218,6 +1310,9 @@ fn fchownat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Ok(value) => value,
         Err(error) => return error,
     };
+    if let Some(host) = super::control::resolved(&resolved) {
+        return change_control(host, |st| chown_change(st, uid, gid, id));
+    }
     if let Some(route) = vfs::fuse_route(&resolved.guest) {
         let mut change = owner(uid, gid);
         if route.default_permissions {
@@ -1267,7 +1362,7 @@ fn fchownat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         if let Err(error) = kill_file_capabilities(host, &stat) {
             return error;
         }
-        attrs::record_checked(host, || resolved.guest.clone(), change)
+        attrs::record_mutation(host, stat, || resolved.guest.clone(), change)
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64))
     })
@@ -1276,37 +1371,25 @@ pub fn fchown(a: [u64; 6]) -> i64 {
     fchown_as(a, &super::cred::current())
 }
 pub(super) fn fchown_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
-    let pinned = match super::fdtab::pin_guest(a[0] as i32) {
-        Ok(fd) => fd,
-        Err(error) => return -(error as i64),
-    };
-    let mut args = a;
-    args[0] = pinned.descriptor().as_raw_fd() as u64;
-    fchown_fd_private(args, id, false, true)
+    fchown_fd_as(a, id, false)
 }
 fn fchown_fd_as(a: [u64; 6], id: &super::cred::Identity, allow_path: bool) -> i64 {
-    fchown_fd_private(a, id, allow_path, false)
-}
-fn fchown_fd_private(
-    a: [u64; 6],
-    id: &super::cred::Identity,
-    allow_path: bool,
-    pinned: bool,
-) -> i64 {
-    let fd = a[0] as i32;
-    if !pinned {
-        let pin = match super::fdtab::pin_guest(fd) {
-            Ok(pin) => pin,
-            Err(error) => return -(error as i64),
-        };
-        let mut args = a;
-        args[0] = pin.descriptor().as_raw_fd() as u64;
-        return fchown_fd_private(args, id, allow_path, true);
-    }
+    let pin = match super::fdtab::pin_guest(a[0] as i32) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    let fd = pin.descriptor().as_raw_fd();
     if !allow_path && super::fs::is_path_fd(fd) {
         return -(crate::errno::EBADF as i64);
     }
-    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
+    if let Some(host) = super::control::path(fd).transpose() {
+        let host = match host {
+            Ok(host) => host,
+            Err(e) => return -(e as i64),
+        };
+        return change_control(&host, |st| chown_change(st, a[1], a[2], id));
+    }
+    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf(_))) {
         return -(crate::errno::EOPNOTSUPP as i64);
     }
     if let Some(reference) = super::fdtab::character_reference(fd) {
@@ -1374,14 +1457,8 @@ fn fchown_fd_private(
         Ok(false) => {}
     }
     let guest = fd_guest(fd).unwrap_or_default();
-    let original = fd;
-    let anchor = match metadata_fd_copy(fd) {
-        Ok(fd) => fd,
-        Err(error) => return error,
-    };
-    let fd = anchor.as_raw_fd();
     inode_mutation(Host::Fd(fd), &guest, true, |stat| {
-        if let Err(error) = writable_fd_metadata(original, &stat) {
+        if let Err(error) = writable_fd_metadata(fd, &stat) {
             return error;
         }
         let change = match chown_change(&stat, a[1], a[2], id) {
@@ -1394,7 +1471,7 @@ fn fchown_fd_private(
         if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
             return error;
         }
-        attrs::record_checked(Host::Fd(fd), || guest.clone(), change)
+        attrs::record_mutation(Host::Fd(fd), stat, || guest.clone(), change)
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64))
     })
@@ -1449,31 +1526,7 @@ fn truncate_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         }
         let result =
             errno::check(unsafe { libc::ftruncate(anchor.as_raw_fd(), a[1] as i64) } as i64);
-        if result == 0 {
-            if let Err(error) = kill_file_capabilities(host, &stat) {
-                return error;
-            }
-        }
-        if result == 0 && id.cap_eff & (1 << 4) == 0 {
-            let mut mode = stat.st_mode as u32 & 0o7777;
-            mode &= !(libc::S_ISUID as u32);
-            if mode & 0o010 != 0
-                || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid)
-            {
-                mode &= !(libc::S_ISGID as u32);
-            }
-            if let Err(error) = attrs::record_checked(
-                host,
-                || resolved.guest.clone(),
-                Attr {
-                    mode: Some(mode),
-                    ..Default::default()
-                },
-            ) {
-                return -(error as i64);
-            }
-        }
-        result
+        finish_truncate(result, host, &resolved.guest, stat, id)
     })
 }
 pub fn ftruncate(a: [u64; 6]) -> i64 {
@@ -1489,7 +1542,7 @@ fn ftruncate_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
 fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::Identity) -> i64 {
     // `do_ftruncate`: a bpf object's anon inode is no regular file.
     if matches!(pinned.kind(), Some(super::fdtab::Kind::ProcMem(open)) if open.mode == 0)
-        || matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf))
+        || matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf(_)))
     {
         return -(EINVAL as i64);
     }
@@ -1508,13 +1561,10 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64));
     }
+    if let Some(o) = memfd::native::get(fd) {
+        return memfd::truncate(fd, len, o.key());
+    }
     let guest = fd_guest(fd).unwrap_or_default();
-    let original = fd;
-    let anchor = match metadata_fd_copy(fd) {
-        Ok(fd) => fd,
-        Err(error) => return error,
-    };
-    let fd = anchor.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
         return -(errno::last() as i64);
@@ -1525,78 +1575,60 @@ fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::
         return -(EINVAL as i64);
     }
     inode_mutation(Host::Fd(fd), &guest, true, |stat| {
-        if let Err(error) = writable_fd_metadata(original, &stat) {
+        if let Err(error) = writable_fd_metadata(fd, &stat) {
             return error;
         }
         let _admission = match mutation_admission(pinned) {
             Ok(value) => value,
             Err(error) => return -(error as i64),
         };
-        if memfd::resize_sealed(fd, len as u64) {
-            return -EPERM;
-        }
         let result = errno::check(unsafe { libc::ftruncate(fd, len) } as i64);
-        if result == 0 {
-            if let Err(error) = kill_file_capabilities(Host::Fd(fd), &stat) {
-                return error;
-            }
-        }
-        if result == 0 && id.cap_eff & (1 << 4) == 0 {
-            let mut mode = stat.st_mode as u32 & 0o7777;
-            mode &= !(libc::S_ISUID as u32);
-            if mode & 0o010 != 0
-                || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid)
-            {
-                mode &= !(libc::S_ISGID as u32);
-            }
-            if let Err(error) = attrs::record_checked(
-                Host::Fd(fd),
-                || guest.clone(),
-                Attr {
-                    mode: Some(mode),
-                    ..Default::default()
-                },
-            ) {
-                return -(error as i64);
-            }
-        }
-        result
+        finish_truncate(result, Host::Fd(fd), &guest, stat, id)
     })
+}
+
+fn finish_truncate(
+    result: i64,
+    host: Host,
+    guest: &str,
+    stat: &libc::stat,
+    id: &super::cred::Identity,
+) -> i64 {
+    if result != 0 {
+        return result;
+    }
+    if let Err(error) = kill_file_capabilities(host, stat) {
+        return error;
+    }
+    // Without set-id bits there is no mode change to publish. In particular
+    // do not invalidate every writer's cached mode for a plain size change.
+    if id.cap_eff & (1 << 4) != 0 || stat.st_mode & 0o6000 == 0 {
+        return 0;
+    }
+    let mut mode = stat.st_mode as u32 & 0o7777 & !(libc::S_ISUID as u32);
+    if mode & 0o010 != 0 || stat.st_gid != id.gid[attrs::FS] && !id.groups.contains(&stat.st_gid) {
+        mode &= !(libc::S_ISGID as u32);
+    }
+    attrs::record_mutation(
+        host,
+        stat,
+        || guest.to_owned(),
+        Attr {
+            mode: Some(mode),
+            ..Default::default()
+        },
+    )
+    .map_or_else(|error| -(error as i64), |()| 0)
 }
 
 fn mutation_admission(
     pinned: &super::fdtab::Pinned,
-) -> Result<
-    Option<(
-        aim_storage::fsverity::Admission,
-        aim_storage::inode_lease::WriterLease,
-    )>,
-    crate::errno::Errno,
-> {
+) -> Result<Option<aim_storage::inode_lease::WriterLease>, crate::errno::Errno> {
     let Some(super::fdtab::Kind::Regular(description)) = pinned.kind() else {
         return Ok(None);
     };
     description.check_write()?;
-    let admission = description
-        .store
-        .lock_inode(&pinned.descriptor())
-        .map_err(verity_error)?;
-    if admission.identity() != description.identity {
-        return Err(crate::errno::EBADF);
-    }
-    if admission.enabled().map_err(verity_error)?.is_some() {
-        return Err(crate::errno::EPERM);
-    }
-    let writer = admission.writer_lease().map_err(verity_error)?;
-    Ok(Some((admission, writer)))
-}
-fn verity_error(error: aim_storage::fsverity::Error) -> crate::errno::Errno {
-    match error {
-        aim_storage::fsverity::Error::Linux(error) => error,
-        aim_storage::fsverity::Error::Io(error) => {
-            errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-        }
-    }
+    description.mutation_lease(pinned.descriptor())
 }
 
 const FALLOC_FL_KEEP_SIZE: u64 = 1;
@@ -1637,8 +1669,20 @@ pub fn fallocate(a: [u64; 6]) -> i64 {
     {
         return -(crate::errno::EBADF as i64);
     }
+    if let Some(o) = memfd::native::get(fd) {
+        if o.access() == 0 {
+            return -(crate::errno::EBADF as i64);
+        }
+        let Some(end) = off.checked_add(len) else {
+            return -EFBIG;
+        };
+        return match mode {
+            0 | 1 | 3 => memfd::native::allocate(fd, &o, mode, off as u64, end as u64),
+            _ => -EOPNOTSUPP,
+        };
+    }
     // `vfs_fallocate`: nor does it allocate.
-    if matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf)) {
+    if matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf(_))) {
         return -(crate::errno::ENODEV as i64);
     }
     let stat = match metadata_stat(Host::Fd(fd), &fd_guest(fd).unwrap_or_default(), true) {
@@ -1842,6 +1886,15 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
             Err(error) => return -(error as i64),
         };
         let dirfd = pin.descriptor().as_raw_fd();
+        // A virtual control has no independently settable host timestamps.
+        // Never pass the parent directory to futimens.
+        if super::fdtab::path_reference(dirfd).is_some_and(|r| r.is_control()) {
+            return if ts.iter().all(|t| t.tv_nsec == libc::UTIME_OMIT) {
+                0
+            } else {
+                -(crate::errno::EOPNOTSUPP as i64)
+            };
+        }
         if let Some(reference) = super::fdtab::character_reference(dirfd) {
             return character_mutation(dirfd, &reference, |host, stat| {
                 if ts.iter().all(|time| time.tv_nsec == libc::UTIME_OMIT) {
@@ -2186,11 +2239,10 @@ mod tests {
         );
         assert_eq!(
             chmod_fd_private(
-                pinned.descriptor().as_raw_fd(),
+                &pinned,
                 0o640,
                 &super::super::cred::Identity::default(),
-                false,
-                true
+                false
             ),
             0
         );
@@ -2271,7 +2323,7 @@ mod tests {
         unsafe { (address as *mut u8).write(0x5a) };
         let mut byte = 0u8;
         assert_eq!(
-            unsafe { libc::pread(fd as i32, (&mut byte as *mut u8).cast(), 1, 0) },
+            super::super::fs::pread64([fd as u64, &raw mut byte as u64, 1, 0, 0, 0]),
             1
         );
         assert_eq!(byte, 0x5a);
@@ -2583,8 +2635,9 @@ mod tests {
                 if unsafe { libc::fchmod(raw, host_mode(mode, stat.st_mode)) } < 0 {
                     return -(errno::last() as i64);
                 }
-                attrs::record_checked(
+                attrs::record_mutation(
                     host,
+                    stat,
                     || resolved.guest.clone(),
                     Attr {
                         mode: Some(mode),
@@ -2919,6 +2972,12 @@ mod tests {
             ]),
             0
         );
+        let linked = c(&format!("{alias}/linked-dir"));
+        assert_eq!(mkdirat([AT, linked.as_ptr() as u64, 0o700, 0, 0, 0]), 0);
+        assert_eq!(
+            owner(&format!("{base}/linked-dir")),
+            (uid, inherited, 0o2700)
+        );
         create(&format!("{alias}/through-link"));
         assert_eq!(owner(&format!("{base}/through-link")).1, inherited);
         // Non-setgid parent creation continues to use the creator's fs gid.
@@ -2936,6 +2995,12 @@ mod tests {
         )
         .unwrap();
         chmod(&base, 0o2750);
+        let bound = c(&format!("{bind_alias}/bound-dir"));
+        assert_eq!(mkdirat([AT, bound.as_ptr() as u64, 0o700, 0, 0, 0]), 0);
+        assert_eq!(
+            owner(&format!("{base}/bound-dir")),
+            (uid, inherited, 0o2700)
+        );
         create(&format!("{bind_alias}/through-bind"));
         assert_eq!(owner(&format!("{base}/through-bind")).1, inherited);
         assert!(vfs::remove_mount(&bind_alias).unwrap());

@@ -1,8 +1,8 @@
 //! The Linux credentials of a service process.
 //!
 //! Darwin processes all run as the host user, so init's `setuid`,
-//! `setgroups` and `capset` in the child become a per-process identity file
-//! that the syscall layer reads at startup (`linux-run --identity FILE`)
+//! `setgroups` and `capset` in the child become a per-process identity record
+//! that the syscall layer reads at startup (`linux-run --identity-text TEXT`)
 //! and reports from `getuid`, `getresuid`, `getgroups`, `capget` and
 //! friends. The format is in `docs/guest-init-contract.md`, "Identity".
 
@@ -104,19 +104,10 @@ impl Identity {
         out
     }
 
-    /// A process's `by-pid` entry, read under a shared `flock`: the
-    /// process rewrites it in place under an exclusive one.
+    /// A shared process identity or init's bootstrap service link.
     pub fn read_entry(path: &std::path::Path) -> Option<Self> {
-        use std::io::Read as _;
-        use std::os::fd::AsRawFd as _;
-        let file = std::fs::File::open(path).ok()?;
-        // SAFETY: plain flock on our open file; closing it unlocks.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } < 0
-            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-        {}
-        let mut text = String::new();
-        (&file).read_to_string(&mut text).ok()?;
-        Self::parse_file_text(&text).ok()
+        aim_storage::process_identity::with_entry(path, |text| Self::parse_file_text(text).ok())
+            .ok()?
     }
 
     pub fn parse_file_text(text: &str) -> Result<Self, String> {

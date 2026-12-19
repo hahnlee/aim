@@ -63,7 +63,16 @@ struct Launch {
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
 
 /// Record how this process was started, for re-executing it.
-pub fn init(runtime_args: Vec<CString>) {
+pub fn init(mut runtime_args: Vec<CString>) {
+    // Both the initial process and a spawned fork child can launch
+    // descendants. Their exec receipts live in the same runtime.
+    if let Some(runtime) = vfs::standalone_runtime()
+        && !runtime_args
+            .iter()
+            .any(|arg| arg.as_bytes() == b"--runtime")
+    {
+        runtime_args.extend([arg("--runtime"), arg(runtime.as_os_str().as_bytes())]);
+    }
     if let Ok(exe) = std::env::current_exe() {
         let _ = LAUNCH.set(Launch {
             exe: arg(exe.as_os_str().as_bytes()),
@@ -99,6 +108,7 @@ pub struct ExecState {
     /// The owners of O_ASYNC files kept in the layer (`fasync::exec_text`).
     pub fasync: String,
     pub close_receipt: Option<i32>,
+    pub queue_slots: Vec<i32>,
 }
 
 const SIG_SETMASK: u64 = 2;
@@ -107,7 +117,7 @@ const SIG_IGN: u64 = 1;
 impl ExecState {
     pub fn commit_cloexec(&self) -> Result<(), String> {
         if let Some(fd) = self.close_receipt {
-            super::exec_fd_receipt::consume(fd)
+            super::exec_fd_receipt::consume(fd, &self.queue_slots)
                 .map_err(|error| format!("exec descriptor receipt: errno {error}"))?;
         }
         Ok(())
@@ -164,6 +174,7 @@ impl ExecState {
             regular_fds: String::new(),
             fasync: String::new(),
             close_receipt: None,
+            queue_slots: Vec::new(),
         }
     }
 }
@@ -179,10 +190,9 @@ fn guest_strv(p: u64, budget: &mut usize) -> Result<Vec<CString>, errno::Errno> 
     }
     let mut i = 0;
     loop {
-        // SAFETY: caller contract.
         let at = p.checked_add(i * 8).ok_or(EFAULT)?;
-        let bytes = super::user_memory::read_exact(at, 8)?;
-        let s = u64::from_le_bytes(bytes.try_into().unwrap());
+        // SAFETY: all bit patterns are valid guest pointer words.
+        let s = u64::from_le(unsafe { super::user_memory::read_value(at)? });
         if s == 0 {
             return Ok(v);
         }
@@ -371,7 +381,7 @@ fn in_place(
     if !context::is_live(ctx)
         || !super::thread::alone()
         || crate::hostcall::used()
-        || super::memfd::has_exec_copies()
+        || super::memfd::needs_host_exec()
         || super::ptimer::any()
     {
         return None;
@@ -395,11 +405,19 @@ fn in_place(
     let envp: Vec<Vec<u8>> = envp.iter().map(|e| e.as_bytes().to_vec()).collect();
     trace_stage("in-place.handovers.enter");
     super::fork::spawn::wait_handovers();
+    // At the point of no return Linux gives exec a private table.
+    // CLOEXEC processing must never remove a sibling's descriptors.
+    if let Err(error) = super::shared_files::unshare() {
+        return Some(-(error as i64));
+    }
     trace_stage("in-place.reset");
     super::fdtab::adopt_plain();
     super::binder::exec_reset();
     let mem_epoch = super::proc_mem::exec_reset();
-    super::mem::exec_reset();
+    if let Err(error) = super::mem::exec_reset() {
+        crate::diag!("[linux-abi] exec memory reset: errno {error}");
+        super::signal::die(SIGSEGV)
+    }
     crate::diag::exec_reset();
     crate::patch::exec_reset();
     super::signal::exec_reset();
@@ -423,7 +441,9 @@ fn in_place(
             // or loading after the close.
             drop(mem_epoch);
             trace_stage("in-place.close-on-exec");
-            if let Err(error) = super::fs::close_on_exec() {
+            if let Err(error) =
+                super::fs::close_on_exec().and_then(|()| super::fork::finish_vfork())
+            {
                 crate::diag!("[linux-abi] exec descriptor close: errno {error}");
                 super::signal::die(SIGSEGV)
             }
@@ -543,6 +563,12 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
     host.extend(argv.iter().cloned());
     trace_stage("relaunch.handovers.enter");
     super::fork::spawn::wait_handovers();
+    // Serialize the snapshot with peer updates. Host exec releases the
+    // membership and transaction locks, while failure keeps membership.
+    let _files = match super::shared_files::begin(false) {
+        Ok(files) => files,
+        Err(error) => return -(error as i64),
+    };
     trace_stage("relaunch.receipt.prepare");
     let mut receipt = match super::exec_fd_receipt::Receipt::prepare() {
         Ok(receipt) => receipt,
@@ -551,23 +577,14 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
     trace_stage("relaunch.lifecycle.enter");
     let guard = super::fdtab::lifecycle();
     trace_stage("relaunch.receipt.capture");
-    if let Some(receipt) = &mut receipt {
-        if let Err(error) = receipt.capture() {
+    let descriptors = match receipt.capture() {
+        Ok(fds) => fds,
+        Err(error) => {
             drop(guard);
             return -(error as i64);
         }
-    }
+    };
     trace_stage("relaunch.descriptors");
-    let mut descriptors = Vec::new();
-    for fd in super::fd_visibility::visible() {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            let error = errno::last();
-            drop(guard);
-            return -(error as i64);
-        }
-        descriptors.push(fd.to_string());
-    }
     let mut options = vec![
         arg("--guest-fds"),
         arg(descriptors.join(",")),
@@ -595,8 +612,17 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
     if !fasync.is_empty() {
         options.extend([arg("--fasync"), arg(fasync)]);
     }
-    if let Some(receipt) = &receipt {
-        options.extend([arg("--exec-close-receipt"), arg(receipt.fd().to_string())]);
+    options.extend([arg("--exec-close-receipt"), arg(receipt.fd().to_string())]);
+    if !receipt.queues.is_empty() {
+        options.extend([
+            arg("--exec-queues"),
+            arg(receipt
+                .queues
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")),
+        ]);
     }
     host.splice(1..1, options);
     let mut hargv: Vec<*const libc::c_char> = host.iter().map(|s| s.as_ptr()).collect();
@@ -612,22 +638,19 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
             return -(error as i64);
         }
     };
-    let cloexec_flags = match &receipt {
-        Some(receipt) => match receipt.retain_for_host_exec() {
-            Ok(flags) => Some(flags),
-            Err(error) => {
-                drop(guard);
-                drop(writer_flags);
-                return -(error as i64);
-            }
-        },
-        None => None,
+    let cloexec_flags = match receipt.retain_for_host_exec() {
+        Ok(flags) => flags,
+        Err(error) => {
+            drop(guard);
+            drop(writer_flags);
+            return -(error as i64);
+        }
     };
     trace_stage("relaunch.host-exec");
     unsafe { libc::execve(hargv[0], hargv.as_ptr(), henv.as_ptr()) };
     let error = errno::last();
-    drop(guard);
     drop(cloexec_flags);
+    drop(guard);
     drop(writer_flags);
     drop(records);
     drop(receipt);

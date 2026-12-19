@@ -486,7 +486,7 @@ pub fn translate_fault(hsig: i32, host_code: i32, si_addr: u64, m: &DarwinMconte
                 };
                 match crate::patch::vm::region(addr) {
                     Some((lo, _, prot, _)) if lo <= addr && addr >= PAGEZERO_END => {
-                        if prot & need != need {
+                        if prot & need != need && !super::memfd::eof::fault(addr, need) {
                             (SIGSEGV, SEGV_ACCERR, addr)
                         } else {
                             (SIGBUS, BUS_ADRERR, addr)

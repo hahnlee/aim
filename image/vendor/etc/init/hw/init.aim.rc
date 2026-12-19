@@ -42,10 +42,11 @@ on early-init
     setprop config.disable_networktime true
     setprop config.disable_otadexopt true
 
-# Partitions are directories of the derived image and /data is a host
-# directory: aim-guest-init's mount_all mounts nothing and raises the
-# triggers init would.
+# These bootstrap HALs use the image and Binder. Start them while init
+# waits for DATA. Keystore2 needs its database, so it stays in late-fs.
 on fs
+    start vendor.keymint-default
+    start vendor.gatekeeper_nonsecure
     mount_all /vendor/etc/fstab.aim --early
 
 on late-fs

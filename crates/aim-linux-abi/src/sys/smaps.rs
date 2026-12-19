@@ -156,20 +156,25 @@ fn account(u: &Usage, kind: Kind, private_map: bool, host_file: bool, referenced
     }
 }
 
+const CHUNK_PAGES: usize = 256;
+type PageBuffer = [libc::c_char; CHUNK_PAGES];
+
 /// The resident pages of `[start, end)` of this process that `mincore`
 /// finds referenced (by this process or another).
-fn referenced(start: u64, end: u64) -> u64 {
-    let mut vec = vec![0 as libc::c_char; ((end - start) / PAGE) as usize];
-    // SAFETY: one byte per page of the range into `vec`.
-    let r = unsafe { libc::mincore(start as *const _, (end - start) as usize, vec.as_mut_ptr()) };
-    // A range unmapped since the walk has no pages.
-    if r != 0 {
-        return 0;
+fn referenced(mut start: u64, end: u64, resident: u64, scratch: &mut PageBuffer) -> u64 {
+    let mut count = 0;
+    // account caps Referenced at the resident count from the VM walk.
+    // Sparse reservations often reach that bound in the first chunk.
+    while start < end && count < resident {
+        let len = (end - start).min(scratch.len() as u64 * PAGE);
+        // SAFETY: scratch holds one byte per page of this page-aligned range.
+        if unsafe { libc::mincore(start as *const _, len as usize, scratch.as_mut_ptr()) } != 0 {
+            return 0;
+        }
+        count += count_referenced(&scratch[..(len / PAGE) as usize]);
+        start += len;
     }
-    let referenced = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
-    vec.iter()
-        .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & referenced != 0)
-        .count() as u64
+    count
 }
 
 fn kind(v: &Vma) -> Kind {
@@ -182,13 +187,140 @@ fn kind(v: &Vma) -> Kind {
     }
 }
 
-fn stats(v: &Vma) -> Stats {
-    let u = &v.region.usage;
-    let referenced = if u.resident > 0 {
-        referenced(v.region.start, v.region.end)
+fn count_referenced(pages: &[libc::c_char]) -> u64 {
+    let flags = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
+    pages
+        .iter()
+        .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & flags != 0)
+        .count() as u64
+}
+
+/// Split large page scans at a VMA boundary. Only mappings with resident
+/// pages need mincore. Keep workers local to this read so no idle host
+/// thread survives into a later guest fork.
+fn mapping_stats(vmas: &[Vma]) -> Vec<Stats> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut pages = 0;
+    let mut total = 0;
+    for (i, v) in vmas.iter().enumerate() {
+        let r = &v.region;
+        if r.usage.resident == 0 {
+            continue;
+        }
+        let n = (r.end - r.start) / PAGE;
+        if pages != 0 && pages + n > 8 * CHUNK_PAGES as u64 {
+            batches.push((pages, &vmas[start..i]));
+            start = i;
+            pages = 0;
+        }
+        pages += n;
+        total += n;
+    }
+    if batches.is_empty() || total < 32 * CHUNK_PAGES as u64 {
+        return scan_stats(vmas);
+    }
+    batches.push((pages, &vmas[start..]));
+    let workers = if total >= 128 * CHUNK_PAGES as u64 {
+        4
     } else {
-        0
+        2
     };
+    scan_batches(&batches, workers)
+}
+
+// Sparse mappings can finish early. Take the largest remaining batch
+// first, but publish the results in the original address order.
+fn scan_batches(batches: &[(u64, &[Vma])], workers: usize) -> Vec<Stats> {
+    use std::sync::{Mutex, OnceLock};
+    let results: Vec<_> = batches.iter().map(|_| OnceLock::new()).collect();
+    let mut order: Vec<_> = (0..batches.len()).collect();
+    order.sort_unstable_by_key(|&i| batches[i].0);
+    let queue = Mutex::new(order);
+    let scan = || loop {
+        let Some(i) = queue.lock().unwrap().pop() else {
+            break;
+        };
+        results[i].set(scan_stats(batches[i].1)).unwrap();
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers.min(batches.len()) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, scan)
+                .is_err()
+            {
+                break;
+            }
+        }
+        scan();
+    });
+    let mut all = Vec::with_capacity(batches.iter().map(|(_, v)| v.len()).sum());
+    for batch in results {
+        all.extend(batch.into_inner().unwrap());
+    }
+    all
+}
+
+/// Query adjacent small resident mappings together. Split the page flags
+/// at the original VMA boundaries before applying each resident limit.
+fn scan_stats(mut vmas: &[Vma]) -> Vec<Stats> {
+    let mut scratch = [0; CHUNK_PAGES];
+    let mut all = Vec::with_capacity(vmas.len());
+    while let Some((v, rest)) = vmas.split_first() {
+        let r = &v.region;
+        let mut end = r.end;
+        let mut n = 1;
+        if r.usage.resident != 0 {
+            for next in rest {
+                let next = &next.region;
+                if next.start != end
+                    || next.usage.resident == 0
+                    || next.end - r.start > CHUNK_PAGES as u64 * PAGE
+                {
+                    break;
+                }
+                end = next.end;
+                n += 1;
+            }
+        }
+        // A mapping may have disappeared since the walk. On failure
+        // retry individually so its neighbours still get their counts.
+        // SAFETY: the contiguous group fits in scratch, one byte per page.
+        if n > 1
+            && unsafe {
+                libc::mincore(
+                    r.start as *const _,
+                    (end - r.start) as usize,
+                    scratch.as_mut_ptr(),
+                )
+            } == 0
+        {
+            for part in &vmas[..n] {
+                let lo = ((part.region.start - r.start) / PAGE) as usize;
+                let hi = ((part.region.end - r.start) / PAGE) as usize;
+                all.push(stats(part, count_referenced(&scratch[lo..hi])));
+            }
+        } else {
+            for part in &vmas[..n] {
+                let region = &part.region;
+                all.push(stats(
+                    part,
+                    referenced(
+                        region.start,
+                        region.end,
+                        region.usage.resident,
+                        &mut scratch,
+                    ),
+                ));
+            }
+        }
+        vmas = &vmas[n..];
+    }
+    all
+}
+
+fn stats(v: &Vma, referenced: u64) -> Stats {
+    let u = &v.region.usage;
     account(
         u,
         kind(v),
@@ -200,8 +332,18 @@ fn stats(v: &Vma) -> Stats {
 
 /// One line of sizes: the label, then kB right-aligned to column 24.
 fn put(out: &mut String, label: &str, bytes: u64) {
-    let pad = (label.len() + 1).max(16);
-    let _ = writeln!(out, "{label:<pad$}{:>w$} kB", bytes >> 10, w = 24 - pad);
+    // Most counters are zero. The labels are ASCII and end before column 24.
+    if bytes >> 10 == 0 {
+        out.push_str(label);
+        out.push_str(&"                       0 kB\n"[label.len()..]);
+        return;
+    }
+    let kb = bytes >> 10;
+    let width = (kb.ilog10() + 1) as usize;
+    let pad = (label.len() + 1).max(16).max(24 - width);
+    out.push_str(label);
+    out.push_str(&"                        "[label.len()..pad]);
+    let _ = writeln!(out, "{kb} kB");
 }
 
 /// `__show_smap`: the sizes after a mapping's (or the rollup's) header.
@@ -239,7 +381,7 @@ fn put_stats(out: &mut String, s: &Stats, rollup: bool) {
 
 /// `show_smap_vma_flags`: the two-letter names of the mapping's `VM_*`
 /// flags in their bits' order.
-fn vm_flags(v: &Vma) -> String {
+fn put_vm_flags(out: &mut String, v: &Vma) {
     let (prot, max, shared) = (v.region.prot, v.region.usage.max_prot, v.region.shared);
     let flags = [
         ("rd", prot & 1 != 0),
@@ -253,40 +395,40 @@ fn vm_flags(v: &Vma) -> String {
         ("gd", v.name == "[stack]"),
         ("lo", v.region.usage.wired),
     ];
-    let mut out = String::from("VmFlags: ");
+    out.push_str("VmFlags: ");
     for (name, _) in flags.iter().filter(|(_, set)| *set) {
         out.push_str(name);
         out.push(' ');
     }
     out.push('\n');
-    out
 }
 
 /// This process's `smaps`, or with `rollup` its `smaps_rollup`.
 pub(super) fn smaps(rollup: bool) -> String {
     let vmas = procfs::vmas();
-    let all: Vec<Stats> = vmas.iter().map(stats).collect();
+    let all = mapping_stats(&vmas);
     if rollup {
         let lo = vmas.first().map_or(0, |v| v.region.start);
         let hi = vmas.last().map_or(0, |v| v.region.end);
         format_rollup(lo, hi, &all)
     } else {
-        vmas.iter()
-            .zip(&all)
-            .map(|(v, s)| format_vma(v, s))
-            .collect()
+        // Each mapping has 22 size lines of 28 bytes plus its header and flags.
+        let mut out = String::with_capacity(vmas.len() * 768);
+        for (v, s) in vmas.iter().zip(&all) {
+            put_vma(&mut out, v, s);
+        }
+        out
     }
 }
 
-fn format_vma(v: &Vma, s: &Stats) -> String {
-    let mut out = v.line.clone();
-    put(&mut out, "Size:", v.region.end - v.region.start);
-    put(&mut out, "KernelPageSize:", PAGE);
-    put(&mut out, "MMUPageSize:", PAGE);
-    put_stats(&mut out, s, false);
-    let _ = writeln!(out, "THPeligible:    {:>8}", 0);
-    out.push_str(&vm_flags(v));
-    out
+fn put_vma(out: &mut String, v: &Vma, s: &Stats) {
+    v.write_header(out);
+    put(out, "Size:", v.region.end - v.region.start);
+    put(out, "KernelPageSize:", PAGE);
+    put(out, "MMUPageSize:", PAGE);
+    put_stats(out, s, false);
+    out.push_str("THPeligible:           0\n");
+    put_vm_flags(out, v);
 }
 
 /// `show_smaps_rollup`: a header from the first mapping's start to the last
@@ -297,7 +439,7 @@ fn format_rollup(lo: u64, hi: u64, all: &[Stats]) -> String {
         total.add(s);
     }
     let mut out = format!("{lo:08x}-{hi:08x} ---p 00000000 00:00 0");
-    procfs::push_name(&mut out, "[rollup]");
+    procfs::push_name(&mut out, 0, "[rollup]");
     out.push('\n');
     put_stats(&mut out, &total, true);
     out
@@ -331,17 +473,11 @@ mod tests {
             file: None,
             usage,
         };
-        let mut line = format!(
-            "{:08x}-{:08x} rw-p 00000000 00:00 0",
-            region.start, region.end
-        );
-        if !name.is_empty() {
-            procfs::push_name(&mut line, name);
-        }
-        line.push('\n');
         Vma {
             region,
-            line,
+            offset: 0,
+            dev: 0,
+            ino: 0,
             name: name.into(),
             file: false,
             shmem: false,
@@ -422,6 +558,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn zero_kilobytes_keep_the_same_columns_as_larger_counts() {
+        let mut text = String::new();
+        for label in ["Pss:", "Pss_Shmem:", "Private_Hugetlb:"] {
+            for bytes in [0, 1023, 1024, 123456789 << 10, u64::MAX] {
+                let pad = (label.len() + 1).max(16);
+                let expected = format!("{label:<pad$}{:>w$} kB\n", bytes >> 10, w = 24 - pad);
+                text.clear();
+                put(&mut text, label, bytes);
+                assert_eq!(text, expected);
+            }
+        }
+    }
+
     /// proc(5)'s layout: the `maps` line, the sizes in kB right-aligned to
     /// column 24, THPeligible, then VmFlags with a space after each.
     #[test]
@@ -432,7 +582,8 @@ mod tests {
         };
         let v = vma(0x7000_0000, 4, 3, false, "[stack]", u);
         let s = account(&u, kind(&v), true, false, 1);
-        let text = format_vma(&v, &s);
+        let mut text = String::new();
+        put_vma(&mut text, &v, &s);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
@@ -441,6 +592,9 @@ mod tests {
                 " ".repeat(34)
             )
         );
+        let mut repeated = text.clone();
+        put_vma(&mut repeated, &v, &s);
+        assert_eq!(repeated, text.repeat(2));
         assert_eq!(lines[1], "Size:                 64 kB");
         assert_eq!(lines[2], "KernelPageSize:       16 kB");
         assert_eq!(lines[3], "MMUPageSize:          16 kB");
@@ -519,11 +673,48 @@ mod tests {
         assert!(!text.contains("VmFlags") && !text.contains("Size:"));
     }
 
+    #[test]
+    fn large_sparse_scan_preserves_mapping_order_and_counts() {
+        // More batches than workers, with the largest batch last in address order.
+        let chunks = [8, 24, 16, 32, 8, 40];
+        let len = chunks.iter().sum::<usize>() * CHUNK_PAGES * PAGE as usize;
+        // SAFETY: reserve anonymous address space and touch only 21 pages.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED);
+        let mut ranges = Vec::new();
+        let mut start = p as u64;
+        for (i, chunks) in chunks.into_iter().enumerate() {
+            let pages = chunks * CHUNK_PAGES;
+            for j in 0..=i {
+                // SAFETY: each range has at least six writable pages.
+                unsafe { *((start + j as u64 * PAGE) as *mut u8) = 1 };
+            }
+            let u = usage(SM_PRIVATE, 1, i as u64 + 1, i as u64 + 1);
+            ranges.push(vma(start, pages as u64, 3, false, "", u));
+            start += pages as u64 * PAGE;
+        }
+        let parallel = mapping_stats(&ranges);
+        let serial = scan_stats(&ranges);
+        // SAFETY: all workers have returned and the reservation is still live.
+        unsafe { libc::munmap(p, len) };
+        assert_eq!(parallel, serial);
+    }
+
     /// This process's own smaps: every mapping parses, and an anonymous
     /// mapping's Rss grows as its pages are touched.
     #[test]
     fn touched_pages_grow_rss() {
-        let len = 64 * PAGE as usize;
+        let pages = 2 * CHUNK_PAGES + 1;
+        let len = pages * PAGE as usize;
         // SAFETY: a fresh anonymous mapping, unmapped below.
         let p = unsafe {
             libc::mmap(
@@ -565,6 +756,38 @@ mod tests {
             unsafe { *(p as *mut u8).add(i * PAGE as usize) = 1 };
         }
         assert!(rss() >= before + 32 * PAGE / 1024, "before {before} kB");
+        // Touch the single page in the final partial chunk. Compare the
+        // bounded scan with one mincore query over the entire mapping.
+        let mut scratch = [0; CHUNK_PAGES];
+        let end = start + len as u64;
+        assert_eq!(referenced(start, end, 0, &mut scratch), 0);
+        // SAFETY: the last byte of the mapping made above.
+        unsafe { *p.cast::<u8>().add(len - 1) = 1 };
+        let mut full = vec![0; pages];
+        // SAFETY: one output byte per page of this live mapping.
+        assert_eq!(unsafe { libc::mincore(p, len, full.as_mut_ptr()) }, 0);
+        let flags = libc::MINCORE_REFERENCED | libc::MINCORE_REFERENCED_OTHER;
+        let expected = full
+            .iter()
+            .filter(|&&b| b as i32 & libc::MINCORE_INCORE != 0 && b as i32 & flags != 0)
+            .count() as u64;
+        // Split a live range into two adjacent mappings with different
+        // reference counts. Compare the batch with independent queries.
+        let pair = [
+            vma(end - 4 * PAGE, 2, 3, false, "", usage(SM_PRIVATE, 1, 1, 0)),
+            vma(end - 2 * PAGE, 2, 3, false, "", usage(SM_PRIVATE, 1, 1, 0)),
+        ];
+        let batch = mapping_stats(&pair);
+        assert_eq!(scan_batches(&[(1, &pair[..1]), (2, &pair[1..])], 2), batch);
+        for (v, actual) in pair.iter().zip(batch) {
+            assert_eq!(actual, mapping_stats(std::slice::from_ref(v))[0]);
+        }
+        for resident in [1, 32, 33, pages as u64] {
+            assert_eq!(
+                referenced(start, end, resident, &mut scratch).min(resident),
+                expected.min(resident)
+            );
+        }
         let rollup = smaps(true);
         assert!(rollup.lines().nth(1).unwrap().starts_with("Rss:"));
         // SAFETY: the mapping made above.

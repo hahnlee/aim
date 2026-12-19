@@ -110,7 +110,17 @@ struct ThreadState {
 /// leaves what follows for the thread's next wait.
 struct Joined {
     process: Weak<LocalProcess>,
-    input: VecDeque<(u32, Vec<u8>)>,
+    input: VecDeque<DriverReturn>,
+}
+
+/// Keep decoded returns inline. A callback can reenter the same queue,
+/// so no borrow of the queue or the read buffer survives dispatch.
+enum DriverReturn {
+    Call(TransactionData),
+    Reply(TransactionData),
+    Reference(u32, [u8; PTR_COOKIE_SIZE]),
+    Death(u64),
+    Command(u32),
 }
 
 impl ThreadState {
@@ -511,7 +521,7 @@ impl LocalProcess {
     }
 
     /// This thread's queue of unhandled returns from this process.
-    fn input<R>(&self, f: impl FnOnce(&mut VecDeque<(u32, Vec<u8>)>) -> R) -> R {
+    fn input<R>(&self, f: impl FnOnce(&mut VecDeque<DriverReturn>) -> R) -> R {
         self.tid();
         THREAD.with(|t| {
             let mut joined = t.joined.borrow_mut();
@@ -914,19 +924,23 @@ impl LocalProcess {
             if self.stopping.load(Ordering::Acquire) {
                 return Err(DEAD_OBJECT);
             }
-            let Some((cmd, payload)) = self.input(|input| input.pop_front()) else {
+            let Some(item) = self.input(|input| input.pop_front()) else {
                 self.read(out).map_err(|e| -e)?;
                 continue;
             };
-            match (cmd, until) {
-                (_, Until::Forever) => self.execute_command(cmd, &payload, out),
-                (BR_TRANSACTION_COMPLETE, Until::Complete) => return Ok(None),
-                // A synchronous call's own completion.
-                (BR_TRANSACTION_COMPLETE, Until::Reply) => {}
-                (BR_REPLY, Until::Reply) => return Ok(Some(TransactionData::decode(&payload))),
-                (BR_DEAD_REPLY, _) => return Err(DEAD_OBJECT),
-                (BR_FAILED_REPLY | BR_FROZEN_REPLY, _) => return Err(FAILED_TRANSACTION),
-                _ => self.execute_command(cmd, &payload, out),
+            match (item, until) {
+                (DriverReturn::Command(BR_TRANSACTION_COMPLETE), Until::Complete) => {
+                    return Ok(None);
+                }
+                (DriverReturn::Reply(tr), Until::Reply) => return Ok(Some(tr)),
+                (DriverReturn::Command(BR_DEAD_REPLY), Until::Complete | Until::Reply) => {
+                    return Err(DEAD_OBJECT);
+                }
+                (
+                    DriverReturn::Command(BR_FAILED_REPLY | BR_FROZEN_REPLY),
+                    Until::Complete | Until::Reply,
+                ) => return Err(FAILED_TRANSACTION),
+                (item, _) => self.execute_command(item, out),
             }
         }
     }
@@ -940,39 +954,47 @@ impl LocalProcess {
             let mut at = 0;
             while at + 4 <= n {
                 let cmd = u32::from_le_bytes(read[at..at + 4].try_into().unwrap());
-                input.push_back((cmd, read[at + 4..at + 4 + ioc_size(cmd)].to_vec()));
-                at += 4 + ioc_size(cmd);
+                at += 4;
+                let payload = &read[at..at + ioc_size(cmd)];
+                at += payload.len();
+                input.push_back(match cmd {
+                    BR_NOOP => continue,
+                    BR_TRANSACTION | BR_TRANSACTION_SEC_CTX => {
+                        DriverReturn::Call(TransactionData::decode(payload))
+                    }
+                    BR_REPLY => DriverReturn::Reply(TransactionData::decode(payload)),
+                    BR_DECREFS | BR_INCREFS | BR_ACQUIRE => {
+                        DriverReturn::Reference(cmd, payload.try_into().unwrap())
+                    }
+                    BR_DEAD_BINDER => {
+                        DriverReturn::Death(u64::from_le_bytes(payload.try_into().unwrap()))
+                    }
+                    _ => DriverReturn::Command(cmd),
+                });
             }
         });
         Ok(())
     }
 
-    fn execute_command(&self, cmd: u32, payload: &[u8], out: &mut Vec<u8>) {
-        match cmd {
-            BR_TRANSACTION | BR_TRANSACTION_SEC_CTX => {
-                self.execute(TransactionData::decode(payload), out);
-            }
-            BR_DECREFS => {
+    fn execute_command(&self, item: DriverReturn, out: &mut Vec<u8>) {
+        match item {
+            DriverReturn::Call(tr) => self.execute(tr, out),
+            DriverReturn::Reference(cmd, payload) => {
                 let ptr = u64::from_le_bytes(payload[..8].try_into().unwrap());
-                self.callback_refs(ptr, -1);
-            }
-            BR_INCREFS | BR_ACQUIRE => {
-                // A service lives as long as the process, a callback while
-                // the driver holds a weak reference: acknowledge.
-                if cmd == BR_INCREFS {
-                    let ptr = u64::from_le_bytes(payload[..8].try_into().unwrap());
-                    self.callback_refs(ptr, 1);
+                if cmd == BR_DECREFS {
+                    self.callback_refs(ptr, -1);
+                    return;
                 }
                 let done = if cmd == BR_INCREFS {
+                    self.callback_refs(ptr, 1);
                     BC_INCREFS_DONE
                 } else {
                     BC_ACQUIRE_DONE
                 };
                 out.extend_from_slice(&done.to_le_bytes());
-                out.extend_from_slice(payload);
+                out.extend_from_slice(&payload);
             }
-            BR_DEAD_BINDER => {
-                let cookie = u64::from_le_bytes(payload.try_into().unwrap());
+            DriverReturn::Death(cookie) => {
                 let on_death = { self.deaths.lock().unwrap().remove(&cookie) };
                 if let Some(on_death) = on_death {
                     on_death();
@@ -980,8 +1002,8 @@ impl LocalProcess {
                 out.extend_from_slice(&BC_DEAD_BINDER_DONE.to_le_bytes());
                 out.extend_from_slice(&cookie.to_le_bytes());
             }
-            BR_SPAWN_LOOPER => self.spawn_looper(true),
-            _ => {} // NOOP, OK, RELEASE, death cleared, a looper's results
+            DriverReturn::Command(BR_SPAWN_LOOPER) => self.spawn_looper(true),
+            _ => {} // OK, RELEASE, death cleared, a looper's results
         }
     }
 
@@ -1011,6 +1033,9 @@ impl LocalProcess {
     }
 
     fn close(&self, fds: Vec<u32>) {
+        if fds.is_empty() {
+            return;
+        }
         let mut files = self.files.lock().unwrap();
         for fd in fds {
             files.files.remove(&fd);
@@ -1087,13 +1112,17 @@ impl LocalProcess {
         if call.is_oneway() {
             return;
         }
+        let status;
         let ((bytes, fds), offsets, flags) = match &reply {
             Ok(p) => (self.install_files(p), p.objects(), 0),
-            Err(s) => (
-                (s.to_le_bytes().to_vec().into(), Vec::new()),
-                &[][..],
-                TF_STATUS_CODE,
-            ),
+            Err(s) => {
+                status = s.to_le_bytes();
+                (
+                    (status.as_slice().into(), Vec::new()),
+                    &[][..],
+                    TF_STATUS_CODE,
+                )
+            }
         };
         let tr = TransactionData {
             target: 0,
@@ -1125,6 +1154,7 @@ mod tests {
     const GET: u32 = 2;
     const ECHO: u32 = 3;
     const WATCH: u32 = 4;
+    const CALLBACK: u32 = 5;
 
     /// A context manager with `add(name, binder)` and `get(name)`.
     struct Registry {
@@ -1176,12 +1206,17 @@ mod tests {
                     reply.write_i32(call.sender_pid);
                     reply.write_u32(call.sender_euid);
                 }
-                WATCH => {
+                WATCH | CALLBACK => {
                     let process = self.process.lock().unwrap().upgrade().unwrap();
                     let Some(Binder::Handle(h)) = call.data.read_binder()? else {
                         return Err(crate::parcel::BAD_VALUE);
                     };
                     let strong = process.strong(h);
+                    if call.code == CALLBACK {
+                        strong.transact(1, &Parcel::new(), false)?;
+                        reply.write_i32(42);
+                        return Ok(reply);
+                    }
                     let died = self.died.lock().unwrap().clone();
                     process.link_to_death(&strong, Box::new(move || died.send(()).unwrap()));
                     self.watched.lock().unwrap().push(strong);
@@ -1810,6 +1845,16 @@ mod tests {
             client.transact(0, 99, &name("x"), false).err(),
             Some(UNKNOWN_TRANSACTION)
         );
+
+        // The client has no looper. Its wait for the outer reply must
+        // dispatch the callback and consume its completion first.
+        let callback = Arc::new(Sink(AtomicI32::new(0)));
+        let mut request = Parcel::new();
+        request.write_binder(Some(client.add_service(callback.clone())));
+        let reply = echo.transact(CALLBACK, &request, false).unwrap();
+        assert_eq!(reply.reader().read_i32(), Ok(42));
+        assert_eq!(callback.0.load(Ordering::Relaxed), 1);
+        drop(reply);
 
         // A call with a file descriptor: refused by a service that takes
         // none, closed after the call by one that does.

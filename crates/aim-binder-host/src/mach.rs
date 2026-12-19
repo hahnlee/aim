@@ -5,6 +5,7 @@
 //! and a byte payload. A payload up to [`INLINE_MAX`] travels inline; a
 //! larger one travels as an out-of-line (copy-on-write) region.
 
+use std::borrow::Cow;
 use std::ffi::CString;
 
 pub type Port = u32;
@@ -60,6 +61,7 @@ unsafe extern "C" {
         timeout: u32,
         notify: Port,
     ) -> Kern;
+    fn mach_port_type(task: Port, name: Port, kind: *mut u32) -> Kern;
     fn mach_port_allocate(task: Port, right: u32, name: *mut Port) -> Kern;
     fn mach_port_insert_right(task: Port, name: Port, right: Port, kind: u32) -> Kern;
     fn mach_port_deallocate(task: Port, name: Port) -> Kern;
@@ -198,21 +200,49 @@ const VM_PROT_READ: i32 = 1;
 const VM_PROT_WRITE: i32 = 2;
 const MAP_MEM_NAMED_CREATE: i32 = 0x2_0000;
 const MAP_MEM_VM_SHARE: i32 = 0x40_0000;
+const VM_INHERIT_SHARE: u32 = 0;
 const VM_INHERIT_NONE: u32 = 2;
 
 /// Fresh shared memory of `len` bytes, mapped read-write here. Returns the
 /// memory entry (a send right) and the local address.
 pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
+    named_memory(len, 0, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE)
+}
+
+/// A fork-shared object for dual RW and RX mappings. The initial mapping
+/// is writable, with execute only in its maximum protection.
+pub fn new_executable_memory(len: u64, hint: u64) -> Result<u64, Kern> {
+    let (entry, addr) = named_memory(
+        len,
+        hint,
+        VM_PROT_READ | VM_PROT_WRITE | libc::PROT_EXEC,
+        VM_INHERIT_SHARE,
+    )?;
+    // The mapping now owns a reference to the object.
+    release_send(entry);
+    Ok(addr)
+}
+
+pub(crate) fn executable_entry(len: u64) -> Result<(Port, u64), Kern> {
+    named_memory(
+        len,
+        0,
+        VM_PROT_READ | VM_PROT_WRITE | libc::PROT_EXEC,
+        VM_INHERIT_NONE,
+    )
+}
+
+fn named_memory(len: u64, hint: u64, maximum: i32, inheritance: u32) -> Result<(Port, u64), Kern> {
     let mut size = len;
     let mut entry = NULL;
-    let mut addr = 0u64;
+    let mut addr = hint;
     // SAFETY: creating and mapping a named entry in our own task.
     unsafe {
         check(mach_make_memory_entry_64(
             task(),
             &mut size,
             0,
-            MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE,
+            MAP_MEM_NAMED_CREATE | maximum,
             &mut entry,
             NULL,
         ))?;
@@ -226,8 +256,8 @@ pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
             0,
             0,
             VM_PROT_READ | VM_PROT_WRITE,
-            VM_PROT_READ | VM_PROT_WRITE,
-            VM_INHERIT_NONE,
+            maximum,
+            inheritance,
         )) {
             release_send(entry);
             return Err(kr);
@@ -239,6 +269,10 @@ pub fn new_shared_memory(len: u64) -> Result<(Port, u64), Kern> {
 /// A read-only memory entry of `[addr, addr+len)`, which this task maps
 /// shared: the same pages, for other tasks to map.
 pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
+    share_pages(addr, len, VM_PROT_READ)
+}
+
+pub(crate) fn share_pages(addr: u64, len: u64, prot: i32) -> Result<Port, Kern> {
     let (mut size, mut entry) = (len, NULL);
     // SAFETY: making an entry of our own mapping.
     check(unsafe {
@@ -246,7 +280,7 @@ pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
             task(),
             &mut size,
             addr,
-            MAP_MEM_VM_SHARE | VM_PROT_READ,
+            MAP_MEM_VM_SHARE | prot,
             &mut entry,
             NULL,
         )
@@ -257,6 +291,14 @@ pub fn share_read_only(addr: u64, len: u64) -> Result<Port, Kern> {
 /// Map a memory entry read-only (current and maximum protection) over
 /// `[addr, addr+len)`, replacing what is there.
 pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
+    map_buffer(entry, addr, len, false)
+}
+pub(crate) fn map_buffer(entry: Port, addr: u64, len: u64, write: bool) -> Result<(), Kern> {
+    let prot = if write {
+        VM_PROT_READ | VM_PROT_WRITE
+    } else {
+        VM_PROT_READ
+    };
     let mut at = addr;
     // SAFETY: the caller owns the target range.
     check(unsafe {
@@ -269,8 +311,8 @@ pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
             entry,
             0,
             0,
-            VM_PROT_READ,
-            VM_PROT_READ,
+            prot,
+            prot,
             VM_INHERIT_NONE,
         )
     })
@@ -279,6 +321,34 @@ pub fn map_read_only(entry: Port, addr: u64, len: u64) -> Result<(), Kern> {
 pub fn unmap(addr: u64, len: u64) {
     // SAFETY: the caller owns the range.
     unsafe { mach_vm_deallocate(task(), addr, len) };
+}
+
+pub(crate) fn live_send(port: Port) -> bool {
+    let mut kind = 0;
+    // SAFETY: the kernel writes the right types for this task's name.
+    unsafe { mach_port_type(task(), port, &mut kind) == 0 && kind & (1 << (16 + RIGHT_SEND)) != 0 }
+}
+
+/// Keep the view mapped across fork until the child replaces its client.
+pub(crate) fn map_shared_reader(entry: Port, len: u64) -> Result<u64, Kern> {
+    let mut addr = 0;
+    // SAFETY: the kernel chooses an unused range, with no write permission.
+    check(unsafe {
+        mach_vm_map(
+            task(),
+            &mut addr,
+            len,
+            0,
+            VM_FLAGS_ANYWHERE,
+            entry,
+            0,
+            0,
+            VM_PROT_READ,
+            VM_PROT_READ,
+            VM_INHERIT_SHARE,
+        )
+    })?;
+    Ok(addr)
 }
 
 /// A message of the transport's format.
@@ -372,16 +442,39 @@ fn encode(buf: &mut Buffer, msg: &Msg, remote: (Port, u32), local: (Port, u32)) 
     at as u32
 }
 
+/// A thread port identifies the Binder thread, and a send-once right routes
+/// the answer. Both peers decode inline bytes before reusing their buffers.
+/// Control messages still carry the audit pid in [`Received`].
+pub(crate) struct ThreadMessage<'a> {
+    pub id: i32,
+    pub reply: Port,
+    pub local: Port,
+    pub ports: Vec<Port>,
+    pub data: Cow<'a, [u8]>,
+}
+
 fn decode(buf: &mut Buffer) -> Received {
     let b = buf.bytes();
     let size = get32(b, 4) as usize;
-    let mut r = Received {
+    let r = decode_message(b);
+    Received {
+        id: r.id,
+        reply: r.reply,
+        local: r.local,
+        ports: r.ports,
+        data: r.data.into_owned(),
+        pid: get32(b, size.next_multiple_of(4) + 12 + 8 + 20) as i32,
+    }
+}
+
+fn decode_message(b: &[u8]) -> ThreadMessage<'_> {
+    let size = get32(b, 4) as usize;
+    let mut r = ThreadMessage {
         id: get32(b, 20) as i32,
         reply: get32(b, 8),
         local: get32(b, 12),
         ports: Vec::new(),
-        data: Vec::new(),
-        pid: get32(b, size.next_multiple_of(4) + 12 + 8 + 20) as i32,
+        data: Cow::Borrowed(&[]),
     };
     let mut at = HEADER;
     if get32(b, 0) & MSGH_BITS_COMPLEX != 0 {
@@ -397,7 +490,9 @@ fn decode(buf: &mut Buffer) -> Received {
                     let addr = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
                     let len = get32(b, at + 12) as usize;
                     // SAFETY: the kernel mapped `len` bytes at `addr` for us.
-                    r.data = unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec();
+                    r.data = Cow::Owned(
+                        unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec(),
+                    );
                     unmap(addr, len as u64);
                     at += OOL_DESC;
                 }
@@ -407,7 +502,7 @@ fn decode(buf: &mut Buffer) -> Received {
     if at + 4 <= size {
         let len = get32(b, at) as usize;
         if len > 0 {
-            r.data = b[at + 4..at + 4 + len].to_vec();
+            r.data = Cow::Borrowed(&b[at + 4..at + 4 + len]);
         }
     }
     r
@@ -417,23 +512,47 @@ fn receive_options() -> i32 {
     RCV_MSG | RCV_TRAILER_AUDIT
 }
 
+fn exchange(buf: &mut Buffer, port: Port, options: i32, size: u32) -> Result<(), Kern> {
+    exchange_timed(buf, port, options, size, 0)
+}
+fn exchange_timed(
+    buf: &mut Buffer,
+    port: Port,
+    options: i32,
+    size: u32,
+    timeout: u32,
+) -> Result<(), Kern> {
+    // SAFETY: the buffer fits the optional outgoing message and any reply.
+    check(unsafe {
+        mach_msg(
+            buf.bytes().as_mut_ptr(),
+            options,
+            size,
+            BUFFER as u32,
+            port,
+            timeout,
+            NULL,
+        )
+    })
+}
+
 /// Send `msg` to `dest` and wait for the answer on `reply_port` (one
 /// `mach_msg`). The answer comes back through a send-once right.
 pub fn call(buf: &mut Buffer, dest: Port, reply_port: Port, msg: &Msg) -> Result<Received, Kern> {
     let size = encode(buf, msg, (dest, COPY_SEND), (reply_port, MAKE_SEND_ONCE));
-    // SAFETY: `buf` holds a well-formed message and has room for the answer.
-    check(unsafe {
-        mach_msg(
-            buf.bytes().as_mut_ptr(),
-            SEND_MSG | receive_options(),
-            size,
-            (BUFFER) as u32,
-            reply_port,
-            0,
-            NULL,
-        )
-    })?;
+    exchange(buf, reply_port, SEND_MSG | receive_options(), size)?;
     Ok(decode(buf))
+}
+
+pub(crate) fn call_thread<'a>(
+    buf: &'a mut Buffer,
+    dest: Port,
+    reply_port: Port,
+    msg: &Msg,
+) -> Result<ThreadMessage<'a>, Kern> {
+    let size = encode(buf, msg, (dest, COPY_SEND), (reply_port, MAKE_SEND_ONCE));
+    exchange(buf, reply_port, SEND_MSG | RCV_MSG, size)?;
+    Ok(decode_message(buf.bytes()))
 }
 
 /// A bounded request/reply exchange for native startup handshakes.
@@ -486,49 +605,64 @@ pub fn call_bounded(
 
 /// Receive one message on `port` (or port set).
 pub fn receive(buf: &mut Buffer, port: Port) -> Result<Received, Kern> {
-    // SAFETY: `buf` has room for any message of this format.
-    check(unsafe {
-        mach_msg(
-            buf.bytes().as_mut_ptr(),
-            receive_options(),
-            0,
-            BUFFER as u32,
-            port,
-            0,
-            NULL,
-        )
-    })?;
+    exchange(buf, port, receive_options(), 0)?;
     Ok(decode(buf))
 }
 
-/// [`reply`], then wait for the next message on `port`, in one `mach_msg`.
-pub fn reply_and_receive(
-    buf: &mut Buffer,
-    to: Port,
-    msg: &Msg,
+/// Receive on the worker port set, optionally replying in the same trap.
+/// No audit trailer is read on this path. Opens still use [`receive`].
+pub(crate) fn receive_thread<'a>(
+    buf: &'a mut Buffer,
     port: Port,
+    answer: Option<(Port, &Msg)>,
+) -> Result<ThreadMessage<'a>, Kern> {
+    receive_after_reply(buf, port, answer, RCV_MSG, 0)?;
+    Ok(decode_message(buf.bytes()))
+}
+
+/// Combine a completed control reply with the next audited receive.
+pub(crate) fn receive_control(
+    buf: &mut Buffer,
+    port: Port,
+    answer: Option<(Port, &Msg)>,
+    timeout: u32,
 ) -> Result<Received, Kern> {
-    let size = encode(buf, msg, (to, MOVE_SEND_ONCE), (NULL, 0));
-    // SAFETY: `buf` holds a well-formed message and has room for any other.
-    let kr = unsafe {
-        mach_msg(
-            buf.bytes().as_mut_ptr(),
-            SEND_MSG | receive_options(),
-            size,
-            BUFFER as u32,
-            port,
-            0,
-            NULL,
-        )
-    };
-    match kr {
-        0 => Ok(decode(buf)),
-        // The requester is gone: the send failed and nothing was received.
-        kr if kr & SEND_ERROR_MASK == SEND_ERROR => {
-            release_send(to);
-            receive(buf, port)
+    receive_after_reply(
+        buf,
+        port,
+        answer,
+        receive_options() | if timeout > 0 { 0x100 } else { 0 },
+        timeout,
+    )?;
+    Ok(decode(buf))
+}
+
+fn receive_after_reply(
+    buf: &mut Buffer,
+    port: Port,
+    mut answer: Option<(Port, &Msg)>,
+    receive: i32,
+    timeout: u32,
+) -> Result<(), Kern> {
+    loop {
+        let (options, size) = match answer {
+            Some((to, msg)) => (
+                SEND_MSG | receive,
+                encode(buf, msg, (to, MOVE_SEND_ONCE), (NULL, 0)),
+            ),
+            None => (receive, 0),
+        };
+        if let Err(kr) = exchange_timed(buf, port, options, size, timeout) {
+            if kr & SEND_ERROR_MASK == SEND_ERROR
+                && let Some((to, _)) = answer.take()
+            {
+                // The requester is gone. Nothing was received.
+                release_send(to);
+                continue;
+            }
+            return Err(kr);
         }
-        kr => Err(kr),
+        return Ok(());
     }
 }
 
@@ -559,4 +693,146 @@ pub fn reply_bounded(buf: &mut Buffer, to: Port, msg: &Msg, timeout_ms: u32) -> 
         )
     };
     if result == 0 { Ok(()) } else { Err(result) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Growing an object by appending an entry must preserve the first
+    /// entry's aliases. Removing a writer alone cannot revoke those aliases.
+    #[test]
+    fn adjacent_entries_keep_shared_offsets_and_separate_protections() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let len = 2 * page;
+        let rw = VM_PROT_READ | VM_PROT_WRITE;
+        let rx = VM_PROT_READ | libc::PROT_EXEC;
+        let (reservation, base) = new_shared_memory(4 * len).unwrap();
+        release_send(reservation);
+        let reader = base + 2 * len;
+        let mut alias = 0;
+        for i in 0..2 {
+            let (port, source) = named_memory(len, 0, rw | rx, VM_INHERIT_SHARE).unwrap();
+            for (mut at, prot) in [(base + i * len, rw), (reader + i * len, rx)] {
+                // SAFETY: both target ranges belong to this test's reservation.
+                check(unsafe {
+                    mach_vm_map(
+                        task(),
+                        &mut at,
+                        len,
+                        0,
+                        VM_FLAGS_FIXED_OVERWRITE,
+                        port,
+                        0,
+                        0,
+                        prot,
+                        prot,
+                        VM_INHERIT_SHARE,
+                    )
+                })
+                .unwrap();
+            }
+            if i == 0 {
+                // SAFETY: the second page is within the retained entry.
+                check(unsafe {
+                    mach_vm_map(
+                        task(),
+                        &mut alias,
+                        page,
+                        0,
+                        VM_FLAGS_ANYWHERE,
+                        port,
+                        page,
+                        0,
+                        VM_PROT_READ,
+                        VM_PROT_READ,
+                        VM_INHERIT_SHARE,
+                    )
+                })
+                .unwrap();
+            }
+            unmap(source, len);
+            release_send(port);
+            // SAFETY: the writable and executable views cover the same entry.
+            unsafe { ((base + i * len + page) as *mut u8).write_volatile(41 + i as u8) };
+        }
+        // SAFETY: the reader cannot exceed its RX maximum protection.
+        assert_eq!(
+            unsafe { libc::mprotect(reader as *mut _, page as usize, rw) },
+            -1
+        );
+        // SAFETY: the child only accesses inherited shared memory and calls
+        // _exit. It never runs the test harness or takes a userspace lock.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                ((base + page) as *mut u8).write_volatile(77);
+                ((base + len) as *mut u8).write_volatile(88);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        loop {
+            let result = unsafe { libc::waitpid(child, &mut status, 0) };
+            if result == child {
+                break;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+        }
+        assert_eq!(status, 0);
+        unmap(base, 2 * len);
+        // SAFETY: only the writers were removed. Both read views remain live.
+        unsafe {
+            assert_eq!((alias as *const u8).read_volatile(), 77);
+            assert_eq!(((reader + page) as *const u8).read_volatile(), 77);
+            assert_eq!(((reader + len) as *const u8).read_volatile(), 88);
+            assert_eq!(((reader + len + page) as *const u8).read_volatile(), 42);
+        }
+        unmap(reader, 2 * len);
+        unmap(alias, page);
+    }
+
+    #[test]
+    fn thread_messages_borrow_only_inline_bytes_and_control_keeps_the_sender() {
+        let port = new_port(true).unwrap();
+        let reply_port = new_port(false).unwrap();
+        let lengths = [0, 3, INLINE_MAX, INLINE_MAX + 1];
+        let worker = std::thread::spawn(move || {
+            let mut buf = Buffer::default();
+            for _ in lengths {
+                let request = receive_thread(&mut buf, port, None).unwrap();
+                let to = request.reply;
+                let echo = Msg {
+                    id: i32::from(matches!(request.data, Cow::Borrowed(_))),
+                    data: request.data.into_owned(),
+                    ..Msg::default()
+                };
+                reply(&mut buf, to, &echo);
+            }
+            let control = receive(&mut buf, port).unwrap();
+            reply(&mut buf, control.reply, &Msg::default());
+            control.pid
+        });
+        let mut buf = Buffer::default();
+        for len in lengths {
+            let msg = Msg {
+                data: vec![7; len],
+                ..Msg::default()
+            };
+            let response = call_thread(&mut buf, port, reply_port, &msg).unwrap();
+            assert_eq!(response.data.as_ref(), msg.data);
+            assert_eq!(response.id, i32::from(len <= INLINE_MAX));
+            assert_eq!(matches!(response.data, Cow::Borrowed(_)), len <= INLINE_MAX);
+        }
+        let control = call(&mut buf, port, reply_port, &Msg::default()).unwrap();
+        assert_eq!(control.pid, std::process::id() as i32);
+        assert_eq!(worker.join().unwrap(), control.pid);
+        drop_own_send(port);
+        destroy_receive(port);
+        destroy_receive(reply_port);
+    }
 }

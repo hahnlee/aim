@@ -277,6 +277,24 @@ static void values(void) {
 static void unified(void) {
   CHECK(mkdir("/sys/fs/cgroup/a", 0755) == 0);
   CHECK(mkdir("/sys/fs/cgroup/b", 0755) == 0);
+  DIR* dir = opendir("/sys/fs/cgroup/a");
+  CHECK(dir != NULL);
+  unsigned controls = 0;
+  struct dirent* ent;
+  while ((ent = readdir(dir))) {
+    if (ent->d_name[0] == '.') continue;
+    struct stat by_name, by_fd;
+    CHECK(fstatat(dirfd(dir), ent->d_name, &by_name, 0) == 0);
+    CHECK(S_ISREG(by_name.st_mode) && by_name.st_ino == ent->d_ino);
+    int control = openat(dirfd(dir), ent->d_name, O_RDONLY);
+    CHECK(control >= 0 && fstat(control, &by_fd) == 0);
+    CHECK(by_fd.st_ino == by_name.st_ino && by_fd.st_mode == by_name.st_mode);
+    CHECK(write(control, "0", 1) == -1 && errno == EBADF);
+    close(control);
+    controls++;
+  }
+  CHECK(controls == 4);
+  closedir(dir);
   char value[256], pid[16];
   snprintf(pid, sizeof pid, "%d", getpid());
   CHECK(get("/sys/fs/cgroup/a/cgroup.controllers", value, sizeof value) == 0 && !*value);
@@ -323,7 +341,9 @@ static void* idle(void* arg) {
 
 // After execve the new program's threads are in its main thread's group,
 // whatever group a thread of the old program was moved to alone.
-static int after_exec(void) {
+static int after_exec(int control) {
+  struct stat st;
+  if (fstat(control, &st) || !S_ISREG(st.st_mode) || fcntl(control, F_GETFL) != O_PATH) return 5;
   char seen[64];
   pthread_t t;
   if (pthread_create(&t, NULL, report, seen) != 0 || pthread_join(t, NULL) != 0) return 1;
@@ -339,6 +359,21 @@ static void exec_drops_threads(void) {
   CHECK(mkdir("/dev/cpuset/ex", 0755) == 0);
   CHECK(get("/dev/cpuset/cpus", value, sizeof value) == 0);
   CHECK(put("/dev/cpuset/ex/cpus", value) == 0 && put("/dev/cpuset/ex/mems", "0") == 0);
+  int path = open("/dev/cpuset/ex/tasks", O_PATH | O_CLOEXEC);
+  CHECK(path >= 0);
+  int control = dup(path);
+  CHECK(control >= 0 && close(path) == 0);
+  struct stat st, by_name;
+  CHECK(fstat(control, &st) == 0 && S_ISREG(st.st_mode));
+  CHECK(stat("/dev/cpuset/ex/tasks", &by_name) == 0 && by_name.st_ino == st.st_ino);
+  CHECK(fchdir(control) == -1 && errno == ENOTDIR);
+  CHECK(openat(control, "cpus", O_RDONLY) == -1 && errno == ENOTDIR);
+  CHECK(read(control, value, 1) == -1 && errno == EBADF);
+  char link[64];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", control);
+  int reopened = open(link, O_RDONLY);
+  CHECK(reopened >= 0 && fstat(reopened, &st) == 0 && st.st_ino == by_name.st_ino);
+  close(reopened);
   FORK_OR_SKIP(child);
   if (child == 0) {
     volatile long tid = 0;
@@ -348,11 +383,13 @@ static void exec_drops_threads(void) {
     char id[16];
     snprintf(id, sizeof id, "%ld", tid);
     if (put("/dev/cpuset/ex/tasks", id) != 0) _exit(3);
-    execl(program, program, "after-exec", (char*)NULL);
+    snprintf(id, sizeof id, "%d", control);
+    execl(program, program, "after-exec", id, (char*)NULL);
     _exit(4);
   }
   int status;
   CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  close(control);
   CHECK(rmdir("/dev/cpuset/ex") == 0);
 }
 
@@ -430,7 +467,7 @@ static void membership_files_unlisted(void) {
 }
 
 int main(int argc, char** argv) {
-  if (argc > 1 && strcmp(argv[1], "after-exec") == 0) return after_exec();
+  if (argc == 3 && strcmp(argv[1], "after-exec") == 0) return after_exec(atoi(argv[2]));
   program = argv[0];
   RUN(mounts);
   RUN(moves);

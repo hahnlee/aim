@@ -294,7 +294,9 @@ fn read(scope: Scope, name: &str) -> Result<Vec<u8>, Errno> {
 
 /// open of a configuration file under `/proc/sys/net/ipv6/conf` (`rest`
 /// is the path below it). None: not one.
-pub fn open(rest: &str, read_access: bool, write: bool, cloexec: bool) -> Option<i64> {
+pub fn open(rest: &str, flags: u64) -> Option<i64> {
+    let read_access = flags & 3 != 1;
+    let write = flags & 3 != 0;
     let (scope, name) = file(rest)?;
     let m = if privileged() {
         mode(name) >> 6
@@ -311,14 +313,15 @@ pub fn open(rest: &str, read_access: bool, write: bool, cloexec: bool) -> Option
         Err(e) if read_access => return Some(-(e as i64)),
         Err(_) => Vec::new(),
     };
-    Some(super::knob::open(
+    Some(super::control::transaction(
+        &format!("/proc/sys/net/ipv6/conf/{rest}"),
         &contents,
-        cloexec,
-        super::knob::Knob::Ipv6(scope, name.into()),
+        flags,
+        write.then(|| super::knob::Knob::Ipv6(scope, name.into())),
     ))
 }
 
-pub(super) fn write(scope: Scope, name: &str, b: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+pub(super) fn write(scope: Scope, name: &str, b: &[u8]) -> Result<Option<i32>, Errno> {
     let (_, mtu) = netif::conf6(scope)?;
     if name == "stable_secret" {
         return set_secret(scope, b).map(|()| None);
@@ -333,7 +336,7 @@ pub(super) fn write(scope: Scope, name: &str, b: &[u8]) -> Result<Option<Vec<u8>
         },
     )?;
     netif::set_conf6(scope, name, value)?;
-    Ok(Some(format!("{value}\n").into_bytes()))
+    Ok(Some(value))
 }
 
 /// `addrconf_sysctl_stable_secret`'s write: an IPv6 address; `all` has

@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Mutex, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering::SeqCst},
 };
 
@@ -57,7 +57,10 @@ impl Record {
 const _: () = assert!(std::mem::size_of::<Record>() as u64 == RECORD);
 const SIZE: usize = (HEADER + (PID_MAX - FIRST) as u64 * RECORD) as usize;
 
-struct Mapping(usize);
+struct Mapping {
+    addr: usize,
+    inode: (u64, u64),
+}
 // SAFETY: shared records contain only atomics; the mapping lives with its owner.
 unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
@@ -65,12 +68,12 @@ impl Mapping {
     fn record(&self, tid: i32) -> &Record {
         // SAFETY: all callers check FIRST <= tid < PID_MAX; the file has SIZE
         // bytes and the record is naturally aligned in its shared mapping.
-        unsafe { &*((self.0 + offset(tid) as usize) as *const Record) }
+        unsafe { &*((self.addr + offset(tid) as usize) as *const Record) }
     }
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.0 as *mut _, SIZE) };
+        unsafe { libc::munmap(self.addr as *mut _, SIZE) };
     }
 }
 
@@ -79,7 +82,7 @@ impl Drop for Mapping {
 static OWN: OnceLock<Namespace> = OnceLock::new();
 
 enum Namespace {
-    Shared(PathBuf, Mapping),
+    Shared(PathBuf, Arc<Mapping>),
     Process(Mutex<Local>),
 }
 
@@ -107,14 +110,22 @@ impl Local {
     }
 }
 
-struct Table(PrivateFile, Mapping);
+struct Table(PrivateFile, Arc<Mapping>);
 impl Table {
     fn open(dir: &Path, write: bool) -> io::Result<Self> {
+        let existing = match OWN.get() {
+            Some(Namespace::Shared(root, mapping)) if root == dir => Some(mapping),
+            _ => None,
+        };
+        Self::lock(dir, write, existing)
+    }
+
+    fn lock(dir: &Path, write: bool, existing: Option<&Arc<Mapping>>) -> io::Result<Self> {
         let file = PrivateFile::allocate(|| {
             OpenOptions::new()
                 .read(true)
                 .write(write)
-                .create(write)
+                .create(write && existing.is_none())
                 .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
                 .open(dir.join("task-ids"))
         })?;
@@ -127,9 +138,19 @@ impl Table {
                 return Err(error);
             }
         }
-        let mut file = file;
+        // Only the mapping is reusable. Each lock still needs its own open
+        // description, and it must protect the inode used by owner lookups.
+        use std::os::unix::fs::MetadataExt;
+        let stat = file.metadata()?;
+        let inode = (stat.dev(), stat.ino());
         let size = SIZE as u64;
-        let len = file.seek(SeekFrom::End(0))?;
+        let len = stat.len();
+        if let Some(mapping) = existing {
+            if len != size || inode != mapping.inode {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            return Ok(Self(file, mapping.clone()));
+        }
         if len == 0 && write {
             if unsafe { libc::ftruncate(file.as_raw_fd(), size as i64) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -151,7 +172,13 @@ impl Table {
         if mapped == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(file, Mapping(mapped as usize)))
+        Ok(Self(
+            file,
+            Arc::new(Mapping {
+                addr: mapped as usize,
+                inode,
+            }),
+        ))
     }
 
     fn read(&self, tid: i32) -> ProcessIdentity {
@@ -213,6 +240,10 @@ impl Drop for Reservation {
             }
             return;
         };
+        // A native fork child discards the copies of its parent's peers.
+        if self.owner.host_pid != std::process::id() as i32 {
+            return;
+        }
         let release = || -> io::Result<()> {
             let table = Table::open(dir, true)?;
             if table.read(self.tid) == self.owner {
@@ -456,6 +487,29 @@ mod tests {
         drop(last);
         assert_eq!(mapping.record(PID_MAX - 1).get().host_pid, 0);
         drop(next);
+    }
+
+    #[test]
+    fn reuse_requires_the_same_locked_inode() {
+        let dir = Dir::new();
+        let Table(file, mapping) = Table::open(&dir.0, true).unwrap();
+        drop(file);
+        let table = Table::lock(&dir.0, true, Some(&mapping)).unwrap();
+        assert!(Arc::ptr_eq(&table.1, &mapping));
+        drop(table);
+        let path = dir.0.join("task-ids");
+        std::fs::rename(&path, dir.0.join("old")).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(SIZE as u64)
+            .unwrap();
+        assert_eq!(
+            Table::lock(&dir.0, true, Some(&mapping))
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EIO)
+        );
     }
 
     #[test]

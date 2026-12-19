@@ -3,15 +3,11 @@
 //! linear blocks use them: `/dev/dma_heap/system`'s `DMA_HEAP_IOCTL_ALLOC`
 //! returns a dma-buf fd of the page-rounded size.
 //!
-//! A buffer is an unlinked host file, as an ashmem region is: `MAP_SHARED`
-//! mappings, `SEEK_END` for its size, fork, dup and descriptor passing work
-//! natively and across processes. The file carries marker flags
-//! ([`BUFFER`]) so that a dma-buf fd is recognized wherever it arrives; its
-//! name (`DMA_BUF_SET_NAME`) is in an extended attribute. The heap's node
-//! is such a file too, of no size, where a buffer is at least a page. Host memory is coherent, so the CPU
-//! access brackets of `DMA_BUF_IOCTL_SYNC` have nothing to flush.
-
+//! A shared VM object follows the open descriptor. The final page holds
+//! the buffer name and is excluded from the guest size and mmap range.
 use crate::errno::{self, EINVAL};
+use aim_storage::shm;
+use std::os::fd::IntoRawFd;
 
 /// `st_flags` of a dma-buf and of the heap node: neither ashmem's
 /// (`UF_NODUMP | UF_OPAQUE`) nor a memfd's (`UF_NODUMP | UF_HIDDEN`).
@@ -22,7 +18,7 @@ enum Kind {
     Heap,
     Buffer,
 }
-const NAME_XATTR: &std::ffi::CStr = c"dev.aim.dmabuf.name";
+const PREFIX: &str = "aimdma";
 const PAGE: u64 = 16384;
 /// The heaps there are: the system heap's node.
 const SYSTEM: &str = "/dev/dma_heap/system";
@@ -43,37 +39,52 @@ const VALID_FD_FLAGS: u64 = O_CLOEXEC | 3;
 /// The heap node's device number: a dynamic character major, minor 0.
 const RDEV: i32 = 248 << 24;
 
-/// An unlinked marked host file of `size`, published as a guest fd.
-fn marked_file(size: u64, cloexec: bool) -> i64 {
-    let mut tmpl = std::env::temp_dir()
-        .join("linux-abi-dmabuf.XXXXXX")
-        .into_os_string()
-        .into_encoded_bytes();
-    tmpl.push(0);
-    // SAFETY: mkstemp fills in the template; the name is removed at once.
-    unsafe {
-        let fd = libc::mkstemp(tmpl.as_mut_ptr().cast());
-        if fd < 0 {
-            return -(errno::last() as i64);
-        }
-        libc::unlink(tmpl.as_ptr().cast());
-        if libc::fchflags(fd, MARK) < 0 || libc::ftruncate(fd, size as i64) < 0 {
-            let e = errno::last();
-            libc::close(fd);
-            return -(e as i64);
-        }
-        super::fdtab::set_flags(fd, false, cloexec);
-        if let Err(error) = super::fdtab::publish_typed_guest(fd) {
-            libc::close(fd);
-            return -(error as i64);
-        }
-        fd as i64
-    }
+fn error(e: std::io::Error) -> i64 {
+    -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64)
 }
-
+fn allocate(size: u64, cloexec: bool) -> i64 {
+    let Some(len) = size.checked_add(PAGE) else {
+        return -(EINVAL as i64);
+    };
+    let file = match shm::create(PREFIX, len) {
+        Ok(f) => f,
+        Err(e) => return error(e),
+    };
+    let fd = file.into_raw_fd();
+    super::fdtab::set_flags(fd, false, cloexec);
+    if let Err(e) = super::fdtab::publish_typed_guest(fd) {
+        unsafe { libc::close(fd) };
+        return -(e as i64);
+    }
+    fd as i64
+}
+pub(super) fn describe(fd: i32, st: &mut libc::stat) -> bool {
+    if st.st_mode & libc::S_IFMT != 0 || st.st_size < PAGE as i64 {
+        return false;
+    }
+    let Some(id) = shm::identity(fd, PREFIX) else {
+        return false;
+    };
+    st.st_mode = libc::S_IFREG | 0o600;
+    st.st_ino = id;
+    st.st_flags = MARK;
+    st.st_size -= PAGE as i64;
+    true
+}
+pub(super) fn seek(fd: i32, offset: i64, whence: i32) -> Option<i64> {
+    let st = stat_of(fd)?;
+    if !is_buffer(&st) {
+        return None;
+    }
+    Some(match (offset, whence) {
+        (0, libc::SEEK_END) => st.st_size,
+        (0, libc::SEEK_SET) => 0,
+        _ => -(EINVAL as i64),
+    })
+}
 /// `openat` of a heap's node: None for other paths.
 pub fn open(guest: &str, flags: u64) -> Option<i64> {
-    (guest == SYSTEM).then(|| marked_file(0, flags & O_CLOEXEC != 0))
+    (guest == SYSTEM).then(|| allocate(0, flags & O_CLOEXEC != 0))
 }
 
 fn kind_of(st: &libc::stat) -> Option<Kind> {
@@ -96,7 +107,7 @@ pub fn is_buffer(st: &libc::stat) -> bool {
 fn stat_of(fd: i32) -> Option<libc::stat> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: fstat into a local buffer.
-    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st)
+    (unsafe { libc::fstat(fd, &mut st) } == 0 && describe(fd, &mut st)).then_some(st)
 }
 
 /// fstat of a heap fd shows its character device, as ueventd makes it
@@ -128,24 +139,22 @@ pub fn stat(guest: &str) -> Option<libc::stat> {
 }
 
 /// The name of a buffer, as `DMA_BUF_SET_NAME` set it.
-fn name(fd: i32) -> String {
-    let mut buf = [0u8; NAME_LEN];
-    // SAFETY: reading our attribute into a local buffer.
-    let n = unsafe {
-        libc::fgetxattr(
-            fd,
-            NAME_XATTR.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-            0,
-        )
-    };
-    if n <= 0 {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&buf[..n as usize]).into_owned()
+#[repr(C)]
+struct Label {
+    lock: aim_storage::kernfs::ProcessLock,
+    bytes: std::cell::UnsafeCell<[u8; NAME_LEN]>,
+}
+fn label(fd: i32, st: &libc::stat, set: Option<&[u8]>) -> std::io::Result<String> {
+    let view = shm::View::map(fd, st.st_size as u64, PAGE as usize)?;
+    let label = unsafe { &*view.ptr().cast::<Label>() };
+    let _guard = label.lock.lock()?;
+    let bytes = unsafe { &mut *label.bytes.get() };
+    if let Some(value) = set {
+        bytes.fill(0);
+        bytes[..value.len()].copy_from_slice(value);
     }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(NAME_LEN);
+    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
 /// Link text for `/proc/self/fd/N`: a buffer's dentry, `dmabuf:<name>`;
@@ -153,15 +162,14 @@ fn name(fd: i32) -> String {
 pub fn link_name(fd: i32, st: &libc::stat) -> Option<String> {
     match kind_of(st)? {
         Kind::Heap => Some(SYSTEM.to_string()),
-        Kind::Buffer => Some(format!("/dmabuf:{}", name(fd))),
+        Kind::Buffer => Some(format!("/dmabuf:{}", label(fd, st, None).ok()?)),
     }
 }
 
 /// mmap of a buffer: past its end is `EINVAL` (`dma_buf_mmap_internal`).
 /// None: not a buffer, or fine.
-pub fn before_mmap(fd: i32, len: u64, off: u64) -> Option<i64> {
-    let st = stat_of(fd)?;
-    match kind_of(&st)? {
+pub fn before_mmap(st: &libc::stat, len: u64, off: u64) -> Option<i64> {
+    match kind_of(st)? {
         Kind::Buffer if off.div_ceil(PAGE) + len.div_ceil(PAGE) > st.st_size as u64 / PAGE => {
             Some(-(EINVAL as i64))
         }
@@ -193,11 +201,13 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             if fd_flags & !VALID_FD_FLAGS != 0 || heap_flags != 0 {
                 return Some(-(EINVAL as i64));
             }
-            let size = len.div_ceil(PAGE) * PAGE;
+            let Some(size) = len.checked_next_multiple_of(PAGE) else {
+                return Some(-(EINVAL as i64));
+            };
             if size == 0 {
                 return Some(-(EINVAL as i64));
             }
-            let buffer = marked_file(size, fd_flags & O_CLOEXEC != 0);
+            let buffer = allocate(size, fd_flags & O_CLOEXEC != 0);
             if buffer >= 0 {
                 // SAFETY: the guest struct's fd field.
                 if let Err(error) =
@@ -226,11 +236,7 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             let Some(end) = bytes.iter().position(|&c| c == 0) else {
                 return Some(-(EINVAL as i64));
             };
-            // SAFETY: writing our attribute from the guest's bytes.
-            let r = unsafe {
-                libc::fsetxattr(fd, NAME_XATTR.as_ptr(), bytes.as_ptr().cast(), end, 0, 0)
-            };
-            if r < 0 { -(errno::last() as i64) } else { 0 }
+            label(fd, &st, Some(&bytes[..end])).map_or_else(error, |_| 0)
         }
         _ => -(libc::ENOTTY as i64),
     })
@@ -270,9 +276,12 @@ mod tests {
             (Some(Kind::Buffer), PAGE)
         );
         // The heap has no mmap; a buffer maps up to its end.
-        assert_eq!(before_mmap(heap, PAGE, 0), Some(-(libc::ENODEV as i64)));
-        assert_eq!(before_mmap(buf, PAGE, 0), None);
-        assert_eq!(before_mmap(buf, 2 * PAGE, 0), Some(-(EINVAL as i64)));
+        assert_eq!(
+            before_mmap(&stat_of(heap).unwrap(), PAGE, 0),
+            Some(-(libc::ENODEV as i64))
+        );
+        assert_eq!(before_mmap(&st, PAGE, 0), None);
+        assert_eq!(before_mmap(&st, 2 * PAGE, 0), Some(-(EINVAL as i64)));
         // CPU access brackets: read, write or both, start or end.
         assert_eq!(ioctl(buf, BUF_SYNC, [SYNC_RW].as_ptr() as u64), Some(0));
         assert_eq!(
@@ -296,6 +305,20 @@ mod tests {
             ioctl(buf, BUF_SET_NAME_B, [b'x'; NAME_LEN].as_ptr() as u64),
             Some(-(EINVAL as i64))
         );
+        let other = unsafe { libc::dup(buf) };
+        assert!(other >= 0);
+        assert_eq!(seek(other, 0, libc::SEEK_END), Some(PAGE as i64));
+        assert_eq!(
+            link_name(other, &stat_of(other).unwrap()).as_deref(),
+            Some("/dmabuf:c2buf")
+        );
+        let a = shm::View::map(buf, 0, PAGE as usize).unwrap();
+        let b = shm::View::map(other, 0, PAGE as usize).unwrap();
+        unsafe {
+            a.ptr().write_volatile(42);
+            assert_eq!(b.ptr().read_volatile(), 42);
+            libc::close(other);
+        }
         // Another fd's ioctl of these kinds is not ours.
         assert_eq!(ioctl(0, BUF_SYNC, 0), None);
         // SAFETY: our fds.

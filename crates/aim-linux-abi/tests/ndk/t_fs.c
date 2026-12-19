@@ -78,6 +78,18 @@ static void stat_layout(void) {
   CHECK(sx.stx_mtime.tv_sec == st.st_mtim.tv_sec);
   CHECK(stat("/system/bin/sh", &st2) == 0);
   CHECK(stat(p("missing"), &st2) == -1 && errno == ENOENT);
+  // Reusing a descriptor must switch between regular and socket metadata.
+  int saved = dup(fd), pair[2];
+  CHECK(saved >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  CHECK(dup2(pair[0], fd) == fd);
+  CHECK(fstat(fd, &st2) == 0 && S_ISSOCK(st2.st_mode));
+  CHECK(fstat(pair[0], &st) == 0 && st.st_ino == st2.st_ino);
+  CHECK(fchmod(saved, 0600) == 0 && dup2(saved, fd) == fd);
+  CHECK(fstat(fd, &st2) == 0 && S_ISREG(st2.st_mode) && (st2.st_mode & 0777) == 0600);
+  CHECK(stat(p("stat.txt"), &st) == 0 && st.st_ino == st2.st_ino && st.st_uid == st2.st_uid);
+  close(pair[0]);
+  close(pair[1]);
+  close(saved);
   close(fd);
   unlink(p("stat.lnk"));
   unlink(p("stat.txt"));
@@ -137,6 +149,18 @@ static void at_calls(void) {
   CHECK(fchmodat(dfd, "at/f", 0640, 0) == 0);
   struct stat st;
   CHECK(fstatat(dfd, "at/f", &st, 0) == 0 && (st.st_mode & 0777) == 0640);
+  CHECK(symlinkat("f", dfd, "at/ref") == 0);
+  CHECK(faccessat(dfd, "at/ref", R_OK, 0) == 0);
+  CHECK(write(fd, "abc", 3) == 3);
+  CHECK(fstatat(dfd, "at/ref", &st, 0) == 0 && st.st_size == 3);
+  // Finish a nested absolute link, then the relative target, then the
+  // caller's suffix. NOFOLLOW applies only to that final component.
+  CHECK(symlinkat(base, dfd, "absolute") == 0);
+  CHECK(symlinkat("../absolute/at", dfd, "at/again") == 0);
+  CHECK(fstatat(dfd, "at/again//ref", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode));
+  CHECK(fstatat(dfd, "at/again//ref", &st, 0) == 0 && S_ISREG(st.st_mode) && st.st_size == 3);
+  CHECK(unlinkat(dfd, "at/again", 0) == 0);
+  CHECK(unlinkat(dfd, "absolute", 0) == 0);
   CHECK(linkat(dfd, "at/f", dfd, "at/g", 0) == 0);
   CHECK(fstatat(dfd, "at/f", &st, 0) == 0 && st.st_nlink == 2);
   struct timespec ts[2] = {{1000000000, 0}, {1000000000, 500}};
@@ -149,7 +173,12 @@ static void at_calls(void) {
   CHECK(unlinkat(dfd, "at/f", 1) == -1 && errno == EINVAL);
   CHECK(unlinkat(dfd, "at/g", 0) == 0);
   CHECK(unlinkat(dfd, "at", AT_REMOVEDIR) == -1 && errno == ENOTEMPTY);
-  CHECK(unlinkat(dfd, "at/f", 0) == 0 && unlinkat(dfd, "at", AT_REMOVEDIR) == 0);
+  CHECK(unlinkat(dfd, "at/f", 0) == 0);
+  CHECK(faccessat(dfd, "at/ref", F_OK, 0) == -1 && errno == ENOENT);
+  CHECK(syscall(SYS_faccessat2, dfd, "at/ref", F_OK, AT_SYMLINK_NOFOLLOW) == 0);
+  CHECK(fstatat(dfd, "at/ref", &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode));
+  CHECK(unlinkat(dfd, "at/ref", 0) == 0);
+  CHECK(unlinkat(dfd, "at", AT_REMOVEDIR) == 0);
   CHECK(unlinkat(dfd, "at", 0) == -1 && errno == ENOENT);
   CHECK(mkdirat(dfd, "at", 0700) == 0);
   CHECK(remove(p("at")) == 0);
@@ -158,6 +187,40 @@ static void at_calls(void) {
   CHECK(mkdir("/system/new-dir", 0755) == -1 && errno == EROFS);
   CHECK(access("/system/build.prop", W_OK) == -1 && errno == EROFS);
   close(fd);
+  close(dfd);
+}
+
+// Following a relative link rechecks search access on its target's parent.
+static void openat_link_permissions(void) {
+  int dfd = open(base, O_RDONLY | O_DIRECTORY);
+  CHECK(dfd >= 0);
+  CHECK(mkdirat(dfd, "gate", 0755) == 0);
+  CHECK(fchownat(dfd, "gate", 10001, 10001, 0) == 0);
+  int fd = make("gate/file", "x");
+  CHECK(fd >= 0 && fchmod(fd, 0644) == 0);
+  close(fd);
+  CHECK(symlinkat("gate/file", dfd, "via") == 0);
+  fflush(stdout);
+  FORK_OR_SKIP(c);
+  if (c == 0) {
+    if (setresgid(10001, 10001, 10001) || setresuid(10001, 10001, 10001)) _exit(1);
+    int held = openat(dfd, "via", O_RDONLY);
+    if (held < 0) _exit(2);
+    if (fchmodat(dfd, "gate", 0600, 0)) _exit(3);
+    if (openat(dfd, "via", O_RDONLY) != -1 || errno != EACCES) _exit(4);
+    if (openat(dfd, "gate/missing", O_RDONLY) != -1 || errno != EACCES) _exit(5);
+    if (openat(dfd, "via", O_RDONLY | O_NOFOLLOW) != -1 || errno != ELOOP) _exit(6);
+    if (openat(dfd, "via", O_CREAT | O_EXCL | O_WRONLY, 0600) != -1 || errno != EEXIST)
+      _exit(7);
+    char b;
+    if (read(held, &b, 1) != 1 || b != 'x') _exit(8);
+    if (fchmodat(dfd, "gate", 0700, 0) || openat(dfd, "via", O_RDONLY) < 0) _exit(9);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(c, &status, 0) == c && WIFEXITED(status));
+  if (WEXITSTATUS(status)) printf("child failed at step %d\n", WEXITSTATUS(status));
+  CHECK(WEXITSTATUS(status) == 0);
   close(dfd);
 }
 
@@ -212,6 +275,24 @@ static void rename2(void) {
   CHECK(access(p("r1"), F_OK) == -1 && errno == ENOENT);
   unlink(p("r2"));
   unlink(p("r3"));
+}
+
+static void truncate_setid(void) {
+  int fd = make("setid", "abc");
+  CHECK(fd >= 0 && fchmod(fd, 06750) == 0);
+  fflush(stdout);
+  FORK_OR_SKIP(c);
+  if (c == 0) {
+    if (setresgid(10001, 10001, 10001) || setresuid(10001, 10001, 10001)) _exit(1);
+    struct stat st;
+    if (ftruncate(fd, 1) || fstat(fd, &st) || (st.st_mode & 07777) != 0750) _exit(2);
+    if (ftruncate(fd, 5) || fstat(fd, &st) || (st.st_mode & 07777) != 0750) _exit(3);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(c, &status, 0) == c && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  close(fd);
+  unlink(p("setid"));
 }
 
 static void sizes_and_sync(void) {
@@ -269,6 +350,20 @@ static void copies(void) {
   char b[8] = {0};
   CHECK(pread(dst, b, 4, 0) == 4 && !memcmp(b, "me p", 4));
   CHECK(pread(dst, b, 4, 100) == 4 && !memcmp(b, "copy", 4));
+  // A large request on a short file advances both implicit offsets only
+  // by the bytes copied. An EOF probe leaves them and the suffix alone.
+  CHECK(lseek(src, 5, SEEK_SET) == 5 && lseek(dst, 8, SEEK_SET) == 8);
+  CHECK(copy_file_range(src, NULL, dst, NULL, 1 << 30, 0) == 9);
+  CHECK(copy_file_range(src, NULL, dst, NULL, 1 << 30, 0) == 0);
+  CHECK(lseek(src, 0, SEEK_CUR) == 14 && lseek(dst, 0, SEEK_CUR) == 17);
+  char tail[9];
+  CHECK(pread(dst, tail, 9, 8) == 9 && !memcmp(tail, "me please", 9));
+  CHECK(pread(dst, b, 4, 100) == 4 && !memcmp(b, "copy", 4));
+  int wo = open(p("src"), O_WRONLY);
+  CHECK(wo >= 0);
+  CHECK(copy_file_range(wo, NULL, dst, NULL, 1 << 30, 0) == -1 && errno == EBADF);
+  CHECK(lseek(dst, 0, SEEK_CUR) == 17);
+  close(wo);
   int pp[2];
   pipe(pp);
   loff_t s0 = 0;
@@ -429,6 +524,43 @@ static void tmpfile_and_linkat(void) {
   close(dfd);
 }
 
+// No entry survives until read, so a directory snapshot alone loses the batch.
+static void inotify_transient(void) {
+  CHECK(mkdir(p("batch"), 0700) == 0);
+  int in = inotify_init1(IN_NONBLOCK);
+  int wd = inotify_add_watch(in, p("batch"), IN_CREATE | IN_DELETE | IN_MOVE);
+  CHECK(wd > 0);
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    close(in);
+    if (mkdir(p("batch/a"), 0700) || rename(p("batch/a"), p("batch/b")) || rmdir(p("batch/b"))) _exit(1);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  char buf[4096];
+  ssize_t n = read(in, buf, sizeof buf);
+  size_t off = 0;
+  unsigned cookie = 0;
+  unsigned masks[] = {IN_CREATE, IN_MOVED_FROM, IN_MOVED_TO, IN_DELETE};
+  for (int i = 0; i < 4; ++i) {
+    if (n <= 0 || off + sizeof(struct inotify_event) > (size_t)n) {
+      CHECK(0);
+      break;
+    }
+    struct inotify_event* e = (struct inotify_event*)(buf + off);
+    CHECK(e->wd == wd && e->mask == (masks[i] | IN_ISDIR));
+    CHECK(e->len && !strcmp(e->name, i < 2 ? "a" : "b"));
+    if (i == 1) cookie = e->cookie;
+    if (i == 2) CHECK(cookie && e->cookie == cookie);
+    off += sizeof(*e) + e->len;
+  }
+  CHECK(n > 0 && off == (size_t)n);
+  CHECK(read(in, buf, sizeof buf) == -1 && errno == EAGAIN);
+  close(in);
+  CHECK(rmdir(p("batch")) == 0);
+}
+
 static void inotify_dir(void) {
   mkdir(p("watch"), 0755);
   int in = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -489,7 +621,11 @@ static void inotify_write_into_entry(void) {
   CHECK(write(fd, "data", 4) == 4);
   close(fd);
   CHECK(next_named(in, IN_CLOSE_WRITE, "w"));
-  fd = open(p("written/w"), O_WRONLY | O_TRUNC | O_CLOEXEC);
+  CHECK(open(p("written/w"), O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0600) == -1 && errno == EEXIST);
+  struct stat before;
+  CHECK(stat(p("written/w"), &before) == 0 && before.st_size == 4);
+  fd = open(p("written/w"), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  CHECK(fd >= 0 && fstat(fd, &before) == 0 && before.st_size == 0);
   CHECK(fd >= 0 && write(fd, "again", 5) == 5);
   close(fd);
   CHECK(next_named(in, IN_CLOSE_WRITE, "w"));
@@ -539,14 +675,17 @@ int main(int argc, char** argv) {
   RUN(stat_layout);
   RUN(getdents_types);
   RUN(at_calls);
+  RUN(openat_link_permissions);
   RUN(owners_across_fork);
   RUN(rename2);
+  RUN(truncate_setid);
   RUN(sizes_and_sync);
   RUN(copies);
   RUN(splice_through_a_pipe);
   RUN(memfd_and_seals);
   RUN(tmpfile_and_linkat);
   RUN(inotify_dir);
+  RUN(inotify_transient);
   RUN(inotify_unwatched_changes);
   RUN(inotify_write_into_entry);
   DONE();

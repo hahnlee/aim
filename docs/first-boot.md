@@ -3,10 +3,8 @@
 Status: implemented (#565): item 4, the data image as a clone (#563);
 item 1, the device's APK compiled in the image; item 3, PackageManager's
 state and the permission module's state in a build-time template ("The
-template"). Item 2, the package parser cache, is not shipped: it depends
-on the device's locale (#722). A first boot reached
-`sys.boot_completed` in about 4.9 s with the cache shipped; parsing on
-the device adds 0.2-0.5 s to it (item 2).
+template"). Item 2, the package parser cache, is reused only on a
+matching locale and display density (#722).
 
 A first boot (a new data directory) reaches `sys.boot_completed` in about
 11 s, a repeat boot of the same data in about 5.4 s. The difference is
@@ -118,13 +116,14 @@ AOSP quirk), and its first boot runs in the factory locale
 boot (`setprop persist.sys.locale` in `early-init` and again in `post-fs-data`,
 docs/mac-settings.md).
 
-A cache made by the build boot would therefore carry the build Mac's
-language into every data directory. **The template does not ship it.**
-The device's first boot parses every package as a repeat boot without a
-cache does (`preparePackageParserCache` makes the directory) and writes
-the cache in the device's own locale, as a first boot without a template
-does. A later change of the Mac's language keeps the entries, as on a
-phone.
+The image and SKU select the template. Its private `parser-config`
+marker records the build boot's `persist.sys.locale` and
+`ro.sf.lcd_density`. Before placing any files, guest-init compares them
+with the new boot's properties. An absent marker, unknown configuration
+or mismatch discards the staged cache. PMS then parses in the device's
+own configuration. The marker never enters Android's data tree.
+On a match PMS still checks the fingerprint and APK mtimes. Later
+language changes leave existing DATA alone, as on a phone.
 
 Checked 2026-10-02 (ops checks fbcache-1 and -2, Mac in `ko-KR`): the
 285 entries of a template first boot and of a first boot without a
@@ -175,6 +174,8 @@ module:
 | `system/packages.xml`, its `.reservecopy`, `system/packages.list` | package settings; the uid list for native daemons |
 | `system/users/0/package-restrictions.xml`, its `.reservecopy` | user 0's package state: installed, enabled, stopped, preferred activities |
 | `app/~~*/<pkg>-*/` of the three stubs | the decompressed APKs and their `oat/` |
+| `resource-cache/*apk@idmap` | Android-generated mappings for product, system_ext and vendor overlay APKs. Android still verifies them. Fabricated overlays and APKs under `/data` are excluded. |
+| `system/package_cache/` | system package parcels for matching locale and density only |
 | `dalvik-cache/arm64/` | what first-boot dexopt compiled for the APKs inside APEXes |
 | `misc/apexdata/com.android.permission/access.abx`; `misc_de/0/apexdata/com.android.permission/{access.abx,runtime-permissions.xml,roles.xml}`; each with its `.reservecopy` | the permission module's state of the device and of user 0: runtime permissions with their flags and app ops, the default grants' fingerprint, roles (the user's decision on #565) |
 
@@ -200,7 +201,7 @@ first boot for every owner but PMS):
 | EntropyMixer | `system/entropy.dat` | the random seed |
 | keystore2 | `misc/keystore/` | keys and per-user super keys |
 | LockSettings, gatekeeper, recoverable keystore | `system_de/0/spblob/`, `system/locksettings.db`, `system/recoverablekeystore.db` | the user's synthetic password and its keys |
-| odsign | `misc/odsign/` | its signing key's certificate |
+| odsign | `misc/odsign/` and ART's `cache-info.xml` | the signing key is per-device. Without its signed manifest, odsign removed the staged metadata and odrefresh regenerated it on restart. |
 | bootstat | `misc/bootstat/` | the factory reset time is the device's first boot |
 | AccountManager, usage stats, app ops, jobs, notifications, dropbox, logs | their files | per-device history |
 | Apps | their data directories | GMS and GSF create device identifiers there |
@@ -286,7 +287,7 @@ original's first boot at build time and keeps the shipped set of item 3:
    (`aim_storage::copy`). A copy into a fresh volume, not a deletion
    from the used one: the used volume's freed blocks would still hold
    its keys and seeds.
-4. **Publish.** `target/aim/userdata/userdata-<image>-<sku>.asif` (the
+4. **Publish.** `target/aim/userdata/userdata-v2-<image>-<sku>.asif` (the
    derived image's identity, the SKU the build boot's guest-init gave
    the device), with `.sha256`, the shipped files and their sha256.
    The node takes about 30-40 s of a build whose derived image changed
@@ -312,6 +313,13 @@ gets the templates' directory as an argument (`--userdata DIR`, from
 `cargo aim boot` and aimctl) and picks the template of the booted image's
 identity and the device's SKU (`aim_storage::data::template`), else the
 empty image `DIR/empty.asif`. Without either, the image is created empty.
+
+With a single v2 candidate for the image, attachment overlaps host SKU
+discovery. The clone holds only a private `pending-template/<name>` tree.
+After mounting, guest-init checks the embedded name against the image and
+SKU before renaming it to `template`. A mismatch is renamed out of
+consideration before deletion, leaving empty DATA. Multiple candidates
+require selection before cloning. Older templates need a rebuild.
 
 The first boot then runs the original from that state: PMS as on a repeat
 boot, every other owner as on a first boot, generating the device's own
@@ -413,8 +421,12 @@ remain separate runtime gates.
 
 ## Image changes and existing data
 
-- **New data directories** take the template of the image they boot, so
-  they always match it.
+- **New data directories** select a template by image identity and SKU,
+  falling back to `empty.asif` if none matches. For a first-boot benchmark,
+  pass the template directory with `--userdata` and leave the data image
+  absent. Manually copying an [old template](https://github.com/hahnlee/aim/issues/3188)
+  as existing data triggered an SSAID migration crash in SettingsProvider
+  in four trials. That template lacked a completed first boot.
 - **Existing data directories** never take a template: `DataImage::attach`
   clones only when there is no image. Users' data is not touched.
 - **When the image changes under existing data**, native init publishes
@@ -490,6 +502,6 @@ time (#529 and the pre-zygote work).
 3. The `userdata` node shipping the parser cache alone (item 2), with the
    structure check: proves the build boot, the copy with owners, labels
    and mtimes, and the keys. The cache later proved to depend on the
-   locale and left the template (#722).
+   locale (#722), so reuse now requires matching configuration.
 4. PMS's state (item 3), after the decision, with the parity check and
    CTS against an original first boot.

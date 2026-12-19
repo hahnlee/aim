@@ -29,6 +29,7 @@ pub mod executor;
 pub mod fscrypt;
 pub mod fsops;
 pub mod futex;
+mod gpu;
 pub mod guest_inode;
 pub mod identity;
 pub mod launch;

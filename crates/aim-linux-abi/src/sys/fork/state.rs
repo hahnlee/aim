@@ -15,7 +15,7 @@
 use std::path::PathBuf;
 
 use crate::sys::{
-    ashmem, attrs, cgroup, copies, cred, fdtab, mem, memfd, misc, process, procfs, pstate, ptrace,
+    attrs, cgroup, copies, cred, fdtab, mem, memfd, misc, process, procfs, pstate, ptrace,
     selinuxfs, signal, sync_file, thread, wait,
 };
 
@@ -152,6 +152,15 @@ impl<'a> Reader<'a> {
             self.bad
         )
     }
+    pub fn fail_descriptor(&mut self, stage: &'static str, fd: i32, error: crate::errno::Errno) {
+        if self.intact() {
+            self.stage(stage);
+            self.owner_error = Some(error);
+            crate::diag!("fork descriptor restore: owner={stage} fd={fd} errno={error}");
+        }
+        self.invalidate();
+    }
+
     pub fn invalidate(&mut self) {
         if self.failure.is_none() {
             self.failure = Some((self.stage, self.total - self.buf.len()));
@@ -234,7 +243,7 @@ impl<'a> Reader<'a> {
 /// than the memory it describes, as on Linux, where fork copies them
 /// together.
 pub fn save_process(w: &mut Writer) {
-    w.u32(0x46444e10);
+    w.u32(0x46444e12);
     crate::xrt::fork_save(w);
     crate::diag::fork_save(w);
     crate::patch::fork_save(w);
@@ -247,7 +256,7 @@ pub fn save_process(w: &mut Writer) {
     mem::fork_save(w);
     copies::fork_save(w);
     memfd::fork_save(w);
-    ashmem::fork_save(w);
+
     attrs::fork_save(w);
     selinuxfs::fork_save(w);
 }
@@ -255,9 +264,9 @@ pub fn save_process(w: &mut Writer) {
 /// The descriptors and what goes with them, which the child inherits when
 /// it is spawned: saved with the fd table, before the spawn; it follows
 /// [`save_process`] in the blob.
-pub fn save_files(w: &mut Writer, mounts: &str) {
+pub fn save_files(w: &mut Writer, mounts: &str, slots: &[i32]) {
     w.str(mounts);
-    fdtab::fork_save(w);
+    fdtab::fork_save_slots(w, slots);
     ptrace::fork_save(w);
     sync_file::fork_save(w);
     signal::fork_save(w);
@@ -271,8 +280,8 @@ pub fn save_files(w: &mut Writer, mounts: &str) {
 pub fn restore(r: &mut Reader) -> bool {
     r.stage("state-version");
     let version = r.u32();
-    if version != 0x46444e10 {
-        eprintln!("fork state version: received={version:#x} expected=0x46444e10");
+    if version != 0x46444e12 {
+        eprintln!("fork state version: received={version:#x} expected=0x46444e12");
         r.invalidate();
         return false;
     }
@@ -305,7 +314,7 @@ pub fn restore(r: &mut Reader) -> bool {
     r.stage("memfd");
     memfd::fork_restore(r);
     r.stage("ashmem");
-    ashmem::fork_restore(r);
+
     r.stage("attrs");
     attrs::fork_restore(r);
     r.stage("selinuxfs");
@@ -330,7 +339,7 @@ pub fn restore(r: &mut Reader) -> bool {
     r.stage("gpu");
     let gpu = r.bytes();
     if gpu != aim_host_gpu::fork_state() {
-        crate::hostcall::mark_used();
+        crate::hostcall::mark_inherited();
     }
     aim_host_gpu::restore_fork_state(&gpu);
     if !r.intact() {
@@ -342,7 +351,7 @@ pub fn restore(r: &mut Reader) -> bool {
     memfd::reclaim();
     super::super::posix_locks::reset_fork();
     r.stage("posix-admission");
-    if let Err(error) = super::super::posix_locks::attach_fork() {
+    if let Err(error) = super::super::posix_locks::attach_fork(|| Ok(())) {
         r.owner_error = Some(error);
         crate::diag!("fork POSIX owner admission: errno {error}");
         return false;
@@ -487,6 +496,16 @@ mod tests {
         assert_eq!(
             tail.diagnostic(),
             "stage=descriptor-flags offset=8 total=9 remaining=1 invalid=false"
+        );
+        let mut descriptor = Reader::new(&[0; 8]);
+        descriptor.stage("fdtab");
+        descriptor.u64();
+        descriptor.fail_descriptor("publish", 4, crate::errno::EBADF);
+        descriptor.fail_descriptor("regular", 5, crate::errno::EIO);
+        assert_eq!(descriptor.owner_error(), Some(crate::errno::EBADF));
+        assert_eq!(
+            descriptor.diagnostic(),
+            "stage=publish offset=8 total=8 remaining=0 invalid=true"
         );
         let mut version = Reader::new(&[0; 8]);
         assert!(!restore(&mut version));

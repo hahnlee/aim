@@ -79,22 +79,29 @@ fn watch(kq: i32) {
     // SAFETY: an all-zero kevent is valid.
     let mut evs: [libc::kevent; 16] = unsafe { std::mem::zeroed() };
     loop {
-        // SAFETY: waiting for events into a local buffer.
-        let n = unsafe {
-            libc::kevent(
-                kq,
-                std::ptr::null(),
-                0,
-                evs.as_mut_ptr(),
-                evs.len() as i32,
-                std::ptr::null(),
-            )
-        };
-        if n < 0 && errno::last() == errno::EINTR {
+        let mut n = 0;
+        let mut error = 0;
+        super::fork::native::idle_wait(|| {
+            // SAFETY: the watcher holds no locks or strong targets while asleep.
+            n = unsafe {
+                libc::kevent(
+                    kq,
+                    std::ptr::null(),
+                    0,
+                    evs.as_mut_ptr(),
+                    evs.len() as i32,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                error = errno::last();
+            }
+        });
+        if n < 0 && error == errno::EINTR {
             continue;
         }
         if n < 0 {
-            crate::diag!("O_ASYNC watcher: errno {}", errno::last());
+            crate::diag!("O_ASYNC watcher: errno {error}");
             return;
         }
         for e in &evs[..n as usize] {
@@ -251,7 +258,7 @@ impl Source {
             // foreground group, and the description's O_ASYNC is the pty
             // keeper's.
             Some(Kind::Pty(_)) => (Some(Fasync::Tty), false),
-            None | Some(Kind::Sock(_) | Kind::Regular(_) | Kind::Memfd(_))
+            None | Some(Kind::Sock(_) | Kind::Regular(_) | Kind::Memory(_))
                 if super::fuse_client::get(fd).is_none() =>
             {
                 let fasync = Fasync::of(fd)?;
@@ -748,10 +755,13 @@ pub fn on_dup(old: i32, new: i32) {
 /// Fork: each file's guest fds, owner, kind and O_ASYNC registration's fd
 /// (Linux children share the file; here each process has a copy, which
 /// signals the owner too).
-pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
+pub(super) fn fork_save_slots(w: &mut super::fork_state::Writer, slots: &[i32]) {
     let files = lock(&FILES);
     let mut groups: Vec<(Vec<i32>, &Arc<File>)> = Vec::new();
     for (fd, file) in files.iter().flatten() {
+        if !slots.contains(fd) {
+            continue;
+        }
         match groups
             .iter_mut()
             .find(|(_, other)| Arc::ptr_eq(other, file))
@@ -789,6 +799,27 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
         }
         for fd in fds {
             files.insert(fd, file.clone());
+        }
+    }
+}
+
+// Darwin drops kqueues at fork. Forget their numbers before any new
+// descriptor can reuse them. Only the pinned ordinary file survived.
+pub(super) fn reset_child() {
+    let Some(watcher) = lock(&WATCHER).take() else {
+        return;
+    };
+    fdtab::unhide(watcher.kq);
+    for (&fd, file) in lock(&FILES).iter().flatten() {
+        if let Some(armed) = lock(&file.armed).take() {
+            fdtab::unhide(armed.kq);
+            close_private(armed.held);
+            lock(&RESTORED).push((fd, armed.fd, file.clone()));
+        }
+    }
+    for (_, kind) in fdtab::fds_where(|k| matches!(k, fdtab::Kind::Inotify(_))) {
+        if let fdtab::Kind::Inotify(ino) = kind {
+            ino.discard_watcher();
         }
     }
 }
@@ -1080,7 +1111,7 @@ mod tests {
         assert!(alias >= 0);
 
         let mut w = Writer::default();
-        fork_save(&mut w);
+        fork_save_slots(&mut w, &crate::sys::fd_visibility::visible());
         let blob = w.into_bytes();
         let saved = lock(&FILES).take();
         let mut r = Reader::new(&blob);
@@ -1352,7 +1383,7 @@ mod tests {
         let [a, b] = socketpair();
         assert_eq!(fcntl(a, F_SETSIG, 40), 0);
         let mut w = Writer::default();
-        fork_save(&mut w);
+        fork_save_slots(&mut w, &crate::sys::fd_visibility::visible());
         let blob = w.into_bytes();
         let parent = lock(&FILES).take();
         let mut r = Reader::new(&blob);

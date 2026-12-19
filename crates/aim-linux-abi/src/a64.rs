@@ -129,6 +129,36 @@ pub fn classify(w: u32) -> Option<(Kind, u32)> {
     }
 }
 
+/// Skip groups without a possible system instruction or shadow stack access.
+/// The masks retain only bits shared by every encoding in each family.
+pub(crate) fn scan(bytes: &[u8], mut visit: impl FnMut(usize, Kind, u32)) {
+    const SYS: u32 = !((SVC0 ^ MRS_TPIDR_EL0) | (SVC0 ^ MSR_TPIDR_EL0) | (SVC0 ^ MRS_CTR_EL0) | 31);
+    const SCS: u32 = !(SCS_PUSH ^ SCS_POP);
+    let words = bytes.as_chunks::<4>().0;
+    let mut check = |i: usize, word| {
+        if let Some((kind, rt)) = classify(word) {
+            visit(4 * i, kind, rt);
+        }
+    };
+    const LANES: usize = 4;
+    let (blocks, tail) = words.as_chunks::<LANES>();
+    for (i, block) in blocks.iter().enumerate() {
+        let lanes = block.map(u32::from_le_bytes);
+        let mut any = false;
+        for w in lanes {
+            any |= (w & SYS == SVC0 & SYS) | (w & SCS == SCS_PUSH & SCS);
+        }
+        if any {
+            for (j, word) in lanes.into_iter().enumerate() {
+                check(i * LANES + j, word);
+            }
+        }
+    }
+    for (j, &word) in tail.iter().enumerate() {
+        check(blocks.len() * LANES + j, u32::from_le_bytes(word));
+    }
+}
+
 // ---- encoders -------------------------------------------------------------
 
 pub const SP: u32 = 31;
@@ -266,6 +296,44 @@ pub fn stub_for(kind: Kind, rt: u32, ctr_el0: u32, stub: u64, site: u64) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_scan_matches_scalar_at_all_alignments_and_tails() {
+        let words: Vec<_> = (0..32)
+            .flat_map(|rt| {
+                [
+                    0,
+                    SVC0,
+                    MRS_TPIDR_EL0 | rt,
+                    SCS_POP,
+                    MSR_TPIDR_EL0 | rt,
+                    MRS_CTR_EL0 | rt,
+                    SCS_PUSH,
+                    MRS_TPIDRRO_EL0 | rt,
+                    u32::MAX,
+                ]
+            })
+            .collect();
+        let mut bytes = vec![0xff];
+        bytes.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+        for first in 0..4 {
+            for trim in 0..16 {
+                let slice = &bytes[1 + 4 * first..bytes.len() - trim];
+                let expected: Vec<_> = slice
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &w)| {
+                        classify(u32::from_le_bytes(w)).map(|(k, r)| (4 * i, k, r))
+                    })
+                    .collect();
+                let mut actual = Vec::new();
+                scan(slice, |o, k, r| actual.push((o, k, r)));
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     std::arch::global_asm!(
         ".globl _a64_reference",

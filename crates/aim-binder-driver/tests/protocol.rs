@@ -188,6 +188,50 @@ fn handle_zero_references_and_context_manager_rules() {
 }
 
 #[test]
+fn translated_handles_reuse_gaps_and_roll_back_a_failed_batch() {
+    let driver = Driver::new();
+    let q = context_manager(&driver, 0);
+    let p = Process::open(&driver, Device::Binder, P_PID, 10_001, 0);
+    let batch = |start: u64| {
+        let mut data = Parcel::new();
+        for i in start..start + 4 {
+            data.write_local_binder(i * 16, i * 16 + 8);
+        }
+        data
+    };
+    let send =
+        |data: &Parcel| p.transact(P_PID, Commands::new().transaction(0, 1, TF_ONE_WAY, data));
+    let receive = || {
+        let (tr, _) = find_transaction(&q.transact(Q_PID, &Commands::new()));
+        let handles: [u32; 4] = std::array::from_fn(|i| object_of(&tr, i).handle());
+        (tr.buffer, handles)
+    };
+    send(&batch(1));
+    let (buffer, handles) = receive();
+    assert_eq!(handles, [1, 2, 3, 4]);
+    q.flush(
+        Q_PID,
+        Commands::new().increfs(1).acquire(3).free_buffer(buffer),
+    );
+
+    // A bad final object must return all four descriptors to the receiver.
+    let mut bad = batch(5);
+    bad.write_handle(999);
+    assert!(names(&send(&bad)).contains(&"BR_FAILED_REPLY"));
+    send(&batch(9));
+    let (buffer, handles) = receive();
+    assert_eq!(handles, [2, 4, 5, 6]);
+    q.flush(
+        Q_PID,
+        Commands::new().free_buffer(buffer).release(3).decrefs(1),
+    );
+    send(&batch(13));
+    let (buffer, handles) = receive();
+    assert_eq!(handles, [1, 2, 3, 4]);
+    q.flush(Q_PID, Commands::new().free_buffer(buffer));
+}
+
+#[test]
 fn invalid_handles_and_errors_stop_the_write_stream() {
     let driver = Driver::new();
     let _q = context_manager(&driver, 0);
@@ -323,7 +367,7 @@ fn parked_reads_resume_on_work_interrupts_and_release() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         None
     );
     assert_eq!(resumed.load(Ordering::SeqCst), 0);
@@ -334,7 +378,12 @@ fn parked_reads_resume_on_work_interrupts_and_release() {
         Commands::new().transaction(0, 5, TF_ONE_WAY, &Parcel::new()),
     );
     assert_eq!(resumed.load(Ordering::SeqCst), 1);
-    q.ioctl(Q_PID, BINDER_WRITE_READ, &mut arg).unwrap();
+    assert_eq!(
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, || panic!(
+            "ready read parked"
+        )),
+        Some(Ok(()))
+    );
     let bwr = WriteRead::decode(&arg);
     let returns = parse_returns(&read[..bwr.read_consumed as usize]);
     assert_eq!(names(&returns), ["BR_NOOP", "BR_TRANSACTION"]);
@@ -352,20 +401,20 @@ fn parked_reads_resume_on_work_interrupts_and_release() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         None
     );
     assert_eq!(WriteRead::decode(&arg).write_consumed, free.len() as u64);
     driver.interrupt(q.handle, Q_PID);
     assert_eq!(resumed.load(Ordering::SeqCst), 2);
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         Some(Err(errno::EINTR))
     );
 
     // Release resumes it, and the retry finds the file gone.
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, resume),
         None
     );
     q.release();
@@ -759,14 +808,9 @@ fn security_context_only_for_nodes_that_ask() {
     q.become_context_manager(Q_PID, FLAT_BINDER_FLAG_TXN_SECURITY_CTX)
         .unwrap();
     q.flush(Q_PID, Commands::new().enter_looper());
-    let p = Process::open_with(
-        &driver,
-        Device::Binder,
-        P_PID,
-        10_001,
-        Some("u:r:untrusted_app:s0"),
-        0,
-    );
+    // An aligned label still needs another word for the NUL and padding.
+    let label = "u:r:untrusted_app:s0:c12";
+    let p = Process::open_with(&driver, Device::Binder, P_PID, 10_001, Some(label), 0);
     let mut parcel = Parcel::new();
     parcel.data = vec![1, 2, 3];
     p.flush(
@@ -775,7 +819,9 @@ fn security_context_only_for_nodes_that_ask() {
     );
     let (tr, secctx) = find_transaction(&q.transact(Q_PID, &Commands::new()));
     assert_eq!(data_of(&tr), [1, 2, 3]);
-    assert_eq!(read_c_string(secctx.unwrap()), "u:r:untrusted_app:s0");
+    let ctx = secctx.unwrap();
+    assert_eq!(read_c_string(ctx), label);
+    assert_eq!(read_guest(ctx + label.len() as u64, 8), [0; 8]);
     // The context sits inside the transaction's own buffer.
     assert!(secctx.unwrap() > tr.buffer && secctx.unwrap() < tr.buffer + BINDER_VM_SIZE as u64);
 }
@@ -1058,7 +1104,7 @@ fn flush_returns_parked_loopers_without_releasing_or_dropping_commands() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback),
         None
     );
     assert_eq!(resumed.load(Ordering::SeqCst), 0);
@@ -1079,7 +1125,7 @@ fn flush_returns_parked_loopers_without_releasing_or_dropping_commands() {
     }
     .encode();
     assert_eq!(
-        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback()),
+        q.ioctl_or_park(Q_PID, BINDER_WRITE_READ, &mut arg, callback),
         None
     );
     let mut payload = Parcel::new();

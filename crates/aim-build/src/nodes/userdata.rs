@@ -6,19 +6,18 @@
 //! - `userdata/empty`: `empty.asif`, an empty data image: an instant APFS
 //!   clone where making one costs about half a second of a first boot
 //!   (#563);
-//! - `userdata/template`: `userdata-<image>-<sku>.asif`, what the
+//! - `userdata/template`: `userdata-v2-<image>-<sku>.asif`, what the
 //!   original's first boot of the derived image writes that depends only
 //!   on the image and the SKU, for the derived image's identity and this
-//!   Mac's SKU, with `userdata-<image>-<sku>.sha256`, the files it holds:
+//!   Mac's SKU, with `userdata-v2-<image>-<sku>.sha256`, the files it holds:
 //!   PackageManager's settings and decompressed stubs, boot dexopt's
-//!   output, and the permission module's state (docs/first-boot.md, "What
-//!   can be made at build time"). A first boot from it runs the original
+//!   output, image overlay idmaps and the permission module's state
+//!   (docs/first-boot.md, "What can be made at build time"). A first boot from it runs the original
 //!   from that state: PackageManager and the permission module as on a
-//!   repeat boot, every other owner as on a first boot. PackageManager's
-//!   parser cache is not shipped: a parse resolves resource values for the
-//!   device's locale, so the device's first boot makes its own (#722).
+//!   repeat boot. Guest-init admits the parser cache only for the build
+//!   boot's locale and display density (#722).
 //!
-//! The files wait outside the guest's `/data` (`data::TEMPLATE_FILES`):
+//! The files wait outside the guest's `/data` (`data::PENDING_TEMPLATE`):
 //! `/data` is file-encrypted, so its directories get their policies from
 //! the new data directory's own keys, made at its first boot, and an
 //! unencrypted directory with entries could never get one (ADR 0016).
@@ -144,6 +143,37 @@ impl Drop for TemplateBoot {
     }
 }
 
+// idmap2 names compiled overlays after their APK path with '/' encoded as
+// '@'. Exclude fabricated overlays and anything installed under /data.
+fn image_idmap(name: &str) -> bool {
+    ["product@overlay@", "system_ext@overlay@", "vendor@overlay@"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        && name.ends_with(".apk@idmap")
+}
+
+fn volume_paths(volume: &Path, settings: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = vec![PathBuf::from(DALVIK_CACHE)];
+    if settings
+        .join(data::PARSER_CONFIG)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        paths.push(PathBuf::from(data::PARSER_CACHE));
+    }
+    let cache = Path::new("data/resource-cache");
+    for entry in fs::read_dir(volume.join(cache)).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(image_idmap)
+            && entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            paths.push(cache.join(name));
+        }
+    }
+    Ok(paths)
+}
+
 fn prepare_work(work: &Path) -> Result<(), String> {
     for name in ["boot", "template"] {
         data::remove(&work.join(name))?;
@@ -151,11 +181,6 @@ fn prepare_work(work: &Path) -> Result<(), String> {
     force_remove(work).map_err(|e| format!("{}: {e}", work.display()))
 }
 
-/// PackageManagerService's parser cache, named after the image's
-/// fingerprint: not shipped, as its entries hold resource values resolved
-/// for the build boot's locale (`<meta-data>` strings), which the original
-/// never re-resolves (#722).
-const CACHE: &str = "data/system/package_cache";
 /// What first-boot dexopt compiled for the APKs inside APEXes.
 const DALVIK_CACHE: &str = "data/dalvik-cache/arm64";
 const PACKAGES: &str = "data/system/packages.xml";
@@ -227,13 +252,13 @@ pub fn template() -> Node {
             Dep::order_only("host/linux-run"),
             Dep::order_only("host/aim-display"),
             Dep::order_only("host/aim-binderd"),
-            Dep::order_only("angle"),
+            Dep::order_only("gpu-daemon"),
         ],
         inputs: Vec::new(),
         // Named after the SKU, which the build boot names.
         outputs: Vec::new(),
         tools: Vec::new(),
-        recipe: 6,
+        recipe: 11,
         action: Action::UserdataTemplate,
         boot: true,
     }
@@ -278,7 +303,7 @@ pub fn run_template(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
         .ok_or("the derived image has no identity")?;
     let name = data::template_name(&identity, sku.as_deref());
     let from = DataImage::attach(&boot, None)?;
-    let mut volume_files = vec![PathBuf::from(DALVIK_CACHE)];
+    let mut volume_files = volume_paths(from.dir(), &settings)?;
     volume_files.extend(check(
         from.dir(),
         &settings,
@@ -289,6 +314,7 @@ pub fn run_template(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
         .iter()
         .flat_map(|(file, reserve)| [Some(*file), *reserve])
         .flatten()
+        .chain([data::PARSER_CONFIG])
         .map(PathBuf::from)
         .filter(|p| settings.join(p).exists())
         .collect();
@@ -337,6 +363,7 @@ fn isolated_output(config: &IsolatedTemplate) -> Result<PathBuf, String> {
     let output = canonical_future(&config.output)?;
     for input in [
         out(),
+        aim_paths::gpu_daemon(),
         config.image.clone(),
         config.host_runtime.clone(),
         config.display.clone(),
@@ -363,6 +390,8 @@ fn template_inputs(config: &IsolatedTemplate) -> Result<serde_json::Value, Strin
         "identity": aim_android_image::identity::read_tree_identity(&config.image)?.ok_or("template image has no identity")?,
         "overlay_receipt_sha256": hash(&config.image.join(".overlay-receipt"))?,
         "host_runtime": fs::canonicalize(&config.host_runtime).map_err(|error| error.to_string())?,
+        "gpu_daemon_sha256": crate::hash::tree_hash(&aim_paths::gpu_daemon())
+            .map_err(|error| format!("{}: {error}", aim_paths::gpu_daemon().display()))?,
         "guest_init_sha256": hash(&config.host_runtime.join("guest-init"))?,
         "linux_run_sha256": hash(&config.host_runtime.join("linux-run"))?,
         "posix_lock_holder_sha256": hash(&config.host_runtime.join("aim-lock-holder"))?,
@@ -432,12 +461,13 @@ pub fn run_isolated_template(ctx: &Ctx, config: &IsolatedTemplate) -> Result<(),
     )?;
     let name = data::template_name(&identity, sku.as_deref());
     let from = DataImage::attach(&data, None)?;
-    let mut volume_files = vec![PathBuf::from(DALVIK_CACHE)];
+    let mut volume_files = volume_paths(from.dir(), &settings)?;
     volume_files.extend(check(from.dir(), &settings, &config.image, &admission)?);
     let settings_files: Vec<_> = SETTINGS
         .iter()
         .flat_map(|(file, reserve)| [Some(*file), *reserve])
         .flatten()
+        .chain([data::PARSER_CONFIG])
         .map(PathBuf::from)
         .filter(|path| settings.join(path).exists())
         .collect();
@@ -492,9 +522,9 @@ fn publish(
 ) -> Result<(), String> {
     let template = work.join("template");
     let to = DataImage::attach(&template, Some(empty))?;
-    // Outside /data until guest-init places them (data::TEMPLATE_FILES).
-    let staged = to.dir().join(data::TEMPLATE_FILES);
-    fs::create_dir(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+    // Outside /data until guest-init places them (data::PENDING_TEMPLATE).
+    let staged = to.dir().join(data::PENDING_TEMPLATE).join(name);
+    fs::create_dir_all(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
     let mut files = Vec::new();
     for (from, paths) in sources {
         let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
@@ -608,8 +638,8 @@ fn first_boot_owned(
                 .arg("--data")
                 .arg(dir)
                 .arg("--run")
-                .arg("--gpu")
-                .arg(aim_paths::angle())
+                .arg("--gpu-daemon")
+                .arg(aim_paths::gpu_daemon())
                 .arg("--vulkan")
                 .arg(aim_paths::moltenvk())
                 .arg("--display")
@@ -734,6 +764,12 @@ fn first_boot_owned(
         completed.unwrap_or_default().as_secs_f64(),
         granted.unwrap_or_default().as_secs_f64(),
     ));
+    if let Some(config) = data::parser_config(
+        getprop("persist.sys.locale")?,
+        getprop("ro.sf.lcd_density")?,
+    ) {
+        fs::write(settings.join(data::PARSER_CONFIG), config).map_err(|e| e.to_string())?;
+    }
     let sku = getprop("ro.boot.product.vendor.sku")?.filter(|s| !s.is_empty());
     if isolated.is_some() {
         let events = guest.run(
@@ -977,7 +1013,7 @@ fn check(
     image: &Path,
     admission: &stubs::Admission,
 ) -> Result<Vec<PathBuf>, String> {
-    let cache = volume.join(CACHE);
+    let cache = volume.join(data::PARSER_CACHE);
     let caches: Vec<String> = fs::read_dir(&cache)
         .map_err(|e| format!("{}: {e}", cache.display()))?
         .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
@@ -1036,6 +1072,47 @@ fn check(
 mod isolation_tests {
     use super::*;
     #[test]
+    fn template_selects_only_image_overlay_idmaps() {
+        let root = std::env::temp_dir().join(format!("aim-idmaps-{}", std::process::id()));
+        let cache = root.join("data/resource-cache");
+        fs::create_dir_all(&cache).unwrap();
+        for name in [
+            "product@overlay@A.apk@idmap",
+            "vendor@overlay@B.apk@idmap",
+            "system_ext@overlay@C.apk@idmap",
+            "data@app@D.apk@idmap",
+            "product@overlay@A.frro@idmap",
+            "vendor@overlay@B.apk@idmap.tmp",
+        ] {
+            fs::write(cache.join(name), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("missing", cache.join("vendor@overlay@link.apk@idmap")).unwrap();
+        let mut paths = volume_paths(&root, &root).unwrap();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from(DALVIK_CACHE),
+                PathBuf::from("data/resource-cache/product@overlay@A.apk@idmap"),
+                PathBuf::from("data/resource-cache/system_ext@overlay@C.apk@idmap"),
+                PathBuf::from("data/resource-cache/vendor@overlay@B.apk@idmap"),
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn template_orders_the_renderer_before_first_boot() {
+        let node = template();
+        assert!(
+            node.deps
+                .iter()
+                .any(|d| d.node == "gpu-daemon" && d.order_only)
+        );
+        assert!(!node.deps.iter().any(|d| d.node == "angle"));
+    }
+
+    #[test]
     fn protected_inputs_and_symlink_aliases_cannot_be_outputs() {
         let directory =
             std::env::temp_dir().join(format!("aim-template-isolation-{}", std::process::id()));
@@ -1053,6 +1130,8 @@ mod isolation_tests {
             boot_timeout: DEFAULT_BOOT_TIMEOUT,
         };
         assert!(isolated_output(&config).is_ok());
+        config.output = aim_paths::gpu_daemon().join("must-not-create");
+        assert!(isolated_output(&config).is_err());
         config.output = out().join("must-not-create");
         assert!(isolated_output(&config).is_err());
         config.output = image.join("nested");

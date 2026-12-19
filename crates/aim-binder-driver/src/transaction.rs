@@ -118,17 +118,14 @@ impl State {
         in_reply_to_out: &mut Option<TxnId>,
     ) -> Result<(), Failure> {
         let oneway = !reply && tr.flags & TF_ONE_WAY != 0;
-        let delegated_sender = !reply
-            && self
-                .thread(proc, tid)
-                .is_some_and(|thread| thread.forwarded_sender.is_some());
-        let sender_credentials = if reply {
-            self.procs[&proc].creds.clone()
+        let forwarded = if reply {
+            None
         } else {
             self.thread(proc, tid)
                 .and_then(|thread| thread.forwarded_sender.clone())
-                .unwrap_or_else(|| self.procs[&proc].creds.clone())
         };
+        let delegated_sender = forwarded.is_some();
+        let sender_credentials = forwarded.unwrap_or_else(|| self.procs[&proc].creds.clone());
         let mut target_thread: Option<Tid> = None;
         let mut target_node: Option<NodeId> = None;
         let target_proc: ProcId;
@@ -211,17 +208,10 @@ impl State {
         }
 
         // The sender's security context, for nodes that asked for one.
-        let secctx: Option<Vec<u8>> = target_node
+        let secctx_space = target_node
             .filter(|n| self.nodes[n].txn_security_ctx)
-            .and_then(|_| sender_credentials.security_context.clone())
-            .map(|s| {
-                let mut bytes = s.into_bytes();
-                bytes.push(0);
-                bytes
-            });
-        let secctx_space = secctx
-            .as_ref()
-            .map(|s| align8(s.len() as u64).unwrap())
+            .and_then(|_| sender_credentials.security_context.as_ref())
+            .map(|s| align8(s.len() as u64 + 1).unwrap())
             .unwrap_or(0);
         let Some(extra_total) = extra_buffers_size.checked_add(secctx_space) else {
             self.release_target_node(target_node);
@@ -267,7 +257,6 @@ impl State {
                 to_parent: None,
                 code: tr.code,
                 flags: tr.flags,
-                sender_euid: sender_credentials.euid,
                 sender_credentials,
                 delegated_sender,
                 target_node,
@@ -287,6 +276,7 @@ impl State {
             Some(original) => s.identify_reply(original),
             None => s.identify(target_node),
         });
+        let mut records = Vec::new();
         let copied = self.copy_transaction(
             proc,
             tid,
@@ -295,11 +285,17 @@ impl State {
             buffer_offset,
             tr,
             extra_buffers_size,
-            secctx.as_deref(),
+            secctx_space,
             *in_reply_to_out,
             identify,
             guest,
+            &mut records,
         );
+        // A later object can fail. Publish the translated prefix before
+        // abort_transaction frees the buffer and drops its references.
+        if !records.is_empty() {
+            self.buffer_mut(target_proc, buffer_offset).unwrap().objects = records;
+        }
         let shadowed = match copied {
             Ok(shadowed) => shadowed,
             Err(failure) => {
@@ -499,12 +495,6 @@ impl State {
             .get_mut(&offset)
     }
 
-    fn record(&mut self, proc: ProcId, offset: usize, record: BufferRecord) {
-        if let Some(b) = self.buffer_mut(proc, offset) {
-            b.objects.push(record);
-        }
-    }
-
     /// Build the target buffer: data, offsets, scatter-gather payloads and
     /// the security context, with every object translated, then write it
     /// into the target's mapping in one copy. With `identify`, also the
@@ -520,10 +510,11 @@ impl State {
         buffer_offset: usize,
         tr: &TransactionData,
         extra_buffers_size: u64,
-        secctx: Option<&[u8]>,
+        secctx_space: u64,
         in_reply_to: Option<TxnId>,
         identify: Option<fn(&File) -> Option<FileId>>,
         guest: &mut dyn GuestProcess,
+        records: &mut Vec<BufferRecord>,
     ) -> Result<Option<(ShadowParcel, Vec<NodeId>)>, Failure> {
         let data_size = tr.data_size as usize;
         let offsets_size = tr.offsets_size as usize;
@@ -537,6 +528,20 @@ impl State {
                 alloc.user_address(buffer_offset),
             )
         };
+        // A full buffer of plain data needs no translation or zero padding.
+        if data_size == buffer_size
+            && identify.is_none()
+            && secctx_space == 0
+            && let Some(data) = guest.gathered_bytes(tr.buffer, data_size)
+            && data.len() == data_size
+        {
+            self.procs[&target_proc]
+                .receive
+                .as_ref()
+                .unwrap()
+                .write(buffer_offset, data);
+            return Ok(None);
+        }
         let off_start = align8(data_size as u64).unwrap() as usize;
         let sg_start = align8((off_start + offsets_size) as u64).unwrap() as usize;
         let sg_end = sg_start + extra_buffers_size as usize;
@@ -559,10 +564,13 @@ impl State {
             };
             (parcel, Vec::new())
         });
-        if let Some(ctx) = secctx {
-            let at = buffer_size - align8(ctx.len() as u64).unwrap() as usize;
-            image[at..at + ctx.len()].copy_from_slice(ctx);
-            self.txns.get_mut(&id).unwrap().security_ctx = vm_start + at as u64;
+        if secctx_space != 0 {
+            // The zero-filled image supplies the trailing NUL and alignment padding.
+            let at = buffer_size - secctx_space as usize;
+            let txn = self.txns.get_mut(&id).unwrap();
+            let ctx = txn.sender_credentials.security_context.as_ref().unwrap();
+            image[at..at + ctx.len()].copy_from_slice(ctx.as_bytes());
+            txn.security_ctx = vm_start + at as u64;
         }
 
         let accept_fds = match in_reply_to {
@@ -610,11 +618,7 @@ impl State {
                     let desc = self
                         .inc_ref_for_node(target_proc, node, strong, Some((proc, tid)))
                         .map_err(|e| fail(BR_FAILED_REPLY, e))?;
-                    self.record(
-                        target_proc,
-                        buffer_offset,
-                        BufferRecord::Handle { desc, strong },
-                    );
+                    records.push(BufferRecord::Handle { desc, strong });
                     fp.kind = if strong {
                         BINDER_TYPE_HANDLE
                     } else {
@@ -646,20 +650,12 @@ impl State {
                         fp.cookie = n.cookie;
                         self.inc_node(node, strong, false, None)
                             .map_err(|e| fail(BR_FAILED_REPLY, e))?;
-                        self.record(
-                            target_proc,
-                            buffer_offset,
-                            BufferRecord::Binder { node, strong },
-                        );
+                        records.push(BufferRecord::Binder { node, strong });
                     } else {
                         let desc = self
                             .inc_ref_for_node(target_proc, node, strong, None)
                             .map_err(|e| fail(BR_FAILED_REPLY, e))?;
-                        self.record(
-                            target_proc,
-                            buffer_offset,
-                            BufferRecord::Handle { desc, strong },
-                        );
+                        records.push(BufferRecord::Handle { desc, strong });
                         fp.binder = desc as u64;
                         fp.cookie = 0;
                     }
@@ -798,7 +794,7 @@ impl State {
             }
         }
 
-        let memory = self.procs[&target_proc].receive.clone().unwrap();
+        let memory = self.procs[&target_proc].receive.as_ref().unwrap();
         memory.write(buffer_offset, &image);
         self.txns.get_mut(&id).unwrap().fd_fixups = fixups;
         Ok(shadow)

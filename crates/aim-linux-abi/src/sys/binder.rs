@@ -40,13 +40,46 @@ pub fn file_class(fd: i32) -> Result<u32, i32> {
 pub(super) fn create_path(
     fd: i32,
     flags: u32,
-    reference: Option<&aim_binder_host::path_file::CharacterReference>,
+    reference: Option<&aim_binder_host::path_file::PathReference>,
 ) -> Result<std::os::fd::OwnedFd, i32> {
     let client = CLIENT.lock().unwrap();
     client
         .as_ref()
         .ok_or(crate::errno::ENODEV)?
         .create_path(fd, flags, reference)
+}
+
+pub(super) fn memfd_open(
+    id: i32,
+    fd: Option<i32>,
+    data: Vec<u8>,
+) -> Result<Vec<std::os::fd::OwnedFd>, i32> {
+    let client = CLIENT.lock().unwrap();
+    if let Some(c) = client.as_ref() {
+        return c.memfd_open(id, fd, data);
+    }
+    drop(client);
+    super::memfd::standalone::call(fd, |c| c.memfd_open(id, fd, data))
+}
+pub(super) fn truncate_memfd(fd: i32, len: u64) -> Result<(), i32> {
+    let client = CLIENT.lock().unwrap();
+    if let Some(c) = client.as_ref() {
+        return c.truncate_memfd(fd, len);
+    }
+    drop(client);
+    super::memfd::standalone::call(Some(fd), |c| c.truncate_memfd(fd, len))
+}
+
+pub(super) fn memfd_extent(
+    fd: i32,
+    offset: u64,
+) -> Result<(aim_binder_host::mach::Port, bool), i32> {
+    let client = CLIENT.lock().unwrap();
+    if let Some(c) = client.as_ref() {
+        return c.memfd_extent(fd, offset);
+    }
+    drop(client);
+    super::memfd::standalone::call(Some(fd), |c| c.memfd_extent(fd, offset))
 }
 
 /// The files whose pages the daemon's process shares (`sharedfile`); none
@@ -67,16 +100,58 @@ pub fn exec_reset() {
 
 /// Connect to the daemon serving bootstrap name `name`.
 pub fn init(name: &str) -> Result<(), String> {
+    connect(name)?;
+    let _ = NAME.set(name.to_string());
+    super::fdtab::refresh_capabilities()
+        .map_err(|e| format!("binder capability registry: errno {e}"))
+}
+
+fn connect(name: &str) -> Result<(), String> {
     let client =
         Client::connect(name).ok_or_else(|| format!("binder host '{name}' is not running"))?;
     *CLIENT.lock().unwrap() = Some(client);
     super::net::reset_socket_scm();
     super::net::init_socket_carriers()
-        .map_err(|error| format!("socket carrier initialization: errno {error}"))?;
-    let _ = NAME.set(name.to_string());
-    super::fdtab::refresh_capabilities()
-        .map_err(|e| format!("binder capability registry: errno {e}"))?;
+        .map_err(|error| format!("socket carrier initialization: errno {error}"))
+}
+
+pub(super) fn reconnect_child() -> Result<(), i32> {
+    aim_binder_host::client::after_native_fork();
+    if let Some(name) = NAME.get() {
+        // Native fork copies the classified guest fd table with its sockets.
+        // Only the transport and per-process Binder ports need replacing.
+        connect(name).map_err(|e| {
+            crate::diag!("fork Binder reconnect: {e}");
+            crate::errno::EIO
+        })?;
+    }
     Ok(())
+}
+
+pub(super) fn inherit_child_ports() -> Result<(), i32> {
+    if NAME.get().is_some() {
+        let client = CLIENT.lock().unwrap();
+        let client = client.as_ref().ok_or(ENODEV)?;
+        let mut ports = std::collections::HashMap::new();
+        for (fd, kind) in super::fdtab::fds_where(|k| matches!(k, Kind::Binder(_))) {
+            let Kind::Binder(mut file) = kind else {
+                unreachable!()
+            };
+            file.port = match ports.entry(file.port) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => *e.insert(client.inherit(fd)?),
+            };
+            super::fdtab::insert(fd, Kind::Binder(file));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn try_drain_sockets(buf: &mut aim_binder_host::mach::Buffer) -> Result<bool, i32> {
+    let Ok(client) = CLIENT.try_lock() else {
+        return Ok(false);
+    };
+    client.as_ref().ok_or(ENODEV)?.try_drain_sockets(buf)
 }
 
 pub(super) fn socket_carriers_configured() -> bool {
@@ -324,6 +399,15 @@ pub fn ioctl(fd: i32, cmd: u64, arg: u64) -> Option<i64> {
         let _ = file.interrupt(tid);
     };
     let r = super::signal::interruptible(&interrupt, || {
+        if cmd as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ
+            && super::fork::native::enabled()
+            && let Some(th) = super::thread::current()
+            && !th.fork_wait.start_binder()
+        {
+            // Drop the pin before acknowledging. The syscall dispatcher
+            // retries when there is no guest signal to deliver.
+            return Err(EINTR);
+        }
         file.ioctl(tid, cmd as u32, arg, &mut Guest::default())
     });
     Some(match r {
@@ -741,7 +825,11 @@ mod close_alias_tests {
         let duplicate = fs::dup([fd as u64, 0, 0, 0, 0, 0]);
         assert!(duplicate >= 0);
         let duplicate = duplicate as i32;
-        let pin = fdtab::pin_guest(duplicate).unwrap();
+        let pin = fdtab::pin_binder_ioctl(duplicate).unwrap();
+        let second = std::thread::spawn(move || fdtab::pin_binder_ioctl(fd).unwrap())
+            .join()
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&pin, &second));
         let pinned = pin.descriptor().as_raw_fd();
         assert!(fdtab::is_hidden(pinned));
         assert_eq!(lookup(pinned).unwrap().fd, pinned);
@@ -775,6 +863,9 @@ mod close_alias_tests {
         assert_eq!(byte, b'x');
         assert_eq!(lookup(pinned).unwrap().port, 0);
         drop(pin);
+        assert!(lookup(pinned).is_some());
+        drop(second);
+        assert!(lookup(pinned).is_none());
         if replacement.as_raw_fd() != fd {
             assert_eq!(unsafe { libc::close(fd) }, 0);
         }

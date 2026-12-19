@@ -3,9 +3,8 @@
 //! DNS servers, and its IPv6 network (the IPv6 default route's interface,
 //! its addresses and router). Guest AF_INET/AF_INET6 sockets are host sockets, so
 //! these values are what the guest's traffic really uses: the guest's
-//! `eth0` stands for them (aim-linux-abi's `sys/uplink.rs`), and so does
-//! the app host's network (`connectivity`). Read when asked, never
-//! cached: the Mac changes networks, and [`watch`] hears of it.
+//! `eth0` stands for them (aim-linux-abi's `sys/uplink.rs`).
+//! Values are read on demand as the Mac changes networks.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -384,7 +383,7 @@ fn relevant(msg: &[u8]) -> bool {
 /// change and every [`WATCH_PERIOD`]. `socket` is a [`routing_socket`];
 /// without one (-1) it only looks every period.
 pub fn watch(socket: i32, mut changed: impl FnMut()) -> ! {
-    let mut buf = vec![0u8; 2048];
+    let mut buf = [0u8; 2048];
     let mut due = Instant::now();
     loop {
         let now = Instant::now();
@@ -465,9 +464,7 @@ pub struct Lease {
 }
 
 /// The test hook of a boot whose runtime's network directory is `net`
-/// (`<runtime>/net/simulate`, docs/network.md); empty without one. The
-/// guest's layer and the app host both apply it, so a simulated network
-/// is the one every part of the guest sees.
+/// (`<runtime>/net/simulate`, docs/network.md), empty without one.
 pub fn hook(net: &std::path::Path) -> String {
     std::fs::read_to_string(net.join("simulate")).unwrap_or_default()
 }

@@ -55,9 +55,7 @@ task's window lies exactly over the task. The rest follows from that:
 | Which task each layer is (attribution) | `crates/aim-host-display/src/layers.rs` |
 | System panels (layers of no task) | `bin/aim-display/panels.rs` |
 | Task bridge (guest, Rust): task listener and task calls | `daemons/windows` (`/system_ext/bin/aim-windows`) |
-| Task bridge of the app host image (host, Rust): its own tasks | `crates/aim-services/src/app_host/tasks.rs` |
 | `RunningTaskInfo` parcel reading | `daemons/windows/core` |
-| `RunningTaskInfo` of the app host's tasks (`getTasks`) | `crates/aim-services/src/app_host/task_info.rs` |
 | Host-call `FN_WINDOWS`, records | `aim_hostcall::display::{Windows, Window, window}` |
 | Freeform support | `/vendor/etc/permissions/android.software.freeform_window_management.xml` |
 | Window hosts (the server's side; a shim's side) | `bin/aim-display/hosts.rs`, `bin/aim-display/shim.rs` |
@@ -109,178 +107,6 @@ drops the old connection's tasks. The mode:
 | `FOCUS` | server | `setFocusedTask` |
 | `CLOSE` | server | `removeTask` |
 | `LAUNCH` | server | start a package's launcher activity in a new task (`startActivityAndWait`, in a thread of its own; `DRAWN` when it returns) |
-| `SET_WINDOWING_MODE` | server | the user put the window into or out of the Mac's full screen: fullscreen or freeform (app host only); the bridge answers with `TASK`, also when it refuses |
-
-## The app host
-
-On the app host image ([app-host.md](app-host.md)) there is no
-system_server and no `aim-windows`: the app host, whose tasks they are,
-is the bridge. Its tasks are the original's (`ActivityStarter`): an app
-has as many as its starts make (a `singleInstance` activity, a NEW_TASK
-of another affinity, MULTIPLE_TASK, a start from a service), and the
-front one with a running activity is focused. Without window mode each
-task has the whole display and hides those behind it, whose activities
-pause and stop, unless none of its activities occludes it (their themes
-translucent or floating): a task behind it stays visible, paused
-(`TaskFragment.getVisibility`'s visible behind translucent). Within a
-task, an activity hides those under it unless it is translucent. Apps see
-the tasks as `getTasks` lists them (`RunningTaskInfo`, its bounds and
-visibility included). At `systemReady` it starts the home activity the
-package manager resolves for `ACTION_MAIN`/`CATEGORY_HOME` in the root
-home task, with the HOME activity type (`startHomeOnAllDisplays`,
-`app_host/home.rs`), and again once that task has gone and no task is
-left to focus (`resumeHomeActivity`): on fresh data the setup wizard,
-which provisions the device and finishes, then the image's
-`dev.aim.home/.Home`. Without window mode that task is an ordinary task,
-made on top (`getOrCreateRootHomeTask(ON_TOP)`): the home is resumed until
-an app covers it. A home record is
-unresizeable unless its activity asked to be resizeable
-(`setActivityType`). In window mode the Mac desktop is the home: the root home task
-stays behind it at the bottom of the tasks, invisible and never focused,
-its activity launched straight to stopped (`LaunchActivityItem` with
-`StopActivityItem`), and it is never reported to the display server, so it
-has no Mac window. A start that brings it to the front (a HOME intent,
-`moveTaskToFront`; an app's HOME intent also brings a root home task it
-makes or finds empty, where `startHomeOnAllDisplays` and
-`resumeHomeActivity` leave it behind) brings the desktop there: the tasks
-of the focused task's app go behind the desktop, invisible, and pause and
-stop; the server hides that app (`HIDE`); the home becomes the focused task
-and its activity the top resumed one; other apps' tasks stay visible and
-resumed, as their windows stay. A task of the hidden app coming to the front (its
-window back from the Dock) brings all of the app's tasks back, as
-unhiding shows all its windows; any other task coming to the front puts
-the home behind the desktop again, paused and stopped. When the home's
-process dies, a home that saved its instance state at its stop stays in
-the task (`handleAppDied`); behind the desktop it should not be visible, so
-it is not restarted (`attachApplication` starts only activities that
-should be), and stays unlaunched until a start brings the task to the
-front, which relaunches it from that state. `getTasks`, the task
-organizer, the window dump and the root-task queries list it.
-`getAllRootTaskInfos` and `getAllRootTaskInfosOnDisplay` list the root
-tasks top to bottom (the app tasks, the organizer root tasks with their
-tasks as leaves, and the root home task: tasks and the root home task are
-made on top, organizer root tasks at the bottom, under the root home task
-too; in window mode the root home task is made at the bottom instead,
-behind the desktop, until a HOME start brings it to the front), and
-`getRootTaskInfo` and
-`getRootTaskInfoOnDisplay` find the root home task for
-`ACTIVITY_TYPE_HOME`, no pinned one, else the topmost compatible one
-(`TaskDisplayArea.getRootTask`), and `getFocusedRootTaskInfo` the focused
-task's root task, all behind `MANAGE_ACTIVITY_TASKS`
-(`app_host/root_tasks.rs`). A start whose record is a home
-activity (`ActivityRecord.setActivityType`) goes to that task, and no
-other start is put there (`FindTaskResult` compares activity types). It connects to the display server
-itself (`OP_WINDOWS`, from guest-init) and, in window mode:
-
-- **Opens a task** for each task it makes, at the bounds freeform
-  gives a task started without any (`TaskLaunchParamsModifier
-  .getTaskBounds`: 412×732 dp, 1064×600 dp for a landscape activity, fit
-  into the display and centred, or 75 dp down and right of a freeform
-  source task of that size; launch bounds turned to the activity's
-  orientation; the component's persisted bounds, else its activity's
-  `<layout>` size and gravity (`getLayoutBounds`); then moved off
-  another freeform task's corners; an unresizeable activity's too, not
-  fullscreen as the original's step 2.3 would have it, by decision, #2785), and
-  reports it (`TASK`, `PACKAGE`, `ACTIVITY`, then `FRONT`). Its
-  activities' configuration is the freeform task's (`TaskFragment
-  .computeConfigResourceOverrides`: its sizes from its bounds). Every
-  task's top activity stays resumed; the focused one's is the top resumed
-  one, and a task Android brings to the front, or that becomes focused as
-  the one in front of it finishes its last activity, is reported (`FRONT`).
-  A task goes (`REMOVED`) with its last activity.
-- **Places it**: the task's layer is a container at the display's root,
-  the parent of its windows' layers, moved to the task's bounds and cut to
-  them by a SurfaceFlinger transaction, stacked in the tasks' order.
-- **Takes requests**: `LAUNCH` brings the task a launcher's start would
-  find (`findTask`: the one started with the activity, else of its
-  affinity) to the front, or starts the activity in a new task and answers
-  `DRAWN` when it is idle; `FOCUS` brings the task to the front, its
-  windows in front of the others and its latest one with the input focus;
-  `SET_BOUNDS` (`resizeTask`) gives the task the bounds as its windowing
-  mode resolves them (`Task.resolveLeafTaskOnlyOverrideConfigs`, undefined
-  inheriting its parent's): fullscreen fills its parent, pinned keeps
-  them, the others take them at least its minimal size
-  (`adjustForMinimalTaskDimensions`: 220 dp, or its activity's window
-  layout's). Bounds Android gives a freeform task (launch bounds, a WCT's
-  `setBounds`) then keep 48x32 dp of them and their top on its parent's
-  part of the display (`computeFreeformBounds`; no bars, so the stable
-  area is the display), but a `SET_BOUNDS` is the Mac window's own frame
-  and keeps its place (see Move and resize); the Mac window follows the
-  bounds the task got. It tells its activity as
-  `ActivityRecord.updateReportedConfigurationAndSend` does: a change the
-  activity does not handle (`configChanges`), past its size buckets
-  (`SizeConfigurationBuckets.filterDiff`), relaunches it, keeping its
-  window when only sizes changed; anything else is a configuration change
-  (`ActivityConfigurationChangeItem`) and its windows' new frames
-  (`WindowStateResizeItem`). An app's process follows the configuration
-  of the activity it launched last and still has, as
-  `WindowProcessController` registers to it (a system-uid process keeps
-  the global one): its Application resources take that task window's
-  size, at launch (`LaunchActivityItem`) and in a `ConfigurationChangeItem`
-  sent before the activity's when the task resizes, the global
-  configuration changes or that activity is destroyed. `CLOSE` finishes
-  the task's activities and kills its package's processes, as `removeTask` does
-  (`killTaskProcessesIfPossible`), unless one has an activity in another
-  task: closing Clock's alarm window leaves Clock's own window.
-- **Input**: the agent sends a touch to the front window under it, in the
-  window's coordinates (`aim-app-host-agent`).
-
-### Launch params
-
-The app host places tasks as `TaskLaunchParamsModifier` and
-`LaunchParamsController` do at android-16.0.0_r1, with these departures in
-window mode, because a Mac window has its own title bar and where the user
-put it is authoritative (as for the clamp of Mac moves, #2823):
-
-- A start into a task that has bounds of its own (a running Mac window:
-  an app's own start into its task, a notification's `PendingIntent`,
-  `am start`) leaves them: unlike `layoutTask` under
-  `fixLayoutExistingTask`, it applies neither the activity's `<layout>`
-  nor the persisted launch params, and does not move the window off
-  another window's corners (`adjustBoundsToAvoidConflict`), so tiled
-  windows stay tiled. Launch bounds in the start's options still apply.
-- Persisted launch params, which are the component's (or, as the
-  original reads them, the newest of a component of the same
-  `windowLayoutAffinity`), only place a new task: a reused task never
-  takes the mode or bounds another task persisted.
-- A new task's persisted bounds, where the user last put the component's
-  window, come before its activity's `<layout>`, which applies when
-  nothing is persisted (the original takes the layout first).
-- A task being laid out is left out of the conflict check, which the
-  original includes.
-- Step 2.3 (unresizeable activities launched fullscreen) is not ported
-  (#2785).
-
-A reused task of no bounds of its own (fullscreen), and every task outside
-window mode, are laid out as the original lays them out.
-
-### Display rotation policy (#2630)
-
-The Mac display stays at its natural rotation, `ROTATION_0`. The native
-window owner accepts rotation preferences as Android policy: `wm user-rotation
-[free|lock] [rotation]`, `fixed-to-user-rotation`, and
-`set-ignore-orientation-request` / `get-ignore-orientation-request` use the
-pinned Android 16 shell's output, including the strings CTS saves and parses.
-An explicit lock stores the requested rotation (0–3); a lock without a value
-captures the effective rotation, 0. Neither changes scanout or display metrics.
-
-Persistence follows `DisplayRotation` and `DisplayWindowSettings`: the default
-display's user lock and rotation are `accelerometer_rotation` and `user_rotation`
-in Settings.System; fixed mode and the nullable ignore override live in
-`/data/system/display_settings.xml`. Resetting the ignore override reveals the
-product/vendor default or Android's large-screen default. XML writes preserve
-other display settings and rows. Binder rotation operations share this owner,
-including SET_ORIENTATION checks; queries and the original local ignore-reset
-operation need no such permission.
-
-App orientation requests remain activity policy. Under the original freeform
-rules (`TaskFragment.computeConfigResourceOverrides`), a task's configuration
-comes from its bounds, and a freeform task is not the display's orientation
-source. With display rotation fixed at 0, recording a rotation preference
-therefore neither swaps a task's bounds nor rotates its Mac window. The legacy
-bridge's orientation-to-window resizing described below is separate from this
-native app-host display policy. Remaining shell owners, including overrides
-and letterboxing, are tracked in #2050.
 
 ## Windows
 
@@ -345,15 +171,6 @@ and letterboxing, are tracked in #2050.
   fullscreen takes the window out, and it then takes the task's freeform
   bounds (requested, else last non-fullscreen; for the user's leaving with
   neither, a new freeform task's default bounds).
-  The user's full screen (the green button, Ctrl-Cmd-F) asks the app host
-  for fullscreen or freeform (`SET_WINDOWING_MODE`, as `setWindowingMode`
-  does), and the window waits for the task's answer: a refusal (a task in
-  an organizer root task) takes it back. While it moves into or out of
-  the full screen, its frames do not move or resize the task. AppKit does
-  not minimize a window in the full screen: a fullscreen task that goes
-  home or to the back takes its window out first (the task stays
-  fullscreen), and the window minimizes once out; back from the Dock, it
-  enters the full screen again.
 - **Split screen.** The tasks of an organizer's adjacent root tasks
   (`setAdjacentRoots`) keep a Mac window each, at their root task's bounds
   even where a task's minimal size grows it past them (its windows then

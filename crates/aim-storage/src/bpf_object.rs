@@ -1,4 +1,4 @@
-//! The file of one eBPF object of a boot (`<runtime>/bpf-objects`), which
+//! A boot-scoped shared eBPF object which
 //! the Linux layer's `bpf(2)` creates and pins and which the host's services
 //! read: its data (at offset 0, so a ring buffer's mmap sees the kernel
 //! layout) followed by a [`Header`]. A map's data is its elements: an
@@ -48,16 +48,40 @@ pub struct Header {
     pub flags: u32,
     pub id: u32,
     pub count: AtomicU32,
-    pub frozen: u32,
+    pub frozen: AtomicU32,
     pub name: [u8; 16],
     /// Bytes of data before the header.
     pub data_len: u64,
     /// The spin lock: its holder ([`Holder`]), or 0.
     pub lock: AtomicU64,
-    pub _pad: [u8; 48],
+    pub _pad: [u8; 40],
+    /// One bit per range of hash slots. Zero-filled older headers scan all ranges.
+    pub untouched: AtomicU64,
 }
 const _: () = assert!(std::mem::size_of::<Header>() == HEADER);
 
+impl Header {
+    // The published layout is immutable. Copy live counters atomically.
+    fn snapshot(&self) -> Self {
+        Self {
+            magic: self.magic,
+            kind: self.kind,
+            ty: self.ty,
+            key_size: self.key_size,
+            value_size: self.value_size,
+            max_entries: self.max_entries,
+            flags: self.flags,
+            id: self.id,
+            count: AtomicU32::new(self.count.load(Ordering::Relaxed)),
+            frozen: AtomicU32::new(self.frozen.load(Ordering::Acquire)),
+            name: self.name,
+            data_len: self.data_len,
+            lock: AtomicU64::new(self.lock.load(Ordering::Relaxed)),
+            _pad: self._pad,
+            untouched: AtomicU64::new(self.untouched.load(Ordering::Relaxed)),
+        }
+    }
+}
 /// What a map's header says of its elements, as `bpf(BPF_MAP_CREATE)` set
 /// it: fixed for the map's life.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,7 +102,7 @@ impl Params {
     /// `header` is the last [`HEADER`] bytes of a live mapping of the file.
     unsafe fn read(header: *const Header, len: usize) -> Option<Params> {
         // SAFETY: one copy of the header; what is checked is the copy.
-        let h = unsafe { std::ptr::read_volatile(header) };
+        let h = unsafe { &*header }.snapshot();
         let p = Params {
             ty: h.ty,
             key_size: h.key_size,
@@ -221,8 +245,7 @@ impl Map {
 
     /// Whether `BPF_MAP_FREEZE` froze the map.
     pub fn frozen(&self) -> bool {
-        // SAFETY: the header's word, which only a freeze changes.
-        unsafe { std::ptr::read_volatile(&raw const self.h().frozen) != 0 }
+        self.h().frozen.load(Ordering::Acquire) != 0
     }
 
     /// A ring buffer's bytes its consumer has yet to read: the producer
@@ -316,6 +339,10 @@ impl Map {
             Ok(i) => Ok(i),
             Err(_) if flags == BPF_EXIST => Err(NoSlot::Missing),
             Err(Some(i)) if count.load(Ordering::Relaxed) < self.params.max_entries => {
+                // Clear before publishing the slot. An interrupted insertion
+                // or a deletion can only leave an extra range to search.
+                let bit = 1u64 << (i / self.range_len());
+                self.h().untouched.fetch_and(!bit, Ordering::Relaxed);
                 let s = self.slot(i);
                 // SAFETY: a free slot of the mapping, and a key of its size.
                 unsafe {
@@ -377,6 +404,41 @@ impl Map {
         Some(unsafe { std::slice::from_raw_parts(v, self.value_len()) }.to_vec())
     }
 
+    fn range_len(&self) -> usize {
+        (self.params.max_entries as usize).div_ceil(64)
+    }
+
+    /// Under the map lock, visit used slots in physical order from `from`.
+    fn hash_keys_from(&self, from: usize) -> impl Iterator<Item = Vec<u8>> + '_ {
+        assert!(hashed(self.params.ty));
+        let n = self.params.max_entries as usize;
+        let width = self.range_len().max(1);
+        let untouched = self.h().untouched.load(Ordering::Relaxed);
+        (from / width..n.div_ceil(width))
+            .filter(move |&r| untouched & (1 << r) == 0)
+            .flat_map(move |r| from.max(r * width)..n.min((r + 1) * width))
+            .filter_map(|i| {
+                let slot = self.slot(i);
+                // SAFETY: slot i and its key belong to the hash mapping.
+                unsafe {
+                    (slot.cast::<u32>().read() == SLOT_USED).then(|| {
+                        std::slice::from_raw_parts(slot.add(8), self.params.key_size as usize)
+                            .to_vec()
+                    })
+                }
+            })
+    }
+
+    /// A missing or null key restarts iteration at the first used slot.
+    pub fn next_hash_key(&self, key: Option<&[u8]>) -> Option<Vec<u8>> {
+        if !hashed(self.params.ty) {
+            return None;
+        }
+        let _g = self.lock();
+        let from = key.and_then(|k| self.probe(k).ok()).map_or(0, |i| i + 1);
+        self.hash_keys_from(from).next()
+    }
+
     /// A snapshot of the keys visited by BPF_MAP_GET_NEXT_KEY. Values can
     /// change or disappear before a subsequent lookup.
     pub fn keys(&self) -> io::Result<Vec<Vec<u8>>> {
@@ -390,18 +452,7 @@ impl Map {
         if !hashed(h.ty) {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        Ok((0..h.max_entries as usize)
-            .filter_map(|i| {
-                let slot = self.slot(i);
-                // SAFETY: slot i and its key belong to the mapping; the
-                // lock excludes updates and deletion while copying keys.
-                unsafe {
-                    (slot.cast::<u32>().read() == SLOT_USED).then(|| {
-                        std::slice::from_raw_parts(slot.add(8), h.key_size as usize).to_vec()
-                    })
-                }
-            })
-            .collect())
+        Ok(self.hash_keys_from(0).collect())
     }
 }
 
@@ -481,85 +532,80 @@ fn fnv(b: &[u8]) -> u64 {
 /// A map file at a host path, mapped while this lives.
 pub struct Mapped {
     map: Map,
-    len: usize,
+    _object: Object,
 }
 
 // SAFETY: the mapping is owned; access goes through the header's lock.
 unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
-/// The directory of a boot's object files, beside its bpffs area
-/// (`<runtime>/bpf`).
-pub const OBJECTS: &str = "bpf-objects";
-
-/// The object files of the boot whose bpffs area is `area`.
+/// Runtime owning the shared objects pinned under the bpffs area.
 pub fn objects_beside(area: &Path) -> std::path::PathBuf {
-    area.with_file_name(OBJECTS)
+    area.parent().unwrap_or(area).to_owned()
 }
-/// The host attribute naming a pin's object file in [`OBJECTS`]: one the
+/// The host attribute naming a pin's shared object: one the
 /// guest cannot set or read (its attributes are `dev.aim.xattr.*`), so a
 /// file the guest made is no pin.
 const PIN: &std::ffi::CStr = c"dev.aim.bpf.pin";
 
-/// The pin template of object file `object`: an empty file beside it that
-/// carries [`PIN`].
-fn template(object: &Path) -> std::path::PathBuf {
-    let mut name = object.as_os_str().to_os_string();
-    name.push(".pin");
-    name.into()
+/// Read the pin identity from the open inode, even after unlink.
+pub fn pin_id(fd: i32) -> Option<u32> {
+    let mut key = [0u8; 12];
+    let n = unsafe { libc::fgetxattr(fd, PIN.as_ptr(), key.as_mut_ptr().cast(), key.len(), 0, 0) };
+    if n != key.len() as isize {
+        return None;
+    }
+    u32::from_str_radix(std::str::from_utf8(&key).ok()?.strip_prefix("obj.")?, 16).ok()
 }
-
-/// Makes the pin template of the new object file `object` (in
-/// [`OBJECTS`]), before any process can pin it.
-pub fn make_pin_template(object: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
-    let name = object
-        .file_name()
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let path = template(object);
-    let file = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    // SAFETY: the attribute's name and value outlive the call.
-    if unsafe {
-        libc::fsetxattr(
-            file.as_raw_fd(),
-            PIN.as_ptr(),
-            name.as_bytes().as_ptr().cast(),
-            name.len(),
-            0,
-            0,
-        )
-    } != 0
+/// Publish a complete, independently owned bpffs inode without retaining
+/// a template for every object. Stage it outside the guest's mount.
+pub fn pin(pin: &Path, object: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let name = object.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let to = std::ffi::CString::new(pin.as_os_str().as_bytes())?;
+    let tmp = object.with_file_name(format!(".pin.{:016x}", unsafe {
+        (libc::arc4random() as u64) << 32 | libc::arc4random() as u64
+    }));
+    let from = std::ffi::CString::new(tmp.as_os_str().as_bytes())?;
+    let mut created = false;
+    let file = crate::private_fd::PrivateFile::allocate(|| {
+        let file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        created = true;
+        Ok(file)
+    })
+    .inspect_err(|_| {
+        if created {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    })?;
+    // The host inherits the guest umask. Staging needs owner write access
+    // for the attribute even when the final pin will be read-only.
+    // SAFETY: both names and the attribute bytes remain live through publication.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0
+        || unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                PIN.as_ptr(),
+                name.as_bytes().as_ptr().cast(),
+                name.len(),
+                0,
+                0,
+            )
+        } != 0
+        || unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0
     {
         let error = io::Error::last_os_error();
-        let _ = std::fs::remove_file(&path);
+        unsafe {
+            libc::unlink(from.as_ptr());
+        }
         return Err(error);
     }
     Ok(())
-}
-
-/// Pins the object file `object` (in [`OBJECTS`]) at `pin`: as bpffs's, an
-/// empty file of its own, so its mode and owner are its own, that refers
-/// to the object. A clone of the object's pin template, it appears whole
-/// or not at all. Fails with `AlreadyExists` when `pin` exists.
-pub fn pin(pin: &Path, object: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(template(object).as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(pin.as_os_str().as_bytes())?;
-    // SAFETY: two paths; clonefile fails with EEXIST on an existing `to`.
-    if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Removes the pin template of `object`, whose creation failed.
-pub fn remove_pin_template(object: &Path) {
-    let _ = std::fs::remove_file(template(object));
 }
 
 /// The object file pinned at `pin`, of those in `objects`. A file that is
@@ -600,56 +646,153 @@ pub fn object(pin: &Path, objects: &Path) -> io::Result<std::path::PathBuf> {
     Ok(objects.join(name))
 }
 
-impl Mapped {
-    /// The map pinned at `path`, of the objects in `objects`.
-    pub fn open(path: &Path, objects: &Path) -> io::Result<Mapped> {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(object(path, objects)?)?;
-        let len = file.metadata()?.len() as usize;
-        let invalid = || {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{}: not a map file", path.display()),
-            )
-        };
-        if len < HEADER {
-            return Err(invalid());
-        }
-        // SAFETY: a shared mapping of the whole file.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the shared mapping of the whole file made above.
-        let Some(map) = (unsafe { Map::from_raw(base as u64, len) }) else {
-            // SAFETY: the mapping made above.
-            unsafe { libc::munmap(base, len) };
-            return Err(invalid());
-        };
-        Ok(Mapped { map, len })
-    }
+use crate::shared_table::{Kind, MemoryStripe, Records};
 
-    pub fn map(&self) -> &Map {
-        &self.map
+// The first four pages index immutable extents by id. Only the data pages
+// are eligible for guest aliases. The arena is retired with the boot.
+pub struct Object {
+    _state: crate::kernfs::InodeState,
+    base: u64,
+    len: usize,
+    id: u32,
+}
+const INDEX: usize = 4 * PAGE;
+impl Object {
+    pub fn address(&self) -> u64 {
+        self.base
+    }
+    pub fn size(&self) -> usize {
+        self.len
+    }
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    pub fn freeze(&self) -> bool {
+        let h = unsafe { &*(self.header_address() as *const Header) };
+        h.frozen.swap(1, Ordering::AcqRel) == 0
+    }
+    pub fn create(
+        root: &Path,
+        mut h: Header,
+        n: usize,
+        initial: Option<&[u8]>,
+    ) -> io::Result<Self> {
+        let records = Records::open(root, Kind::Bpf, true)?;
+        let data = n
+            .checked_next_multiple_of(8)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let len = data
+            .checked_add(HEADER)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if initial.is_some_and(|b| b.len() != n) || len > 64 << 20 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let table = records.data().cast::<u32>();
+        // Under the arena lock, publish the count last. A dead creator can
+        // waste an extent but cannot publish an incomplete object.
+        unsafe {
+            let id = table.read() as usize + 1;
+            if id * 8 + 8 > INDEX {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            let offset = records.len().max(INDEX);
+            records.grow(offset + len.next_multiple_of(PAGE))?;
+            let base = records.data().add(offset);
+            h.id = id as u32;
+            h.data_len = n as u64;
+            if let Some(bytes) = initial {
+                base.copy_from_nonoverlapping(bytes.as_ptr(), n);
+            }
+            base.add(data).cast::<Header>().write(h);
+            table.add(id * 2).write(offset as u32);
+            table.add(id * 2 + 1).write(len as u32);
+            table
+                .cast::<AtomicU32>()
+                .as_ref()
+                .unwrap()
+                .store(id as u32, Ordering::Release);
+            Ok(Self {
+                _state: records.pin(),
+                base: base as u64,
+                len,
+                id: id as u32,
+            })
+        }
+    }
+    pub fn get(root: &Path, id: u32) -> io::Result<Self> {
+        let r = Records::open(root, Kind::Bpf, false)?;
+        let i = id as usize;
+        unsafe {
+            let t = r.data().cast::<u32>();
+            if i == 0 || i * 8 + 8 > INDEX || id > t.read() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let off = t.add(i * 2).read() as usize;
+            let len = t.add(i * 2 + 1).read() as usize;
+            if off < INDEX || off % PAGE != 0 || len % 8 != 0 || len < HEADER || off + len > r.len()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Self {
+                _state: r.pin(),
+                base: r.data().add(off) as u64,
+                len,
+                id,
+            })
+        }
+    }
+    pub fn header(&self) -> Option<Header> {
+        let h = unsafe { &*(self.header_address() as *const Header) }.snapshot();
+        (h.magic == MAGIC && h.id == self.id && h.data_len <= (self.len - HEADER) as u64)
+            .then_some(h)
+    }
+    pub fn header_address(&self) -> u64 {
+        self.base + (self.len - HEADER) as u64
+    }
+    pub fn key(&self) -> String {
+        format!("obj.{:08x}", self.id)
+    }
+    pub fn by_key(path: &Path) -> io::Result<Self> {
+        let id = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("obj."))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Self::get(path.parent().ok_or(io::ErrorKind::InvalidInput)?, id)
     }
 }
-
-impl Drop for Mapped {
-    fn drop(&mut self) {
-        // SAFETY: the mapping this owns.
-        unsafe { libc::munmap(self.map.base as *mut libc::c_void, self.len) };
+pub struct Hooks(MemoryStripe<124>);
+impl Hooks {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        Ok(Self(MemoryStripe(Records::open(root, Kind::Hooks, true)?)))
+    }
+    pub fn access(
+        &mut self,
+        key: &Path,
+        set: Option<u32>,
+        remove: bool,
+    ) -> io::Result<Option<u32>> {
+        let b = key.as_os_str().as_encoded_bytes();
+        if b.len() > 120 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut rec = [0u8; 124];
+        rec[..b.len()].copy_from_slice(b);
+        rec[120..].copy_from_slice(&set.unwrap_or(0).to_ne_bytes());
+        self.0.access(set.map(|_| &rec), remove, |v| {
+            Ok((rec[..120] == v[..120]).then(|| u32::from_ne_bytes(v[120..].try_into().unwrap())))
+        })
+    }
+}
+impl Mapped {
+    pub fn open(path: &Path, objects: &Path) -> io::Result<Mapped> {
+        let obj = Object::by_key(&object(path, objects)?)?;
+        let map = unsafe { Map::from_raw(obj.base, obj.len) }.ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Self { map, _object: obj })
+    }
+    pub fn map(&self) -> &Map {
+        &self.map
     }
 }
 
@@ -669,14 +812,51 @@ mod tests {
             h[at..at + 4].copy_from_slice(&v.to_ne_bytes());
         }
         h[64..72].copy_from_slice(&(data_len as u64).to_ne_bytes());
-        let object = dir.join(OBJECTS).join("obj.map");
-        std::fs::create_dir_all(dir.join(OBJECTS)).unwrap();
         std::fs::create_dir_all(dir.join("bpf")).unwrap();
-        std::fs::write(&object, b).unwrap();
-        make_pin_template(&object).unwrap();
+        let header = unsafe { h.as_ptr().cast::<Header>().read_unaligned() };
+        let object = dir.join(Object::create(dir, header, data_len, None).unwrap().key());
         let path = dir.join("bpf/map");
         pin(&path, &object).unwrap();
+        assert_eq!(
+            pin(&path, &object).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!object.exists());
         path
+    }
+
+    #[test]
+    fn sparse_iteration_across_mappings_tracks_insertions_and_deletions() {
+        let dir = std::env::temp_dir().join(format!("aim-bpf-sparse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir, 4095);
+        let objects = objects_beside(&dir.join("bpf"));
+        let writer = Mapped::open(&path, &objects).unwrap();
+        let reader = Mapped::open(&path, &objects).unwrap();
+        let map = writer.map();
+        map.h().untouched.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(reader.map().next_hash_key(None), None);
+        let mut slots = Vec::new();
+        for k in 0..128u32 {
+            let key = k.to_ne_bytes();
+            let _g = map.lock();
+            slots.push((map.claim(&key, 0).unwrap(), key.to_vec()));
+        }
+        slots.sort();
+        let expected: Vec<_> = slots.iter().map(|(_, k)| k.clone()).collect();
+        assert_eq!(reader.map().keys().unwrap(), expected);
+        let mut key = None;
+        for k in &expected {
+            key = reader.map().next_hash_key(key.as_deref());
+            assert_eq!(key.as_ref(), Some(k));
+        }
+        assert_eq!(reader.map().next_hash_key(key.as_deref()), None);
+        for (i, _) in slots {
+            let _g = map.lock();
+            map.remove(i);
+        }
+        assert_eq!(reader.map().next_hash_key(None), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -720,11 +900,13 @@ mod tests {
         assert_eq!(again.map().lookup(&[0; 3]), None);
         // A pin is its own inode; a second one names the same object.
         assert_eq!(
-            pin(&path, &objects.join("obj.map")).err().map(|e| e.kind()),
+            pin(&path, &object(&path, &objects).unwrap())
+                .err()
+                .map(|e| e.kind()),
             Some(io::ErrorKind::AlreadyExists)
         );
         let second = dir.join("bpf/second");
-        pin(&second, &objects.join("obj.map")).unwrap();
+        pin(&second, &object(&path, &objects).unwrap()).unwrap();
         use std::os::unix::fs::MetadataExt;
         assert_ne!(
             std::fs::metadata(&path).unwrap().ino(),
@@ -739,21 +921,24 @@ mod tests {
         );
         // A header whose parameters lay out more than its data, or whose
         // data is not the file's, maps nothing.
-        let backing = objects.join("obj.map");
-        let whole = std::fs::read(&backing).unwrap();
+        let backing = Object::by_key(&object(&path, &objects).unwrap()).unwrap();
+        let whole =
+            unsafe { std::slice::from_raw_parts(backing.base as *const u8, backing.len) }.to_vec();
         let at = whole.len() - HEADER;
         for (offset, value) in [(24, 3u64), (16, 9), (64, 32)] {
             let mut bytes = whole.clone();
             let width = if offset == 64 { 8 } else { 4 };
             bytes[at + offset..at + offset + width].copy_from_slice(&value.to_ne_bytes()[..width]);
-            std::fs::write(&backing, bytes).unwrap();
+            unsafe {
+                (backing.base as *mut u8).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+            };
             assert_eq!(
                 Mapped::open(&path, &objects).err().map(|e| e.kind()),
                 Some(io::ErrorKind::InvalidData),
                 "header field at {offset}"
             );
         }
-        std::fs::write(objects.join("obj.map"), [0u8; 64]).unwrap();
+        unsafe { (backing.header_address() as *mut u64).write(0) };
         assert_eq!(
             Mapped::open(&path, &objects).err().map(|e| e.kind()),
             Some(io::ErrorKind::InvalidData)
@@ -805,17 +990,17 @@ mod tests {
         }
         // Another writer of the shared header: more entries and a wider
         // key than the file holds, and no count.
-        let backing = objects.join("obj.map");
-        let mut bytes = std::fs::read(&backing).unwrap();
+        let backing = Object::by_key(&object(&path, &objects).unwrap()).unwrap();
+        let mut bytes =
+            unsafe { std::slice::from_raw_parts(backing.base as *const u8, backing.len) }.to_vec();
         let at = bytes.len() - HEADER;
         for (offset, value) in [(16, 64u32), (24, 1 << 30), (36, 0)] {
             bytes[at + offset..at + offset + 4].copy_from_slice(&value.to_ne_bytes());
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&backing)
-            .unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&file, &bytes[at..], at as u64).unwrap();
+        unsafe {
+            (backing.header_address() as *mut u8)
+                .copy_from_nonoverlapping(bytes[at..].as_ptr(), HEADER)
+        };
         assert_eq!(
             map.params(),
             Params {
@@ -838,7 +1023,9 @@ mod tests {
         // program, and when its word names no process at all.
         let lock = at as u64 + std::mem::offset_of!(Header, lock) as u64;
         let hold = |word: u64| {
-            std::os::unix::fs::FileExt::write_all_at(&file, &word.to_ne_bytes(), lock).unwrap();
+            unsafe {
+                (*((backing.base + lock) as *const AtomicU64)).store(word, Ordering::Release)
+            };
             assert_eq!(map.lookup(&9u32.to_ne_bytes()), None);
         };
         let mut child = std::process::Command::new("sleep")

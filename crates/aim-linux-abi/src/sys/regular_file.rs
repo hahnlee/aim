@@ -4,7 +4,7 @@ use crate::{
     vfs,
 };
 use aim_storage::{
-    fsverity::{Error, Store},
+    fsverity::{Error, InspectedFile, Store},
     inode_lease::{Identity, Inode, WriterLease},
     private_fd::{PrivateFd, PrivateFile},
 };
@@ -34,6 +34,9 @@ struct Configuration {
 }
 static CONFIGURATION: OnceLock<Result<Option<Configuration>, Errno>> = OnceLock::new();
 fn configuration() -> Result<Option<&'static Configuration>, Errno> {
+    if crate::vfs::data_pending() {
+        return Ok(None);
+    }
     match CONFIGURATION.get_or_init(|| {
         let Some(runtime) = vfs::runtime_dir() else {
             return Ok(None);
@@ -98,18 +101,26 @@ pub struct Description {
     inode: Inode,
 }
 impl Description {
+    #[cfg(test)]
     pub fn new(fd: BorrowedFd<'_>, flags: u64, store: Arc<Store>) -> Result<Arc<Self>, Errno> {
+        Self::from_inspected(InspectedFile::new(fd).map_err(core)?, flags, store)
+    }
+    fn from_inspected(
+        file: InspectedFile<'_>,
+        flags: u64,
+        store: Arc<Store>,
+    ) -> Result<Arc<Self>, Errno> {
         // Only a writer needs admission, to take its lease consistently
         // with an enable; a reader waits for none, as on Linux.
         let (inode, writer) = if matches!(flags & 3, 1 | 2) {
-            let admission = store.lock_inode(&fd).map_err(core)?;
+            let admission = store.lock_inspected(file).map_err(core)?;
             let writer = admission.writer_lease().map_err(core)?;
             (admission.inode().clone(), Some(writer))
         } else {
-            (store.open_inode(&fd).map_err(core)?, None)
+            (store.open_inspected(file).map_err(core)?, None)
         };
         let identity = inode.identity();
-        inode.keep_offset_lock().map_err(io)?;
+        inode.prepare_offsets().map_err(io)?;
         Ok(Arc::new(Self {
             flags: flags & !super::fs::O_CLOEXEC,
             identity,
@@ -118,43 +129,84 @@ impl Description {
             inode,
         }))
     }
-    pub fn check_write(&self) -> Result<(), Errno> {
+    /// Writable opens already hold a writer lease until final close. A
+    /// read-only O_TRUNC needs a temporary lease on the same inode.
+    pub(super) fn mutation_lease(&self, fd: BorrowedFd<'_>) -> Result<Option<WriterLease>, Errno> {
+        if let Some(writer) = &self.writer {
+            writer.check_live().map_err(io)?;
+            if Identity::from_fd(fd).map_err(io)? != self.identity {
+                return Err(errno::EBADF);
+            }
+            return Ok(None);
+        }
+        let admission = self.store.lock_inode(&fd).map_err(core)?;
+        if admission.identity() != self.identity {
+            return Err(errno::EBADF);
+        }
+        admission.writer_lease().map(Some).map_err(core)
+    }
+
+    // Reject invalid modes and expired leases before reserving space.
+    // transfer checks the proof once, after revalidating the pinned inode.
+    pub(super) fn check_writer(&self) -> Result<(), Errno> {
         if !matches!(self.flags & 3, 1 | 2) {
             return Err(errno::EBADF);
         }
+        self.writer
+            .as_ref()
+            .ok_or(errno::EBADF)?
+            .check_live()
+            .map_err(io)
+    }
+
+    pub fn check_write(&self) -> Result<(), Errno> {
+        self.check_writer()?;
         if self.store.lookup(self.identity).map_err(core)?.is_some() {
             return Err(errno::EPERM);
         }
         Ok(())
     }
 }
-pub fn adopt(fd: i32, flags: u64) -> Result<Option<Arc<Description>>, Errno> {
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut stat) } < 0 {
-        return Err(errno::last());
+pub(super) fn adopt_opened(
+    fd: BorrowedFd<'_>,
+    flags: u64,
+    image: Option<libc::stat>,
+) -> Result<(libc::stat, Option<Arc<Description>>), Errno> {
+    // Only an immutable image can supply metadata without inspecting
+    // the opened descriptor. Never pass a path stat into verity admission.
+    if let Some(stat) = image
+        && (stat.st_mode & libc::S_IFMT != libc::S_IFREG || !verity_capable(stat.st_dev)?)
+    {
+        return Ok((stat, None));
     }
+    let file = InspectedFile::new(fd).map_err(core)?;
+    let stat = *file.stat();
     if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Ok(None);
+        return Ok((stat, None));
     }
-    let Some(configuration) = configuration()? else {
-        return Ok(None);
+    let Some(configuration) = configuration()?.filter(|c| c.dev == stat.st_dev) else {
+        return Ok((stat, None));
     };
-    // A file that cannot have verity needs no admission, as on Linux.
-    if stat.st_dev != configuration.dev {
-        return Ok(None);
+    // Let Darwin page in a small DATA file while the open description
+    // is built. Advice is optional. The actual read still checks verity.
+    if flags & (super::fs::O_ACCMODE | super::fs::O_TRUNC | super::fs::O_PATH) == 0
+        && (1..=super::mem::PAGE as i64).contains(&stat.st_size)
+    {
+        let advice = libc::radvisory {
+            ra_offset: 0,
+            ra_count: stat.st_size as i32,
+        };
+        // SAFETY: fd is live and Darwin copies the range during fcntl.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_RDADVISE, &advice) };
     }
-    Description::new(
-        unsafe { BorrowedFd::borrow_raw(fd) },
-        flags,
-        configuration.store.clone(),
-    )
-    .map(Some)
+    let description = Description::from_inspected(file, flags, configuration.store.clone())?;
+    Ok((stat, Some(description)))
 }
 pub(crate) fn adopt_kernel(
     fd: BorrowedFd<'_>,
     flags: u64,
 ) -> Result<Option<Arc<Description>>, Errno> {
-    adopt(fd.as_raw_fd(), flags)
+    adopt_opened(fd, flags, None).map(|(_, description)| description)
 }
 pub(crate) fn configured_store() -> Result<Option<Arc<Store>>, Errno> {
     configuration()
@@ -243,7 +295,7 @@ pub fn restore(fd: i32, flags: u64, writer_fd: Option<i32>) -> Result<Arc<Descri
     let source = unsafe { BorrowedFd::borrow_raw(fd) };
     let identity = Identity::from_fd(source).map_err(io)?;
     let inode = Inode::open(&configuration.leases, source).map_err(io)?;
-    inode.keep_offset_lock().map_err(io)?;
+    inode.prepare_offsets().map_err(io)?;
     let writer = if let Some(writer_fd) = writer_fd {
         let carrier = PrivateFd::allocate(|| {
             let copy = unsafe { libc::fcntl(writer_fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -295,7 +347,7 @@ pub fn import(
         return Err(71);
     }
     let inode = Inode::open(&configuration.leases, source).map_err(io)?;
-    inode.keep_offset_lock().map_err(io)?;
+    inode.prepare_offsets().map_err(io)?;
     let writer = if let Some(writer) = writer {
         let carrier = PrivateFd::allocate(|| {
             let fd = aim_binder_host::mach::port_to_fd(writer.as_port())
@@ -406,15 +458,19 @@ impl Description {
         }
         let Some(metadata) = enabled else {
             let result = unsafe {
-                match (position, write) {
-                    (Some(position), true) => {
+                match (position, write, iov) {
+                    (Some(at), false, [buf]) => {
+                        libc::pread(fd.as_raw_fd(), buf.iov_base, buf.iov_len, at)
+                    }
+                    (None, false, [buf]) => libc::read(fd.as_raw_fd(), buf.iov_base, buf.iov_len),
+                    (Some(position), true, _) => {
                         libc::pwritev(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32, position)
                     }
-                    (Some(position), false) => {
+                    (Some(position), false, _) => {
                         libc::preadv(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32, position)
                     }
-                    (None, true) => libc::writev(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
-                    (None, false) => libc::readv(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
+                    (None, true, _) => libc::writev(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
+                    (None, false, _) => libc::readv(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32),
                 }
             };
             return if result < 0 {
@@ -670,11 +726,63 @@ mod offset_tests {
         writer.join().unwrap();
     }
 
-    /// A description keeps two host descriptors, its source and the offset
-    /// lock file (opened with the description, so that a later read or
-    /// write needs none), and uses the process's one lease directory.
     #[test]
-    fn description_keeps_source_lease_directory_and_offset_lock() {
+    fn truncation_reuses_a_writer_and_readonly_truncation_excludes_enable() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::regular_file::offset_tests::truncation_reuses_a_writer_and_readonly_truncation_excludes_enable",
+        ) {
+            return;
+        }
+        let (_view, root) = vfs::test_view();
+        let path = root.join("data/truncate-lease");
+        std::fs::write(&path, b"data").unwrap();
+        let store = configured_store().unwrap().unwrap();
+        let reader = File::open(&path).unwrap();
+        let writer = File::options().write(true).open(&path).unwrap();
+        let writable = Description::new(writer.as_fd(), 1, store.clone()).unwrap();
+        assert!(writable.mutation_lease(writer.as_fd()).unwrap().is_none());
+        let other = File::open(&root).unwrap();
+        assert!(matches!(
+            writable.mutation_lease(other.as_fd()),
+            Err(errno::EBADF)
+        ));
+        let admission = store.lock_inode(&reader).unwrap();
+        assert!(matches!(admission.begin_enable(), Err(Error::Linux(26))));
+        drop((admission, writable));
+        let readonly = Description::new(reader.as_fd(), 0, store.clone()).unwrap();
+        let lease = readonly.mutation_lease(reader.as_fd()).unwrap().unwrap();
+        let admission = store.lock_inode(&reader).unwrap();
+        assert!(matches!(admission.begin_enable(), Err(Error::Linux(26))));
+        drop(lease);
+        let _enable = admission.begin_enable().unwrap();
+    }
+
+    #[test]
+    fn single_buffer_reads_share_position_except_for_pread() {
+        let (_view, root) = vfs::test_view();
+        let path = root.join("data/single-buffer");
+        std::fs::write(&path, b"abcde").unwrap();
+        let file = File::open(path).unwrap();
+        let duplicate = file.try_clone().unwrap();
+        let store = Store::new(&root.join("single-proofs"), &root.join("single-locks")).unwrap();
+        let desc = Description::new(file.as_fd(), 0, Arc::new(store)).unwrap();
+        let read = |file: &File, at| {
+            let mut buf = [0u8; 3];
+            let iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let n = desc.rw(file.as_fd(), &[iov], at, false);
+            (n, buf)
+        };
+        assert_eq!(read(&file, None), (3, *b"abc"));
+        assert_eq!(read(&duplicate, Some(1)), (3, *b"bcd"));
+        assert_eq!(read(&duplicate, None), (2, *b"de\0"));
+        assert_eq!(read(&file, None), (0, [0; 3]));
+    }
+
+    #[test]
+    fn description_keeps_only_source_and_shared_lease_directory() {
         let (_view, root) = vfs::test_view();
         let path = root.join("data/description-budget");
         std::fs::write(&path, b"budget").unwrap();
@@ -698,11 +806,12 @@ mod offset_tests {
             })
             .filter(|kept| *kept == path || kept.starts_with(&locks))
             .collect::<Vec<_>>();
-        assert_eq!(kept.len(), 3, "{kept:?}");
-        assert!(kept.iter().any(|kept| {
-            kept.file_name()
-                .is_some_and(|name| name.to_string_lossy().contains(".offset."))
-        }));
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        let offset = locks.join(format!("{:x}.offset", description.identity.dev));
+        assert!(!offset.exists());
+        for expected in [path, locks] {
+            assert!(kept.contains(&expected), "missing {expected:?} in {kept:?}");
+        }
         drop(description);
     }
 }

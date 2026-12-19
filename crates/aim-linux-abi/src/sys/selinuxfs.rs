@@ -74,11 +74,7 @@ fn attr_value(name: &str) -> Vec<u8> {
 }
 
 /// A write to an attribute file: a whole context, NUL-terminated or not.
-pub(super) fn write_attr(
-    opener: i32,
-    name: &str,
-    bytes: &[u8],
-) -> Result<Option<Vec<u8>>, crate::errno::Errno> {
+pub(super) fn write_attr(opener: i32, name: &str, bytes: &[u8]) -> Result<(), crate::errno::Errno> {
     // Linux proc_pid_attr_write requires the opener's mm; fork has a new one.
     if opener != super::process::getpid() as i32 {
         return Err(crate::errno::EPERM);
@@ -102,30 +98,33 @@ pub(super) fn write_attr(
         written.retain(|(n, _)| *n != name);
         written.push((name, text.to_vec()));
     }
-    Ok(None)
+    Ok(())
 }
 
 pub(super) fn access_reply() -> Vec<u8> {
     ALLOW_ALL.to_vec()
 }
 
-const O_CLOEXEC: u64 = 0o2000000;
+pub(super) const STATUS: &str = "/sys/fs/selinux/status";
 const O_ACCMODE: u64 = 3;
 
 /// `openat` of a file served here rather than as a `/sys` node; None for
 /// other paths.
 pub fn open(guest: &str, flags: u64) -> Option<i64> {
-    let cloexec = flags & O_CLOEXEC != 0;
     if let Some(name) = own_attr(guest) {
         let value = attr_value(name);
         return Some(if flags & O_ACCMODE != 0 {
-            super::knob::open(
+            super::control::transaction(
+                guest,
                 &value,
-                cloexec,
-                super::knob::Knob::SelinuxAttr(super::process::getpid() as i32, name.into()),
+                flags,
+                Some(super::knob::Knob::SelinuxAttr(
+                    super::process::getpid() as i32,
+                    name.into(),
+                )),
             )
         } else {
-            super::procfs::content_fd(&value, cloexec)
+            super::control::snapshot(guest, &value, flags)
         });
     }
     match guest.strip_prefix(MOUNT)? {
@@ -134,18 +133,20 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
             // enforcing 0, policyload 0, deny_unknown 0.
             let mut page = vec![0u8; PAGE];
             page[0..4].copy_from_slice(&1u32.to_le_bytes());
-            Some(super::procfs::content_fd(&page, cloexec))
+            Some(super::control::snapshot(guest, &page, flags))
         }
-        "/access" => Some(super::knob::open(
+        "/access" => Some(super::control::transaction(
+            guest,
             b"",
-            cloexec,
-            super::knob::Knob::SelinuxAccess,
+            flags,
+            Some(super::knob::Knob::SelinuxAccess),
         )),
         // With no policy loaded every context is valid.
-        "/context" => Some(super::knob::open(
+        "/context" => Some(super::control::transaction(
+            guest,
             b"",
-            cloexec,
-            super::knob::Knob::SelinuxContext,
+            flags,
+            Some(super::knob::Knob::SelinuxContext),
         )),
         _ => None,
     }
@@ -221,9 +222,10 @@ fn names<'a>(list: impl Iterator<Item = &'a str>, ty: u8) -> Vec<Entry> {
 }
 
 /// The node at `rest`, the path below `/sys/fs/selinux` ("" for the mount).
-pub fn node(rest: &str) -> Option<Node> {
+pub fn node(rest: &str, listed: bool) -> Option<Node> {
     let rest = rest.trim_start_matches('/');
     Some(match rest {
+        "" | "class" if !listed => Node::Dir(Vec::new()),
         "" => Node::Dir(
             [
                 ("access", dir::DT_REG),
@@ -249,6 +251,7 @@ pub fn node(rest: &str) -> Option<Node> {
             let (name, tail) = c.split_once('/').unwrap_or((c, ""));
             let (i, c) = classes().iter().enumerate().find(|(_, c)| c.name == name)?;
             match tail {
+                "" | "perms" if !listed => Node::Dir(Vec::new()),
                 "" => Node::Dir(vec![
                     Entry::new(1, dir::DT_REG, "index"),
                     Entry::new(1, dir::DT_DIR, "perms"),
@@ -292,13 +295,43 @@ mod tests {
     /// libvintf's runtime check needs `kernel-sepolicy-version` 30 or
     /// newer from the Android 16 framework matrix.
     #[test]
+    fn status_maps_only_the_read_only_payload() {
+        use super::super::{fdtab, mem};
+        if fdtab::isolated_kernel_test(
+            "sys::selinuxfs::tests::status_maps_only_the_read_only_payload",
+        ) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let fd = super::open(super::STATUS, 0).unwrap();
+        fdtab::publish_guest(fd as i32).unwrap();
+        assert!(fd >= 0);
+        let at = mem::mmap([0, 4096, 1, 1, fd as u64, 0]);
+        assert!(at > 0, "{at}");
+        assert_eq!(unsafe { (at as *const u32).read() }, 1);
+        assert!(mem::mprotect([at as u64, 16384, 3, 0, 0, 0]) < 0);
+        assert!(mem::mmap([0, 4096, 1, 1, fd as u64, 16384]) < 0);
+        fdtab::on_close(fd as i32);
+        unsafe {
+            libc::close(fd as i32);
+        }
+        assert_eq!(
+            mem::munmap(
+                &unsafe { std::mem::zeroed() },
+                [at as u64, 16384, 0, 0, 0, 0]
+            ),
+            0
+        );
+    }
+
+    #[test]
     fn policyvers_is_a_current_kernels() {
-        let Some(Node::File(v)) = node("policyvers") else {
+        let Some(Node::File(v)) = node("policyvers", true) else {
             panic!("no policyvers");
         };
         let v: u32 = std::str::from_utf8(&v).unwrap().parse().unwrap();
         assert!(v >= 30, "{v}");
-        let Some(Node::Dir(root)) = node("") else {
+        let Some(Node::Dir(root)) = node("", true) else {
             panic!("no root");
         };
         assert!(root.iter().any(|e| e.name == b"policyvers"));

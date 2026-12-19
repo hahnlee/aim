@@ -1,15 +1,22 @@
-//! Ashmem's Darwin backing-file representation, shared by native producers
-//! and the Linux syscall owner. The guest still uses original libcutils/Parcel.
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-
-/// Both flags distinguish an ashmem region from ordinary guest files.
-pub const MARK: u32 = libc::UF_NODUMP | libc::UF_OPAQUE;
-pub const XATTR: &core::ffi::CStr = c"dev.aim.ashmem";
-
+//! Anonymous ashmem VM objects for native producers and the Linux ABI.
+use aim_storage::{kernfs::ProcessLock, shm};
+use std::{
+    fs::File,
+    io,
+    os::fd::AsRawFd,
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed, Release},
+    },
+};
+const PREFIX: &str = "aimash";
+const PAGE: u64 = 16384;
+const BANK: usize = 65536;
+const META: u64 = 9 * PAGE;
 /// A region's state besides its size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
+    pub size: u64,
     pub prot: u32,
     pub mapped: bool,
     /// Unpinned page ranges, inclusive, sorted and disjoint.
@@ -18,15 +25,21 @@ pub struct State {
 }
 
 impl State {
-    /// "prot mapped [start-end ...]\nname".
+    /// "size prot mapped [start-end ...]\nname".
     pub fn encode(&self) -> Vec<u8> {
         let ranges: Vec<String> = self
             .unpinned
             .iter()
             .map(|(a, b)| format!(" {a}-{b}"))
             .collect();
-        let mut v =
-            format!("{} {}{}\n", self.prot, self.mapped as u8, ranges.concat()).into_bytes();
+        let mut v = format!(
+            "{} {} {}{}\n",
+            self.size,
+            self.prot,
+            self.mapped as u8,
+            ranges.concat()
+        )
+        .into_bytes();
         v.extend_from_slice(&self.name);
         v
     }
@@ -35,6 +48,7 @@ impl State {
         let nl = b.iter().position(|&c| c == b'\n')?;
         let head = std::str::from_utf8(&b[..nl]).ok()?;
         let mut w = head.split(' ');
+        let size = w.next()?.parse().ok()?;
         let prot = w.next()?.parse().ok()?;
         let mapped = w.next()? == "1";
         let unpinned = w
@@ -44,6 +58,7 @@ impl State {
             })
             .collect::<Option<_>>()?;
         Some(State {
+            size,
             prot,
             mapped,
             unpinned,
@@ -55,6 +70,7 @@ impl State {
 impl Default for State {
     fn default() -> State {
         State {
+            size: 0,
             prot: 7,
             mapped: false,
             unpinned: Vec::new(),
@@ -63,50 +79,120 @@ impl Default for State {
     }
 }
 
-/// A complete immutable region for a native Parcel blob. The syscall owner
-/// enforces this protection mask when the file reaches a guest.
-pub fn immutable_blob(bytes: &[u8]) -> io::Result<std::fs::File> {
-    let mut file = read_only_region(b"Parcel Blob")?;
-    file.write_all(bytes)?;
+#[repr(C)]
+struct Header {
+    lock: ProcessLock,
+    position: AtomicU64,
+    active: AtomicU64,
+    banks: [std::cell::UnsafeCell<[u8; BANK]>; 2],
+}
+const _: () = assert!(size_of::<Header>() <= META as usize);
+pub struct Region {
+    view: shm::View,
+    capacity: u64,
+}
+fn invalid() -> io::Error {
+    io::Error::from_raw_os_error(libc::EINVAL)
+}
+impl Region {
+    pub fn open(fd: i32) -> io::Result<Self> {
+        let mut st = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Self::from_stat(fd, &st)
+            .ok_or_else(invalid)?
+            .map(|(_, region)| region)
+    }
+    pub fn from_stat(fd: i32, st: &libc::stat) -> Option<io::Result<(u64, Self)>> {
+        if st.st_mode & libc::S_IFMT != 0 || st.st_size < META as i64 {
+            return None;
+        }
+        let id = shm::identity(fd, PREFIX)?;
+        let capacity = st.st_size as u64 - META;
+        Some(shm::View::map(fd, capacity, META as usize).map(|view| (id, Self { view, capacity })))
+    }
+    fn header(&self) -> &Header {
+        // The trailer is page aligned, zero-initialized, and outside guest mappings.
+        unsafe { &*self.view.ptr().cast::<Header>() }
+    }
+    pub fn access<T>(
+        &self,
+        change: impl FnOnce(&mut State, &mut u64) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let h = self.header();
+        let _guard = h.lock.lock()?;
+        let word = h.active.load(Acquire);
+        let index = (word & 1) as usize;
+        let len = (word >> 1) as usize;
+        if len > BANK {
+            return Err(invalid());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(h.banks[index].get().cast::<u8>(), len) };
+        let mut state = if word == 0 {
+            State::default()
+        } else {
+            State::decode(bytes).ok_or_else(invalid)?
+        };
+        if state.size > self.capacity {
+            return Err(invalid());
+        }
+        let mut position = h.position.load(Relaxed);
+        let before = state.clone();
+        let result = change(&mut state, &mut position)?;
+        if state.size > self.capacity {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
+        if state != before {
+            let encoded = state.encode();
+            if encoded.len() > BANK {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            let next = 1 - index;
+            unsafe {
+                h.banks[next]
+                    .get()
+                    .cast::<u8>()
+                    .copy_from_nonoverlapping(encoded.as_ptr(), encoded.len());
+            }
+            h.active
+                .store((encoded.len() as u64) << 1 | next as u64, Release);
+        }
+        h.position.store(position, Relaxed);
+        Ok(result)
+    }
+    pub fn state(&self) -> io::Result<State> {
+        self.access(|s, _| Ok(s.clone()))
+    }
+}
+/// Darwin fixes the size at creation. Only pages touched after SET_SIZE
+/// consume physical memory. Linux pin ranges use 32-bit byte offsets.
+pub fn create() -> io::Result<File> {
+    shm::create(PREFIX, (1u64 << 32) + META)
+}
+pub fn read_only_region(name: &[u8], size: u64) -> io::Result<File> {
+    let capacity = size
+        .checked_next_multiple_of(PAGE)
+        .and_then(|v| v.checked_add(META))
+        .ok_or_else(invalid)?;
+    let file = shm::create(PREFIX, capacity)?;
+    Region::open(file.as_raw_fd())?.access(|s, _| {
+        s.size = size;
+        s.name = name.to_vec();
+        s.mapped = true;
+        s.prot = libc::PROT_READ as u32;
+        Ok(())
+    })?;
     Ok(file)
 }
-
-/// A region the native side owns, as an owner that mapped it and then
-/// made it `PROT_READ` does (`MemoryIntArray`): empty until the owner
-/// sizes and writes it through the returned file, and read-only for every
-/// guest that receives it.
-pub fn read_only_region(name: &[u8]) -> io::Result<std::fs::File> {
-    let mut template = std::env::temp_dir()
-        .join("aim-ashmem.XXXXXX")
-        .into_os_string()
-        .into_encoded_bytes();
-    template.push(0);
-    // SAFETY: mkstemp initializes the mutable NUL-terminated template.
-    let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: ownership of the new fd is transferred exactly once.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    // SAFETY: the generated name is NUL-terminated and this fd is owned.
-    if unsafe { libc::unlink(template.as_ptr().cast()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let state = State {
-        prot: libc::PROT_READ as u32,
-        mapped: true,
-        unpinned: vec![],
-        name: name.to_vec(),
-    }
-    .encode();
-    // SAFETY: writes the shared metadata from its live encoded buffer.
-    if unsafe { libc::fsetxattr(fd, XATTR.as_ptr(), state.as_ptr().cast(), state.len(), 0, 0) } < 0
-        || unsafe { libc::fchflags(file.as_raw_fd(), MARK) } < 0
-    {
-        return Err(io::Error::last_os_error());
+pub fn immutable_blob(bytes: &[u8]) -> io::Result<File> {
+    let file = read_only_region(b"Parcel Blob", bytes.len() as u64)?;
+    if !bytes.is_empty() {
+        let data = shm::View::map(file.as_raw_fd(), 0, bytes.len())?;
+        unsafe {
+            data.ptr()
+                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        }
     }
     Ok(file)
 }

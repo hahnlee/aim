@@ -26,7 +26,7 @@ fn copy(fin: i32, off_in: u64, fout: i32, off_out: u64, len: usize, once: bool) 
             }
             n
         } else {
-            fs::read([fin as u64, p, want as u64, 0, 0, 0])
+            fs::read_for_copy(fin, &mut buf[..want])
         };
         if n <= 0 {
             return if done > 0 { done as i64 } else { n };

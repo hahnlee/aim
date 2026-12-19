@@ -55,6 +55,43 @@ itself.
   toolchain; see "ANGLE"), the system `ninja`, and the macOS SDK of
   `upstream/angle.lock` in Xcode or the Command Line Tools.
 
+## Arm64 bionic
+
+`cargo aim build bionic` builds two Android shared libraries on macOS.
+`target/aim/bionic/control/libc.so` uses Android 16's original `realpath`
+and `sysinfo` sources. `target/aim/bionic/libc.so` adds the
+[image query](host-call.md#image-query) and
+[CPU topology query](host-call.md#cpu-topology).
+Both use the pinned NDK arm64 archive with shared-library startup, dispatch,
+allocator integration, profiling and network objects built from AOSP.
+The source and archive hashes are in `tools/bionic/sources.lock`.
+The build compares versioned imports and exports, data sizes, TLS,
+Android notes, load permissions and alignment, dynamic flags, SONAME
+and dependencies with the original Runtime APEX before publishing
+either file.
+
+The default overlay installs the second library in the Runtime APEX.
+Bootstrap libc and the dynamic linker stay original. The `bionic_runtime`
+NDK test maps each library into an isolated guest and checks the loaded ELF,
+thread-local storage, allocation and path behavior. The full build and
+test command is `cargo aim test --integration`.
+
+## Local signing for macOS permissions
+
+A developer with an Apple Development identity can keep the code identity
+of `target/release/linux-run` stable across rebuilds. Select the 40-digit
+hexadecimal fingerprint from `security find-identity -v -p codesigning`.
+Write just that fingerprint to the ignored file
+`.cargo/linux-run-signing-identity`. Run `cargo aim build host/linux-run`.
+The build signs the staging copy as `dev.aim.linux-run` and verifies it
+before replacing the published binary. A signing failure leaves the
+previous executable in place. Removing the file and rebuilding restores
+the linker signature. Only select a signing identity in a trusted checkout.
+
+Keep the same executable path when comparing builds. macOS can prompt
+again for a copy at a different path, even with a stable signature.
+See [Bluetooth permission](bluetooth.md#permission).
+
 ## Layout
 
 | Path | What |
@@ -90,9 +127,10 @@ non-cargo stages are declared in code:
 | `aidl-gen` | `image` (order only) | `hal/sources.lock`, `daemons/sources.lock`, `crates/aim-services/sources.lock`, `image/original.lock`, `tools/lib/*.py`, AIDL crate manifests | `target/aim/gen/{hal,daemon,service}-aidl` |
 | `hal/<package>`, `daemon/<package>` | `image`; `aidl-gen` when a dependency's sources are generated or fetched | as `host/*` | `target/aim/{hal,daemons}/...` |
 | `xsdc` | | `upstream/android16-xsdc.lock`, `upstream/java-toolchain.lock` | `target/aim/xsdc` |
+| `bionic` | `image` | `tools/bionic/*` | `target/aim/bionic/libc.so` and `control/libc.so` |
 | `art` | `xsdc`, `image` | `patches/art-android/*`, `tools/art-android/*`, `upstream/java-toolchain.lock`; found: n2's deps log | `target/aim/art/stripped` |
 | `boot-image` | `art`, `image`, `host/linux-run` (order only) | | `target/aim/boot-image/framework` |
-| `angle` | | `upstream/angle.lock`, `upstream/angle-args.gn` | `_build/angle-source/out/AimRelease` |
+| `angle` | | `upstream/angle.lock`, `upstream/angle-args.gn`, `upstream/angle-cc.sh`, `patches/angle/readback.patch` | `_build/angle-source/out/AimRelease` |
 | `moltenvk` | | `upstream/moltenvk.lock` | `target/aim/moltenvk` (`libMoltenVK.dylib`, `LICENSE`, `vk.xml`) |
 | `device-services` | `image` | `upstream/java-toolchain.lock`, `java/device-services/*`, `java/framework-overlay/*`, `java/settings-overlay/*`, `java/notification-permission/*` | `target/aim/device-services`: `aim-services.jar`, the platform's `systemserverclasspath.pb` with it appended, `framework-overlay.apk`, `settings-overlay.apk`, `notification-permission.apk` ("Java") |
 | `system-server` | `image`, `device-services` | `image/native-services`, `image/system-server-redirects` | `target/aim/system-server/services.jar`, SystemServer without the start of the natively implemented services and with the redirected call sites (docs/system-services.md) |
@@ -100,7 +138,7 @@ non-cargo stages are declared in code:
 | `derived-image` | `image` and the producer of every built overlay source | `image/overlay.toml` and its checked-in sources | `target/aim/derived.shadow`, attached at `target/aim/derived` |
 | `translation-cache` | `derived-image`, `host/linux-translate` | | the derived image's `translated/` |
 | `userdata/empty` | | | `target/aim/userdata/empty.asif`: the empty data image a new data directory starts as a clone of (`guest-init --userdata`, docs/first-boot.md) |
-| `userdata/template` | `derived-image`; `userdata/empty`, `translation-cache`, `host/guest-init`, `host/linux-run`, `host/aim-display`, `host/aim-binderd` (order only) | | `target/aim/userdata/userdata-<image>-<sku>.asif` and `.sha256`: what a build-time first boot of the derived image writes that a new data directory starts from (docs/first-boot.md) |
+| `userdata/template` | `derived-image`; `userdata/empty`, `translation-cache`, `host/guest-init`, `host/linux-run`, `host/aim-display`, `host/aim-binderd`, `gpu-daemon` (order only) | | `target/aim/userdata/userdata-v2-<image>-<sku>.asif` and `.sha256`: what a build-time first boot of the derived image writes that a new data directory starts from (docs/first-boot.md) |
 
 The default `cargo aim build` builds every node except the HALs' test
 clients (`[package.metadata.vendor-hal] test = ...`), which `cargo aim test
@@ -325,6 +363,13 @@ their keys include the lockfile, with no locally installed JDK probe.
 
 ## ANGLE
 
+`cargo aim build gpu-daemon` builds the boot renderer and client under
+`target/aim/gpu-daemon` from the pinned ANGLE build. Standard boots and
+`userdata/template` use that bundle. The isolated `cargo aim template`
+command requires the existing bundle and checks its hash before and after
+first boot. To run with direct ANGLE and spawned children, use
+`cargo aim boot -- --gpu _build/angle-source/out/AimRelease`.
+
 The `angle` node checks that `_build/angle-source` is the pin of
 `upstream/angle.lock`, writes `out/AimRelease/args.gn` from
 `upstream/angle-args.gn` and the lock's macOS SDK, linked into
@@ -334,6 +379,13 @@ checkout is fetched (git at the pin, `scripts/bootstrap.py`, depot_tools'
 `gclient sync`); an existing one is never changed, since other checkouts may
 share it. Its build stays in the checkout's own `out/` for the same reason:
 a second ANGLE build per worktree would cost gigabytes.
+
+The node applies `patches/angle/readback.patch` to a copy of
+`FrameBufferMtl.mm` in the output directory. GN's compiler wrapper
+(`upstream/angle-cc.sh`) substitutes this copy for that translation unit.
+See [Pixel readback](gles-driver.md#pixel-readback) for the scope.
+The Metal shader build requires `xcrun metal` (install with
+`xcodebuild -downloadComponent MetalToolchain` if missing).
 
 ## Tests
 

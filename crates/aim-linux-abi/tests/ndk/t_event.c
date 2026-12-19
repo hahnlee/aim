@@ -23,6 +23,28 @@ static int64_t now_ms(void) {
   return t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+static void eventfd_write_filters(void) {
+  int fd = eventfd(0, EFD_NONBLOCK), alias = dup(fd), ep = epoll_create1(0);
+  CHECK(fd >= 0 && alias >= 0 && ep >= 0);
+  CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);
+  struct epoll_event ev = {.events = EPOLLOUT, .data.fd = fd}, out[2];
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0);
+  ev.data.fd = alias;
+  CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, alias, &ev) == 0);
+  CHECK(epoll_wait(ep, out, 2, 0) == 2 && out[0].data.fd != out[1].data.fd);
+  CHECK(eventfd_write(fd, UINT64_MAX - 1) == 0);
+  CHECK(epoll_wait(ep, out, 2, 0) == 0);
+  struct pollfd p = {.fd = alias, .events = POLLIN | POLLOUT};
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLIN);
+  close(fd);
+  eventfd_t v;
+  CHECK(eventfd_read(alias, &v) == 0 && v == UINT64_MAX - 1);
+  CHECK(epoll_wait(ep, out, 2, 0) == 1 && out[0].data.fd == alias);
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLOUT);
+  close(alias);
+  close(ep);
+}
+
 static void eventfd_counter(void) {
   int fd = eventfd(3, EFD_NONBLOCK | EFD_CLOEXEC);
   CHECK(fd >= 0);
@@ -68,6 +90,53 @@ static void eventfd_blocking_wakeup(void) {
   CHECK(read(fd, &v, 8) == 8 && v == 9);  // shared across fork
   int st;
   waitpid(p, &st, 0);
+  close(fd);
+}
+
+// A writer blocked for more than one unit must wake on a read in a
+// different process, even though the counter stays writable throughout.
+static void eventfd_shared_overflow(void) {
+  int fd = eventfd(10, 0), ready[2];
+  CHECK(fd >= 0 && pipe(ready) == 0);
+  FORK_OR_SKIP(child);
+  if (!child) {
+    close(ready[0]);
+    alarm(3);
+    if (write(ready[1], "x", 1) != 1) _exit(1);
+    _exit(eventfd_write(fd, UINT64_MAX - 10) == 0 ? 0 : 2);
+  }
+  close(ready[1]);
+  char byte;
+  CHECK(read(ready[0], &byte, 1) == 1);
+  close(ready[0]);
+  usleep(50000);
+  struct pollfd interest = {.fd = fd, .events = POLLOUT};
+  CHECK(poll(&interest, 1, 0) == 1 && interest.revents == POLLOUT);
+  uint64_t value;
+  CHECK(eventfd_read(fd, &value) == 0 && value == 10);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(eventfd_read(fd, &value) == 0 && value == UINT64_MAX - 10);
+  close(fd);
+}
+
+static void eventfd_concurrent_writers(void) {
+  int fd = eventfd(0, EFD_NONBLOCK);
+  CHECK(fd >= 0);
+  FORK_OR_SKIP(child);
+  for (int i = 0; i < 1000; i++) {
+    if (eventfd_write(fd, child ? 1 : 2) != 0) {
+      if (!child) _exit(1);
+      CHECK(0);
+    }
+  }
+  if (!child) _exit(0);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  uint64_t value;
+  CHECK(eventfd_read(fd, &value) == 0 && value == 3000);
+  struct pollfd interest = {.fd = fd, .events = POLLIN};
+  CHECK(poll(&interest, 1, 0) == 0);
   close(fd);
 }
 
@@ -373,9 +442,12 @@ static void not_sockets(void) {
 }
 
 int main(void) {
+  RUN(eventfd_write_filters);
   RUN(eventfd_counter);
   RUN(eventfd_semaphore);
   RUN(eventfd_blocking_wakeup);
+  RUN(eventfd_shared_overflow);
+  RUN(eventfd_concurrent_writers);
   RUN(epoll_exclusive);
   RUN(epoll_level_edge_oneshot);
   RUN(epoll_hup_and_out);

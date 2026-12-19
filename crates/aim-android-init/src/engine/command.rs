@@ -145,6 +145,7 @@ pub enum Command {
     Ifup {
         interface: String,
     },
+    AimVold(String),
     InitUser0,
     Insmod {
         force: bool,
@@ -331,6 +332,7 @@ impl Command {
             },
             Builtin::Hostname => Command::Hostname { name: a(1) },
             Builtin::Ifup => Command::Ifup { interface: a(1) },
+            Builtin::AimVold => Command::AimVold(a(1)),
             Builtin::InitUser0 => Command::InitUser0,
             Builtin::Insmod => {
                 let force = args[1] == "-f";

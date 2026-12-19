@@ -1,10 +1,13 @@
 # M4: PackageManager, native
 
-Status: design (2026-10-02). Nothing is replaced yet. The design of ADR
-0013's PackageManager step: what the native service serves, who it
-serves inside system_server while ActivityManager, WindowManager and the
-permission front ends stay original (until M5 and M6), who owns which
-file at each step, and the slices M4 lands in, each with its CTS bar.
+This design dates to 2026-10-02. See [current implementation and test
+results](boot-status/packages.md) for what has shipped.
+
+[Binder](#1-the-binder-surface) · [Measurements](#measured-surface) ·
+[Callers](#2-callers-inside-system_server) · [State](#3-state) ·
+[Dependencies](#4-dependencies) · [Slices](#5-slices) ·
+[Decisions](#6-decisions) · [Conformance](#conformance-bar)
+
 Sources are cited at `android-16.0.0_r1`, the image's tag
 (`frameworks/base/services`, the same tree system-services.md cites);
 transaction counts are the `TRANSACTION_*` constants of the stubs in the
@@ -501,8 +504,6 @@ native code disabled Settings, the original PMS booted and read
 `enabled=2`, then native code restored the default; the original booted
 again and launched Settings (`am start -W`: status ok, 85 ms). No native
 writer runs beside PMS; this store is not yet wired into the C service.
-The app host, which runs no PMS, writes its enabled settings through it
-([app-host.md](app-host.md)).
 
 `package::service::PackageQueries` implements the host Binder receiver for
 `package` and `package_native` over the owner's published scan snapshot.

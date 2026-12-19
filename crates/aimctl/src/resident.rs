@@ -14,6 +14,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::args::{DisplayMode, DisplayOptions};
 use crate::program;
 use crate::state::{self, Files, State};
 
@@ -31,7 +32,7 @@ const CHILD_PATIENCE: Duration = Duration::from_secs(10);
 /// How long `stop` waits for `aimctl run`: guest-init's patience, the
 /// children's and the detach. After it, the run's process group is killed.
 const RUN_PATIENCE: Duration = Duration::from_secs(STOP_PATIENCE.as_secs() + 60);
-/// An absolute bound on post-reap sweep and normal DATA detach.
+/// An absolute bound on post-reap cleanup and normal DATA detach.
 const FINISH_PATIENCE: Duration = Duration::from_secs(60);
 /// How long a killed process group may take to go.
 const KILL_PATIENCE: Duration = Duration::from_secs(10);
@@ -71,9 +72,14 @@ fn check_free(files: &Files) -> Result<(), String> {
 }
 
 fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
+    if selected.private_logd == Some(true) {
+        if !selected.program("aim-logd").is_file() {
+            return Err("missing aim-logd in the selected host runtime".into());
+        }
+    }
     for (path, what) in [
         (selected.image.clone(), "the selected image"),
-        (aim_paths::angle(), "ANGLE"),
+        (aim_paths::gpu_daemon(), "GPU daemon"),
         (aim_paths::moltenvk(), "MoltenVK"),
     ] {
         if !path.exists() {
@@ -90,7 +96,7 @@ fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
 /// log, and back once guest-init has laid out the guest.
 pub fn start(
     files: &Files,
-    display: crate::args::DisplayOptions,
+    display: DisplayOptions,
     selected: &crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     check_free(files)?;
@@ -103,13 +109,8 @@ pub fn start(
         .arg("--data")
         .arg(&files.data)
         .arg("run")
-        .args(selected.arguments());
-    if display.windows {
-        command.arg("--windows");
-    }
-    if display.video_stream {
-        command.arg("--video-stream");
-    }
+        .args(selected.arguments())
+        .args(display.run_args());
     // SAFETY: setsid is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
@@ -163,20 +164,22 @@ fn tail(path: &Path, bytes: u64) -> String {
 }
 
 /// aim-display's arguments: its socket and capture file in the state
-/// directory, and a phone-sized device window or window mode with the
-/// shims.
-fn display_args(files: &Files, display: crate::args::DisplayOptions) -> Vec<OsString> {
+/// directory, and the selected display mode.
+fn display_args(files: &Files, display: DisplayOptions) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--socket".into(), files.display().into()];
     if display.video_stream {
         args.push("--video-stream".into());
     }
-    if display.windows {
-        args.extend(["--mode", "windows"].map(OsString::from));
-        // The shims show the guest's notifications.
-        args.push("--apps".into());
-        args.push(files.apps().into());
-    } else {
-        args.extend(["--size", "1080x1920"].map(OsString::from));
+    match display.mode {
+        DisplayMode::Device => args.extend(["--size", "1080x1920"].map(OsString::from)),
+        DisplayMode::Windows => {
+            args.extend(["--mode", "windows", "--apps"].map(OsString::from));
+            args.push(files.apps().into());
+        }
+        DisplayMode::Headless(hz) => {
+            args.extend(["--mode", "headless", "--refresh-rate"].map(OsString::from));
+            args.push(hz.to_string().into());
+        }
     }
     args.push("--capture".into());
     args.push(files.capture().into());
@@ -218,8 +221,8 @@ fn guest_init_args(
         "--data".into(),
         files.data.clone().into(),
         "--run".into(),
-        "--gpu".into(),
-        aim_paths::angle().into(),
+        "--gpu-daemon".into(),
+        aim_paths::gpu_daemon().into(),
         "--vulkan".into(),
         aim_paths::moltenvk().into(),
         "--display".into(),
@@ -239,17 +242,13 @@ fn guest_init_args(
             format!("aim.adb.port={port}").into(),
         ]);
     }
-    if let Some(services) = selected.app_host_services()? {
-        args.extend(["--only".into(), services.join(",").into()]);
-    }
-    // A data directory other than the user's own is a throwaway one (a
-    // test's): its CE secrets stay in a keychain file beside it, which
-    // goes with it, never in the user's keychain (ADR 0016).
-    if !files.is_default() {
-        args.extend([
-            "--ce-keychain".into(),
-            aim_storage::data::keychain_of(&files.data).into(),
-        ]);
+    if selected.private_logd != Some(false) {
+        let flag = if selected.private_logd == Some(true) {
+            "--private-logd"
+        } else {
+            "--image-logd"
+        };
+        args.extend([flag.into(), selected.program("aim-logd").into()]);
     }
     Ok(args)
 }
@@ -292,7 +291,7 @@ fn end(children: &mut [Child], patience: Duration) -> Vec<u32> {
 
 fn start_display(
     files: &Files,
-    display: crate::args::DisplayOptions,
+    display: DisplayOptions,
     selected: &crate::inputs::Inputs,
 ) -> Result<Child, String> {
     let _ = fs::remove_file(files.display());
@@ -323,7 +322,7 @@ fn display_state(
 /// SIGTERM, SIGINT or SIGHUP stops it.
 pub fn run(
     files: &Files,
-    display: crate::args::DisplayOptions,
+    display: DisplayOptions,
     selected: crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
@@ -348,7 +347,7 @@ pub fn run(
     let mut state = State {
         pid: std::process::id(),
         guest: None,
-        windows: display.windows,
+        mode: display.mode,
         started: now(),
         inputs: selected,
     };
@@ -451,36 +450,10 @@ impl DataBinding {
     }
 }
 
-fn sweep_memfds(inputs: &crate::inputs::Inputs, deadline: Instant) -> Result<(), String> {
-    if Instant::now() >= deadline {
-        return Err("memfd cleanup deadline reached".into());
-    }
-    let mut command = crate::spawn::Spec::new(inputs.program("linux-run"));
-    command.arg("--sweep-memfds");
-    use crate::spawn::Stdio as Io;
-    let (mut child, _) = crate::spawn::spawn(&command, [Io::Null, Io::Null, Io::Inherit])
-        .map_err(|error| format!("memfd cleanup: {error}"))?;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(format!("memfd cleanup: {status}"))
-            };
-        }
-        if Instant::now() >= deadline {
-            child.kill().map_err(|error| error.to_string())?;
-            child.wait().map_err(|error| error.to_string())?;
-            return Err("memfd cleanup deadline reached".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 fn supervise(
     files: &Files,
     state: &mut State,
-    display: crate::args::DisplayOptions,
+    display: DisplayOptions,
 ) -> Result<ExitCode, String> {
     let mut children = Children(vec![start_display(files, display, &state.inputs)?]);
     // guest-init prepares the boot while the display server starts, and
@@ -505,7 +478,7 @@ fn supervise(
         if display.is_none() {
             display = display_state(files, &mut children.0[0], display_deadline)?;
             match display {
-                Some(true) if state.windows => children.0.push(
+                Some(true) if state.mode == DisplayMode::Windows => children.0.push(
                     Command::new(program("aim-apps"))
                         .args(shims_args(files, files.is_default(), &state.inputs))
                         .spawn()
@@ -520,10 +493,15 @@ fn supervise(
         }
         match stopping {
             None if STOP.load(Ordering::Relaxed) => {
+                stopping = Some(Instant::now());
+                if let Some(running) = crate::guest::Guest::of(files, state)
+                    && let Err(error) = running.flush_package_restrictions()
+                {
+                    eprintln!("aimctl: could not flush user 0 package restrictions: {error}");
+                }
                 // SAFETY: signals the child we started; guest-init stops its
                 // services and detaches the data image.
                 unsafe { libc::kill(guest.id() as i32, libc::SIGTERM) };
-                stopping = Some(Instant::now());
             }
             Some(since) if since.elapsed() > STOP_PATIENCE => {
                 eprintln!("aimctl: guest-init did not stop within {STOP_PATIENCE:?}; killing it");
@@ -546,18 +524,13 @@ fn supervise(
     if birth.is_live() {
         return Err("reaped guest birth still live".into());
     }
-    let sweep = sweep_memfds(&state.inputs, deadline);
-    let workers = verify_registered_workers_ended(files);
+    let workers = verify_registered_workers_ended(files, deadline);
     let finish = match (workers, binding) {
         (Ok(()), Some(Ok(binding))) => binding.finish(files, birth, deadline),
         (Ok(()), Some(Err(error))) | (Err(error), _) => Err(error),
         (Ok(()), None) => verify_data_detached(files),
     };
-    match (sweep, finish) {
-        (Err(sweep), Err(finish)) => return Err(format!("{sweep}; DATA finish: {finish}")),
-        (Err(error), _) | (_, Err(error)) => return Err(error),
-        (Ok(()), Ok(())) => {}
-    }
+    finish?;
     if display == Some(false) {
         return Err("aim-display did not come up".into());
     }
@@ -608,7 +581,7 @@ pub fn stop(files: &Files) -> Result<ExitCode, String> {
         ));
     }
     verify_data_detached(files)?;
-    verify_registered_workers_ended(files)?;
+    verify_registered_workers_ended(files, Instant::now())?;
     println!("stopped");
     Ok(ExitCode::SUCCESS)
 }
@@ -625,57 +598,32 @@ fn verify_data_detached(files: &Files) -> Result<(), String> {
 
 // Namespace records are a final observation, never authority to kill a PID.
 // They catch live workers that reparented before the ancestor snapshot.
-fn verify_registered_workers_ended(files: &Files) -> Result<(), String> {
+fn verify_registered_workers_ended(files: &Files, deadline: Instant) -> Result<(), String> {
     let table = files.by_pid();
-    for file in fs::read_dir(&table).map_err(|error| format!("worker registry: {error}"))? {
-        let file = file.map_err(|error| error.to_string())?;
-        let name = file.file_name();
-        let Some(pid) = name
-            .to_str()
-            .and_then(|name| name.strip_suffix(".mount-namespace"))
-            .and_then(|pid| pid.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if pid <= 0
-            || !file
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_file()
+    // Leave time for normal detach within the same cleanup deadline.
+    let limit = deadline.min(Instant::now() + CHILD_PATIENCE);
+    loop {
+        let mut waited = false;
+        for recorded in aim_storage::process_namespace::mount_registrations(&table)
+            .map_err(|error| format!("worker registry: {error}"))?
         {
-            return Err("invalid worker registry record".into());
+            while same_birth(recorded)? {
+                let left = limit.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!(
+                        "registered worker still live: {}:{}:{}; not signalled without owned ancestry",
+                        recorded.host_pid, recorded.start_seconds, recorded.start_microseconds
+                    ));
+                }
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+                waited = true;
+            }
         }
-        let mut text = String::new();
-        fs::File::open(file.path())
-            .map_err(|error| error.to_string())?
-            .take(4097)
-            .read_to_string(&mut text)
-            .map_err(|error| error.to_string())?;
-        let fields = text.trim_end_matches('\n').split('\t').collect::<Vec<_>>();
-        if text.len() > 4096
-            || fields.len() != 5
-            || fields[0] != "AIMPROCNS1"
-            || fields[1].parse::<i32>() != Ok(pid)
-        {
-            return Err("invalid worker registry binding".into());
-        }
-        let recorded = ProcessIdentity {
-            host_pid: pid,
-            start_seconds: fields[2]
-                .parse()
-                .map_err(|_| "invalid worker birth".to_string())?,
-            start_microseconds: fields[3]
-                .parse()
-                .map_err(|_| "invalid worker birth".to_string())?,
-        };
-        if same_birth(recorded)? {
-            return Err(format!(
-                "registered worker still live: {}:{}:{}; not signalled without owned ancestry",
-                pid, recorded.start_seconds, recorded.start_microseconds
-            ));
+        // A worker could have registered another child while we waited.
+        if !waited {
+            return Ok(());
         }
     }
-    Ok(())
 }
 
 fn process_info(pid: i32) -> Result<Option<libc::proc_bsdinfo>, String> {
@@ -904,10 +852,27 @@ mod tests {
     }
 
     #[test]
+    fn headless_display_receives_stream_and_refresh_options() {
+        let files = Files::of(Path::new("/d")).unwrap();
+        let args = display_args(
+            &files,
+            DisplayOptions {
+                mode: DisplayMode::Headless(120),
+                video_stream: true,
+            },
+        );
+        assert!(args.iter().any(|arg| arg == "--video-stream"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--refresh-rate", "120"])
+        );
+    }
+
+    #[test]
     fn the_display_server_lives_in_the_state_directory() {
         let files = Files::of(Path::new("/d")).unwrap();
         assert_eq!(
-            strings(&display_args(&files, Default::default())),
+            strings(&display_args(&files, DisplayOptions::default())),
             [
                 "--socket",
                 "/d.aimctl/display",
@@ -920,7 +885,7 @@ mod tests {
         assert!(
             strings(&display_args(
                 &files,
-                crate::args::DisplayOptions {
+                DisplayOptions {
                     video_stream: true,
                     ..Default::default()
                 }
@@ -930,8 +895,8 @@ mod tests {
         assert_eq!(
             strings(&display_args(
                 &files,
-                crate::args::DisplayOptions {
-                    windows: true,
+                DisplayOptions {
+                    mode: DisplayMode::Windows,
                     ..Default::default()
                 }
             )),
@@ -949,6 +914,33 @@ mod tests {
     }
 
     #[test]
+    fn resident_starts_the_selected_headless_clock() {
+        let files = Files::of(Path::new("/d")).unwrap();
+        for hz in [60, 90, 120] {
+            let args = display_args(
+                &files,
+                DisplayOptions {
+                    mode: DisplayMode::Headless(hz),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                strings(&args),
+                [
+                    "--socket",
+                    "/d.aimctl/display",
+                    "--mode",
+                    "headless",
+                    "--refresh-rate",
+                    &hz.to_string(),
+                    "--capture",
+                    "/d.aimctl/capture.bmp"
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn guest_init_boots_the_data_directory() {
         let files = Files::of(Path::new("/d")).unwrap();
         let args = guest_init_args(&files, &crate::inputs::Inputs::default()).unwrap();
@@ -956,11 +948,11 @@ mod tests {
         let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
         assert_eq!(after("--data"), "/d");
         assert_eq!(after("--display"), "/d.aimctl/display");
+        assert_eq!(Path::new(after("--gpu-daemon")), aim_paths::gpu_daemon());
+        assert!(!args.contains(&"--gpu"));
         assert!(args.contains(&"--run"));
         assert!(!args.contains(&"--binder-trace"));
         assert!(!args.contains(&"--androidboot"));
-        // Not the user's own data directory: a throwaway keychain file.
-        assert_eq!(after("--ce-keychain"), "/d.keychain");
         let shims = shims_args(&files, false, &crate::inputs::Inputs::default());
         let shims = strings(&shims);
         assert_eq!(
@@ -981,32 +973,6 @@ mod tests {
     }
 
     #[test]
-    fn an_app_host_image_starts_only_its_services() {
-        let image = std::env::temp_dir().join(format!("aimctl-app-host-{}", std::process::id()));
-        fs::create_dir_all(image.join("system/etc/aim")).unwrap();
-        fs::write(
-            image.join("system/etc/aim/app-host-services"),
-            "# what starts\nlogd\n\nzygote # the app's\n",
-        )
-        .unwrap();
-        let files = Files::of(Path::new("/d")).unwrap();
-        let selected = crate::inputs::Inputs {
-            image: image.clone(),
-            ..Default::default()
-        };
-        let args = guest_init_args(&files, &selected).unwrap();
-        let args = strings(&args);
-        assert_eq!(
-            args[args.iter().position(|a| *a == "--only").unwrap() + 1],
-            "logd,zygote"
-        );
-        // An image that boots Android whole starts everything.
-        fs::remove_file(image.join("system/etc/aim/app-host-services")).unwrap();
-        assert!(!strings(&guest_init_args(&files, &selected).unwrap()).contains(&"--only"));
-        fs::remove_dir_all(image).unwrap();
-    }
-
-    #[test]
     fn selected_inputs_reach_init_display_and_shims() {
         let files = Files::of(Path::new("/d")).unwrap();
         let selected = crate::inputs::Inputs {
@@ -1014,6 +980,7 @@ mod tests {
             host_runtime: "/runtime".into(),
             userdata: "/templates".into(),
             binder_trace: Some("/trace.tsv".into()),
+            private_logd: None,
             adb_port: Some(5637),
         };
         let args = guest_init_args(&files, &selected).unwrap();
@@ -1021,6 +988,7 @@ mod tests {
         let after = |flag: &str| args[args.iter().position(|arg| *arg == flag).unwrap() + 1];
         assert_eq!(after("--image"), "/image");
         assert_eq!(after("--linux-run"), "/runtime/linux-run");
+        assert_eq!(after("--image-logd"), "/runtime/aim-logd");
         assert_eq!(after("--userdata"), "/templates");
         assert_eq!(after("--binder-trace"), "/trace.tsv");
         assert_eq!(after("--androidboot"), "aim.adb.port=5637");
@@ -1163,6 +1131,37 @@ mod tests {
         let _ = fs::remove_file(&lock);
         assert_eq!(result, Ok(true));
         assert_eq!(peer_live, Ok(true));
+    }
+
+    #[test]
+    fn registered_worker_can_exit_naturally_but_is_never_signalled() {
+        let root =
+            std::env::temp_dir().join(format!("aimctl-worker-{}-{}", std::process::id(), now()));
+        fs::create_dir(&root).unwrap();
+        let files = Files::of(&root.join("data")).unwrap();
+        fs::create_dir_all(files.by_pid()).unwrap();
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let birth = ProcessIdentity::running(child.id() as i32).unwrap();
+        aim_storage::process_namespace::register_mount_namespace(&files.by_pid(), birth, "test")
+            .unwrap();
+        let err =
+            verify_registered_workers_ended(&files, Instant::now() + Duration::from_millis(25))
+                .unwrap_err();
+        assert!(err.contains("registered worker still live"));
+        assert!(child.try_wait().unwrap().is_none());
+        let reaper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(child.stdin.take());
+            child.wait().unwrap()
+        });
+        let result =
+            verify_registered_workers_ended(&files, Instant::now() + Duration::from_secs(3));
+        assert!(reaper.join().unwrap().success());
+        result.unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

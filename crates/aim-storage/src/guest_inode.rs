@@ -114,12 +114,19 @@ pub fn record(path: &Path, a: GuestInode) -> io::Result<()> {
 /// gave the inode its fscrypt policy when it made it (guest-init's
 /// builtins): a chown or chmod leaves the policy as it is.
 pub fn change(path: &Path, a: GuestInode) -> io::Result<()> {
-    let old = read(path)?.unwrap_or_default();
-    let b = encode(GuestInode {
+    let current = read(path)?;
+    let old = current.unwrap_or_default();
+    let updated = GuestInode {
         uid: a.uid.or(old.uid),
         gid: a.gid.or(old.gid),
         mode: a.mode.or(old.mode),
-    });
+    };
+    // Repeated init actions still need to create a missing attribute,
+    // even when all fields are absent.
+    if current == Some(updated) {
+        return Ok(());
+    }
+    let b = encode(updated);
     let p = c_path(path)?;
     // SAFETY: NUL-terminated path and name, exact readable span.
     let set = || unsafe {
@@ -185,6 +192,8 @@ mod tests {
         let path = std::env::temp_dir().join(format!("guest-inode-{}", std::process::id()));
         std::fs::write(&path, b"").unwrap();
         assert_eq!(read(&path).unwrap(), None);
+        change(&path, GuestInode::default()).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(GuestInode::default()));
         let owner = GuestInode {
             uid: Some(10123),
             gid: Some(10123),

@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -131,6 +132,25 @@ static void on_bus(int sig) {
   siglongjmp(bus_jmp, sig);
 }
 
+// The mapping keeps the opened file even after the descriptor is replaced.
+static void private_mapping_fd_reuse(void) {
+  const char* path = "/data/local/tmp/t_mem_reuse";
+  int writer = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+  CHECK(writer >= 0 && write(writer, "a", 1) == 1 && close(writer) == 0);
+  int fd = open(path, O_RDONLY);
+  struct stat st;
+  CHECK(fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+  char* view = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  CHECK(view != MAP_FAILED);
+  int other = open(path, O_PATH);
+  CHECK(other >= 0 && dup2(other, fd) == fd);
+  CHECK(mmap(NULL, PG, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EBADF);
+  CHECK(close(other) == 0 && close(fd) == 0 && unlink(path) == 0);
+  CHECK(view[0] == 'a');
+  view[0] = 'b';
+  CHECK(view[0] == 'b' && munmap(view, PG) == 0);
+}
+
 // MAP_PRIVATE of a file: copy-on-write of the file's pages, as on Linux.
 static void private_file_mappings(void) {
   const char* path = "/data/local/tmp/t_mem_private";
@@ -243,6 +263,7 @@ int main(void) {
   RUN(madvise_dontneed);
   RUN(mincore_msync_mlock);
   RUN(membarrier_and_vm_readv);
+  RUN(private_mapping_fd_reuse);
   RUN(private_file_mappings);
   RUN(jit_dual_mapping);
   DONE();

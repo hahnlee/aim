@@ -23,6 +23,7 @@ pub mod appops;
 pub mod client;
 pub mod local;
 pub mod mach;
+pub mod memfd;
 pub mod parcel;
 pub mod path_file;
 pub mod proxy_file;

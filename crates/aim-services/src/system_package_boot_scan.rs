@@ -450,7 +450,7 @@ impl System {
         bridge: &Arc<Bridge>,
         begin: Begun,
         mut original: crate::package::scan_snapshot::boot_context::Original,
-        mut runtime_system: model::System,
+        runtime_system: model::System,
         classes: Arc<aim_android_image::linkage::Hierarchy>,
         apks: &crate::package::write::Apks,
         policy: ScanPolicy<'_>,
@@ -563,20 +563,7 @@ impl System {
             .ok_or_else(|| failure("actual platform package absent"))?
             .collected_signing
             .clone();
-        let keystore = crate::package::owner::keystore::KeystoreCleanup::new(self.binder_process());
-        let preferred_changed = || begin.lifecycle.owner.post_boot_preferred_activity_changed();
-        let permissions = self.native_permissions();
-        let uninstall_permissions =
-            |scan: &SigningScan,
-             package: &crate::package::settings::Package,
-             users: &[crate::package::scan::User]| {
-                permissions
-                    .as_ref()
-                    .ok_or_else(|| "boot permission removal owner unavailable".to_string())?
-                    .remove_boot_permissions(scan, package, users)
-                    .map_err(|error| error.message)
-            };
-        let data_result = boot.scan_data(
+        boot.scan_data(
             &mut owner,
             apks,
             policy,
@@ -591,35 +578,11 @@ impl System {
                 is_incremental,
                 destinations,
                 resources,
-                removal: Some(crate::package::scan::BootRemovalOwners {
-                    implicit: &mut runtime_system.implicit_access,
-                    preferred: &begin.prepared.disk,
-                    keystore: &keystore,
-                    preferred_changed: &preferred_changed,
-                    permissions: &uninstall_permissions,
-                    migration: boot.migration(),
-                }),
+                // Without a permission owner, reject removal before mutating settings.
+                removal: None,
             },
-        );
-        // These requests were posted before setting removal. Execute the
-        // deferred work after the synchronous scan, including on its failure;
-        // never lose already-posted namespaces with the failed constructor.
-        let keystore_result = (|| {
-            while keystore.complete_next()? {}
-            Ok::<_, String>(())
-        })();
-        let data_result = data_result.map_err(data_scan_exception);
-        match (data_result, keystore_result) {
-            (Ok(_), Ok(())) => {}
-            (Err(error), Ok(())) => return Err(error),
-            (Ok(_), Err(error)) => return Err(failure(error)),
-            (Err(mut error), Err(cleanup)) => {
-                error
-                    .message
-                    .push_str(&format!("; deferred keystore cleanup: {cleanup}"));
-                return Err(error);
-            }
-        }
+        )
+        .map_err(data_scan_exception)?;
         let decompression = Arc::new(
             crate::package::scan::boot_compressed::BootDecompression::new(begin.data.join("app"))
                 .map_err(failure)?,
@@ -954,40 +917,7 @@ impl System {
             sdk_sandbox_package,
         };
         let input = original.populate(input).map_err(failure)?;
-        let mut context =
-            crate::package::scan_snapshot::boot_context::build(input).map_err(failure)?;
-        if let Some(permissions) = self.native_permissions() {
-            // PermissionService batches the scan's onPackageAdded receipts at
-            // onStorageVolumeMounted, before the initial live projections.
-            // AppIdPermissionPolicy.kt:1610-1730 consumes PMS constructor
-            // KnownPackages during the mount pass, before query publication.
-            // PackageManagerService.java:2295-2335 selects them before the
-            // onStorageVolumeMounted call at 2375-2376.
-            let initial = Capture::new(snapshot, context.clone())
-                .map_err(failure)?
-                .select_configured_roles(&platform, resource_config)
-                .map_err(failure)?
-                .select_permission_controller()
-                .map_err(failure)?
-                .prepare_known_packages(
-                    &platform,
-                    resource_config,
-                    begin
-                        .system_config
-                        .overlay_config_signature_package()
-                        .map_err(failure)?,
-                )
-                .map_err(failure)?;
-            context = (**initial.context()).clone();
-            let admissions = owner.permission_admissions().map_err(failure)?;
-            let access = permissions.reconcile_boot(
-                initial.state(),
-                &admissions,
-                begin.lifecycle.owner.device_upgrading(),
-            )?;
-            access.project_context(&mut context, initial.state(), &begin.system_config);
-            context.access = Some(access);
-        }
+        let context = crate::package::scan_snapshot::boot_context::build(input).map_err(failure)?;
         let values = begin.initial.clone();
         let props = |name: &str| values.property_value(name);
         begin.initial.check()?;
@@ -1257,7 +1187,7 @@ mod live_property_tests {
 
     #[test]
     fn a_capture_is_taken_again_only_after_the_global_serial_changes() {
-        let dir = crate::app_host::test_temp_dir("live-properties");
+        let dir = aim_paths::scratch_dir("live-properties");
         let areas =
             PropertyAreas::new(build_trie(&[], "u:object_r:default_prop:s0", "string").unwrap())
                 .unwrap();

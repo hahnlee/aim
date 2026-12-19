@@ -3,11 +3,10 @@
 //! compiled by the rebuilt dex2oat64 running on the Linux syscall layer
 //! (linux-run) with the original linker64, bionic and ART APEX libraries.
 //!
-//! It mirrors the image's boot image: the primary boot image for the BCP
-//! recorded in the original boot.oat (multi-image, speed-profile with the
-//! image's boot profiles, dirty-image-objects and preloaded-classes, at
-//! ART_BASE_ADDRESS), plus every mainline boot image extension the image
-//! ships (verify, over the jars its original records), compiled against it.
+//! Compile the primary boot class path from the original boot.oat with
+//! speed, retaining both boot profiles, dirty-image-objects, preloaded
+//! classes and ART_BASE_ADDRESS. Compile each original mainline extension
+//! against it with verify, using the jars recorded in its oat header.
 //! An oat file compiled against the boot image is only valid when the
 //! images cover its whole boot class path. The output is what
 //! image/overlay.toml replaces:
@@ -35,7 +34,7 @@ pub fn node() -> Node {
         inputs: Vec::new(),
         outputs: vec![aim_paths::boot_image().join("framework")],
         tools: Vec::new(),
-        recipe: 2,
+        recipe: 3,
         action: Action::BootImage,
         boot: true,
     }
@@ -163,7 +162,7 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
             "--dirty-image-objects=/apex/com.android.art/etc/dirty-image-objects",
             "--dirty-image-objects=/system/etc/dirty-image-objects",
             "--preloaded-classes=/system/etc/preloaded-classes",
-            "--compiler-filter=speed-profile",
+            "--compiler-filter=speed",
             "--resolve-startup-const-strings=true",
             "--abort-on-hard-verifier-error",
             "--base=0x70000000",
@@ -318,13 +317,15 @@ impl Dex2oat {
 
     /// Runs dex2oat64 with the common arguments and `args`.
     pub fn run(&self, log: &mut Log, args: &[String]) -> Result<(), String> {
+        // ART reserves twice Xmx for region space. Leave room for the
+        // speed-compiled primary image in the compressed heap window (#3284).
         log.run(
             self.command("/apex/com.android.art/bin/dex2oat64")
                 .args([
                     "--runtime-arg",
                     "-Xms64m",
                     "--runtime-arg",
-                    "-Xmx1024m",
+                    "-Xmx768m",
                     "--instruction-set=arm64",
                     "--instruction-set-features=default",
                     "--image-format=lz4",

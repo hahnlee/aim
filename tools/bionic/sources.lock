@@ -1,0 +1,12 @@
+# Android 16 arm64 Runtime APEX libc. Same hash format as patches/art-android/sources.lock.
+AOSP_TAG=android-16.0.0_r1
+SOURCE_TREES=(
+  "platform/bionic|libc|2f2170396a1a215bb6cccf8c17d6ab282f61d2e37f8acb6203b5680a37b67285"
+  "platform/bionic|libdl|1de6fb97e254fed36931c421133c0a024ea1be2fc35cc957518825fd2e24f1af"
+  "platform/external/gwp_asan|gwp_asan|a035b8cdb42cac3ca90413fb08f65b3e18e0ac3edaf8aab590c79ac0f7ab7cd4"
+)
+SOURCE_FILES=(
+  "platform/bionic|tools/generate-version-script.py|e8ea3f358bc83c0bc8e0c49e42369e6d548dd75206894c10a60915fb0648a573"
+  "platform/prebuilts/clang/host/linux-x86|clang-r547379/lib/clang/20/lib/linux/aarch64/libunwind-exported.a|fae435c0d8803893cc072d96a6162827dee1f02e47b001a707c3cf64fb5aa952"
+)
+NDK_LIBC_SHA256=de7c0e37b3b16392937ca3bec76a7f4acbe3df65585b0bdbce4d1616b6d085e8

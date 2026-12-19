@@ -15,8 +15,9 @@
 //! `u` is bound to `u + K` too, and a new external texture gets an external
 //! texture's initial filtering and wrapping.
 
+use crate::program_binary;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::thunks::host;
@@ -35,6 +36,7 @@ const GL_MAX_TEXTURE_IMAGE_UNITS: GLenum = 0x8872;
 const GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS: GLenum = 0x8b4c;
 const GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS: GLenum = 0x8b4d;
 const GL_LINK_STATUS: GLenum = 0x8b82;
+const GL_PROGRAM_BINARY_LENGTH: GLenum = 0x8741;
 const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
 const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
@@ -68,9 +70,16 @@ fn hidden_base() -> GLint {
 /// Per context: each shader's external sampler names, and each program's
 /// external sampler locations.
 #[derive(Default)]
+struct Samplers {
+    names: Vec<String>,
+    locations: Vec<GLint>,
+    defaults_pending: bool,
+}
+
+#[derive(Default)]
 struct Context {
     shaders: HashMap<GLuint, Vec<String>>,
-    programs: HashMap<GLuint, Vec<GLint>>,
+    programs: HashMap<GLuint, Samplers>,
 }
 
 fn contexts() -> MutexGuard<'static, HashMap<usize, Context>> {
@@ -325,46 +334,100 @@ pub unsafe extern "C" fn glShaderSource(
 pub unsafe extern "C" fn glLinkProgram(program: GLuint) {
     // SAFETY: forwarded.
     unsafe { host::glLinkProgram(program) };
-    let context = current();
-    let mut all = contexts();
-    let Some(ctx) = all.get_mut(&context) else {
-        return;
-    };
-    ctx.programs.remove(&program);
     let mut shaders = [0; 8];
     let mut count = 0;
     let mut linked = 0;
-    // SAFETY: forwarded queries into locals.
     unsafe {
         host::glGetProgramiv(program, GL_LINK_STATUS, &mut linked);
         host::glGetAttachedShaders(program, 8, &mut count, shaders.as_mut_ptr());
     }
-    let mut locations = Vec::new();
-    for s in &shaders[..count.clamp(0, 8) as usize] {
-        for name in ctx.shaders.get(s).into_iter().flatten() {
-            let c = std::ffi::CString::new(name.as_str()).unwrap();
-            // SAFETY: forwarded with a NUL-terminated name.
-            let loc = unsafe { host::glGetUniformLocation(program, c.as_ptr().cast()) };
-            if loc >= 0 {
-                locations.push(loc);
+    let names = {
+        let groups = contexts();
+        groups
+            .get(&current())
+            .map(|ctx| {
+                shaders[..count.clamp(0, 8) as usize]
+                    .iter()
+                    .filter_map(|s| ctx.shaders.get(s))
+                    .flatten()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    install_samplers(program, linked != 0, names);
+}
+
+fn install_samplers(program: GLuint, linked: bool, names: Vec<String>) {
+    let key = current();
+    let mut active = Samplers::default();
+    if linked {
+        for name in names {
+            if active.names.contains(&name) {
+                continue;
+            }
+            let Ok(c) = CString::new(&*name) else {
+                continue;
+            };
+            let first = unsafe { host::glGetUniformLocation(program, c.as_ptr().cast()) };
+            if first < 0 {
+                continue;
+            }
+            active.names.push(name.clone());
+            active.locations.push(first);
+            // Arrays may have non-contiguous implementation-assigned locations.
+            for i in 1.. {
+                let element = CString::new(format!("{name}[{i}]")).unwrap();
+                let loc = unsafe { host::glGetUniformLocation(program, element.as_ptr().cast()) };
+                if loc < 0 {
+                    break;
+                }
+                active.locations.push(loc);
             }
         }
     }
-    if linked == 0 || locations.is_empty() {
+    if active.locations.is_empty() {
+        if let Some(ctx) = contexts().get_mut(&key) {
+            ctx.programs.remove(&program);
+        }
         return;
     }
-    // Samplers start at unit 0, which for an external one is hidden unit K.
-    let mut previous = 0;
-    // SAFETY: forwarded GL calls; the previous program is restored.
-    unsafe {
-        host::glGetIntegerv(GL_CURRENT_PROGRAM, &mut previous);
-        host::glUseProgram(program);
-        for &loc in &locations {
-            host::glUniform1i(loc, hidden_base());
-        }
-        host::glUseProgram(previous as GLuint);
+    active.defaults_pending = true;
+    set_defaults_if_current(program, &mut active);
+    contexts()
+        .entry(key)
+        .or_default()
+        .programs
+        .insert(program, active);
+}
+
+// Linking or loading a binary resets uniforms to zero. Set the hidden unit
+// when the program is current, without unbinding a delete-pending program.
+fn set_defaults_if_current(program: GLuint, samplers: &mut Samplers) {
+    if !samplers.defaults_pending {
+        return;
     }
-    ctx.programs.insert(program, locations);
+    let mut bound = 0;
+    unsafe { host::glGetIntegerv(GL_CURRENT_PROGRAM, &mut bound) };
+    if bound as GLuint == program {
+        for &loc in &samplers.locations {
+            unsafe { host::glUniform1i(loc, hidden_base()) };
+        }
+        samplers.defaults_pending = false;
+    }
+}
+
+/// # Safety
+/// GL's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glUseProgram(program: GLuint) {
+    unsafe { host::glUseProgram(program) };
+    if let Some(samplers) = contexts()
+        .get_mut(&current())
+        .and_then(|ctx| ctx.programs.get_mut(&program))
+    {
+        set_defaults_if_current(program, samplers);
+    }
 }
 
 /// Whether `location` of the current program is an external sampler.
@@ -381,7 +444,7 @@ fn is_external(location: GLint) -> bool {
     unsafe { host::glGetIntegerv(GL_CURRENT_PROGRAM, &mut program) };
     ctx.programs
         .get(&(program as GLuint))
-        .is_some_and(|l| l.contains(&location))
+        .is_some_and(|samplers| samplers.locations.contains(&location))
 }
 
 /// # Safety
@@ -389,7 +452,7 @@ fn is_external(location: GLint) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glUniform1i(location: GLint, v: GLint) {
     let v = if is_external(location) {
-        v + hidden_base()
+        v.saturating_add(hidden_base())
     } else {
         v
     };
@@ -401,12 +464,185 @@ pub unsafe extern "C" fn glUniform1i(location: GLint, v: GLint) {
 /// GL's contract.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn glUniform1iv(location: GLint, count: GLsizei, value: *const GLint) {
-    if count == 1 && !value.is_null() && is_external(location) {
-        // SAFETY: one value, as `count` says.
-        let v = unsafe { *value } + hidden_base();
-        // SAFETY: forwarded.
-        return unsafe { host::glUniform1i(location, v) };
+    if count > 0 && !value.is_null() && is_external(location) {
+        let values = unsafe { std::slice::from_raw_parts(value, count as usize) };
+        let units: Vec<_> = values
+            .iter()
+            .map(|v| v.saturating_add(hidden_base()))
+            .collect();
+        return unsafe { host::glUniform1iv(location, count, units.as_ptr()) };
     }
-    // SAFETY: forwarded.
     unsafe { host::glUniform1iv(location, count, value) }
 }
+
+fn with_sampler_names<T>(program: GLuint, f: impl FnOnce(&[String]) -> T) -> T {
+    let groups = contexts();
+    let names = groups
+        .get(&current())
+        .and_then(|ctx| ctx.programs.get(&program));
+    f(names.map_or(&[], |samplers| &samplers.names))
+}
+
+/// # Safety
+/// GL's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glCreateProgram() -> GLuint {
+    let program = unsafe { host::glCreateProgram() };
+    if let Some(ctx) = contexts().get_mut(&current()) {
+        ctx.programs.remove(&program);
+    }
+    program
+}
+
+/// # Safety
+/// GL's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGetUniformiv(program: GLuint, location: GLint, values: *mut GLint) {
+    unsafe { host::glGetUniformiv(program, location, values) };
+    if values.is_null() {
+        return;
+    }
+    let external = contexts()
+        .get(&current())
+        .and_then(|ctx| ctx.programs.get(&program))
+        .is_some_and(|s| !s.defaults_pending && s.locations.contains(&location));
+    if external {
+        unsafe { *values -= hidden_base() };
+    }
+}
+
+fn add_binary_header_size(program: GLuint, host_size: GLint) -> GLint {
+    if host_size <= 0 {
+        return host_size;
+    }
+    with_sampler_names(program, |names| {
+        i32::try_from(host_size as usize + program_binary::header_len(names)).unwrap_or(0)
+    })
+}
+
+/// # Safety
+/// GL's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGetProgramiv(program: GLuint, pname: GLenum, params: *mut GLint) {
+    // Use a local for the size: an invalid program may leave an output unwritten.
+    if pname == GL_PROGRAM_BINARY_LENGTH && !params.is_null() {
+        let mut size = -1;
+        unsafe { host::glGetProgramiv(program, pname, &mut size) };
+        if size >= 0 {
+            unsafe { *params = add_binary_header_size(program, size) };
+        }
+    } else {
+        unsafe { host::glGetProgramiv(program, pname, params) };
+    }
+}
+
+/// # Safety
+/// GL's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glGetProgramivRobustANGLE(
+    program: GLuint,
+    pname: GLenum,
+    count: GLsizei,
+    length: *mut GLsizei,
+    params: *mut GLint,
+) {
+    if pname == GL_PROGRAM_BINARY_LENGTH && count > 0 && !params.is_null() {
+        let mut size = -1;
+        unsafe { host::glGetProgramivRobustANGLE(program, pname, count, length, &mut size) };
+        if size >= 0 {
+            unsafe { *params = add_binary_header_size(program, size) };
+        }
+    } else {
+        unsafe { host::glGetProgramivRobustANGLE(program, pname, count, length, params) };
+    }
+}
+
+type GetBinary = unsafe fn(GLuint, GLsizei, *mut GLsizei, *mut GLenum, *mut c_void);
+type LoadBinary = unsafe fn(GLuint, GLenum, *const c_void, GLsizei);
+
+unsafe fn get_binary(
+    get: GetBinary,
+    program: GLuint,
+    capacity: GLsizei,
+    length: *mut GLsizei,
+    format: *mut GLenum,
+    binary: *mut c_void,
+) {
+    let header = with_sampler_names(program, program_binary::header);
+    let offset = header.len();
+    let mut written = 0;
+    // ANGLE handles insufficient buffer size, invalid programs and ordinary GL errors.
+    let available = (capacity as i64 - offset as i64).clamp(0, i32::MAX as i64) as GLsizei;
+    let dst = if available > 0 && !binary.is_null() {
+        unsafe { binary.cast::<u8>().add(offset).cast() }
+    } else {
+        binary
+    };
+    unsafe { get(program, available, &mut written, format, dst) };
+    if written > 0 && written <= available && !binary.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(header.as_ptr(), binary.cast(), offset) };
+        written += offset as i32;
+    }
+    if !length.is_null() {
+        unsafe { *length = written };
+    }
+}
+
+unsafe fn load_binary(
+    load: LoadBinary,
+    program: GLuint,
+    format: GLenum,
+    binary: *const c_void,
+    size: GLsizei,
+) {
+    let decoded = if !binary.is_null() && size > 0 {
+        program_binary::decode(unsafe { std::slice::from_raw_parts(binary.cast(), size as usize) })
+    } else {
+        None
+    };
+    let legacy_miss = [0u8; 1];
+    let (names, payload) = decoded.unwrap_or((Vec::new(), &legacy_miss));
+    // Legacy blobs have no public/external sampler distinction. Give the vendor a
+    // short invalid binary so the real GL_LINK_STATUS becomes false and Skia recompiles.
+    unsafe {
+        load(
+            program,
+            format,
+            payload.as_ptr().cast(),
+            payload.len() as i32,
+        )
+    };
+    let mut linked = 0;
+    unsafe { host::glGetProgramiv(program, GL_LINK_STATUS, &mut linked) };
+    install_samplers(program, linked != 0, names);
+}
+
+macro_rules! binaries {
+    ($get:ident, $load:ident) => {
+        /// # Safety
+        /// GL's contract.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $get(
+            program: GLuint,
+            capacity: GLsizei,
+            length: *mut GLsizei,
+            format: *mut GLenum,
+            binary: *mut c_void,
+        ) {
+            unsafe { get_binary(host::$get, program, capacity, length, format, binary) }
+        }
+        /// # Safety
+        /// GL's contract.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $load(
+            program: GLuint,
+            format: GLenum,
+            binary: *const c_void,
+            size: GLsizei,
+        ) {
+            unsafe { load_binary(host::$load, program, format, binary, size) }
+        }
+    };
+}
+binaries!(glGetProgramBinary, glProgramBinary);
+binaries!(glGetProgramBinaryOES, glProgramBinaryOES);

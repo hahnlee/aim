@@ -33,9 +33,7 @@ use crate::launch::{
 };
 use crate::mount::DataMount;
 use crate::paths::{Layout, Sweep};
-use crate::props::{
-    AreaReader, Properties, heap_properties, mapped_properties, share_areas, wait_property,
-};
+use crate::props::{AreaReader, Properties, heap_properties, mapped_properties, share_areas};
 use crate::propsvc::{PropertyEvent, PropertySockets, SetRequest};
 use crate::supervisor::{DEFAULT_PATH, Planner};
 
@@ -66,7 +64,7 @@ fn init_caught_signal_mask() -> std::io::Result<u64> {
 /// Wakes the boot loop on every SIGCHLD, as init's signalfd does, so a
 /// child's exit (an `exec` ending) is handled at once rather than at the
 /// loop's next timeout. The thread ends with the loop's receiver.
-fn watch_children(events: mpsc::Sender<PropertyEvent>) -> std::io::Result<()> {
+fn watch_children(events: mpsc::Sender<PropertyEvent>) -> std::io::Result<Arc<AtomicBool>> {
     // SAFETY: a new kqueue and its signal filter; EVFILT_SIGNAL records the
     // signal beside its disposition.
     let kq = unsafe { libc::kqueue() };
@@ -88,20 +86,27 @@ fn watch_children(events: mpsc::Sender<PropertyEvent>) -> std::io::Result<()> {
         unsafe { libc::close(kq) };
         return Err(e);
     }
+    // Property requests can be ahead of ChildExited in the event queue.
+    // Publish the hint before waking init so its next poll sees it.
+    let exits = Arc::new(AtomicBool::new(false));
+    let pending = exits.clone();
     std::thread::spawn(move || {
         loop {
             // SAFETY: waiting on our kqueue into a local event.
             let mut event: libc::kevent = unsafe { std::mem::zeroed() };
             let n =
                 unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, std::ptr::null()) };
-            if n > 0 && events.send(PropertyEvent::ChildExited).is_err() {
-                break;
+            if n > 0 {
+                pending.store(true, Ordering::Relaxed);
+                if events.send(PropertyEvent::ChildExited).is_err() {
+                    break;
+                }
             }
         }
         // SAFETY: our kqueue.
         unsafe { libc::close(kq) };
     });
-    Ok(())
+    Ok(exits)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +131,8 @@ pub struct BootOptions {
     pub linux_run: Option<PathBuf>,
     /// `linux-run --gpu`, `--vulkan` and `--display` for every service.
     pub gpu: Option<PathBuf>,
+    /// Renderer bundle for a private GPU daemon for this boot.
+    pub gpu_daemon: Option<PathBuf>,
     pub vulkan: Option<PathBuf>,
     pub display: Option<PathBuf>,
     pub trace: bool,
@@ -152,9 +159,6 @@ pub struct BootOptions {
     /// Run mode: the data templates (`userdata` build node) a new data
     /// directory starts from (`aim_storage::data::template`).
     pub userdata: Option<PathBuf>,
-    /// Run mode: the keychain file of the users' CE secrets, a throwaway
-    /// data directory's; the Mac user's keychain without one.
-    pub ce_keychain: Option<PathBuf>,
 }
 
 impl BootOptions {
@@ -174,6 +178,7 @@ impl BootOptions {
             exclude: BTreeSet::new(),
             linux_run: None,
             gpu: None,
+            gpu_daemon: None,
             vulkan: None,
             display: None,
             trace: false,
@@ -187,7 +192,6 @@ impl BootOptions {
             timeout: None,
             simulate_after: None,
             userdata: None,
-            ce_keychain: None,
         }
     }
 }
@@ -327,12 +331,16 @@ pub fn stop_requested() -> bool {
     STOP_REQUESTED.load(Ordering::Relaxed)
 }
 
+mod private_logd;
+use private_logd::PrivateLogd;
+
 /// A prepared boot.
 pub struct Boot {
     pub options: BootOptions,
     pub layout: Layout,
     pub manager: ActionManager,
     pub executor: GuestExecutor,
+    private_logd: Option<PrivateLogd>,
     props: Rc<RefCell<Properties>>,
     linux_run: LinuxRun,
     events: Option<Receiver<PropertyEvent>>,
@@ -343,7 +351,7 @@ pub struct Boot {
     /// registered once servicemanager is ready.
     native_services: Option<Arc<NativeServices>>,
     /// Drops after executor's HostLauncher has killed and reaped its children.
-    _verity_control: Option<aim_storage::verity_control::RunningServer>,
+    gpu_daemon: Option<crate::gpu::Daemon>,
     posix_control: Option<Arc<aim_storage::posix_broker::Controller>>,
     _pty_owner: Option<aim_storage::pty_owner::transport::RunningServer>,
     init_registration: Option<aim_storage::process_namespace::InitRegistration>,
@@ -384,10 +392,6 @@ fn wait_for_display(socket: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// The app host agent's zygote relay socket (`aim-app-host-agent`,
-/// docs/app-host.md).
-const APP_HOST_ZYGOTE_RELAY: &str = "aim_zygote_relay";
 
 /// The system services the image says are native (ADR 0013): SystemServer
 /// does not start them, so they are created here, to be registered with
@@ -687,9 +691,9 @@ impl Boot {
             &mut options.runtime,
             &mut options.linux_run,
             &mut options.gpu,
+            &mut options.gpu_daemon,
             &mut options.vulkan,
             &mut options.display,
-            &mut options.ce_keychain,
         ] {
             *path = path.as_deref().map(absolute).transpose()?;
         }
@@ -705,7 +709,13 @@ impl Boot {
             Duration::ZERO,
             format!("boot started at {:.3} (Unix time)", wall.as_secs_f64()),
         )];
-        let mut mark = |what: &str| timeline.push((epoch.elapsed(), what.to_string()));
+        let mut previous = epoch;
+        let mut mark = |what: &str| {
+            let now = Instant::now();
+            boot_trace::between("prepare", what, "", previous, now);
+            previous = now;
+            timeline.push((now - epoch, what.to_string()));
+        };
         let image_lease = aim_storage::system::ImageLease::read_root(&options.image)?;
         let image = ImageRoot::new(&options.image);
         if !image.exists("/system/etc/init/hw/init.rc") {
@@ -714,25 +724,51 @@ impl Boot {
                 options.image.display()
             ));
         }
-        // The data image attaches while the boot starts, before anything
-        // else waits (a first run of a new linux-run takes a code signature
-        // check); init's mount_all waits for it (`mount`).
+        // The data image attaches while the boot starts (a first run of a
+        // new linux-run can wait for a code signature check). The verity
+        // owner needs the mounted image before init can launch guests.
         let data = match options.mode {
             RunMode::Run => aim_storage::data::mount_point(&options.data)?,
             RunMode::DryRun => options.data.clone(),
         };
         let layout = Layout::new(options.image.clone(), data, options.runtime.clone());
-        let data_mount = DataMount::start(
+        let named = options
+            .androidboot
+            .iter()
+            .find(|(k, _)| k == crate::sku::KEY)
+            .map(|(_, value)| value.clone());
+        // Template selection and Android properties must see the same sensor
+        // and camera snapshot, including a Mac with no SKU.
+        let discover = options.mode == RunMode::Run && named.is_none();
+        let sku = Arc::new(std::sync::LazyLock::new(crate::sku::host));
+        let template_sku = sku.clone();
+        let data_mount = DataMount::start_with_sku(
             layout.clone(),
             (options.mode == RunMode::Run).then(|| options.data.clone()),
             options.userdata.clone(),
-            options
-                .androidboot
-                .iter()
-                .find(|(k, _)| k == crate::sku::KEY)
-                .map(|(_, v)| v.clone()),
+            move || named.or_else(|| template_sku.map(str::to_string)),
             epoch,
         )?;
+        // Sensor and camera discovery can run while init prepares the runtime
+        // and property areas. An explicit bootloader SKU takes precedence.
+        let host_sku = discover
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("host-sku".into())
+                    .spawn(move || **sku)
+            })
+            .transpose()
+            .map_err(|e| format!("host SKU: {e}"))?;
+        // CoreGraphics display discovery is independent of property area
+        // creation and of the sensor and camera snapshot used by the SKU.
+        let display = (options.mode == RunMode::Run)
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("host-density".into())
+                    .spawn(aim_host_display::density::main_display)
+            })
+            .transpose()
+            .map_err(|e| format!("host density: {e}"))?;
         let data_mount = Rc::new(RefCell::new(data_mount));
         let linux_run_binary = options.linux_run.clone().unwrap_or_else(default_linux_run);
         let linux_run_options = match options.mode {
@@ -778,15 +814,10 @@ impl Boot {
                 oom_score_adjust: 0,
                 rlimits: Vec::new(),
             };
-            let identity_file = layout.identity_dir().join("init.identity");
-            std::fs::write(&identity_file, identity.to_file_text())
-                .map_err(|error| error.to_string())?;
-            std::os::unix::fs::symlink(
-                &identity_file,
-                layout
-                    .identity_dir()
-                    .join("by-pid")
-                    .join(process.host_pid.to_string()),
+            aim_storage::process_identity::publish(
+                &layout.identity_dir().join("by-pid"),
+                process.host_pid,
+                &identity.to_file_text(),
             )
             .map_err(|error| error.to_string())?;
             aim_storage::process_namespace::register_mount_namespace(
@@ -829,21 +860,23 @@ impl Boot {
             RunMode::DryRun => heap_properties(info)?,
             RunMode::Run => mapped_properties(&layout.properties_dir(), info)?,
         };
-        // The bootloader's SKU follows the Mac, unless an `androidboot`
-        // option names one.
-        let named = options
-            .androidboot
-            .iter()
-            .any(|(k, _)| k == crate::sku::KEY);
-        let sku = match options.mode {
-            RunMode::Run if !named => {
-                crate::sku::host().map(|s| (crate::sku::KEY.to_string(), s.to_string()))
-            }
-            _ => None,
+        // Read image metadata and Mac settings while host discovery finishes.
+        // Publish the APEX list only after property initialization as before.
+        let apexes = apex::scan(&image);
+        let xml = apex::apex_info_list_xml(&apexes);
+        let tzdata = image.read(aim_services::tzdata::PATH).unwrap_or_default();
+        let mac = match options.mode {
+            RunMode::Run => crate::mac::properties(&tzdata),
+            RunMode::DryRun => Vec::new(),
         };
+        let density = display.and_then(|worker| worker.join().expect("host display discovery"));
+        let build_incremental = aim_android_image::identity::read_derived_identity(image.root())?
+            .map(|identity| format!("aim.{identity}"));
+        let sku = host_sku
+            .and_then(|worker| worker.join().expect("host SKU discovery"))
+            .map(|s| (crate::sku::KEY.to_string(), s.to_string()));
         let init_options = PropertyInitOptions {
-            build_incremental: aim_android_image::identity::read_derived_identity(image.root())?
-                .map(|identity| format!("aim.{identity}")),
+            build_incremental,
             kernel: KernelBootProperties {
                 bootconfig: options
                     .androidboot
@@ -859,13 +892,6 @@ impl Boot {
         };
         diagnostics.extend(property_init(&mut properties, &image, &init_options));
         diagnostics.extend(start_property_service(&mut properties));
-        // The Mac's settings the device follows, before init's first
-        // action reads them (docs/mac-settings.md).
-        let tzdata = image.read(aim_services::tzdata::PATH).unwrap_or_default();
-        let mac = match options.mode {
-            RunMode::Run => crate::mac::properties(&tzdata),
-            RunMode::DryRun => Vec::new(),
-        };
         for (name, value) in &mac {
             properties.init_set(name, value);
         }
@@ -875,7 +901,7 @@ impl Boot {
             for (name, value) in crate::soc::properties() {
                 properties.init_set(name, &value);
             }
-            if let Some(density) = aim_host_display::density::main_display() {
+            if let Some(density) = density {
                 properties.init_set(aim_host_display::density::PROP, &density.to_string());
             }
         }
@@ -884,8 +910,6 @@ impl Boot {
         mark("properties initialized");
         report.diagnostics = diagnostics.iter().map(|d| d.to_string()).collect();
 
-        let apexes = apex::scan(&image);
-        let xml = apex::apex_info_list_xml(&apexes);
         std::fs::write(layout.apex_info_list(), &xml).map_err(|e| e.to_string())?;
         apex::write_bootstrap(&layout.bootstrap_apex_dir(), &apexes).map_err(|e| e.to_string())?;
         let mount_namespaces = if options.mode == RunMode::Run {
@@ -924,6 +948,14 @@ impl Boot {
         }
         report.services_declared = scripts.apex.services.len().max(scripts.boot.services.len());
 
+        let mounts_data = scripts.boot.actions.iter().any(|action| {
+            action.event_trigger == "fs"
+                && action.property_triggers.is_empty()
+                && action
+                    .commands
+                    .iter()
+                    .any(|command| command.builtin == aim_android_init::rc::Builtin::MountAll)
+        });
         let mut manager = ActionManager::new(scripts, vendor_api_level);
         manager.queue_boot(&properties);
         mark("init scripts loaded");
@@ -986,6 +1018,7 @@ impl Boot {
                 .owner_config()
                 .and_then(|owner| owner.write(&layout.runtime.join("posix-control-owner")))
                 .map_err(|error| error.to_string())?;
+            mark("POSIX owner started");
             Some(controller)
         } else {
             None
@@ -1011,6 +1044,7 @@ impl Boot {
                 .map_err(|error| format!("PTY owner locator: {error}"))?;
             aim_binder_host::pty_file::install_owner(&owner.config)
                 .map_err(|error| format!("PTY transport owner: {error}"))?;
+            mark("PTY owner started");
             Some(owner)
         } else {
             None
@@ -1064,41 +1098,6 @@ impl Boot {
                 native_pid,
                 options.package_constructor_capture.as_deref(),
             )?;
-            if let Some(services) = &native_services {
-                let properties_dir = layout.properties_dir();
-                let areas = AreaReader::new(&properties_dir);
-                let wait_dir = properties_dir.clone();
-                let socket_dir = layout.socket_dir();
-                let sets = std::sync::Mutex::new(event_sender.clone());
-                services
-                    .configure_app_host(
-                        image.root(),
-                        &layout.data.join("data"),
-                        &layout.bpf_dir(),
-                        &layout.net_dir(),
-                        Box::new(move |name| lookup_property(&areas, &properties_dir, name)),
-                        Box::new(move |name, value, deadline| {
-                            let from = Instant::now();
-                            let ready = wait_property(&wait_dir, name, value, deadline)
-                                .map_err(|e| e.to_string());
-                            let on = format!("property:{name}={value}");
-                            boot_trace::span(&boot_trace::thread_lane(), "wait", &on, from);
-                            ready
-                        }),
-                        Box::new(move |name, value| {
-                            let lane = boot_trace::thread_lane();
-                            let set =
-                                PropertyEvent::Host(name.to_string(), value.to_string(), lane);
-                            drop(sets.lock().unwrap().send(set))
-                        }),
-                        Box::new(move || {
-                            crate::unixsock::connect_at(&socket_dir, APP_HOST_ZYGOTE_RELAY)
-                        }),
-                        options.display.as_deref(),
-                        options.ce_keychain.as_deref(),
-                    )
-                    .map_err(|e| format!("app host: {e}"))?;
-            }
             if let Some((names, log)) = &options.binder_shadow {
                 let properties_dir = layout.properties_dir();
                 let areas = AreaReader::new(&properties_dir);
@@ -1136,43 +1135,31 @@ impl Boot {
             aim_services::volume::start_for_namespace(server.driver(), native_pid);
             mark("binder host and native services started");
         }
-        // The data image has been attaching while the boot prepared and the
-        // owners that do not read it (POSIX locks, PTYs, binder, the native
-        // services' construction) started; those that serve from it wait
-        // for it: the verity store, then the app host's package boot.
-        let verity_control = if options.mode == RunMode::Run {
-            data_mount.borrow_mut().mount()?;
-            let store = Arc::new(
-                aim_storage::fsverity::Store::new(
-                    &layout.data.join("fs-verity"),
-                    &layout.runtime.join("fs-verity-leases"),
-                )
-                .map_err(|error| format!("verity store: {error:?}"))?,
-            );
-            let owner = aim_storage::verity_control::RunningServer::start_private_with_store(
-                Duration::from_secs(5),
-                store,
-            )
-            .map_err(|error| format!("native verity control startup: {error}"))?;
-            aim_storage::verity_control::OwnerConfig {
-                endpoint: owner.endpoint().to_path_buf(),
-                process: owner.process,
+        // The renderer needs only its bundle and private socket. Finish
+        // its handshake while the data volume is still attaching.
+        let gpu_daemon = match (&options.gpu_daemon, options.mode) {
+            (Some(bundle), RunMode::Run) => {
+                let renderer =
+                    crate::gpu::Daemon::start(bundle).map_err(|e| format!("GPU daemon: {e}"))?;
+                mark("GPU daemon ready");
+                Some(renderer)
             }
-            .write(&layout.runtime.join("verity-control-owner"))
-            .map_err(|error| format!("native verity owner locator: {error}"))?;
-            Some(owner)
-        } else {
-            None
+            _ => None,
         };
-        if let Some(services) = &native_services {
-            services.start_app_host_package_boot();
+        if options.mode == RunMode::Run {
+            // Images without an unconditional fs mount still need DATA
+            // before the first service can start.
+            data_mount.borrow_mut().prepare(mounts_data)?;
         }
         let linux_run = LinuxRun {
             binary: linux_run_binary,
             image: options.image.clone(),
             path_map_file: layout.path_map_file(),
             binder: Some(binder_name),
-            gpu: options.gpu.clone(),
+            gpu: gpu_daemon
+                .as_ref()
+                .map(|d| d.dir.clone())
+                .or_else(|| options.gpu.clone()),
             vulkan: options.vulkan.clone(),
             display: options.display.clone(),
             trace: options.trace,
@@ -1261,8 +1248,16 @@ impl Boot {
         executor.sync_services(manager.services());
 
         let (events, sockets) = if options.mode == RunMode::Run {
+            if options.simulate_after.is_none() {
+                executor.vold = binder
+                    .as_ref()
+                    .map(|server| (server.clone(), event_sender.clone()));
+            }
             crate::mac::watch(event_sender.clone(), tzdata, mac);
-            watch_children(event_sender.clone()).map_err(|e| format!("SIGCHLD watcher: {e}"))?;
+            executor.child_exits = Some(
+                watch_children(event_sender.clone())
+                    .map_err(|e| format!("SIGCHLD watcher: {e}"))?,
+            );
             let sockets = PropertySockets::start(&layout.socket_dir(), event_sender)
                 .map_err(|e| format!("property service sockets: {e}"))?;
             (Some(event_receiver), Some(sockets))
@@ -1277,13 +1272,14 @@ impl Boot {
             layout,
             manager,
             executor,
+            private_logd: None,
             props,
             linux_run,
             events,
             _sockets: sockets,
             binder,
             native_services,
-            _verity_control: verity_control,
+            gpu_daemon,
             posix_control,
             _pty_owner: pty_owner,
             init_registration,
@@ -1510,7 +1506,15 @@ impl Boot {
                     self.write_boot_trace();
                 }
             }
-            PropertyEvent::ChildExited => {}
+            PropertyEvent::VoldFinished(op, result) => {
+                self.executor.vold_finished(op, result);
+                self.manager.exec_finished();
+            }
+            PropertyEvent::ChildExited => {
+                if let Err(e) = self.reap_private_logd() {
+                    self.executor.fatal = Some(format!("private logd wait: {e}"));
+                }
+            }
         }
     }
 
@@ -1570,9 +1574,6 @@ impl Boot {
     /// init's main loop. Returns when the queue is idle (dry run), on a
     /// fatal error or shutdown, or at the timeout.
     pub fn run(&mut self) -> &BootReport {
-        if self.options.mode == RunMode::Run {
-            self.sweep_memfds();
-        }
         let deadline = self.options.timeout.map(|t| Instant::now() + t);
         self.executor.stop_at = deadline;
         let dry = self.options.mode == RunMode::DryRun;
@@ -1584,6 +1585,12 @@ impl Boot {
         let mut idle_since: Option<Instant> = None;
         let mut steps = 0usize;
         loop {
+            if let Some(renderer) = &mut self.gpu_daemon
+                && let Err(error) = renderer.check()
+            {
+                self.report.fatal = Some(format!("GPU daemon: {error}"));
+                break;
+            }
             steps += 1;
             if steps > 1_000_000 {
                 self.report.log.push("step limit reached".to_string());
@@ -1614,6 +1621,14 @@ impl Boot {
             if self.executor.shutdown.is_some() {
                 self.report.shutdown = self.executor.shutdown.clone();
                 break;
+            }
+            let logd_deadline = self.private_logd.as_ref().and_then(PrivateLogd::deadline);
+            if logd_deadline.is_some_and(|at| Instant::now() >= at) {
+                if let Err(e) = self.launch_private_logd() {
+                    self.executor.fatal = Some(format!("private logd restart: {e}"));
+                    break;
+                }
+                continue;
             }
             let at = self.elapsed();
             let started = Instant::now();
@@ -1708,6 +1723,10 @@ impl Boot {
                         continue;
                     }
                     waiting.get_or_insert_with(|| {
+                        if let Some(op) = self.executor.vold_pending {
+                            let name = format!("IVold.{op:?}");
+                            return (at, name.clone(), format!("lane:{name}"));
+                        }
                         let pid = self.executor.exec_pid.unwrap_or(0);
                         let launch = self.executor.launches.iter().rev().find(|l| l.pid == pid);
                         let service = launch.map_or("", |l| l.spec.service.as_str());
@@ -1738,7 +1757,7 @@ impl Boot {
                 }
             }
             let mut timeout = Duration::from_millis(100);
-            if let Some(next) = next_process_action {
+            for next in next_process_action.into_iter().chain(logd_deadline) {
                 timeout = timeout.min(next.saturating_duration_since(Instant::now()));
             }
             if let Some(receiver) = &self.events {
@@ -1751,27 +1770,6 @@ impl Boot {
         }
         self.finish();
         &self.report
-    }
-
-    fn sweep_memfds(&mut self) {
-        match std::process::Command::new(&self.linux_run.binary)
-            .arg("--sweep-memfds")
-            .output()
-        {
-            Ok(output) if output.status.success() => self
-                .report
-                .log
-                .push(String::from_utf8_lossy(&output.stdout).trim().to_string()),
-            Ok(output) => self.report.log.push(format!(
-                "memfd cleanup failed: {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            )),
-            Err(error) => self
-                .report
-                .log
-                .push(format!("memfd cleanup failed: {error}")),
-        }
     }
 
     /// `DoReboot`'s service stop: the services that are not shutdown
@@ -1852,9 +1850,6 @@ impl Boot {
                     .fatal
                     .get_or_insert_with(|| format!("init namespace retirement: {error}"));
             }
-            if let Some(services) = &self.native_services {
-                services.prepare_shutdown();
-            }
             self.stop_services_for_shutdown();
             self.executor
                 .supervisor
@@ -1871,7 +1866,6 @@ impl Boot {
             }
             match self.executor.reap_all_processes() {
                 Ok(()) => {
-                    self.sweep_memfds();
                     if let Some(services) = self.native_services.take()
                         && let Err(error) = services.shutdown()
                     {
@@ -1885,6 +1879,7 @@ impl Boot {
                 }
             }
         }
+        drop(self.private_logd.take());
         self.report.fatal = self.executor.fatal.clone();
         self.report.timeline.extend(self.data.borrow().timeline());
         self.report.timeline.sort_by_key(|(at, _)| *at);

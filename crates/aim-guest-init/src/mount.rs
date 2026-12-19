@@ -1,16 +1,14 @@
 //! `/data`, `/metadata` and `/cache`: the data directory's image
-//! (docs/storage.md), attached on another thread from the boot's start and
-//! mounted for the guest when init's first `mount_all` runs, in the `fs`
-//! stage, as a device mounts its partitions there. What runs before only
-//! needs the image and the runtime directory.
+//! (docs/storage.md), attached on another thread from the boot's start.
+//! The first mount_all waits for it on images with an fs action.
 
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use aim_android_image::identity::read_tree_identity;
-use aim_android_image::system_server::APP_HOST_SERVICES;
+use aim_services::boot_trace;
 use aim_storage::data::{self, DataImage};
 use aim_storage::fscrypt::CeProtector;
 
@@ -22,26 +20,44 @@ pub struct DataMount {
     epoch: Instant,
     /// Run mode: the attach, until it is waited for, and when it ended.
     pending: Option<JoinHandle<Result<(DataImage, Instant), String>>>,
-    /// When the attach ended, and when the mount did and how long it
-    /// waited for the attach, since the boot's start.
+    /// When the attach and mount ended since the boot's start, and how
+    /// long mounting took, including any wait for the attach.
     attached: Option<Duration>,
     mounted: Option<(Duration, Duration)>,
     /// Declared before the image: finishes before it is detached.
     sweep: Option<Sweep>,
+    verity: Option<aim_storage::verity_control::RunningServer>,
+    deferred: bool,
     image: Option<DataImage>,
 }
 
 impl DataMount {
-    /// Starts attaching the image of `dir` (run mode), or lays the data
-    /// directory out in place (`None`, a dry run). A data directory without
-    /// an image starts from a template in `userdata` (`data::template`),
-    /// for the booted system image and the SKU `named` or, without one, the
-    /// Mac's.
+    /// Starts attaching the image of `dir` in run mode. With `None` (dry
+    /// run) the data directory will be laid out in place by `mount`. A data
+    /// directory without an image starts from a template in `userdata`
+    /// (`data::template`), for the booted system image and the SKU `named`
+    /// or, without one, the Mac's.
     pub fn start(
         layout: Layout,
         dir: Option<PathBuf>,
         userdata: Option<PathBuf>,
         named: Option<String>,
+        epoch: Instant,
+    ) -> Result<Self, String> {
+        Self::start_with_sku(
+            layout,
+            dir,
+            userdata,
+            move || named.or_else(|| crate::sku::host().map(str::to_string)),
+            epoch,
+        )
+    }
+
+    pub(crate) fn start_with_sku(
+        layout: Layout,
+        dir: Option<PathBuf>,
+        userdata: Option<PathBuf>,
+        sku: impl FnOnce() -> Option<String> + Send + 'static,
         epoch: Instant,
     ) -> Result<Self, String> {
         let image = layout.image.clone();
@@ -50,15 +66,51 @@ impl DataMount {
                 std::thread::Builder::new()
                     .name("data-attach".into())
                     .spawn(move || {
+                        let started = Instant::now();
+                        let identity =
+                            std::cell::LazyCell::new(|| read_tree_identity(&image).ok().flatten());
+                        let sku = std::cell::LazyCell::new(sku);
                         let template = userdata
                             .filter(|_| !data::image_of(&dir).exists())
                             .and_then(|userdata| {
-                                let identity = read_tree_identity(&image).ok().flatten();
-                                let sku = named.or_else(|| crate::sku::host().map(str::to_string));
-                                data::template(&userdata, identity.as_deref(), sku.as_deref())
+                                identity
+                                    .as_deref()
+                                    .and_then(|id| data::sole_template(&userdata, id))
+                                    .or_else(|| {
+                                        data::template(
+                                            &userdata,
+                                            identity.as_deref(),
+                                            sku.as_deref(),
+                                        )
+                                    })
                             });
-                        DataImage::attach(&dir, template.as_deref())
-                            .map(|image| (image, Instant::now()))
+                        let selected = Instant::now();
+                        let (image, timing) = DataImage::attach_timed(&dir, template.as_deref())?;
+                        data::admit_template(image.dir(), || {
+                            identity
+                                .as_deref()
+                                .map(|id| data::template_name(id, sku.as_deref()))
+                        })
+                        .map_err(|e| format!("data template: {e}"))?;
+                        let finished = Instant::now();
+                        boot_trace::between(
+                            "data-attach",
+                            "data image attach",
+                            "",
+                            started,
+                            finished,
+                        );
+                        if let Some(t) = timing {
+                            for (phase, start, end) in [
+                                ("template", started, selected),
+                                ("prepare", selected, t.start),
+                                ("diskutil", t.start, t.attached),
+                                ("mount", t.attached, t.mounted),
+                            ] {
+                                boot_trace::between("data-phases", phase, "", start, end);
+                            }
+                        }
+                        Ok((image, finished))
                     })
                     .map_err(|e| format!("data image: {e}"))
             })
@@ -70,21 +122,31 @@ impl DataMount {
             attached: None,
             mounted: None,
             sweep: None,
+            verity: None,
+            deferred: false,
             image: None,
         })
     }
 
-    /// Waits for the attach and lays out the persistent directories, once;
-    /// returns how long it waited.
-    pub fn mount(&mut self) -> Result<Duration, String> {
-        let start = Instant::now();
-        if self.mounted.is_some() {
-            return Ok(Duration::ZERO);
+    /// Hide the persistent mounts from early guests until both owners
+    /// have published their locators.
+    pub fn prepare(&mut self, deferred: bool) -> Result<(), String> {
+        if !deferred {
+            return self.mount().map(drop);
         }
+        std::fs::write(self.layout.runtime.join("data-pending"), []).map_err(|e| e.to_string())?;
+        self.deferred = true;
+        Ok(())
+    }
+
+    fn finish_attach(&mut self, start: Instant) -> Result<(), String> {
         if let Some(pending) = self.pending.take() {
             let (image, attached) = pending
                 .join()
                 .map_err(|_| "data image: the attach panicked".to_string())??;
+            if attached > start {
+                boot_trace::span("init", "wait", "stage:data image attach", start);
+            }
             self.attached = Some(attached - self.epoch);
             if image.dir() != self.layout.data {
                 return Err(format!(
@@ -95,7 +157,48 @@ impl DataMount {
             }
             self.image = Some(image);
         }
+        Ok(())
+    }
+
+    /// Waits for the attach and lays out the persistent directories, once;
+    /// returns how long it waited.
+    pub fn mount(&mut self) -> Result<Duration, String> {
+        let start = Instant::now();
+        if self.mounted.is_some() {
+            return Ok(Duration::ZERO);
+        }
+        self.finish_attach(start)?;
+        let prepare = Instant::now();
         self.sweep = Some(self.layout.prepare_data().map_err(|e| e.to_string())?);
+        if self.image.is_some() {
+            boot_trace::span("init", "data directories and fscrypt prepared", "", prepare);
+            let layout = &self.layout;
+            let started = Instant::now();
+            let store = Arc::new(
+                aim_storage::fsverity::Store::new(
+                    &layout.data.join("fs-verity"),
+                    &layout.runtime.join("fs-verity-leases"),
+                )
+                .map_err(|error| format!("verity store: {error:?}"))?,
+            );
+            let owner = aim_storage::verity_control::RunningServer::start_private_with_store(
+                Duration::from_secs(5),
+                store,
+            )
+            .map_err(|error| format!("native verity control startup: {error}"))?;
+            aim_storage::verity_control::OwnerConfig {
+                endpoint: owner.endpoint().to_path_buf(),
+                process: owner.process,
+            }
+            .write(&layout.runtime.join("verity-control-owner"))
+            .map_err(|error| format!("native verity owner locator: {error}"))?;
+            self.verity = Some(owner);
+            boot_trace::span("init", "verity owner started", "", started);
+            if self.deferred {
+                std::fs::remove_file(layout.runtime.join("data-pending"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let waited = start.elapsed();
         self.mounted = Some((self.epoch.elapsed(), waited));
         Ok(waited)
@@ -128,24 +231,13 @@ impl DataMount {
         Ok(written && !self.fscrypt()?.has_policies().map_err(failed)?)
     }
 
-    /// Claims the protection of the users' CE keys for the image's
-    /// LockSettings (ADR 0016): the app host's in an app host image
-    /// (`APP_HOST_SERVICES`), else the original LockSettingsService. Each
-    /// keeps the protector of a CE key where the other cannot open it (a
-    /// keychain item; a synthetic password blob in `system_de`), so a data
-    /// directory the other protected is refused here rather than leaving
-    /// its users locked (Direct Boot).
+    /// Reject data protected by legacy LockSettings before mounting it (ADR 0016).
     pub fn claim_ce_protection(&self) -> Result<(), String> {
-        let image = aim_android_init::ImageRoot::new(&self.layout.image);
-        let protector = match image.host_path(APP_HOST_SERVICES).try_exists() {
-            Ok(true) => CeProtector::AppHost,
-            Ok(false) => CeProtector::Original,
-            Err(e) => return Err(format!("{APP_HOST_SERVICES}: {e}")),
-        };
+        let protector = CeProtector::Original;
         match self.fscrypt()?.claim_ce_protection(protector) {
             Ok(None) => Ok(()),
             Ok(Some(other)) => Err(format!(
-                "{}: its CE storage is protected by {other}, and this image's is {protector}, which cannot unlock it: boot it with an image of {other}, or use another data directory (ADR 0016)",
+                "{}: its CE storage is protected by {other}, and this image's is {protector}, which cannot unlock it: use another data directory (ADR 0016)",
                 self.layout.data.display()
             )),
             Err(e) => Err(format!("fscrypt: {e}")),
@@ -173,12 +265,13 @@ impl DataMount {
     /// the files the template's owners wrote at its first boot did. A boot
     /// that stops part way places the rest at the next. Returns how many
     /// files and directories it moved.
-    pub fn place_template(&self) -> Result<usize, String> {
+    pub fn place_template(&self, config: Option<&str>) -> Result<usize, String> {
         let staged = self.layout.data.join(data::TEMPLATE_FILES);
         if !staged.exists() {
             return Ok(0);
         }
         let failed = |e: std::io::Error| format!("data template: {e}");
+        select_parser_cache(&staged, config).map_err(failed)?;
         let moved = place(&staged, &self.layout.data).map_err(failed)?;
         std::fs::remove_dir_all(&staged).map_err(failed)?;
         Ok(moved)
@@ -205,9 +298,9 @@ impl DataMount {
     /// exec or exit. The next exec generation, or aimctl after exit, performs
     /// the normal exact-image detach.
     pub fn handoff_detach(&mut self) -> Result<(), String> {
-        if self.pending.is_some() {
-            return Err("DATA detach handoff before mount".into());
-        }
+        // A stop can arrive before init reaches mount_all. Join the
+        // attach without creating directories or starting a new owner.
+        self.finish_attach(Instant::now())?;
         if let Some(image) = self.image.as_mut() {
             image.handoff_detach()?;
         }
@@ -215,11 +308,33 @@ impl DataMount {
     }
 }
 
+// Discard unmatched parcels before adopting any of the template's files.
+// A missing marker (including an interrupted placement) is a cache miss.
+fn select_parser_cache(staged: &std::path::Path, config: Option<&str>) -> std::io::Result<()> {
+    let marker = staged.join(data::PARSER_CONFIG);
+    let saved = match std::fs::read_to_string(&marker) {
+        Ok(value) => Some(value),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if saved.is_none() || saved.as_deref() != config {
+        match std::fs::remove_dir_all(staged.join(data::PARSER_CACHE)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            result => result?,
+        }
+    }
+    if saved.is_some() {
+        std::fs::remove_file(marker)?;
+    }
+    Ok(())
+}
+
 /// Moves what `from` holds into `to`, merging into the directories `to`
 /// already has. Each entry takes its policies before it moves, so one that
 /// is in `to` has them; a boot that stops part way adopts what is left
 /// again at the next.
 fn place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+    let inheritance = aim_storage::fscrypt::TreeInheritance::from_parent(to)?;
     let mut moved = 0;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -229,24 +344,11 @@ fn place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize>
         {
             moved += place(&source, &target)?;
         } else {
-            moved += adopt(to, &source)?;
+            moved += inheritance.apply(&entry)?;
             std::fs::rename(&source, &target)?;
         }
     }
     Ok(moved)
-}
-
-/// `entry`, to be moved into `dir`, and what it holds take the policies
-/// they would have had if made there.
-fn adopt(dir: &std::path::Path, entry: &std::path::Path) -> std::io::Result<usize> {
-    aim_storage::fscrypt::inherit(dir, entry)?;
-    let mut adopted = 1;
-    if std::fs::symlink_metadata(entry)?.is_dir() {
-        for child in std::fs::read_dir(entry)? {
-            adopted += adopt(entry, &child?.path())?;
-        }
-    }
-    Ok(adopted)
 }
 
 impl Drop for DataMount {
@@ -261,6 +363,7 @@ impl Drop for DataMount {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
 
     /// A /data written without policies is refused, so it is recreated,
     /// never mixed; a new one, or one that has a policy, is not.
@@ -345,8 +448,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The first image to mount a data directory protects its CE storage;
-    /// an image whose LockSettings is the other's is refused.
+    /// Repeated boots keep the original CE protector.
     #[test]
     fn a_data_directory_stays_with_its_ce_protection() {
         let dir = std::env::temp_dir().join(format!("aim-ce-owner-{}", std::process::id()));
@@ -358,20 +460,37 @@ mod tests {
             mount.mount().unwrap();
             mount
         };
-        let services = dir.join("app-host").join(&APP_HOST_SERVICES[1..]);
-        std::fs::create_dir_all(services.parent().unwrap()).unwrap();
-        std::fs::write(services, "vold\n").unwrap();
         std::fs::create_dir_all(dir.join("derived/system")).unwrap();
         mount("derived").claim_ce_protection().unwrap();
         mount("derived").claim_ce_protection().unwrap();
-        let refused = mount("app-host").claim_ce_protection().unwrap_err();
-        assert!(
-            refused.contains("protected by the original LockSettingsService"),
-            "{refused}"
-        );
-        std::fs::remove_dir_all(dir.join("data")).unwrap();
-        mount("app-host").claim_ce_protection().unwrap();
-        assert!(mount("derived").claim_ce_protection().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parser_cache_requires_matching_locale_and_density() {
+        let dir = std::env::temp_dir().join(format!("aim-parser-{}", std::process::id()));
+        let cache = dir.join(data::PARSER_CACHE);
+        let marker = dir.join(data::PARSER_CONFIG);
+        let config =
+            |locale: &str, dpi: &str| data::parser_config(Some(locale.into()), Some(dpi.into()));
+        let saved = config("ko-KR", "320").unwrap();
+        for (runtime, keep) in [
+            (config("ko-KR", "320"), true),
+            (config("en-US", "320"), false),
+            (config("ko-KR", "160"), false),
+            (config("", "320"), false),
+            (config("ko-KR", "0"), false),
+            (None, false),
+        ] {
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("parcel"), "package").unwrap();
+            std::fs::write(&marker, &saved).unwrap();
+            select_parser_cache(&dir, runtime.as_deref()).unwrap();
+            assert_eq!(cache.join("parcel").exists(), keep);
+            assert!(!marker.exists());
+            select_parser_cache(&dir, runtime.as_deref()).unwrap();
+            assert!(!cache.exists());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -410,7 +529,16 @@ mod tests {
             },
             0
         );
-        assert_eq!(place(&staged, &volume).unwrap(), 7);
+        for i in 0..65 {
+            std::fs::write(staged.join(format!("data/system/users/0/{i}")), []).unwrap();
+        }
+        assert_eq!(place(&staged, &volume).unwrap(), 7 + 65);
+        let mut nonces = std::collections::HashSet::new();
+        for i in 0..65 {
+            let placed = policy(&format!("data/system/users/0/{i}")).unwrap();
+            assert_eq!(placed[..24], context[..24]);
+            assert!(nonces.insert(placed[24..].to_vec()));
+        }
         for path in [
             "data/system/packages.xml",
             "data/system/users",
@@ -420,6 +548,12 @@ mod tests {
             assert_eq!(placed[..24], context[..24], "{path}");
             assert_ne!(placed[24..], context[24..], "{path}: its own nonce");
         }
+        let users = policy("data/system/users").unwrap();
+        assert_ne!(users[24..], policy("data/system/users/0").unwrap()[24..]);
+        assert_ne!(
+            users[24..],
+            policy("data/system/packages.xml").unwrap()[24..]
+        );
         // /data/app has no policy here, so neither has what moved into it.
         assert_eq!(policy("data/app/~~a/pkg-b/base.apk"), None);
         assert!(volume.join("data/app/~~a/pkg-b/oat").is_dir());

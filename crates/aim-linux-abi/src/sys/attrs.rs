@@ -21,6 +21,7 @@
 //! android-image-extract writes), then root:root with the host permission
 //! bits. Without a path map nothing is recorded.
 
+use super::cred::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io::Write;
@@ -356,7 +357,7 @@ pub(super) fn allocated_character(host: Host, attributes: Attr) -> Result<(), cr
     if stat.st_mode & libc::S_IFMT != libc::S_IFCHR {
         return Err(crate::errno::EINVAL);
     }
-    with_inode_lock(host, &stat, || {
+    lock_current_inode(host, stat, |_| {
         table_record_key(&device_key(&stat), attributes)
     })
 }
@@ -456,25 +457,56 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     *INODES.lock().unwrap() = (!known.is_empty()).then_some(known);
 }
 
+fn cached_inode(st: &libc::stat) -> Option<(Option<Attr>, Option<Attr>)> {
+    let inodes = INODES.lock().unwrap();
+    let k = inodes.as_ref()?.get(&(st.st_dev, st.st_ino))?;
+    (k.ctime == (st.st_ctime, st.st_ctime_nsec)).then_some((k.guest, k.original))
+}
+
+/// Read-only files created by a host service often have neither owner
+/// attribute. One bounded list can spare two failed reads. Fall back to
+/// the individual queries if the list is too long or unavailable.
+fn lacks_owner_attrs(path: &CStr) -> bool {
+    let mut names = [0u8; 128];
+    // SAFETY: NUL-terminated host path, local buffer, same link policy as get.
+    let n = unsafe {
+        libc::listxattr(
+            path.as_ptr(),
+            names.as_mut_ptr().cast(),
+            names.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    n >= 0
+        && (n as usize) < names.len()
+        && names[..n as usize]
+            .split(|&b| b == 0)
+            .all(|name| name != GUEST.to_bytes() && name != INODE.to_bytes())
+}
+
 /// The guest and original attributes of `host`, whose stat is `st`.
 fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
+    if let Some(attrs) = cached_inode(st) {
+        return attrs;
+    }
     let key = (st.st_dev, st.st_ino);
     let ctime = (st.st_ctime, st.st_ctime_nsec);
-    if let Some(k) = INODES.lock().unwrap().as_ref().and_then(|m| m.get(&key))
-        && k.ctime == ctime
+    let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
+        (
+            None,
+            vfs::image_attributes(st)
+                .map(decode_original)
+                .unwrap_or_else(|| original(host)),
+        )
+    } else if let Host::Path(path) = host
+        && st.st_mode & (libc::S_IFMT | 0o222) == libc::S_IFREG
+        && lacks_owner_attrs(path)
     {
-        return (k.guest, k.original);
-    }
-    // The image's volume is read-only: no guest attribute to read there.
-    let guest = if vfs::on_read_only_root(st.st_dev) {
-        None
+        (None, None)
+    } else if let Some(guest) = guest_attr(host) {
+        (Some(guest), None)
     } else {
-        guest_attr(host)
-    };
-    let original = if guest.is_none() {
-        original(host)
-    } else {
-        None
+        (None, original(host))
     };
     let mut inodes = INODES.lock().unwrap();
     let map = inodes.get_or_insert_with(HashMap::new);
@@ -504,7 +536,14 @@ fn lookup_stat(host: Host, guest: impl FnOnce() -> String, st: &libc::stat) -> A
             return device;
         }
     }
-    let (inode, original) = inode_attrs(host, st);
+    effective_attr(st, inode_attrs(host, st), guest)
+}
+
+fn effective_attr(
+    st: &libc::stat,
+    (inode, original): (Option<Attr>, Option<Attr>),
+    guest: impl FnOnce() -> String,
+) -> Attr {
     if let Some(a) = inode {
         return a;
     }
@@ -540,7 +579,10 @@ pub fn lookup(host: Host, guest: impl FnOnce() -> String) -> Attr {
 /// Apply the guest view to `st`, a host stat of `host`. The host owner is
 /// never the guest's.
 pub fn apply(host: Host, guest: impl FnOnce() -> String, st: &mut libc::stat) {
-    let a = lookup_stat(host, guest, st);
+    apply_attr(lookup_stat(host, guest, st), st);
+}
+
+fn apply_attr(a: Attr, st: &mut libc::stat) {
     st.st_uid = a.uid.unwrap_or(0);
     st.st_gid = a.gid.unwrap_or(0);
     if let Some(m) = a.mode {
@@ -557,7 +599,7 @@ thread_local! {
     static HELD_INODE_LOCKS: std::cell::RefCell<Vec<(i32,u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn host_stat(host: Host) -> Result<libc::stat, crate::errno::Errno> {
+pub(super) fn host_stat(host: Host) -> Result<libc::stat, crate::errno::Errno> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let result = unsafe {
         match host {
@@ -569,64 +611,6 @@ fn host_stat(host: Host) -> Result<libc::stat, crate::errno::Errno> {
         Err(crate::errno::last())
     } else {
         Ok(stat)
-    }
-}
-
-/// The inode locks this process holds, by (device, inode): a lock byte is
-/// held by the process's one open lock file, so its threads exclude each
-/// other here.
-static LOCKED: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
-static UNLOCKED: std::sync::Condvar = std::sync::Condvar::new();
-
-/// `<runtime>/inode-locks/<device>`, made and opened once per process and
-/// device: an inode's lock is the byte at its inode number, an
-/// open-file-description lock, so another process's excludes this one's
-/// and goes with that process. A failed open (no free descriptor, say) is
-/// tried again by the next lock.
-fn inode_lock_file(
-    device: i32,
-) -> Result<std::sync::Arc<aim_storage::private_fd::PrivateFile>, crate::errno::Errno> {
-    use std::sync::Arc;
-    static FILES: Mutex<Vec<(i32, Arc<aim_storage::private_fd::PrivateFile>)>> =
-        Mutex::new(Vec::new());
-    let mut files = FILES.lock().unwrap();
-    if let Some((_, file)) = files.iter().find(|(known, _)| *known == device) {
-        return Ok(file.clone());
-    }
-    let directory = vfs::runtime_dir()
-        .ok_or(crate::errno::EIO)?
-        .join("inode-locks");
-    let file = aim_storage::private_fd::PrivateFile::allocate(|| {
-        std::fs::create_dir_all(&directory)?;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join(format!("{:x}", device as u32)))
-    })
-    .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
-    let file = Arc::new(file);
-    files.push((device, file.clone()));
-    Ok(file)
-}
-
-/// Takes (F_WRLCK) or drops (F_UNLCK) the lock byte of inode `inode`.
-fn inode_lock_byte(fd: i32, inode: u64, kind: i16) -> Result<(), crate::errno::Errno> {
-    let mut range: libc::flock = unsafe { std::mem::zeroed() };
-    range.l_type = kind;
-    range.l_whence = libc::SEEK_SET as i16;
-    range.l_start = i64::try_from(inode).map_err(|_| crate::errno::from_darwin(libc::EOVERFLOW))?;
-    range.l_len = 1;
-    loop {
-        // SAFETY: fcntl with a flock on our stack.
-        if unsafe { libc::fcntl(fd, super::fs::DARWIN_F_OFD_SETLKW, &range) } == 0 {
-            return Ok(());
-        }
-        let error = crate::errno::last();
-        if error != crate::errno::EINTR {
-            return Err(error);
-        }
     }
 }
 
@@ -645,103 +629,67 @@ pub fn with_inode_lock<T>(
     if (actual.st_dev, actual.st_ino) != key {
         return Err(crate::errno::from_darwin(libc::ESTALE));
     }
+    lock_current_inode(host, actual, |_| action())
+}
+
+/// A pinned descriptor needs only one identity lookup before locking.
+/// Use the fresh stat from lock acquisition for permission checks.
+pub(super) fn with_fd_stat<T>(
+    fd: i32,
+    action: impl FnOnce(libc::stat) -> Result<T, crate::errno::Errno>,
+) -> Result<T, crate::errno::Errno> {
+    let host = Host::Fd(fd);
+    let stat = host_stat(host)?;
+    if !recording() {
+        return action(stat);
+    }
+    lock_current_inode(host, stat, action)
+}
+
+/// The caller just inspected this host inode with recording enabled.
+/// Revalidate after waiting for the lock, when the path may have changed.
+fn lock_current_inode<T>(
+    host: Host,
+    initial: libc::stat,
+    action: impl FnOnce(libc::stat) -> Result<T, crate::errno::Errno>,
+) -> Result<T, crate::errno::Errno> {
+    let key = (initial.st_dev, initial.st_ino);
     if HELD_INODE_LOCKS.with(|held| held.borrow().contains(&key)) {
-        return action();
+        return action(initial);
     }
     let _own = super::fork::spawn::own_fds();
-    use std::os::fd::AsRawFd;
-    let file = inode_lock_file(key.0)?;
-    {
-        let mut locked = LOCKED.lock().unwrap();
-        while locked.contains(&key) {
-            locked = UNLOCKED.wait(locked).unwrap();
-        }
-        locked.push(key);
-    }
-    struct Held<'a>((i32, u64), &'a aim_storage::private_fd::PrivateFile, bool);
-    impl Drop for Held<'_> {
+    let _lock = inode_state()?
+        .lock(key.0, key.1)
+        .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
+    struct Held((i32, u64));
+    impl Drop for Held {
         fn drop(&mut self) {
             HELD_INODE_LOCKS.with(|held| held.borrow_mut().retain(|key| *key != self.0));
-            if self.2
-                && let Err(error) = inode_lock_byte(self.1.as_raw_fd(), self.0.1, libc::F_UNLCK)
-            {
-                crate::diag!("inode unlock: errno {error}");
-            }
-            LOCKED.lock().unwrap().retain(|key| *key != self.0);
-            UNLOCKED.notify_all();
         }
     }
-    let mut held = Held(key, &file, false);
-    inode_lock_byte(file.as_raw_fd(), key.1, libc::F_WRLCK)?;
-    held.2 = true;
     let actual = host_stat(host)?;
     if (actual.st_dev, actual.st_ino) != key {
         return Err(crate::errno::from_darwin(libc::ESTALE));
     }
     HELD_INODE_LOCKS.with(|held| held.borrow_mut().push(key));
-    let result = action();
-    drop(held);
-    result
+    let _held = Held(key);
+    action(actual)
 }
 
-/// The creations begun and ended in the directories whose inode numbers
-/// share a slot of `<runtime>/inode-creations/<device>`, mapped once per
-/// process and device and shared by every process: an open of an existing
-/// file goes without its directory's lock while none is in progress there
-/// ([`Quiet`]). A creator that dies mid-creation leaves its slot's
-/// directories to the lock.
-#[repr(C)]
-struct Creations {
-    begun: AtomicU32,
-    ended: AtomicU32,
+use aim_storage::kernfs::{Creations, InodeState};
+
+fn inode_state() -> Result<&'static InodeState, crate::errno::Errno> {
+    static STATE: OnceLock<InodeState> = OnceLock::new();
+    if let Some(state) = STATE.get() {
+        return Ok(state);
+    }
+    let state = InodeState::open(vfs::runtime_dir().ok_or(crate::errno::EIO)?)
+        .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
+    Ok(STATE.get_or_init(|| state))
 }
-const CREATION_SLOTS: usize = 2048;
 
 fn creations(stat: &libc::stat) -> Result<&'static Creations, crate::errno::Errno> {
-    static MAPPED: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
-    let mut mapped = MAPPED.lock().unwrap();
-    let base = match mapped.iter().find(|(device, _)| *device == stat.st_dev) {
-        Some(&(_, base)) => base,
-        None => {
-            use std::os::fd::AsRawFd;
-            let len = CREATION_SLOTS * std::mem::size_of::<Creations>();
-            let directory = vfs::runtime_dir()
-                .ok_or(crate::errno::EIO)?
-                .join("inode-creations");
-            let file = aim_storage::private_fd::PrivateFile::allocate(|| {
-                std::fs::create_dir_all(&directory)?;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(directory.join(format!("{:x}", stat.st_dev as u32)))?;
-                file.set_len(len as u64)?;
-                Ok(file)
-            })
-            .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
-            let prot = libc::PROT_READ | libc::PROT_WRITE;
-            // SAFETY: a shared mapping of the whole file, kept for the process.
-            let address = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    prot,
-                    libc::MAP_SHARED,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if address == libc::MAP_FAILED {
-                return Err(crate::errno::last());
-            }
-            mapped.push((stat.st_dev, address as usize));
-            address as usize
-        }
-    };
-    let slot = stat.st_ino as usize % CREATION_SLOTS;
-    // SAFETY: a slot of the mapping above, which lives as long as the process.
-    Ok(unsafe { &*((base as *const Creations).add(slot)) })
+    Ok(inode_state()?.creations(stat.st_dev, stat.st_ino))
 }
 
 /// [`with_inode_lock`] on directory `host` for an open that may create an
@@ -801,23 +749,40 @@ pub fn record_checked(
     guest: impl FnOnce() -> String,
     a: Attr,
 ) -> Result<(), crate::errno::Errno> {
-    record_inode(host, guest, a, true)
+    if !recording() {
+        return Ok(());
+    }
+    record_inode(host, host_stat(host)?, guest, a, true)
+}
+
+/// A pinned fd retains its identity and file type across chmod and chown.
+/// A path can change underneath us, so look it up again as usual.
+pub(super) fn record_mutation(
+    host: Host,
+    stat: &libc::stat,
+    guest: impl FnOnce() -> String,
+    change: Attr,
+) -> Result<(), crate::errno::Errno> {
+    if !matches!(host, Host::Fd(_)) {
+        return record_checked(host, guest, change);
+    }
+    if !recording() {
+        return Ok(());
+    }
+    record_inode(host, *stat, guest, change, true)
 }
 
 /// [`record_checked`]: `a` over what the inode has recorded, or with
 /// `merge` false, as all it has (a new inode has nothing to keep).
 fn record_inode(
     host: Host,
+    stat: libc::stat,
     guest: impl FnOnce() -> String,
     a: Attr,
     merge: bool,
 ) -> Result<(), crate::errno::Errno> {
-    if !recording() {
-        return Ok(());
-    }
     let epoch = mode_epoch()?;
-    let stat = host_stat(host)?;
-    let result = with_inode_lock(host, &stat, || {
+    let result = lock_current_inode(host, stat, |_| {
         if stat.st_mode & libc::S_IFMT == libc::S_IFCHR {
             let previous = table_lookup_key(&device_key(&stat));
             if previous != Attr::default() {
@@ -844,35 +809,8 @@ pub fn record(host: Host, guest: impl FnOnce() -> String, a: Attr) {
     }
 }
 
-// Shared metadata generation (`<runtime>/inode-mode-epoch`, one native u64
-// that guest-init's recordings move too): ordinary writes need no stat or
-// xattr read, and table lookups no stat of the table.
 fn mode_epoch() -> Result<&'static AtomicU64, crate::errno::Errno> {
-    static EPOCH: OnceLock<Result<usize, crate::errno::Errno>> = OnceLock::new();
-    let address = EPOCH.get_or_init(|| {
-        use std::os::fd::AsRawFd;
-        let file = aim_storage::private_fd::PrivateFile::allocate(|| {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(vfs::runtime_dir().unwrap().join("inode-mode-epoch"))?;
-            file.set_len(8)?;
-            Ok(file)
-        })
-        .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
-        let prot = libc::PROT_READ | libc::PROT_WRITE;
-        let fd = file.as_raw_fd();
-        // SAFETY: the shared file holds one aligned atomic for this process's lifetime.
-        let address = unsafe { libc::mmap(std::ptr::null_mut(), 8, prot, libc::MAP_SHARED, fd, 0) };
-        if address == libc::MAP_FAILED {
-            return Err(crate::errno::last());
-        }
-        Ok(address as usize)
-    });
-    let address = *address.as_ref().map_err(|e| *e)?;
-    Ok(unsafe { &*(address as *const AtomicU64) })
+    Ok(inode_state()?.epoch())
 }
 static WRITE_MODES: [AtomicU64; super::fdtab::SLOW_FDS] =
     [const { AtomicU64::new(0) }; super::fdtab::SLOW_FDS];
@@ -958,36 +896,56 @@ pub fn created(
     guest: impl FnOnce() -> String,
     mode: Option<u32>,
 ) -> Result<(), crate::errno::Errno> {
+    created_with(host, guest, None, |_| mode)
+}
+
+/// Use the same child identity for mode derivation, inheritance and the
+/// lock's post-acquisition identity check.
+pub(super) fn created_with(
+    host: Host,
+    guest: impl FnOnce() -> String,
+    checked_parent: Option<(&CStr, &libc::stat)>,
+    mode: impl FnOnce(u16) -> Option<u32>,
+) -> Result<(), crate::errno::Errno> {
     if !recording() {
         return Ok(());
     }
     let guest = guest();
+    let resolved;
+    let mut parent_stat_buf: libc::stat;
+    let (parent, parent_stat) = if let Some(pair) = checked_parent {
+        pair
+    } else {
+        let parent_name = guest
+            .rsplit_once('/')
+            .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
+            .ok_or(crate::errno::EINVAL)?;
+        resolved = vfs::resolve(vfs::LINUX_AT_FDCWD, parent_name.as_bytes(), true)?;
+
+        parent_stat_buf = unsafe { std::mem::zeroed() };
+        if unsafe { libc::stat(resolved.host.as_ptr(), &mut parent_stat_buf) } < 0 {
+            return Err(crate::errno::last());
+        }
+        apply(
+            Host::Path(&resolved.host),
+            || resolved.guest.clone(),
+            &mut parent_stat_buf,
+        );
+        (resolved.host.as_c_str(), &parent_stat_buf)
+    };
+    let child = host_stat(host)?;
+    let mut mode = mode(child.st_mode);
     let (uid, mut gid) = ids(FS);
-    let parent_name = guest
-        .rsplit_once('/')
-        .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
-        .ok_or(crate::errno::EINVAL)?;
-    let parent = vfs::resolve(vfs::LINUX_AT_FDCWD, parent_name.as_bytes(), true)?;
-    let mut parent_stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(parent.host.as_ptr(), &mut parent_stat) } < 0 {
-        return Err(crate::errno::last());
-    }
-    apply(
-        Host::Path(&parent.host),
-        || parent.guest.clone(),
-        &mut parent_stat,
-    );
-    super::fscrypt::inherit(Host::Path(&parent.host), parent_stat.st_dev, host)?;
-    let mut mode = mode;
+    super::fscrypt::inherit(Host::Path(parent), parent_stat.st_dev, host, child.st_mode)?;
     if parent_stat.st_mode & libc::S_ISGID != 0 {
         gid = parent_stat.st_gid;
-        let child = host_stat(host)?;
         if child.st_mode & libc::S_IFMT == libc::S_IFDIR {
             mode = Some(mode.unwrap_or(child.st_mode as u32 & 0o7777) | libc::S_ISGID as u32);
         }
     }
     record_inode(
         host,
+        child,
         || guest,
         Attr {
             uid: Some(uid),
@@ -1014,34 +972,58 @@ pub fn permits(st: &libc::stat, want: u32, id: &super::cred::Identity, kind: usi
     if bits & want == want {
         return true;
     }
-    let capabilities = if kind == REAL {
-        if uid == 0 { id.cap_perm } else { 0 }
-    } else {
-        id.cap_eff
-    };
+    capability_permits(mode, want, dac_capabilities(id, kind))
+}
+
+/// A zero mode asks whether the credentials alone suffice, even on a
+/// non-executable regular file. No owner or group can revoke that grant.
+pub(super) fn capability_permits(mode: u32, want: u32, capabilities: u64) -> bool {
     let directory = mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32;
-    if capabilities & (1 << 1) != 0 && (want & 1 == 0 || directory || mode & 0o111 != 0) {
+    if capabilities & (1 << CAP_DAC_OVERRIDE) != 0
+        && (want & 1 == 0 || directory || mode & 0o111 != 0)
+    {
         return true;
     }
-    capabilities & (1 << 2) != 0 && want & 2 == 0 && (want & 1 == 0 || directory)
+    capabilities & (1 << CAP_DAC_READ_SEARCH) != 0 && want & 2 == 0 && (want & 1 == 0 || directory)
+}
+
+fn dac_capabilities(id: &super::cred::Identity, kind: usize) -> u64 {
+    if kind == REAL {
+        if id.uid[REAL] == 0 { id.cap_perm } else { 0 }
+    } else {
+        id.cap_eff
+    }
 }
 
 /// A resolved prefix has no remaining symlinks. Do not recurse through stat_at.
 pub(super) fn path_stat(guest: &str) -> Result<libc::stat, crate::errno::Errno> {
-    path_stat_known(guest, None)
+    if vfs::cgroup(guest).is_some() {
+        let host = vfs::lookup(guest).0;
+        if aim_storage::kernfs::attrs(&host).is_ok() {
+            return super::control::stat(&host);
+        }
+    }
+    if let Some(route) = vfs::fuse_route(guest) {
+        return super::fuse_client::stat(&route, None, None);
+    }
+    super::procfs::stat(guest, true).unwrap_or_else(|| host_path_stat(guest, None))
 }
 
 /// [`path_stat`], given the host stat of `guest`'s host path where the
 /// caller has one (a walk's lstat of a component that is no symlink).
-fn path_stat_known(
+fn host_path_stat(
     guest: &str,
     known: Option<&libc::stat>,
 ) -> Result<libc::stat, crate::errno::Errno> {
-    if let Some(route) = vfs::fuse_route(guest) {
-        return super::fuse_client::stat(&route, None, None);
-    }
-    if let Some(stat) = super::procfs::stat(guest, true) {
-        return stat;
+    // The walk already checked this directory's inode and ctime. On a
+    // cache hit only the guest mode table may still need a fresh lookup.
+    if let Some(mut stat) = known.copied()
+        && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+        && let Some(attrs) = cached_inode(&stat)
+    {
+        let attr = effective_attr(&stat, attrs, || guest.to_owned());
+        apply_attr(attr, &mut stat);
+        return Ok(stat);
     }
     let (host, area) = vfs::lookup(guest);
     use std::os::unix::ffi::OsStrExt;
@@ -1082,7 +1064,26 @@ pub(super) fn search(
     kind: usize,
     known: Option<&libc::stat>,
 ) -> Result<(), crate::errno::Errno> {
-    search_with(guest, id, kind, || path_stat_known(guest, known))
+    search_with(guest, id, kind, || {
+        let privileged = capability_permits(libc::S_IFDIR as u32, 1, dac_capabilities(id, kind));
+        let known = if known.is_none() && guest == "/" {
+            vfs::image_root_stat()
+        } else {
+            known
+        };
+        if let Some(stat) = super::procfs::search_stat(guest, known, privileged) {
+            return stat;
+        }
+        // Either capability permits directory search regardless of owner
+        // and mode. The walk already established the inode type.
+        if let Some(st) = known
+            && st.st_mode & libc::S_IFMT == libc::S_IFDIR
+            && privileged
+        {
+            return Ok(*st);
+        }
+        host_path_stat(guest, known)
+    })
 }
 
 /// [`search`] of a resolved directory, stat'ed by its host path: a locked
@@ -1107,10 +1108,11 @@ fn search_with(
         return Ok(());
     }
     // Without default_permissions the original FUSE daemon owns access checks.
-    if vfs::fuse_route(guest).is_some_and(|route| !route.default_permissions) {
-        return Ok(());
-    }
-    let stat = stat()?;
+    let stat = match vfs::fuse_route(guest) {
+        Some(route) if !route.default_permissions => return Ok(()),
+        Some(route) => super::fuse_client::stat(&route, None, None)?,
+        None => stat()?,
+    };
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(crate::errno::ENOTDIR);
     }
@@ -1347,6 +1349,84 @@ mod tests {
     }
 
     #[test]
+    fn directory_search_uses_the_selected_credentials_and_still_checks_type() {
+        let (_guard, root) = vfs::test_view();
+        let guest = "/data/privileged-search";
+        std::fs::create_dir(root.join("data/privileged-search")).unwrap();
+        table_record_key(
+            guest,
+            Attr {
+                mode: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let host =
+            std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
+        let mut stat = host_stat(Host::Path(&host)).unwrap();
+        let mut id = super::super::cred::Identity {
+            uid: [10101; 4],
+            gid: [10101; 4],
+            ..Default::default()
+        };
+        for cap in [1 << CAP_DAC_OVERRIDE, 1 << CAP_DAC_READ_SEARCH] {
+            id.cap_eff = cap;
+            assert_eq!(search(guest, &id, FS, Some(&stat)), Ok(()));
+        }
+        assert_eq!(
+            search(guest, &id, REAL, Some(&stat)),
+            Err(crate::errno::EACCES)
+        );
+        id.cap_eff = 0;
+        assert_eq!(
+            search(guest, &id, FS, Some(&stat)),
+            Err(crate::errno::EACCES)
+        );
+        id.uid[REAL] = 0;
+        assert_eq!(search(guest, &id, REAL, Some(&stat)), Ok(()));
+        stat.st_mode = libc::S_IFREG;
+        assert_eq!(
+            search(guest, &id, REAL, Some(&stat)),
+            Err(crate::errno::ENOTDIR)
+        );
+    }
+
+    #[test]
+    fn cached_directory_search_observes_mode_table_changes() {
+        let (_guard, root) = vfs::test_view();
+        let guest = "/data/search-mode";
+        std::fs::create_dir(root.join("data/search-mode")).unwrap();
+        let id = super::super::cred::Identity {
+            uid: [10101; 4],
+            gid: [10101; 4],
+            cap_eff: 0,
+            cap_perm: 0,
+            ..Default::default()
+        };
+        let set_mode = |mode| {
+            table_record_key(
+                guest,
+                Attr {
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        };
+        set_mode(0o711);
+        let host =
+            std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
+        let stat = host_stat(Host::Path(&host)).unwrap();
+        let check = || search(guest, &id, FS, Some(&stat));
+        assert_eq!(check(), Ok(()));
+        assert!(cached_inode(&stat).is_some());
+        set_mode(0o700);
+        assert_eq!(check(), Err(crate::errno::EACCES));
+        set_mode(0o711);
+        assert_eq!(check(), Ok(()));
+    }
+
+    #[test]
     fn the_table_is_read_again_only_when_the_generation_moves() {
         let (_guard, _root) = crate::vfs::test_view();
         let append = |uid: u32| {
@@ -1411,6 +1491,17 @@ mod tests {
                 mode: Some(0o2000 | (0o751 & !umask)),
             })
         );
+        let sticky = guest("created-once/sticky");
+        assert_eq!(
+            super::super::fsops::mkdirat([at, sticky.as_ptr() as u64, 0o1751, 0, 0, 0]),
+            0
+        );
+        assert_eq!(
+            guest_attr(Host::Path(&host("created-once/sticky")))
+                .unwrap()
+                .mode,
+            Some(0o3000 | (0o751 & !umask))
+        );
         let file = guest("created-once/file");
         let fd = super::super::fs::openat([at, file.as_ptr() as u64, 0o101, 0o640, 0, 0]);
         assert!(fd >= 0, "{fd}");
@@ -1426,8 +1517,36 @@ mod tests {
         std::fs::remove_dir_all(root.join("data/created-once")).unwrap();
     }
 
-    /// A process's threads share its lock file, so they exclude each other
-    /// on the same inode and not on another one.
+    #[test]
+    fn recording_rechecks_the_inode_after_locking() {
+        let (_guard, root) = crate::vfs::test_view();
+        let path = root.join("inode-lock-replaced");
+        let replacement = root.join("inode-lock-new");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::write(&replacement, b"").unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let host = Host::Path(&name);
+        let stat = host_stat(host).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        let result = lock_current_inode(host, stat, |_| Ok(()));
+        assert_eq!(result, Err(crate::errno::from_darwin(libc::ESTALE)));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn locked_fd_stat_reflects_changes_after_identity_lookup() {
+        use std::os::fd::AsRawFd;
+        let (_guard, root) = crate::vfs::test_view();
+        let path = root.join("inode-stat-refresh");
+        let file = std::fs::File::create(&path).unwrap();
+        let host = Host::Fd(file.as_raw_fd());
+        let initial = host_stat(host).unwrap();
+        file.set_len(37).unwrap();
+        let size = lock_current_inode(host, initial, |stat| Ok(stat.st_size)).unwrap();
+        assert_eq!(size, 37);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn inode_locks_exclude_this_process_s_threads_by_inode() {
         use std::sync::mpsc;
@@ -1460,28 +1579,6 @@ mod tests {
         for path in paths {
             std::fs::remove_file(path.to_str().unwrap()).unwrap();
         }
-    }
-
-    #[test]
-    fn an_inode_lock_tries_its_directory_again_after_a_failure() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::attrs::tests::an_inode_lock_tries_its_directory_again_after_a_failure",
-        ) {
-            return;
-        }
-        let (_guard, root) = crate::vfs::test_view();
-        let directory = vfs::runtime_dir().unwrap().join("inode-locks");
-        let _ = std::fs::remove_dir_all(&directory);
-        // A file where the directory goes: the first lock cannot open it.
-        std::fs::write(&directory, b"").unwrap();
-        let file = root.join("inode-lock-retry");
-        std::fs::write(&file, b"").unwrap();
-        let host = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
-        let stat = host_stat(Host::Path(&host)).unwrap();
-        assert!(with_inode_lock(Host::Path(&host), &stat, || Ok(())).is_err());
-        std::fs::remove_file(&directory).unwrap();
-        assert_eq!(with_inode_lock(Host::Path(&host), &stat, || Ok(7)), Ok(7));
-        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
@@ -1551,10 +1648,10 @@ mod tests {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: host path, local buffer.
         assert_eq!(unsafe { libc::lstat(h.as_ptr(), &mut st) }, 0);
-        let inodes = INODES.lock().unwrap();
-        let known = &inodes.as_ref().unwrap()[&(st.st_dev, st.st_ino)];
-        assert_eq!((known.guest, known.original), (Some(a), None));
-        drop(inodes);
+        assert_eq!(cached_inode(&st), Some((Some(a), None)));
+        let mut stale = st;
+        stale.st_ctime_nsec ^= 1;
+        assert_eq!(cached_inode(&stale), None);
         // ...until the inode changes, from any process: a chmod updates
         // the attribute and the ctime.
         record(
@@ -1616,6 +1713,41 @@ mod tests {
             );
         }
         *INODES.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn read_only_files_keep_inode_owners_and_table_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_guard, root) = vfs::test_view();
+        let guest = "/data/owner-list";
+        let path = root.join("data/owner-list");
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let host = Host::Path(&name);
+        assert!(!lacks_owner_attrs(&name));
+        std::fs::write(&path, b"data").unwrap();
+        assert!(set(host, c"dev.aim.unrelated", b"x").unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let owner = |uid| Attr {
+            uid: Some(uid),
+            ..Default::default()
+        };
+        table_record_key(guest, owner(1234)).unwrap();
+        assert_eq!(lookup(host, || guest.into()).uid, Some(1234));
+
+        let original = b"DARI\x01\0\0\0\x05\x04\0\0\xe8\x03\0\0\xe8\x41\0\0";
+        assert!(set(host, INODE, original).unwrap());
+        assert!(!lacks_owner_attrs(&name));
+        assert_eq!(lookup(host, || guest.into()).gid, Some(1000));
+        assert!(set(host, GUEST, &encode(owner(4321))).unwrap());
+        assert_eq!(lookup(host, || guest.into()), owner(4321));
+
+        for i in 0..8 {
+            let key = std::ffi::CString::new(format!("dev.aim.unrelated.{i}")).unwrap();
+            assert!(set(host, &key, b"x").unwrap());
+        }
+        assert!(!lacks_owner_attrs(&name));
+        assert_eq!(lookup(host, || guest.into()), owner(4321));
     }
 
     #[test]

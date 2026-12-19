@@ -33,10 +33,13 @@
 //!   one `rename`, so readers see a complete entry or none. It is never
 //!   modified afterwards. A version bump changes every key, which
 //!   invalidates all older entries at once.
-//! - The index lets the runtime find an original's entry without hashing it
-//!   or opening anything: one `readlink` per ELF open. Index links are replaced atomically
+//! - A read-only image can share a sorted `paths-v1.bin` snapshot of these
+//!   links across processes. Other lookups use one `readlink` per ELF.
+//!   Index links are replaced atomically
 //!   (`rename` of a new symlink) when a file at a path changes, and are
 //!   checked against the file's current stat, so a stale link is a miss.
+
+mod image_index;
 
 use std::ffi::CString;
 use std::fs;
@@ -48,22 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::xlate::{self, Outcome, Output, Report};
 
-/// Moves a directory from its pre-rename (darwin-art) location to the new
-/// one with a single exclusive `rename`: only when `new` does not exist yet,
-/// never copying, replacing or deleting anything. Returns whether it moved.
-pub fn migrate_legacy_dir(old: &Path, new: &Path) -> io::Result<bool> {
-    let from = CString::new(old.as_os_str().as_bytes())?;
-    let to = CString::new(new.as_os_str().as_bytes())?;
-    // SAFETY: both paths are NUL-terminated and outlive the call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENOENT | libc::EEXIST) => Ok(false),
-        _ => Err(error),
-    }
-}
+pub use aim_storage::translation_cache::migrate_legacy_dir;
 
 /// Identity of an original file as the index records it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -140,6 +128,7 @@ pub struct Cache {
     dir: PathBuf,
     /// An image's cache: the tree its index is relative to.
     image_root: Option<PathBuf>,
+    index: Option<std::sync::Arc<image_index::Index>>,
 }
 
 /// What [`Cache::translate_file`] did.
@@ -273,6 +262,7 @@ impl Cache {
         Cache {
             dir: dir.into(),
             image_root: None,
+            index: None,
         }
     }
 
@@ -284,13 +274,18 @@ impl Cache {
         Cache {
             dir: root.parent().unwrap_or(root).join("translated"),
             image_root: Some(root.to_path_buf()),
+            index: None,
         }
     }
 
     /// [`Cache::image`] if the image has a translation cache.
     pub fn image_of(root: &Path) -> Option<Cache> {
-        let cache = Cache::image(root);
-        cache.dir.is_dir().then_some(cache)
+        let mut cache = Cache::image(root);
+        if !cache.dir.is_dir() {
+            return None;
+        }
+        cache.index = image_index::Index::open(&cache.dir).map(std::sync::Arc::new);
+        Some(cache)
     }
 
     pub fn dir(&self) -> &Path {
@@ -306,19 +301,7 @@ impl Cache {
     /// taken from the user database (not the environment). Moves the
     /// pre-rename `~/Library/Caches/DarwinART` there first if only it exists.
     pub fn default_dir() -> Option<PathBuf> {
-        // SAFETY: getpwuid returns a pointer into static storage or null.
-        unsafe {
-            let pw = libc::getpwuid(libc::getuid());
-            if pw.is_null() || (*pw).pw_dir.is_null() {
-                return None;
-            }
-            let home = std::ffi::CStr::from_ptr((*pw).pw_dir);
-            let caches =
-                Path::new(std::ffi::OsStr::from_bytes(home.to_bytes())).join("Library/Caches");
-            // Best effort: on failure the old tree stays where it was.
-            let _ = migrate_legacy_dir(&caches.join("DarwinART"), &caches.join("aim"));
-            Some(caches.join("aim/translated"))
-        }
+        aim_storage::translation_cache::default_dir()
     }
 
     pub fn entry_dir(&self, key: &str) -> PathBuf {
@@ -355,18 +338,51 @@ impl Cache {
     /// The sha256 recorded for the file at `host_path`, if the index has it
     /// and the file has not changed since.
     pub fn lookup_digest(&self, host_path: &Path, st: &FileStat) -> Option<String> {
-        self.read_index(host_path, st).map(|(sha, _)| sha)
+        self.read_index(host_path, st, |(sha, _)| sha.to_owned())
     }
 
     /// The digest and summary (None in a link written before summaries)
     /// the index records for `host_path`, if the file has not changed since.
-    fn read_index(&self, host_path: &Path, st: &FileStat) -> Option<(String, Option<String>)> {
+    fn read_index<T>(
+        &self,
+        host_path: &Path,
+        st: &FileStat,
+        consume: impl FnOnce((&str, Option<&str>)) -> T,
+    ) -> Option<T> {
+        if let Some((index, relative)) = self.mapped_path(host_path)
+            && let Some(target) = index.get(relative)
+            && let Some(hit) = Self::parse_index(target, &st.image_tag())
+        {
+            return Some(consume(hit));
+        }
         let (link, want) = self.index_link(host_path, st)?;
         let target = fs::read_link(link).ok()?;
-        let mut fields = target.to_str()?.splitn(3, ' ');
+        Self::parse_index(target.to_str()?, &want).map(consume)
+    }
+
+    fn mapped_path<'a>(&self, host: &'a Path) -> Option<(&image_index::Index, &'a Path)> {
+        let index = self.index.as_deref()?;
+        let relative = host.strip_prefix(self.image_root.as_ref()?).ok()?;
+        Some((index, relative))
+    }
+
+    /// A snapshot miss is inconclusive. Defer link and user cache probes
+    /// until the open descriptor's header can rule out non-ELF files.
+    pub(crate) fn lookup_before_open(caches: &[Self], host: &Path, st: &FileStat) -> Option<Entry> {
+        if let Some(image) = caches.first()
+            && let Some((index, relative)) = image.mapped_path(host)
+        {
+            let (sha, summary) = Self::parse_index(index.get(relative)?, &st.image_tag())?;
+            return image.index_entry(sha, summary);
+        }
+        caches.iter().find_map(|cache| cache.lookup(host, st))
+    }
+
+    fn parse_index<'a>(target: &'a str, want: &str) -> Option<(&'a str, Option<&'a str>)> {
+        let mut fields = target.splitn(3, ' ');
         let (tag, sha) = (fields.next()?, fields.next()?);
-        (tag == want && sha.len() == 64)
-            .then(|| (sha.to_string(), fields.next().map(str::to_string)))
+        (tag == want && sha.len() == 64 && sha.as_bytes().iter().all(u8::is_ascii_hexdigit))
+            .then(|| (sha, fields.next()))
     }
 
     /// Read a published entry.
@@ -394,8 +410,13 @@ impl Cache {
     /// The entry for the original file at `host_path`, from the index's
     /// summary (an unsupported entry's reason is only in its `meta`).
     pub fn lookup(&self, host_path: &Path, st: &FileStat) -> Option<Entry> {
-        let (sha, summary) = self.read_index(host_path, st)?;
-        let key = xlate::key_for_digest(&sha);
+        self.read_index(host_path, st, |(sha, summary)| {
+            self.index_entry(sha, summary)
+        })?
+    }
+
+    fn index_entry(&self, sha: &str, summary: Option<&str>) -> Option<Entry> {
+        let key = xlate::key_for_digest(sha);
         let Some(summary) = summary else {
             return self.entry(&key);
         };

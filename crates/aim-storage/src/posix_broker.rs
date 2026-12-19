@@ -32,35 +32,11 @@ pub fn read_credentials(
     table: &std::path::Path,
     actor: ProcessIdentity,
 ) -> io::Result<Credentials> {
-    use std::{
-        io::Read,
-        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    };
     let namespace = crate::process_namespace::mount_namespace_of(table, actor)?;
-    let mut record = crate::private_fd::PrivateFile::allocate(|| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(table.join(actor.host_pid.to_string()))
-    })?;
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(record.as_raw_fd(), &mut stat) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(error(libc::EPROTO));
-    }
-    loop {
-        if unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_SH) } == 0 {
-            break;
-        }
-        let failure = io::Error::last_os_error();
-        if failure.kind() != io::ErrorKind::Interrupted {
-            return Err(failure);
-        }
-    }
-    let mut text = String::new();
-    record.by_ref().take(65537).read_to_string(&mut text)?;
+    let text = match crate::process_identity::lookup(table, actor.host_pid)? {
+        Some(text) => text,
+        None => read_regular(table, actor)?,
+    };
     if text.len() > 65536 {
         return Err(error(libc::EPROTO));
     }
@@ -109,6 +85,34 @@ pub fn read_credentials(
         effective_uid: euid.unwrap_or(uid),
         effective_capabilities,
     })
+}
+fn read_regular(table: &std::path::Path, actor: ProcessIdentity) -> io::Result<String> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let mut record = crate::private_fd::PrivateFile::allocate(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(table.join(actor.host_pid.to_string()))
+    })?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(record.as_raw_fd(), &mut stat) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(error(libc::EPROTO));
+    }
+    loop {
+        if unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_SH) } == 0 {
+            break;
+        }
+        let failure = io::Error::last_os_error();
+        if failure.kind() != io::ErrorKind::Interrupted {
+            return Err(failure);
+        }
+    }
+    let mut text = String::new();
+    record.by_ref().take(65537).read_to_string(&mut text)?;
+    Ok(text)
 }
 fn key(p: ProcessIdentity) -> Key {
     (p.host_pid, p.start_seconds, p.start_microseconds)
@@ -196,8 +200,8 @@ impl OwnerConfig {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
+        // This locator is valid only while the owning process is live.
+        file.write_all(text.as_bytes())
     }
     pub fn read(path: &std::path::Path, init: ProcessIdentity) -> io::Result<Self> {
         let config = Self::read_standalone(path)?;
@@ -274,6 +278,7 @@ impl Native {
             controller.start_microseconds,
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
+        let endpoint = Endpoint::register(&name)?;
         let mut child = Command::new(&config.holder)
             .args([
                 "--service-name",
@@ -293,37 +298,33 @@ impl Native {
             })?;
             let deadline = Instant::now() + config.startup_timeout;
             let client = loop {
-                match Client::lookup(&name) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(admission_failure(
+                        "holder-ready-timeout",
+                        owner.process,
+                        error(libc::ETIMEDOUT),
+                    ));
+                }
+                // A ready message wakes us immediately. Bound the wait to notice early exit.
+                match endpoint.accept_holder(process, left.min(Duration::from_millis(25))) {
                     Ok(client) => break client,
-                    Err(failure) if failure.raw_os_error() == Some(libc::ENOENT) => {
-                        if child
-                            .try_wait()
-                            .map_err(|failure| {
-                                admission_failure("holder-try-wait", owner.process, failure)
-                            })?
-                            .is_some()
-                        {
+                    Err(failure)
+                        if matches!(
+                            failure.raw_os_error(),
+                            Some(libc::ETIMEDOUT) | Some(libc::EINTR)
+                        ) =>
+                    {
+                        if child.try_wait()?.is_some() {
                             return Err(admission_failure(
-                                "holder-exited-before-lookup",
+                                "holder-exited-before-ready",
                                 owner.process,
                                 error(libc::ECHILD),
                             ));
                         }
-                        if Instant::now() >= deadline {
-                            return Err(admission_failure(
-                                "holder-lookup-timeout",
-                                owner.process,
-                                error(libc::ETIMEDOUT),
-                            ));
-                        }
-                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(failure) => {
-                        return Err(admission_failure(
-                            "holder-client-lookup",
-                            owner.process,
-                            failure,
-                        ));
+                        return Err(admission_failure("holder-ready", owner.process, failure));
                     }
                 }
             };
@@ -891,7 +892,6 @@ impl State {
         Ok(holder)
     }
     fn begin(&self, request: Request) -> io::Result<Option<Forwarded>> {
-        self.retire_dead()?;
         let Request {
             frame,
             proof,
@@ -968,7 +968,9 @@ impl State {
             if holder.started().is_none() && frame.operation == Operation::Cancel {
                 return Err(error(libc::ENOENT));
             }
-            let client = holder.native()?.client.try_clone()?;
+            // The Mach send copies the right. Pin its owner through the
+            // send instead of acquiring another send reference per request.
+            let endpoint = holder.native()?;
             // An attach to this holder (an exec of the same process) may find files
             // registered before it; the attach reply says so.
             if frame.operation == Operation::Register {
@@ -978,7 +980,7 @@ impl State {
             // Cancel must not overtake the corresponding Wait reservation.
             let dispatch = holder.dispatch.lock().unwrap();
             let native = holder.remap(frame)?;
-            let pending = match client.begin_right(native, proof.as_ref()) {
+            let pending = match endpoint.client.begin_right(native, proof.as_ref()) {
                 Ok(value) => value,
                 Err(failure) => {
                     holder.finished(frame.request, native.request);
@@ -1091,7 +1093,6 @@ impl Controller {
                 let mut requests: Vec<thread::JoinHandle<io::Result<()>>> = Vec::new();
                 let result = (|| {
                     while !stopped.load(Ordering::Acquire) {
-                        serving.retire_dead()?;
                         for index in (0..requests.len()).rev() {
                             if requests[index].is_finished() {
                                 match requests.swap_remove(index).join() {
@@ -1101,7 +1102,11 @@ impl Controller {
                                 }
                             }
                         }
-                        match endpoint.receive(Duration::from_millis(50)) {
+                        let received = endpoint.receive(Duration::from_millis(50));
+                        // Reap once after each receive, including idle timeouts,
+                        // before a new request can observe a dead owner.
+                        serving.retire_dead()?;
+                        match received {
                             Ok(request) => {
                                 match serving.begin(request) {
                                     Ok(Some(forwarded)) => {
@@ -1616,9 +1621,9 @@ mod standalone_tests {
                 .raw_os_error(),
             Some(libc::ESRCH)
         );
-        let receipt = table.join(format!("{}.mount-namespace", actor.host_pid));
-        std::fs::write(
-            receipt,
+        super::mount_fixture::overwrite(
+            &table,
+            actor.host_pid,
             format!(
                 "AIMPROCNS1\t{}\t{}\t{}\tother\n",
                 forged.host_pid, forged.start_seconds, forged.start_microseconds
@@ -1636,8 +1641,9 @@ mod standalone_tests {
         );
         assert_eq!(controller.state.owners.lock().unwrap().len(), 1);
         for invalid in ["", "../foreign", "bad\0namespace", "bad\nnamespace"] {
-            std::fs::write(
-                table.join(format!("{}.mount-namespace", actor.host_pid)),
+            super::mount_fixture::overwrite(
+                &table,
+                actor.host_pid,
                 format!(
                     "AIMPROCNS1\t{}\t{}\t{}\t{invalid}\n",
                     actor.host_pid, actor.start_seconds, actor.start_microseconds
@@ -1683,4 +1689,13 @@ mod standalone_tests {
         controller.shutdown().unwrap();
         drop(fixture);
     }
+}
+
+#[cfg(test)]
+mod mount_fixture {
+    use crate as aim_storage;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aim-storage/tests/support/mount_fixture.rs"
+    ));
 }

@@ -2,7 +2,7 @@
 //! mask as Linux's `signalfd_siginfo` records (signalfd(2), `fs/signalfd.c`).
 //!
 //! Pending state belongs to the signal owner. The mask is the open file's,
-//! so it lives in an unlinked host file every process holding the file
+//! so it lives in an anonymous shared memory object every process holding the file
 //! shares (fork passes it, exec keeps it): a `signalfd4(fd, …)` update in
 //! one is what the others read and poll, as Linux's share the `struct
 //! file`. The guest end is a Darwin datagram socket, so it polls like an
@@ -21,7 +21,7 @@
 //! own signals: [`install`] puts a fresh one under every guest fd that
 //! shares the description, keeping its flags.
 
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, IntoRawFd};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -87,8 +87,7 @@ impl Drop for Token {
 }
 
 pub struct SignalFd {
-    /// The hidden unlinked file holding the mask.
-    shared: i32,
+    shared: SharedMask,
     /// The token for the process's pending signals; its reader is a
     /// hidden twin of the guest end, installed again after fork or exec.
     token: Token,
@@ -102,61 +101,67 @@ static DESCRIPTIONS: Mutex<Vec<Weak<SignalFd>>> = Mutex::new(Vec::new());
 /// after a newer one.
 static NOTIFIED: AtomicU64 = AtomicU64::new(1);
 
-impl Drop for SignalFd {
+struct SharedMask {
+    fd: i32,
+    address: usize,
+}
+
+impl SharedMask {
+    fn word(&self) -> &AtomicU64 {
+        // SAFETY: the mapping remains live for the duration of this borrow.
+        unsafe { &*(self.address as *const AtomicU64) }
+    }
+
+    fn new(mask: u64) -> Result<Self, Errno> {
+        let fd = super::shared_object::create(size_of::<AtomicU64>())?;
+        let shared = Self::map(fdtab::hide(fd.into_raw_fd()))?;
+        shared.word().store(mask, SeqCst);
+        Ok(shared)
+    }
+
+    // Takes ownership of the hidden descriptor, including on failure.
+    fn map(fd: i32) -> Result<Self, Errno> {
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size_of::<AtomicU64>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            let error = errno::last();
+            close(&[fd]);
+            return Err(error);
+        }
+        // SAFETY: page aligned, initially zero, accessed only atomically.
+        Ok(Self {
+            fd,
+            address: ptr as usize,
+        })
+    }
+}
+
+impl Drop for SharedMask {
     fn drop(&mut self) {
-        close(&[self.shared]);
-    }
-}
-
-/// A new unlinked file holding `mask`, hidden.
-fn mask_file(mask: u64) -> Result<i32, Errno> {
-    let mut template = std::env::temp_dir()
-        .join("linux-abi-signalfd.XXXXXX")
-        .into_os_string()
-        .into_encoded_bytes();
-    template.push(0);
-    // SAFETY: mkstemp fills in the template; the name is removed at once.
-    let fd = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
-    if fd < 0 {
-        return Err(errno::last());
-    }
-    // SAFETY: removing the name just created.
-    unsafe { libc::unlink(template.as_ptr().cast()) };
-    let fd = fdtab::hide(fd);
-    if let Err(error) = write_mask(fd, mask) {
-        close(&[fd]);
-        return Err(error);
-    }
-    Ok(fd)
-}
-
-fn write_mask(fd: i32, mask: u64) -> Result<(), Errno> {
-    // SAFETY: writing 8 bytes from a local.
-    match unsafe { libc::pwrite(fd, (&mask as *const u64).cast(), 8, 0) } {
-        8 => Ok(()),
-        n if n < 0 => Err(errno::last()),
-        _ => Err(errno::EIO),
+        // SAFETY: the last description releases its own mapping.
+        unsafe { libc::munmap(self.address as *mut _, size_of::<AtomicU64>()) };
+        close(&[self.fd]);
     }
 }
 
 impl SignalFd {
-    /// A description of the mask in `shared`, which it takes, and its
-    /// guest end, with the token for what is pending.
-    fn open(shared: i32, flags: u64) -> Result<(i32, Arc<SignalFd>), Errno> {
-        let (fd, peer) = match super::event::pair(flags) {
-            Ok(pair) => pair,
-            Err(error) => {
-                close(&[shared]);
-                return Err((-error) as Errno);
-            }
-        };
+    fn open(shared: SharedMask, flags: u64) -> Result<(i32, Arc<SignalFd>), Errno> {
+        let (fd, peer) = super::event::pair(flags).map_err(|error| (-error) as Errno)?;
         // SAFETY: duplicating the socket just created.
         let reader = unsafe { libc::dup(fd) };
         if reader < 0 {
             let error = errno::last();
             // SAFETY: closing the unpublished socket.
             unsafe { libc::close(fd) };
-            close(&[shared, peer]);
+            close(&[peer]);
             return Err(error);
         }
         let description = Arc::new(SignalFd {
@@ -175,30 +180,18 @@ impl SignalFd {
         Ok((fd, description))
     }
 
-    fn mask(&self) -> Result<u64, Errno> {
-        let mut mask = 0u64;
-        // SAFETY: reading 8 bytes into a local.
-        match unsafe { libc::pread(self.shared, (&mut mask as *mut u64).cast(), 8, 0) } {
-            8 => Ok(mask),
-            n if n < 0 => Err(errno::last()),
-            _ => Err(errno::EIO),
-        }
+    fn mask(&self) -> u64 {
+        self.shared.word().load(SeqCst)
     }
 
-    /// Keep the token iff a signal in the mask is pending for the process.
-    /// A mask that cannot be read leaves the descriptor readable: its read
-    /// reports the error.
     fn sync(&self) {
-        self.token.update(|| {
-            self.mask()
-                .map_or(true, |mask| mask & signal::process_pending() != 0)
-        });
+        self.token
+            .update(|| self.mask() & signal::process_pending() != 0);
     }
 
     /// Whether a poll in `thread` finds it readable (`signalfd_poll`).
     fn readable(&self, thread: Option<&Thread>) -> bool {
-        self.mask()
-            .map_or(true, |mask| mask & signal::pending_for(thread) != 0)
+        self.mask() & signal::pending_for(thread) != 0
     }
 }
 
@@ -332,13 +325,11 @@ pub fn signalfd4(a: [u64; 6]) -> i64 {
         let Some(Kind::Signal(description)) = pin.kind() else {
             return -(EINVAL as i64);
         };
-        if let Err(error) = write_mask(description.shared, mask) {
-            return -(error as i64);
-        }
+        description.shared.word().store(mask, SeqCst);
         signal::wake_readers();
         return fd as i64;
     }
-    let opened = mask_file(mask).and_then(|shared| SignalFd::open(shared, flags));
+    let opened = SharedMask::new(mask).and_then(|shared| SignalFd::open(shared, flags));
     let (fd, description) = match opened {
         Ok(open) => open,
         Err(error) => return -(error as i64),
@@ -400,14 +391,14 @@ fn place(iov: &[libc::iovec], mut offset: usize, mut bytes: &[u8]) -> Result<(),
     Ok(())
 }
 
-/// Fork and host exec: the mask's file, which a fork child or the new
+/// Fork and host exec: the mask's shared object, which a fork child or the new
 /// image receives under the same number.
 pub(super) fn shared(description: &SignalFd) -> BorrowedFd<'_> {
     // SAFETY: the description's own open fd.
-    unsafe { BorrowedFd::borrow_raw(description.shared) }
+    unsafe { BorrowedFd::borrow_raw(description.shared.fd) }
 }
 
-/// A new description of this process for the mask file received as
+/// A new description of this process for the mask object received as
 /// `shared`, which the caller closes once restored.
 pub(super) fn load(shared: i32) -> Result<Arc<SignalFd>, Errno> {
     // SAFETY: duplicating the received fd.
@@ -415,7 +406,7 @@ pub(super) fn load(shared: i32) -> Result<Arc<SignalFd>, Errno> {
     if copy < 0 {
         return Err(errno::last());
     }
-    let (fd, description) = SignalFd::open(fdtab::hide(copy), 0)?;
+    let (fd, description) = SignalFd::open(SharedMask::map(fdtab::hide(copy))?, 0)?;
     // SAFETY: the unpublished socket; `reader` keeps it open.
     unsafe { libc::close(fd) };
     Ok(description)
@@ -880,7 +871,7 @@ mod tests {
             signalfd4([alias as u64, &other as *const _ as u64, 8, 0, 0, 0]),
             alias
         );
-        assert_eq!(description_of(fd).mask(), Ok(other));
+        assert_eq!(description_of(fd).mask(), other);
         for fd in [fd, alias] {
             assert_eq!(fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
         }
@@ -897,6 +888,11 @@ mod tests {
         use std::os::fd::AsRawFd;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::fstat(fd.as_raw_fd(), &mut st) }, 0);
+        assert_eq!(
+            st.st_mode & libc::S_IFMT,
+            0,
+            "expected Darwin shared memory"
+        );
         (st.st_dev, st.st_ino)
     }
 
@@ -928,7 +924,7 @@ mod tests {
             let mut reader = sys::fork_state::Reader::new(&saved);
             fdtab::fork_restore(&mut reader);
             assert!(reader.ok());
-            // The child received the parent's mask file, which stays the
+            // The child received the parent's mask object, which stays the
             // parent's here: an update through either is the other's.
             fdtab::take_restored_private_targets();
             let child = description_of(fd);
@@ -938,9 +934,9 @@ mod tests {
                 signalfd4([alias as u64, &other as *const _ as u64, 8, 0, 0, 0]),
                 alias
             );
-            assert_eq!(parent.mask(), Ok(other));
-            write_mask(parent.shared, 1 << 34).unwrap();
-            assert_eq!(child.mask(), Ok(1 << 34));
+            assert_eq!(parent.mask(), other);
+            parent.shared.word().store(1 << 34, SeqCst);
+            assert_eq!(child.mask(), 1 << 34);
         });
     }
 
@@ -959,7 +955,7 @@ mod tests {
             forget_pending();
             fdtab::restore_regular_exec(&text).unwrap();
             // The old image ends without dropping its description; the new
-            // one has its mask file.
+            // one has its mask object.
             std::mem::forget(image);
             assert_eq!(identity(shared(&description_of(fd))), file);
         });
@@ -1351,18 +1347,18 @@ mod tests {
         // Another process holding the file writes the mask, with no signal
         // here to refresh the token.
         let description = description_of(fd);
-        write_mask(description.shared, other).unwrap();
+        description.shared.word().store(other, SeqCst);
         assert_eq!(polled(fd, 0), 1);
         assert_eq!(epoll_now(ep), (1, [0x1, 7]));
-        write_mask(description.shared, mask).unwrap();
+        description.shared.word().store(mask, SeqCst);
         assert_eq!(epoll_now(ep).0, 0);
         assert_eq!(polled(fd, 0), 0);
         // A one-shot interest whose only readiness was stale stays armed,
         // as `ep_item_poll` found nothing to report.
         let once = epoll_with(fd, 0x1 | 1 << 30);
-        write_mask(description.shared, other).unwrap();
+        description.shared.word().store(other, SeqCst);
         assert_eq!(polled(fd, 0), 1);
-        write_mask(description.shared, mask).unwrap();
+        description.shared.word().store(mask, SeqCst);
         assert_eq!(epoll_now(once).0, 0);
         queue(35, 1, false);
         assert_eq!(epoll_now(once), (1, [0x1, 7]));
@@ -1388,7 +1384,7 @@ mod tests {
         let description = description_of(fd);
         let sender = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            write_mask(description.shared, other).unwrap();
+            description.shared.word().store(other, SeqCst);
             queue(36, 2, false);
         });
         let mut bytes = [0u8; RECORD];

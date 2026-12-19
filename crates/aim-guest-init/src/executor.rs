@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aim_android_init::PropertyLookup;
@@ -27,7 +29,7 @@ use aim_android_init::engine::{
 use aim_android_init::props::service::ControlMessage;
 use aim_android_init::props::{SetEffect, SetOutcome};
 use aim_android_init::rc::{CommandSpec, Rlimit, Service, expand_props};
-use aim_services::boot_trace;
+use aim_services::{VoldBoot, boot_trace};
 
 use crate::fscrypt::Action;
 use crate::fsops::{Effect, FsOps, parse_mode};
@@ -45,9 +47,17 @@ fn setup_cgroup_hierarchy(
 ) -> Result<(), String> {
     // MountV2CgroupController applies the descriptor to the mounted root before
     // CreateV2SubHierarchy. ProcessGroup reads this root's owner for new groups.
-    fs.mkdir(root, Some(mode), Some(uid), Some(gid))?;
-    for sub in ["apps", "system"] {
-        fs.mkdir(&format!("{root}/{sub}"), Some(mode), Some(uid), Some(gid))?;
+    for path in [
+        root.to_owned(),
+        format!("{root}/apps"),
+        format!("{root}/system"),
+    ] {
+        fs.mkdir(&path, Some(mode), Some(uid), Some(gid))?;
+        // Android delegates process migration to system_server. cgroup v2 also
+        // checks its write access to the source and destination's common ancestor.
+        let procs = format!("{path}/cgroup.procs");
+        fs.chown(uid, Some(gid), &procs)?;
+        fs.chmod(mode, &procs)?;
     }
     Ok(())
 }
@@ -80,11 +90,6 @@ const RECOVERY_WIPE: &str = "reboot,recovery --prompt_and_wipe_data --reason=";
 /// `/data/property/persistent_properties`.
 pub const PERSISTENT_PROPERTY_FILE: &str = "/data/property/persistent_properties";
 
-/// Set once `init_user0` has prepared user 0's DE storage and the data
-/// template's files are in it: the app host's package boot, whose writes
-/// under /data follow them, waits for it.
-const USER0_DE_READY: &str = "vendor.aim.user0.de_ready";
-
 /// How a process launch is reported.
 #[derive(Clone, Debug)]
 pub struct LaunchRecord {
@@ -115,8 +120,15 @@ pub struct GuestExecutor {
     pub shutdown: Option<String>,
     /// Exits observed while waiting for a helper, handled afterwards.
     deferred_exits: Vec<(u32, Exit)>,
+    pub(crate) child_exits: Option<Arc<AtomicBool>>,
+    next_reap: Instant,
     /// The running exec service's pid and name.
     pub exec_pid: Option<u32>,
+    pub(crate) vold: Option<(
+        Arc<aim_binder_host::server::Server>,
+        std::sync::mpsc::Sender<crate::propsvc::PropertyEvent>,
+    )>,
+    pub(crate) vold_pending: Option<VoldBoot>,
     exec_service: Option<String>,
     /// The exec service (`init_user0`'s) after which the data template's
     /// files are placed.
@@ -152,7 +164,11 @@ impl GuestExecutor {
             fatal: None,
             shutdown: None,
             deferred_exits: Vec::new(),
+            child_exits: None,
+            next_reap: Instant::now(),
             exec_pid: None,
+            vold: None,
+            vold_pending: None,
             exec_service: None,
             template_after: None,
             helper_timeout: Duration::from_secs(60),
@@ -552,9 +568,7 @@ impl GuestExecutor {
         Ok(CommandFlow::ExecServiceRunning)
     }
 
-    /// `GenerateLinkerConfiguration`: runs the original linkerconfig and
-    /// waits for it, as init's `logwrap_fork_execvp` does.
-    fn update_linker_config(&mut self) -> Result<(), String> {
+    fn launch_linker_config(&mut self) -> Result<(u32, Instant), String> {
         let def = template_service(
             "linkerconfig",
             vec![
@@ -575,6 +589,10 @@ impl GuestExecutor {
             spec,
             helper: true,
         });
+        Ok((pid, Instant::now() + self.helper_timeout))
+    }
+
+    fn wait_linker_config(&mut self, (pid, deadline): (u32, Instant)) -> Result<(), String> {
         if !self.fs.apply {
             self.effect(Effect::Launch {
                 service: "linkerconfig".to_string(),
@@ -582,24 +600,28 @@ impl GuestExecutor {
             });
             return Ok(());
         }
-        let deadline = Instant::now() + self.helper_timeout;
         loop {
+            let mut helper = None;
             for (exited, exit) in self.launcher.reap() {
                 if exited == pid {
-                    self.effect(Effect::Launch {
-                        service: "linkerconfig".to_string(),
-                        pid,
-                    });
-                    return if exit.is_success() {
-                        crate::service_namespace::linker_config_completed(
-                            &self.planner.layout.runtime,
-                        )?;
-                        Ok(())
-                    } else {
-                        Err(format!("linkerconfig {exit}"))
-                    };
+                    helper = Some(exit);
+                } else {
+                    self.deferred_exits.push((exited, exit));
                 }
-                self.deferred_exits.push((exited, exit));
+            }
+            if let Some(exit) = helper {
+                self.effect(Effect::Launch {
+                    service: "linkerconfig".to_string(),
+                    pid,
+                });
+                return if exit.is_success() {
+                    crate::service_namespace::linker_config_completed(
+                        &self.planner.layout.runtime,
+                    )?;
+                    Ok(())
+                } else {
+                    Err(format!("linkerconfig {exit}"))
+                };
             }
             let stopping =
                 crate::boot::stop_requested() || self.stop_at.is_some_and(|d| Instant::now() >= d);
@@ -611,7 +633,17 @@ impl GuestExecutor {
                     "linkerconfig did not finish in time".to_string()
                 });
             }
-            std::thread::sleep(Duration::from_millis(1));
+            // Wait only for the helper. The next reap still collects every
+            // child. Bound the wait so shutdown can interrupt a stuck helper.
+            let until = deadline.min(Instant::now() + Duration::from_millis(32));
+            let until = self.stop_at.map_or(until, |stop| stop.min(until));
+            if let Err(error) = aim_storage::process_namespace::wait_for_exit(pid, until)
+                && error.raw_os_error() != Some(libc::ESRCH)
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                // Keep polling if Darwin cannot install the process filter.
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 
@@ -726,7 +758,6 @@ impl GuestExecutor {
         } else {
             "default"
         };
-        // The first mounts the data image; init records how long it took.
         let waited = match &self.data {
             Some(data) => data.borrow_mut().mount().inspect_err(|error| {
                 self.fatal
@@ -801,24 +832,24 @@ impl GuestExecutor {
         )))
     }
 
-    /// Places the data template's files (`DataMount::place_template`), then
-    /// marks user 0's DE storage ready if `init_user0` succeeded; a failure
-    /// ends the boot.
-    fn place_template(&mut self, init_user0_succeeded: bool) {
+    fn place_template(&mut self) {
         let placed = match &self.data {
-            Some(data) => data.borrow().place_template(),
+            Some(data) => {
+                let props = self.props.borrow();
+                let config = aim_storage::data::parser_config(
+                    props.get("persist.sys.locale"),
+                    props.get("ro.sf.lcd_density"),
+                );
+                data.borrow().place_template(config.as_deref())
+            }
             None => Ok(0),
         };
-        let ready = placed.and_then(|moved| {
+        let ready = placed.map(|moved| {
             if moved > 0 {
                 self.log.push(format!(
                     "data template: placed {moved} files and directories"
                 ));
             }
-            if init_user0_succeeded {
-                self.set_property(USER0_DE_READY, "true")?;
-            }
-            Ok(())
         });
         if let Err(error) = ready {
             self.log.push(format!("FATAL: {error}"));
@@ -831,10 +862,58 @@ impl GuestExecutor {
         self.props.borrow().property("ro.crypto.type").as_deref() == Some("file")
     }
 
+    fn start_vold(&mut self, op: VoldBoot) -> Result<CommandFlow, String> {
+        let (server, events) = self.vold.clone().ok_or("missing Binder host")?;
+        if self.vold_pending.is_some() {
+            return Err("overlapping IVold commands".into());
+        }
+        if let Err(error) = std::thread::Builder::new()
+            .name("init-vold".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let result = op.run(&server);
+                boot_trace::span(&format!("IVold.{op:?}"), "transaction", "", start);
+                let _ = events.send(crate::propsvc::PropertyEvent::VoldFinished(op, result));
+            })
+        {
+            let message = format!("IVold worker: {error}");
+            self.fatal.get_or_insert(message.clone());
+            return Err(message);
+        }
+        self.vold_pending = Some(op);
+        Ok(CommandFlow::ExecServiceRunning)
+    }
+
+    pub(crate) fn vold_finished(&mut self, op: VoldBoot, result: Result<(), String>) {
+        self.vold_pending = None;
+        if let Err(error) = &result {
+            self.log.push(format!("IVold {op:?}: {error}"));
+            if self.file_encrypted() && matches!(op, VoldBoot::Enable | VoldBoot::User0) {
+                let arg = if op == VoldBoot::Enable {
+                    "enablefilecrypto"
+                } else {
+                    "init_user0"
+                };
+                self.shutdown
+                    .get_or_insert_with(|| format!("{RECOVERY_WIPE}{arg}_failed"));
+            }
+        }
+        if op == VoldBoot::User0 && self.shutdown.is_none() {
+            self.place_template();
+        }
+    }
+
     /// `ExecVdcRebootOnFailure`: `vdc --wait cryptfs <arg>`, whose failure
     /// on a device with FBE reboots into recovery to prompt for a data
     /// wipe, which ends this boot.
     fn exec_vdc_reboot_on_failure(&mut self, arg: &str) -> Result<CommandFlow, String> {
+        if self.vold.is_some() && self.filtered("vdc").is_none() {
+            return self.start_vold(match arg {
+                "enablefilecrypto" => VoldBoot::Enable,
+                "init_user0" => VoldBoot::User0,
+                _ => return Err(format!("unknown cryptfs operation {arg}")),
+            });
+        }
         let spec = ExecSpec {
             seclabel: None,
             user: None,
@@ -896,6 +975,10 @@ impl GuestExecutor {
     }
 
     fn perform_apex_config(&mut self, bootstrap: bool) -> Result<(), String> {
+        // The pinned linkerconfig reads the mounted APEXes and writes to
+        // /linkerconfig independently of /data/misc/apexdata. Join it before
+        // any delayed service can use the new configuration.
+        let helper = self.launch_linker_config();
         if !bootstrap {
             // CreateApexDataDirs.
             let names = self
@@ -936,7 +1019,7 @@ impl GuestExecutor {
                 names.len()
             )));
         }
-        self.update_linker_config()?;
+        self.wait_linker_config(helper?)?;
         if !bootstrap {
             let mut failures = Vec::new();
             for name in self.supervisor.take_delayed() {
@@ -1009,14 +1092,14 @@ impl GuestExecutor {
                         self.run_onrestart(&service, &commands);
                         self.current = saved;
                     }
-                    SupervisorEvent::ExecFinished { service, success } => {
+                    SupervisorEvent::ExecFinished { service, .. } => {
                         self.log.push(format!("exec service '{service}' finished"));
                         self.exec_pid = None;
                         self.exec_service = None;
                         if self.template_after.as_ref() == Some(&service) {
                             self.template_after = None;
                             if self.shutdown.is_none() {
-                                self.place_template(success);
+                                self.place_template();
                             }
                         }
                         self.outbox.push_back(Outgoing::ExecFinished);
@@ -1068,7 +1151,17 @@ impl GuestExecutor {
     /// Returns when something is due next.
     pub fn poll_processes(&mut self) -> Option<Instant> {
         let mut exits = std::mem::take(&mut self.deferred_exits);
-        exits.extend(self.launcher.reap());
+        // Consume the wake before scanning so an exit during the scan
+        // remains pending. Keep the idle loop's periodic safety poll.
+        if self
+            .child_exits
+            .as_ref()
+            .is_none_or(|pending| pending.swap(false, Ordering::Relaxed))
+            || Instant::now() >= self.next_reap
+        {
+            self.next_reap = Instant::now() + Duration::from_millis(100);
+            exits.extend(self.launcher.reap());
+        }
         for (pid, exit) in exits {
             self.handle_exit(pid, exit);
         }
@@ -1267,7 +1360,8 @@ impl GuestExecutor {
                 return Ok(CommandFlow::Done);
             }
             Command::UpdateLinkerConfig => {
-                self.update_linker_config()?;
+                let helper = self.launch_linker_config()?;
+                self.wait_linker_config(helper)?;
                 return Ok(CommandFlow::Done);
             }
             Command::Sysclktz { minutes_west } => Effect::NoOp(format!(
@@ -1290,12 +1384,34 @@ impl GuestExecutor {
             // user 0's DE storage, with their keys when FBE is on.
             // The data template's files follow, in the directories it
             // made.
+            Command::AimVold(method) => {
+                let (op, group) = match method.as_str() {
+                    "markBootAttempt" => (VoldBoot::MarkBootAttempt, "checkpoint"),
+                    "prepareCheckpoint" => (VoldBoot::PrepareCheckpoint, "checkpoint"),
+                    "earlyBootEnded" => (VoldBoot::EarlyBootEnded, "keymaster"),
+                    _ => return Err(format!("unsupported aim_vold method {method}")),
+                };
+                if self.vold.is_some() && self.filtered("vdc").is_none() {
+                    return self.start_vold(op);
+                }
+                return self.exec(
+                    &ExecSpec {
+                        seclabel: None,
+                        user: Some("system".into()),
+                        group: Some("system".into()),
+                        supplementary_groups: Vec::new(),
+                        args: vec!["/system/bin/vdc".into(), group.into(), method.clone()],
+                    },
+                    true,
+                    None,
+                );
+            }
             Command::InitUser0 => {
                 let flow = self.exec_vdc_reboot_on_failure("init_user0")?;
                 if flow == CommandFlow::ExecServiceRunning {
                     self.template_after = self.exec_service.clone();
                 } else {
-                    self.place_template(false);
+                    self.place_template();
                 }
                 return Ok(flow);
             }
@@ -1466,16 +1582,17 @@ mod cgroup_tests {
         fs.mkdir("/dev/cpuset/background", None, None, None)
             .unwrap();
         let group = root.join("background");
-        assert_eq!(std::fs::read_to_string(group.join("cpus")).unwrap(), "\n");
-        let tasks = crate::guest_inode::read(&group.join("tasks"))
-            .unwrap()
-            .unwrap();
+        assert_eq!(
+            aim_storage::kernfs::read_to_string(group.join("cpus")).unwrap(),
+            "\n"
+        );
+        let tasks = aim_storage::kernfs::attrs(&group.join("tasks")).unwrap();
         assert_eq!(tasks.mode, Some(0o644));
         fs.copy("/dev/cpuset/cpus", "/dev/cpuset/background/cpus")
             .unwrap();
         assert_eq!(
-            std::fs::read_to_string(group.join("cpus")).unwrap(),
-            std::fs::read_to_string(root.join("cpus")).unwrap()
+            aim_storage::kernfs::read_to_string(group.join("cpus")).unwrap(),
+            aim_storage::kernfs::read_to_string(root.join("cpus")).unwrap()
         );
         // The root's cpus are the kernel's, and cgroupfs makes no files.
         assert!(fs.write("/dev/cpuset/cpus", "0").is_err());
@@ -1530,23 +1647,31 @@ mod cgroup_tests {
                 .collect::<Vec<_>>(),
             [
                 "/sys/fs/cgroup",
+                "/sys/fs/cgroup/cgroup.procs",
                 "/sys/fs/cgroup/apps",
-                "/sys/fs/cgroup/system"
+                "/sys/fs/cgroup/apps/cgroup.procs",
+                "/sys/fs/cgroup/system",
+                "/sys/fs/cgroup/system/cgroup.procs"
             ]
         );
         for suffix in ["", "apps", "system"] {
-            assert!(root.join(suffix).join("cgroup.procs").is_file());
+            assert!(!root.join(suffix).join("cgroup.procs").exists());
+            assert!(aim_storage::kernfs::attrs(&root.join(suffix).join("cgroup.procs")).is_ok());
             assert!(!root.join(suffix).join("cgroup.freeze").exists());
         }
         setup_cgroup_hierarchy(&mut fs, "/sys/fs/cgroup", 0o750, 2100, 2200).unwrap();
         for suffix in ["", "apps", "system"] {
-            let inode = crate::guest_inode::read(&root.join(suffix))
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                (inode.uid, inode.gid, inode.mode),
-                (Some(2100), Some(2200), Some(0o750))
-            );
+            for entry in [root.join(suffix), root.join(suffix).join("cgroup.procs")] {
+                let inode = if entry.is_dir() {
+                    crate::guest_inode::read(&entry).unwrap().unwrap()
+                } else {
+                    aim_storage::kernfs::attrs(&entry).unwrap()
+                };
+                assert_eq!(
+                    (inode.uid, inode.gid, inode.mode),
+                    (Some(2100), Some(2200), Some(0o750))
+                );
+            }
         }
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1559,6 +1684,7 @@ mod apex_linkerconfig_tests {
     use aim_storage::mount_namespace::Namespace;
     type InvocationRecord = (String, Vec<String>, Vec<String>);
     struct RecordingLauncher {
+        apexdata: std::path::PathBuf,
         namespace: Rc<RefCell<Namespace>>,
         seen: Rc<RefCell<Vec<InvocationRecord>>>,
         pending: Vec<(u32, Exit)>,
@@ -1576,15 +1702,23 @@ mod apex_linkerconfig_tests {
                 .collect::<Vec<_>>();
             inventory.sort();
             let mut seen = self.seen.borrow_mut();
+            if seen.len() == 1 {
+                assert!(!self.apexdata.join("optional").exists());
+            }
             seen.push((owner.id().to_owned(), inventory, spec.argv.clone()));
             let pid = 1000 + seen.len() as u32;
             self.pending.push((pid, *self.exit.borrow()));
+            // A second service can exit in the same waitpid sweep.
+            self.pending.push((pid + 100, Exit::Code(3)));
             Ok(pid)
         }
         fn kill_group(&mut self, _pid: u32, _signal: i32) {
             panic!("fixture helper must finish rather than time out");
         }
         fn reap(&mut self) -> Vec<(u32, Exit)> {
+            if self.seen.borrow().len() == 2 {
+                assert!(self.apexdata.join("optional").is_dir());
+            }
             std::mem::take(&mut self.pending)
         }
     }
@@ -1641,7 +1775,10 @@ mod apex_linkerconfig_tests {
         let selected = Rc::new(RefCell::new(bootstrap));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let exit = Rc::new(RefCell::new(Exit::Code(0)));
+        let apexdata = layout.data.join("data/misc/apexdata");
+        std::fs::create_dir_all(&apexdata).unwrap();
         let launcher = RecordingLauncher {
+            apexdata,
             namespace: selected.clone(),
             seen: seen.clone(),
             pending: vec![],
@@ -1662,7 +1799,28 @@ mod apex_linkerconfig_tests {
         };
         let fs = FsOps::new(first, layout.fs_attrs_file(), true);
         let mut executor = GuestExecutor::new(props, Box::new(launcher), planner, fs, None);
+        let exits = Arc::new(AtomicBool::new(false));
+        executor.child_exits = Some(exits.clone());
         executor.perform_apex_config(true).unwrap();
+        assert_eq!(executor.deferred_exits, [(1101, Exit::Code(3))]);
+        let later = Instant::now() + Duration::from_secs(60);
+        executor.next_reap = later;
+        executor.poll_processes();
+        assert_eq!(executor.next_reap, later);
+        assert!(executor.deferred_exits.is_empty());
+        // A queued wake must bypass the safety timer, then be consumed.
+        exits.store(true, Ordering::Relaxed);
+        executor.poll_processes();
+        assert!(executor.next_reap < later);
+        assert_eq!(
+            executor
+                .log
+                .iter()
+                .filter(|line| line.contains("untracked process 1101 "))
+                .count(),
+            1
+        );
+        assert!(!exits.load(Ordering::Relaxed));
         assert_eq!(executor.launches.len(), 1);
         *selected.borrow_mut() = default;
         executor.fs.map = second.clone();

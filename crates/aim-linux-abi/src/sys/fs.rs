@@ -13,6 +13,39 @@ use crate::errno::{self, EACCES, EBADF, EINVAL, ENOENT, ENOTTY, ERANGE};
 use crate::sys::{guest_cstr, procfs};
 use crate::vfs;
 
+pub(crate) static IMAGE: aim_hostcall::HostModule = aim_hostcall::HostModule {
+    id: aim_hostcall::module::IMAGE,
+    name: "image",
+    version: aim_hostcall::image::VERSION,
+    call: image_call,
+};
+
+unsafe fn image_call(func: u32, args: u64, len: u64) -> i64 {
+    use aim_hostcall::image::{CheckPath, FN_CHECK_PATH};
+    if func != FN_CHECK_PATH {
+        return -(errno::ENOSYS as i64);
+    }
+    if len != size_of::<CheckPath>() as u64 {
+        return -(EINVAL as i64);
+    }
+    let query = user_read!(args, CheckPath);
+    let path = user_try!(guest_cstr(query.path));
+    let id = super::cred::current();
+    let Ok(path) = std::str::from_utf8(&path) else {
+        return -(errno::ENOSYS as i64);
+    };
+    // Preserve O_PATH failure when the guest has exhausted its fd table.
+    if fdtab::check_capacity().is_ok()
+        && vfs::canonical_image_path(path, |dir, stat| {
+            attrs::search(dir, &id, attrs::FS, stat).is_ok()
+        })
+    {
+        0
+    } else {
+        -(errno::ENOSYS as i64)
+    }
+}
+
 // Linux arm64 open flags.
 pub(super) const O_ACCMODE: u64 = 0o3;
 pub(super) const O_CREAT: u64 = 0o100;
@@ -111,23 +144,6 @@ pub(super) fn check_writable(r: &vfs::Resolved) -> Result<(), i64> {
     if r.read_only() { Err(-EROFS) } else { Ok(()) }
 }
 
-/// Loader-owned read capability: enforce the original guest's path/DAC view,
-/// then keep the actual descriptor private rather than publishing a guest FD.
-pub(crate) fn open_kernel_authorized(
-    guest: &[u8],
-    id: &super::cred::Identity,
-) -> Result<aim_storage::private_fd::PrivateFile, errno::Errno> {
-    let resolved = resolve_as(vfs::LINUX_AT_FDCWD, guest, true, id, attrs::FS)?;
-    open_permissions(&resolved, 0, false, id)?;
-    super::fscrypt::open(&resolved)?;
-    aim_storage::private_fd::PrivateFile::allocate(|| {
-        std::fs::File::open(std::path::Path::new(std::ffi::OsStr::from_bytes(
-            resolved.host.as_bytes(),
-        )))
-    })
-    .map_err(|error| errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))
-}
-
 pub fn openat(a: [u64; 6]) -> i64 {
     openat_as(a, &super::cred::current())
 }
@@ -145,18 +161,7 @@ fn resolve_as(
 }
 
 pub(super) fn openat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
-    let result = openat_owned(a, id);
-    if result >= 0 {
-        let _guard = fdtab::lifecycle();
-        if let Err(error) = fdtab::publish_guest(result as i32) {
-            fdtab::on_close(result as i32);
-            unsafe {
-                libc::close(result as i32);
-            }
-            return -(error as i64);
-        }
-    }
-    result
+    super::shared_files::opened(openat_owned(a, id))
 }
 fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     let (dirfd, mut flags, mode) = (a[0] as i32, a[2], a[3]);
@@ -168,6 +173,11 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Ok(path) => path,
         Err(error) => return -(error as i64),
     };
+    if flags & (O_CREAT | O_TRUNC) != 0
+        && let Err(error) = fdtab::check_capacity()
+    {
+        return -(error as i64);
+    }
     let path = path.as_slice();
     if flags & O_TMPFILE != 0 {
         // open(2): O_TMPFILE comes with O_DIRECTORY, without O_CREAT, and
@@ -216,14 +226,20 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         };
     }
     let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != (O_CREAT | O_EXCL);
-    let r = if flags & O_CREAT != 0 {
-        vfs::resolve_checked_new(dirfd, path, follow, |directory, known| {
-            attrs::search(directory, id, attrs::FS, known)
-        })
-    } else {
-        resolve_as(dirfd, path, follow, id, attrs::FS)
+    let search = |directory: &str, known: Option<&libc::stat>| {
+        attrs::search(directory, id, attrs::FS, known)
     };
-    let r = match r {
+    let mut sampled = None;
+    let r = if flags & O_CREAT != 0 {
+        vfs::resolve_checked_new(dirfd, path, follow, search).map(|r| (r, None))
+    } else {
+        vfs::resolve_for_open(dirfd, path, follow, search, &mut |directory| {
+            sampled = directory
+                .filter(|_| flags & (O_TRUNC | O_PATH) == 0 && attrs::recording())
+                .and_then(|dir| Some((dir.st_dev, dir.st_ino, attrs::Quiet::of(dir)?)));
+        })
+    };
+    let (r, walked) = match r {
         Ok(r) => r,
         Err(e) => return -(e as i64),
     };
@@ -246,7 +262,8 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
             None => -(crate::errno::ENODEV as i64),
         };
     }
-    if let Some(route) = vfs::fuse_route(&r.guest) {
+    let mount = vfs::open_mount(&r.guest);
+    if let vfs::OpenMount::Fuse(route) = mount {
         return match super::fuse_client::open_fd(route, r.guest.clone(), flags as u32, mode as u32)
         {
             Ok(fd) => {
@@ -276,17 +293,45 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // The kernel log is a character device on Linux: O_TRUNC leaves it.
     // A cgroup hierarchy's files are the kernel's (kernfs): none can be
     // made, and O_TRUNC leaves a control file.
-    let fstype = vfs::fstype(&r.guest);
-    let cgroup = fstype.as_deref().is_some_and(|t| {
-        t == "cgroup2" || aim_storage::cgroup_v1::Controller::from_map_kind(t).is_some()
-    });
+    let cgroup = matches!(mount, vfs::OpenMount::Cgroup);
+    if cgroup && let Some(host) = super::control::resolved(&r) {
+        if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+            return -(errno::EEXIST as i64);
+        }
+        if flags & O_DIRECTORY != 0 {
+            return -(errno::ENOTDIR as i64);
+        }
+        let st = match super::control::stat(host) {
+            Ok(s) => s,
+            Err(e) => return -(e as i64),
+        };
+        let want = match flags & O_ACCMODE {
+            0 => 4,
+            1 => 2,
+            _ => 6,
+        };
+        if flags & O_PATH == 0 && !attrs::permits(&st, want, id, attrs::FS) {
+            return -(EACCES as i64);
+        }
+        let Some((controller, root)) = vfs::cgroup(&r.guest) else {
+            return -(errno::ENOENT as i64);
+        };
+        let fd = match super::control::carrier(host, flags) {
+            Ok(fd) => fd,
+            Err(e) => return -(e as i64),
+        };
+        if flags & O_PATH == 0 {
+            super::cgroup::opened(fd, host, controller, root);
+        }
+        return fd as i64;
+    }
     if cgroup && flags & O_CREAT != 0 && attrs::absent(&r.host) {
         return -(EACCES as i64);
     }
     // bpffs has no `create` (BPF_OBJ_PIN makes its files), and a pin opens
     // as no file (bpffs_obj_open; bpffs_map_open without a printer): EIO,
     // after `may_open`'s checks.
-    if fstype.as_deref() == Some("bpf") && flags & O_PATH == 0 {
+    if matches!(mount, vfs::OpenMount::Bpf) && flags & O_PATH == 0 {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } != 0 {
             if flags & O_CREAT != 0 {
@@ -343,25 +388,56 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // neither creates nor truncates goes without it while no creation is in
     // progress there, and again under it if one began meanwhile.
     if attrs::recording() && !r.read_only() {
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let found = unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } == 0;
-        // Do not hold a directory lock across a blocking FIFO/device open.
-        if found && stat.st_mode & libc::S_IFMT != libc::S_IFREG {
-            return openat_host(&r, flags, mode, id);
+        // A directory needs no creation lock. Recheck the walk's hint
+        // before using the fresh directory stat for access checks.
+        if walked.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+            && let Ok(dir) = attrs::host_stat(attrs_host(&r))
+            && dir.st_mode & libc::S_IFMT == libc::S_IFDIR
+        {
+            return openat_host(&r, flags, mode, id, Some(&dir));
         }
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let parent = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()))
             .parent()
             .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
-        let Some(parent) = parent else {
-            return -(EINVAL as i64);
-        };
-        if unsafe { libc::stat(parent.as_ptr(), &mut stat) } < 0 {
-            return -(errno::last() as i64);
-        }
-        if flags & (O_CREAT | O_TRUNC) == 0
-            && let Some(quiet) = attrs::Quiet::of(&stat)
+        let parent = parent.ok_or(EINVAL as i64).and_then(|parent| {
+            if unsafe { libc::stat(parent.as_ptr(), &mut stat) } < 0 {
+                Err(errno::last() as i64)
+            } else {
+                Ok(parent)
+            }
+        });
+        // A bind mount may change the host parent at the last component.
+        // Reuse the walk only if the same directory stayed quiet through
+        // the lookup. Check again after opening before publishing the fd.
+        let (quiet, target) = if parent.is_ok()
+            && let Some((dev, ino, quiet)) = sampled
+            && (dev, ino) == (stat.st_dev, stat.st_ino)
+            && walked.is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)
+            && quiet.kept()
         {
-            let fd = openat_host(&r, flags, mode, id);
+            (Some(quiet), walked)
+        } else {
+            let quiet = if parent.is_ok() && flags & (O_CREAT | O_TRUNC) == 0 {
+                attrs::Quiet::of(&stat)
+            } else {
+                None
+            };
+            (quiet, attrs::host_stat(attrs_host(&r)).ok())
+        };
+        // Do not hold a directory lock across a blocking FIFO/device open.
+        if target
+            .as_ref()
+            .is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG)
+        {
+            return openat_host(&r, flags, mode, id, None);
+        }
+        let parent = match parent {
+            Ok(parent) => parent,
+            Err(error) => return -error,
+        };
+        if let Some(quiet) = quiet {
+            let fd = openat_host(&r, flags, mode, id, target.as_ref());
             if quiet.kept() {
                 return fd;
             }
@@ -371,7 +447,7 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                 unsafe { libc::close(fd as i32) };
             }
         }
-        let open = || Ok(openat_host(&r, flags, mode, id));
+        let open = || Ok(openat_host(&r, flags, mode, id, None));
         let parent = attrs::Host::Path(&parent);
         return if flags & O_CREAT != 0 {
             attrs::with_creation_lock(parent, &stat, open)
@@ -380,14 +456,18 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         }
         .unwrap_or_else(|error| -(error as i64));
     }
-    openat_host(&r, flags, mode, id)
+    openat_host(&r, flags, mode, id, None)
 }
 
-fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Identity) -> i64 {
+fn openat_host(
+    r: &vfs::Resolved,
+    flags: u64,
+    mode: u64,
+    id: &super::cred::Identity,
+    permission_stat: Option<&libc::stat>,
+) -> i64 {
     let hflags = open_flags_to_host(flags);
-    let cgroup = vfs::cgroup(&r.guest);
     let pts = super::tty::pts_index(&r.guest);
-    let creating = flags & O_CREAT != 0 && attrs::absent(&r.host);
     if flags & (O_CREAT | O_TRUNC) != 0 || flags & O_ACCMODE != 0 {
         // Opening an existing file in the image for reading only is fine;
         // anything that could modify it is not.
@@ -395,14 +475,33 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
             return e;
         }
     }
-    if attrs::recording() {
-        if let Err(error) = open_permissions(&r, flags, creating, id) {
-            return -(error as i64);
+    let image_stat = r.image_stat();
+    // On a writable mount the permission check looks up the target after
+    // taking the creation lock. Only a missing target needs parent access.
+    let (creating, path_stat) = if attrs::recording() {
+        match open_permissions(r, flags, id, image_stat.as_ref().or(permission_stat)) {
+            Ok(stat) => (false, Some(stat)),
+            Err(errno::ENOENT) if flags & O_CREAT != 0 => (true, None),
+            Err(error) => return -(error as i64),
         }
+    } else {
+        (false, image_stat)
+    };
+    let mut creation_parent = None;
+    if creating {
+        let (host, stat) = match resolved_parent(r) {
+            Ok(parent) => parent,
+            Err(error) => return -(error as i64),
+        };
+        if !attrs::permits(&stat, 3, id, attrs::FS) {
+            return -(errno::EACCES as i64);
+        }
+        creation_parent = host.map(|path| (path, stat));
     }
-    // An original ELF with a translation-cache entry is opened as the
-    // translated file, before the guest reads its headers.
-    if let Some(fd) = crate::xrt::open_translated(&r.host, &r.guest, hflags) {
+    // O_PATH pins the original inode even when a translated ELF exists.
+    if flags & O_PATH == 0
+        && let Some(fd) = crate::xrt::open_translated(&r.host, &r.guest, hflags, path_stat.as_ref())
+    {
         return fd as i64;
     }
     if flags & O_PATH == 0 && (r.guest == "/dev/ptmx" || pts.is_some()) {
@@ -453,14 +552,31 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     } else {
         mode
     };
+    // Only an exclusive creation proves the file started empty. A lookup
+    // alone can race a rename. Never truncate a concurrent writer's data
+    // after publishing a newly created inode.
+    let fresh = creating
+        && (flags & O_TRUNC != 0 || super::inotify::direct::active())
+        && hflags & libc::O_CREAT != 0;
+    let extra = if fresh { libc::O_EXCL } else { 0 };
     // SAFETY: host path from the resolver.
-    let fd = unsafe {
+    let op = || unsafe {
         libc::open(
             r.host.as_ptr(),
-            hflags & !libc::O_TRUNC,
+            (hflags & !libc::O_TRUNC) | extra,
             host_create_mode as libc::c_uint,
         )
     };
+    let fd = if fresh {
+        super::inotify::direct::create(&r.host, false, op)
+    } else {
+        op()
+    };
+    if fd < 0 && fresh && flags & O_EXCL == 0 && errno::last() == errno::EEXIST {
+        // Recheck permissions on the winning file without assigning it
+        // creation attributes. Clearing O_CREAT bounds this retry to one.
+        return openat_host(r, flags & !O_CREAT, mode, id, None);
+    }
     if fd < 0 {
         return -(errno::last() as i64);
     }
@@ -474,9 +590,15 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     }
     if creating {
         let host = attrs::Host::Fd(fd);
-        if let Err(error) = created_mode(host, mode as u32)
-            .and_then(|mode| attrs::created(host, || r.guest.clone(), mode))
-        {
+        let parent = creation_parent
+            .as_ref()
+            .map(|(path, stat)| (path.as_c_str(), stat));
+        if let Err(error) = attrs::created_with(
+            host,
+            || r.guest.clone(),
+            parent,
+            |made| Some(created_mode(made, mode as u32)),
+        ) {
             unsafe {
                 libc::close(fd);
             }
@@ -486,16 +608,36 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
     if flags & O_PATH != 0 {
         fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
     } else {
-        let description = match super::regular_file::adopt(fd, flags) {
-            Ok(description) => description,
-            Err(error) => {
-                unsafe {
-                    libc::close(fd);
+        // SAFETY: this open owns the unpublished descriptor until adoption finishes.
+        let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let (opened, description) =
+            match super::regular_file::adopt_opened(source, flags, image_stat) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    return -(error as i64);
                 }
-                return -(error as i64);
-            }
-        };
-        if flags & O_TRUNC != 0 {
+            };
+        // Quiet covers creation, not rename or chmod. If the regular
+        // file changed since the walk, check the actual open description.
+        if let Some(old) = permission_stat
+            && old.st_mode & libc::S_IFMT == libc::S_IFREG
+            && (old.st_dev, old.st_ino, old.st_ctime, old.st_ctime_nsec)
+                != (
+                    opened.st_dev,
+                    opened.st_ino,
+                    opened.st_ctime,
+                    opened.st_ctime_nsec,
+                )
+            && let Err(error) = check_open(attrs::Host::Fd(fd), &r.guest, flags, id, opened)
+        {
+            // SAFETY: the descriptor is still unpublished.
+            unsafe { libc::close(fd) };
+            return -(error as i64);
+        }
+        if flags & O_TRUNC != 0 && !fresh {
             let writable_anchor = if flags & O_ACCMODE == 0 {
                 match aim_storage::private_fd::PrivateFile::allocate(|| {
                     std::fs::OpenOptions::new()
@@ -523,9 +665,8 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
                 .map(|anchor| anchor.as_raw_fd())
                 .unwrap_or(fd);
             if let Some(anchor) = &writable_anchor {
-                let original = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
                 match (
-                    aim_storage::inode_lease::Identity::from_fd(original),
+                    aim_storage::inode_lease::Identity::from_fd(source),
                     aim_storage::inode_lease::Identity::from_fd(anchor.as_fd()),
                 ) {
                     (Ok(original), Ok(actual)) if original == actual => {}
@@ -537,32 +678,20 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
                     }
                 }
             }
-            let truncation = if let Some(description) = &description {
-                let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-                match description.store.lock_inode(&source) {
-                    Ok(admission) => match admission.writer_lease() {
-                        Ok(_lease) => errno::check(unsafe { libc::ftruncate(target, 0) } as i64),
-                        Err(error) => {
-                            -(match error {
-                                aim_storage::fsverity::Error::Linux(error) => error,
-                                aim_storage::fsverity::Error::Io(error) => {
-                                    errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-                                }
-                            } as i64)
-                        }
-                    },
+            let _lease = if let Some(description) = &description {
+                match description.mutation_lease(source) {
+                    Ok(lease) => lease,
                     Err(error) => {
-                        -(match error {
-                            aim_storage::fsverity::Error::Linux(error) => error,
-                            aim_storage::fsverity::Error::Io(error) => {
-                                errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
-                            }
-                        } as i64)
+                        unsafe {
+                            libc::close(fd);
+                        }
+                        return -(error as i64);
                     }
                 }
             } else {
-                errno::check(unsafe { libc::ftruncate(target, 0) } as i64)
+                None
             };
+            let truncation = errno::check(unsafe { libc::ftruncate(target, 0) } as i64);
             if truncation < 0 {
                 unsafe {
                     libc::close(fd);
@@ -573,9 +702,10 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
         if let Some(description) = description {
             fdtab::insert(fd, Kind::Regular(description));
         }
+        // Truncation above changes the size used for the translation key.
+        let known = (flags & O_TRUNC == 0).then_some(&opened);
+        crate::xrt::on_open_known(fd, &r.host, &r.guest, hflags, known);
     }
-    // Or it is replaced by the translated file here.
-    crate::xrt::on_open(fd, &r.host, &r.guest, hflags);
     if matches!(r.guest.as_str(), "/dev/random" | "/dev/urandom") {
         super::random::adopt(fd);
     }
@@ -587,64 +717,41 @@ fn openat_host(r: &vfs::Resolved, flags: u64, mode: u64, id: &super::cred::Ident
             return -(error as i64);
         }
     }
-    if let Some((controller, root)) = cgroup
-        && flags & O_PATH == 0
-    {
-        let host = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
-        if host.is_file() {
-            super::cgroup::opened(fd, host, controller, root);
-        }
-    }
     fd as i64
 }
 
-/// The mode of a file the guest created with `want`, under the umask,
-/// recorded when the host's (which keeps its owner's access) differs.
-/// The guest mode of a file just created at `host` with mode `want`: the
-/// host's, whose owner bits keep the owner's access (fsops::host_mode),
-/// with the owner bits `want` gives under the umask.
-pub(super) fn created_mode(host: attrs::Host, want: u32) -> Result<Option<u32>, errno::Errno> {
-    if !attrs::recording() {
-        return Ok(None);
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let got = unsafe {
-        match host {
-            attrs::Host::Fd(fd) => libc::fstat(fd, &mut st),
-            attrs::Host::Path(p) | attrs::Host::Image(p) => libc::lstat(p.as_ptr(), &mut st),
-        }
-    };
-    if got < 0 {
-        return Err(errno::last());
-    }
-    let made = st.st_mode as u32 & 0o7777;
-    let wanted = want & 0o7777 & !super::pstate::current_umask();
-    Ok(Some((made & !0o700) | (wanted & 0o700)))
+/// Restore the guest owner bits hidden by the host access adjustment.
+pub(super) fn created_mode(made: u16, want: u32) -> u32 {
+    let wanted = want & !super::pstate::current_umask();
+    (made as u32 & 0o7077) | (wanted & 0o700)
 }
 
 fn open_permissions(
     r: &vfs::Resolved,
     flags: u64,
-    creating: bool,
     id: &super::cred::Identity,
-) -> Result<(), errno::Errno> {
-    if creating {
-        let stat = stat_resolved_parent(r)?;
-        return if attrs::permits(&stat, 3, id, attrs::FS) {
-            Ok(())
-        } else {
-            Err(errno::EACCES)
-        };
-    }
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::lstat(r.host.as_ptr(), &mut stat) } < 0 {
-        return Err(errno::last());
-    }
+    known: Option<&libc::stat>,
+) -> Result<libc::stat, errno::Errno> {
+    // Guest attributes apply to a copy. Translation uses the host identity.
+    let stat = match known {
+        Some(stat) => *stat,
+        None => attrs::host_stat(attrs_host(r))?,
+    };
+    check_open(attrs_host(r), &r.guest, flags, id, stat)
+}
+
+fn check_open(
+    host: attrs::Host<'_>,
+    path: &str,
+    flags: u64,
+    id: &super::cred::Identity,
+    stat: libc::stat,
+) -> Result<libc::stat, errno::Errno> {
     if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
         return Err(errno::EEXIST);
     }
     if flags & O_PATH != 0 {
-        return Ok(());
+        return Ok(stat);
     }
     if stat.st_mode & libc::S_IFMT == libc::S_IFLNK && flags & O_NOFOLLOW != 0 {
         return Err(errno::ELOOP);
@@ -652,7 +759,6 @@ fn open_permissions(
     if flags & O_DIRECTORY != 0 && stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return Err(errno::ENOTDIR);
     }
-    attrs::apply(attrs_host(r), || r.guest.clone(), &mut stat);
     let access = flags & O_ACCMODE;
     let mut want = match access {
         0 => 4,
@@ -663,8 +769,15 @@ fn open_permissions(
     if flags & O_TRUNC != 0 {
         want |= 2;
     }
-    if attrs::permits(&stat, want, id, attrs::FS) {
-        Ok(())
+    // File type checks still apply above. Include O_TRUNC in the write
+    // request even when the descriptor itself will be read-only.
+    if attrs::capability_permits(0, want, id.cap_eff) {
+        return Ok(stat);
+    }
+    let mut guest = stat;
+    attrs::apply(host, || path.to_owned(), &mut guest);
+    if attrs::permits(&guest, want, id, attrs::FS) {
+        Ok(stat)
     } else {
         Err(errno::EACCES)
     }
@@ -837,8 +950,25 @@ pub(super) fn is_path_fd(fd: i32) -> bool {
         || super::fuse_client::get(fd).is_some_and(|file| file.flags as u64 & O_PATH != 0)
 }
 
+/// A syscall's own scratch buffer needs the same descriptor checks as a
+/// guest read, but no guest VM walk. Only the returned prefix is used.
+pub(super) fn read_for_copy(fd: i32, buf: &mut [u8]) -> i64 {
+    let pin = match fdtab::pin_guest_io(fd) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    if let Err(error) = check_io_access(&pin, false) {
+        return -(error as i64);
+    }
+    let addr = buf.as_mut_ptr() as u64;
+    read_pinned(pin, &one(addr, buf.len()), true).unwrap_or_else(|| {
+        // SAFETY: buf is writable for its entire length.
+        errno::check(unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } as i64)
+    })
+}
+
 /// read/readv on an fd with Linux state. None: a plain host fd.
-fn special_read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
+fn special_read(fd: i32, iov: &[libc::iovec], scalar: bool) -> Option<i64> {
     let pin = match fdtab::pin_guest_io(fd) {
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
@@ -846,6 +976,13 @@ fn special_read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     if let Err(error) = prepare_iov(&pin, iov, false, false) {
         return Some(-(error as i64));
     }
+    if iov.is_empty() {
+        return Some(0);
+    }
+    read_pinned(pin, iov, scalar)
+}
+
+fn read_pinned(pin: fdtab::Pinned, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if pin.regular_access().is_some()
@@ -853,9 +990,66 @@ fn special_read(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     {
         return Some(result);
     }
-    Some(special_read_kernel(&pin, iov).unwrap_or_else(|| {
-        errno::check(unsafe { libc::readv(actual, iov.as_ptr(), iov.len() as i32) } as i64)
-    }))
+    if _scalar
+        && matches!(
+            pin.kind(),
+            Some(Kind::Inotify(_) | Kind::Event(_) | Kind::Timer(_))
+        )
+        && super::fork::native::enabled()
+        && let Some(th) = super::thread::current()
+    {
+        let (buf, len) = first(iov);
+        let watch = matches!(pin.kind(), Some(Kind::Inotify(_)));
+        let mut held = Some(pin);
+        // Each reader releases its queue lock and references before waiting.
+        let wait = || {
+            th.fork_wait.start_poll();
+            let r = fdtab::wait_for(actual, libc::POLLIN);
+            if th.fork_wait.end_poll() {
+                held = Some(th.fork_wait.hold_resources(th, held.take().unwrap()));
+                if r == -(crate::errno::EINTR as i64) && !super::signal::interrupted(th) {
+                    return 0;
+                }
+            }
+            r
+        };
+        return if watch {
+            inotify::read_with(actual, buf, len, wait)
+        } else {
+            event::read_with(actual, buf, len, wait)
+        };
+    }
+    if _scalar
+        && pin.regular_access().is_none()
+        && super::fork::native::enabled()
+        && let Some(th) = super::thread::current()
+        && (super::poll::pipe(actual, pin.kind()).is_some() || net::can_pause_read(&pin))
+    {
+        let mut held = pin;
+        loop {
+            th.fork_wait.start_poll();
+            let n = read_once(&held, iov);
+            if th.fork_wait.end_poll() {
+                // The receiver has returned and dropped its local locks.
+                // Preserve the pin even if another thread replaces the slot.
+                held = th.fork_wait.hold_resources(th, held);
+                if n == -(crate::errno::EINTR as i64) && !super::signal::interrupted(th) {
+                    continue;
+                }
+            }
+            return Some(n);
+        }
+    }
+    Some(read_once(&pin, iov))
+}
+
+fn read_once(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> i64 {
+    use std::os::fd::AsRawFd;
+    special_read_kernel(pin, iov).unwrap_or_else(|| {
+        // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
+        let fd = pin.descriptor().as_raw_fd();
+        errno::check(unsafe { libc::readv(fd, iov.as_ptr(), iov.len() as i32) } as i64)
+    })
 }
 fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     let pin = match fdtab::pin_guest_io(fd) {
@@ -865,10 +1059,13 @@ fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     if let Err(error) = prepare_iov(&pin, iov, true, false) {
         return Some(-(error as i64));
     }
+    if iov.is_empty() {
+        return Some(0);
+    }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
-        if let Err(error) = description.check_write() {
+        if let Err(error) = description.check_writer() {
             return Some(-(error as i64));
         }
         let iov = match charge_iov(actual, iov) {
@@ -921,7 +1118,7 @@ fn special_pio(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> Option<i
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
         if write {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return Some(-(error as i64));
             }
         }
@@ -990,6 +1187,9 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
     if pin.regular_access().is_some() && pin.kind().is_none() {
         return None;
     }
+    if pin.socket_allowed() && matches!(pin.kind(), Some(Kind::Sock(_))) {
+        return net::read_pinned(pin, iov);
+    }
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
     if is_path_fd(fd) {
@@ -1022,16 +1222,20 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::Inotify(_) => inotify::read(fd, buf, len),
         Kind::Evdev(_) => super::evdev::read(fd, buf, len),
         Kind::Kmsg(open) => Some(super::kmsg::read(fd, &open, iov)),
-        Kind::Cgroup(open) => Some(super::cgroup::read(&open, iov, None)),
+        Kind::Cgroup(_) if !super::control::allowed(fd, false) => Some(-(EBADF as i64)),
+        Kind::Cgroup(open) => Some(super::cgroup::read(fd, &open, iov, None)),
         Kind::Sock(_) => net::read_pinned(pin, iov),
         Kind::Dir(_) => Some(-EISDIR),
         // `bpf_dummy_read`; type information has no read.
-        Kind::Epoll(_) | Kind::PidFd(_) | Kind::SyncFile | Kind::Binder(_) | Kind::Bpf => {
+        Kind::Epoll(_) | Kind::PidFd(_) | Kind::SyncFile | Kind::Binder(_) | Kind::Bpf(_) => {
             Some(-(EINVAL as i64))
         }
         Kind::TracePipe(_) if iov.iter().all(|v| v.iov_len == 0) => Some(0),
-        Kind::TracePipe(_) | Kind::Content | Kind::Knob(_) | Kind::Random | Kind::Ashmem => None,
-        Kind::Memfd(_) => {
+        Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
+        Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
+        Kind::TracePipe(_) | Kind::Random => None,
+        Kind::Ashmem => Some(super::ashmem::read(fd, iov, None)),
+        Kind::Memory(_) => {
             let mut total = 0i64;
             for v in iov {
                 match memfd::rw(fd, v.iov_base as u64, v.iov_len, None, false)? {
@@ -1052,6 +1256,9 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
 fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> {
     if pin.regular_access().is_some() && pin.kind().is_none() {
         return None;
+    }
+    if pin.socket_allowed() && matches!(pin.kind(), Some(Kind::Sock(_))) {
+        return net::write_pinned(pin, iov);
     }
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
@@ -1085,7 +1292,8 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         Kind::Sock(_) => net::write_pinned(pin, iov),
         Kind::Evdev(_) => super::evdev::write(fd, buf, len),
         Kind::Kmsg(open) => Some(super::kmsg::write(&open, iov)),
-        Kind::Cgroup(open) => Some(super::cgroup::write(&open, iov, None)),
+        Kind::Cgroup(_) if !super::control::allowed(fd, true) => Some(-(EBADF as i64)),
+        Kind::Cgroup(open) => Some(super::cgroup::write(fd, &open, iov, None)),
         Kind::Dir(_) => Some(-(EBADF as i64)),
         // `bpf_dummy_write`; type information has no write.
         Kind::Epoll(_)
@@ -1093,14 +1301,14 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         | Kind::PidFd(_)
         | Kind::SyncFile
         | Kind::Binder(_)
-        | Kind::Bpf => Some(-(EINVAL as i64)),
+        | Kind::Bpf(_) => Some(-(EINVAL as i64)),
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
-        Kind::Content => None,
-        Kind::Knob(k) => Some(super::knob::write(fd, &k, iov)),
+        Kind::Snapshot(_) => Some(super::control::snapshot_write(fd, iov)),
+        Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, true)),
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
         Kind::Ashmem => Some(-(EINVAL as i64)),
-        Kind::Memfd(_) => {
+        Kind::Memory(_) => {
             if memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
@@ -1144,7 +1352,7 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         )),
         Kind::Path(_) => Some(-(EBADF as i64)),
         Kind::ProxyFile => Some(super::proxy_file::rw(fd, &one(buf, len), Some(pos), write)),
-        Kind::Memfd(_) => {
+        Kind::Memory(_) => {
             if write && memfd::write_sealed(fd) {
                 return Some(-EPERM);
             }
@@ -1152,25 +1360,39 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         }
         Kind::Dir(_) if !write => Some(-EISDIR),
         Kind::Binder(_) => Some(-(EINVAL as i64)),
-        Kind::Content => None,
-        Kind::Knob(k) if write => Some(super::knob::write(fd, &k, &one(buf, len))),
-        // SAFETY: guest buffer.
-        Kind::Knob(_) => Some(errno::check(
-            unsafe { libc::pread(fd, buf as *mut _, len, pos) } as i64,
+        Kind::Snapshot(_) if write => Some(super::control::snapshot_write(fd, &one(buf, len))),
+        Kind::Snapshot(_) => Some(super::control::snapshot_read(
+            fd,
+            &one(buf, len),
+            Some(pos as u64),
+        )),
+        Kind::Control(p) => Some(super::control::io(
+            fd,
+            &p,
+            &one(buf, len),
+            Some(pos as u64),
+            write,
         )),
         Kind::Random if write => Some(super::random::write(&one(buf, len))),
         Kind::Random => None,
         Kind::Ashmem if write => Some(-(EINVAL as i64)),
-        Kind::Ashmem => None,
+        Kind::Ashmem => Some(super::ashmem::read(fd, &one(buf, len), Some(pos))),
         // devkmsg's reads and writes take no position.
         Kind::Kmsg(open) if write => Some(super::kmsg::write(&open, &one(buf, len))),
         Kind::Kmsg(open) => Some(super::kmsg::read(fd, &open, &one(buf, len))),
+        Kind::Cgroup(_) if !super::control::allowed(fd, write) => Some(-(EBADF as i64)),
         Kind::Cgroup(open) if write => Some(super::cgroup::write(
+            fd,
             &open,
             &one(buf, len),
             Some(pos as u64),
         )),
-        Kind::Cgroup(open) => Some(super::cgroup::read(&open, &one(buf, len), Some(pos as u64))),
+        Kind::Cgroup(open) => Some(super::cgroup::read(
+            fd,
+            &open,
+            &one(buf, len),
+            Some(pos as u64),
+        )),
         _ => Some(-ESPIPE),
     }
 }
@@ -1184,7 +1406,10 @@ fn one(buf: u64, len: usize) -> [libc::iovec; 1] {
 
 pub fn read(a: [u64; 6]) -> i64 {
     let (fd, buf, len) = (a[0] as i32, a[1], a[2] as usize);
-    if let Some(r) = special_read(fd, &one(buf, len)) {
+    if let Some(r) = super::private_offset::read_cached(fd, buf, len) {
+        return r;
+    }
+    if let Some(r) = special_read(fd, &one(buf, len), true) {
         return r;
     }
     // SAFETY: guest buffer.
@@ -1226,37 +1451,15 @@ pub fn pwrite64(a: [u64; 6]) -> i64 {
     errno::check(unsafe { libc::pwrite(a[0] as i32, a[1] as *const _, len, a[3] as i64) } as i64)
 }
 
-fn iovs(ptr: u64, n: u64) -> Result<Vec<libc::iovec>, i64> {
-    if n > 1024 {
-        return Err(-(EINVAL as i64));
-    }
-    if n == 0 {
-        return Ok(Vec::new());
-    }
-    // SAFETY: guest iovec array; struct iovec is { void *base; size_t len; }
-    // on both kernels.
-    let bytes =
-        super::user_memory::read_exact(ptr, n as usize * 16).map_err(|error| -(error as i64))?;
-    Ok(bytes
-        .chunks_exact(16)
-        .map(|bytes| libc::iovec {
-            iov_base: u64::from_le_bytes(bytes[..8].try_into().unwrap()) as *mut _,
-            iov_len: u64::from_le_bytes(bytes[8..].try_into().unwrap()) as usize,
-        })
-        .collect())
-}
-/// `positioned`: the transfer is at a given offset, not the file's.
-fn prepare_iov(
-    pin: &fdtab::Pinned,
-    iov: &[libc::iovec],
-    write: bool,
-    positioned: bool,
-) -> Result<(), errno::Errno> {
+fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno> {
     if matches!(pin.kind(), Some(Kind::Path(_))) {
         return Err(EBADF);
     }
     if !write && matches!(pin.kind(), Some(Kind::Dir(_))) {
         return Err(EISDIR as errno::Errno);
+    }
+    if matches!(pin.kind(), Some(Kind::Event(_))) {
+        return Ok(());
     }
     if let Some(Kind::ProcMem(open)) = pin.kind() {
         let mode = open.mode;
@@ -1283,6 +1486,17 @@ fn prepare_iov(
             return Err(EBADF);
         }
     }
+    Ok(())
+}
+
+/// `positioned`: the transfer is at a given offset, not the file's.
+fn prepare_iov(
+    pin: &fdtab::Pinned,
+    iov: &[libc::iovec],
+    write: bool,
+    positioned: bool,
+) -> Result<(), errno::Errno> {
+    check_io_access(pin, write)?;
     let length = iov
         .iter()
         .try_fold(0usize, |sum, vector| sum.checked_add(vector.iov_len))
@@ -1309,12 +1523,12 @@ fn prepare_iov(
 }
 
 pub fn readv(a: [u64; 6]) -> i64 {
-    let v = match iovs(a[1], a[2]) {
+    let v = match super::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let v = v.as_slice();
-    if let Some(r) = special_read(a[0] as i32, v) {
+    if let Some(r) = special_read(a[0] as i32, v, false) {
         return r;
     }
     // SAFETY: guest iovec array.
@@ -1322,7 +1536,7 @@ pub fn readv(a: [u64; 6]) -> i64 {
 }
 
 pub fn writev(a: [u64; 6]) -> i64 {
-    let v = match iovs(a[1], a[2]) {
+    let v = match super::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -1403,7 +1617,7 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
         Ok(pin) => pin,
         Err(error) => return -(error as i64),
     };
-    let vectors = match iovs(a[1], a[2]) {
+    let vectors = match super::user_memory::iovs(a[1], a[2]) {
         Ok(vectors) => vectors,
         Err(error) => return error,
     };
@@ -1413,6 +1627,13 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
     }
     if let Err(error) = rw_flags(flags) {
         return -(error as i64);
+    }
+    if vectors.is_empty()
+        && (pos == -1
+            || pin.regular_access().is_some()
+            || matches!(pin.kind(), Some(Kind::Regular(_))))
+    {
+        return 0;
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
@@ -1424,7 +1645,7 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
     // atomically, as the host's append writes do.
     if write && pos != -1 && flags & RWF_NOAPPEND == 0 && appends(actual) {
         if let Some(Kind::Regular(description)) = pin.kind() {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return -(error as i64);
             }
             let vectors = match charge_iov(actual, vectors) {
@@ -1498,7 +1719,7 @@ fn synced(fd: i32, result: i64, flags: u32) -> i64 {
 fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool) -> i64 {
     if let Some(Kind::Regular(description)) = pin.kind() {
         if write {
-            if let Err(error) = description.check_write() {
+            if let Err(error) = description.check_writer() {
                 return -(error as i64);
             }
         }
@@ -1519,7 +1740,7 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
-    let plain = matches!(pin.kind(), None | Some(Kind::Content) | Some(Kind::Random))
+    let plain = matches!(pin.kind(), None | Some(Kind::Random))
         && super::fuse_client::get(actual).is_none()
         && !super::fuse_device::is_device(actual);
     let vectors = if write && plain {
@@ -1576,11 +1797,28 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
 }
 
 pub fn lseek(a: [u64; 6]) -> i64 {
+    if let Some(result) = super::private_offset::seek_held(a[0] as i32, a[1] as i64, a[2] as i32) {
+        return result;
+    }
     let pin = match fdtab::pin_guest_io(a[0] as i32) {
         Ok(pin) => pin,
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
+    if matches!(pin.kind(), Some(Kind::Ashmem)) {
+        return super::ashmem::seek(pin.descriptor().as_raw_fd(), a[1] as i64, a[2] as i32);
+    }
+    if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
+        return super::control::seek(pin.descriptor().as_raw_fd(), None, a[1] as i64, a[2] as i32);
+    }
+    if let Some(Kind::Control(path)) = pin.kind() {
+        return super::control::seek(
+            pin.descriptor().as_raw_fd(),
+            Some(path),
+            a[1] as i64,
+            a[2] as i32,
+        );
+    }
     if let Some(Kind::Regular(description)) = pin.kind() {
         let whence = match a[2] as i32 {
             3 => 4,
@@ -1604,14 +1842,22 @@ pub fn lseek(a: [u64; 6]) -> i64 {
         return errno::check(unsafe { libc::lseek(fd, a[1] as i64, whence) });
     }
     // A bpf object has no llseek.
-    if let Some(Kind::Bpf) = pin.kind() {
+    if let Some(Kind::Bpf(_)) = pin.kind() {
         return -ESPIPE;
+    }
+    if let Some(Kind::Memory(o)) = pin.kind() {
+        return o.seek(a[1] as i64, a[2] as i32);
     }
     if let Some(Kind::ProcMem(_)) = pin.kind() {
         return super::proc_mem::seek(pin.descriptor().as_raw_fd(), a[1] as i64, a[2] as i32);
     }
     if let Some(Kind::Cgroup(open)) = pin.kind() {
-        return super::cgroup::lseek(&open, a[1] as i64, a[2] as i32);
+        return super::cgroup::lseek(
+            pin.descriptor().as_raw_fd(),
+            &open,
+            a[1] as i64,
+            a[2] as i32,
+        );
     }
     if let Some(Kind::Kmsg(open)) = pin.kind() {
         return super::kmsg::lseek(
@@ -1637,6 +1883,9 @@ fn lseek_kernel(a: [u64; 6]) -> i64 {
     }
     if super::proxy_file::is_proxy(a[0] as i32) {
         return super::proxy_file::seek(a[0] as i32, a[1] as i64, a[2] as u32);
+    }
+    if let Some(result) = super::dma_heap::seek(a[0] as i32, a[1] as i64, a[2] as i32) {
+        return result;
     }
     // SEEK_SET/CUR/END agree; Linux SEEK_DATA/HOLE are 3/4, Darwin 4/3.
     let whence = match a[2] {
@@ -1732,9 +1981,37 @@ fn attrs_host(r: &vfs::Resolved) -> attrs::Host<'_> {
 fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     let pin = fdtab::pin_guest_io(fd).map_err(|error| -(error as i64))?;
     use std::os::fd::AsRawFd;
-    stat_fd_kernel(pin.descriptor().as_raw_fd())
+    let fd = pin.descriptor().as_raw_fd();
+    if matches!(pin.kind(), Some(Kind::Bpf(_))) {
+        let obj = super::bpf::backing(fd).ok_or(-(EBADF as i64))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_ino = obj.id() as u64;
+        st.st_mode = 0o600;
+        st.st_nlink = 1;
+        return Ok(st);
+    }
+    // A borrowed plain regular file has no typed or FUSE owner. Its
+    // backing inode can still carry an ashmem or DMA heap marker.
+    if pin.regular_access().is_some() {
+        return stat_host_fd(fd);
+    }
+    stat_fd_kernel(fd)
 }
 pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
+    if let Some(o) = memfd::native::get(fd) {
+        return Ok(o.stat());
+    }
+    if matches!(fdtab::get(fd), Some(Kind::Snapshot(_))) {
+        return super::control::snapshot_stat(fd).map_err(|e| -(e as i64));
+    }
+    if let Some(reference) = fdtab::path_reference(fd).filter(|r| r.is_control()) {
+        return reference
+            .stat(fd)
+            .map_err(|e| -(super::control::error(e) as i64));
+    }
+    if let Some(host) = super::control::path(fd).map_err(|e| -(e as i64))? {
+        return super::control::stat(&host).map_err(|e| -(e as i64));
+    }
     if let Some(reference) = fdtab::character_reference(fd) {
         let failure = |error: std::io::Error| {
             -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
@@ -1782,10 +2059,18 @@ pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     {
         return s.map_err(|e| -(e as i64));
     }
+    stat_host_fd(fd)
+}
+
+fn stat_host_fd(fd: i32) -> Result<libc::stat, i64> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: stat buffer on our stack.
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
         return Err(-(errno::last() as i64));
+    }
+    super::ashmem::describe(fd, &mut st)?;
+    if super::dma_heap::describe(fd, &mut st) && super::dma_heap::is_buffer(&st) {
+        return Ok(st);
     }
     if super::ashmem::as_device(&mut st) || super::dma_heap::as_device(&mut st) {
         return Ok(st);
@@ -1793,13 +2078,15 @@ pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
     if super::evdev::fstat(fd, &mut st).is_some() {
         return Ok(st);
     }
-    if let Some(result) = super::net::socket_inode_stat(fd) {
-        return result.map_err(|error| -(error as i64));
-    }
-    if let Some((inode, uid)) = super::net::proc_socket_identity(fd) {
-        st.st_ino = inode;
-        st.st_uid = uid;
-        return Ok(st);
+    if st.st_mode & libc::S_IFMT == libc::S_IFSOCK {
+        if let Some(result) = super::net::socket_inode_stat(fd) {
+            return result.map_err(|error| -(error as i64));
+        }
+        if let Some((inode, uid)) = super::net::proc_socket_identity(fd) {
+            st.st_ino = inode;
+            st.st_uid = uid;
+            return Ok(st);
+        }
     }
     match st.st_mode & libc::S_IFMT {
         libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK => {
@@ -1858,14 +2145,21 @@ fn stat_at_as(
         );
         return Ok(st);
     }
-    let r = resolve_as(dirfd, path, follow, id, attrs::FS).map_err(|e| -(e as i64))?;
-    stat_resolved(&r, follow)
+    let (r, known) = vfs::resolve_for_stat(dirfd, path, follow, |dir, stat| {
+        attrs::search(dir, id, attrs::FS, stat)
+    })
+    .map_err(|e| -(e as i64))?;
+    stat_resolved_known(&r, follow, known)
 }
 
 /// stat of the directory a resolved path is in, with the guest's
 /// ownership view: by its host path, as a locked directory's guest path
 /// has no-key names, which only a walk maps.
 pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errno::Errno> {
+    resolved_parent(r).map(|(_, stat)| stat)
+}
+
+fn resolved_parent(r: &vfs::Resolved) -> Result<(Option<CString>, libc::stat), errno::Errno> {
     let parent = |path: &[u8]| -> Result<Vec<u8>, errno::Errno> {
         match path.iter().rposition(|&byte| byte == b'/') {
             Some(0) => Ok(b"/".to_vec()),
@@ -1875,7 +2169,7 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
     };
     let guest = String::from_utf8(parent(r.guest.as_bytes())?).map_err(|_| errno::EINVAL)?;
     if vfs::fuse_route(&guest).is_some() || procfs::stat(&guest, true).is_some() {
-        return attrs::path_stat(&guest);
+        return attrs::path_stat(&guest).map(|stat| (None, stat));
     }
     let host = CString::new(parent(r.host.as_bytes())?).map_err(|_| errno::EINVAL)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1884,12 +2178,20 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
         return Err(errno::last());
     }
     attrs::apply(attrs::Host::Path(&host), || guest.clone(), &mut st);
-    Ok(st)
+    Ok((Some(host), st))
 }
 
 /// stat of a resolved path (`follow` as it was resolved), with the
 /// guest's ownership view.
 pub(super) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::stat, i64> {
+    stat_resolved_known(r, follow, None)
+}
+
+fn stat_resolved_known(
+    r: &vfs::Resolved,
+    follow: bool,
+    known: Option<libc::stat>,
+) -> Result<libc::stat, i64> {
     if r.guest == "/dev/fuse" {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         st.st_mode = libc::S_IFCHR | 0o666;
@@ -1907,11 +2209,13 @@ pub(super) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::sta
     if let Some(s) = super::ashmem::stat(&r.guest).or_else(|| super::dma_heap::stat(&r.guest)) {
         return Ok(s);
     }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: host path and local stat buffer.
-    if unsafe { libc::lstat(r.host.as_ptr(), &mut st) } < 0 {
-        return Err(-(errno::last() as i64));
+    if let Some(host) = super::control::resolved(r) {
+        return super::control::stat(host).map_err(|e| -(e as i64));
     }
+    let mut st = match known.or_else(|| r.image_stat()) {
+        Some(stat) => stat,
+        None => attrs::host_stat(attrs_host(r)).map_err(|error| -(error as i64))?,
+    };
     attrs::apply(attrs_host(r), || r.guest.clone(), &mut st);
     super::evdev::stat(r, &mut st);
     Ok(st)
@@ -2149,6 +2453,40 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
     if let Some(file) = super::fuse_client::get(a[0] as i32) {
         return put_fuse_statfs(&file.route, a[1]);
     }
+    if let Some(Kind::Snapshot(name)) = pin.kind() {
+        let stat = LinuxStatfs {
+            f_type: super::selinuxfs::statfs_magic(name).unwrap_or(if name.starts_with("/sys/") {
+                0x62656572
+            } else {
+                0x9fa0
+            }) as _,
+            f_bsize: 4096,
+            f_namelen: 255,
+            f_frsize: 4096,
+            ..Default::default()
+        };
+        return put_user_struct(&stat, a[1]);
+    }
+    if super::control::shared(pin.kind()) {
+        let Some(host) = user_try!(super::control::path(a[0] as i32)) else {
+            return -(errno::ENOENT as i64);
+        };
+        let Some(parent) = host.parent() else {
+            return -(errno::ENOENT as i64);
+        };
+        let Ok(dir) = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()) else {
+            return -(EINVAL as i64);
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(dir.as_ptr(), &mut st) } < 0 {
+            return -(errno::last() as i64);
+        }
+        space::adjust(&mut st);
+        let magic = vfs::guest_path_of_host(&host)
+            .and_then(|p| vfs::fstype(&p))
+            .and_then(|t| kernel_fs_magic(&t));
+        return put_statfs_as(&st, magic.unwrap_or(EXT4_SUPER_MAGIC), a[1]);
+    }
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: local buffer.
     if unsafe { libc::fstatfs(a[0] as i32, &mut s) } < 0 {
@@ -2267,7 +2605,9 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
     } else {
         attrs::REAL
     };
-    let r = match resolve_as(dirfd as i32, p, follow, &id, kind) {
+    let (r, known) = match vfs::resolve_for_stat(dirfd as i32, p, follow, |dir, stat| {
+        attrs::search(dir, &id, kind, stat)
+    }) {
         Ok(r) => r,
         Err(e) => return -(e as i64),
     };
@@ -2289,6 +2629,13 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
             Err(e) => -(e as i64),
         };
     }
+    if let Some(host) = super::control::resolved(&r) {
+        return match super::control::stat(host) {
+            Ok(st) if attrs::permits(&st, mode as u32, &id, kind) => 0,
+            Ok(_) => -(EACCES as i64),
+            Err(e) => -(e as i64),
+        };
+    }
     if mode & W_OK != 0 && r.read_only() {
         return -EROFS;
     }
@@ -2306,18 +2653,23 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
     // The file exists, and the guest identity passes the recorded owner
     // and mode. A host access(2) would only add the host user's view, and
     // costs a security check a stat does not (#446).
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: host path, local buffer.
-    let got = unsafe {
-        if follow {
-            libc::stat(r.host.as_ptr(), &mut st)
-        } else {
-            libc::lstat(r.host.as_ptr(), &mut st)
+    let mut st = if let Some(stat) = known.or_else(|| r.image_stat()) {
+        stat
+    } else {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: host path, local buffer.
+        let got = unsafe {
+            if follow {
+                libc::stat(r.host.as_ptr(), &mut st)
+            } else {
+                libc::lstat(r.host.as_ptr(), &mut st)
+            }
+        };
+        if got < 0 {
+            return -(errno::last() as i64);
         }
+        st
     };
-    if got < 0 {
-        return -(errno::last() as i64);
-    }
     if mode & (R_OK | W_OK | 1) != 0 {
         attrs::apply(attrs_host(&r), || r.guest.clone(), &mut st);
         if !attrs::permits(&st, mode as u32, &id, kind) {
@@ -2430,10 +2782,19 @@ pub fn dup(a: [u64; 6]) -> i64 {
 pub fn dup3(a: [u64; 6]) -> i64 {
     super::close_effects::run(|| dup3_inner(a))
 }
+pub(super) fn check_dup3(old: i32, new: i32, flags: u64) -> Result<(), errno::Errno> {
+    if old == new || flags & !O_CLOEXEC != 0 {
+        return Err(errno::EINVAL);
+    }
+    if new < 0 || new as u64 >= super::cred::fd_limit() {
+        return Err(errno::EBADF);
+    }
+    Ok(())
+}
 fn dup3_inner(a: [u64; 6]) -> i64 {
     let (old, new, flags) = (a[0] as i32, a[1] as i32, a[2]);
-    if old == new || flags & !O_CLOEXEC != 0 {
-        return -(EINVAL as i64);
+    if let Err(e) = check_dup3(old, new, flags) {
+        return -(e as i64);
     }
     let guard = match fdtab::close_admission(new) {
         Ok(guard) => guard,
@@ -2464,7 +2825,7 @@ fn dup3_inner(a: [u64; 6]) -> i64 {
     if result < 0 {
         let error = errno::last();
         let restored = if was_visible {
-            fdtab::publish_guest(new)
+            fdtab::publish_existing(new)
         } else {
             Ok(())
         };
@@ -2479,7 +2840,7 @@ fn dup3_inner(a: [u64; 6]) -> i64 {
     {
         -(errno::last() as i64)
     } else {
-        fdtab::publish_guest(new)
+        fdtab::publish_existing(new)
             .map(|_| new as i64)
             .unwrap_or_else(|error| -(error as i64))
     };
@@ -2506,6 +2867,7 @@ pub fn pipe2(a: [u64; 6]) -> i64 {
         return -(error as i64);
     }
     let mut fds = [0i32; 2];
+    let txn = user_try!(super::shared_files::begin(false));
     // SAFETY: pipe into a local array.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
         return -(errno::last() as i64);
@@ -2513,32 +2875,7 @@ pub fn pipe2(a: [u64; 6]) -> i64 {
     for fd in fds {
         fdtab::set_flags(fd, flags & O_NONBLOCK != 0, flags & O_CLOEXEC != 0);
     }
-    let mut bytes = [0; 8];
-    bytes[..4].copy_from_slice(&fds[0].to_le_bytes());
-    bytes[4..].copy_from_slice(&fds[1].to_le_bytes());
-    if let Err(error) = super::user_memory::write_exact(out, &bytes) {
-        for fd in fds {
-            unsafe {
-                libc::close(fd);
-            }
-        }
-        return -(error as i64);
-    }
-    let _guard = fdtab::lifecycle();
-    for fd in fds {
-        if let Err(error) = fdtab::publish_guest(fd) {
-            for fd in fds {
-                if fdtab::visible(fd) {
-                    let _ = fdtab::withdraw_guest(fd);
-                }
-                unsafe {
-                    libc::close(fd);
-                }
-            }
-            return -(error as i64);
-        }
-    }
-    0
+    super::shared_files::pair(txn, fds, out)
 }
 
 // Linux fcntl commands.
@@ -2657,6 +2994,9 @@ fn dup_from(fd: i32, min: i32, cloexec: bool) -> i64 {
     if let Err(error) = fdtab::require_guest_visible(fd) {
         return -(error as i64);
     }
+    if min < 0 || min as u64 >= super::cred::fd_limit() {
+        return -(EINVAL as i64);
+    }
     let cmd = if cloexec {
         libc::F_DUPFD_CLOEXEC
     } else {
@@ -2717,6 +3057,19 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             return -(EBADF as i64);
         }
     }
+    if (super::control::shared(pin.kind()) || matches!(pin.kind(), Some(Kind::ProcMem(_))))
+        && matches!(cmd, F_GETFL | F_SETFL)
+    {
+        return super::control::flags(fd, (cmd == F_SETFL).then(|| open_flags_to_host(arg)))
+            .map(|flags| {
+                if cmd == F_GETFL {
+                    open_flags_from_host(flags) as i64
+                } else {
+                    0
+                }
+            })
+            .unwrap_or_else(|e| -(e as i64));
+    }
     if super::fuse_client::get(fd).is_some() && matches!(cmd, F_GETFL | F_SETFL) {
         return super::fuse::description_flags(fd, (cmd == F_SETFL).then_some(arg as u32))
             .map(|flags| if cmd == F_GETFL { flags as i64 } else { 0 })
@@ -2768,13 +3121,22 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             F_DUPFD => dup_from(fd, arg as i32, false),
             F_DUPFD_CLOEXEC => dup_from(fd, arg as i32, true),
             F_GETFL => {
+                if let Some(Kind::Bpf(open)) = fdtab::get(fd) {
+                    return open.access as i64;
+                }
                 let r = libc::fcntl(fd, libc::F_GETFL);
                 if r < 0 {
                     -(errno::last() as i64)
                 } else {
                     let mut flags = open_flags_from_host(r);
+                    if matches!(fdtab::get(fd), Some(Kind::Event(_))) {
+                        flags = (flags & !O_ACCMODE) | 2;
+                    }
                     if let Some(Kind::Regular(description)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | (description.flags & O_ACCMODE);
+                    }
+                    if let Some(o) = memfd::native::get(fd) {
+                        flags = (flags & !O_ACCMODE) | o.access() as u64 | 0x8000;
                     }
                     if let Some(Kind::ProcMem(open)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | open.mode as u64;
@@ -2854,10 +3216,21 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
             )
         } as i64);
     }
-    let pin = match fdtab::pin_guest(a[0] as i32) {
-        Ok(pin) => pin,
-        Err(error) => return -(error as i64),
-    };
+    let fd = a[0] as i32;
+    if a[1] as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ {
+        return match fdtab::pin_binder_ioctl(fd) {
+            Ok(pin) => ioctl_pinned(a, pin),
+            Err(error) => -(error as i64),
+        };
+    }
+    match fdtab::pin_guest(fd) {
+        Ok(pin) => ioctl_pinned(a, pin),
+        Err(error) => -(error as i64),
+    }
+}
+
+fn ioctl_pinned(a: [u64; 6], owner: impl std::borrow::Borrow<fdtab::Pinned>) -> i64 {
+    let pin = owner.borrow();
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
     if is_path_fd(fd) {
@@ -2892,7 +3265,7 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
                 .unwrap_or_else(|error| -(error as i64));
         }
     }
-    if let Some(result) = super::fsverity_ioctl::ioctl(&pin, req, arg) {
+    if let Some(result) = super::fsverity_ioctl::ioctl(pin, req, arg) {
         return result;
     }
     if super::fuse_device::is_device(fd) {
@@ -2923,6 +3296,13 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
         return r;
     }
     if let Some(r) = super::binder::ioctl(fd, req, arg) {
+        if req as u32 == aim_binder_driver::uapi::BINDER_WRITE_READ
+            && super::fork::native::enabled()
+            && let Some(th) = super::thread::current()
+        {
+            drop(owner);
+            th.fork_wait.finish_wait(th);
+        }
         return r;
     }
     if let Some(r) = super::ashmem::ioctl(fd, req, arg) {
@@ -3041,6 +3421,11 @@ pub fn close_range(a: [u64; 6]) -> i64 {
     if flags & 2 != 0 && !super::thread::alone() {
         return -95;
     }
+    if flags & 2 != 0
+        && let Err(error) = super::shared_files::unshare()
+    {
+        return -(error as i64);
+    }
     for fd in super::fd_visibility::visible() {
         let u = fd as u32;
         if u < lo || u > hi {
@@ -3065,1092 +3450,13 @@ pub fn close_range(a: [u64; 6]) -> i64 {
 mod fd_flags_tests;
 
 #[cfg(test)]
-mod dac_tests {
-    use super::super::cred::Identity;
-    use super::*;
-    use std::{fs, os::unix::ffi::OsStrExt};
-
-    #[test]
-    fn regular_io_preserves_access_offsets_and_reused_descriptor_types() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::dac_tests::regular_io_preserves_access_offsets_and_reused_descriptor_types",
-        ) {
-            return;
-        }
-        use std::os::fd::IntoRawFd;
-        let (_guard, root) = vfs::test_view();
-        let path = root.join("regular-io");
-        fs::write(&path, b"abcdef").unwrap();
-        let publish = |file: fs::File| {
-            let fd = file.into_raw_fd();
-            fdtab::publish_guest(fd).unwrap();
-            fd as u64
-        };
-        let reader = publish(fs::File::open(&path).unwrap());
-        let writer = publish(fs::File::options().write(true).open(&path).unwrap());
-        let mut byte = [0u8];
-        let read_byte = |fd, byte: &mut [u8; 1]| read([fd, byte.as_mut_ptr() as u64, 1, 0, 0, 0]);
-        assert_eq!(read_byte(reader, &mut byte), 1);
-        assert_eq!(byte, *b"a");
-        assert_eq!(
-            write([reader, b"x".as_ptr() as u64, 1, 0, 0, 0]),
-            -(EBADF as i64)
-        );
-        assert_eq!(read_byte(writer, &mut byte), -(EBADF as i64));
-        let alias = dup([reader, 0, 0, 0, 0, 0]);
-        assert!(alias >= 0);
-        assert_eq!(read_byte(alias as u64, &mut byte), 1);
-        assert_eq!(byte, *b"b");
-        assert_eq!(lseek([reader, 0, 1, 0, 0, 0]), 2);
-        assert_eq!(lseek([reader, u64::MAX, 0, 0, 0, 0]), -(EINVAL as i64));
-        assert_eq!(lseek([reader, 0, 1, 0, 0, 0]), 2);
-        assert_eq!(lseek([reader, 0, 99, 0, 0, 0]), -(EINVAL as i64));
-        assert_eq!(lseek([reader, 0, 3, 0, 0, 0]), 0);
-        assert_eq!(lseek([reader, 0, 4, 0, 0, 0]), 6);
-        assert_eq!(lseek([reader, 10, 0, 0, 0, 0]), 10);
-        assert_eq!(read_byte(reader, &mut byte), 0);
-        assert_eq!(read([reader, 1, 1, 0, 0, 0]), -(errno::EFAULT as i64));
-        assert_eq!(dup3([writer, reader, 0, 0, 0, 0]), reader as i64);
-        assert_eq!(read_byte(reader, &mut byte), -(EBADF as i64));
-        assert_eq!(fcntl([reader, 4, O_APPEND, 0, 0, 0]), 0);
-        assert_eq!(write([reader, b"g".as_ptr() as u64, 1, 0, 0, 0]), 1);
-        assert_eq!(fs::read(&path).unwrap(), b"abcdefg");
-        let mut pipe = [0i32; 2];
-        assert_eq!(pipe2([pipe.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(dup3([pipe[0] as u64, reader, 0, 0, 0, 0]), reader as i64);
-        assert_eq!(lseek([reader, 0, 1, 0, 0, 0]), -ESPIPE);
-        assert_eq!(write([pipe[1] as u64, b"p".as_ptr() as u64, 1, 0, 0, 0]), 1);
-        assert_eq!(read_byte(reader, &mut byte), 1);
-        assert_eq!(byte, *b"p");
-        closed(reader as i64);
-        let reused = publish(fs::File::open(&path).unwrap());
-        assert_eq!(reused, reader);
-        assert_eq!(read_byte(reused, &mut byte), 1);
-        assert_eq!(byte, *b"a");
-        assert_eq!(
-            write([reused, b"x".as_ptr() as u64, 1, 0, 0, 0]),
-            -(EBADF as i64)
-        );
-        for fd in [
-            reused as i64,
-            writer as i64,
-            alias,
-            pipe[0] as i64,
-            pipe[1] as i64,
-        ] {
-            closed(fd);
-        }
-    }
-
-    #[test]
-    fn write_setid() {
-        if fdtab::isolated_kernel_test("sys::fs::dac_tests::write_setid") {
-            return;
-        }
-        let (_view, root) = vfs::test_view();
-        let path = root.join("data/write-setid");
-        fs::write(&path, b"x").unwrap();
-        let fd = open("/data/write-setid", 2, 0, &Identity::default()) as u64;
-        assert!((fd as i64) >= 0);
-        let alias = dup([fd, 0, 0, 0, 0, 0]) as u64;
-        let io = [alias, b"x".as_ptr() as u64, 1, 0, 0, 0];
-        assert_eq!(write(io), 1); // Prime the no-set-ID cache before chmod.
-        assert_eq!(super::super::fsops::fchmod([fd, 0o6777, 0, 0, 0, 0]), 0);
-        assert_eq!(write(io), 1);
-        assert_eq!(stat_fd(fd as i32).unwrap().st_mode & 0o7777, 0o6777);
-        let header = [0x20080522u32, 0];
-        let mut caps = [[0u32; 3]; 2];
-        let cap_args = [header.as_ptr() as u64, caps.as_mut_ptr() as u64, 0, 0, 0, 0];
-        assert_eq!(super::super::cred::capget(cap_args), 0);
-        caps[0][0] &= !(1 << 4);
-        assert_eq!(super::super::cred::capset(cap_args), 0);
-        let vectors = [libc::iovec {
-            iov_base: b"x".as_ptr() as *mut _,
-            iov_len: 1,
-        }; 2];
-        let vectored = [alias, vectors.as_ptr() as u64, 2, 0, 0, 0];
-        for mode in [0o6777, 0o6767, 0o2777, 0o2767] {
-            for (call, args) in [
-                (write as fn([u64; 6]) -> i64, io),
-                (pwrite64, io),
-                (writev, vectored),
-                (|a| preadv(true, false, a), vectored),
-                (|a| preadv(true, true, a), vectored),
-            ] {
-                assert_eq!(super::super::fsops::fchmod([fd, mode, 0, 0, 0, 0]), 0);
-                assert_eq!(write([alias, 0, 0, 0, 0, 0]), 0);
-                assert_eq!(
-                    pwrite64([alias, io[1], 1, u64::MAX, 0, 0]),
-                    -(EINVAL as i64)
-                );
-                assert_eq!(stat_fd(fd as i32).unwrap().st_mode as u64 & 0o7777, mode);
-                assert!(call(args) > 0);
-                let expected = mode & !(0o4000 | if mode & 0o010 != 0 { 0o2000 } else { 0 });
-                assert_eq!(
-                    stat_fd(fd as i32).unwrap().st_mode as u64 & 0o7777,
-                    expected
-                );
-            }
-        }
-        closed(alias as i64);
-        closed(fd as i64);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn fallocate_setid() {
-        if fdtab::isolated_kernel_test("sys::fs::dac_tests::fallocate_setid") {
-            return;
-        }
-        use super::super::fsops::{fallocate, fchmod, ftruncate};
-        let (_view, root) = vfs::test_view();
-        let path = root.join("data/fallocate-setid");
-        fs::write(&path, vec![b'x'; 65536]).unwrap();
-        let fd = open("/data/fallocate-setid", 2, 0, &Identity::default()) as u64;
-        let ro = open("/data/fallocate-setid", 0, 0, &Identity::default()) as u64;
-        assert!((fd as i64) >= 0);
-        assert!((ro as i64) >= 0);
-        let alias = dup([fd, 0, 0, 0, 0, 0]) as u64;
-        assert!((alias as i64) >= 0);
-        assert_eq!(fallocate([alias, 1, 0, 16384, 0, 0]), 0); // Prime mode cache.
-        let header = [0x20080522u32, 0];
-        let mut caps = [[0u32; 3]; 2];
-        let cap_args = [header.as_ptr() as u64, caps.as_mut_ptr() as u64, 0, 0, 0, 0];
-        assert_eq!(super::super::cred::capget(cap_args), 0);
-        for privileged in [true, false] {
-            if !privileged {
-                caps[0][0] &= !(1 << 4);
-                assert_eq!(super::super::cred::capset(cap_args), 0);
-            }
-            for mode in [0o6777, 0o6767, 0o2777, 0o2767] {
-                let clear = if privileged {
-                    0
-                } else {
-                    0o4000 | if mode & 0o010 != 0 { 0o2000 } else { 0 }
-                };
-                let expected = mode & !clear;
-                for (flags, off) in [(0, 0), (0, 65536), (1, 0), (1, 65536), (3, 0)] {
-                    assert_eq!(ftruncate([fd, 65536, 0, 0, 0, 0]), 0);
-                    assert_eq!(fchmod([fd, mode, 0, 0, 0, 0]), 0);
-                    assert_eq!(fallocate([ro, flags, off, 16384, 0, 0]), -(EBADF as i64));
-                    for (flags, off, len, error) in [
-                        (0, 0, 0, EINVAL),
-                        (0, u64::MAX, 1, EINVAL),
-                        (0, i64::MAX as u64, 1, libc::EFBIG),
-                        (8, 0, 16384, errno::EOPNOTSUPP),
-                        (16, 0, 16384, errno::EOPNOTSUPP),
-                        (32, 0, 16384, errno::EOPNOTSUPP),
-                    ] {
-                        assert_eq!(fallocate([alias, flags, off, len, 0, 0]), -(error as i64));
-                    }
-                    // ext4 skips file_modified when the punched range starts at EOF.
-                    assert_eq!(fallocate([alias, 3, 65536, 16384, 0, 0]), 0);
-                    assert_eq!(stat_fd(fd as i32).unwrap().st_mode as u64 & 0o7777, mode);
-                    assert_eq!(fallocate([alias, flags, off, 16384, 0, 0]), 0);
-                    assert_eq!(
-                        stat_fd(fd as i32).unwrap().st_mode as u64 & 0o7777,
-                        expected
-                    );
-                }
-                assert_eq!(fchmod([fd, mode, 0, 0, 0, 0]), 0);
-                assert_eq!(
-                    fallocate([alias, 1, 0, 1 << 40, 0, 0]),
-                    -(errno::ENOSPC as i64)
-                );
-                assert_eq!(
-                    stat_fd(fd as i32).unwrap().st_mode as u64 & 0o7777,
-                    expected
-                );
-            }
-        }
-        closed(ro as i64);
-        closed(alias as i64);
-        closed(fd as i64);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn regular_io_borrow_survives_concurrent_replacement() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::dac_tests::regular_io_borrow_survives_concurrent_replacement",
-        ) {
-            return;
-        }
-        use std::{
-            os::fd::{AsRawFd, IntoRawFd},
-            sync::mpsc,
-            time::Duration,
-        };
-        let (_guard, root) = vfs::test_view();
-        let path = root.join("regular-io-borrow");
-        fs::write(&path, b"a").unwrap();
-        let fd = fs::File::open(&path).unwrap().into_raw_fd();
-        fdtab::publish_guest(fd).unwrap();
-        // Prime the retained type before racing replacement with a pipe.
-        drop(fdtab::pin_guest_io(fd).unwrap());
-        let held = fdtab::pin_guest_io(fd).unwrap();
-        let mut pipe = [0i32; 2];
-        assert_eq!(pipe2([pipe.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0);
-        let (ready, started) = mpsc::channel();
-        let (done, result) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            ready.send(()).unwrap();
-            done.send(dup3([pipe[0] as u64, fd as u64, 0, 0, 0, 0]))
-                .unwrap();
-        });
-        started.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(
-            result.recv_timeout(Duration::from_millis(50)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        let mut byte = [0u8];
-        assert_eq!(
-            unsafe { libc::read(held.descriptor().as_raw_fd(), byte.as_mut_ptr().cast(), 1) },
-            1
-        );
-        assert_eq!(byte, *b"a");
-        drop(held);
-        assert_eq!(
-            result.recv_timeout(Duration::from_secs(5)).unwrap(),
-            fd as i64
-        );
-        worker.join().unwrap();
-        // Blocking descriptions must be duplicated rather than borrowed.
-        let held = fdtab::pin_guest_io(fd).unwrap();
-        assert_ne!(held.descriptor().as_raw_fd(), fd);
-        assert!(held.regular_access().is_none());
-        drop(held);
-        for fd in [fd, pipe[0], pipe[1]] {
-            closed(fd as i64);
-        }
-    }
-
-    fn identity(uid: u32, gid: u32) -> Identity {
-        Identity {
-            uid: [uid; 4],
-            gid: [gid; 4],
-            cap_eff: 0,
-            cap_perm: 0,
-            ..Default::default()
-        }
-    }
-    fn record(guest: &str, uid: u32, gid: u32, mode: u32) {
-        let (host, _) = vfs::lookup(guest);
-        let host = CString::new(host.as_os_str().as_bytes()).unwrap();
-        attrs::record(
-            attrs::Host::Path(&host),
-            || guest.into(),
-            attrs::Attr {
-                uid: Some(uid),
-                gid: Some(gid),
-                mode: Some(mode),
-            },
-        );
-    }
-    fn open(guest: &str, flags: u64, mode: u64, id: &Identity) -> i64 {
-        let path = CString::new(guest).unwrap();
-        openat_as(
-            [
-                vfs::LINUX_AT_FDCWD as u64,
-                path.as_ptr() as u64,
-                flags,
-                mode,
-                0,
-                0,
-            ],
-            id,
-        )
-    }
-    #[track_caller]
-    fn closed(fd: i64) {
-        assert!(fd >= 0, "open failed {fd}");
-        assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
-    }
-    #[test]
-    fn concurrent_open_waits_for_created_inode_ownership() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::dac_tests::concurrent_open_waits_for_created_inode_ownership",
-        ) {
-            return;
-        }
-        use std::{os::fd::AsRawFd, sync::mpsc, time::Duration};
-        let (_guard, root) = vfs::test_view();
-        let directory = root.join("data/create-publication");
-        fs::create_dir(&directory).unwrap();
-        record("/data/create-publication", 1017, 1017, 0o700);
-        let app = identity(1017, 1017);
-        super::super::cred::init(app.clone(), None);
-        let parent = CString::new(directory.as_os_str().as_bytes()).unwrap();
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::stat(parent.as_ptr(), &mut stat) }, 0);
-        let (started, ready) = mpsc::channel();
-        let (sent, received) = mpsc::channel();
-        let mut threads = Vec::new();
-        let early = attrs::with_creation_lock(attrs::Host::Path(&parent), &stat, || {
-            // Pause the creator after the host inode exists but before its
-            // guest metadata is published. Neither kind of open may see root:root.
-            let file = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(directory.join("database"))
-                .unwrap();
-            let unpublished = attrs::path_stat("/data/create-publication/database").unwrap();
-            assert_eq!(
-                (unpublished.st_uid, unpublished.st_mode & 0o777),
-                (0, 0o600)
-            );
-            for flags in [0, O_CREAT | 2] {
-                let (started, sent, app) = (started.clone(), sent.clone(), app.clone());
-                threads.push(std::thread::spawn(move || {
-                    started.send(()).unwrap();
-                    sent.send(open(
-                        "/data/create-publication/database",
-                        flags,
-                        0o666,
-                        &app,
-                    ))
-                    .unwrap();
-                }));
-            }
-            ready.recv_timeout(Duration::from_secs(5)).unwrap();
-            ready.recv_timeout(Duration::from_secs(5)).unwrap();
-            let early = received.recv_timeout(Duration::from_millis(100)).ok();
-            attrs::created(
-                attrs::Host::Fd(file.as_raw_fd()),
-                || "/data/create-publication/database".into(),
-                None,
-            )?;
-            Ok(early)
-        })
-        .unwrap();
-        for _ in 0..2 - usize::from(early.is_some()) {
-            closed(received.recv_timeout(Duration::from_secs(5)).unwrap());
-        }
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        if let Some(fd) = early {
-            closed(fd);
-            panic!("open observed an inode before ownership publication");
-        }
-        let stat = attrs::path_stat("/data/create-publication/database").unwrap();
-        assert_eq!(
-            (stat.st_uid, stat.st_gid, stat.st_mode & 0o777),
-            (1017, 1017, 0o600)
-        );
-        fs::remove_dir_all(directory).unwrap();
-    }
-    /// An open of a published file goes without its directory's lock while
-    /// no creation is in progress there (#3007): another holder of the
-    /// lock, a chmod of the directory say, does not hold it up. A creation
-    /// that began since it looked sends it to the lock.
-    #[test]
-    fn an_open_goes_without_the_directory_lock_while_no_creation_is_in_progress() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::dac_tests::an_open_goes_without_the_directory_lock_while_no_creation_is_in_progress",
-        ) {
-            return;
-        }
-        use std::{sync::mpsc, time::Duration};
-        let (_guard, root) = vfs::test_view();
-        let directory = root.join("data/open-quiet");
-        fs::create_dir(&directory).unwrap();
-        fs::write(directory.join("file"), b"").unwrap();
-        record("/data/open-quiet", 1017, 1017, 0o700);
-        record("/data/open-quiet/file", 1017, 1017, 0o600);
-        let app = identity(1017, 1017);
-        super::super::cred::init(app.clone(), None);
-        let parent = CString::new(directory.as_os_str().as_bytes()).unwrap();
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        assert_eq!(unsafe { libc::stat(parent.as_ptr(), &mut stat) }, 0);
-        let (sent, received) = mpsc::channel();
-        let opener = attrs::with_inode_lock(attrs::Host::Path(&parent), &stat, || {
-            let app = app.clone();
-            let opener = std::thread::spawn(move || {
-                sent.send(open("/data/open-quiet/file", 0, 0, &app))
-                    .unwrap();
-            });
-            closed(received.recv_timeout(Duration::from_secs(5)).unwrap());
-            Ok(opener)
-        })
-        .unwrap();
-        opener.join().unwrap();
-        let quiet = attrs::Quiet::of(&stat).unwrap();
-        attrs::with_creation_lock(attrs::Host::Path(&parent), &stat, || {
-            assert!(attrs::Quiet::of(&stat).is_none());
-            Ok(())
-        })
-        .unwrap();
-        assert!(!quiet.kept());
-        assert!(attrs::Quiet::of(&stat).unwrap().kept());
-        fs::remove_dir_all(directory).unwrap();
-    }
-    #[test]
-    fn typed_path_fileport_import_preserves_roles_flags_and_duplicate_lifetime() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::dac_tests::typed_path_fileport_import_preserves_roles_flags_and_duplicate_lifetime",
-        ) {
-            return;
-        }
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let (_guard, root) = vfs::test_view();
-        let path = root.join("typed-path-import");
-        fs::write(&path, b"path-only").unwrap();
-        let native = CString::new(path.as_os_str().as_bytes()).unwrap();
-        let backing = unsafe {
-            OwnedFd::from_raw_fd(libc::open(
-                native.as_ptr(),
-                libc::O_EVTONLY | libc::O_CLOEXEC,
-            ))
-        };
-        assert!(backing.as_raw_fd() >= 0);
-        let before = stat_fd_kernel(backing.as_raw_fd()).unwrap();
-        let flags = (O_PATH | O_NOFOLLOW) as u32;
-        let capability = aim_binder_host::path_file::create(backing, flags).unwrap();
-        assert_eq!(
-            aim_binder_host::path_file::registered_class_result(capability.carrier.as_raw_fd())
-                .unwrap(),
-            aim_binder_host::path_file::CLASS
-        );
-        let port = aim_binder_host::mach::fd_to_port(capability.carrier.as_raw_fd()).unwrap();
-        let incoming = aim_binder_host::mach::port_to_fd(port).unwrap();
-        aim_binder_host::mach::release_send(port);
-        assert_eq!(
-            unsafe { libc::fcntl(incoming, libc::F_SETFD, libc::FD_CLOEXEC) },
-            0
-        );
-        fdtab::install_path(incoming).unwrap();
-        fdtab::publish_guest(incoming).unwrap();
-        let after = stat_fd(incoming).unwrap();
-        assert_eq!(
-            (after.st_dev, after.st_ino, after.st_mode),
-            (before.st_dev, before.st_ino, before.st_mode)
-        );
-        assert_eq!(fcntl([incoming as u64, 3, 0, 0, 0, 0]), flags as i64);
-        assert_eq!(
-            fcntl([incoming as u64, 1, 0, 0, 0, 0]),
-            libc::FD_CLOEXEC as i64
-        );
-        let exported = fdtab::export_fd(incoming).unwrap();
-        assert!(fdtab::is_hidden(exported.fd));
-        assert_eq!(
-            aim_binder_host::path_file::registered_class_result(exported.fd).unwrap(),
-            aim_binder_host::path_file::CLASS
-        );
-        let alias = dup([incoming as u64, 0, 0, 0, 0, 0]);
-        assert!(alias >= 0);
-        closed(incoming as i64);
-        drop(capability);
-        drop(exported);
-        let mut byte = 0u8;
-        assert_eq!(
-            read([alias as u64, (&mut byte as *mut u8) as u64, 1, 0, 0, 0]),
-            -9
-        );
-        let mut writer = super::super::fork_state::Writer::default();
-        fdtab::fork_save(&mut writer);
-        let bytes = writer.into_bytes();
-        let mut reader = super::super::fork_state::Reader::new(&bytes);
-        fdtab::fork_restore(&mut reader);
-        assert!(reader.ok());
-        assert_eq!(fcntl([alias as u64, 3, 0, 0, 0, 0]), flags as i64);
-        assert_eq!(
-            pread64([alias as u64, (&mut byte as *mut u8) as u64, 1, 0, 0, 0]),
-            -9
-        );
-        closed(alias);
-        fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn hidden_kernel_descriptor_is_not_a_guest_io_or_dup_target() {
-        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-        let (_guard, root) = vfs::test_view();
-        let path = root.join("kernel-private-fd");
-        fs::write(&path, b"kernel-private-bytes").unwrap();
-        let file = fs::File::open(&path).unwrap();
-        let hidden = fdtab::hide(file.into_raw_fd());
-        let file = unsafe { std::os::fd::OwnedFd::from_raw_fd(hidden) };
-        let mut byte = 0u8;
-        assert_eq!(
-            read([hidden as u64, (&mut byte as *mut u8) as u64, 1, 0, 0, 0]),
-            -9
-        );
-        assert_eq!(write([hidden as u64, b"x".as_ptr() as u64, 1, 0, 0, 0]), -9);
-        assert_eq!(stat_fd(hidden).err(), Some(-9));
-        assert_eq!(fcntl([hidden as u64, 3, 0, 0, 0, 0]), -9);
-        assert_eq!(ioctl([hidden as u64, 0, 0, 0, 0, 0]), -9);
-        assert_eq!(
-            super::super::mem::mmap([0, 4096, 1, 2, hidden as u64, 0]),
-            -9
-        );
-        assert_eq!(
-            super::super::dir::getdents64([
-                hidden as u64,
-                (&mut byte as *mut u8) as u64,
-                1,
-                0,
-                0,
-                0
-            ]),
-            -9
-        );
-        assert_eq!(fdtab::export_fd(hidden).err().unwrap(), errno::EBADF);
-        assert_eq!(dup([hidden as u64, 0, 0, 0, 0, 0]), -9);
-        let source = fs::File::open(&path).unwrap();
-        assert_eq!(
-            dup3([source.as_raw_fd() as u64, hidden as u64, 0, 0, 0, 0]),
-            -9
-        );
-        assert!(super::super::procfs::fd_link(hidden).is_none());
-        // The kernel owner retains the same descriptor and bytes after rejected guest operations.
-        assert_eq!(
-            unsafe { libc::read(hidden, (&mut byte as *mut u8).cast(), 1) },
-            1
-        );
-        assert_eq!(byte, b'k');
-        fdtab::unhide(hidden);
-        drop(file);
-        fs::remove_file(path).unwrap();
-    }
-
-    /// A file created with no permissions, so no one reads it while it
-    /// is written, then made readable through its descriptor (as
-    /// FileBlobCache writes a shader cache): its creator owns it, with the
-    /// group of its set-group-ID directory, and the mode set.
-    #[test]
-    fn a_file_created_with_no_permissions_is_its_creators_and_takes_fchmod() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::dac_tests::a_file_created_with_no_permissions_is_its_creators_and_takes_fchmod",
-        ) {
-            return;
-        }
-        let (_guard, _root) = vfs::test_view();
-        let base = "/data/aim-create-mode-zero";
-        let (host, _) = vfs::lookup(base);
-        if host.exists() {
-            fs::remove_dir_all(&host).unwrap();
-        }
-        fs::create_dir_all(host.join("cache")).unwrap();
-        record(base, 1000, 1000, 0o755);
-        record(&format!("{base}/cache"), 10154, 20154, 0o2771);
-        let mut app = identity(10154, 10154);
-        app.groups.push(20154);
-        super::super::cred::init(app.clone(), None);
-        let file = format!("{base}/cache/shaders");
-        let fd = open(&file, O_CREAT | O_EXCL | 2, 0, &app);
-        assert!(fd >= 0, "open failed {fd}");
-        assert_eq!(write([fd as u64, b"cache".as_ptr() as u64, 5, 0, 0, 0]), 5);
-        assert_eq!(
-            super::super::fsops::fchmod([fd as u64, 0o400, 0, 0, 0, 0]),
-            0
-        );
-        closed(fd);
-        let stat = stat_at_as(vfs::LINUX_AT_FDCWD, file.as_bytes(), 0, &app).unwrap();
-        assert_eq!(
-            (stat.st_uid, stat.st_gid, stat.st_mode as u32 & 0o7777),
-            (10154, 20154, 0o400)
-        );
-        closed(open(&file, 0, 0, &app));
-    }
-
-    #[test]
-    fn guest_dac_enforces_search_file_access_and_create_flags() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::dac_tests::guest_dac_enforces_search_file_access_and_create_flags",
-        ) {
-            return;
-        }
-        let (_guard, _root) = vfs::test_view();
-        let base = "/data/aim-dac-regression";
-        // /data uses the test view's data root, irrespective of this helper's root return.
-        let (host, _) = vfs::lookup(base);
-        if host.exists() {
-            fs::remove_dir_all(&host).unwrap();
-        }
-        fs::create_dir_all(host.join("owner")).unwrap();
-        for name in ["private", "public", "noaccess", "group"] {
-            fs::write(host.join("owner").join(name), b"intact").unwrap();
-        }
-        record(base, 1000, 1000, 0o755);
-        record(&format!("{base}/owner"), 10101, 10101, 0o700);
-        for (name, mode) in [
-            ("private", 0o600),
-            ("public", 0o644),
-            ("noaccess", 0),
-            ("group", 0o640),
-        ] {
-            record(&format!("{base}/owner/{name}"), 10101, 10222, mode);
-        }
-        let owner = identity(10101, 10101);
-        let outsider = identity(10102, 10102);
-        let private = format!("{base}/owner/private");
-        let public = format!("{base}/owner/public");
-        closed(open(&private, 0, 0, &owner));
-        assert_eq!(open(&private, 0, 0, &outsider), -13);
-        assert_eq!(open(&public, 0, 0, &outsider), -13);
-        assert_eq!(
-            resolve_as(
-                vfs::LINUX_AT_FDCWD,
-                public.as_bytes(),
-                true,
-                &outsider,
-                attrs::FS
-            )
-            .err(),
-            Some(errno::EACCES)
-        );
-        // Stat needs only ancestor search: stat of the final private directory is legal.
-        assert!(
-            stat_at_as(
-                vfs::LINUX_AT_FDCWD,
-                format!("{base}/owner").as_bytes(),
-                0,
-                &outsider
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            stat_at_as(vfs::LINUX_AT_FDCWD, public.as_bytes(), 0, &outsider).err(),
-            Some(-13)
-        );
-        record(&format!("{base}/owner"), 10101, 10101, 0o711);
-        closed(open(&public, 0, 0, &outsider));
-        assert_eq!(open(&private, 0, 0, &outsider), -13);
-        assert_eq!(open(&public, 1 | O_TRUNC, 0, &outsider), -13);
-        assert_eq!(fs::read(host.join("owner/public")).unwrap(), b"intact");
-        assert_eq!(
-            open(&private, O_CREAT | O_EXCL, 0o600, &outsider),
-            -(errno::EEXIST as i64)
-        );
-        assert_eq!(
-            open(
-                &format!("{base}/owner/missing"),
-                O_CREAT | 1,
-                0o600,
-                &outsider
-            ),
-            -13
-        );
-        let created = format!("{base}/owner/new");
-        closed(open(&created, O_CREAT | O_EXCL | 2, 0, &owner));
-        assert_eq!(open(&created, 0, 0, &owner), -13);
-        let mut group = outsider.clone();
-        group.groups.push(10222);
-        closed(open(&format!("{base}/owner/group"), 0, 0, &group));
-        assert_eq!(open(&format!("{base}/owner/group"), 1, 0, &group), -13);
-        // Owner bits take precedence, even when supplementary group bits grant more.
-        record(&format!("{base}/owner/group"), 10102, 10222, 0o040);
-        assert_eq!(open(&format!("{base}/owner/group"), 0, 0, &group), -13);
-        std::os::unix::fs::symlink("private", host.join("owner/link")).unwrap();
-        let link = format!("{base}/owner/link");
-        assert_eq!(open(&link, O_NOFOLLOW, 0, &owner), -(errno::ELOOP as i64));
-        assert_eq!(
-            open(&link, O_CREAT | O_EXCL, 0, &owner),
-            -(errno::EEXIST as i64)
-        );
-        closed(open(&link, 0, 0, &owner));
-        let opath = open(
-            &format!("{base}/owner/noaccess"),
-            O_PATH | O_TRUNC | O_CREAT | 2,
-            0,
-            &outsider,
-        );
-        assert!(opath >= 0);
-        let mut byte = 0u8;
-        assert_eq!(
-            read([opath as u64, (&mut byte as *mut u8) as u64, 1, 0, 0, 0]),
-            -(errno::EBADF as i64)
-        );
-        assert_eq!(write([opath as u64, b"x".as_ptr() as u64, 1, 0, 0, 0]), -9);
-        assert_eq!(
-            pread64([opath as u64, (&mut byte as *mut u8) as u64, 1, 0, 0, 0]),
-            -9
-        );
-        assert_eq!(
-            pwrite64([opath as u64, b"x".as_ptr() as u64, 1, 0, 0, 0]),
-            -9
-        );
-        assert_eq!(ioctl([opath as u64, 0, 0, 0, 0, 0]), -9);
-        assert_eq!(
-            super::super::mem::mmap([0, 4096, 1, 2, opath as u64, 0]),
-            -9
-        );
-        assert!(stat_fd(opath as i32).is_ok());
-        assert_eq!(fcntl([opath as u64, 3, 0, 0, 0, 0]), O_PATH as i64);
-        let copy = fcntl([opath as u64, 0, 0, 0, 0, 0]);
-        assert!(copy >= 0);
-        assert_eq!(
-            read([copy as u64, (&mut byte as *mut u8) as u64, 1, 0, 0, 0]),
-            -9
-        );
-        closed(copy);
-        closed(opath);
-        let link_path = open(&link, O_PATH | O_NOFOLLOW, 0, &outsider);
-        assert_eq!(
-            stat_fd(link_path as i32).unwrap().st_mode & libc::S_IFMT,
-            libc::S_IFLNK
-        );
-        closed(link_path);
-        let directory_path = open(&format!("{base}/owner"), O_PATH | O_DIRECTORY, 0, &outsider);
-        assert!(directory_path >= 0);
-        let mut entries = [0u8; 1024];
-        assert_eq!(
-            super::super::dir::getdents64([
-                directory_path as u64,
-                entries.as_mut_ptr() as u64,
-                1024,
-                0,
-                0,
-                0
-            ]),
-            -9
-        );
-        closed(directory_path);
-        assert_eq!(
-            open(&private, O_PATH | O_DIRECTORY, 0, &outsider),
-            -(errno::ENOTDIR as i64)
-        );
-        // An already-open dirfd begins the walk there, without checking its ancestors again.
-        let dir = open(&format!("{base}/owner"), O_DIRECTORY, 0, &owner);
-        assert!(dir >= 0);
-        record(base, 1000, 1000, 0o700);
-        let relative = CString::new("public").unwrap();
-        closed(openat_as(
-            [dir as u64, relative.as_ptr() as u64, 0, 0, 0, 0],
-            &outsider,
-        ));
-        closed(dir as i64);
-        record(base, 1000, 1000, 0o755);
-        fs::remove_dir_all(&host).unwrap();
-    }
-}
+mod dac_tests;
 
 #[cfg(test)]
-mod regular_admission_tests {
-    use super::*;
-    use std::{
-        fs,
-        os::fd::{AsFd, AsRawFd},
-        sync::Arc,
-    };
-    #[test]
-    fn readonly_truncate_uses_writable_inode_admission_and_verity_preserves_data() {
-        let (_guard, root) = vfs::test_view();
-        fdtab::install_storage_registrar().unwrap();
-        let name = std::ffi::CString::new("/data/readonly-truncate-owner").unwrap();
-        let path = vfs::lookup(name.to_str().unwrap()).0;
-        fs::write(&path, b"truncate this exact inode").unwrap();
-        let fd = openat([
-            vfs::LINUX_AT_FDCWD as u64,
-            name.as_ptr() as u64,
-            O_TRUNC,
-            0,
-            0,
-            0,
-        ]);
-        assert!(fd >= 0, "readonly truncate fd {fd}");
-        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
-        let byte = b'x';
-        assert_eq!(
-            write([fd as u64, (&byte as *const u8) as u64, 1, 0, 0, 0]),
-            -9
-        );
-        assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
-        fs::write(&path, b"unchanged verity data").unwrap();
-        let data = std::fs::File::open(&path).unwrap();
-        let mut locator = fs::read(vfs::runtime_dir().unwrap().join("fs-verity-root")).unwrap();
-        let store_root = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
-            &locator.split_off(b"AIMVRTROOT01\0".len()),
-        ));
-        let store = Arc::new(
-            aim_storage::fsverity::Store::new(
-                &store_root,
-                &vfs::runtime_dir().unwrap().join("fs-verity-leases"),
-            )
-            .unwrap(),
-        );
-        let admission = store.lock_inode(&data).unwrap();
-        let enable = admission.begin_enable().unwrap();
-        drop(admission);
-        let prepared = enable
-            .build(
-                aim_storage::fsverity::BuildOptions::new(1, 4096, vec![], 16384, 4096).unwrap(),
-                &[],
-                || false,
-            )
-            .unwrap();
-        enable.commit(prepared).unwrap();
-        assert_eq!(
-            openat([
-                vfs::LINUX_AT_FDCWD as u64,
-                name.as_ptr() as u64,
-                O_TRUNC,
-                0,
-                0,
-                0
-            ]),
-            -(errno::EPERM as i64)
-        );
-        assert_eq!(fs::read(&path).unwrap(), b"unchanged verity data");
-        let fd = openat([vfs::LINUX_AT_FDCWD as u64, name.as_ptr() as u64, 0, 0, 0, 0]);
-        assert!(fd >= 0);
-        let mut bytes = [0u8; 32];
-        let n = read([
-            fd as u64,
-            bytes.as_mut_ptr() as u64,
-            bytes.len() as u64,
-            0,
-            0,
-            0,
-        ]);
-        assert_eq!(&bytes[..n as usize], b"unchanged verity data");
-        assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
-        drop(data);
-        fs::remove_file(path).unwrap();
-        let _ = root;
-    }
-}
+mod regular_admission_tests;
 
 #[cfg(test)]
-mod retained_socket_io_tests {
-    use super::*;
-    use std::os::fd::AsRawFd;
-
-    fn call(number: u64, args: [u64; 6]) -> i64 {
-        let context = crate::context::init_thread();
-        unsafe {
-            (&mut (*context).x)[..6].copy_from_slice(&args);
-            (*context).x[8] = number;
-            super::super::dispatch(&mut *context);
-            (*context).x[0] as i64
-        }
-    }
-    fn pair() -> [i32; 2] {
-        let mut descriptors = [-1; 2];
-        assert_eq!(
-            net::socketpair([
-                1,
-                1 | 0x800 | 0x80000,
-                0,
-                descriptors.as_mut_ptr() as u64,
-                0,
-                0
-            ]),
-            0
-        );
-        descriptors
-    }
-    fn closed(fd: i32) {
-        assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
-    }
-    fn vector(bytes: &mut [u8]) -> libc::iovec {
-        libc::iovec {
-            iov_base: bytes.as_mut_ptr().cast(),
-            iov_len: bytes.len(),
-        }
-    }
-
-    #[test]
-    fn public_unix_socket_scalar_vector_and_offset_minus_one_io_use_retained_authority() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::retained_socket_io_tests::public_unix_socket_scalar_vector_and_offset_minus_one_io_use_retained_authority",
-        ) {
-            return;
-        }
-        let (_view, _directory) = vfs::test_view();
-        let sockets = pair();
-        let mut received = [0u8; 4];
-        assert_eq!(
-            write([sockets[0] as u64, b"live".as_ptr() as u64, 4, 0, 0, 0]),
-            4
-        );
-        assert_eq!(
-            read([sockets[1] as u64, received.as_mut_ptr() as u64, 4, 0, 0, 0]),
-            4
-        );
-        assert_eq!(&received, b"live");
-        let mut tx_a = *b"ve";
-        let mut tx_b = *b"ct";
-        let source = [vector(&mut tx_a), vector(&mut tx_b)];
-        let mut a = [0u8; 2];
-        let mut b = [0u8; 2];
-        let target = [vector(&mut a), vector(&mut b)];
-        assert_eq!(
-            writev([sockets[1] as u64, source.as_ptr() as u64, 2, 0, 0, 0]),
-            4
-        );
-        assert_eq!(
-            readv([sockets[0] as u64, target.as_ptr() as u64, 2, 0, 0, 0]),
-            4
-        );
-        assert_eq!((&a, &b), (&*b"ve", &*b"ct"));
-        assert_eq!(
-            call(
-                287,
-                [sockets[0] as u64, source.as_ptr() as u64, 2, u64::MAX, 0, 0]
-            ),
-            4
-        );
-        a.fill(0);
-        b.fill(0);
-        assert_eq!(
-            call(
-                286,
-                [sockets[1] as u64, target.as_ptr() as u64, 2, u64::MAX, 0, 0]
-            ),
-            4
-        );
-        assert_eq!((&a, &b), (&*b"ve", &*b"ct"));
-        // An ordinary positioned socket operation remains ESPIPE.
-        assert_eq!(
-            call(286, [sockets[0] as u64, target.as_ptr() as u64, 2, 0, 0, 0]),
-            -29
-        );
-        let pin = fdtab::pin_guest(sockets[0]).unwrap();
-        let hidden = pin.descriptor().as_raw_fd();
-        assert!(fdtab::is_hidden(hidden));
-        for call in [read, write] {
-            assert_eq!(
-                call([hidden as u64, received.as_mut_ptr() as u64, 4, 0, 0, 0]),
-                -(EBADF as i64)
-            );
-        }
-        for call in [readv, writev] {
-            assert_eq!(
-                call([hidden as u64, target.as_ptr() as u64, 2, 0, 0, 0]),
-                -(EBADF as i64)
-            );
-        }
-        for writing in [false, true] {
-            assert_eq!(
-                call(
-                    if writing { 287 } else { 286 },
-                    [hidden as u64, target.as_ptr() as u64, 2, u64::MAX, 0, 0]
-                ),
-                -(EBADF as i64)
-            );
-        }
-        assert_eq!(
-            read([sockets[1] as u64, received.as_mut_ptr() as u64, 4, 0, 0, 0]),
-            -(errno::EAGAIN as i64)
-        );
-        drop(pin);
-        super::super::close_effects::flush().unwrap();
-        for fd in sockets {
-            closed(fd);
-        }
-    }
-
-    #[test]
-    fn retained_socket_kernel_io_survives_public_close_and_numeric_reuse() {
-        if fdtab::isolated_kernel_test(
-            "sys::fs::retained_socket_io_tests::retained_socket_kernel_io_survives_public_close_and_numeric_reuse",
-        ) {
-            return;
-        }
-        let (_view, _directory) = vfs::test_view();
-        let original = pair();
-        let replacement = pair();
-        let pin = fdtab::pin_guest(original[0]).unwrap();
-        let hidden = pin.descriptor().as_raw_fd();
-        closed(original[0]);
-        assert_eq!(
-            dup3([replacement[0] as u64, original[0] as u64, 0, 0, 0, 0]),
-            original[0] as i64
-        );
-        let mut byte = [b'o'];
-        assert_eq!(special_write_kernel(&pin, &[vector(&mut byte)]), Some(1));
-        let mut received = [0u8];
-        assert_eq!(
-            read([original[1] as u64, received.as_mut_ptr() as u64, 1, 0, 0, 0]),
-            1
-        );
-        assert_eq!(received, [b'o']);
-        assert_eq!(
-            write([original[0] as u64, b"r".as_ptr() as u64, 1, 0, 0, 0]),
-            1
-        );
-        assert_eq!(
-            read([
-                replacement[1] as u64,
-                received.as_mut_ptr() as u64,
-                1,
-                0,
-                0,
-                0
-            ]),
-            1
-        );
-        assert_eq!(received, [b'r']);
-        assert_eq!(
-            write([original[1] as u64, b"p".as_ptr() as u64, 1, 0, 0, 0]),
-            1
-        );
-        assert_eq!(
-            write([replacement[1] as u64, b"q".as_ptr() as u64, 1, 0, 0, 0]),
-            1
-        );
-        assert_eq!(special_read_kernel(&pin, &[vector(&mut received)]), Some(1));
-        assert_eq!(received, [b'p']);
-        assert_eq!(
-            read([original[0] as u64, received.as_mut_ptr() as u64, 1, 0, 0, 0]),
-            1
-        );
-        assert_eq!(received, [b'q']);
-        assert_eq!(
-            write([hidden as u64, b"x".as_ptr() as u64, 1, 0, 0, 0]),
-            -(EBADF as i64)
-        );
-        drop(pin);
-        super::super::close_effects::flush().unwrap();
-        assert_eq!(
-            read([original[1] as u64, received.as_mut_ptr() as u64, 1, 0, 0, 0]),
-            0,
-            "last actual original pin closes the original socket"
-        );
-        for fd in [original[0], original[1], replacement[0], replacement[1]] {
-            closed(fd);
-        }
-    }
-}
+mod retained_socket_io_tests;
 
 #[cfg(test)]
-mod read_only_map_tests {
-    use super::*;
-    #[test]
-    fn initial_read_only_map_preserves_read_access_and_rejects_writes() {
-        if crate::sys::fdtab::isolated_kernel_test(
-            "sys::fs::read_only_map_tests::initial_read_only_map_preserves_read_access_and_rejects_writes",
-        ) {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("aim-vfs-ro-map-{}", std::process::id()));
-        let root = dir.join("root");
-        let apex = dir.join("apex");
-        std::fs::create_dir_all(root.join("bootstrap-apex")).unwrap();
-        std::fs::create_dir_all(&apex).unwrap();
-        std::fs::write(apex.join("payload"), b"original").unwrap();
-        let map = dir.join("path-map");
-        let text = format!(
-            "root\t/\t{}\nro\t/bootstrap-apex/example\t{}\n",
-            root.display(),
-            apex.display()
-        );
-        std::fs::write(&map, &text).unwrap();
-        vfs::init(&root, Some(&map)).unwrap();
-        assert_eq!(
-            vfs::lookup("/bootstrap-apex/example/payload"),
-            (apex.join("payload"), vfs::Area::Image)
-        );
-        let path = CString::new("/bootstrap-apex/example/payload").unwrap();
-        let args = |flags| [(-100i64) as u64, path.as_ptr() as u64, flags, 0, 0, 0];
-        let fd = super::openat(args(0));
-        assert!(fd >= 0, "read-only open: {fd}");
-        assert_eq!(super::close([fd as u64, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(super::openat(args(1)), -(errno::EROFS as i64));
-        assert_eq!(std::fs::read(apex.join("payload")).unwrap(), b"original");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-}
+mod read_only_map_tests;

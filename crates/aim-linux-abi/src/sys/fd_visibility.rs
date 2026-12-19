@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         LazyLock, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 const CAPACITY: usize = 65536;
@@ -18,6 +18,12 @@ pub enum Role {
     Hidden = 3,
 }
 static ROLES: [AtomicU8; CAPACITY] = [const { AtomicU8::new(0) }; CAPACITY];
+// Mark a chunk before its first publication. Never clear the hint: a
+// concurrent close cannot hide a new publication in the same chunk.
+// The per-slot role remains authoritative, including after fork and reuse.
+const CHUNK: usize = 256;
+static TOUCHED: [AtomicBool; CAPACITY / CHUNK] =
+    [const { AtomicBool::new(false) }; CAPACITY / CHUNK];
 static HIGH: LazyLock<Mutex<HashMap<i32, Role>>> = LazyLock::new(Default::default);
 fn decode(value: u8) -> Role {
     match value {
@@ -54,6 +60,10 @@ pub fn publish(fd: i32, typed: bool) -> Result<(), Errno> {
     }
     let next = if typed { Role::Typed } else { Role::Plain };
     if let Some(slot) = ROLES.get(fd as usize) {
+        let touched = &TOUCHED[fd as usize / CHUNK];
+        if !touched.load(Ordering::Relaxed) {
+            touched.store(true, Ordering::Release);
+        }
         let mut old = slot.load(Ordering::Acquire);
         loop {
             if decode(old) == Role::Hidden {
@@ -146,17 +156,21 @@ pub fn private_closed(fd: i32) {
     }
 }
 pub fn visible() -> Vec<i32> {
-    let mut fds = ROLES
-        .iter()
-        .enumerate()
-        .filter_map(|(fd, value)| {
-            matches!(
+    let mut fds = Vec::new();
+    for (index, touched) in TOUCHED.iter().enumerate() {
+        if !touched.load(Ordering::Acquire) {
+            continue;
+        }
+        let start = index * CHUNK;
+        for (offset, value) in ROLES[start..start + CHUNK].iter().enumerate() {
+            if matches!(
                 decode(value.load(Ordering::Acquire)),
                 Role::Plain | Role::Typed
-            )
-            .then_some(fd as i32)
-        })
-        .collect::<Vec<_>>();
+            ) {
+                fds.push((start + offset) as i32);
+            }
+        }
+    }
     fds.extend(
         HIGH.lock()
             .unwrap()
@@ -169,6 +183,29 @@ pub fn visible() -> Vec<i32> {
 mod tests {
     use super::*;
     use std::{fs::File, os::fd::AsRawFd};
+    #[test]
+    fn enumeration_tracks_sparse_chunks_and_reuse() {
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::fd_visibility::tests::enumeration_tracks_sparse_chunks_and_reuse",
+        ) {
+            return;
+        }
+        let slots = [CHUNK - 1, CHUNK, CHUNK + 1, CAPACITY - 1, CAPACITY].map(|fd| fd as i32);
+        for &fd in &slots {
+            publish(fd, true).unwrap();
+        }
+        hide(slots[1] + 2).unwrap();
+        assert!(!visible().contains(&(slots[1] + 2)));
+        for fd in slots {
+            assert!(visible().contains(&fd));
+            assert_eq!(withdraw(fd).unwrap(), Role::Typed);
+            assert!(!visible().contains(&fd));
+            publish(fd, false).unwrap();
+            assert!(visible().contains(&fd));
+            withdraw(fd).unwrap();
+        }
+    }
+
     #[test]
     fn real_host_slot_is_not_public_until_owner_publishes_it() {
         if super::super::fdtab::isolated_kernel_test(

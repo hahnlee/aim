@@ -94,11 +94,42 @@ per-process state:
 Splitting that state across host processes would need cross-process
 locking. The owner is the daemon (#168). A guest keeps only its fd → driver
 process mapping, its receive mapping and its Mach ports. One lock guards
-the core. Thread wakes are delivered after it is released, so a woken reader
-does not block on the lock it was woken under. That brought the in-process
-p50 from 13.5 to 9.2 µs. The maps keyed by the driver's ids and guest tids
-use a multiplicative hash: SipHash was the largest share of the daemon's
-user time per call.
+the core. The driver allocates a condition variable on the first blocking
+read. Hosted reads park and use a callback. The first callback in a batch
+fits inline. Additional callbacks follow it in order after the lock is
+released. The maps keyed by driver IDs and guest TIDs use a multiplicative
+hash.
+
+In four diagnostic boot pairs against bb485c2ca, median elapsed time
+summed across threads for the first 30,000 lock acquisitions fell from
+20.98 to 20.22 ms. Acquisitions over 10 µs rose from 474.5 to 500.5
+(medians), more in all four pairs. Timing the inline payload copies in
+the daemon's first 20,000 Mach sends took about 0.4 ms per run. These
+totals include timer overhead and do not measure boot latency.
+In 12 alternating pairs of 20,000 small calls through the daemon,
+median p50 was 11.21 vs 11.19 µs and p99 was 20.88 vs 21.21 µs
+(lower in ten pairs).
+
+### First delivery
+
+The daemon writes one byte to the first page of each new Mach receive
+mapping before publishing it. This moves the initial page fault outside
+the driver lock. The rest of the mapping stays demand-paged.
+
+Three diagnostic boots on bccf2dc41 recorded 24,485 request and reply
+lock sections through `boot_progress_enable_screen`. The 795
+`IServiceManager.addService` requests accounted for the most cumulative
+lock time of any request type (3.03 ms). The longest individual section held
+the lock for 1.08 ms, including 1.07 ms writing an eight-byte reply.
+`IApplicationThread.bindApplication` held it for at least 10 µs in
+22 of 25 requests. Object translation and copying together accounted
+for 374 µs of their 450 µs total, including 10 µs of receiver writes.
+
+In four alternating diagnostic pairs, the median lock hold for the
+first observed delivery per destination PID fell from 5.17 to 3.08 µs.
+Median receiver write time fell from 1.77 µs to one timer tick (42 ns).
+Across all measured acquisitions, cumulative wait rose from 23.1 to
+26.7 ms. Waits can overlap and include scheduling delays.
 
 ## Driver–process path
 
@@ -116,6 +147,15 @@ runs it alone. The `client` module is what the syscall layer calls
   one per CPU, receives on the port set of every thread port (#553).
 - **Ioctls.** Each guest binder ioctl is one `mach_msg(SEND|RCV)` from the
   calling thread to its thread port, answered through a send-once right.
+  The worker identifies the thread by its port. These requests and their
+  send-once replies omit the Mach audit trailer. Control messages still
+  request it, including opens that use the sender PID. Both peers borrow
+  inline payloads from their receive buffer during decoding. Out-of-line
+  bytes are copied before unmapping. The worker borrows the write stream
+  and parcel segments from either payload while running the ioctl.
+  A parked read owns its argument and retains no segments once the driver
+  has consumed the full write stream. A partial write keeps an owned copy
+  of the segments for the retry before the worker reuses its buffer.
   The daemon thread that receives it runs `Driver::ioctl_or_park`. A read
   that would wait for work parks instead of blocking the daemon thread,
   which goes back to waiting for requests, so no daemon thread ever
@@ -123,12 +163,45 @@ runs it alone. The `client` module is what the syscall layer calls
   as it would in the kernel. The thread that brings the work (a daemon
   thread running another guest's transaction or reply, an interrupt, the
   release) runs the parked read and sends its answer.
-- **Hand-offs.** A daemon thread sends the answers it produced when it is
-  done with a request, one of them in the same `mach_msg` that waits for
-  its next request, so the thread it wakes can take this CPU as this one
-  blocks, as Linux wakes the target of a binder call synchronously. A
-  resumed answer, whose thread waits for a transaction or a reply, goes
-  there before the daemon thread's own.
+  The decoder checks descriptor and segment counts against the remaining
+  message before allocating each list. In three instrumented pairs of
+  20,000 calls with a 16 KiB request and an eight-byte reply against
+  c952d5de5, process-wide allocator calls fell from 74 to 69 per call.
+  Across 36 separate timing pairs, median worker CPU fell from 9.41 to
+  9.24 µs per call (30 pairs lower). Median p99 rose from 22.27 to
+  22.77 µs (29 pairs higher). The first 12 pairs showed a larger p99
+  increase, from 22.57 to 35.04 µs. In 12 pairs with 64-byte requests,
+  median worker CPU was essentially unchanged at 7.55 vs 7.56 µs.
+  The driver requests a resume callback only when a read parks. The
+  host then allocates the slot that handles a wake racing with the
+  return from the driver. The read buffer is allocated when work arrives
+  and moved into the reply. In 12 alternating pairs of 20,000 calls
+  through the daemon (`tests/latency.rs`) against 1e098e308, median p50
+  fell from 11.25 to 11.10 µs and worker CPU per call from 7.88 to
+  7.74 µs. Latency improved in nine pairs and CPU in seven.
+  In four separate diagnostic boot pairs, the first 24,000 worker
+  requests took a median 177.8 vs 179.1 ms of worker CPU (lower in
+  three pairs). About 31% of attempts including retries parked. In
+  eight uninstrumented pairs, median worker CPU over the first 3.45 s
+  rose from 442.6 to 451.3 ms, with four pairs lower. This window
+  includes a variable amount of post-boot work.
+- **Hand-offs.** A worker sends resumed answers before acknowledging its
+  own request. A caller can then start processing the reply while the
+  worker sends the server's completion in the same `mach_msg` that waits
+  for its next request. If the request parked, the last resumed answer
+  takes that slot. An answer retaining files always sends separately so
+  it can release them promptly. The server still receives
+  `BR_TRANSACTION_COMPLETE` without having to issue another read.
+  The worker drains replies outside the thread-local borrow and reuses
+  both queues.
+
+  In 24 alternating pairs of 20,000 small calls against 353c01b9a,
+  median p99 fell from 21.77 to 19.36 µs and p90 from 15.79 to 14.53 µs.
+  Both fell in every pair. Median p50 rose from 11.21 to 11.52 µs.
+  The last 12 pairs also measured CPU across the entire test process,
+  including the server looper. Median CPU per call fell from 14.74 to
+  14.11 µs, lower in nine pairs. Each call still used six messages
+  and seven Mach syscalls.
 - **Guest memory.** The daemon never reads guest memory. The shim sends the
   argument structure and gathers what the driver will read from the write
   stream: each `BC_TRANSACTION`/`BC_REPLY`'s data and offsets, and for
@@ -142,12 +215,22 @@ runs it alone. The `client` module is what the syscall layer calls
   `binder_poll`. The polling thread is registered from `epoll_ctl` and
   `ppoll`, the paths from which Linux calls `binder_poll`.
 
-A call and its reply cross four Mach hops and no other wake: client →
-daemon thread (which runs the call and the server's parked read) →
-server, then server → daemon thread (which runs the reply and the
-client's parked read) → client. Linux crosses two. Until parked reads
-(#451), a daemon thread blocked in the driver for each waiting guest
-thread, and each direction added a wake inside the daemon.
+A small synchronous call has four Mach hops on its critical path.
+The caller sends to a daemon worker, which resumes the server's parked
+read. The server replies through a worker that resumes the caller.
+Two more messages acknowledge the server's reply and submit its next
+read. Linux crosses two hops. Before parked reads (#451), each waiting
+guest thread occupied a daemon thread and each direction added a wake
+inside the daemon.
+
+Run `tests/latency.rs` with `--test-threads=1` to isolate Darwin's
+process-wide `TASK_EVENTS_INFO` counters. Across 12 alternating pairs of
+20,000 calls against f2343473a, both the current format and an experiment
+omitting the empty descriptor count and complex bit on inline messages
+used six sends and seven Mach syscalls per call. Median context switches
+per call were 6.19 and 6.22 respectively. These include all threads in the
+test process. The experiment was dropped after median repeat boot rose
+from 2.189 to 2.234 s across eight pairs.
 
 Wake primitives between two threads, 256-byte messages, 100,000 round
 trips on an M2 Pro with a host load of 9-16 (2026-09-30):
@@ -211,12 +294,19 @@ Linux's `binder_alloc_copy_user_to_buffer` does. The layout is:
 4. the security context at the end.
 
 The sender's shim gathers data, offsets and `BINDER_TYPE_PTR` payloads into
-its message. Payloads are inline when small and out-of-line
-(copy-on-write) when large.
+its message. The driver copies a plain parcel from that snapshot straight
+into the mapping if its data fills the allocation exactly and it needs no
+security context or shadow copy. Padding, object translation and extra
+buffers still use a zeroed temporary image. Command streams up to 128
+bytes use stack storage, enough for `BC_FREE_BUFFER` and a transaction.
 
-We did not map every target's buffer into its senders. Objects must be
-translated by the owner of the handle tables anyway. For the small parcels
-that dominate, the copies cost nanoseconds and the wakes cost microseconds.
+Across 12 alternating release pairs of 20,000 calls against d7537dc14,
+median worker CPU for a 16 KiB request and eight-byte reply fell from
+9.39 to 8.84 µs per call. Median round-trip p50 fell from 12.54 to
+12.02 µs for 16 KiB and rose from 10.50 to 10.67 µs for 64 bytes.
+In separate instrumented pairs, mean request time in `copy_transaction`
+under the lock fell in all 12 pairs at both sizes. The medians of those
+means were 663 vs 187 ns for 16 KiB and 80 vs 29 ns for 64 bytes.
 
 ## Object translation
 
@@ -224,7 +314,19 @@ that dominate, the copies cost nanoseconds and the wakes cost microseconds.
   target. A new node's `BR_INCREFS` and `BR_ACQUIRE` are queued, deferred, on
   the sending thread. `HANDLE`/`WEAK_HANDLE` become the node's own
   `ptr`/`cookie` when they reach the owner, and a handle in the target
-  otherwise.
+  otherwise. Each process skips the occupied prefix of positive handles
+  when looking for the lowest free number. Releasing a lower handle moves
+  the search back to it. Only the context manager can take handle zero.
+  The driver attaches translated references to the buffer once, including
+  the successful prefix on error so that freeing the buffer rolls it back.
+
+  Across four paired boots against 99e667755, the median number of table
+  entries visited by the allocation loop for the first 8,000 new handles
+  fell from 2.28 million to 8,080. This excludes internal tree comparisons.
+  Through screen enable, median driver lock time for `bindApplication` fell
+  from 16.01 to 13.48 µs and for `addService` from 1.77 to 1.54 µs.
+  Both fell in all four pairs.
+
 - **Buffers.** `PTR` payloads are copied and their parent pointers are
   fixed up. Fixup order is validated as `binder_validate_fixup` does.
 - **Fds.** `FD` and `FDA` require `ACCEPTS_FDS` on the node, or
@@ -290,7 +392,23 @@ to handles it keeps (`BC_INCREFS`/`BC_ACQUIRE` before the buffer that
 carried them is freed) and gets death notices. Parcels are libbinder's
 kernel format (`aim_binder_host::parcel`): strings with length and NUL,
 binders followed by their stability, the interface token and Java's
-exception replies. Its nodes do not accept file descriptors (#433).
+exception replies. Services opt into accepting file descriptors, except
+for `DUMP_TRANSACTION`. Calls without files skip the file table on close.
+
+Each thread queues decoded driver returns inline per process. It removes
+one return before dispatch so a nested callback can use the same queue.
+Only the transaction header lives in the queue. Parcel bytes stay in the
+receive buffer until `BC_FREE_BUFFER`. A status reply borrows its four
+bytes from the stack until the driver copies them.
+
+In 12 alternating pairs of 20,000 synchronous native Echo calls against
+fe081edfb, the median allocation count fell from 15 to 13 per call.
+The test counted Rust allocator calls across the process after warmup,
+including both peers and the driver. In 12 more pairs without allocation
+counting, median process CPU per call fell from 4.60 to 4.42 µs, lower
+in every pair. Over the first 3.45 s of eight paired boots, including
+post-boot work, median CPU for the native Binder loopers fell from 4.84
+to 4.76 ms while guest-init overall rose from 1,478 to 1,488 ms.
 
 ## Tracing
 

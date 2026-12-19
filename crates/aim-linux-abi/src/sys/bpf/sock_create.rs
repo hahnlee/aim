@@ -12,11 +12,7 @@ pub(super) const ATTACH: u32 = 2;
 fn io(error: std::io::Error) -> Errno {
     errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
 }
-fn open(path: &Path) -> Result<PrivateFile, Errno> {
-    PrivateFile::allocate(|| std::fs::File::open(path)).map_err(io)
-}
-
-/// Resolve pseudo map FDs while the loader owns them. Object files last for
+/// Resolve pseudo map FDs while the loader owns them. Shared objects last for
 /// the boot, so their names retain map identity after close, unpin and exec.
 pub(super) fn prepare(a: &[u32]) -> Result<Vec<u8>, i64> {
     if a[1] == 0 {
@@ -42,7 +38,7 @@ pub(super) fn prepare(a: &[u32]) -> Result<Vec<u8>, i64> {
                 if header.kind != KIND_MAP {
                     return Err(-(EINVAL as i64));
                 }
-                // A map's file keeps its one name in the objects for the boot.
+                // The key survives descriptor close and unpin.
                 let name = object_name(fd).ok_or(-(EBADF as i64))?;
                 let name = name.as_bytes();
                 refs.extend_from_slice(&(name.len() as u32).to_ne_bytes());
@@ -63,17 +59,14 @@ struct Program {
     maps: HashMap<usize, Kernel>,
 }
 impl Program {
-    fn read(file: &PrivateFile) -> Result<Self, Errno> {
-        let (h, _) = read_header(file.as_raw_fd()).ok_or(EINVAL)?;
+    fn read(obj: &Object) -> Result<Self, Errno> {
+        let h = obj.header().ok_or(EINVAL)?;
         if h.kind != KIND_PROG || !matches!(h.ty, SOCK | 18) || h.max_entries > 4096 {
             return Err(EINVAL);
         }
-        let mut data = vec![0; h.data_len as usize];
-        if unsafe { libc::pread(file.as_raw_fd(), data.as_mut_ptr().cast(), data.len(), 0) }
-            != data.len() as isize
-        {
-            return Err(errno::EIO);
-        }
+
+        let data =
+            unsafe { std::slice::from_raw_parts(obj.address() as *const u8, h.data_len as usize) };
         let size = h.max_entries as usize * 8;
         let code = data.get(..size).ok_or(EINVAL)?.to_vec();
         let mut refs = data.get(size..).ok_or(EINVAL)?;
@@ -86,17 +79,8 @@ impl Program {
             let name = refs.get(4..4 + len).ok_or(EINVAL)?;
             refs = &refs[4 + len..];
             let path = objects_dir().join(std::ffi::OsStr::from_bytes(name));
-            // Kernel map access needs the shared header's write lock even
-            // for lookups. A read-only fd cannot back that writable mapping.
-            let map = PrivateFile::allocate(|| {
-                std::fs::File::options()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_CLOEXEC)
-                    .open(&path)
-            })
-            .map_err(io)?;
-            let map = mapped(map.as_raw_fd()).map_err(|error| (-error) as Errno)?;
+            let map = mapped_object(Object::by_key(&path).map_err(io)?)
+                .map_err(|error| (-error) as Errno)?;
             maps.insert(pc * 8, Kernel(map));
         }
         let p = Self { code, maps };
@@ -257,7 +241,7 @@ fn attachment(group: &Path, root: &Path, hook: u32) -> Result<PathBuf, Errno> {
     Ok(directory(hook).join(identity(group, root)?))
 }
 fn directory(hook: u32) -> PathBuf {
-    objects_dir().join(if hook == ATTACH {
+    PathBuf::from(if hook == ATTACH {
         "sock-create".into()
     } else {
         format!("sock-{hook}")
@@ -285,20 +269,7 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
         return Err(EBADF);
     }
     let path = attachment(&group, &root, hook)?;
-    // Serialize replacement/hierarchy checks across processes; execution sees
-    // either immutable program through the atomic rename.
-    let lock = PrivateFile::allocate(|| {
-        std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(objects_dir().join("sock-create.lock"))
-    })
-    .map_err(io)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(errno::last());
-    }
+    let mut hooks = Hooks::open(&objects_dir()).map_err(io)?;
     let program = if a[1] != 0 || !detach {
         Some(fdtab::pin_guest(a[1] as i32)?)
     } else {
@@ -307,12 +278,15 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     if detach {
         if let Some(p) = program {
             let (a, _) = read_header(p.descriptor().as_raw_fd()).ok_or(EINVAL)?;
-            let (b, _) = read_header(open(&path)?.as_raw_fd()).ok_or(EINVAL)?;
-            if a.id != b.id {
+            if Some(a.id) != hooks.access(&path, None, false).map_err(io)? {
                 return Err(ENOENT);
             }
         }
-        return std::fs::remove_file(path).map_err(io);
+        return hooks
+            .access(&path, None, true)
+            .map_err(io)?
+            .map(|_| ())
+            .ok_or(ENOENT);
     }
     let program = program.unwrap();
     let fd = program.descriptor().as_raw_fd();
@@ -325,51 +299,40 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     {
         return Err(EINVAL);
     }
-    let file = open(Path::new(std::ffi::OsStr::from_bytes(
-        object_path(fd).ok_or(EBADF)?.as_bytes(),
-    )))?;
-    Program::read(&file)?;
+    program_for(header.id)?;
     for ancestor in group
         .ancestors()
         .skip(1)
         .take_while(|p| p.starts_with(&root))
     {
-        if attachment(ancestor, &root, hook)?
-            .try_exists()
+        if hooks
+            .access(&attachment(ancestor, &root, hook)?, None, false)
             .map_err(io)?
+            .is_some()
         {
             return Err(EPERM);
         }
     }
-    fn has_program(group: &Path, root: &Path, hook: u32) -> Result<bool, Errno> {
+    fn has_program(hooks: &mut Hooks, group: &Path, root: &Path, hook: u32) -> Result<bool, Errno> {
         for entry in std::fs::read_dir(group).map_err(io)? {
             let entry = entry.map_err(io)?;
             if entry.file_type().map_err(io)?.is_dir()
-                && (attachment(&entry.path(), root, hook)?
-                    .try_exists()
+                && (hooks
+                    .access(&attachment(&entry.path(), root, hook)?, None, false)
                     .map_err(io)?
-                    || has_program(&entry.path(), root, hook)?)
+                    .is_some()
+                    || has_program(hooks, &entry.path(), root, hook)?)
             {
                 return Ok(true);
             }
         }
         Ok(false)
     }
-    if has_program(&group, &root, hook)? {
+    if has_program(&mut hooks, &group, &root, hook)? {
         return Err(EPERM);
     }
-    let dir = path.parent().unwrap();
-    std::fs::create_dir_all(dir).map_err(io)?;
-    let temporary = dir.join("next");
-    let source = object_path(fd).ok_or(EBADF)?;
-    // A failed previous replacement cannot leave an attachment in place.
-    match std::fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io(e)),
-    }
-    std::fs::hard_link(std::ffi::OsStr::from_bytes(source.as_bytes()), &temporary).map_err(io)?;
-    std::fs::rename(temporary, path).map_err(io)
+    hooks.access(&path, Some(header.id), false).map_err(io)?;
+    Ok(())
 }
 
 pub(crate) fn check() -> Result<(), Errno> {
@@ -386,12 +349,14 @@ pub(crate) fn check() -> Result<(), Errno> {
     let (uid, gid) = super::super::attrs::ids(super::super::attrs::REAL);
     for group in group.ancestors().take_while(|p| p.starts_with(&root)) {
         let path = attachment(group, &root, ATTACH)?;
-        let file = match open(&path) {
-            Ok(file) => file,
-            Err(ENOENT) => continue,
-            Err(e) => return Err(e),
+        let Some(id) = Hooks::open(&objects_dir())
+            .map_err(io)?
+            .access(&path, None, false)
+            .map_err(io)?
+        else {
+            continue;
         };
-        return if Program::read(&file)?.run(uid, gid, &[])? == 1 {
+        return if program_for(id)?.run(uid, gid, &[])? == 1 {
             Ok(())
         } else {
             Err(EPERM)
@@ -419,11 +384,30 @@ pub(crate) fn membership() -> Result<Vec<String>, Errno> {
         .collect()
 }
 
-// Immutable program files are replaced atomically. Cache decoded programs by
-// file identity, never the pin's pathname; map contents remain live. A warm
-// bind takes one stat per cgroup, no open/read/validation or map remapping.
-static BIND_PROGRAMS: Mutex<Option<HashMap<(u64, u64), Program>>> = Mutex::new(None);
-
+// Program extents are immutable for the boot. Resolve the attachment on
+// every call, but decode each program once. Its map references stay live.
+use std::sync::Arc;
+static BIND_PROGRAMS: Mutex<Option<HashMap<u64, Arc<Program>>>> = Mutex::new(None);
+fn program_for(id: u32) -> Result<Arc<Program>, Errno> {
+    let obj = Object::get(&objects_dir(), id).map_err(io)?;
+    if let Some(p) = BIND_PROGRAMS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&obj.address()))
+        .cloned()
+    {
+        return Ok(p);
+    }
+    let program = Arc::new(Program::read(&obj)?);
+    let mut cache = BIND_PROGRAMS.lock().unwrap();
+    let programs = cache.get_or_insert_with(HashMap::new);
+    if programs.len() >= 64 {
+        programs.clear()
+    }
+    programs.insert(obj.address(), program.clone());
+    Ok(program)
+}
 pub(crate) fn bind(
     groups: &[String],
     family: u32,
@@ -431,7 +415,6 @@ pub(crate) fn bind(
     ty: u32,
     address: &[u8],
 ) -> Result<(), Errno> {
-    use std::os::unix::fs::MetadataExt;
     let hook = match family {
         2 => 8,
         10 => 9,
@@ -456,29 +439,16 @@ pub(crate) fn bind(
     let dir = directory(hook);
     for group in groups {
         let path = dir.join(group);
-        let stat = match std::fs::metadata(&path) {
-            Ok(stat) => stat,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(io(e)),
+        let Some(id) = Hooks::open(&objects_dir())
+            .map_err(io)?
+            .access(&path, None, false)
+            .map_err(io)?
+        else {
+            continue;
         };
-        let mut cache = BIND_PROGRAMS.lock().unwrap();
-        let programs = cache.get_or_insert_with(HashMap::new);
-        let mut key = (stat.dev(), stat.ino());
-        if !programs.contains_key(&key) {
-            let file = open(&path)?;
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(file.as_raw_fd(), &mut stat) } != 0 {
-                return Err(errno::last());
-            }
-            key = (stat.st_dev as u64, stat.st_ino);
-            if programs.len() >= 64 {
-                programs.clear();
-            }
-            programs.insert(key, Program::read(&file)?);
-        }
         // Linux sock_addr returns EPERM unless bit 0 allows the operation.
         let (uid, gid) = super::super::attrs::ids(super::super::attrs::REAL);
-        return if programs[&key].run(uid, gid, &context)? & 1 != 0 {
+        return if program_for(id)?.run(uid, gid, &context)? & 1 != 0 {
             Ok(())
         } else {
             Err(EPERM)
@@ -582,10 +552,19 @@ mod tests {
         namespace.update_base(&base).unwrap();
         vfs::refresh_fuse_mounts().unwrap();
         let read = |path: &str| {
-            let fd = crate::sys::procfs::open(path, 0, libc::O_RDONLY).unwrap();
+            let fd = crate::sys::shared_files::opened(
+                crate::sys::procfs::open(path, 0, libc::O_RDONLY).unwrap(),
+            );
             assert!(fd >= 0, "{path}: {fd}");
-            let mut data = vec![0; 65536];
-            let n = unsafe { libc::pread(fd as i32, data.as_mut_ptr().cast(), data.len(), 0) };
+            let mut data = vec![0u8; 65536];
+            let n = fs::pread64([
+                fd as u64,
+                data.as_mut_ptr() as u64,
+                data.len() as u64,
+                0,
+                0,
+                0,
+            ]);
             assert!(n >= 0);
             data.truncate(n as usize);
             close(fd);
@@ -630,8 +609,7 @@ mod tests {
         let program = bpf([OBJ_GET, get.as_ptr() as u64, 16, 0, 0, 0]);
         assert!(program >= 0, "reopen loader pin: {program}");
         assert_eq!(attach_at(target, program, false), 0);
-        // The attachment is another name of the program's file; a pin of
-        // the attached program still names its object.
+        // Attached programs can still be pinned and reopened independently.
         let again = c"/sys/fs/bpf/netd_shared/prog_attached";
         let pin = [again.as_ptr() as u64, program as u64];
         assert_eq!(bpf([OBJ_PIN, pin.as_ptr() as u64, 16, 0, 0, 0]), 0);
@@ -722,11 +700,11 @@ mod tests {
         assert_eq!(socket(2, 5), -93);
         let allow = load(&constant(1));
         assert_eq!(attach_at(target, allow, false), 0);
-        assert!(object_path(allow as i32).is_some(), "before socket");
+        assert!(backing(allow as i32).is_some(), "before socket");
         close(socket(2, 2));
-        assert!(object_path(allow as i32).is_some(), "after socket4");
+        assert!(backing(allow as i32).is_some(), "after socket4");
         close(socket(10, 2));
-        assert!(object_path(allow as i32).is_some(), "after socket6");
+        assert!(backing(allow as i32).is_some(), "after socket6");
         assert_eq!(attach_at(target, 0, true), 0);
         assert_eq!(attach_at(target, 0, true), -(ENOENT as i64));
         close(socket(2, 2));

@@ -1,16 +1,8 @@
 //! Kernel files whose writes act rather than store: selinuxfs's `access`
 //! transaction, a thread's `comm`, a device's `uevent`.
 //!
-//! The fd is an unlinked file holding what a read returns, so reads, seeks
-//! and fstat stay native. A write goes to the file's handler instead; a
-//! reply replaces the contents and is read from the start, as a Linux
-//! transaction file answers the write that precedes the read. A refused
-//! write fails with the handler's errno.
-
-use std::sync::Arc;
-
-use super::fdtab::{self, Kind};
-use crate::errno::{self, Errno};
+//! The shared open description stores the serialized owner and reply.
+use crate::errno::Errno;
 
 /// The owner of the open file, independent of the process writing it.
 /// Fork carries this identity, never a callback or the opener's credentials.
@@ -22,21 +14,38 @@ pub enum Knob {
     SelinuxAccess,
     SelinuxContext,
     OomScoreAdj(i32),
+    TimerSlack(i32, i32),
     Comm(i32),
     Uevent(super::uevent::Device),
     FuseAbort(super::fuse::SessionKey),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Reply {
+    Unsigned(u64),
+    Signed(i32),
+    Access,
+}
+
 impl Knob {
-    fn request(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+    pub(super) fn request(&self, bytes: &[u8]) -> Result<Option<Reply>, Errno> {
         match self {
-            Self::MemfdNoexec => super::memfd::write_noexec(bytes),
-            Self::Ipv6(scope, name) => super::ipv6conf::write(*scope, name, bytes),
-            Self::SelinuxAttr(opener, name) => super::selinuxfs::write_attr(*opener, name, bytes),
-            Self::SelinuxAccess => Ok(Some(super::selinuxfs::access_reply())),
+            Self::MemfdNoexec => {
+                super::memfd::write_noexec(bytes).map(|v| Some(Reply::Unsigned(v.into())))
+            }
+            Self::Ipv6(scope, name) => {
+                super::ipv6conf::write(*scope, name, bytes).map(|v| v.map(Reply::Signed))
+            }
+            Self::SelinuxAttr(opener, name) => {
+                super::selinuxfs::write_attr(*opener, name, bytes).map(|()| None)
+            }
+            Self::SelinuxAccess => Ok(Some(Reply::Access)),
             // With no policy loaded every context is valid.
             Self::SelinuxContext => Ok(None),
             Self::OomScoreAdj(pid) => super::cred::write_oom_score_adj(*pid, bytes).map(|()| None),
+            Self::TimerSlack(pid, tid) => {
+                super::procfs::write_slack(*pid, *tid, bytes).map(|v| Some(Reply::Unsigned(v)))
+            }
             Self::Comm(tid) => super::procfs::write_comm(*tid, bytes).map(|()| None),
             Self::Uevent(dev) => super::uevent::synthesize(dev, bytes).map(|()| None),
             Self::FuseAbort(key) => super::fuse::abort(key).map(|()| None),
@@ -70,6 +79,11 @@ pub(super) fn save(k: &Knob, w: &mut super::fork_state::Writer) {
             w.u32(5);
             w.i32(*pid);
         }
+        Knob::TimerSlack(pid, tid) => {
+            w.u32(9);
+            w.i32(*pid);
+            w.i32(*tid);
+        }
         Knob::Comm(tid) => {
             w.u32(6);
             w.i32(*tid);
@@ -87,7 +101,7 @@ pub(super) fn save(k: &Knob, w: &mut super::fork_state::Writer) {
     }
 }
 
-pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
+pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Knob> {
     let k = match r.u32() {
         0 => Knob::MemfdNoexec,
         1 => {
@@ -105,6 +119,7 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
         2 => Knob::SelinuxAttr(r.i32(), r.str()),
         3 => Knob::SelinuxAccess,
         4 => Knob::SelinuxContext,
+        9 => Knob::TimerSlack(r.i32(), r.i32()),
         5 => Knob::OomScoreAdj(r.i32()),
         6 => Knob::Comm(r.i32()),
         7 => Knob::Uevent(super::uevent::Device {
@@ -118,59 +133,20 @@ pub(super) fn load(r: &mut super::fork_state::Reader) -> Option<Arc<Knob>> {
             return None;
         }
     };
-    r.intact().then(|| Arc::new(k))
-}
-
-/// A knob fd reading `contents`, whose writes go to its owner.
-pub fn open(contents: &[u8], cloexec: bool, owner: Knob) -> i64 {
-    let fd = super::procfs::content_fd_unpublished(contents, cloexec);
-    if fd >= 0 {
-        fdtab::insert(fd as i32, Kind::Knob(Arc::new(owner)));
-        if let Err(error) = fdtab::publish_guest(fd as i32) {
-            fdtab::on_close(fd as i32);
-            unsafe {
-                libc::close(fd as i32);
-            }
-            return -(error as i64);
-        }
-    }
-    fd
-}
-
-/// write/writev on a knob: the whole write is one request.
-pub fn write(fd: i32, k: &Knob, iov: &[libc::iovec]) -> i64 {
-    let mut req = Vec::new();
-    for v in iov {
-        // SAFETY: guest buffers.
-        req.extend_from_slice(&user_try!(super::user_memory::read_exact(
-            v.iov_base as u64,
-            v.iov_len
-        )));
-    }
-    let reply = match k.request(&req) {
-        Ok(reply) => reply,
-        Err(e) => return -(e as i64),
-    };
-    if let Some(reply) = reply {
-        // SAFETY: rewriting our own unlinked file.
-        unsafe {
-            libc::ftruncate(fd, 0);
-            if libc::pwrite(fd, reply.as_ptr().cast(), reply.len(), 0) < 0 {
-                return -(errno::last() as i64);
-            }
-            libc::lseek(fd, 0, libc::SEEK_SET);
-        }
-    }
-    req.len() as i64
+    r.intact().then_some(k)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{control, fdtab::Kind};
     use super::super::{
+        fdtab,
         fork_state::{Reader, Writer},
         ipv6conf::Scope,
     };
     use super::*;
+    use crate::errno;
+    use std::sync::Arc;
 
     #[test]
     fn fork_preserves_every_owner_and_rejects_damage() {
@@ -183,6 +159,7 @@ mod tests {
             Knob::SelinuxAccess,
             Knob::SelinuxContext,
             Knob::OomScoreAdj(43),
+            Knob::TimerSlack(43, 44),
             Knob::Comm(44),
             Knob::Uevent(super::super::uevent::Device {
                 devpath: "/devices/virtual/input/input0/event0".into(),
@@ -198,7 +175,7 @@ mod tests {
             save(&owner, &mut w);
             let bytes = w.into_bytes();
             let mut r = Reader::new(&bytes);
-            assert_eq!(*load(&mut r).unwrap(), owner);
+            assert_eq!(load(&mut r).unwrap(), owner);
             assert!(r.ok());
             for end in 0..bytes.len() {
                 let mut r = Reader::new(&bytes[..end]);
@@ -224,10 +201,7 @@ mod tests {
         save(&Knob::SelinuxAccess, &mut w);
         let bytes = w.into_bytes();
         let k = load(&mut Reader::new(&bytes)).unwrap();
-        assert_eq!(
-            k.request(b"request").unwrap().unwrap(),
-            b"ffffffff ffffffff 0 ffffffff 0 0"
-        );
+        assert_eq!(k.request(b"request").unwrap().unwrap(), Reply::Access);
         let mut w = Writer::default();
         save(&Knob::Comm(i32::MAX), &mut w);
         let bytes = w.into_bytes();
@@ -259,11 +233,21 @@ mod tests {
             return;
         }
         let _view = crate::vfs::test_view();
-        let fd = open(b"", true, Knob::SelinuxAccess) as i32;
+        let fd = super::super::shared_files::opened(control::transaction(
+            "/sys/fs/selinux/access",
+            b"",
+            2 | super::super::fs::O_CLOEXEC,
+            Some(Knob::SelinuxAccess),
+        )) as i32;
         assert!(fd >= 0);
         let alias = super::super::fs::dup([fd as u64, 0, 0, 0, 0, 0]) as i32;
         assert!(alias >= 0);
-        let noexec = open(b"0\n", false, Knob::MemfdNoexec) as i32;
+        let noexec = super::super::shared_files::opened(control::transaction(
+            "/proc/sys/vm/memfd_noexec",
+            b"0\n",
+            2,
+            Some(Knob::MemfdNoexec),
+        )) as i32;
         assert!(noexec >= 0);
         let mut w = Writer::default();
         fdtab::fork_save(&mut w);
@@ -275,19 +259,19 @@ mod tests {
         let mut r = Reader::new(&bytes);
         fdtab::fork_restore(&mut r);
         assert!(r.ok(), "{}", r.diagnostic());
-        let Some(Kind::Knob(original)) = fdtab::get(fd) else {
+        let Some(Kind::Snapshot(original)) = fdtab::get(fd) else {
             panic!("lost knob");
         };
-        let Some(Kind::Knob(copy)) = fdtab::get(alias) else {
+        let Some(Kind::Snapshot(copy)) = fdtab::get(alias) else {
             panic!("lost alias");
         };
-        let Some(Kind::Knob(sysctl)) = fdtab::get(noexec) else {
+        let Some(Kind::Snapshot(sysctl)) = fdtab::get(noexec) else {
             panic!("lost sysctl");
         };
         assert!(Arc::ptr_eq(&original, &copy));
         assert!(!Arc::ptr_eq(&original, &sysctl));
-        assert_eq!(*original, Knob::SelinuxAccess);
-        assert_eq!(*sysctl, Knob::MemfdNoexec);
+        assert_eq!(&*original, "/sys/fs/selinux/access");
+        assert_eq!(&*sysctl, "/proc/sys/vm/memfd_noexec");
         // SAFETY: querying flags of our live descriptors.
         assert_ne!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -302,18 +286,42 @@ mod tests {
             iov_base: req.as_ptr().cast_mut().cast(),
             iov_len: req.len(),
         };
-        assert_eq!(write(alias, &copy, &[iov]), req.len() as i64);
         let mut reply = [0u8; 64];
-        // SAFETY: our descriptor and writable reply buffer.
-        let n = unsafe { libc::read(fd, reply.as_mut_ptr().cast(), reply.len()) };
-        assert!(n >= 0);
-        assert_eq!(&reply[..n as usize], b"ffffffff ffffffff 0 ffffffff 0 0");
+        for _ in 0..2 {
+            assert_eq!(control::snapshot_write(alias, &[iov]), req.len() as i64);
+            let output = libc::iovec {
+                iov_base: reply.as_mut_ptr().cast(),
+                iov_len: reply.len(),
+            };
+            let n = control::snapshot_read(fd, &[output], None);
+            assert!(n >= 0);
+            assert_eq!(&reply[..n as usize], b"ffffffff ffffffff 0 ffffffff 0 0");
+            assert_eq!(control::snapshot_read(alias, &[output], None), 0);
+        }
         // The deserialized owner must consult the writer, not saved credentials.
         let mut id = super::super::cred::current();
         id.cap_eff &= !(1 << super::super::cred::CAP_SYS_ADMIN);
         super::super::cred::init(id, None);
-        assert_eq!(sysctl.request(b"0"), Err(errno::EPERM));
-        assert_eq!(sysctl.request(b"junk"), Err(errno::EPERM));
+        assert_eq!(
+            control::snapshot_write(
+                noexec,
+                &[libc::iovec {
+                    iov_base: b"0".as_ptr().cast_mut().cast(),
+                    iov_len: 1
+                }]
+            ),
+            -(errno::EPERM as i64)
+        );
+        assert_eq!(
+            control::snapshot_write(
+                noexec,
+                &[libc::iovec {
+                    iov_base: b"junk".as_ptr().cast_mut().cast(),
+                    iov_len: 4
+                }]
+            ),
+            -(errno::EPERM as i64)
+        );
         for fd in [fd, alias, noexec] {
             assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
         }

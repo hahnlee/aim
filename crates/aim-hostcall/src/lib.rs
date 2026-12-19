@@ -92,6 +92,34 @@ pub mod module {
     pub const MEMORY: u32 = 10;
     /// Vulkan over the host's MoltenVK (the Vulkan driver's host side).
     pub const VULKAN: u32 = 11;
+    /// Read-only system image queries.
+    pub const IMAGE: u32 = 12;
+    /// Guest CPU topology as exposed by sysfs.
+    pub const CPU: u32 = 13;
+}
+
+/// Module [`module::CPU`]. No arguments or retained state.
+pub mod cpu {
+    pub const VERSION: u32 = 2;
+    /// Number of possible CPUs, independent of the caller's affinity.
+    pub const FN_POSSIBLE: u32 = 1;
+    /// Online CPUs, independent of the caller's affinity (version 2).
+    pub const FN_ONLINE: u32 = 2;
+}
+
+/// Module [`module::IMAGE`]. No state is retained across calls.
+pub mod image {
+    pub const VERSION: u32 = 1;
+    /// Zero only if the supplied absolute path is already canonical.
+    /// A negative result delegates the entire operation to bionic.
+    pub const FN_CHECK_PATH: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct CheckPath {
+        /// Address of a NUL-terminated guest path.
+        pub path: u64,
+    }
 }
 
 /// Module [`module::HEALTH`]: the host's battery, for
@@ -187,6 +215,8 @@ pub mod gpu {
     /// Order the current context's subsequent commands after a sync_file
     /// without blocking the CPU ([`Wait`]). Returns 0 or `-EINVAL`.
     pub const FN_WAIT: u32 = 5;
+    /// Import a buffer with its borrowed backing fd for a separate renderer.
+    pub const FN_IMPORT_FD: u32 = 6;
     /// Forwarded entry point `i` of the generated table
     /// (`tools/gen-gpu-thunks.py`) is function `FN_TABLE_BASE + i`. Its
     /// argument block is the callee's register image, 8 bytes per value:
@@ -225,6 +255,14 @@ pub mod gpu {
         pub format: i32,
         /// Out: the `EGLImage`.
         pub image: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct ImportFd {
+        pub buffer: ImportBuffer,
+        pub fd: i32,
+        pub reserved: u32,
     }
 
     /// Argument block of [`FN_PRESENT`].
@@ -1447,6 +1485,11 @@ pub mod guest {
     /// Import a mapped graphics buffer into ANGLE as an `EGLImage`.
     pub fn gpu_import_buffer(args: &mut gpu::ImportBuffer) -> Result<(), Errno> {
         call_with(module::GPU, gpu::FN_IMPORT_BUFFER, args).map(drop)
+    }
+
+    /// Import the same memory in a renderer process.
+    pub fn gpu_import_fd(args: &mut gpu::ImportFd) -> Result<(), Errno> {
+        call_with(module::GPU, gpu::FN_IMPORT_FD, args).map(drop)
     }
 
     /// Copy the current draw surface into an imported buffer.

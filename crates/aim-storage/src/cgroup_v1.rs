@@ -438,7 +438,7 @@ fn parse_int(s: &str, signed: bool) -> Result<i128, i32> {
 fn default_value(c: Controller, f: File, parent: Option<&Path>) -> String {
     let parent_value = |name: &str| {
         parent
-            .and_then(|p| fs::read_to_string(p.join(name)).ok())
+            .and_then(|p| crate::kernfs::read_to_string(p.join(name)).ok())
             .unwrap_or_default()
     };
     let inherited = |name: &str| {
@@ -496,8 +496,9 @@ pub fn populate(
     let mut made = Vec::new();
     for (name, f, mode) in files(c, parent.is_none()) {
         let path = dir.join(&name);
-        fs::write(&path, default_value(c, f, parent))?;
-        made.push((path, mode));
+        if crate::kernfs::create(&path, mode, default_value(c, f, parent))? {
+            made.push((path, mode));
+        }
     }
     Ok(made)
 }
@@ -508,11 +509,11 @@ fn parent_of<'a>(dir: &'a Path, root: &Path) -> Option<&'a Path> {
 }
 
 fn read_flag(dir: &Path, name: &str) -> bool {
-    fs::read_to_string(dir.join(name)).is_ok_and(|v| v.trim() == "1")
+    crate::kernfs::read_to_string(dir.join(name)).is_ok_and(|v| v.trim() == "1")
 }
 
 fn read_list(dir: &Path, name: &str) -> Vec<usize> {
-    fs::read_to_string(dir.join(name))
+    crate::kernfs::read_to_string(dir.join(name))
         .ok()
         .and_then(|v| parse_list(v.trim(), NR_CPUS).ok())
         .unwrap_or_default()
@@ -602,7 +603,7 @@ fn validate_cpuset(dir: &Path, root: &Path, trial: &Cpuset, populated: bool) -> 
 }
 
 fn store(path: &Path, value: &str) -> Result<(), i32> {
-    fs::write(path, value).map_err(|_| EIO)
+    crate::kernfs::write(path, value).map_err(|_| EIO)
 }
 
 /// `cgroup_parse_float(s, 2)`: a decimal with up to two places, in
@@ -798,12 +799,21 @@ pub fn group_path(dir: &Path, root: &Path) -> String {
     }
 }
 
-/// The file next to the hierarchy at `root` that holds which group each
-/// task is in.
-pub fn state_path(root: &Path) -> PathBuf {
-    let mut name = root.file_name().unwrap_or_default().to_os_string();
-    name.push(".tasks");
-    root.with_file_name(name)
+/// The hierarchy directory identifies one generation in the kernfs table.
+pub fn membership(root: &fs::File) -> io::Result<String> {
+    use std::os::fd::AsRawFd;
+    String::from_utf8(crate::kernfs::members(root.as_raw_fd(), None)?)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+pub fn membership_at(root: &Path) -> io::Result<String> {
+    String::from_utf8(crate::kernfs::members_at(root)?)
+        .map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+pub fn set_membership(root: &fs::File, data: &[u8]) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    crate::kernfs::members(root.as_raw_fd(), Some(data)).map(drop)
 }
 
 /// A process's start time, which tells it from a later one of the same pid.
@@ -850,14 +860,33 @@ impl Membership {
     /// The group of thread `tid` started at `start` listed in `text`, as
     /// `parse(text)` would find it first, without parsing the rest.
     pub fn thread_group(text: &str, tid: i32, start: Start) -> Option<&str> {
-        text.lines().find_map(|line| {
-            let mut f = line.splitn(5, '\t');
-            if f.next()? != "T" || f.next()?.parse::<i32>().ok()? != tid {
+        Self::thread_entries(text, |id| id == tid)
+            .find_map(|(_, saved, group)| (saved == start).then_some(group))
+    }
+
+    /// Exit removes all valid records for this tid, even from an older birth.
+    pub fn has_thread(text: &str, tid: i32) -> bool {
+        Self::thread_entries(text, |id| id == tid).next().is_some()
+    }
+
+    /// A birth must copy an explicit group or remove a recycled TID.
+    pub fn needs_inheritance(text: &str, creator: i32, start: Start, tid: i32) -> bool {
+        Self::thread_entries(text, |id| id == creator || id == tid)
+            .any(|(id, saved, _)| id == tid || saved == start)
+    }
+
+    fn thread_entries(
+        text: &str,
+        select: impl Fn(i32) -> bool,
+    ) -> impl Iterator<Item = (i32, Start, &str)> {
+        text.lines().filter_map(move |line| {
+            let mut f = line.strip_prefix("T\t")?.splitn(4, '\t');
+            let id = f.next()?.parse().ok()?;
+            if !select(id) {
                 return None;
             }
-            let saved: Start = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
-            let group = f.next()?;
-            (saved == start).then_some(group)
+            let saved = (f.next()?.parse().ok()?, f.next()?.parse().ok()?);
+            Some((id, saved, f.next()?))
         })
     }
 
@@ -954,17 +983,20 @@ mod tests {
     fn cpusets_validate_against_parent_children_and_tasks() {
         let top = root("cpuset");
         populate(Controller::Cpuset, &top, None).unwrap();
-        let online = fs::read_to_string(top.join("cpus")).unwrap();
+        let online = crate::kernfs::read_to_string(top.join("cpus")).unwrap();
         let a = top.join("a");
         fs::create_dir(&a).unwrap();
         populate(Controller::Cpuset, &a, Some(&top)).unwrap();
-        assert_eq!(fs::read_to_string(a.join("cpus")).unwrap(), "\n");
+        assert_eq!(crate::kernfs::read_to_string(a.join("cpus")).unwrap(), "\n");
         let w = |dir: &Path, f, v: &str, populated| write(f, dir, &top, v.as_bytes(), 0, populated);
         assert_eq!(w(&top, File::Cpus, "0", false), Err(EACCES));
         w(&a, File::Mems, "0", false).unwrap();
         w(&a, File::Cpus, "0", true).unwrap();
         assert_eq!(w(&a, File::Cpus, "", true), Err(ENOSPC));
-        assert_eq!(fs::read_to_string(a.join("effective_cpus")).unwrap(), "0\n");
+        assert_eq!(
+            crate::kernfs::read_to_string(a.join("effective_cpus")).unwrap(),
+            "0\n"
+        );
         assert_eq!(w(&a, File::Mems, "1", false), Err(ERANGE));
         // A child must stay within its parent, the parent cover its children.
         let b = a.join("b");
@@ -980,9 +1012,12 @@ mod tests {
         let c = a.join("c");
         fs::create_dir(&c).unwrap();
         populate(Controller::Cpuset, &c, Some(&a)).unwrap();
-        assert_eq!(fs::read_to_string(c.join("cpus")).unwrap(), "0\n");
         assert_eq!(
-            fs::read_to_string(c.join("cgroup.clone_children")).unwrap(),
+            crate::kernfs::read_to_string(c.join("cpus")).unwrap(),
+            "0\n"
+        );
+        assert_eq!(
+            crate::kernfs::read_to_string(c.join("cgroup.clone_children")).unwrap(),
             "1\n"
         );
         fs::remove_dir_all(&top).unwrap();
@@ -998,12 +1033,15 @@ mod tests {
         let w = |dir: &Path, f, v: &str| write(f, dir, &top, v.as_bytes(), 0, false);
         assert_eq!(w(&top, File::Shares, "512"), Err(EINVAL));
         w(&g, File::Shares, "1").unwrap();
-        assert_eq!(fs::read_to_string(g.join("cpu.shares")).unwrap(), "2\n");
+        assert_eq!(
+            crate::kernfs::read_to_string(g.join("cpu.shares")).unwrap(),
+            "2\n"
+        );
         assert_eq!(w(&g, File::Idle, "2"), Err(EINVAL));
         assert_eq!(w(&g, File::UclampLatencySensitive, "2"), Err(EINVAL));
         w(&g, File::UclampMin, "1").unwrap();
         assert_eq!(
-            fs::read_to_string(g.join("cpu.uclamp.min")).unwrap(),
+            crate::kernfs::read_to_string(g.join("cpu.uclamp.min")).unwrap(),
             "1.00\n"
         );
         let blk = root("blkio");
@@ -1011,7 +1049,7 @@ mod tests {
         let w = |f, v: &str, off| write(f, &blk, &blk, v.as_bytes(), off, false);
         w(File::PrioClass, "idle\n", 0).unwrap();
         assert_eq!(
-            fs::read_to_string(blk.join("blkio.prio.class")).unwrap(),
+            crate::kernfs::read_to_string(blk.join("blkio.prio.class")).unwrap(),
             "idle\n"
         );
         assert_eq!(w(File::PrioClass, "idle", 4), Err(EIO));
@@ -1032,10 +1070,6 @@ mod tests {
         assert!(!m.names("/top"));
         assert!(m.names("/"));
         assert_eq!(group_path(Path::new("/r/a/b"), Path::new("/r")), "/a/b");
-        assert_eq!(
-            state_path(Path::new("/run/cgroup-v1/cpu")),
-            Path::new("/run/cgroup-v1/cpu.tasks")
-        );
     }
 
     #[test]
@@ -1049,6 +1083,9 @@ mod tests {
         assert_eq!(Membership::thread_group(text, 8, (1, 3)), Some("/old"));
         // A process entry and a malformed line are no thread's.
         assert_eq!(Membership::thread_group(text, 7, (1, 2)), None);
+        assert!(!Membership::has_thread(text, 7));
+        assert!(Membership::has_thread(text, 8));
+        assert!(!Membership::has_thread("T\t8\t1\tbad\t/old", 8));
         assert_eq!(Membership::parse(text).threads.len(), 3);
     }
 }

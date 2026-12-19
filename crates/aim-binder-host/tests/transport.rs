@@ -35,6 +35,25 @@ fn wait_readable(fd: i32) {
 static NAME: AtomicU32 = AtomicU32::new(0);
 
 #[test]
+fn inherit_requires_the_live_guest_endpoint() {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
+    let name = format!("dev.aim.test.inherit.{}", std::process::id());
+    let _server = Server::start(&name).unwrap();
+    let client = Client::connect(&name).unwrap();
+    let file = open(&client, 1000, "u:r:system_server:s0");
+    let (other, _peer) = UnixStream::pair().unwrap();
+    assert_eq!(
+        client.inherit(other.as_raw_fd()),
+        Err(aim_binder_driver::errno::EBADF)
+    );
+    let port = client.inherit(file.fd).unwrap();
+    assert_eq!(port, file.port);
+    aim_binder_host::mach::release_send(port);
+    // SAFETY: the test owns the guest endpoint.
+    unsafe { libc::close(file.fd) };
+}
+
+#[test]
 fn transaction_with_fd_readiness_reply_and_release() {
     let name = format!(
         "dev.aim.test.binder-host.{}.{}",
@@ -244,6 +263,53 @@ fn a_restarted_write_read_with_its_writes_consumed() {
     assert_eq!(WriteRead::decode(&arg).write_consumed, write.len() as u64);
 }
 
+#[test]
+fn plain_transactions_preserve_bytes_and_zero_reused_padding() {
+    let name = format!("dev.aim.test.plain.{}", std::process::id());
+    let _server = Server::start(&name).unwrap();
+    let client = Client::connect(&name).unwrap();
+    let mgr = open(&client, 1000, "u:r:servicemanager:s0");
+    let caller = open(&client, 10_001, "u:r:shell:s0");
+    mgr.ioctl(10, BINDER_SET_CONTEXT_MGR, 0, &mut Own).unwrap();
+    let mut enter = Vec::new();
+    cmd(&mut enter, BC_ENTER_LOOPER, &[]);
+    write_read(&mgr, 10, &enter, false).unwrap();
+
+    let mut previous = None;
+    for len in [16384, 16381, 8, 1, 0] {
+        let data = vec![0xa5; len];
+        let call = TransactionData {
+            flags: TF_ONE_WAY,
+            data_size: len as u64,
+            buffer: data.as_ptr() as u64,
+            ..Default::default()
+        };
+        let mut write = Vec::new();
+        cmd(&mut write, BC_TRANSACTION, &call.encode());
+        write_read(&caller, 11, &write, true).unwrap();
+        let read = write_read(&mgr, 10, &[], true).unwrap();
+        let tr = returns(&read)
+            .into_iter()
+            .find_map(|(cmd, tr)| (cmd == BR_TRANSACTION).then_some(tr).flatten())
+            .unwrap();
+        assert_eq!(tr.data_size, len as u64);
+        if let Some(buffer) = previous {
+            assert_eq!(tr.buffer, buffer);
+        }
+        previous = Some(tr.buffer);
+        // SAFETY: the allocated buffer covers at least one aligned word
+        // and remains live until BC_FREE_BUFFER below.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(tr.buffer as *const u8, len.max(1).next_multiple_of(8))
+        };
+        assert_eq!(&bytes[..len], data);
+        assert!(bytes[len..].iter().all(|&b| b == 0));
+        write.clear();
+        cmd(&mut write, BC_FREE_BUFFER, &tr.buffer.to_le_bytes());
+        write_read(&mgr, 10, &write, false).unwrap();
+    }
+}
+
 /// A one-way call carrying more fds than a thread keeps placeholders for
 /// (Chrome's `IChildProcessService.setupConnection` passes its child a
 /// dozen or more): the reader gets every file, none is dropped (#256).
@@ -427,9 +493,11 @@ fn more_waiting_threads_than_workers() {
         &mut Own,
     )
     .unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
     let all_delivered = std::sync::Arc::new(std::sync::Barrier::new(n));
     for i in 0..n {
         let all_delivered = all_delivered.clone();
+        let done = done.clone();
         std::thread::spawn(move || {
             let tid = 1000 + i as i32;
             let mut enter = Vec::new();
@@ -448,11 +516,21 @@ fn more_waiting_threads_than_workers() {
             let mut reply = Vec::new();
             cmd(&mut reply, BC_FREE_BUFFER, &call.buffer.to_le_bytes());
             cmd(&mut reply, BC_REPLY, &TransactionData::default().encode());
-            write_read(&mgr, tid, &reply, false).unwrap();
+            // Half the loopers also read their completion. Neither group
+            // submits a further request to drive the worker's queued reply.
+            let read = i % 2 == 0;
+            let ack = write_read(&mgr, tid, &reply, read).unwrap();
+            if read {
+                assert!(
+                    returns(&ack)
+                        .iter()
+                        .any(|(c, _)| *c == BR_TRANSACTION_COMPLETE)
+                );
+            }
+            done.send(()).unwrap();
         });
     }
     let caller = open(&client, 10_001, "u:r:shell:s0");
-    let (done, finished) = std::sync::mpsc::channel();
     for i in 0..n {
         let done = done.clone();
         std::thread::spawn(move || {
@@ -470,10 +548,11 @@ fn more_waiting_threads_than_workers() {
             done.send(()).unwrap();
         });
     }
-    for _ in 0..n {
+    drop(done);
+    for _ in 0..2 * n {
         finished
             .recv_timeout(Duration::from_secs(20))
-            .expect("a call never completed");
+            .expect("a caller or looper never completed");
     }
 }
 

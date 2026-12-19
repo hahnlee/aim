@@ -57,7 +57,7 @@ use crate::vfs::{self, Area, Resolved};
 
 mod hotplug;
 pub(super) use hotplug::refresh as refresh_hotplug;
-pub(super) use hotplug::watch;
+pub(super) use hotplug::{restart_child, watch};
 
 /// `INPUT_MAJOR`, and the first minor of the evdev nodes.
 const INPUT_MAJOR: u32 = 13;

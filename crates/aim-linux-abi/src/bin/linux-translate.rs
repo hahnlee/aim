@@ -243,8 +243,13 @@ fn main() {
             });
         }
     });
+    let mut t = totals.into_inner().unwrap();
+    if t.errors.is_empty()
+        && let Err(error) = cache.publish_image_index()
+    {
+        t.errors.push(format!("image path index: {error}"));
+    }
     let elapsed = start.elapsed();
-    let t = totals.into_inner().unwrap();
     let (alloc, logical, nfiles) = tree_size(&cache_dir);
 
     println!("cache:           {}", cache_dir.display());

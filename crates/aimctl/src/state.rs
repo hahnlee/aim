@@ -12,6 +12,7 @@
 //! apps/       the launcher apps' shims (window mode)
 //! ```
 
+use crate::args::DisplayMode;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
@@ -129,7 +130,7 @@ pub struct State {
     pub pid: u32,
     /// guest-init, once started.
     pub guest: Option<u32>,
-    pub windows: bool,
+    pub mode: DisplayMode,
     /// Seconds since the Unix epoch.
     pub started: u64,
     pub inputs: crate::inputs::Inputs,
@@ -137,14 +138,18 @@ pub struct State {
 
 impl State {
     pub fn to_text(&self) -> String {
-        format!(
+        let mut text = format!(
             "pid={}\nguest={}\nmode={}\nstarted={}\n{}",
             self.pid,
             self.guest.map_or(String::new(), |p| p.to_string()),
-            if self.windows { "windows" } else { "device" },
+            self.mode.name(),
             self.started,
             self.inputs.to_text()
-        )
+        );
+        if let DisplayMode::Headless(hz) = self.mode {
+            text.push_str(&format!("refresh_rate={hz}\n"));
+        }
+        text
     }
 
     pub fn parse(text: &str) -> Result<State, String> {
@@ -178,9 +183,12 @@ impl State {
                         .map_err(|_| "state: bad guest".to_string())?,
                 )?),
             },
-            windows: match field("mode")? {
-                "windows" => true,
-                "device" => false,
+            mode: match field("mode")? {
+                "windows" => DisplayMode::Windows,
+                "device" => DisplayMode::Device,
+                "headless" => DisplayMode::Headless(aim_host_display::parse_headless_refresh_rate(
+                    field("refresh_rate")?,
+                )?),
                 _ => return Err("state: bad mode".into()),
             },
             started: number("started")?,
@@ -272,20 +280,24 @@ mod tests {
             State {
                 pid: 12,
                 guest: Some(34),
-                windows: true,
+                mode: DisplayMode::Windows,
                 started: 1_790_000_000,
                 inputs: crate::inputs::Inputs::default(),
             },
             State {
                 pid: 12,
                 guest: None,
-                windows: false,
+                mode: DisplayMode::Device,
                 started: 5,
                 inputs: crate::inputs::Inputs::default(),
             },
         ] {
             assert_eq!(State::parse(&state.to_text()).unwrap(), state);
         }
+        let headless =
+            State::parse("pid=12\nguest=34\nmode=headless\nstarted=5\nrefresh_rate=120\n").unwrap();
+        assert_eq!(headless.mode, DisplayMode::Headless(120));
+        assert_eq!(State::parse(&headless.to_text()).unwrap(), headless);
         assert!(State::parse("pid=1\nguest=\nmode=phone\nstarted=0\n").is_err());
         assert!(State::parse("pid=1\nmode=device\nstarted=0\n").is_err());
         assert!(State::parse("pid=x\nguest=\nmode=device\nstarted=0\n").is_err());
@@ -296,7 +308,7 @@ mod tests {
         let state = State {
             pid: 1,
             guest: Some(i32::MAX as u32),
-            windows: false,
+            mode: DisplayMode::Device,
             started: 2,
             inputs: crate::inputs::Inputs::default(),
         };
@@ -329,7 +341,7 @@ mod tests {
         let state = State {
             pid: 1,
             guest: None,
-            windows: false,
+            mode: DisplayMode::Device,
             started: 2,
             inputs: crate::inputs::Inputs::default(),
         };
@@ -352,7 +364,7 @@ mod tests {
         let state = State {
             pid: 1,
             guest: Some(2),
-            windows: false,
+            mode: DisplayMode::Device,
             started: 3,
             inputs: crate::inputs::Inputs::default(),
         };

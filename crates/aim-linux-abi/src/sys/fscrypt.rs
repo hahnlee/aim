@@ -71,6 +71,9 @@ fn io(error: std::io::Error) -> Errno {
 }
 
 fn owner() -> Result<Option<&'static Owner>, Errno> {
+    if crate::vfs::data_pending() {
+        return Ok(None);
+    }
     static OWNER: OnceLock<Result<Option<Owner>, Errno>> = OnceLock::new();
     let Some(runtime) = crate::vfs::runtime_dir() else {
         return Ok(None);
@@ -149,14 +152,14 @@ pub(super) fn encrypted(host: Host) -> Result<bool, Errno> {
 /// `fscrypt_prepare_new_inode`: `child`, just created in `parent` (on
 /// host device `device`), takes the parent's policy with a nonce of its
 /// own.
-pub(super) fn inherit(parent: Host, device: i32, child: Host) -> Result<(), Errno> {
+pub(super) fn inherit(parent: Host, device: i32, child: Host, mode: u16) -> Result<(), Errno> {
     if !active()? || owner()?.is_none_or(|owner| owner.device() != device as u64) {
         return Ok(());
     }
     let Some(context) = context(parent) else {
         return Ok(());
     };
-    if !encryptable(host_type(child)?) {
+    if !encryptable(mode & libc::S_IFMT) {
         return Ok(());
     }
     store(child, &renewed(&context))
@@ -661,11 +664,13 @@ pub(super) fn removed(inode: Option<u64>) -> Result<(), Errno> {
 }
 
 /// Whether the host path `host`, of a guest path in `area`, is off the data
-/// filesystem, so that it has no policy: in the tree of a read-only image
-/// root on another host filesystem. A writable area, or a bind of the data
-/// filesystem (read-only ones included, which are image areas), may be on
-/// it.
+/// filesystem, so that it has no policy. Kernfs holds synthetic nodes and
+/// recorded values. A read-only bind can still name data, so image paths
+/// qualify only under a root on a separate filesystem.
 pub(crate) fn off_data(host: &std::path::Path, area: crate::vfs::Area) -> Result<bool, Errno> {
+    if area == crate::vfs::Area::Kernfs {
+        return Ok(true);
+    }
     static IMAGE_DEVICE: OnceLock<Option<u64>> = OnceLock::new();
     if area != crate::vfs::Area::Image
         || !crate::vfs::read_only_root()
@@ -695,7 +700,11 @@ pub(super) fn open(resolved: &crate::vfs::Resolved) -> Result<(), Errno> {
             std::path::Path::new(std::ffi::OsStr::from_bytes(host.to_bytes())),
             resolved.area,
         )?
-        && host_type(Host::Path(host)).is_ok_and(|kind| kind == libc::S_IFREG)
+        && let Ok(stat) = host_stat(Host::Path(host))
+        && stat.st_mode & libc::S_IFMT == libc::S_IFREG
+        // Writable binds can point outside DATA. Only the policy owner's
+        // filesystem can supply an encrypted regular file.
+        && owner()?.is_some_and(|owner| owner.device() == stat.st_dev as u64)
         && locked(Host::Path(host))?.is_some()
     {
         return Err(ENOKEY);
@@ -1700,6 +1709,25 @@ mod tests {
         add(&dir, &raw, &root()).unwrap();
         assert!(!locking().unwrap());
         std::fs::remove_dir_all(&host).unwrap();
+    }
+
+    #[test]
+    fn kernfs_excludes_nested_data_mounts_from_its_policy_exemption() {
+        use crate::vfs::{self, Area};
+        let (_guard, view) = vfs::test_view();
+        let sys = "/sys/fscrypt-test";
+        let data = "/sys/fscrypt-test/data";
+        vfs::add_mount(sys, view.join("run/kernfs"), Area::Kernfs, "sysfs", "sysfs").unwrap();
+        vfs::add_mount(data, view.join("data"), Area::Writable, "/data", "bind").unwrap();
+        let check = |guest| {
+            let (host, area) = vfs::lookup(guest);
+            off_data(&host, area).unwrap()
+        };
+        assert!(check("/sys/fscrypt-test/value"));
+        assert!(!check("/sys/fscrypt-test/data/file"));
+        assert!(vfs::remove_mount(data).unwrap());
+        assert!(check("/sys/fscrypt-test/data/file"));
+        assert!(vfs::remove_mount(sys).unwrap());
     }
 
     #[test]

@@ -36,7 +36,7 @@ const USAGE: &str = "usage: linux-run [OPTIONS] PROGRAM [ARGS...]
   --runtime DIR          the kernel state directory of a run without a path
                          map, shared by its processes (made when absent)
   --mount-namespace-from-init  explicitly enter the running init current namespace
-  --cache DIR            translation cache directory
+  --cache DIR            translation cache directory (default ~/Library/Caches/aim/translated)
   --no-cache             rewrite every file at load time
   --binder NAME          binder host serving the binder device nodes
   --gpu DIR              host GPU libraries (ANGLE) for the GLES driver
@@ -67,7 +67,7 @@ const USAGE: &str = "usage: linux-run [OPTIONS] PROGRAM [ARGS...]
   --exec EXECFN          PROGRAM is followed by the full argv (argv[0]
                          included) and EXECFN is AT_EXECFN, as after execve
 
-  linux-run --sweep-memfds reclaim unused host memfd backing files
+  linux-run --memfd-broker (internal) standalone memory owner
 
   linux-run --fuse-broker PATH (internal) the FUSE kernel connection owner
 
@@ -110,6 +110,16 @@ fn host_environment() -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+fn renderer_proxy(dir: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::read_link(dir.join("libGLESv2.dylib")).is_ok_and(|p| p == Path::new("libEGL.dylib"))
+        && dir.join("libEGL.dylib").is_file()
+        && dir
+            .join("gpu.sock")
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_socket())
 }
 
 fn main() {
@@ -178,11 +188,11 @@ fn main() {
         }
         return;
     }
-    if std::env::args_os().skip(1).collect::<Vec<_>>() == ["--sweep-memfds"] {
-        println!(
-            "reclaimed {} unused memfd backing files",
-            aim_linux_abi::sys::sweep_unused_memfds()
-        );
+    if internal_args == ["--memfd-broker"] {
+        aim_storage::inherited::close_above_stdio();
+        if aim_binder_host::memfd::serve_standalone().is_err() {
+            std::process::exit(1);
+        }
         return;
     }
     let mut args = std::env::args_os().skip(1);
@@ -246,6 +256,19 @@ fn main() {
                     usage();
                 }
                 state.close_receipt = Some(fd);
+            }
+            "--exec-queues" => {
+                let slots = value();
+                let list = slots.to_str().unwrap_or_else(|| usage());
+                if state.close_receipt.is_none() || !state.queue_slots.is_empty() {
+                    usage();
+                }
+                state.queue_slots =
+                    aim_linux_abi::sys::parse_guest_fds(list).unwrap_or_else(|_| usage());
+                aim_linux_abi::sys::reserve_fork_fds(list).unwrap_or_else(|error| {
+                    eprintln!("linux-run: exec queue reservation: errno {error}");
+                    std::process::exit(2)
+                });
             }
             "--guest-fds" => {
                 explicit_guest_fds = true;
@@ -314,6 +337,12 @@ fn main() {
             _ => break Some(a),
         }
     };
+    // Direct Metal needs an XPC domain even if the first draw is in the child.
+    if (gpu.is_none() && vulkan.is_none())
+        || (path_map.is_some() && binder.is_some() && gpu.as_deref().is_some_and(renderer_proxy))
+    {
+        aim_linux_abi::sys::enable_native_fork();
+    }
     let cache = cache.unwrap_or_else(aim_linux_abi::cache::Cache::default_dir);
     runtime_args.extend([cstring("--root"), cstring(root.as_os_str().as_bytes())]);
     if let Some(path) = &posix_control {

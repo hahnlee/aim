@@ -1,15 +1,15 @@
 //! /proc/<pid>/mem (proc_pid_mem(5), Linux fs/proc/base.c): an open pins
 //! an address-space identity, not its pages; access is checked only at open.
-//! The target's agent copies its own memory. An unlinked carrier keeps the
+//! The target's agent copies its own memory. An anonymous shared object keeps the
 //! offset and private metadata across dup, fork, exec and descriptor passing.
 
-use std::sync::{LazyLock, RwLock};
+use parking_lot::RwLock;
+use std::sync::LazyLock;
 
 use super::{cred, fdtab, ptrace, user_memory};
 use crate::errno::{self, EACCES, EINVAL, EIO, Errno};
 
-const META: &std::ffi::CStr = c"dev.aim.proc-mem.v1";
-const POSITION: &std::ffi::CStr = c"dev.aim.proc-mem.position";
+use super::control::PositionLock;
 const PAGE: u64 = super::mem::PAGE;
 unsafe extern "C" {
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
@@ -32,32 +32,14 @@ fn new_epoch() -> [u8; 16] {
     bytes
 }
 pub(super) fn epoch() -> [u8; 16] {
-    *EPOCH.read().unwrap_or_else(|e| e.into_inner())
+    *EPOCH.read()
 }
 /// In-place exec holds this until the new mappings are ready. Transfers
 /// already in flight finish first; an old open can never reach the new mm.
-pub(super) fn exec_reset() -> std::sync::RwLockWriteGuard<'static, [u8; 16]> {
-    let mut epoch = EPOCH.write().unwrap_or_else(|e| e.into_inner());
+pub(super) fn exec_reset() -> parking_lot::RwLockWriteGuard<'static, [u8; 16]> {
+    let mut epoch = EPOCH.write();
     *epoch = new_epoch();
     epoch
-}
-
-fn set(fd: i32, name: &std::ffi::CStr, bytes: &[u8]) -> Result<(), Errno> {
-    if unsafe { libc::fsetxattr(fd, name.as_ptr(), bytes.as_ptr().cast(), bytes.len(), 0, 0) } < 0 {
-        return Err(errno::last());
-    }
-    Ok(())
-}
-fn get<const N: usize>(fd: i32, name: &std::ffi::CStr) -> Result<[u8; N], Errno> {
-    let mut bytes = [0; N];
-    let n = unsafe { libc::fgetxattr(fd, name.as_ptr(), bytes.as_mut_ptr().cast(), N, 0, 0) };
-    if n < 0 {
-        Err(errno::last())
-    } else if n as usize != N {
-        Err(EIO)
-    } else {
-        Ok(bytes)
-    }
 }
 
 impl Open {
@@ -76,7 +58,7 @@ impl Open {
         bytes
     }
     pub(super) fn load(fd: i32) -> Result<Self, Errno> {
-        let bytes = get::<36>(fd, META)?;
+        let bytes = super::control::proc_identity(fd)?;
         let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         Ok(Self {
             pid: word(0) as i32,
@@ -135,72 +117,22 @@ pub fn open(pid: i32, flags: u64) -> i64 {
             gid: peer.gid,
             epoch,
         };
-        let fd = super::procfs::content_fd_unpublished(&[], flags & super::fs::O_CLOEXEC != 0);
-        if fd < 0 {
-            return Err(-fd as Errno);
-        }
-        let fd = fd as i32;
+        let fd = super::control::proc_mem(flags, &open.encode())?;
         fdtab::insert(fd, fdtab::Kind::ProcMem(open));
-        let result = set(fd, META, &open.encode())
-            .and_then(|()| set(fd, POSITION, &0u64.to_le_bytes()))
-            .and_then(|()| fdtab::publish_guest(fd));
-        if let Err(error) = result {
-            fdtab::on_close(fd);
-            unsafe { libc::close(fd) };
-            return Err(error);
-        }
         Ok(fd as i64)
     })();
     result.unwrap_or_else(|error| -(error as i64))
 }
 
-/// POSIX locks serialize processes; the descriptor lifecycle lock serializes
-/// local threads and prevents any local close from releasing the POSIX lock.
-/// The kernel releases it if the holder exits. No process-shared Rust mutex
-/// or inherited userspace lock is involved.
-struct PositionLock {
-    fd: i32,
-    _lifecycle: fdtab::Lifecycle,
-}
-impl PositionLock {
-    fn new(fd: i32) -> Result<Self, Errno> {
-        let guard = fdtab::lifecycle();
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK;
-        lock.l_whence = libc::SEEK_SET as i16;
-        loop {
-            if unsafe { libc::fcntl(fd, libc::F_SETLKW, &lock) } == 0 {
-                return Ok(Self {
-                    fd,
-                    _lifecycle: guard,
-                });
-            }
-            let error = errno::last();
-            if error != errno::EINTR {
-                return Err(error);
-            }
-        }
-    }
-}
-impl Drop for PositionLock {
-    fn drop(&mut self) {
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_UNLCK;
-        lock.l_whence = libc::SEEK_SET as i16;
-        // The descriptor is pinned and its lifecycle is locked.
-        unsafe { libc::fcntl(self.fd, libc::F_SETLK, &lock) };
-    }
-}
-
 pub fn seek(fd: i32, offset: i64, whence: i32) -> i64 {
     let result = (|| {
-        let _guard = PositionLock::new(fd)?;
+        let guard = PositionLock::new(fd)?;
         let pos = match whence {
             libc::SEEK_SET => offset as u64,
-            libc::SEEK_CUR => u64::from_le_bytes(get(fd, POSITION)?).wrapping_add(offset as u64),
+            libc::SEEK_CUR => guard.get().wrapping_add(offset as u64),
             _ => return Err(EINVAL),
         };
-        set(fd, POSITION, &pos.to_le_bytes())?;
+        guard.set(pos);
         Ok(pos as i64)
     })();
     result.unwrap_or_else(|error| -(error as i64))
@@ -238,14 +170,12 @@ pub fn rw(fd: i32, open: Open, iov: &[libc::iovec], pos: Option<u64>, write: boo
         let iov = &iov[..usable];
         let (guard, mut at, failed) = loop {
             let guard = PositionLock::new(fd)?;
-            let at = pos
-                .map(Ok)
-                .unwrap_or_else(|| get(fd, POSITION).map(u64::from_le_bytes))?;
+            let at = pos.unwrap_or_else(|| guard.get());
             if !own {
                 break (guard, at, None);
             }
             // A verified lazy mapping may allocate private descriptors while
-            // faulting in. Prepare outside the lifecycle lock, then confirm
+            // faulting in. Prepare outside the position lock, then confirm
             // f_pos did not change before taking it for the actual transfer.
             drop(guard);
             let mut next = at;
@@ -263,11 +193,11 @@ pub fn rw(fd: i32, open: Open, iov: &[libc::iovec], pos: Option<u64>, write: boo
                 }
             }
             let guard = PositionLock::new(fd)?;
-            if pos.is_some() || u64::from_le_bytes(get(fd, POSITION)?) == at {
+            if pos.is_some() || guard.get() == at {
                 break (guard, at, failed);
             }
         };
-        let _guard = guard;
+
         let mut done = 0usize;
         for vector in iov {
             let mut used = 0;
@@ -303,7 +233,7 @@ pub fn rw(fd: i32, open: Open, iov: &[libc::iovec], pos: Option<u64>, write: boo
                 done += n as usize;
                 used += n as usize;
                 if pos.is_none() {
-                    set(fd, POSITION, &at.to_le_bytes())?;
+                    guard.set(at);
                 }
                 if (n as usize) < count {
                     break;
@@ -347,7 +277,7 @@ fn transfer_ready(
     data: &[u8],
 ) -> (i64, Vec<u8>) {
     use crate::patch::vm;
-    let epoch = EPOCH.read().unwrap_or_else(|e| e.into_inner());
+    let epoch = EPOCH.read();
     if id != *epoch {
         return (0, Vec::new());
     }
@@ -397,7 +327,19 @@ mod tests {
 
     #[test]
     fn forced_private_access_preserves_protections_and_file_contents() {
-        let fd = super::super::procfs::content_fd_unpublished(b"original", true) as i32;
+        use std::os::fd::IntoRawFd;
+        let dir = aim_paths::Scratch::new("proc-mem");
+        let fd = std::fs::File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(dir.join("original"))
+            .unwrap()
+            .into_raw_fd();
+        assert_eq!(
+            unsafe { libc::pwrite(fd, b"original".as_ptr().cast(), 8, 0) },
+            8
+        );
         assert!(fd >= 0);
         assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
         let address = unsafe {
@@ -475,7 +417,7 @@ mod tests {
             return;
         }
         let (_view, _root) = crate::vfs::test_view();
-        let fd = open(unsafe { libc::getpid() }, 0) as i32;
+        let fd = super::super::shared_files::opened(open(unsafe { libc::getpid() }, 0)) as i32;
         assert!(fd >= 0);
         let state = Open::load(fd).unwrap();
         assert_eq!(state.mode, 0);
@@ -504,7 +446,7 @@ mod tests {
         assert_eq!(output, input);
         let bytes = state.encode();
         fdtab::on_close(fd);
-        adopt(fd);
+        fdtab::adopt(fd);
         assert_eq!(Open::load(fd).unwrap().encode(), bytes);
         assert!(is_mem(fd));
         assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);

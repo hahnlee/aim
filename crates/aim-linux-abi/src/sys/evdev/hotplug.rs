@@ -72,8 +72,17 @@ pub(crate) fn refresh() -> io::Result<()> {
     }
 }
 
+static STARTED: Mutex<bool> = Mutex::new(false);
+
+pub(crate) fn restart_child() -> io::Result<()> {
+    let watching = std::mem::take(&mut *STARTED.lock().unwrap());
+    if watching {
+        watch()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn watch() -> io::Result<()> {
-    static STARTED: Mutex<bool> = Mutex::new(false);
     let Some(dir) = crate::vfs::input_dir() else {
         return Ok(());
     };
@@ -93,7 +102,7 @@ pub(crate) fn watch() -> io::Result<()> {
                 libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
             }
             loop {
-                std::thread::sleep(Duration::from_millis(20));
+                fork::native::idle_wait(|| std::thread::sleep(Duration::from_millis(20)));
                 if let Err(e) = follow(dir, &cursor) {
                     crate::diag!("[linux-abi] input hotplug: {e}");
                 }

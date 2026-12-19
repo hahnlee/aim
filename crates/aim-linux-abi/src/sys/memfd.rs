@@ -1,62 +1,12 @@
 //! memfd_create and file seals.
 //!
-//! A memfd is a host temporary file, so read/write, ftruncate, fstat,
-//! MAP_SHARED mappings, fork, dup and descriptor passing all work natively
-//! and across processes.
-//!
-//! The memfd's state lives with the file, as ashmem's does, so every
-//! process and fd that reaches it (dup, fork, exec, `SCM_RIGHTS`, binder,
-//! a reopen) sees the same object:
-//! - marker flags ([`MARK`]) that fstat reports at no cost, so a memfd is
-//!   recognized wherever it arrives ([`adopt`]);
-//! - its name in the `dev.aim.memfd` attribute;
-//! - one attribute per seal (`dev.aim.memfd.seal.<bit>`), so processes
-//!   adding seals at once never lose one.
-//!
-//! Opening `/proc/<pid>/fd/N` of a memfd opens its file again: a new open
-//! file description, with its own access mode and offset, as on Linux.
-//! Darwin cannot open an unlinked file, so the file keeps its name in
-//! [`dir`] while an fd refers to it. Each open file description holds a
-//! shared `flock` on the file; one no description holds is unreferenced,
-//! and a sweep that can take the exclusive lock removes its name. Its
-//! mappings, if any, stay valid. A guest `flock` on a memfd works on the
-//! same lock, so `LOCK_UN` makes a memfd sweepable early (it then cannot be
-//! reopened) and `LOCK_EX` conflicts with a reopened description (#258).
-//!
-//! Darwin refuses executable views of file-backed shared memory (ADR 0012,
-//! "Platform probes"). ART's JIT maps one memfd twice, RW and RX. When a
-//! memfd is first mapped (or mprotect'ed) executable in a process, its
-//! contents move to anonymous memory inherited as shared by fork children;
-//! every existing view is remapped onto it, and later mappings alias it with
-//! `mach_vm_remap`, which gives the dual views. From then on that process's
-//! reads and writes through the fd use the same memory.
-//!
-//! Seals: SHRINK/GROW refuse ftruncate, fallocate and an `O_TRUNC` reopen;
-//! WRITE/FUTURE_WRITE refuse write, hole punching and writable shared
-//! mappings, and a read-only shared view mapped while they are set can
-//! never become writable (Linux clears its `VM_MAYWRITE`: here its maximum
-//! protection loses write, so mprotect fails with EACCES). Adding WRITE
-//! while any process has a shared view that may be written (its maximum
-//! protection has write, as `VM_SHARED | VM_MAYWRITE` counts in
-//! `i_mmap_writable`) fails with EBUSY: a process mapping the file shared
-//! through a description open for writing puts its pid on the file
-//! ([`VIEW_ATTR`], a fork child its own), and the sealer looks at those
-//! processes' regions (`PROC_PIDREGIONPATHINFO`), with [`StateLock`]
-//! serializing the check with mmap. Executable copies advertise their backing
-//! address so the scan also recognizes their anonymous aliases by VM object,
-//! excluding the layer's backing allocation. EXEC refuses a chmod of the exec bits
-//! (`shmem_setattr`).
-//! `vm.memfd_noexec` (the `/proc/sys` value init writes) picks MFD_EXEC or
-//! MFD_NOEXEC_SEAL for a memfd asked for with neither, and from scope 2
-//! refuses one without MFD_NOEXEC_SEAL.
-
+//! Guest-init or a lazy standalone broker owns Mach entries. An endpoint
+//! identifies each description across fork, exec and descriptor transfer.
+pub(super) mod standalone;
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, atomic::Ordering};
+#[cfg(test)]
+use std::{ffi::CString, os::fd::AsRawFd};
 
 use super::cred::{self, CAP_DAC_OVERRIDE, CAP_SYS_ADMIN};
 use super::fdtab::{self, Kind};
@@ -78,57 +28,45 @@ pub const F_SEAL_EXEC: u32 = 0x20;
 const F_ALL_SEALS: u32 = 0x3f;
 
 const PAGE: u64 = 16384;
+pub(super) mod eof;
 
-/// `st_flags` of a memfd file (both set). Ashmem's mark has UF_OPAQUE
-/// instead of UF_HIDDEN; guest files have neither.
-const MARK: u32 = libc::UF_NODUMP | libc::UF_HIDDEN;
-const NAME_ATTR: &CStr = c"dev.aim.memfd";
-const SEAL_ATTR: &str = "dev.aim.memfd.seal.";
-/// One per process (`<prefix><host pid>`) that has had a shared view of
-/// the file that may be written, so adding F_SEAL_WRITE in another process
-/// looks at its views.
-const VIEW_ATTR: &str = "dev.aim.memfd.view.";
-/// A process sweeps at every this many memfd_create calls. Not at its
-/// first: a sweep opens every file in the directory (milliseconds of host
-/// kernel time with a few dozen memfds alive), and every app would pay it
-/// on start (#446). The processes that make many memfds sweep for all.
-const SWEEP_EVERY: u32 = 64;
-/// Periodic sweeps leave recent files alone; lifecycle sweeps additionally
-/// require our mark, which the creator installs only after taking its lock.
-const SWEEP_MIN_AGE: i64 = 5;
-
-/// (device, inode) of the backing file.
 pub type Key = (u64, u64);
 
-/// What this process knows of a memfd besides the file's state.
+pub(super) mod native;
+pub(super) fn kind_key(kind: &Kind) -> Option<Key> {
+    match kind {
+        Kind::Memory(o) => Some(o.key()),
+        _ => None,
+    }
+}
 struct Memfd {
+    inode: Option<std::sync::Arc<native::Mapping<aim_binder_host::memfd::open::Header>>>,
     name: String,
-    /// Anonymous memory holding the contents once mapped executable:
+    /// Contiguous local alias of the broker entries:
     /// (base, size).
     anon: Option<(u64, u64)>,
-    /// Live shared views (start, length, file offset), before and after
-    /// conversion. VM mutations update these under the mapping-change lock.
+    /// Live shared views (start, length, file offset). VM mutations update these under the mapping-change lock.
     views: Vec<(u64, u64, u64)>,
-    /// The file's path once this process put its [`VIEW_ATTR`] on it (a
-    /// fork child puts its own there by it).
-    viewer: Option<PathBuf>,
+    eof: Vec<eof::Guard>,
     orphaned: bool,
 }
 
 impl Memfd {
     fn new(name: String) -> Memfd {
         Memfd {
+            inode: None,
             name,
             anon: None,
             views: Vec::new(),
-            viewer: None,
+
+            eof: Vec::new(),
             orphaned: false,
         }
     }
 }
 
 static MEMFDS: Mutex<Option<HashMap<Key, Memfd>>> = Mutex::new(None);
-// Conversion temporarily replaces the file views before publishing anon.
+// Protect the contiguous source while growing or reclaiming it.
 static RECLAIM: Mutex<()> = Mutex::new(());
 // Hold from the host VM mutation through publication of its owned views.
 // Like Linux's mmap_lock, this orders overlapping syscalls with their records.
@@ -145,11 +83,11 @@ fn with<T>(f: impl FnOnce(&mut HashMap<Key, Memfd>) -> T) -> T {
 
 /// Publish a descriptor atomically with cancelling its orphan status. Take
 /// MEMFDS before the fd table, also used by the last-descriptor check.
-pub(super) fn install<T>(fd: i32, k: Key, publish: impl FnOnce() -> T) -> T {
+pub(super) fn install<T>(o: &native::Open, publish: impl FnOnce() -> T) -> T {
     with(|m| {
-        m.entry(k)
-            .or_insert_with(|| Memfd::new(read_name(fd)))
-            .orphaned = false;
+        let f = m.entry(o.key()).or_insert_with(|| Memfd::new(o.name()));
+        f.inode = Some(o.inode.clone());
+        f.orphaned = false;
         publish()
     })
 }
@@ -159,8 +97,7 @@ pub(super) fn install<T>(fd: i32, k: Key, publish: impl FnOnce() -> T) -> T {
 pub(super) fn closed(k: Key) -> bool {
     with(|m| {
         let Some(f) = m.get_mut(&k) else { return false };
-        f.orphaned =
-            fdtab::fds_where(|kind| matches!(kind, Kind::Memfd(key) if *key == k)).is_empty();
+        f.orphaned = fdtab::fds_where(|kind| kind_key(kind) == Some(k)).is_empty();
         f.orphaned && f.views.is_empty()
     })
 }
@@ -189,14 +126,8 @@ pub(super) fn reclaim() {
             if let Some((base, size)) = f.anon {
                 // Seal checks in another process must not identify a later
                 // allocation at this address as an alias of this memfd.
-                if !set_attr(
-                    None,
-                    f.viewer.as_deref(),
-                    &format!("{VIEW_ATTR}{}", std::process::id()),
-                    "",
-                ) && errno::last() != errno::ENOENT
-                {
-                    crate::diag!("memfd viewer retirement failed: errno={}", errno::last());
+                if let Err(error) = retire_viewer(f) {
+                    crate::diag!("memfd viewer retirement failed: errno={error}");
                     return true;
                 }
                 // Each other process's mappings retain their own VM reference.
@@ -212,234 +143,46 @@ pub(super) fn reclaim() {
 }
 
 fn stat_fd(fd: i32) -> Option<libc::stat> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local buffer.
-    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st)
+    if let Some(o) = native::get(fd) {
+        return Some(o.stat());
+    }
+    None
 }
-
 fn key_of(st: &libc::stat) -> Key {
     (st.st_dev as u32 as u64, st.st_ino)
 }
 
-fn marked(st: &libc::stat) -> bool {
-    st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_flags & (MARK | libc::UF_OPAQUE) == MARK
-}
-
-/// fstat of `fd` when it is a memfd.
-fn memfd_stat(fd: i32) -> Option<libc::stat> {
-    stat_fd(fd).filter(marked)
-}
-
-/// Whether the file of stat `st` is a memfd whose contents this process
-/// moved to anonymous memory (mapped executable).
-pub fn converted(st: &libc::stat) -> bool {
-    marked(st) && with(|m| m.get(&key_of(st)).is_some_and(|f| f.anon.is_some()))
-}
-
-/// Where memfd files are named while referenced.
-fn dir() -> &'static PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let d = std::env::temp_dir().join("aim-memfd");
-        let _ = std::fs::create_dir_all(&d);
-        d
-    })
-}
-
-/// The memfd's name from its file.
-fn read_name(fd: i32) -> String {
-    let mut buf = [0u8; 256];
-    // SAFETY: reading our attribute into a local buffer.
-    let n = unsafe {
-        libc::fgetxattr(
-            fd,
-            NAME_ATTR.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-            0,
-        )
-    };
-    String::from_utf8_lossy(&buf[..n.max(0) as usize]).into_owned()
-}
-
-/// Remember a memfd this process holds, with its name.
-fn know(k: Key, fd: i32) {
-    if with(|m| m.contains_key(&k)) {
-        return;
-    }
-    let name = read_name(fd);
-    with(|m| {
-        m.entry(k).or_insert(Memfd::new(name));
-    });
-}
-
-/// The memfd key of `fd`, if it is one.
 pub fn key(fd: i32) -> Option<Key> {
-    match fdtab::get(fd) {
-        Some(Kind::Memfd(k)) => Some(k),
-        _ => memfd_stat(fd).map(|st| key_of(&st)),
-    }
+    Some(native::get(fd)?.key())
 }
-
-/// Recognize a memfd that arrived from elsewhere (exec, `SCM_RIGHTS`,
-/// binder), so its seals apply to it.
-pub fn adopt(fd: i32) {
-    if let Some(st) = memfd_stat(fd) {
-        let k = key_of(&st);
-        know(k, fd);
-        fdtab::insert(fd, Kind::Memfd(k));
-    }
-}
-
-/// Take this description's reference on the file.
-fn hold(fd: i32) {
-    // SAFETY: plain flock on our fd; a guest's exclusive lock only
-    // leaves the file sweepable.
-    unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) };
-}
-
 fn set_seals(fd: i32, seals: u32) -> i64 {
-    for bit in (0..6).map(|i| 1u32 << i).filter(|b| seals & b != 0) {
-        let Ok(n) = CString::new(format!("{SEAL_ATTR}{bit:x}")) else {
-            continue;
-        };
-        // SAFETY: writing our attribute from a static value.
-        if unsafe { libc::fsetxattr(fd, n.as_ptr(), c"1".as_ptr().cast(), 1, 0, 0) } < 0 {
-            return -(errno::last() as i64);
-        }
-    }
+    let Some(o) = native::get(fd) else {
+        return -(EINVAL as i64);
+    };
+    o.inode.seals.fetch_or(seals, Ordering::SeqCst);
     0
 }
-
 fn read_seals(fd: i32) -> u32 {
-    attr_names(fd)
-        .iter()
-        .filter_map(|a| a.strip_prefix(SEAL_ATTR))
-        .filter_map(|b| u32::from_str_radix(b, 16).ok())
-        .fold(0, |s, b| s | b)
+    native::get(fd).map_or(0, |o| o.inode.seals.load(Ordering::SeqCst))
 }
-
-/// The names of the file's attributes.
-fn attr_names(fd: i32) -> Vec<String> {
-    let mut buf = vec![0u8; 1024];
-    loop {
-        // SAFETY: listing attributes into our buffer of its length.
-        let n = unsafe { libc::flistxattr(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n < 0 && errno::last() == 34 {
-            // ERANGE: attributes added since; size it again.
-            // SAFETY: sizing call.
-            let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
-            buf.resize(size.max(buf.len() as isize * 2) as usize, 0);
-            continue;
-        }
-        return buf[..n.max(0) as usize]
-            .split(|&c| c == 0)
-            .filter_map(|a| std::str::from_utf8(a).ok())
-            .filter(|a| !a.is_empty())
-            .map(str::to_string)
-            .collect();
-    }
-}
-
-/// Whether host process `pid` exists (one of another user is).
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks.
     unsafe { libc::kill(pid, 0) == 0 || *libc::__error() == libc::EPERM }
 }
 
-/// The text an attribute of the file holds, if it has it.
-fn attr_text(fd: i32, name: &CStr) -> Option<String> {
-    let mut buf = [0u8; 64];
-    // SAFETY: reading our attribute into a local buffer.
-    let n = unsafe { libc::fgetxattr(fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
-    String::from_utf8(buf[..usize::try_from(n).ok()?].to_vec()).ok()
-}
-
-/// Set attribute `name` of the file at `path` (or of `fd`) to `value`.
-fn set_attr(fd: Option<i32>, path: Option<&std::path::Path>, name: &str, value: &str) -> bool {
-    let Ok(name) = CString::new(name) else {
-        return false;
-    };
-    // SAFETY: setting an attribute of our file from local buffers.
-    unsafe {
-        match (fd, path) {
-            (Some(fd), _) => {
-                libc::fsetxattr(fd, name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) == 0
-            }
-            (None, Some(path)) => {
-                let Ok(path) = CString::new(path.as_os_str().as_encoded_bytes()) else {
-                    return false;
-                };
-                libc::setxattr(
-                    path.as_ptr(),
-                    name.as_ptr(),
-                    value.as_ptr().cast(),
-                    value.len(),
-                    0,
-                    0,
-                ) == 0
-            }
-            (None, None) => false,
-        }
-    }
-}
-
-/// Before a shared view of memfd `fd` that may be written: this process
-/// puts its [`VIEW_ATTR`] on the file once, while holding [`StateLock`].
-fn note_viewer(k: Key, fd: i32) {
-    if !with(|m| m.get(&k).is_some_and(|f| f.viewer.is_some())) {
-        let mut path = [0u8; libc::PATH_MAX as usize];
-        // SAFETY: F_GETPATH into a buffer of PATH_MAX bytes.
-        let path =
-            (unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } == 0).then(|| {
-                let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
-                PathBuf::from(std::ffi::OsStr::from_bytes(&path[..end]))
-            });
-        let me = std::process::id();
-        if set_attr(Some(fd), None, &format!("{VIEW_ATTR}{me}"), "") {
-            with(|m| {
-                if let Some(f) = m.get_mut(&k) {
-                    f.viewer = path.or_else(|| Some(PathBuf::new()));
-                }
-            });
-        }
-    }
-}
-
 /// The inode lock is separate from guest flock and record locks. Keep it
 /// through mmap, not just its seal check, as Linux's i_mmap_writable does.
-pub struct StateLock(OwnedFd);
-
-impl Drop for StateLock {
-    fn drop(&mut self) {
-        fdtab::unhide(self.0.as_raw_fd());
-    }
-}
+pub type StateLock = aim_storage::kernfs::MemfdLock;
 
 fn state_lock() -> Result<StateLock, i64> {
-    let _own = super::fork::spawn::own_fds();
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir().join(".state-lock"))
-        .map_err(|e| -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64))?;
-    let file = StateLock(unsafe { OwnedFd::from_raw_fd(fdtab::hide(file.into_raw_fd())) });
-    loop {
-        if unsafe { libc::flock(file.0.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
-        }
-        if errno::last() != errno::EINTR {
-            return Err(-(errno::last() as i64));
-        }
-    }
+    let root = crate::vfs::runtime_dir().ok_or(-(errno::ENODEV as i64))?;
+    StateLock::acquire(root)
+        .map_err(|e| -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64))
 }
 
 /// chmod and F_ADD_SEALS share the inode's seal/mode critical section.
 pub fn lock_mode(fd: i32) -> Result<Option<StateLock>, i64> {
-    if memfd_stat(fd).is_some() {
+    if stat_fd(fd).is_some() {
         state_lock().map(Some)
     } else {
         Ok(None)
@@ -487,14 +230,30 @@ const PROC_PIDREGIONPATHINFO: i32 = 8;
 /// looks in this process.
 fn viewed_writable_by(pid: i32, k: Key, anon: Option<(u64, u64)>) -> bool {
     let size = std::mem::size_of::<RegionWithPath>() as i32;
-    let object = anon.and_then(|(base, _)| {
-        let mut r: RegionWithPath = unsafe { std::mem::zeroed() };
-        let n = unsafe {
-            libc::proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, base, (&raw mut r).cast(), size)
-        };
-        (n == size && r.info.address <= base && base < r.info.address + r.info.size)
-            .then_some(r.info.obj_id)
-    });
+    // Growth preserves each existing VM object. An alias of any extent
+    // counts, including an alias that starts beyond the original capacity.
+    let mut objects = Vec::new();
+    if let Some((base, len)) = anon {
+        let mut cursor = base;
+        while cursor < base.saturating_add(len) {
+            let mut r: RegionWithPath = unsafe { std::mem::zeroed() };
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    PROC_PIDREGIONPATHINFO,
+                    cursor,
+                    (&raw mut r).cast(),
+                    size,
+                )
+            };
+            let end = r.info.address.saturating_add(r.info.size);
+            if n != size || r.info.address > cursor || end <= cursor {
+                break;
+            }
+            objects.push(r.info.obj_id);
+            cursor = end;
+        }
+    }
     let mut at = super::arena::LO;
     while at < super::arena::HI {
         // SAFETY: zeroed plain data, filled by proc_pidinfo up to its size.
@@ -510,7 +269,7 @@ fn viewed_writable_by(pid: i32, k: Key, anon: Option<(u64, u64)>) -> bool {
             && r.info.max_protection & libc::PROT_WRITE as u32 != 0
             && r.info.user_tag != super::window::TAG
             && ((st.vst_dev as u32 as u64, st.vst_ino) == k
-                || (object == Some(r.info.obj_id)
+                || (objects.contains(&r.info.obj_id)
                     && !anon.is_some_and(|(base, len)| {
                         r.info.address >= base && r.info.address + r.info.size <= base + len
                     })))
@@ -522,104 +281,24 @@ fn viewed_writable_by(pid: i32, k: Key, anon: Option<(u64, u64)>) -> bool {
     false
 }
 
-/// Whether another process that put its [`VIEW_ATTR`] on the file of `fd`
-/// has a view of `k` that may be written; the attributes of processes
-/// that are gone are removed.
 fn viewed_writable_elsewhere(fd: i32, k: Key) -> bool {
     let me = std::process::id() as i32;
-    for name in attr_names(fd) {
-        let Some(pid) = name
-            .strip_prefix(VIEW_ATTR)
-            .and_then(|p| p.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        if pid == me {
-            continue;
-        }
-        if !alive(pid) {
-            if let Ok(name) = CString::new(name) {
-                // SAFETY: removing our attribute of our file.
-                unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) };
-            }
-            continue;
-        }
-        let anon = CString::new(name)
-            .ok()
-            .and_then(|name| attr_text(fd, &name))
-            .and_then(|text| {
-                let (base, size) = text.split_once(':')?;
-                Some((
-                    u64::from_str_radix(base, 16).ok()?,
-                    u64::from_str_radix(size, 16).ok()?,
-                ))
-            });
-        if viewed_writable_by(pid, k, anon) {
-            return true;
-        }
+    if let Some(o) = native::get(fd) {
+        return o.inode.viewers.iter().any(|v| {
+            let pid = v.pid.load(Ordering::SeqCst);
+            pid > 0
+                && pid != me
+                && alive(pid)
+                && viewed_writable_by(
+                    pid,
+                    k,
+                    Some((v.base.load(Ordering::SeqCst), v.len.load(Ordering::SeqCst))),
+                )
+        });
     }
     false
 }
-
-/// Remove the names of memfd files in `dir` no open file description
-/// refers to, unless younger than `min_age` seconds.
-fn sweep(dir: &std::path::Path, min_age: i64) -> u64 {
-    let mut removed = 0;
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    for e in entries.flatten() {
-        let Ok(p) = CString::new(e.path().into_os_string().into_encoded_bytes()) else {
-            continue;
-        };
-        // SAFETY: probing a file of our directory; the name goes only when
-        // the exclusive lock shows nothing holds it.
-        unsafe {
-            let fd = libc::open(
-                p.as_ptr(),
-                libc::O_RDONLY
-                    | libc::O_NONBLOCK
-                    | libc::O_CLOEXEC
-                    | libc::O_EXLOCK
-                    | libc::O_NOFOLLOW,
-            );
-            if fd < 0 {
-                continue;
-            }
-            if let Some(st) = stat_fd(fd)
-                && marked(&st)
-                && now - st.st_birthtime >= min_age
-            {
-                let mut named: libc::stat = std::mem::zeroed();
-                if libc::lstat(p.as_ptr(), &mut named) == 0
-                    && key_of(&named) == key_of(&st)
-                    && libc::unlink(p.as_ptr()) == 0
-                {
-                    removed += 1;
-                }
-            }
-            libc::close(fd);
-        }
-    }
-    removed
-}
-
-/// Reclaim unreferenced backing names after a boot, including processes
-/// that created fewer than the periodic sweep threshold.
-pub fn sweep_unused() -> u64 {
-    sweep(dir(), 0)
-}
-
-/// Whether the `n`th memfd_create of this process (from 0) sweeps.
-fn sweep_due(n: u32) -> bool {
-    n % SWEEP_EVERY == SWEEP_EVERY - 1
-}
-
 pub fn memfd_create(a: [u64; 6]) -> i64 {
-    static CREATED: AtomicU32 = AtomicU32::new(0);
     let flags = a[1];
     if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC) != 0
         || flags & MFD_HUGETLB != 0
@@ -660,70 +339,21 @@ pub fn memfd_create(a: [u64; 6]) -> i64 {
     if name.len() > 249 {
         return -(EINVAL as i64);
     }
-    if sweep_due(CREATED.fetch_add(1, Ordering::Relaxed)) {
-        sweep(dir(), SWEEP_MIN_AGE);
-    }
-    let mut tmpl = dir().join("XXXXXX").into_os_string().into_encoded_bytes();
-    tmpl.push(0);
-    // SAFETY: mkstemp fills in the template in place.
-    let fd = unsafe { libc::mkstemp(tmpl.as_mut_ptr().cast()) };
-    if fd < 0 {
-        return -(errno::last() as i64);
-    }
-    hold(fd);
-    fdtab::set_flags(fd, false, flags & MFD_CLOEXEC != 0);
-    let mut seals = 0;
-    if flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) == 0 {
-        seals |= F_SEAL_SEAL;
-    }
-    if flags & MFD_NOEXEC_SEAL != 0 {
-        seals |= F_SEAL_EXEC;
-    }
-    let mode = if flags & MFD_NOEXEC_SEAL != 0 {
-        0o666
+    let noexec = flags & MFD_NOEXEC_SEAL != 0;
+    let seals = if noexec {
+        F_SEAL_EXEC
+    } else if flags & MFD_ALLOW_SEALING == 0 {
+        F_SEAL_SEAL
     } else {
-        0o777
+        0
     };
-    // SAFETY: setting up our own file.
-    let r = unsafe {
-        if libc::fchmod(fd, mode) < 0
-            || libc::fchflags(fd, MARK) < 0
-            || libc::fsetxattr(
-                fd,
-                NAME_ATTR.as_ptr(),
-                name.as_ptr().cast(),
-                name.len(),
-                0,
-                0,
-            ) < 0
-        {
-            -(errno::last() as i64)
-        } else {
-            set_seals(fd, seals)
-        }
-    };
-    let st = stat_fd(fd);
-    let (Some(st), 0) = (st, r) else {
-        // SAFETY: dropping the file we made.
-        unsafe {
-            libc::unlink(tmpl.as_ptr().cast());
-            libc::close(fd);
-        }
-        return if r < 0 { r } else { -(errno::last() as i64) };
-    };
-    let k = key_of(&st);
-    with(|m| m.insert(k, Memfd::new(String::from_utf8_lossy(name).into_owned())));
-    fdtab::insert(fd, Kind::Memfd(k));
-    if let Err(error) = fdtab::publish_guest(fd) {
-        fdtab::on_close(fd);
-        unsafe {
-            libc::close(fd);
-        }
-        return -(error as i64);
-    }
-    fd as i64
+    let mut data = vec![noexec as u8, seals as u8];
+    let id = cred::current();
+    data.extend_from_slice(&id.uid[super::attrs::FS].to_le_bytes());
+    data.extend_from_slice(&id.gid[super::attrs::FS].to_le_bytes());
+    data.extend_from_slice(name);
+    native::open(None, data, flags & MFD_CLOEXEC != 0)
 }
-
 pub const NOEXEC_SYSCTL: &str = "/proc/sys/vm/memfd_noexec";
 
 /// `vm.memfd_noexec` starts at zero. Its recorded value is shared by all
@@ -738,7 +368,7 @@ fn read_noexec_scope() -> Result<u32, errno::Errno> {
     if area != crate::vfs::Area::Kernfs {
         return Ok(0);
     }
-    match std::fs::read(host) {
+    match aim_storage::kernfs::read(host) {
         Ok(bytes) => parse_noexec(&bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(errno::from_darwin(
@@ -756,7 +386,8 @@ fn parse_noexec(bytes: &[u8]) -> Result<u32, errno::Errno> {
         .ok_or(EINVAL)
 }
 
-pub fn open_noexec(write: bool, cloexec: bool) -> i64 {
+pub fn open_noexec(flags: u64) -> i64 {
+    let write = flags & 3 != 0;
     let id = cred::current();
     if write && id.uid[super::attrs::FS] != 0 && !cred::capable(CAP_DAC_OVERRIDE) {
         return -(errno::EACCES as i64);
@@ -766,16 +397,17 @@ pub fn open_noexec(write: bool, cloexec: bool) -> i64 {
         Err(error) => return -(error as i64),
     };
     if !write {
-        return super::procfs::content_fd(format!("{scope}\n").as_bytes(), cloexec);
+        return super::control::snapshot(NOEXEC_SYSCTL, format!("{scope}\n").as_bytes(), flags);
     }
-    super::knob::open(
+    super::control::transaction(
+        NOEXEC_SYSCTL,
         format!("{scope}\n").as_bytes(),
-        cloexec,
-        super::knob::Knob::MemfdNoexec,
+        flags,
+        Some(super::knob::Knob::MemfdNoexec),
     )
 }
 
-pub(super) fn write_noexec(bytes: &[u8]) -> Result<Option<Vec<u8>>, errno::Errno> {
+pub(super) fn write_noexec(bytes: &[u8]) -> Result<u32, errno::Errno> {
     if !cred::capable(CAP_SYS_ADMIN) {
         return Err(EPERM);
     }
@@ -787,10 +419,11 @@ pub(super) fn write_noexec(bytes: &[u8]) -> Result<Option<Vec<u8>>, errno::Errno
     }
     let store = || -> std::io::Result<()> {
         std::fs::create_dir_all(host.parent().unwrap())?;
-        std::fs::write(&host, format!("{value}\n"))
+        aim_storage::kernfs::create(&host, 0o644, [])?;
+        aim_storage::kernfs::write(&host, format!("{value}\n"))
     };
     store().map_err(|e| errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
-    Ok(Some(format!("{value}\n").into_bytes()))
+    Ok(value)
 }
 
 /// `check_sysctl_memfd_noexec`: a memfd asked for with neither MFD_EXEC
@@ -813,47 +446,75 @@ fn noexec_flags(mut flags: u64, scope: u32) -> Result<u64, crate::errno::Errno> 
     Ok(flags)
 }
 
+pub(super) fn truncate(fd: i32, len: i64, k: Key) -> i64 {
+    let _seals = match state_lock() {
+        Ok(lock) => lock,
+        Err(e) => return e,
+    };
+    let _guard = RECLAIM.lock().unwrap();
+    let Some(st) = stat_fd(fd) else {
+        return -(errno::last() as i64);
+    };
+    if resize_sealed(fd, len as u64) {
+        return -(EPERM as i64);
+    }
+    if let Some(o) = native::get(fd) {
+        if len < 0 || o.access() == 0 {
+            return -(EINVAL as i64);
+        }
+        if len < st.st_size
+            && let Err(e) = super::binder::truncate_memfd(fd, len as u64)
+        {
+            return -(e as i64);
+        }
+        o.inode.len.store(len as u64, Ordering::SeqCst);
+        return eof::resized(k, fd, len as u64).map_or_else(|e| -(e as i64), |()| 0);
+    }
+    -(errno::EBADF as i64)
+}
 /// Open of `/proc/<pid>/fd/N` naming memfd `fd`: a new open file
 /// description of the same file. None when `fd` is not a memfd.
 pub fn reopen(fd: i32, host_flags: i32) -> Option<i64> {
-    let st = memfd_stat(fd)?;
-    if host_flags & libc::O_TRUNC != 0 && st.st_size > 0 && read_seals(fd) & F_SEAL_SHRINK != 0 {
-        return Some(-(EPERM as i64));
-    }
-    let mut path = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH into a local buffer, then opening that file.
-    let new = unsafe {
-        if libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) < 0 {
-            return Some(-(errno::last() as i64));
+    let st = stat_fd(fd)?;
+    if let Some(o) = native::get(fd) {
+        let mut want = match host_flags & libc::O_ACCMODE {
+            libc::O_RDONLY => 4,
+            libc::O_WRONLY => 2,
+            libc::O_RDWR => 6,
+            _ => return Some(-(EINVAL as i64)),
+        };
+        if host_flags & libc::O_TRUNC != 0 {
+            want |= 2;
         }
-        libc::open(
-            path.as_ptr().cast(),
-            host_flags & !(libc::O_CREAT | libc::O_EXCL),
-        )
-    };
-    if new < 0 {
-        return Some(-(errno::last() as i64));
-    }
-    // A sweep may have removed a name no lock protected, and a new memfd
-    // may since have taken it.
-    if stat_fd(new).map(|s| key_of(&s)) != Some(key_of(&st)) {
-        // SAFETY: our fd.
-        unsafe { libc::close(new) };
-        return Some(-(libc::ENOENT as i64));
-    }
-    hold(new);
-    know(key_of(&st), fd);
-    fdtab::insert(new, Kind::Memfd(key_of(&st)));
-    if let Err(error) = fdtab::publish_guest(new) {
-        fdtab::on_close(new);
-        unsafe {
-            libc::close(new);
+        if !super::attrs::permits(&st, want, &cred::current(), super::attrs::FS) {
+            return Some(-(errno::EACCES as i64));
         }
-        return Some(-(error as i64));
+        let new = native::open(
+            Some(fd),
+            vec![(host_flags & libc::O_ACCMODE) as u8],
+            host_flags & libc::O_CLOEXEC != 0,
+        );
+        if new >= 0
+            && host_flags & (libc::O_APPEND | libc::O_NONBLOCK) != 0
+            && let Err(e) = fdtab::set_status_flags(
+                new as i32,
+                host_flags & (libc::O_APPEND | libc::O_NONBLOCK),
+            )
+        {
+            let _ = fdtab::close_owned_guest(new as i32, false);
+            return Some(-(e as i64));
+        }
+        if new >= 0 && host_flags & libc::O_TRUNC != 0 {
+            let result = truncate(new as i32, 0, o.key());
+            if result < 0 {
+                let _ = fdtab::close_owned_guest(new as i32, false);
+                return Some(result);
+            }
+        }
+        return Some(new);
     }
-    Some(new as i64)
+    None
 }
-
 pub fn seals(fd: i32) -> Option<u32> {
     key(fd)?;
     Some(read_seals(fd))
@@ -868,6 +529,9 @@ pub fn get_seals(fd: i32) -> i64 {
 
 /// A shared mapping of `k` by the guest of this process that may be
 /// written (`vma_is_shared_maywrite`).
+fn access_flags(fd: i32) -> i32 {
+    native::get(fd).map_or_else(|| unsafe { libc::fcntl(fd, libc::F_GETFL) }, |o| o.access())
+}
 fn mapped_writable(k: Key) -> bool {
     let anon = with(|m| m.get(&k).and_then(|f| f.anon));
     viewed_writable_by(std::process::id() as i32, k, anon)
@@ -878,7 +542,8 @@ fn mapped_writable(k: Key) -> bool {
 /// (`memfd_check_seals_mmap` clears `VM_MAYWRITE`).
 pub fn seal_view(fd: i32, base: u64, len: u64, prot: i32) {
     if prot & libc::PROT_WRITE == 0
-        && seals(fd).is_some_and(|s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0)
+        && (access_flags(fd) & libc::O_ACCMODE == libc::O_RDONLY
+            || seals(fd).is_some_and(|s| s & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0))
     {
         // SAFETY: lowering the maximum protection of our own new view.
         if let Some(view) = vmmap::info_at(base) {
@@ -903,7 +568,7 @@ pub fn chmod_sealed(fd: i32, old: u32, mode: u32) -> bool {
 
 pub fn add_seals(fd: i32, add: u32) -> i64 {
     // SAFETY: plain fcntl.
-    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    let fl = access_flags(fd);
     if fl < 0 {
         return -(errno::last() as i64);
     }
@@ -913,7 +578,7 @@ pub fn add_seals(fd: i32, add: u32) -> i64 {
     if add & !F_ALL_SEALS != 0 {
         return -(EINVAL as i64);
     }
-    let Some(mut st) = memfd_stat(fd) else {
+    let Some(mut st) = stat_fd(fd) else {
         return -(EINVAL as i64);
     };
     let _g = match state_lock() {
@@ -954,7 +619,7 @@ pub fn write_sealed(fd: i32) -> bool {
 
 /// Whether resizing `fd` from its current size to `new` is refused.
 pub fn resize_sealed(fd: i32, new: u64) -> bool {
-    let Some(st) = memfd_stat(fd) else {
+    let Some(st) = stat_fd(fd) else {
         return false;
     };
     let s = read_seals(fd);
@@ -962,45 +627,6 @@ pub fn resize_sealed(fd: i32, new: u64) -> bool {
     (new < cur && s & F_SEAL_SHRINK != 0) || (new > cur && s & F_SEAL_GROW != 0)
 }
 
-/// `/memfd:name (deleted)` for `/proc/self/fd` of a memfd.
-pub fn fd_link(fd: i32, st: &libc::stat) -> Option<String> {
-    marked(st).then(|| {
-        let k = key_of(st);
-        know(k, fd);
-        with(|m| format!("/memfd:{} (deleted)", m[&k].name))
-    })
-}
-
-/// `/memfd:name (deleted)` for a mapping of a memfd in `/proc/self/maps`.
-pub fn link_name(path: &std::path::Path, dev: u64, ino: u64) -> Option<String> {
-    if let Some(n) = with(|m| m.get(&(dev, ino)).map(|f| f.name.clone())) {
-        return Some(format!("/memfd:{n} (deleted)"));
-    }
-    if !path.starts_with(dir()) {
-        return None;
-    }
-    let p = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
-    let mut buf = [0u8; 256];
-    // SAFETY: reading our attribute into a local buffer.
-    let n = unsafe {
-        libc::getxattr(
-            p.as_ptr(),
-            NAME_ATTR.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            0,
-            0,
-        )
-    };
-    (n >= 0).then(|| {
-        format!(
-            "/memfd:{} (deleted)",
-            String::from_utf8_lossy(&buf[..n as usize])
-        )
-    })
-}
-
-/// The memfd whose executable-mode memory contains `addr`.
 pub fn anon_name(addr: u64) -> Option<String> {
     with(|m| {
         m.values()
@@ -1009,121 +635,120 @@ pub fn anon_name(addr: u64) -> Option<String> {
     })
 }
 
-/// Move a memfd's contents into shared anonymous memory and remap every
-/// existing view of it onto that memory. `fd`, when known, supplies the
-/// contents; otherwise the existing views do.
-fn convert(k: Key, fd: Option<i32>, min_size: u64) -> Result<(u64, u64), i64> {
-    let _guard = RECLAIM.lock().unwrap();
-    if let Some(a) = with(|m| m.get(&k).and_then(|f| f.anon)) {
-        return Ok(a);
-    }
-    if let Some(fd) = fd {
-        note_viewer(k, fd);
-    }
-    // The guest's views: those this process made that still map the file.
-    // Walking the whole map for them took milliseconds in a process with
-    // a few thousand mappings (#501).
-    let made = with(|m| m.get(&k).map(|f| f.views.clone()).unwrap_or_default());
-    let mut views: Vec<vmmap::Region> = Vec::new();
-    for (start, len, off) in made {
-        for r in vmmap::regions(start, start + len) {
-            if r.shared
-                && r.file.as_ref().is_some_and(|f| (f.1, f.2) == k)
-                && r.offset == off + (r.start - start)
-                && !views.iter().any(|v| v.start == r.start)
-            {
-                views.push(r);
-            }
-        }
-    }
-    let file_size = fd.and_then(stat_fd).map_or(0, |s| s.st_size as u64);
-    let extent = views
-        .iter()
-        .map(|v| v.offset + (v.end - v.start))
-        .max()
-        .unwrap_or(0);
-    let size = file_size.max(extent).max(min_size).div_ceil(PAGE) * PAGE;
+const EXTENT: u64 = aim_binder_host::wire::MEMFD_EXTENT_SIZE;
+
+// Only the current protection matters here. The Mach basic region
+// query avoids walking resident pages across the entire source extent.
+fn source_writable(base: u64) -> bool {
+    crate::patch::vm::region(base)
+        .is_some_and(|(lo, hi, prot, _)| lo <= base && base < hi && prot & libc::PROT_WRITE != 0)
+}
+
+// Map the daemon's entries into one contiguous source. An extent keeps
+// its identity across independent growth in different processes.
+fn distributed_range(fd: i32, size: u64) -> Result<u64, i64> {
+    use crate::patch::vm::{VM_FLAGS_FIXED, VM_FLAGS_OVERWRITE, mach_vm_map, task};
     let base = super::mem::allocate(size)?;
-    // Fork children share it, as they share the file.
-    super::mem::inherit_shared(base, size);
-    match fd {
-        // A file with no blocks once what its mappings wrote is flushed
-        // holds only zeros, as the fresh memory does: ART sizes its JIT
-        // cache's memfd to the cache's capacity and maps it twice at once,
-        // and reading 64 MiB of holes would touch every page.
-        Some(fd) if !holds_data(fd) => {}
-        Some(fd) => {
-            let mut done = 0u64;
-            while done < file_size {
-                // SAFETY: reading into our allocation.
-                let n = unsafe {
-                    libc::pread(
-                        fd,
-                        (base + done) as *mut _,
-                        (file_size - done) as usize,
-                        done as i64,
-                    )
-                };
-                if n <= 0 {
-                    break;
-                }
-                done += n as u64;
+    let result = (|| {
+        let mut offset = 0;
+        while offset < size {
+            let (entry, writable) =
+                super::binder::memfd_extent(fd, offset).map_err(|e| -(e as i64))?;
+            let mut at = base + offset;
+            // SAFETY: replace only our reservation. The source is RW,
+            // with execute available on a separately protected alias.
+            let kr = unsafe {
+                mach_vm_map(
+                    task(),
+                    &mut at,
+                    (size - offset).min(EXTENT),
+                    0,
+                    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                    entry,
+                    0,
+                    0,
+                    if writable { 3 } else { 1 },
+                    if writable { 7 } else { 5 },
+                    0,
+                )
+            };
+            aim_binder_host::mach::release_send(entry);
+            if kr != 0 {
+                return Err(-(errno::ENOMEM as i64));
             }
+            offset += EXTENT;
         }
-        None => {
-            for v in &views {
-                // SAFETY: copying a readable view into our allocation.
-                if v.prot & 1 != 0 {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            v.start as *const u8,
-                            (base + v.offset) as *mut u8,
-                            (v.end - v.start) as usize,
-                        )
-                    };
-                }
-            }
+        Ok(base)
+    })();
+    if result.is_err() {
+        aim_binder_host::mach::unmap(base, size);
+    }
+    result
+}
+
+// RECLAIM pins the current contiguous source during I/O and replacement.
+// Re-aliasing its prefix (instead of copying it) preserves existing mappings,
+// including aliases inherited by fork children.
+fn grow(k: Key, fd: i32, old: (u64, u64), end: u64) -> Result<(u64, u64), i64> {
+    let end = if end <= old.1 {
+        if source_writable(old.0)
+            || access_flags(fd) & libc::O_ACCMODE != libc::O_RDWR
+            || write_sealed(fd)
+        {
+            return Ok(old);
         }
+        old.1
+    } else {
+        end.max(old.1.saturating_mul(2).min(old.1 + (64 << 20)))
+    };
+    let size = end.checked_add(PAGE - 1).ok_or(-(libc::EFBIG as i64))? & !(PAGE - 1);
+    let base = distributed_range(fd, size)?;
+    let result = install_source(k, base, size);
+    if let Err(e) = result {
+        aim_binder_host::mach::unmap(base, size);
+        return Err(e);
     }
-    for v in &views {
-        super::mem::remap_shared(v.start, base + v.offset, v.end - v.start)?;
-        // SAFETY: restoring the view's protection.
-        unsafe { libc::mprotect(v.start as *mut _, (v.end - v.start) as usize, v.prot as i32) };
-        // Conversion must keep VM_MAYWRITE, including a write seal's denial.
-        unsafe {
-            crate::patch::vm::mach_vm_protect(
-                crate::patch::vm::task(),
-                v.start,
-                v.end - v.start,
-                1,
-                v.usage.max_prot as i32,
-            )
-        };
-    }
-    let path = with(|m| m.get(&k).and_then(|f| f.viewer.clone()));
-    if !set_attr(
-        fd,
-        path.as_deref(),
-        &format!("{VIEW_ATTR}{}", std::process::id()),
-        &format!("{base:x}:{size:x}"),
-    ) {
-        return Err(-(errno::last() as i64));
-    }
-    with(|m| {
-        if let Some(f) = m.get_mut(&k) {
-            f.anon = Some((base, size));
-        }
-    });
+    aim_binder_host::mach::unmap(old.0, old.1);
     Ok((base, size))
 }
 
+fn install_source(k: Key, base: u64, size: u64) -> Result<(), i64> {
+    with(|m| {
+        let f = m.get_mut(&k).ok_or(-(errno::ENOENT as i64))?;
+        native::viewer(
+            f.inode.as_ref().ok_or(-(errno::EBADF as i64))?,
+            Some((base, size)),
+        )
+        .map_err(|e| -(e as i64))?;
+        f.anon = Some((base, size));
+        Ok(())
+    })
+}
+
+fn ensure_range(k: Key, fd: i32, min_size: u64) -> Result<(u64, u64), i64> {
+    if let Some(a) = with(|m| m.get(&k).and_then(|f| f.anon)) {
+        return grow(k, fd, a, min_size);
+    }
+    let size = min_size
+        .checked_add(PAGE - 1)
+        .ok_or(-(libc::EFBIG as i64))?
+        & !(PAGE - 1);
+    let base = distributed_range(fd, size)?;
+    if let Err(e) = install_source(k, base, size) {
+        aim_binder_host::mach::unmap(base, size);
+        return Err(e);
+    }
+    Ok((base, size))
+}
 /// Remove just the replaced pieces, retaining both sides and their offsets.
 fn remove_views(m: &mut HashMap<Key, Memfd>, lo: u64, hi: u64) -> bool {
     if lo >= hi {
         return false;
     }
     let mut last = false;
+    let mut changed = false;
     for f in m.values_mut() {
+        changed |= !eof::cut(&mut f.eof, lo, hi).is_empty();
         if !f.views.iter().any(|&(b, n, _)| b < hi && lo < b + n) {
             continue;
         }
@@ -1141,6 +766,9 @@ fn remove_views(m: &mut HashMap<Key, Memfd>, lo: u64, hi: u64) -> bool {
             }
         }
         last |= f.orphaned && f.views.is_empty();
+    }
+    if changed {
+        eof::publish(m);
     }
     last
 }
@@ -1178,7 +806,32 @@ pub fn note_alias(from: u64, to: u64, len: u64) {
                 (lo < hi).then(|| (k, to + (lo - from), hi - lo, off + (lo - start)))
             })
             .collect();
+        let guards: Vec<_> = m
+            .iter()
+            .flat_map(|(&k, f)| {
+                f.eof.iter().filter_map(move |r| {
+                    let lo = from.max(r.lo);
+                    let hi = (from + len).min(r.hi);
+                    (lo < hi).then(|| {
+                        (
+                            k,
+                            eof::Guard {
+                                lo: to + (lo - from),
+                                hi: to + (hi - from),
+                                prot: r.prot,
+                            },
+                        )
+                    })
+                })
+            })
+            .collect();
         let replaced = remove_views(m, to, to + len);
+        if !guards.is_empty() {
+            for (k, r) in guards {
+                m.get_mut(&k).unwrap().eof.push(r);
+            }
+            eof::publish(m);
+        }
         for (k, start, len, off) in aliases {
             m.get_mut(&k).unwrap().views.push((start, len, off));
         }
@@ -1189,108 +842,131 @@ pub fn note_alias(from: u64, to: u64, len: u64) {
     }
 }
 
-/// Whether the file of `fd` has any block, with the pages its mappings
-/// dirtied written first (a sparse file's holes have none).
-fn holds_data(fd: i32) -> bool {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: plain fsync and fstat of our fd.
-    unsafe { libc::fsync(fd) != 0 || libc::fstat(fd, &mut st) != 0 || st.st_blocks != 0 }
-}
-
-/// What [`map_shared`] did.
-pub enum Shared {
-    /// Mapped, or failed: the mmap's result.
-    Done(i64),
-    /// The caller maps the file itself, and reports a memfd's view with
-    /// [`note_view`].
-    File(Option<(Key, StateLock)>),
-}
-
-/// mmap(MAP_SHARED) of `fd`: the host mapping of the file itself is right
-/// unless it is a memfd mapped executable or converted already.
-pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64) -> Shared {
-    let Some(st) = memfd_stat(fd) else {
-        return Shared::File(None);
+pub fn map_shared(fd: i32, addr: u64, len: u64, prot: i32, fixed: bool, off: u64) -> Option<i64> {
+    let Some(st) = stat_fd(fd) else {
+        return None;
     };
     let k = key_of(&st);
-    let guard = match state_lock() {
+    let _guard = match state_lock() {
         Ok(lock) => lock,
-        Err(error) => return Shared::Done(error),
+        Err(error) => return Some(error),
     };
-    know(k, fd);
+
     // A shared view of a description open for writing may be written
     // (`VM_MAYWRITE`), whatever its protection now.
     // SAFETY: plain fcntl.
-    if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDWR {
-        note_viewer(k, fd);
+    let access = access_flags(fd) & libc::O_ACCMODE;
+    let writable = access == libc::O_RDWR;
+    if access == libc::O_WRONLY || !writable && prot & libc::PROT_WRITE != 0 {
+        return Some(-(errno::EACCES as i64));
     }
+
     let seals = read_seals(fd);
     if prot & libc::PROT_WRITE != 0 && seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-        return Shared::Done(-(EPERM as i64));
+        return Some(-(EPERM as i64));
     }
-    let anon = with(|m| m.get(&k).and_then(|f| f.anon));
-    if anon.is_none() && prot & libc::PROT_EXEC == 0 {
-        return Shared::File(Some((k, guard)));
-    }
-    let (base, size) = match convert(k, Some(fd), off + len) {
+    let source_guard = RECLAIM.lock().unwrap();
+    let (base, size) = match ensure_range(k, fd, off + len) {
         Ok(a) => a,
-        Err(e) => return Shared::Done(e),
+        Err(e) => return Some(e),
     };
     if off + len > size {
-        return Shared::Done(-(libc::ENOMEM as i64));
+        return Some(-(libc::ENOMEM as i64));
     }
     let target = if fixed {
         addr
     } else {
         match super::mem::allocate(len) {
             Ok(a) => a,
-            Err(e) => return Shared::Done(e),
+            Err(e) => return Some(e),
         }
     };
-    if let Err(e) = super::mem::remap_shared(target, base + off, len) {
-        return Shared::Done(e);
+    if let Err(e) = super::mem::remap_known_shared(target, base + off, len) {
+        return Some(e);
     }
+    drop(source_guard);
     note_view(k, target, len, off);
     // SAFETY: the view we just created.
     if unsafe { libc::mprotect(target as *mut _, len as usize, prot) } < 0 {
-        return Shared::Done(-(errno::last() as i64));
+        return Some(-(errno::last() as i64));
     }
     seal_view(fd, target, len, prot);
-    Shared::Done(target as i64)
-}
-
-/// mprotect adding PROT_EXEC over `[lo, hi)`: shared views of memfds there
-/// move to executable-capable memory first.
-pub fn before_exec_protect(lo: u64, hi: u64) -> Result<(), i64> {
-    let keys: Vec<Key> = vmmap::regions(lo, hi)
-        .filter(|r| r.shared)
-        .filter_map(|r| r.file.map(|f| (f.1, f.2)))
-        .filter(|k| with(|m| m.contains_key(k)))
-        .collect();
-    for k in keys {
-        let _guard = state_lock()?;
-        convert(k, None, 0)?;
+    if off + len > st.st_size as u64
+        && let Err(e) = eof::refresh(k, st.st_size as u64)
+    {
+        return Some(-(e as i64));
     }
-    Ok(())
+    Some(target as i64)
 }
 
-/// read/write/pread/pwrite on a memfd in executable mode go to the shared
-/// memory. None: not a converted memfd (use the file).
 pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Option<i64> {
     let k = key(fd)?;
+    let attach = with(|m| m.get(&k).is_some_and(|f| f.anon.is_none()));
+    let _seals = match state_lock() {
+        Ok(g) => g,
+        Err(e) => return Some(e),
+    };
     if write && write_sealed(fd) {
         return Some(-(EPERM as i64));
     }
-    let (base, size) = with(|m| m.get(&k).and_then(|f| f.anon))?;
-    let st = stat_fd(fd)?;
-    // SAFETY: plain lseek on our fd.
-    let at = pos.unwrap_or_else(|| unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) }) as u64;
+    let _guard = RECLAIM.lock().unwrap();
+    let old = if attach {
+        match ensure_range(k, fd, PAGE) {
+            Ok(r) => r,
+            Err(e) => return Some(e),
+        }
+    } else {
+        with(|m| m.get(&k).and_then(|f| f.anon))?
+    };
+    let Some(st) = stat_fd(fd) else {
+        return Some(-(errno::last() as i64));
+    };
+    let o = native::get(fd)?;
+    if o.access() == if write { 0 } else { 1 } {
+        return Some(-(errno::EBADF as i64));
+    }
+    let at = if write && unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND != 0 {
+        st.st_size
+    } else {
+        pos.unwrap_or_else(|| o.pos.offset.load(Ordering::SeqCst))
+    };
+    if at < 0 {
+        return Some(-(errno::EINVAL as i64));
+    }
+    let at = at as u64;
+    if len == 0 {
+        return Some(0);
+    }
+    if !write && at >= st.st_size as u64 {
+        return Some(0);
+    }
+    let needed = if write {
+        let Some(end) = at.checked_add(len as u64).filter(|&n| n <= i64::MAX as u64) else {
+            return Some(-(libc::EFBIG as i64));
+        };
+        if end > st.st_size as u64 && read_seals(fd) & F_SEAL_GROW != 0 {
+            return Some(-(EPERM as i64));
+        }
+        end
+    } else {
+        (st.st_size as u64).min(at.saturating_add(len as u64))
+    };
+    let (base, size) = match grow(k, fd, old, needed) {
+        Ok(range) => range,
+        Err(e) => return Some(e),
+    };
     let end = if write {
         size
     } else {
         (st.st_size as u64).min(size)
     };
     let n = (len as u64).min(end.saturating_sub(at));
+    if n == 0 {
+        return Some(0);
+    }
+    if write && !source_writable(base) {
+        return Some(-(EPERM as i64));
+    }
     // SAFETY: inside the memfd's memory and the guest buffer.
     unsafe {
         if write {
@@ -1307,19 +983,48 @@ pub fn rw(fd: i32, buf: u64, len: usize, pos: Option<i64>, write: bool) -> Optio
             ));
         }
         if write && at + n > st.st_size as u64 {
-            libc::ftruncate(fd, (at + n) as i64);
+            o.inode.len.store(at + n, Ordering::SeqCst);
+            if let Err(e) = eof::resized(k, fd, at + n) {
+                return Some(-(e as i64));
+            }
         }
         if pos.is_none() {
-            libc::lseek(fd, (at + n) as i64, libc::SEEK_SET);
+            o.pos.offset.store((at + n) as i64, Ordering::SeqCst);
         }
     }
     Some(n as i64)
 }
 
-/// Whether a memfd's contents moved to this process's memory (mapped
-/// executable), which an exec in place would lose.
-pub fn has_exec_copies() -> bool {
-    with(|m| m.values().any(|f| f.anon.is_some()))
+fn retire_viewer(f: &Memfd) -> Result<(), i32> {
+    if let Some(h) = &f.inode {
+        native::viewer(h, None)?;
+    }
+    Ok(())
+}
+pub fn needs_host_exec() -> bool {
+    with(|m| {
+        m.values()
+            .any(|f| f.anon.is_some() && (!f.orphaned || super::shared_files::active()))
+    })
+}
+/// The arena teardown already unmapped every view and anonymous backing.
+/// Retire their identities before the loader can reuse any address.
+pub(super) fn exec_reset() -> Result<(), errno::Errno> {
+    with(|m| {
+        for f in m.values_mut() {
+            if f.anon.is_some() {
+                if !f.orphaned {
+                    return Err(errno::EBUSY);
+                }
+                retire_viewer(f)?;
+            }
+            f.views.clear();
+            f.eof.clear();
+        }
+        m.retain(|_, f| !f.orphaned);
+        eof::publish(m);
+        Ok(())
+    })
 }
 
 /// Fork: the memfds this process knows, with their executable-mode
@@ -1340,39 +1045,53 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
             w.u64(v.1);
             w.u64(v.2);
         });
-        w.opt(f.viewer.as_ref(), |w, p| w.str(&p.to_string_lossy()));
+        w.seq(f.eof.iter(), |w, g| {
+            w.u64(g.lo);
+            w.u64(g.hi);
+            w.i32(g.prot);
+        });
     });
 }
 
-/// The child has its parent's shared views, so it puts its own
-/// [`VIEW_ATTR`] on the files the parent had put its on.
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     let v = r.seq(|r| {
         (
             (r.u64(), r.u64()),
             Memfd {
+                inode: None,
                 name: r.str(),
                 anon: r.opt(|r| (r.u64(), r.u64())),
                 views: r.seq(|r| (r.u64(), r.u64(), r.u64())),
-                viewer: r.opt(|r| PathBuf::from(r.str())),
+                eof: r.seq(|r| eof::Guard {
+                    lo: r.u64(),
+                    hi: r.u64(),
+                    prot: r.i32(),
+                }),
                 // fdtab restores next; each inherited descriptor clears this.
                 orphaned: true,
             },
         )
     });
-    let me = std::process::id();
-    for (_, f) in &v {
-        if let Some(path) = &f.viewer {
-            let value = f
-                .anon
-                .map(|(base, size)| format!("{base:x}:{size:x}"))
-                .unwrap_or_default();
-            set_attr(None, Some(path), &format!("{VIEW_ATTR}{me}"), &value);
-        }
-    }
     with(|m| {
         m.extend(v);
+        eof::publish(m);
     });
+}
+
+/// The child has its parent's shared views, so it puts its own
+pub(super) fn after_fork_child() -> Result<(), errno::Errno> {
+    eof::child();
+    with(|m| {
+        for f in m.values_mut() {
+            if let Some(h) = &f.inode {
+                if f.anon.is_some() {
+                    native::viewer(h, f.anon)?;
+                }
+                continue;
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -1395,12 +1114,74 @@ mod tests {
         assert_eq!(super::super::mem::munmap(&ctx, [start, len, 0, 0, 0, 0]), 0);
     }
 
+    #[test]
+    fn fixed_data_alias_survives_original_unmap() {
+        if fdtab::isolated_kernel_test(
+            "sys::memfd::tests::fixed_data_alias_survives_original_unmap",
+        ) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let fd = create("fixed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        assert_eq!(truncate(fd, (2 * PAGE) as i64, key(fd).unwrap()), 0);
+        assert_eq!(add_seals(fd, F_SEAL_SHRINK | F_SEAL_GROW), 0);
+        let first = super::super::mem::mmap([0, 2 * PAGE, 3, 1, fd as u64, 0]);
+        assert!(first > 0);
+        let Some(second) = map_shared(fd, super::super::arena::LO, PAGE, 3, false, PAGE) else {
+            panic!("expected Mach alias")
+        };
+        assert!(second > 0);
+        unsafe {
+            (second as *mut u8).write(42);
+        }
+        assert_eq!(unsafe { ((first as u64 + PAGE) as *const u8).read() }, 42);
+        unmap(first as u64, 2 * PAGE);
+        assert_eq!(add_seals(fd, F_SEAL_WRITE), -(libc::EBUSY as i64));
+        let mut b = 0u8;
+        assert_eq!(
+            rw(fd, (&raw mut b) as u64, 1, Some(PAGE as i64), false).unwrap(),
+            1
+        );
+        assert_eq!(b, 42);
+        unmap(second as u64, PAGE);
+        assert_eq!(add_seals(fd, F_SEAL_WRITE), 0);
+        close(fd);
+    }
+
+    #[test]
+    fn fork_inherits_a_mapping_after_last_close() {
+        if fdtab::isolated_kernel_test(
+            "sys::memfd::tests::fork_inherits_a_mapping_after_last_close",
+        ) {
+            return;
+        }
+        let _view = crate::vfs::test_view();
+        let fd = create("mapping-only", MFD_CLOEXEC);
+        assert_eq!(truncate(fd, PAGE as i64, key(fd).unwrap()), 0);
+        let k = key(fd).unwrap();
+        let at = super::super::mem::mmap([0, PAGE, 3, 1, fd as u64, 0]);
+        assert!(at > 0);
+        assert!(vmmap::info_at(at as u64).unwrap().shared);
+        // SAFETY: the writable mapping outlives its last descriptor.
+        unsafe { (at as *mut u8).write(42) };
+        close(fd);
+        after_fork_child().unwrap();
+        assert_eq!(
+            super::super::mem::mprotect([at as u64, PAGE, 5, 0, 0, 0]),
+            0
+        );
+        after_fork_child().unwrap();
+        assert_eq!(unsafe { (at as *const u8).read() }, 42);
+        unmap(at as u64, PAGE);
+        assert!(!with(|m| m.contains_key(&k)));
+    }
+
     /// mmap(2): MAP_FIXED replaces only its pages; failed requests replace none.
     #[test]
     fn partial_replacement_keeps_offsets_and_can_convert_without_an_fd() {
         let _view = crate::vfs::test_view();
         let fd = create("pieces", 0);
-        assert_eq!(unsafe { libc::ftruncate(fd, (6 * PAGE) as i64) }, 0);
+        assert_eq!(truncate(fd, (6 * PAGE) as i64, key(fd).unwrap()), 0);
         let k = key(fd).unwrap();
         let at = super::super::mem::mmap([0, 4 * PAGE, 3, 1, fd as u64, PAGE]);
         assert!(at > 0);
@@ -1444,9 +1225,9 @@ mod tests {
         let _view = crate::vfs::test_view();
         for prot in [3, 5] {
             let fd = create("remap-source", 0);
-            assert_eq!(unsafe { libc::ftruncate(fd, (3 * PAGE) as i64) }, 0);
+            assert_eq!(truncate(fd, (3 * PAGE) as i64, key(fd).unwrap()), 0);
             assert_eq!(
-                unsafe { libc::pwrite(fd, c"Q".as_ptr().cast(), 1, PAGE as i64) },
+                rw(fd, c"Q".as_ptr() as u64, 1, Some(PAGE as i64), true).unwrap(),
                 1
             );
             let k = key(fd).unwrap();
@@ -1454,7 +1235,7 @@ mod tests {
             assert!(at > 0);
             close(fd);
             let victim = create("remap-destination", 0);
-            assert_eq!(unsafe { libc::ftruncate(victim, PAGE as i64) }, 0);
+            assert_eq!(truncate(victim, PAGE as i64, key(victim).unwrap()), 0);
             let vk = key(victim).unwrap();
             let dst = super::super::mem::mmap([0, PAGE, 5, 1, victim as u64, 0]);
             assert!(dst > 0);
@@ -1479,7 +1260,7 @@ mod tests {
     fn fork_snapshot_keeps_converted_ranges_and_partial_offsets() {
         let _view = crate::vfs::test_view();
         let fd = create("inherited-jit", 0);
-        assert_eq!(unsafe { libc::ftruncate(fd, (4 * PAGE) as i64) }, 0);
+        assert_eq!(truncate(fd, (4 * PAGE) as i64, key(fd).unwrap()), 0);
         let k = key(fd).unwrap();
         let at = super::super::mem::mmap([0, 3 * PAGE, 5, 1, fd as u64, PAGE]);
         assert!(at > 0);
@@ -1494,7 +1275,7 @@ mod tests {
         assert!(reader.ok());
         assert_eq!(with(|m| m[&k].views.clone()), expected);
         // fdtab restore adopts each inherited descriptor after memfd restore.
-        adopt(fd);
+        fdtab::adopt_untyped(fd);
         close(fd);
         unmap(at as u64, PAGE);
         assert!(with(|m| m.contains_key(&k)));
@@ -1507,7 +1288,7 @@ mod tests {
         let _view = crate::vfs::test_view();
         for _ in 0..32 {
             let fd = create("parallel-jit", 0);
-            assert_eq!(unsafe { libc::ftruncate(fd, (2 * PAGE) as i64) }, 0);
+            assert_eq!(truncate(fd, (2 * PAGE) as i64, key(fd).unwrap()), 0);
             let k = key(fd).unwrap();
             let at = super::super::mem::mmap([0, 2 * PAGE, 5, 1, fd as u64, 0]);
             assert!(at > 0);
@@ -1537,7 +1318,7 @@ mod tests {
         for round in 0..3 {
             let fd = create("short-jit", 0);
             assert!(fd >= 0);
-            assert_eq!(unsafe { libc::ftruncate(fd, size as i64) }, 0);
+            assert_eq!(truncate(fd, size as i64, key(fd).unwrap()), 0);
             let k = key(fd).unwrap();
             let views: Vec<_> = [3, 5, 3]
                 .into_iter()
@@ -1548,7 +1329,6 @@ mod tests {
                 })
                 .collect();
             let (base, _) = with(|m| m[&k].anon.unwrap());
-            let path = with(|m| m[&k].viewer.clone().unwrap());
             unsafe { (views[0] as *mut u8).write(42) };
             close(fd);
             for &addr in &views[..2] {
@@ -1562,9 +1342,6 @@ mod tests {
             assert!(!with(|m| m.contains_key(&k)));
             assert!(anon_name(base).is_none());
             assert!(!vmmap::region_at(base).is_some_and(|r| r.start <= base && base < r.end));
-            let file = std::fs::File::open(path).unwrap();
-            let attr = CString::new(format!("{VIEW_ATTR}{}", std::process::id())).unwrap();
-            assert_eq!(attr_text(file.as_raw_fd(), &attr), Some(String::new()));
         }
     }
 
@@ -1578,7 +1355,7 @@ mod tests {
         let _view = crate::vfs::test_view();
         let fd = create("returned-jit", 0);
         assert!(fd >= 0);
-        assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
+        assert_eq!(truncate(fd, PAGE as i64, key(fd).unwrap()), 0);
         let k = key(fd).unwrap();
         let view = super::super::mem::mmap([0, PAGE, 3, 1, fd as u64, 0]);
         assert!(view > 0);
@@ -1588,8 +1365,10 @@ mod tests {
         let foreign = unsafe { libc::dup(fd) };
         assert!(foreign >= 0);
         close(fd);
+        assert!(!needs_host_exec());
         unsafe { (view as *mut u8).write(91) };
-        adopt(foreign);
+        fdtab::adopt_untyped(foreign);
+        assert!(needs_host_exec());
         assert!(!with(|m| m[&k].orphaned));
         // A received descriptor is adopted and published by its owner. A raw
         // host dup must not depend on visibility left by another test's fd.
@@ -1598,6 +1377,7 @@ mod tests {
         fdtab::publish_guest(foreign).unwrap();
         let pin = fdtab::pin_guest(foreign).unwrap();
         close(foreign);
+        assert!(needs_host_exec());
         unmap(view as u64, PAGE);
         assert!(with(|m| m.contains_key(&k)));
         let mut byte = 0u8;
@@ -1613,6 +1393,7 @@ mod tests {
         );
         assert_eq!(byte, 91);
         drop(pin);
+        assert!(!needs_host_exec());
         assert!(!with(|m| m.contains_key(&k)));
     }
 
@@ -1621,13 +1402,16 @@ mod tests {
         let _view = crate::vfs::test_view();
         let fd = create("closed-jit", 0);
         assert!(fd >= 0);
-        assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
+        assert_eq!(truncate(fd, PAGE as i64, key(fd).unwrap()), 0);
         let k = key(fd).unwrap();
         let view = super::super::mem::mmap([0, PAGE, 3, 1, fd as u64, 0]);
         assert!(view > 0);
         close(fd);
         assert!(with(|m| m.contains_key(&k)));
-        before_exec_protect(view as u64, view as u64 + PAGE).unwrap();
+        assert_eq!(
+            super::super::mem::mprotect([view as u64, PAGE, 5, 0, 0, 0]),
+            0
+        );
         let replaced = super::super::mem::mmap([view as u64, PAGE, 3, 0x32, u64::MAX, 0]);
         assert_eq!(replaced, view);
         assert!(!with(|m| m.contains_key(&k)));
@@ -1639,7 +1423,7 @@ mod tests {
         let _view = crate::vfs::test_view();
         let fd = create("deferred-jit", 0);
         assert!(fd >= 0);
-        assert_eq!(unsafe { libc::ftruncate(fd, PAGE as i64) }, 0);
+        assert_eq!(truncate(fd, PAGE as i64, key(fd).unwrap()), 0);
         let k = key(fd).unwrap();
         let view = super::super::mem::mmap([0, PAGE, 5, 1, fd as u64, 0]);
         assert!(view > 0);
@@ -1662,10 +1446,10 @@ mod tests {
         let fd = create("t", MFD_ALLOW_SEALING);
         assert!(fd >= 0);
         let st = stat_fd(fd).unwrap();
-        assert_eq!(fd_link(fd, &st).unwrap(), "/memfd:t (deleted)");
+        assert_eq!(fdtab::anon_name(fd).unwrap(), "/memfd:t (deleted)");
         assert_eq!(st.st_mode & 0o777, 0o777);
         // SAFETY: our test fd.
-        unsafe { libc::ftruncate(fd, 4096) };
+        truncate(fd, 4096, key(fd).unwrap());
         assert_eq!(add_seals(fd, 0x40), -(EINVAL as i64));
         assert_eq!(add_seals(fd, F_SEAL_SHRINK), 0);
         assert!(resize_sealed(fd, 0));
@@ -1683,8 +1467,6 @@ mod tests {
         close(plain);
     }
 
-    /// F_SEAL_EXEC on an executable memfd brings the write seals; a
-    /// MFD_NOEXEC_SEAL memfd is not executable and sealable.
     #[test]
     fn executable_view_keeps_what_was_written_through_a_mapping() {
         // memfd_create reaches the guest's view.
@@ -1692,7 +1474,7 @@ mod tests {
         let fd = create("jit", 0);
         let size = 8 << 20;
         // SAFETY: our test fd, sparse.
-        unsafe { libc::ftruncate(fd, size) };
+        truncate(fd, size, key(fd).unwrap());
         // The guest's writable view (PROT_READ | PROT_WRITE, MAP_SHARED).
         let rw = super::super::mem::mmap([0, size as u64, 3, 1, fd as u64, 0]);
         assert!(rw > 0);
@@ -1703,7 +1485,7 @@ mod tests {
             std::ptr::copy_nonoverlapping(b"head".as_ptr(), rw, 4);
             std::ptr::copy_nonoverlapping(b"tail".as_ptr(), rw.add((4 << 20) + 7), 4);
         }
-        let Shared::Done(view) = map_shared(
+        let Some(view) = map_shared(
             fd,
             0,
             size as u64,
@@ -1731,6 +1513,8 @@ mod tests {
         assert!(!with(|m| m.contains_key(&k)));
     }
 
+    /// F_SEAL_EXEC on an executable memfd brings the write seals; a
+    /// MFD_NOEXEC_SEAL memfd is not executable and sealable.
     #[test]
     fn exec_seal() {
         // memfd_create reaches the guest's view.
@@ -1757,25 +1541,15 @@ mod tests {
         let _view = crate::vfs::test_view();
         let fd = create("chromium-ashmem", MFD_ALLOW_SEALING);
         // SAFETY: our test fd.
-        assert_eq!(unsafe { libc::write(fd, b"shared".as_ptr().cast(), 6) }, 6);
+        assert_eq!(rw(fd, b"shared".as_ptr() as u64, 6, None, true), Some(6));
         let ro = reopen(fd, libc::O_RDONLY).unwrap() as i32;
-        assert!(ro >= 0 && ro != fd);
-        // SAFETY: our test fds.
-        unsafe {
-            assert_eq!(
-                libc::fcntl(ro, libc::F_GETFL) & libc::O_ACCMODE,
-                libc::O_RDONLY
-            );
-            assert_eq!(
-                libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE,
-                libc::O_RDWR
-            );
-            // Its own offset.
-            let mut b = [0u8; 6];
-            assert_eq!(libc::read(ro, b.as_mut_ptr().cast(), 6), 6);
-            assert_eq!(&b, b"shared");
-            assert_eq!(libc::write(ro, b.as_ptr().cast(), 1), -1);
-        }
+        let mut b = [0u8; 6];
+        assert_eq!(rw(ro, b.as_mut_ptr() as u64, 6, None, false), Some(6));
+        assert_eq!(&b, b"shared");
+        assert_eq!(
+            rw(ro, b.as_ptr() as u64, 1, None, true),
+            Some(-(errno::EBADF as i64))
+        );
         assert_eq!(add_seals(ro, F_SEAL_GROW), -(EPERM as i64));
         assert_eq!(add_seals(fd, F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE), 0);
         assert_eq!(get_seals(ro) as u32, F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE);
@@ -1785,15 +1559,10 @@ mod tests {
         );
         // SAFETY: a host dup the fd table does not know.
         let foreign = unsafe { libc::dup(fd) };
-        assert_eq!(
-            get_seals(foreign) as u32,
-            F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE
-        );
-        adopt(foreign);
+        fdtab::adopt_untyped(foreign);
         assert!(write_sealed(foreign));
-        let st = stat_fd(foreign).unwrap();
         assert_eq!(
-            fd_link(foreign, &st).unwrap(),
+            fdtab::anon_name(foreign).unwrap(),
             "/memfd:chromium-ashmem (deleted)"
         );
         for f in [fd, ro, foreign] {
@@ -1821,92 +1590,5 @@ mod tests {
         assert_eq!(noexec_flags(none, 2), Ok(none | MFD_NOEXEC_SEAL));
         assert_eq!(noexec_flags(none | MFD_EXEC, 2), Err(crate::errno::EACCES));
         assert_eq!(noexec_flags(MFD_NOEXEC_SEAL, 2), Ok(MFD_NOEXEC_SEAL));
-    }
-
-    /// A process's first memfds do not sweep; every 64th does.
-    #[test]
-    fn a_process_sweeps_after_its_first_memfds() {
-        let due: Vec<u32> = (0..200).filter(|&n| sweep_due(n)).collect();
-        assert_eq!(due, [63, 127, 191]);
-    }
-
-    #[test]
-    fn lifecycle_sweep_collects_crashed_short_process() {
-        use std::io::{BufRead, BufReader};
-        use std::process::{Command, Stdio};
-        let directory =
-            std::env::temp_dir().join(format!("aim-memfd-crash-{}", std::process::id()));
-        std::fs::create_dir(&directory).unwrap();
-        struct ChildGuard(std::process::Child);
-        impl Drop for ChildGuard {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = ChildGuard(Command::new("python3")
-            .args(["-c", "import os,sys,fcntl,stat,time; p=sys.argv[1]; f=os.open(p,os.O_CREAT|os.O_EXCL|os.O_RDWR,0o600); fcntl.flock(f,fcntl.LOCK_SH); os.chflags(p,stat.UF_NODUMP|stat.UF_HIDDEN); os.write(f,b'fixture'); print('ready',flush=True); time.sleep(60)"])
-            .arg(directory.join("short-process"))
-            .stdout(Stdio::piped())
-            .spawn().unwrap());
-        let mut ready = String::new();
-        BufReader::new(child.0.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
-        assert_eq!(ready.trim(), "ready");
-        assert_eq!(sweep(&directory, 0), 0);
-        assert_eq!(
-            std::fs::read(directory.join("short-process")).unwrap(),
-            b"fixture"
-        );
-        child.0.kill().unwrap();
-        child.0.wait().unwrap();
-        assert_eq!(sweep(&directory, 0), 1);
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
-        std::fs::remove_dir(directory).unwrap();
-    }
-
-    /// A sweep removes the names only of files no description holds.
-    #[test]
-    fn sweep_keeps_held_files() {
-        // A sweep sees every lock on its files, so no other test of this
-        // process may spawn a child holding copies of their descriptions.
-        if fdtab::isolated_kernel_test("sys::memfd::tests::sweep_keeps_held_files") {
-            return;
-        }
-        let d = std::env::temp_dir().join(format!("aim-memfd-test-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let held = std::fs::File::create(d.join("held")).unwrap();
-        let free = std::fs::File::create(d.join("free")).unwrap();
-        drop(std::fs::File::create(d.join("unrelated")).unwrap());
-        unsafe {
-            libc::fchflags(held.as_raw_fd(), MARK);
-            libc::fchflags(free.as_raw_fd(), MARK);
-        }
-        drop(free);
-        use std::os::fd::AsRawFd;
-        hold(held.as_raw_fd());
-        // Younger than a day: an age no run of the test can reach, however
-        // loaded the host.
-        assert_eq!(sweep(&d, 86_400), 0);
-        assert!(d.join("free").exists());
-        assert_eq!(sweep(&d, 0), 1);
-        assert!(d.join("held").exists());
-        assert!(!d.join("free").exists());
-        assert!(d.join("unrelated").exists());
-        // Close-on-exec: a child another test spawns meanwhile must not keep
-        // this description's lock.
-        let reopened = reopen(held.as_raw_fd(), libc::O_RDONLY | libc::O_CLOEXEC).unwrap();
-        assert!(reopened >= 0);
-        unsafe { libc::close(reopened as i32) };
-        // Unlocking the description rather than closing it: a child another
-        // test forks meanwhile may hold a copy of it.
-        // SAFETY: our fd.
-        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_UN) };
-        sweep(&d, 0);
-        assert!(!d.join("held").exists());
-        drop(held);
-        std::fs::remove_file(d.join("unrelated")).unwrap();
-        std::fs::remove_dir(&d).unwrap();
     }
 }

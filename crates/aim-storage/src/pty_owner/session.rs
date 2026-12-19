@@ -209,15 +209,7 @@ impl Sessions {
     fn members(&self, sid: i32, pgrp: Option<i32>) -> io::Result<Vec<ProcessIdentity>> {
         let table = self.table.as_ref().ok_or_else(|| error(libc::EPERM))?;
         let mut members = Vec::new();
-        for entry in std::fs::read_dir(table)? {
-            let entry = entry?;
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<i32>().ok())
-            else {
-                continue;
-            };
+        for pid in crate::process_identity::pids(table)? {
             if pid <= 1 {
                 continue;
             }

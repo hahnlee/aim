@@ -31,6 +31,27 @@ static int contents(int fd, char* out, size_t size) {
   return pread(fd, out, size - 1, 0);
 }
 
+static void vector_counts(void) {
+  int fd = file("vectors", 0);
+  CHECK(fd >= 0);
+  struct iovec vectors[1024] = {0};
+  char out[6] = {0};
+  vectors[0] = (struct iovec){out, 2};
+  vectors[7] = (struct iovec){out + 2, 2};
+  vectors[8] = (struct iovec){out + 4, 2};
+  CHECK(preadv(fd, vectors, 8, 0) == 4 && memcmp(out, "abcd", 4) == 0);
+  CHECK(preadv(fd, vectors, 9, 0) == 6 && memcmp(out, "abcdef", 6) == 0);
+  CHECK(writev(fd, vectors, 1024) == 6);
+  CHECK(readv(fd, vectors, 0) == 0);
+  CHECK(writev(fd, vectors, 0) == 0);
+  CHECK(preadv(fd, vectors, 0, 0) == 0);
+  CHECK(pwritev(fd, vectors, 0, 0) == 0);
+  CHECK(readv(-1, vectors, 0) == -1 && errno == EBADF);
+  CHECK(writev(-1, vectors, 0) == -1 && errno == EBADF);
+  CHECK(readv(fd, (struct iovec*)1, 9) == -1 && errno == EFAULT);
+  close(fd);
+}
+
 static void offsets(void) {
   int fd = file("offsets", 0);
   CHECK(fd >= 0);
@@ -128,6 +149,7 @@ static void sync_flags(void) {
 int main(int argc, char** argv) {
   snprintf(base, sizeof base, "%s/rwf-%d", argc > 1 ? argv[1] : "/data/local/tmp", getpid());
   mkdir(base, 0755);
+  RUN(vector_counts);
   RUN(offsets);
   RUN(unsupported);
   RUN(append);

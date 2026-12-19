@@ -33,6 +33,10 @@ const ANDROID_API: u32 = 35;
 const RECIPE: u32 = 1;
 const HOST_RECIPE: u32 = 2;
 
+fn signing_file() -> PathBuf {
+    aim_paths::root().join(".cargo/linux-run-signing-identity")
+}
+
 pub struct Package {
     pub name: String,
     pub manifest: PathBuf,
@@ -222,14 +226,16 @@ impl Workspace {
                     if target.name == "guest-init" {
                         deps.push(Dep::order_only("host/aim-lock-holder"));
                     }
+                    let mut inputs = self.declared_inputs(id);
                     if target.name == "linux-run" {
+                        inputs.push(signing_file());
                         deps.push(Dep::order_only("host/aim-pty-holder"));
                         deps.push(Dep::order_only("host/aim-lock-holder"));
                     }
                     nodes.push(Node {
                         name: format!("host/{}", target.name),
                         deps,
-                        inputs: self.declared_inputs(id),
+                        inputs,
                         outputs: vec![artifact.clone()],
                         tools: vec![Tool::Rustc],
                         recipe: HOST_RECIPE,
@@ -349,7 +355,12 @@ pub fn build(units: &[&Unit], ctx: &Ctx, log: &mut Log) -> Result<Vec<Vec<PathBu
             if guest {
                 install_file(&unit.artifact, install)?;
             } else {
-                publish_executable(&unit.artifact, install)?;
+                let identity = if unit.bin.as_deref() == Some("linux-run") {
+                    signing_identity(&signing_file())?
+                } else {
+                    None
+                };
+                publish_executable(&unit.artifact, install, identity.as_deref())?;
             }
             log.line(&format!("installed {}", install.display()));
         }
@@ -408,9 +419,52 @@ pub fn install_file(from: &Path, to: &Path) -> Result<(), String> {
     write_if_changed(to, &bytes, 0o755)
 }
 
+fn signing_identity(path: &Path) -> Result<Option<String>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let hash = text.trim();
+    if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{}: expected one signing certificate SHA-1 fingerprint",
+            path.display()
+        ));
+    }
+    Ok(Some(hash.to_owned()))
+}
+
+fn sign_runner(path: &Path, identity: &str) -> Result<(), String> {
+    for args in [
+        &[
+            "--force",
+            "--sign",
+            identity,
+            "--identifier",
+            "dev.aim.linux-run",
+            "--timestamp=none",
+        ][..],
+        &["--verify", "--strict"][..],
+    ] {
+        let output = Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(path)
+            .output()
+            .map_err(|error| format!("codesign linux-run: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "codesign linux-run: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Publish a detached executable vnode, keeping every running old generation
 /// immutable. Never hardlink a Cargo artifact or rewrite a public executable.
-fn publish_executable(from: &Path, to: &Path) -> Result<(), String> {
+fn publish_executable(from: &Path, to: &Path, identity: Option<&str>) -> Result<(), String> {
     use std::io;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -448,6 +502,9 @@ fn publish_executable(from: &Path, to: &Path) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         output.sync_all().map_err(|error| error.to_string())?;
         drop(output);
+        if let Some(identity) = identity {
+            sign_runner(&partial, identity)?;
+        }
         fs::rename(&partial, to).map_err(|error| format!("{}: {error}", to.display()))
     })();
     match result {
@@ -568,6 +625,22 @@ mod tests {
     }
 
     #[test]
+    fn local_signing_requires_an_explicit_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("aim-signing-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("identity");
+        assert_eq!(signing_identity(&path).unwrap(), None);
+        for bad in ["", "-", "Apple Development", &"g".repeat(40)] {
+            fs::write(&path, bad).unwrap();
+            assert!(signing_identity(&path).is_err());
+        }
+        let hash = "ab".repeat(20);
+        fs::write(&path, format!("{hash}\n")).unwrap();
+        assert_eq!(signing_identity(&path).unwrap(), Some(hash));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn executable_publication_detaches_compiler_and_running_generations() {
         use std::io::{Read, Seek};
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -577,17 +650,17 @@ mod tests {
         let compiler = directory.join("compiler");
         let public = directory.join("public");
         fs::write(&compiler, b"original signed bytes").unwrap();
-        publish_executable(&compiler, &public).unwrap();
+        publish_executable(&compiler, &public, None).unwrap();
         let mut running = fs::File::open(&public).unwrap();
         let original = running.metadata().unwrap();
         assert_ne!(original.ino(), fs::metadata(&compiler).unwrap().ino());
         // Even identical-byte publication creates a new vnode during migration.
-        publish_executable(&compiler, &public).unwrap();
+        publish_executable(&compiler, &public, None).unwrap();
         assert_ne!(original.ino(), fs::metadata(&public).unwrap().ino());
         assert_eq!(fs::read(&public).unwrap(), b"original signed bytes");
         fs::write(&compiler, b"next signed bytes").unwrap();
         assert_eq!(fs::read(&public).unwrap(), b"original signed bytes");
-        publish_executable(&compiler, &public).unwrap();
+        publish_executable(&compiler, &public, None).unwrap();
         running.rewind().unwrap();
         let mut retained = Vec::new();
         running.read_to_end(&mut retained).unwrap();
@@ -597,7 +670,7 @@ mod tests {
             fs::metadata(&public).unwrap().permissions().mode() & 0o777,
             0o755
         );
-        assert!(publish_executable(&directory.join("missing"), &public).is_err());
+        assert!(publish_executable(&directory.join("missing"), &public, None).is_err());
         assert_eq!(fs::read(&public).unwrap(), b"next signed bytes");
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         drop(running);
@@ -614,7 +687,7 @@ mod tests {
             std::env::temp_dir().join(format!("aim-signed-publication-{}", std::process::id()));
         fs::create_dir(&directory).unwrap();
         let public = directory.join("published-test");
-        publish_executable(&source, &public).unwrap();
+        publish_executable(&source, &public, None).unwrap();
         assert_ne!(
             fs::metadata(&source).unwrap().ino(),
             fs::metadata(&public).unwrap().ino()

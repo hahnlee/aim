@@ -38,6 +38,7 @@ mod binder;
 mod bpf;
 mod cgroup;
 pub(crate) mod clock;
+mod control;
 mod copies;
 mod copy;
 pub mod cred;
@@ -55,8 +56,10 @@ mod fd_visibility;
 pub(crate) mod fdtab;
 mod fileattr;
 mod fork;
+pub use fork::native::enable_native_fork;
 mod fown;
 mod fs;
+pub(crate) use fs::IMAGE;
 pub(crate) mod fscrypt;
 mod fsops;
 mod fsverity_ioctl;
@@ -97,6 +100,7 @@ mod private_offset;
 mod proc_mem;
 mod process;
 mod procfs;
+pub(crate) use procfs::CPU;
 mod procrec;
 mod proxy_file;
 mod pstate;
@@ -108,6 +112,8 @@ mod ptimer;
 mod ptrace;
 mod random;
 mod selinuxfs;
+mod shared_files;
+mod shared_object;
 mod sharedfile;
 mod sigframe;
 mod signal;
@@ -163,7 +169,7 @@ pub use procfs::{StackInfo, note_stack};
 pub use pstate::kernel_release;
 pub use ptrace::start as start_ptrace_agent;
 pub(crate) use signal::{install_host_handlers, repoke_self};
-pub(crate) use thread::{Thread, register_current};
+pub(crate) use thread::{Thread, group_exiting, register_current};
 pub use thread::{host_tid, name_program};
 pub use window::init as init_heap_window;
 
@@ -171,11 +177,6 @@ pub use window::init as init_heap_window;
 /// it is traced.
 pub static TRACE: AtomicBool = AtomicBool::new(false);
 static TRACE_CALL: AtomicU64 = AtomicU64::new(0);
-
-/// Reclaims unused host memfd backing names after guest shutdown.
-pub fn sweep_unused_memfds() -> u64 {
-    memfd::sweep_unused()
-}
 
 pub fn set_trace(on: bool) {
     TRACE.store(on, Ordering::Relaxed);
@@ -190,7 +191,16 @@ pub fn tracing() -> bool {
 extern "C" fn linux_abi_dispatch(ctx: *mut GuestContext) {
     // SAFETY: the trampoline passes this thread's live context.
     let ctx = unsafe { &mut *ctx };
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(ctx))).is_err() {
+    let run = || {
+        // Stop before joining a contended syscall. Nested dispatches can
+        // already hold host locks, so check only at the trampoline boundary.
+        // SAFETY: a live trampoline context keeps its thread alive.
+        if let Some(th) = unsafe { ctx.thread.as_ref() } {
+            th.fork_wait.checkpoint(th);
+        }
+        dispatch(ctx)
+    };
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
         crate::diag!("[linux-abi] panic in syscall handler; aborting");
         std::process::abort();
     }
@@ -251,7 +261,15 @@ pub fn dispatch(ctx: &mut GuestContext) {
     // handler is to run for it.
     let mut r = loop {
         let release = close_effects::release_checkpoint();
-        let r = handle(ctx, nr, a);
+        let r = if shared_files::active()
+            && (matches!(nr, 19 | 20 | 23 | 24 | 26 | 28 | 57 | 74 | 85 | 198 | 279)
+                || nr == 436 && a[2] & 2 == 0
+                || nr == 25 && matches!(a[1], 0 | 2 | 4 | 1030))
+        {
+            shared_files::update(nr, a, || handle(ctx, nr, a))
+        } else {
+            handle(ctx, nr, a)
+        };
         let r = close_effects::after_release(release, r);
         if !signal::after_syscall(ctx, nr, &a, r) {
             break r;

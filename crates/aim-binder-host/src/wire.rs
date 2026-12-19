@@ -10,10 +10,14 @@
 //! | [`INTERRUPT`] | file port | tid | status |
 //! | [`IOCTL`] | thread port | [`Ioctl`] | [`IoctlReply`] |
 //! | [`FILES`] | service port | index of the first file | status, the number of files, then each file's device, inode and size from that index on; their memory entries |
+//! | [`INHERIT`] | service port | inherited readiness socket as a fileport | status; the original file port |
+//! | [`SOCKET_SCM_CHANNEL`] | service port | empty or byte 1 to request a registry view | status, authenticated endpoint, optional read-only memory entry |
+//! | [`DRAIN_SOCKET_SCM`] | service port | empty | status, byte 1 if drained or 0 to retry on the Unix channel |
 //! | [`FILE_CLASS`] | service port | actual descriptor as a fileport | status, explicitly registered capability class |
 
 use aim_binder_driver::Errno;
 
+pub const INHERIT: i32 = 0x6264_0013;
 pub const OPEN: i32 = 0x6264_0001;
 pub const FLUSH: i32 = 0x6264_0012;
 pub const THREAD: i32 = 0x6264_0002;
@@ -23,8 +27,15 @@ pub const IOCTL: i32 = 0x6264_0008;
 const IOCTL_VERSION: u32 = 5;
 pub const REJECT_DELIVERY: i32 = 0x6264_000b;
 pub const INTERRUPT: i32 = 0x6264_0006;
+pub const MEMFD_CREATE: i32 = 0x6264_0019;
+pub const MEMFD_REOPEN: i32 = 0x6264_001a;
+pub const MEMFD_RESOLVE: i32 = 0x6264_001b;
+pub const MEMFD_TRUNCATE: i32 = 0x6264_0018;
+pub const MEMFD_EXTENT: i32 = 0x6264_0017;
+pub const MEMFD_EXTENT_SIZE: u64 = 2 << 20;
 pub const FILES: i32 = 0x6264_0007;
 pub const FILE_CLASS: i32 = 0x6264_0009;
+pub const DRAIN_SOCKET_SCM: i32 = 0x6264_0014;
 pub const SOCKET_SCM_CHANNEL: i32 = 0x6264_0011;
 pub const CREATE_REGULAR_SCM: i32 = 0x6264_000c;
 pub const RESOLVE_REGULAR_SCM: i32 = 0x6264_000d;
@@ -170,6 +181,24 @@ impl Writer {
         self
     }
 
+    fn files(
+        &mut self,
+        fds: &[u32],
+        classes: &[u32],
+        regular: &[Option<RegularMetadata>],
+        sockets: &[Option<aim_storage::socket_inode::Receipt>],
+    ) {
+        self.u32(fds.len() as u32);
+        for (index, fd) in fds.iter().enumerate() {
+            let class = classes.get(index).copied().unwrap_or(0);
+            self.u32(*fd).u32(class);
+            encode_regular(self, class, regular.get(index).and_then(Option::as_ref));
+            if let Some(receipt) = sockets.get(index).copied().flatten() {
+                self.bytes(&receipt.to_bytes());
+            }
+        }
+    }
+
     pub fn bytes(&mut self, b: &[u8]) -> &mut Self {
         self.u32(b.len() as u32);
         self.0.extend_from_slice(b);
@@ -208,6 +237,31 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 
+    fn descriptors(&mut self) -> Result<Vec<u32>, Errno> {
+        let count = self.u32()? as usize;
+        let bytes = self.take(count.checked_mul(4).ok_or(EPROTO)?)?;
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect())
+    }
+
+    fn segments<S: From<&'a [u8]>>(&mut self) -> Result<Vec<(u64, S)>, Errno> {
+        let count = self.u32()? as usize;
+        // Each entry needs at least an address and a length before its bytes.
+        if count > self.remaining() / 12 {
+            return Err(EPROTO);
+        }
+        let mut segments = Vec::with_capacity(count);
+        for _ in 0..count {
+            segments.push((self.u64()?, self.bytes()?.into()));
+        }
+        Ok(segments)
+    }
+
     pub fn bytes(&mut self) -> Result<&'a [u8], Errno> {
         let n = self.u32()? as usize;
         self.take(n)
@@ -218,11 +272,11 @@ impl<'a> Reader<'a> {
 /// gathered the guest memory the driver will read: the write stream, and
 /// each transaction's data, offsets and scatter-gather buffers.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Ioctl {
+pub struct Ioctl<S = Vec<u8>> {
     pub cmd: u32,
     pub arg: Vec<u8>,
     /// (guest address, bytes).
-    pub segments: Vec<(u64, Vec<u8>)>,
+    pub segments: Vec<(u64, S)>,
     /// Guest fds of FD and FDA objects; their fileports ride along as the
     /// message's ports, in the same order.
     pub fds: Vec<u32>,
@@ -237,7 +291,7 @@ pub struct Ioctl {
     pub grow: bool,
 }
 
-impl Ioctl {
+impl<S> Ioctl<S> {
     pub fn validate(&self) -> Result<(), Errno> {
         validate_metadata(
             &self.file_classes,
@@ -246,37 +300,47 @@ impl Ioctl {
             self.fds.len(),
         )
     }
+}
+
+impl Ioctl {
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_into(Vec::new(), self.reserved.iter().copied())
+    }
+
+    pub(crate) fn encode_into(
+        &self,
+        mut data: Vec<u8>,
+        reserved: impl ExactSizeIterator<Item = u32>,
+    ) -> Vec<u8> {
         let segments: usize = self.segments.iter().map(|(_, b)| 12 + b.len()).sum();
-        let fds = 4 * (self.fds.len() + self.reserved.len());
-        let mut w = Writer::with_capacity(28 + self.arg.len() + segments + fds);
+        let fds = 8 * self.fds.len() + 4 * reserved.len();
+        data.clear();
+        data.reserve(28 + self.arg.len() + segments + fds);
+        let mut w = Writer(data);
         w.u32(IOCTL_VERSION).u32(self.cmd).bytes(&self.arg);
         w.u32(self.segments.len() as u32);
         for (addr, bytes) in &self.segments {
             w.u64(*addr).bytes(bytes);
         }
-        w.u32(self.fds.len() as u32);
-        for (index, fd) in self.fds.iter().enumerate() {
-            w.u32(*fd)
-                .u32(self.file_classes.get(index).copied().unwrap_or(0));
-            encode_regular(
-                &mut w,
-                self.file_classes.get(index).copied().unwrap_or(0),
-                self.regular.get(index).and_then(Option::as_ref),
-            );
-            if let Some(receipt) = self.sockets.get(index).copied().flatten() {
-                w.bytes(&receipt.to_bytes());
-            }
-        }
-        w.u32(self.reserved.len() as u32);
-        for fd in &self.reserved {
-            w.u32(*fd);
+        w.files(&self.fds, &self.file_classes, &self.regular, &self.sockets);
+        w.u32(reserved.len() as u32);
+        for fd in reserved {
+            w.u32(fd);
         }
         w.u32(self.grow as u32);
         w.0
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, Errno> {
+        Self::decode_segments(b)
+    }
+}
+
+impl<S: Default> Ioctl<S> {
+    pub(crate) fn decode_segments<'a>(b: &'a [u8]) -> Result<Self, Errno>
+    where
+        S: From<&'a [u8]>,
+    {
         let mut r = Reader::new(b);
         if r.u32()? != IOCTL_VERSION {
             return Err(EPROTO);
@@ -284,11 +348,9 @@ impl Ioctl {
         let mut io = Ioctl {
             cmd: r.u32()?,
             arg: r.bytes()?.to_vec(),
+            segments: r.segments()?,
             ..Default::default()
         };
-        for _ in 0..r.u32()? {
-            io.segments.push((r.u64()?, r.bytes()?.to_vec()));
-        }
         for _ in 0..r.u32()? {
             io.fds.push(r.u32()?);
             let class = r.u32()?;
@@ -299,9 +361,7 @@ impl Ioctl {
             io.regular.push(decode_regular(&mut r, class)?);
             io.sockets.push(decode_socket(&mut r, class)?);
         }
-        for _ in 0..r.u32()? {
-            io.reserved.push(r.u32()?);
-        }
+        io.reserved = r.descriptors()?;
         io.grow = match r.u32()? {
             0 => false,
             1 => true,
@@ -351,26 +411,20 @@ impl IoctlReply {
     }
     pub fn encode(&self) -> Vec<u8> {
         let writes: usize = self.writes.iter().map(|(_, b)| 12 + b.len()).sum();
-        let fds = 4 * (self.installs.len() + self.closes.len());
-        let mut w = Writer::with_capacity(28 + self.arg.len() + writes + fds);
+        let fds = 8 * self.installs.len() + 4 * self.closes.len();
+        let deliveries = 16 * self.deliveries.len();
+        let mut w = Writer::with_capacity(36 + self.arg.len() + writes + fds + deliveries);
         w.u32(IOCTL_VERSION).i32(self.status).bytes(&self.arg);
         w.u32(self.writes.len() as u32);
         for (addr, bytes) in &self.writes {
             w.u64(*addr).bytes(bytes);
         }
-        w.u32(self.installs.len() as u32);
-        for (index, fd) in self.installs.iter().enumerate() {
-            w.u32(*fd)
-                .u32(self.file_classes.get(index).copied().unwrap_or(0));
-            encode_regular(
-                &mut w,
-                self.file_classes.get(index).copied().unwrap_or(0),
-                self.regular.get(index).and_then(Option::as_ref),
-            );
-            if let Some(receipt) = self.sockets.get(index).copied().flatten() {
-                w.bytes(&receipt.to_bytes());
-            }
-        }
+        w.files(
+            &self.installs,
+            &self.file_classes,
+            &self.regular,
+            &self.sockets,
+        );
         w.u32(self.closes.len() as u32);
         for fd in &self.closes {
             w.u32(*fd);
@@ -384,18 +438,24 @@ impl IoctlReply {
     }
 
     pub fn decode(b: &[u8]) -> Result<Self, Errno> {
+        Self::decode_with_arg(b, Vec::new())
+    }
+
+    // The request has been sent. Reuse its argument allocation for copyout.
+    pub(crate) fn decode_with_arg(b: &[u8], mut arg: Vec<u8>) -> Result<Self, Errno> {
         let mut r = Reader::new(b);
         if r.u32()? != IOCTL_VERSION {
             return Err(EPROTO);
         }
+        let status = r.i32()?;
+        arg.clear();
+        arg.extend_from_slice(r.bytes()?);
         let mut rep = IoctlReply {
-            status: r.i32()?,
-            arg: r.bytes()?.to_vec(),
+            status,
+            arg,
+            writes: r.segments()?,
             ..Default::default()
         };
-        for _ in 0..r.u32()? {
-            rep.writes.push((r.u64()?, r.bytes()?.to_vec()));
-        }
         for _ in 0..r.u32()? {
             rep.installs.push(r.u32()?);
             let class = r.u32()?;
@@ -406,9 +466,7 @@ impl IoctlReply {
             rep.regular.push(decode_regular(&mut r, class)?);
             rep.sockets.push(decode_socket(&mut r, class)?);
         }
-        for _ in 0..r.u32()? {
-            rep.closes.push(r.u32()?);
-        }
+        rep.closes = r.descriptors()?;
         rep.drain = r.u32()?;
         rep.want_fds = r.u32()?;
         for _ in 0..r.u32()? {
@@ -443,6 +501,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(Ioctl::decode(&io.encode()).unwrap(), io);
+        let previous = vec![0xff; 512];
+        let storage = previous.as_ptr();
+        let encoded = io.encode_into(previous, io.reserved.iter().copied());
+        assert_eq!(encoded.as_ptr(), storage);
+        assert_eq!(encoded, io.encode());
+        let empty = Ioctl::default();
+        assert_eq!(
+            empty.encode_into(encoded, std::iter::empty()),
+            empty.encode()
+        );
         let mut reply = IoctlReply {
             installs: vec![9],
             file_classes: vec![crate::socket_scm::CLASS],
@@ -517,6 +585,20 @@ mod tests {
         assert_eq!(IoctlReply::decode(&old), Err(EPROTO));
     }
     #[test]
+    fn bounded_lists_reject_missing_data() {
+        for count in [1u32, u32::MAX] {
+            let bytes = count.to_le_bytes();
+            assert_eq!(Reader::new(&bytes).descriptors(), Err(EPROTO));
+            assert_eq!(Reader::new(&bytes).segments::<Vec<u8>>(), Err(EPROTO));
+        }
+        let mut w = Writer::default();
+        w.u32(1).u64(123).u32(4).u32(17);
+        for end in 0..w.0.len() {
+            assert_eq!(Reader::new(&w.0[..end]).segments::<Vec<u8>>(), Err(EPROTO));
+        }
+    }
+
+    #[test]
     fn ioctl_round_trips() {
         let io = Ioctl {
             cmd: 0xc030_6201,
@@ -526,7 +608,7 @@ mod tests {
             file_classes: vec![0, 0],
             regular: vec![None, None],
             sockets: vec![None, None],
-            reserved: vec![9],
+            reserved: (9..17).collect(),
             grow: true,
         };
         assert_eq!(Ioctl::decode(&io.encode()).unwrap(), io);
@@ -544,6 +626,10 @@ mod tests {
             deliveries: vec![(0x4000, 123)],
         };
         assert_eq!(IoctlReply::decode(&rep.encode()).unwrap(), rep);
+        let storage = io.arg.as_ptr();
+        let reused = IoctlReply::decode_with_arg(&rep.encode(), io.arg).unwrap();
+        assert_eq!(reused.arg.as_ptr(), storage);
+        assert_eq!(reused, rep);
         assert_eq!(Ioctl::decode(&[1, 2]), Err(EPROTO));
     }
     #[test]

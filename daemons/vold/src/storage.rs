@@ -22,9 +22,45 @@ pub const STORAGE_FLAG_CE: i32 = 2;
 
 /// fs_prepare_dir: make `path` if needed and give it `mode` and owners.
 pub fn prepare_dir(path: &Path, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
+    if let Some(st) = existing_dir(path)? {
+        return prepare_existing(path, &st, mode, uid, gid);
+    }
+    create_dir(path, mode, uid, gid)
+}
+
+fn existing_dir(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(st) => Ok(Some(st)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// chown can clear set-ID bits. Repair mode after any ownership change.
+fn prepare_existing(
+    path: &Path,
+    st: &std::fs::Metadata,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    if !st.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    if st.uid() != uid || st.gid() != gid {
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
+    } else if st.mode() & 0o7777 == mode {
+        return Ok(());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+fn create_dir(path: &Path, mode: u32, uid: u32, gid: u32) -> io::Result<()> {
     match std::fs::DirBuilder::new().mode(mode & 0o777).create(path) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return prepare_existing(path, &std::fs::symlink_metadata(path)?, mode, uid, gid);
+        }
         Err(e) => return Err(e),
     }
     std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
@@ -43,8 +79,8 @@ pub fn prepare_dir_with_policy(
     policy: Option<&Policy>,
 ) -> io::Result<()> {
     let ensure = |dir: &Path| policy.map_or(Ok(()), |p| ensure_policy(kernel, p, dir));
-    if path.exists() {
-        prepare_dir(path, mode, uid, gid)?;
+    if let Some(st) = existing_dir(path)? {
+        prepare_existing(path, &st, mode, uid, gid)?;
         return ensure(path);
     }
     let mut tmp = path.as_os_str().to_owned();
@@ -351,6 +387,15 @@ mod tests {
         prepare_dir(&d, 0o770, uid, gid).unwrap();
         let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode, 0o770);
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&d, &alias).unwrap();
+        assert_eq!(
+            prepare_dir(&alias, 0o700, uid, gid)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        assert_eq!(std::fs::metadata(&d).unwrap().mode() & 0o7777, 0o770);
         link("/a", &dir.join("l")).unwrap();
         link("/b", &dir.join("l")).unwrap();
         assert_eq!(std::fs::read_link(dir.join("l")).unwrap(), Path::new("/b"));

@@ -3,6 +3,8 @@
 // processes by fork and SCM_RIGHTS. Seals belong to the memfd, not to the
 // fd or the process.
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <sys/capability.h>
 #include <sys/mman.h>
@@ -197,6 +199,37 @@ static int recv_fd(int sock) {
   return fd;
 }
 
+static void fixed_data_across_scm_rights(void) {
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    close(sv[0]);
+    int fd = recv_fd(sv[1]);
+    if (fd < 0) _exit(1);
+    char* all = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char* tail = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+    if (all == MAP_FAILED || tail == MAP_FAILED || tail[0] != 'P') _exit(2);
+    tail[0] = 'C';
+    if (all[PAGE] != 'C' || munmap(all, 2 * PAGE)) _exit(3);
+    close(fd);
+    tail[1] = '!';
+    _exit(0);
+  }
+  close(sv[1]);
+  int fd = memfd_create("fixed", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, 2 * PAGE) == 0);
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) == 0);
+  CHECK(pwrite(fd, "P", 1, PAGE) == 1);
+  CHECK(send_fd(sv[0], fd) == 0);
+  close(sv[0]);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  char data[2];
+  CHECK(pread(fd, data, 2, PAGE) == 2 && !memcmp(data, "C!", 2));
+  close(fd);
+}
+
 // The child learns of the memfds only through the socket, after the fork:
 // a read-only one sealed against writes, and one it seals itself.
 static void seals_across_scm_rights(void) {
@@ -250,6 +283,213 @@ static void seals_across_scm_rights(void) {
   close(sv[0]);
 }
 
+static sigjmp_buf fault_return;
+static volatile sig_atomic_t fault_code;
+static void catch_fault(int sig, siginfo_t* info, void* context) {
+  fault_code = info->si_code;
+  siglongjmp(fault_return, sig);
+}
+
+static int read_fault(volatile char* p) {
+  struct sigaction sa = {.sa_sigaction = catch_fault, .sa_flags = SA_SIGINFO};
+  struct sigaction old_bus, old_segv;
+  sigaction(SIGBUS, &sa, &old_bus);
+  sigaction(SIGSEGV, &sa, &old_segv);
+  int sig = sigsetjmp(fault_return, 1);
+  if (!sig) (void)*p;
+  sigaction(SIGBUS, &old_bus, NULL);
+  sigaction(SIGSEGV, &old_segv, NULL);
+  return sig;
+}
+
+static void executable_eof(void) {
+  int fd = memfd_create("eof", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE + 1) == 0);
+  char* x = mmap(NULL, 3 * PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(x != MAP_FAILED);
+  CHECK(x[PAGE] == 0 && read_fault(x + 2 * PAGE) == SIGBUS && fault_code == BUS_ADRERR);
+  CHECK(ftruncate(fd, PAGE) == 0);
+  CHECK(read_fault(x + PAGE) == SIGBUS && fault_code == BUS_ADRERR);
+  CHECK(mprotect(x + PAGE, PAGE, PROT_NONE) == 0);
+  CHECK(read_fault(x + PAGE) == SIGSEGV && fault_code == SEGV_ACCERR);
+  CHECK(mprotect(x + PAGE, PAGE, PROT_READ) == 0 && read_fault(x + PAGE) == SIGBUS);
+  CHECK(pwrite(fd, "x", 1, PAGE) == 1 && x[PAGE] == 'x');
+  CHECK(read_fault(x + 2 * PAGE) == SIGBUS);
+  CHECK(ftruncate(fd, 3 * PAGE) == 0 && x[2 * PAGE] == 0);
+  CHECK(ftruncate(fd, 0) == 0 && read_fault(x) == SIGBUS);
+  CHECK(munmap(x, 3 * PAGE) == 0);
+  close(fd);
+}
+
+// The recipient already exists when the sender creates the executable
+// object. It extends the object beyond a broker extent, then exits.
+static void executable_transfer(void) {
+  const off_t tail = 3 * 1024 * 1024;
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0);
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    close(sv[0]);
+    int ro = recv_fd(sv[1]);
+    char c;
+    if (ro < 0 || pread(ro, &c, 1, 0) != 1 || c != 'A') _exit(4);
+    char* r = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, ro, 0);
+    if (r == MAP_FAILED || mprotect(r, PAGE, PROT_READ | PROT_WRITE) == 0) _exit(5);
+    int fd = recv_fd(sv[1]);
+    if (fd < 0 || pread(fd, &c, 1, 0) != 1 || c != 'A') _exit(1);
+    if (pwrite(fd, "Z", 1, tail) != 1) _exit(2);
+    char* w = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (w == MAP_FAILED || w[0] != 'A') _exit(3);
+    w[0] = 'B';
+    if (r[0] != 'B') _exit(6);
+    _exit(0);
+  }
+  close(sv[1]);
+  int fd = memfd_create("transfer", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* x = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(x != MAP_FAILED && pwrite(fd, "A", 1, 0) == 1);
+  int ro = reopen(fd, O_RDONLY);
+  CHECK(ro >= 0 && send_fd(sv[0], ro) == 0);
+  close(ro);
+  CHECK(send_fd(sv[0], fd) == 0);
+  close(sv[0]);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid);
+  CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(x[0] == 'B');
+  char c;
+  CHECK(pread(fd, &c, 1, tail) == 1 && c == 'Z');
+  FORK_OR_SKIP(shrinker);
+  if (shrinker == 0) {
+    if (ftruncate(fd, 0)) _exit(7);
+    _exit(0);
+  }
+  CHECK(waitpid(shrinker, &status, 0) == shrinker && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(read_fault(x) == SIGBUS && fault_code == BUS_ADRERR);
+  CHECK(ftruncate(fd, tail + PAGE) == 0);
+  CHECK(x[0] == 0 && pread(fd, &c, 1, tail) == 1 && c == 0);
+  CHECK(munmap(x, PAGE) == 0);
+  close(fd);
+}
+
+// Here the child inherits an already converted source, then the parent
+// extends it into an entry which did not exist at fork.
+static void executable_growth_after_fork(void) {
+  int fd = memfd_create("late", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* first = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(first != MAP_FAILED);
+  int go[2];
+  CHECK(pipe(go) == 0);
+  const off_t pos = 4 * 1024 * 1024;
+  FORK_OR_SKIP(pid);
+  if (pid == 0) {
+    char c;
+    close(go[1]);
+    if (read(go[0], &c, 1) != 1) _exit(1);
+    if (pread(fd, &c, 1, pos) != 1 || c != 'G') _exit(2);
+    if (pwrite(fd, "C", 1, pos + 1) != 1) _exit(3);
+    _exit(0);
+  }
+  close(go[0]);
+  CHECK(pwrite(fd, "G", 1, pos) == 1);
+  CHECK(write(go[1], "!", 1) == 1);
+  close(go[1]);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  char b[2];
+  CHECK(pread(fd, b, 2, pos) == 2 && !memcmp(b, "GC", 2));
+  CHECK(munmap(first, PAGE) == 0);
+  close(fd);
+}
+
+static void executable_growth(void) {
+  int fd = memfd_create("grow", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* first = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(first != MAP_FAILED);
+  CHECK(pwrite(fd, "A", 1, 0) == 1);
+  CHECK(pwrite(fd, "Z", 1, 2 * PAGE) == 1);
+  CHECK(ftruncate(fd, 4 * PAGE) == 0);
+  char* all = mmap(NULL, 4 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(all != MAP_FAILED);
+  CHECK(all[0] == 'A' && all[PAGE] == 0 && all[2 * PAGE] == 'Z' && all[3 * PAGE] == 0);
+  all[0] = 'B';
+  CHECK(first[0] == 'B');
+  int ro = reopen(fd, O_RDONLY);
+  CHECK(ro >= 0);
+  char* read_view = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, ro, 0);
+  CHECK(read_view != MAP_FAILED && read_view[0] == 'B');
+  CHECK(mprotect(read_view, PAGE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+  CHECK(mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED &&
+        errno == EACCES);
+  munmap(read_view, PAGE);
+  close(ro);
+  FORK_OR_SKIP(child);
+  if (child == 0) {
+    if (pwrite(fd, "T", 1, 3 * PAGE) != 1 || first[0] != 'B') _exit(1);
+    _exit(0);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  CHECK(all[3 * PAGE] == 'T');
+  all[1] = 'C';
+  CHECK(ftruncate(fd, 1) == 0 && ftruncate(fd, 4 * PAGE) == 0);
+  CHECK(first[0] == 'B' && first[1] == 0 && all[2 * PAGE] == 0);
+  int reset = reopen(fd, O_RDWR | O_TRUNC);
+  CHECK(reset >= 0 && ftruncate(reset, 4 * PAGE) == 0 && first[0] == 0);
+  close(reset);
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) == 0);
+  errno = 0;
+  CHECK(pwrite(fd, "X", 1, 4 * PAGE) == -1 && errno == EPERM);
+  char* tail = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 3 * PAGE);
+  CHECK(tail != MAP_FAILED);
+  munmap(first, PAGE);
+  munmap(all, 4 * PAGE);
+  errno = 0;
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == -1 && errno == EBUSY);
+  munmap(tail, PAGE);
+  CHECK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0);
+  close(fd);
+}
+
+// Executable conversion must preserve the entire object, including holes
+// between views and data outside the mapped range.
+static void partial_exec_conversion(void) {
+  int fd = memfd_create("partial", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ftruncate(fd, 3 * PAGE) == 0);
+  CHECK(pwrite(fd, "A", 1, 0) == 1);
+  CHECK(pwrite(fd, "Z", 1, 2 * PAGE) == 1);
+  char* mid = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, PAGE);
+  CHECK(mid != MAP_FAILED);
+  if (mid == MAP_FAILED) {
+    close(fd);
+    return;
+  }
+  mid[0] = 'M';
+  CHECK(mprotect(mid, PAGE, PROT_READ | PROT_EXEC) == 0);
+  char c;
+  CHECK(pread(fd, &c, 1, 0) == 1 && c == 'A');
+  CHECK(pread(fd, &c, 1, 2 * PAGE) == 1 && c == 'Z');
+  CHECK(mid[0] == 'M');
+  CHECK(pwrite(fd, "X", 1, PAGE) == 1 && mid[0] == 'X');
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (child == 0) {
+    if (mid[0] != 'X' || pwrite(fd, "Y", 1, PAGE) != 1) _exit(1);
+    _exit(0);
+  }
+  if (child > 0) {
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(mid[0] == 'Y');
+    CHECK(pread(fd, &c, 1, PAGE) == 1 && c == 'Y');
+  }
+  munmap(mid, PAGE);
+  close(fd);
+}
+
 // What a write seal does to mappings (mm/memfd.c, mm/mmap.c): a read-only
 // shared view of a sealed memfd can never be made writable, and any shared
 // view of a writable fd, even read-only, may be written, so it keeps
@@ -275,6 +515,14 @@ static void seals_and_views(void) {
   CHECK(mprotect(ro, PAGE, PROT_READ) == 0);
   errno = 0;
   CHECK(mprotect(ro, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC) == -1 && errno == EACCES);
+  // A writable first region must not hide a sealed second region.
+  char* pair = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(pair != MAP_FAILED);
+  CHECK(mmap(pair + PAGE, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0) == pair + PAGE);
+  errno = 0;
+  CHECK(mprotect(pair, 2 * PAGE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+  CHECK(munmap(pair, 2 * PAGE) == 0);
   // Conversion to executable-capable memory keeps the write denial.
   CHECK(mprotect(ro, PAGE, PROT_READ | PROT_EXEC) == 0);
   errno = 0;
@@ -578,7 +826,88 @@ static void noexec_sysctl_write(void) {
   noexec_sysctl_read();
 }
 
+// A failed exec leaves both aliases usable. A successful exec discards
+// them, even when the last descriptor was closed before exec.
+static void exec_views(const char* program, int keep_fd) {
+  int fd = memfd_create("exec-views", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ftruncate(fd, PAGE) == 0);
+  char* rw = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(rw != MAP_FAILED);
+  const char* rx = mmap(NULL, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+  CHECK(rx != MAP_FAILED);
+  if (!keep_fd) CHECK(close(fd) == 0);
+  rw[0] = 'a';
+  CHECK(execl("/data/local/tmp/no-such-exec", "missing", (char*)NULL) == -1 && errno == ENOENT);
+  CHECK(rx[0] == 'a');
+  rw[0] = 'b';
+  CHECK(rx[0] == 'b');
+  if (keep_fd) {
+    CHECK(fcntl(fd, F_SETFD, 0) == 0);
+    CHECK(lseek(fd, 3, SEEK_SET) == 3);
+    char number[32];
+    snprintf(number, sizeof number, "%d", fd);
+    execl(program, program, "--inherited", number, (char*)NULL);
+    CHECK(0);
+  }
+  execl(program, program, "--replaced", (char*)NULL);
+  CHECK(0);
+}
+
+static void daemon_description(void) {
+  int fd = memfd_create("description", MFD_ALLOW_SEALING);
+  CHECK(fd >= 0 && write(fd, "abcd", 4) == 4);
+  struct stat st;
+  CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 4 && st.st_nlink == 0);
+  int alias = dup(fd), other = reopen(fd, O_RDONLY), pair[2];
+  CHECK(alias >= 0 && other >= 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+  CHECK(lseek(alias, 1, SEEK_SET) == 1 && lseek(fd, 0, SEEK_CUR) == 1);
+  CHECK(send_fd(pair[0], fd) == 0);
+  close(fd);
+  close(alias);
+  int received = recv_fd(pair[1]);
+  char c;
+  CHECK(received >= 0 && read(received, &c, 1) == 1 && c == 'b');
+  CHECK(read(other, &c, 1) == 1 && c == 'a');
+  char* p = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE, received, 0);
+  CHECK(p != MAP_FAILED && p[0] == 'a');
+  p[0] = 'X';
+  CHECK(pread(received, &c, 1, 0) == 1 && c == 'a');
+  CHECK(munmap(p, PAGE) == 0);
+  CHECK(fallocate(received, 0, 0, PAGE) == 0);
+  CHECK(fstat(other, &st) == 0 && st.st_size == PAGE);
+  CHECK(fallocate(received, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 1, 2) == 0);
+  char b[4];
+  CHECK(pread(other, b, 4, 0) == 4 && !memcmp(b, "a\0\0d", 4));
+  close(received);
+  close(other);
+  close(pair[0]);
+  close(pair[1]);
+}
+
+static void inherited(int fd) {
+  char c;
+  CHECK(lseek(fd, 0, SEEK_CUR) == 3);
+  CHECK(pread(fd, &c, 1, 0) == 1 && c == 'b');
+  CHECK(close(fd) == 0);
+}
+
 int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--transfer")) {
+    RUN(daemon_description);
+    RUN(executable_transfer);
+    RUN(executable_growth_after_fork);
+  }
+  if (argc == 3 && !strcmp(argv[1], "--inherited")) {
+    inherited(atoi(argv[2]));
+    DONE();
+  }
+  if (argc == 2 && !strcmp(argv[1], "--replaced")) {
+    DONE();
+  }
+  if (argc == 2 && (!strcmp(argv[1], "--closed") || !strcmp(argv[1], "--open"))) {
+    exec_views(argv[0], !strcmp(argv[1], "--open"));
+    return 1;
+  }
   if (argc > 1 && !strcmp(argv[1], "--noexec")) {
     scope = argc > 2 ? atoi(argv[2]) : 0;
     RUN(noexec_sysctl_read);
@@ -593,6 +922,10 @@ int main(int argc, char** argv) {
   RUN(seals_across_dup);
   RUN(seals_across_fork);
   RUN(seals_across_scm_rights);
+  RUN(fixed_data_across_scm_rights);
+  RUN(executable_eof);
+  RUN(executable_growth);
+  RUN(partial_exec_conversion);
   RUN(seals_and_views);
   RUN(views_in_other_processes);
   RUN(seal_races_mmap);

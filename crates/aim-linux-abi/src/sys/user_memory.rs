@@ -50,9 +50,11 @@ impl<T> CopyError for Result<T, Errno> {
 /// # Safety
 /// Every bit pattern of `T` must be valid (no references, bools or enums).
 pub unsafe fn read_value<T: Copy>(address: u64) -> Result<T, Errno> {
-    let bytes = read_exact(address, std::mem::size_of::<T>())?;
-    // SAFETY: caller guarantees that arbitrary user bytes are a valid T.
-    Ok(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    transfer(address, value.as_mut_ptr() as u64, std::mem::size_of::<T>())?;
+    // SAFETY: transfer initialized every byte and the caller guarantees
+    // that arbitrary user bytes are a valid T.
+    Ok(unsafe { value.assume_init() })
 }
 
 /// Copy an initialized ABI value to user memory.
@@ -81,13 +83,46 @@ pub unsafe fn copy_bytes(
     write_exact(destination as u64, &bytes)
 }
 
+/// Linux UIO_FASTIOV keeps the first eight entries on the stack.
+pub(super) fn iovs(address: u64, count: u64) -> Result<smallvec::SmallVec<[libc::iovec; 8]>, i64> {
+    if count > 1024 {
+        return Err(-(errno::EINVAL as i64));
+    }
+    let mut vectors = smallvec::SmallVec::new();
+    if count != 0 {
+        let n = count as usize;
+        vectors
+            .try_reserve_exact(n)
+            .map_err(|_| -(errno::ENOMEM as i64))?;
+        // Both ABIs use a 64-bit raw pointer followed by a 64-bit length.
+        transfer(
+            address,
+            vectors.as_mut_ptr() as u64,
+            n * size_of::<libc::iovec>(),
+        )
+        .map_err(|error| -(error as i64))?;
+        // SAFETY: the complete array was copied and every bit pattern is valid.
+        unsafe { vectors.set_len(n) };
+    }
+    Ok(vectors)
+}
+
 /// Snapshot vectors before any owner consumes their data.
 pub(super) fn gather(vectors: &[libc::iovec]) -> Result<Vec<u8>, Errno> {
+    gather_reserved(vectors, 0)
+}
+
+pub(super) fn gather_reserved(vectors: &[libc::iovec], capacity: usize) -> Result<Vec<u8>, Errno> {
     let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .map_err(|_| errno::ENOMEM)?;
     for vector in vectors {
-        let part = read_exact(vector.iov_base as u64, vector.iov_len)?;
-        bytes.try_reserve(part.len()).map_err(|_| errno::ENOMEM)?;
-        bytes.extend_from_slice(&part);
+        let source = vector.iov_base as u64;
+        let length = vector.iov_len;
+        range(source, length)?;
+        bytes.try_reserve(length).map_err(|_| errno::ENOMEM)?;
+        copy_into_spare(&mut bytes, source, length)?;
     }
     Ok(bytes)
 }
@@ -121,6 +156,7 @@ struct ExceptionEntry {
 }
 unsafe extern "C" {
     fn aim_user_copy(source: u64, destination: u64, length: usize) -> CopyResult;
+    fn aim_user_copy_pairs(source: u64, destination: u64, length: usize) -> CopyResult;
     fn aim_user_atomic(
         address: u64,
         operation: u32,
@@ -129,7 +165,7 @@ unsafe extern "C" {
         output: *mut u32,
     ) -> i32;
     fn aim_user_pager();
-    static aim_user_copy_ex_table: [ExceptionEntry; 4];
+    static aim_user_copy_ex_table: [ExceptionEntry; 6];
     static aim_user_atomic_ex_table: [ExceptionEntry; 4];
 }
 
@@ -230,6 +266,22 @@ extern "C" fn aim_resolve_user_fault() -> i32 {
 }
 
 fn transfer(source: u64, destination: u64, length: usize) -> Result<(), Errno> {
+    // Unaligned pairs are safe when neither endpoint can straddle a page fault.
+    let within_page = |p: u64| length as u64 <= PAGE - p % PAGE;
+    if length >= 16 && within_page(source) && within_page(destination) {
+        transfer_with(source, destination, length, aim_user_copy_pairs)
+    } else {
+        transfer_with(source, destination, length, aim_user_copy)
+    }
+}
+
+#[inline]
+fn transfer_with(
+    source: u64,
+    destination: u64,
+    length: usize,
+    copy: unsafe extern "C" fn(u64, u64, usize) -> CopyResult,
+) -> Result<(), Errno> {
     range(source, length)?;
     range(destination, length)?;
     initialize_fault_slot();
@@ -237,7 +289,7 @@ fn transfer(source: u64, destination: u64, length: usize) -> Result<(), Errno> {
     before_copy();
     // SAFETY: no user references are formed; each user load/store is listed in
     // the exception table and returns its remaining count on a terminal fault.
-    let copied = unsafe { aim_user_copy(source, destination, length) };
+    let copied = unsafe { copy(source, destination, length) };
     if copied.remaining == 0 {
         Ok(())
     } else {
@@ -376,9 +428,23 @@ pub fn read_exact(address: u64, length: usize) -> Result<Vec<u8>, Errno> {
     range(address, length)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|_| errno::ENOMEM)?;
-    bytes.resize(length, 0);
-    transfer(address, bytes.as_mut_ptr() as u64, length)?;
+    copy_into_spare(&mut bytes, address, length)?;
     Ok(bytes)
+}
+
+fn copy_into_spare(bytes: &mut Vec<u8>, address: u64, length: usize) -> Result<(), Errno> {
+    let destination = bytes.spare_capacity_mut()[..length].as_mut_ptr();
+    transfer(address, destination as u64, length)?;
+    // SAFETY: only a complete transfer initializes the entire reserved slice.
+    // On a fault the partial copy stays outside the vector's length.
+    unsafe { bytes.set_len(bytes.len() + length) };
+    Ok(())
+}
+
+/// # Safety
+/// The source mapping must remain live for the entire copy.
+pub(super) unsafe fn write_mapped(address: u64, source: u64, length: usize) -> Result<(), Errno> {
+    transfer(source, address, length)
 }
 
 pub fn write_exact(address: u64, bytes: &[u8]) -> Result<(), Errno> {
@@ -396,15 +462,21 @@ pub fn read_cstr(address: u64, max: usize) -> Result<Vec<u8>, Errno> {
         let at = address
             .checked_add(result.len() as u64)
             .ok_or(errno::EFAULT)?;
-        let count = ((PAGE - at % PAGE) as usize).min(max - result.len());
-        let chunk = read_exact(at, count)?;
-        if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
-            result.try_reserve(end).map_err(|_| errno::ENOMEM)?;
-            result.extend_from_slice(&chunk[..end]);
+        // Start small for short paths and exec arguments.
+        // Grow the copy for long strings, always stopping at page boundaries.
+        let start = result.len();
+        let count = ((PAGE - at % PAGE) as usize)
+            .min(max - start)
+            .min(start.max(128));
+        result.try_reserve(count).map_err(|_| errno::ENOMEM)?;
+        copy_into_spare(&mut result, at, count)?;
+        let chunk = &result[start..];
+        // SAFETY: search only the initialized bytes copied from this page.
+        let nul = unsafe { libc::memchr(chunk.as_ptr().cast(), 0, chunk.len()) };
+        if !nul.is_null() {
+            result.truncate(nul as usize - result.as_ptr() as usize);
             return Ok(result);
         }
-        result.try_reserve(chunk.len()).map_err(|_| errno::ENOMEM)?;
-        result.extend_from_slice(&chunk);
     }
     Err(ENAMETOOLONG)
 }
@@ -443,6 +515,36 @@ mod tests {
         fn drop(&mut self) {
             assert_eq!(unsafe { libc::munmap(self.0, (2 * PAGE) as usize) }, 0);
         }
+    }
+
+    #[test]
+    fn append_exposes_only_complete_user_copies() {
+        if isolated("append_exposes_only_complete_user_copies") {
+            return;
+        }
+        let mapping = Mapping::new();
+        let edge = mapping.address() + PAGE;
+        write_exact(edge - 16, &[42; 32]).unwrap();
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    mapping.0.byte_add(PAGE as usize),
+                    PAGE as usize,
+                    libc::PROT_NONE,
+                )
+            },
+            0
+        );
+        let mut bytes = Vec::with_capacity(64);
+        bytes.push(7);
+        assert_eq!(
+            copy_into_spare(&mut bytes, edge - 16, 32),
+            Err(errno::EFAULT)
+        );
+        assert_eq!(bytes, [7]);
+        copy_into_spare(&mut bytes, edge - 16, 16).unwrap();
+        assert_eq!(bytes[0], 7);
+        assert_eq!(bytes[1..], [42; 16]);
     }
 
     #[test]
@@ -500,6 +602,22 @@ mod tests {
     }
 
     #[test]
+    fn gather_preserves_vector_order_and_rejects_a_late_fault() {
+        if isolated("gather_preserves_vector_order_and_rejects_a_late_fault") {
+            return;
+        }
+        let vector = |data: &[u8]| libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: data.len(),
+        };
+        let mut parts = [vector(b"first"), vector(b""), vector(b"last")];
+        parts[1].iov_base = std::ptr::null_mut();
+        assert_eq!(gather(&parts).unwrap(), b"firstlast");
+        parts[2].iov_base = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(gather(&parts), Err(errno::EFAULT));
+    }
+
+    #[test]
     fn copies_owned_bytes_and_contains_bad_addresses_and_permissions() {
         if isolated("copies_owned_bytes_and_contains_bad_addresses_and_permissions") {
             return;
@@ -516,6 +634,11 @@ mod tests {
         let mapping = Mapping::new();
         let address = mapping.address();
         write_exact(address, b"guest\0").unwrap();
+        // SAFETY: every byte sequence is a valid u32, even at an unaligned address.
+        assert_eq!(
+            unsafe { read_value::<u32>(address + 1) },
+            Ok(u32::from_ne_bytes(*b"uest"))
+        );
         assert_eq!(read_exact(address, 6).unwrap(), b"guest\0");
         assert_eq!(read_cstr(address, 6).unwrap(), b"guest");
         assert_eq!(read_cstr(address, 5), Err(ENAMETOOLONG));
@@ -538,6 +661,14 @@ mod tests {
         }
         let mapping = Mapping::new();
         let address = mapping.address();
+        for length in [127, 128, 129, 256, 1023, PATH_MAX - 1] {
+            let at = address + PAGE - length as u64 - 1;
+            let bytes = vec![b'x'; length];
+            write_exact(at, &bytes).unwrap();
+            write_exact(at + length as u64, &[0]).unwrap();
+            assert_eq!(read_cstr(at, length), Err(ENAMETOOLONG));
+            assert_eq!(read_cstr(at, length + 1).unwrap(), bytes);
+        }
         let end = address + PAGE - 4;
         write_exact(end, b"end\0").unwrap();
         assert_eq!(
@@ -546,6 +677,8 @@ mod tests {
         );
         assert_eq!(read_cstr(end, PATH_MAX).unwrap(), b"end");
         assert_eq!(read_exact(end, 5), Err(errno::EFAULT));
+        // SAFETY: every byte sequence is a valid u64.
+        assert_eq!(unsafe { read_value::<u64>(end) }, Err(errno::EFAULT));
         write_exact(end + 3, b"!").unwrap();
         assert_eq!(read_cstr(end, PATH_MAX), Err(errno::EFAULT));
     }
@@ -688,6 +821,26 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_pairs_preserve_bytes_around_both_ranges() {
+        let source: [u8; 64] = std::array::from_fn(|i| i as u8);
+        for start in 0..16 {
+            let mut out = [0xffu8; 64];
+            let at = 15 - start;
+            // SAFETY: the source array outlives the copy.
+            unsafe {
+                write_mapped(
+                    out[at..].as_mut_ptr() as u64,
+                    source[start..].as_ptr() as u64,
+                    33,
+                )
+            }
+            .unwrap();
+            assert_eq!(out[at..at + 33], source[start..start + 33]);
+            assert!(out[..at].iter().chain(&out[at + 33..]).all(|&b| b == 0xff));
+        }
+    }
+
+    #[test]
     fn fixups_return_remaining_bytes_for_both_copy_endpoints() {
         if isolated("fixups_return_remaining_bytes_for_both_copy_endpoints") {
             return;
@@ -699,8 +852,19 @@ mod tests {
             unsafe { libc::mprotect((address + PAGE) as *mut _, PAGE as usize, libc::PROT_NONE) },
             0
         );
-        for (prefix, count) in [(16, 32), (3, 7)] {
-            let mut bytes = [0xa5u8; 32];
+        #[repr(align(16))]
+        struct Aligned([u8; 64]);
+        let mut target = Aligned([0; 64]);
+        // SAFETY: the protected page remains mapped throughout both copies.
+        unsafe {
+            let inaccessible = address + PAGE + 1;
+            let at = target.0.as_mut_ptr() as u64;
+            assert_eq!(write_mapped(at, inaccessible, 33), Err(errno::EFAULT));
+            assert_eq!(write_mapped(inaccessible, at, 33), Err(errno::EFAULT));
+        }
+        for (prefix, count) in [(16, 32), (32, 64), (8, 32), (24, 48), (3, 7)] {
+            let mut aligned = Aligned([0xa5; 64]);
+            let bytes = &mut aligned.0;
             initialize_fault_slot();
             let copied =
                 unsafe { aim_user_copy(address + PAGE - prefix, bytes.as_mut_ptr() as u64, count) };

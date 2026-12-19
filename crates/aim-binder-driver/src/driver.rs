@@ -351,16 +351,17 @@ impl Driver {
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
     ) -> Result<(), Errno> {
-        self.ioctl_parking(proc, tid, cmd, arg, guest, &mut None)
+        self.ioctl_parking(proc, tid, cmd, arg, guest, &mut None::<fn() -> Resume>)
     }
 
     /// [`Driver::ioctl`] for a caller that must not block in it: a read
-    /// that would wait for work returns `None` instead. `resume` then runs
-    /// once, outside the driver lock and on whichever thread brings the
-    /// work (or an interrupt, or the release), and the caller issues the
-    /// ioctl again with `arg` as it now is: its writes are consumed, as for
-    /// a read restarted after a signal. Reads by parked threads wait
-    /// nowhere, so a host needs no thread per waiting guest thread.
+    /// that would wait calls `make_resume` under the driver lock and returns
+    /// `None`. The factory must not block or reenter the driver.
+    ///
+    /// The callback runs once outside the lock, on the thread that brings
+    /// work, an interrupt or a release. The caller retries with the current
+    /// `arg`, whose writes have already been consumed. The host needs no
+    /// thread per waiting guest thread.
     pub fn ioctl_or_park(
         &self,
         proc: ProcHandle,
@@ -368,15 +369,14 @@ impl Driver {
         cmd: u32,
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
-        resume: Resume,
+        make_resume: impl FnOnce() -> Resume,
     ) -> Option<Result<(), Errno>> {
-        let mut park = Some(resume);
+        let mut park = Some(make_resume);
         let result = self.ioctl_parking(proc, tid, cmd, arg, guest, &mut park);
         park.map(|_| result)
     }
 
-    /// An ioctl that parks its read instead of waiting when `park` holds a
-    /// resume (and takes it).
+    /// A parked read consumes its callback factory instead of waiting.
     fn ioctl_parking(
         &self,
         proc: ProcHandle,
@@ -384,7 +384,7 @@ impl Driver {
         cmd: u32,
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
-        park: &mut Option<Resume>,
+        park: &mut Option<impl FnOnce() -> Resume>,
     ) -> Result<(), Errno> {
         if arg.len() != ioc_size(cmd) {
             return Err(errno::EINVAL);
@@ -495,7 +495,7 @@ impl Driver {
         tid: Tid,
         arg: &mut [u8],
         guest: &mut dyn GuestProcess,
-        park: &mut Option<Resume>,
+        park: &mut Option<impl FnOnce() -> Resume>,
     ) -> (MutexGuard<'a, State>, Result<(), Errno>) {
         let mut bwr = WriteRead::decode(arg);
         let mut result = Ok(());
@@ -505,12 +505,21 @@ impl Driver {
             let outcome = if consumed > size {
                 Err(errno::EFAULT)
             } else {
-                let mut write = vec![0u8; size - consumed];
-                match guest.copy_from_user(bwr.write_buffer + consumed as u64, &mut write) {
+                // A transaction and the preceding BC_FREE_BUFFER fit on the stack.
+                let len = size - consumed;
+                let mut inline = [0u8; 128];
+                let mut heap;
+                let write = if len <= inline.len() {
+                    &mut inline[..len]
+                } else {
+                    heap = vec![0u8; len];
+                    &mut heap[..]
+                };
+                match guest.copy_from_user(bwr.write_buffer + consumed as u64, write) {
                     Err(e) => Err(e),
                     Ok(()) => {
                         let mut done = 0;
-                        let r = st.thread_write(proc, tid, &write, &mut done, guest);
+                        let r = st.thread_write(proc, tid, write, &mut done, guest);
                         bwr.write_consumed = (consumed + done) as u64;
                         r
                     }
@@ -542,7 +551,7 @@ impl Driver {
         tid: Tid,
         bwr: &mut WriteRead,
         guest: &mut dyn GuestProcess,
-        park: &mut Option<Resume>,
+        park: &mut Option<impl FnOnce() -> Resume>,
     ) -> (MutexGuard<'a, State>, Result<(), Errno>) {
         let start = bwr.read_consumed as usize;
         let capacity = bwr.read_size as usize;
@@ -550,9 +559,6 @@ impl Driver {
             return (st, Err(errno::EFAULT));
         }
         let mut out = Vec::new();
-        if start == 0 {
-            out.extend_from_slice(&BR_NOOP.to_le_bytes());
-        }
         loop {
             let wait_for_proc_work = st.available_for_proc_work(proc, tid);
             let nonblocking = st.procs.get(&proc).is_some_and(|p| p.nonblocking);
@@ -574,7 +580,6 @@ impl Driver {
                     t.looper &= !LOOPER_WAITING;
                     return (st, Err(errno::EINTR));
                 }
-                let wait = t.wait.clone();
                 // Deliver the wakes this ioctl caused before sleeping, then
                 // look for work again: it may have arrived meanwhile.
                 let pending = st.take_wakes();
@@ -591,13 +596,14 @@ impl Driver {
                         .waiting_threads
                         .push_back(tid);
                 }
-                if let Some(resume) = park.take() {
+                let t = st.thread(proc, tid).unwrap();
+                if let Some(make_resume) = park.take() {
                     // Nothing was read: the retry starts this read over.
-                    let t = st.thread(proc, tid).unwrap();
                     t.looper &= !LOOPER_WAITING;
-                    t.parked = Some(resume);
+                    t.parked = Some(make_resume());
                     return (st, Ok(()));
                 }
+                let wait = t.wait.get_or_insert_default().clone();
                 st = wait.wait(st).unwrap_or_else(|e| e.into_inner());
                 if let Some(p) = st.procs.get_mut(&proc) {
                     p.waiting_threads.retain(|t| *t != tid);
@@ -606,6 +612,12 @@ impl Driver {
             match st.thread(proc, tid) {
                 Some(t) => t.looper &= !LOOPER_WAITING,
                 None => return (st, Err(errno::EBADF)),
+            }
+            // Parked reads restart. Allocate only when work is available,
+            // allowing for a completion and one transaction after BR_NOOP.
+            if out.is_empty() && start == 0 {
+                out.reserve(12 + TRANSACTION_DATA_SECCTX_SIZE);
+                out.extend_from_slice(&BR_NOOP.to_le_bytes());
             }
             match st.read_pass(
                 proc,
@@ -621,11 +633,12 @@ impl Driver {
             }
         }
         let spawn = st.should_spawn_looper(proc, tid);
-        let mut result = guest.copy_to_user(bwr.read_buffer + start as u64, &out);
+        let consumed = start + out.len();
+        let mut result = guest.copy_to_user_owned(bwr.read_buffer + start as u64, out);
         if result.is_ok() && spawn {
             result = guest.copy_to_user(bwr.read_buffer, &BR_SPAWN_LOOPER.to_le_bytes());
         }
-        bwr.read_consumed = (start + out.len()) as u64;
+        bwr.read_consumed = consumed as u64;
         (st, result)
     }
 }

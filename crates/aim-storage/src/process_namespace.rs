@@ -3,8 +3,44 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Wait for an exit notification, leaving status collection to the caller.
+/// An unreaped child's pid cannot be reused. If it already exited, the
+/// registration can fail with ESRCH and the caller can still reap it.
+pub fn wait_for_exit(pid: u32, deadline: Instant) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // SAFETY: a new queue, owned here until the single wait returns.
+    let fd = unsafe { libc::kqueue() };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+    let change = libc::kevent {
+        ident: pid as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let mut event = change;
+    let left = deadline.saturating_duration_since(Instant::now());
+    let timeout = libc::timespec {
+        tv_sec: left.as_secs() as _,
+        tv_nsec: left.subsec_nanos() as _,
+    };
+    // SAFETY: one change and one result, both local to this call.
+    let n = unsafe { libc::kevent(queue.as_raw_fd(), &change, 1, &mut event, 1, &timeout) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 1 && event.flags & libc::EV_ERROR != 0 {
+        return Err(io::Error::from_raw_os_error(event.data as i32));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {
@@ -308,19 +344,13 @@ impl InitNamespaceEntry {
     }
 }
 fn entry_lock(table: &Path) -> io::Result<crate::private_fd::PrivateFile> {
-    record_lock(&table.join("namespace-entry-lock"))
-}
-fn record_lock(path: &Path) -> io::Result<crate::private_fd::PrivateFile> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    // Registration replaces files atomically. Lock the stable table directory.
     let file = crate::private_fd::PrivateFile::allocate(|| {
         fs::OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(table)
     })?;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -332,75 +362,106 @@ fn record_lock(path: &Path) -> io::Result<crate::private_fd::PrivateFile> {
         }
     }
 }
+// One table per boot. The separate key lets readers reject a corrupt binding
+// instead of treating it as an absent receipt and inheriting from a parent.
+/// Raw slots are shared by the namespace owner and receipt validators.
+pub fn mount_table(
+    table: &Path,
+    create: bool,
+) -> io::Result<crate::shared_table::MemoryStripe<2044>> {
+    use crate::shared_table::{Kind, MemoryStripe, Records};
+    Ok(MemoryStripe(Records::open(table, Kind::Mounts, create)?))
+}
+fn mount_record(bytes: &[u8; 2044]) -> io::Result<(ProcessIdentity, &str)> {
+    let bad = || io::Error::from_raw_os_error(libc::EPROTO);
+    let n = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let text = std::str::from_utf8(bytes[8..].get(..n).ok_or_else(bad)?).map_err(|_| bad())?;
+    let mut fields = text.strip_suffix('\n').ok_or_else(bad)?.splitn(5, '\t');
+    if fields.next() != Some("AIMPROCNS1") {
+        return Err(bad());
+    }
+    let process = ProcessIdentity {
+        host_pid: fields.next().ok_or_else(bad)?.parse().map_err(|_| bad())?,
+        start_seconds: fields.next().ok_or_else(bad)?.parse().map_err(|_| bad())?,
+        start_microseconds: fields.next().ok_or_else(bad)?.parse().map_err(|_| bad())?,
+    };
+    let namespace = fields.next().ok_or_else(bad)?;
+    if process.host_pid <= 0
+        || bytes[..4] != process.host_pid.to_le_bytes()
+        || namespace.is_empty()
+        || namespace.contains(['/', '\t', '\n', '\0'])
+    {
+        return Err(bad());
+    }
+    Ok((process, namespace))
+}
 pub fn register_mount_namespace(
     table: &Path,
     process: ProcessIdentity,
     namespace: &str,
 ) -> io::Result<()> {
-    let _lock = record_lock(&table.join("mount-namespace-lock"))?;
+    let mut records = mount_table(table, true)?;
     if !process.is_live() || namespace.is_empty() || namespace.contains(['/', '\t', '\n', '\0']) {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    atomic_write(
-        &table.join(format!("{}.mount-namespace", process.host_pid)),
-        format!(
-            "AIMPROCNS1\t{}\t{}\t{}\t{}\n",
-            process.host_pid, process.start_seconds, process.start_microseconds, namespace
-        )
-        .as_bytes(),
-    )
+    let text = format!(
+        "AIMPROCNS1\t{}\t{}\t{}\t{}\n",
+        process.host_pid, process.start_seconds, process.start_microseconds, namespace
+    );
+    let mut record = [0; 2044];
+    if text.len() > record.len() - 8 {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    record[..4].copy_from_slice(&process.host_pid.to_le_bytes());
+    record[4..8].copy_from_slice(&(text.len() as u32).to_le_bytes());
+    record[8..8 + text.len()].copy_from_slice(text.as_bytes());
+    records.find(Some(process.host_pid), Some(&record), false, |b| {
+        Ok((b[..4] == record[..4]).then_some(()))
+    })?;
+    Ok(())
 }
-/// Retire only this incarnation's receipt, even after waitpid has reaped it.
 pub fn retire_mount_namespace(table: &Path, process: ProcessIdentity) -> io::Result<()> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let _lock = record_lock(&table.join("mount-namespace-lock"))?;
-    let path = table.join(format!("{}.mount-namespace", process.host_pid));
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
+    let mut records = match mount_table(table, false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result?,
     };
-    let mut text = String::new();
-    file.take(4097).read_to_string(&mut text)?;
-    let fields: Vec<_> = text.trim_end_matches('\n').split('\t').collect();
-    if text.len() > 4096
-        || fields.len() != 5
-        || fields[0] != "AIMPROCNS1"
-        || fields[4].is_empty()
-        || fields[4].contains(['/', '\0', '\n'])
-    {
-        return Err(io::Error::from_raw_os_error(libc::EPROTO));
-    }
-    if fields[1].parse() != Ok(process.host_pid)
-        || fields[2].parse() != Ok(process.start_seconds)
-        || fields[3].parse() != Ok(process.start_microseconds)
-    {
-        return Err(io::Error::from_raw_os_error(libc::ESTALE));
-    }
-    fs::remove_file(path)
+    records.find(Some(process.host_pid), None, true, |b| {
+        if b[..4] != process.host_pid.to_le_bytes() {
+            return Ok(None);
+        }
+        if mount_record(b)?.0 != process {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(Some(()))
+    })?;
+    Ok(())
 }
 pub fn mount_namespace_of(table: &Path, process: ProcessIdentity) -> io::Result<String> {
-    let text = fs::read_to_string(table.join(format!("{}.mount-namespace", process.host_pid)))?;
-    let fields: Vec<_> = text.trim_end_matches('\n').split('\t').collect();
-    if fields.len() != 5
-        || fields[0] != "AIMPROCNS1"
-        || fields[1].parse() != Ok(process.host_pid)
-        || fields[2].parse() != Ok(process.start_seconds)
-        || fields[3].parse() != Ok(process.start_microseconds)
-        || !process.is_live()
-    {
-        return Err(io::Error::from_raw_os_error(libc::ESRCH));
-    }
-    if fields[4].is_empty() || fields[4].contains(['/', '\0', '\n']) {
-        return Err(io::Error::from_raw_os_error(libc::EPROTO));
-    }
-    Ok(fields[4].into())
+    mount_table(table, false)?
+        .find(Some(process.host_pid), None, false, |b| {
+            if b[..4] != process.host_pid.to_le_bytes() {
+                return Ok(None);
+            }
+            let (owner, namespace) = mount_record(b)?;
+            if owner != process || !process.is_live() {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(Some(namespace.to_owned()))
+        })?
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
 }
-
+pub fn mount_registrations(table: &Path) -> io::Result<Vec<ProcessIdentity>> {
+    let mut entries = Vec::new();
+    let mut records = match mount_table(table, false) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && table.is_dir() => return Ok(entries),
+        result => result?,
+    };
+    records.access::<()>(None, false, |b| {
+        entries.push(mount_record(b)?.0);
+        Ok(None)
+    })?;
+    Ok(entries)
+}
 pub fn register_init_signals(
     table: &Path,
     process: ProcessIdentity,
@@ -509,7 +570,6 @@ mod tests {
     fn mount_receipts_require_live_birth_and_valid_namespace() {
         let table = crate::scratch_dir("aim-mount-receipt");
         let process = ProcessIdentity::running_strict(std::process::id() as i32).unwrap();
-        let receipt = table.join(format!("{}.mount-namespace", process.host_pid));
         register_mount_namespace(&table, process, "child-new-mount").unwrap();
         assert_eq!(
             mount_namespace_of(&table, process).unwrap(),
@@ -526,8 +586,9 @@ mod tests {
             Some(libc::ESRCH)
         );
         for namespace in ["", "../foreign", "bad\0namespace", "bad\nnamespace"] {
-            fs::write(
-                &receipt,
+            super::mount_fixture::overwrite(
+                &table,
+                process.host_pid,
                 format!(
                     "AIMPROCNS1\t{}\t{}\t{}\t{namespace}\n",
                     process.host_pid, process.start_seconds, process.start_microseconds
@@ -547,17 +608,13 @@ mod tests {
     fn mount_retirement_preserves_foreign_symlinks_and_is_idempotent() {
         let table = crate::scratch_dir("aim-mount-retire");
         let process = ProcessIdentity::running_strict(std::process::id() as i32).unwrap();
-        let receipt = table.join(format!("{}.mount-namespace", process.host_pid));
+        let receipt = table.join(".mount-namespaces");
         register_mount_namespace(&table, process, "owned").unwrap();
         let target = table.join("foreign");
-        fs::rename(&receipt, &target).unwrap();
+        fs::write(&target, b"foreign").unwrap();
         std::os::unix::fs::symlink(&target, &receipt).unwrap();
-        assert_eq!(
-            retire_mount_namespace(&table, process)
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ELOOP)
-        );
+        retire_mount_namespace(&table, process).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"foreign");
         assert!(
             fs::symlink_metadata(&receipt)
                 .unwrap()
@@ -565,10 +622,10 @@ mod tests {
                 .is_symlink()
         );
         fs::remove_file(&receipt).unwrap();
-        fs::rename(&target, &receipt).unwrap();
+
         retire_mount_namespace(&table, process).unwrap();
         retire_mount_namespace(&table, process).unwrap();
-        assert!(!receipt.exists());
+        assert!(mount_registrations(&table).unwrap().is_empty());
         fs::remove_dir_all(table).unwrap();
     }
     #[test]
@@ -727,4 +784,13 @@ pub fn signal_from_host(host: i32) -> i32 {
     (1..32)
         .find(|&signal| signal_to_host(signal) == host)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod mount_fixture {
+    use crate as aim_storage;
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aim-storage/tests/support/mount_fixture.rs"
+    ));
 }

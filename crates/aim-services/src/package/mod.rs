@@ -771,7 +771,7 @@ mod tests {
 
     #[test]
     fn package_io_errors_name_guest_files_and_backups() {
-        let data = crate::app_host::test_temp_dir("package-read-error");
+        let data = aim_paths::scratch_dir("package-read-error");
         let main = data.join("system/packages.xml");
         let backup = data.join("system/packages-backup.xml");
         fs::create_dir_all(&main).unwrap();

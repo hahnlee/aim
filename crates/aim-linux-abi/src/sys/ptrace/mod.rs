@@ -29,6 +29,7 @@ use crate::errno::{EINTR, EINVAL, EIO, EPERM, ESRCH};
 use crate::sys::fork_state::{Reader, Writer};
 use crate::sys::{cred, pidns, thread};
 
+pub(crate) use agent::answer_request;
 pub use agent::{fork_restore, fork_save, socket_path, start};
 pub(in crate::sys) use tracee::thread_ended;
 pub use tracee::{
@@ -58,6 +59,33 @@ static CONNS: LazyLock<Mutex<HashMap<i32, i32>>> = LazyLock::new(Default::defaul
 /// Set once this process traces: its `wait4`s may be for tracees.
 static TRACER: AtomicBool = AtomicBool::new(false);
 
+pub(super) use agent::IdleAgents;
+
+pub(super) fn can_fork(event: Option<(i32, u64)>, untraced: bool) -> bool {
+    // All agents are between requests. Check the event again in case
+    // the tracer detached or changed options while peers were stopping.
+    let state = tracee::lock();
+    if !state.ended.is_empty() {
+        return false;
+    }
+    if state.traced.is_empty() {
+        return event.is_none();
+    }
+    state.traced.len() == 1
+        && state
+            .traced
+            .get(&(thread::gettid() as i32))
+            .is_some_and(|t| {
+                !t.trap
+                    && t.stopped.is_none()
+                    && if untraced {
+                        event.is_none()
+                    } else {
+                        Some((t.tracer, t.options)) == event
+                    }
+            })
+}
+
 fn request(op: u32, f: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut w = Writer::default();
     w.u32(op);
@@ -68,6 +96,11 @@ fn request(op: u32, f: impl FnOnce(&mut Writer)) -> Vec<u8> {
 /// Send a request to process `pid`'s agent and read its reply: the result
 /// and the rest of the reply. The agent answers at once.
 fn call(pid: i32, req: &[u8]) -> Result<(i64, Vec<u8>), i64> {
+    call_with_fds(pid, req, &[])
+}
+
+fn call_with_fds(pid: i32, req: &[u8], pass: &[i32]) -> Result<(i64, Vec<u8>), i64> {
+    use std::os::fd::BorrowedFd;
     let mut conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
     let fd = match conns.get(&pid) {
         Some(&fd) => fd,
@@ -77,7 +110,14 @@ fn call(pid: i32, req: &[u8]) -> Result<(i64, Vec<u8>), i64> {
             fd
         }
     };
-    let got = if agent::send(fd, req) {
+    // Only pass file table descriptors to the authenticated process agent.
+    let got = if (pass.is_empty() || agent::peer_pid(fd) == pid)
+        && agent::send(fd, req)
+        && (pass.is_empty() || {
+            // SAFETY: the connection is held by CONNS for this entire request.
+            aim_host_display::wire::send_fds(unsafe { BorrowedFd::borrow_raw(fd) }, &[0], pass)
+                .is_ok()
+        }) {
         agent::recv(fd)
     } else {
         None
@@ -91,6 +131,220 @@ fn call(pid: i32, req: &[u8]) -> Result<(i64, Vec<u8>), i64> {
     let mut r = Reader::new(&b);
     let result = r.i64();
     Ok((result, b[8.min(b.len())..].to_vec()))
+}
+
+pub(super) fn file_install(
+    pid: i32,
+    target: i32,
+    flags: i32,
+    kind: u32,
+    files: &[i32],
+) -> Result<(), crate::errno::Errno> {
+    let req = request(agent::FILE_INSTALL, |w| {
+        w.i32(target);
+        w.i32(flags);
+        w.u32(kind);
+    });
+    match call_with_fds(pid, &req, files) {
+        Ok((0, _)) => Ok(()),
+        Ok((error, _)) | Err(error) => Err(-error as i32),
+    }
+}
+
+pub(super) fn watch(pid: i32, fd: i32, wd: i32, mask: u32, vnode: i32) -> Result<(), i32> {
+    let req = request(agent::WATCH, |w| {
+        w.i32(fd);
+        w.i32(wd);
+        w.u32(mask);
+    });
+    match call_with_fds(pid, &req, &[vnode]) {
+        Ok((0, _)) => Ok(()),
+        Ok((error, _)) | Err(error) => Err(-error as i32),
+    }
+}
+
+pub(super) fn consumed(pid: i32, fd: i32, events: &[u8]) -> Result<(), i32> {
+    let req = request(agent::CONSUMED, |w| {
+        w.i32(fd);
+        w.bytes(events);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn inotify_async(pid: i32, id: u64, guest: i32, on: bool) -> Result<(), i32> {
+    let req = request(agent::INOTIFY_ASYNC, |w| {
+        w.u64(id);
+        w.i32(guest);
+        w.bool(on);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn epoll_edges(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    edges: &[(i32, i16)],
+) -> Result<(), i32> {
+    let targets = edges
+        .iter()
+        .map(|&(fd, filter)| {
+            let key = if group == 0 {
+                (0, 0)
+            } else {
+                super::epoll::target(fd)?
+            };
+            Ok::<_, i32>((fd, filter, key))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    send_edges(pid, group, epfd, &targets)
+}
+
+pub(super) fn send_edges(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    targets: &[(i32, i16, super::epoll::Target)],
+) -> Result<(), i32> {
+    let req = request(agent::EPOLL_EDGES, |w| {
+        w.u64(group);
+        w.i32(epfd);
+        w.seq(targets.iter(), |w, &(fd, filter, (dev, ino))| {
+            w.i32(dev);
+            w.u64(ino);
+            w.i32(fd);
+            w.i32(filter as i32);
+        });
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn epoll_change(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    op: u64,
+    fd: i32,
+    raw: [u64; 2],
+) -> Result<(), i32> {
+    let (dev, ino) = if group == 0 {
+        (0, 0)
+    } else {
+        super::epoll::target(fd)?
+    };
+    send_change(pid, group, epfd, op, fd, raw, (dev, ino))
+}
+
+pub(super) fn send_change(
+    pid: i32,
+    group: u64,
+    epfd: i32,
+    op: u64,
+    fd: i32,
+    raw: [u64; 2],
+    (dev, ino): super::epoll::Target,
+) -> Result<(), i32> {
+    let req = request(agent::EPOLL_CHANGE, |w| {
+        w.i32(dev);
+        w.u64(ino);
+        w.u64(group);
+        w.i32(epfd);
+        w.u64(op);
+        w.i32(fd);
+        w.u64(raw[0]);
+        w.u64(raw[1]);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+// Keep readiness out of the cached request stream. A timeout, signal or
+// local event cancels the peer's wait by dropping this connection.
+pub(super) struct EpollWake(i32);
+
+impl EpollWake {
+    pub(super) fn arm(pid: i32, group: u64) -> Result<Self, i32> {
+        let wake = Self(agent::connect(pid).map_err(|e| -e as i32)?);
+        let req = request(agent::EPOLL_ARM, |w| w.u64(group));
+        if agent::peer_pid(wake.0) != pid || !agent::send(wake.0, &req) {
+            return Err(ESRCH);
+        }
+        let bytes = agent::recv(wake.0).ok_or(ESRCH)?;
+        let mut r = Reader::new(&bytes);
+        let result = r.i64();
+        if !r.ok() {
+            return Err(EIO);
+        }
+        if result < 0 {
+            return Err(-result as i32);
+        }
+        Ok(wake)
+    }
+
+    pub(super) fn fd(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for EpollWake {
+    fn drop(&mut self) {
+        agent::close(self.0);
+    }
+}
+
+pub(super) fn epoll_take(
+    pid: i32,
+    group: u64,
+    limit: i32,
+) -> Result<Vec<super::epoll::Delivery>, i32> {
+    let req = request(agent::EPOLL_TAKE, |w| {
+        w.u64(group);
+        w.i32(limit);
+    });
+    let bytes = call_result(pid, &req).map_err(|e| -e as i32)?;
+    let mut r = Reader::new(&bytes);
+    let events = r.seq(|r| super::epoll::Delivery {
+        fd: r.i32(),
+        bits: r.u32(),
+        data: r.u64(),
+        key: (r.i32(), r.u64()),
+        oneshot: r.u32() != 0,
+        filters: r.seq(|r| r.i32() as i16),
+    });
+    if !r.ok() || events.len() > limit as usize {
+        return Err(EIO);
+    }
+    Ok(events)
+}
+
+pub(super) fn pidfd(
+    pid: i32,
+    target: i32,
+    nonblock: bool,
+    file: &super::wait::PidFd,
+) -> Result<(), i32> {
+    let req = request(agent::PIDFD, |w| {
+        w.i32(target);
+        w.u32(nonblock as u32);
+        file.save(w);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn memfd_revalidate(pid: i32, k: super::memfd::Key) -> Result<(), i32> {
+    let req = request(agent::MEMFD_REVALIDATE, |w| {
+        w.u64(k.0);
+        w.u64(k.1);
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
+}
+
+pub(super) fn file_change(pid: i32, change: [i32; 3]) -> Result<(), crate::errno::Errno> {
+    let req = request(agent::FILE_CHANGE, |w| {
+        for v in change {
+            w.i32(v);
+        }
+    });
+    call_result(pid, &req).map(|_| ()).map_err(|e| -e as i32)
 }
 
 /// A call whose failure is its result.
@@ -404,6 +658,19 @@ pub fn remote_priority(pid: i32, tid: i32, nice: Option<i32>) -> i64 {
     call(pid, &req).map_or_else(|e| e, |(r, _)| r)
 }
 
+pub(super) fn remote_slack(
+    pid: i32,
+    tid: i32,
+    ns: Option<u64>,
+) -> Result<u64, crate::errno::Errno> {
+    let req = request(agent::TIMER_SLACK, |w| {
+        w.i32(tid);
+        w.opt(ns, |w, n| w.u64(n));
+    });
+    let rest = call_result(pid, &req).map_err(|e| -e as crate::errno::Errno)?;
+    Ok(Reader::new(&rest).u64())
+}
+
 /// Read the same guest-thread total as the owner's process CPU clock.
 pub(super) fn remote_cpu_times(pid: i32) -> Result<(u64, u64), i64> {
     let rest = call_result(pid, &request(agent::CPU_TIMES, |_| {}))?;
@@ -585,6 +852,24 @@ pub(crate) fn remote_net_sockets(
         peer: r.opt(|r| r.bytes().try_into().expect("net peer address record")),
         port_zero: r.bool(),
         probes_known: r.bool(),
+    }))
+}
+
+/// Only public abstract-socket inventory from another guest namespace member.
+pub(crate) fn remote_unix_sockets(
+    pid: i32,
+) -> Result<Vec<super::net::UnixMetadata>, crate::errno::Errno> {
+    if !pidns::contains(pid) {
+        return Err(crate::errno::ESRCH);
+    }
+    let bytes = call_result(pid, &request(agent::UNIX_SOCKET_METADATA, |_| {}))
+        .map_err(|error| (-error) as crate::errno::Errno)?;
+    Ok(Reader::new(&bytes).seq(|r| super::net::UnixMetadata {
+        inode: r.u64(),
+        kind: r.u32(),
+        flags: r.u32(),
+        state: r.u32(),
+        name: r.bytes(),
     }))
 }
 

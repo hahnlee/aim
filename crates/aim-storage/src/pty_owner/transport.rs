@@ -2,7 +2,7 @@
 use super::{Endpoint, Pair, Readiness, Side};
 use crate::{
     posix_control::{SendRight, authenticate_actor, task},
-    private_fd::{self, PrivateFd},
+    private_fd::PrivateFd,
     process_namespace::ProcessIdentity,
 };
 use std::{
@@ -70,28 +70,14 @@ impl Drop for Port {
         }
     }
 }
-fn pipe() -> io::Result<(PrivateFd, PrivateFd)> {
-    let (_, mut fds) = private_fd::receive_allocations(|| {
-        let mut fds = [-1; 2];
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+fn nonblocking_pipe() -> io::Result<(PrivateFd, PrivateFd)> {
+    let pair = crate::private_fd::pipe()?;
+    for fd in [&pair.0, &pair.1] {
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let fds = fds
-            .into_iter()
-            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
-            .collect::<Vec<_>>();
-        for fd in &fds {
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
-                || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(((), fds))
-    })?;
-    let write = fds.pop().unwrap();
-    let read = fds.pop().unwrap();
-    Ok((read, write))
+    }
+    Ok(pair)
 }
 struct Notification {
     read: PrivateFd,
@@ -100,7 +86,7 @@ struct Notification {
 }
 impl Notification {
     fn new() -> io::Result<Self> {
-        let (read, write) = pipe()?;
+        let (read, write) = nonblocking_pipe()?;
         Ok(Self {
             read,
             write,
@@ -393,7 +379,7 @@ impl Registry {
     fn carrier(&mut self, right: &SendRight) -> io::Result<PrivateFd> {
         self.description(right)?;
         self.ensure_bridge()?;
-        let (reader, writer) = pipe()?;
+        let (reader, writer) = nonblocking_pipe()?;
         let key =
             crate::pipe_identity::key(writer.as_raw_fd())?.ok_or_else(|| error(libc::EPROTO))?;
         if crate::pipe_identity::info(reader.as_raw_fd())? != (key.1, key.0) {
@@ -730,6 +716,7 @@ pub struct OwnerConfig {
 impl OwnerConfig {
     /// Publish the locator whole: readers poll for it while its owner
     /// starts, so it is written under a private name and linked into place.
+    /// It has no use after the owner exits.
     pub fn write(&self, path: &std::path::Path) -> io::Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         if !self.process.is_live()
@@ -764,7 +751,6 @@ impl OwnerConfig {
                 )
                 .as_bytes(),
             )
-            .and_then(|()| file.sync_all())
             .and_then(|()| std::fs::hard_link(&staged, path));
         let removed = std::fs::remove_file(&staged);
         published.and(removed)

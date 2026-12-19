@@ -12,8 +12,6 @@ members = [
     "crates/aim-android-image",
     "crates/aim-android-init",
     "crates/aim-android-xml",
-    "crates/aim-input-transport",
-    "crates/aim-meminfo",
     "crates/aim-f2fs",
     "crates/aim-emulated-storage",
     "crates/aim-ashmem",
@@ -32,8 +30,6 @@ members = [
     "crates/aim-host-memory",
     "crates/aim-host-sensors",
     "crates/aim-host-vulkan",
-    "crates/aim-host-wifi",
-    "crates/aim-host-lock",
     "crates/aim-hostcall",
     "crates/aim-linux-abi",
     "crates/aim-paths",
@@ -75,14 +71,11 @@ members = [
     "daemons/vold",
     "daemons/windows",
     "daemons/windows/core",
-    "daemons/app-host-agent",
 ]
 default-members = [
     "crates/aim-android-image",
     "crates/aim-android-init",
     "crates/aim-android-xml",
-    "crates/aim-input-transport",
-    "crates/aim-meminfo",
     "crates/aim-f2fs",
     "crates/aim-emulated-storage",
     "crates/aim-ashmem",
@@ -101,8 +94,6 @@ default-members = [
     "crates/aim-host-memory",
     "crates/aim-host-sensors",
     "crates/aim-host-vulkan",
-    "crates/aim-host-wifi",
-    "crates/aim-host-lock",
     "crates/aim-hostcall",
     "crates/aim-linux-abi",
     "crates/aim-paths",
@@ -134,8 +125,6 @@ async-trait = "0.1"
 # AOSP libbinder_rs, vendor variant; the daemons add the `system` feature.
 binder = { path = "hal/binder" }
 daemon-log = { path = "daemons/log" }
-aim-input-transport = { path = "crates/aim-input-transport" }
-aim-meminfo = { path = "crates/aim-meminfo" }
 aim-f2fs = { path = "crates/aim-f2fs" }
 aim-emulated-storage = { path = "crates/aim-emulated-storage" }
 libc = "0.2"
