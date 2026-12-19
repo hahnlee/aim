@@ -1227,7 +1227,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::Sock(_) => net::read_pinned(pin, iov),
         Kind::Dir(_) => Some(-EISDIR),
         // `bpf_dummy_read`; type information has no read.
-        Kind::Epoll(_) | Kind::PidFd(_) | Kind::SyncFile | Kind::Binder(_) | Kind::Bpf => {
+        Kind::Epoll(_) | Kind::PidFd(_) | Kind::SyncFile | Kind::Binder(_) | Kind::Bpf(_) => {
             Some(-(EINVAL as i64))
         }
         Kind::TracePipe(_) if iov.iter().all(|v| v.iov_len == 0) => Some(0),
@@ -1301,7 +1301,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         | Kind::PidFd(_)
         | Kind::SyncFile
         | Kind::Binder(_)
-        | Kind::Bpf => Some(-(EINVAL as i64)),
+        | Kind::Bpf(_) => Some(-(EINVAL as i64)),
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
         Kind::Snapshot(_) => Some(super::control::snapshot_write(fd, iov)),
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, true)),
@@ -1842,7 +1842,7 @@ pub fn lseek(a: [u64; 6]) -> i64 {
         return errno::check(unsafe { libc::lseek(fd, a[1] as i64, whence) });
     }
     // A bpf object has no llseek.
-    if let Some(Kind::Bpf) = pin.kind() {
+    if let Some(Kind::Bpf(_)) = pin.kind() {
         return -ESPIPE;
     }
     if let Some(Kind::Memory(o)) = pin.kind() {
@@ -1982,7 +1982,7 @@ fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     let pin = fdtab::pin_guest_io(fd).map_err(|error| -(error as i64))?;
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
-    if matches!(pin.kind(), Some(Kind::Bpf)) {
+    if matches!(pin.kind(), Some(Kind::Bpf(_))) {
         let obj = super::bpf::backing(fd).ok_or(-(EBADF as i64))?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         st.st_ino = obj.id() as u64;
@@ -3121,8 +3121,8 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             F_DUPFD => dup_from(fd, arg as i32, false),
             F_DUPFD_CLOEXEC => dup_from(fd, arg as i32, true),
             F_GETFL => {
-                if matches!(fdtab::get(fd), Some(Kind::Bpf)) {
-                    return super::bpf::access_of(fd) as i64;
+                if let Some(Kind::Bpf(open)) = fdtab::get(fd) {
+                    return open.access as i64;
                 }
                 let r = libc::fcntl(fd, libc::F_GETFL);
                 if r < 0 {

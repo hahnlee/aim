@@ -2,6 +2,131 @@
 
 [Boot status](../boot-status.md)
 
+## Cumulative comparison
+
+Four serial headless ABBA/ABBA pairs compared 2e3fc8037 with 5ffd38e80
+on disposable clones of one stopped DATA volume. Median guest-init
+time to sys.boot_completed=1 was 1,536 vs 1,527 ms (3/4 faster).
+At the LMKD completion marker, median SystemServer CPU was 1.067 vs
+1.058 s. Tree CPU including exited children was 5.345 vs 5.347 s and
+summed footprint was 1,414 vs 1,423 MiB. Each resource metric improved
+in only two pairs. This small restart sample does not establish overall
+CPU or memory savings. All eight boots completed odsign verification
+and BPF loading with a single SystemServer start.
+
+## BPF map access
+
+An open description retains the object ID, access mode and first validated
+map. Dup shares it. Descriptor import recovers identity and access from
+the inherited handle. The fork receipt stores no map pointer. Updates
+still check the shared freeze bit and operations still lock the map.
+
+Across 16 alternating pairs against 2f45bb5fd, the median cost per array
+lookup over 20,000 calls fell from 1,438 to 86 ns on the creation fd
+and from 15,635 to 86 ns on a reopened pin. All pairs improved. In 64
+serial boots, guest-init medians were 1.877 vs 1.856 s with empty DATA
+and 1.500 vs 1.501 s on restart. SystemServer retired fewer instructions
+at completion in 25 of 32 pairs. Median init waits for bpf.progs_loaded
+were only 4–5 µs on both builds.
+
+With both archive changes included, 12 alternating pairs of clones of
+one stopped DATA volume against 6c7459cb4 gave guest-init medians of
+1.505 and 1.507 s. Median paired SystemServer CPU changes were −47 ms
+one second after completion and −239 ms at 60 s. At 60 s the live tree
+used 22 MiB less summed footprint and 0.38 s less CPU by median paired
+difference. Including exited children changed the CPU delta to +0.53 s.
+At 10 s it was +1.07 s. These runs do not demonstrate a consistent
+whole-boot or total CPU reduction.
+
+In a separate 14-pair comparison of BPF changes alone against 2f45bb5fd,
+median paired total CPU changes were +69 ms at boot completion, −219 ms
+at one second, −347 ms at three seconds and +350 ms at ten seconds.
+At ten seconds SystemServer used 201 ms less CPU and 2.87 MiB less
+footprint, while the tree used 28 MiB more. The process mix at completion
+varied even on clones. These are snapshots of overlapping startup work.
+
+Reversing the starting order in 12 more clone pairs, total CPU fell by
+38 ms at completion and 345 ms one second later by median paired
+difference. SystemServer instruction counts at completion fell in all
+12 pairs. The lower CPU cost at one second reproduced in both orders.
+
+## APK member index
+
+Native library lookup checks the final 22 bytes before searching the ZIP
+comment window. ZIP32 local offsets and stored lengths occupy eight bytes
+per entry. Empty and compressed entries still delimit the preceding member.
+Address arithmetic widens to 64 bits before adding the local header.
+
+Across 245 image APKs with 168,041 entries, requested reads fell from
+25,417,493 to 15,333,648 bytes and combined index capacities from
+4,032,984 to 1,344,328 bytes. With the files open and one warm-up per
+build, median elapsed time per pass fell from 1.740 to 1.258 ms in 16
+alternating pairs, all faster. These totals describe the corpus, not
+simultaneously resident memory. Four separate diagnostic boots through
+ten seconds after completion recorded 96 archive scans and 423,876 entries.
+
+In 64 uninstrumented serial headless boots against 6c7459cb4, guest-init
+medians were 1.808 vs 1.802 s with empty DATA and 1.469 vs 1.461 s on
+restart. Only 15 of 32 pairs were faster. Summed CPU including children
+was lower in 20 pairs. The local savings have no clear boot-time effect.
+
+When no open record exists, executable mapping checks the first 20 bytes
+before reading a whole file for ELF analysis. A definite non-AArch64
+result goes straight to archive lookup. A short or failed probe keeps
+the previous path. In 16 alternating pairs on a 128 MiB sparse non-ELF
+file against 24b763b2e, median source selection took 9,969 vs 40 µs and
+peak test process footprint was 130 vs 2 MiB. The NDK APK test compares
+the same library's sites on both standalone and embedded descriptors.
+Four diagnostic boots did not encounter this path. All 32 separate
+headless boots completed, with no boot speedup attributed to this change.
+
+## Verity identity batches
+
+Fork admission and bulk unmap transfer the existing 80-byte frames in
+bounded groups. The receiver checks peer liveness on each read, rejects
+descriptors and duplicate identities, validates every frame and stops at
+the advertised count before the handoff. A split frame can span reads.
+
+Against 01ec9b0a3, eight alternating pairs per DATA state with temporary
+timing around the fork lease request reduced the median of per-boot
+Zygote medians from 319 to 78 µs with empty DATA and 350 to 81 µs on
+restart. All 16 pairs improved. The median batch contained 90 identities.
+
+In 64 separate uninstrumented headless boots, median guest-init time
+moved from 1.850 to 1.825 s with empty DATA (9/16 pairs improved) and
+1.483 to 1.474 s on restart (10/16). At completion, summed CPU time
+including children moved from 6.189 to 6.218 s and 5.353 to 5.266 s.
+A second build comparison (32 boots) gave 1.809 vs 1.822 s with empty
+DATA and 1.445 vs 1.434 s on restart. The lease improvement was more
+consistent than the end-to-end change.
+
+On 12 pairs of identical DATA clones, median paired changes at 60 s
+were −3.04 CPU seconds including children and −14.5 MiB summed
+footprint. Child CPU exceeded 30 s in nine control runs and five
+candidate runs. Median live-process CPU rose from 75.8 to 80.6 s.
+This workload mix does not establish a system-wide CPU or memory gain.
+
+## Executable module lifetimes
+
+[Executable module diagnostics](https://github.com/hahnlee/aim/issues/3328)
+keep disjoint address ranges sorted by address. Partial unmaps retain the
+original symbol offset. The private fork record carries that offset and the
+optional file offset. Translated names share storage with the runtime and
+diagnostics format offsets only when reporting a PC.
+
+Against 2e3fc8037, a guest repeatedly mapped the first page of
+system/lib64/libc++.so private RX, checked the ELF header and unmapped it.
+Median Darwin peak footprint from /usr/bin/time -l was 4.86 vs 3.97 MiB
+at 10,000 cycles and 39.01 vs 3.95 MiB at 400,000 cycles (six pairs each).
+At 100,000 cycles, twelve pairs gave 13.72 vs 3.97 MiB and median thread
+CPU of 405.16 vs 395.50 ms. This measures one process under mapping churn.
+
+After warmup, 64 serial headless boots gave median guest-init times of
+1.795 vs 1.802 s with empty DATA and 1.455 vs 1.449 s on restart.
+Median paired changes were −1.47 and +1.30 ms. At completion the summed
+footprint medians were about 8 MiB higher in both groups. These results
+do not establish a system-wide memory or boot improvement.
+
 ## Translation index fields
 
 Entry lookup borrows the digest and summary while the mapped index or

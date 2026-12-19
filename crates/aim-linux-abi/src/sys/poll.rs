@@ -550,7 +550,7 @@ fn host_poll(
 
         if matches!(
             pin.as_ref().and_then(|p| p.kind()),
-            Some(super::fdtab::Kind::Bpf)
+            Some(super::fdtab::Kind::Bpf(_))
         ) {
             let events = super::bpf::poll(p.fd)
                 .map_or(POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM, |v| v as i16);

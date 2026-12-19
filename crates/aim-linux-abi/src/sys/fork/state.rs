@@ -243,7 +243,7 @@ impl<'a> Reader<'a> {
 /// than the memory it describes, as on Linux, where fork copies them
 /// together.
 pub fn save_process(w: &mut Writer) {
-    w.u32(0x46444e11);
+    w.u32(0x46444e12);
     crate::xrt::fork_save(w);
     crate::diag::fork_save(w);
     crate::patch::fork_save(w);
@@ -280,8 +280,8 @@ pub fn save_files(w: &mut Writer, mounts: &str, slots: &[i32]) {
 pub fn restore(r: &mut Reader) -> bool {
     r.stage("state-version");
     let version = r.u32();
-    if version != 0x46444e11 {
-        eprintln!("fork state version: received={version:#x} expected=0x46444e11");
+    if version != 0x46444e12 {
+        eprintln!("fork state version: received={version:#x} expected=0x46444e12");
         r.invalidate();
         return false;
     }

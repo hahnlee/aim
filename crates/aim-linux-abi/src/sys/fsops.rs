@@ -1188,7 +1188,7 @@ fn chmod_fd_private(
         return chmod_control(&host, mode, id);
     }
     // `anon_inode_setattr`: a bpf object's inode takes no attributes.
-    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
+    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf(_))) {
         return -(crate::errno::EOPNOTSUPP as i64);
     }
     if let Some(reference) = super::fdtab::character_reference(fd) {
@@ -1389,7 +1389,7 @@ fn fchown_fd_as(a: [u64; 6], id: &super::cred::Identity, allow_path: bool) -> i6
         };
         return change_control(&host, |st| chown_change(st, a[1], a[2], id));
     }
-    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf)) {
+    if matches!(super::fdtab::get(fd), Some(super::fdtab::Kind::Bpf(_))) {
         return -(crate::errno::EOPNOTSUPP as i64);
     }
     if let Some(reference) = super::fdtab::character_reference(fd) {
@@ -1542,7 +1542,7 @@ fn ftruncate_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
 fn ftruncate_private(pinned: &super::fdtab::Pinned, len: i64, id: &super::cred::Identity) -> i64 {
     // `do_ftruncate`: a bpf object's anon inode is no regular file.
     if matches!(pinned.kind(), Some(super::fdtab::Kind::ProcMem(open)) if open.mode == 0)
-        || matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf))
+        || matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf(_)))
     {
         return -(EINVAL as i64);
     }
@@ -1682,7 +1682,7 @@ pub fn fallocate(a: [u64; 6]) -> i64 {
         };
     }
     // `vfs_fallocate`: nor does it allocate.
-    if matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf)) {
+    if matches!(pinned.kind(), Some(super::fdtab::Kind::Bpf(_))) {
         return -(crate::errno::ENODEV as i64);
     }
     let stat = match metadata_stat(Host::Fd(fd), &fd_guest(fd).unwrap_or_default(), true) {

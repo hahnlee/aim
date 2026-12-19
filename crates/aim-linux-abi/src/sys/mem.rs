@@ -293,10 +293,10 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
             }
             Some(vec![(PAGE, PAGE)])
         }
-        Some(super::fdtab::Kind::Bpf) if a[1] == 0 || a[5] & (PAGE - 1) != 0 => {
+        Some(super::fdtab::Kind::Bpf(_)) if a[1] == 0 || a[5] & (PAGE - 1) != 0 => {
             return -(EINVAL as i64);
         }
-        Some(super::fdtab::Kind::Bpf) => match super::bpf::mmap_pieces(
+        Some(super::fdtab::Kind::Bpf(_)) => match super::bpf::mmap_pieces(
             held.descriptor().as_raw_fd(),
             a[5],
             page_up(a[1]),
@@ -544,6 +544,9 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     {
         if r >= 0 {
             super::memfd::unmapped(r as u64, page_up(len));
+            if flags & MAP_FIXED != 0 {
+                crate::diag::forget_modules(r as u64, r as u64 + page_up(len));
+            }
         }
         return r;
     }
@@ -629,6 +632,9 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
         if !anon
             && let Some(r) = super::memfd::map_shared(fd, addr, len, host_prot(prot), fixed, off)
         {
+            if r >= 0 && fixed {
+                crate::diag::forget_modules(r as u64, r as u64 + len);
+            }
             return r;
         }
         let f = hflags | libc::MAP_SHARED | if anon { libc::MAP_ANON } else { 0 };
@@ -662,9 +668,6 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
                 Ok(b) => b,
                 Err(e) => return e,
             };
-            if let Some(st) = &file {
-                crate::diag::register_fd_module(b, len, fd, off, st);
-            }
             (b, Finish::Protect)
         } else if !exec && file.as_ref().is_some_and(maps_file) {
             // The file itself, copy-on-write.
@@ -708,9 +711,6 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
                     return e;
                 }
                 if exec {
-                    if let Some(st) = &file {
-                        crate::diag::register_fd_module(b, len, fd, off, st);
-                    }
                     let source = source.unwrap_or_else(|| xrt::exec_source(fd, off));
                     if let Err(error) = rewrite_file_copy(b, len, fd, off, &source) {
                         window::unmap(b, len);
@@ -761,6 +761,14 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
                 return r;
             }
         }
+    }
+    if kind == MAP_PRIVATE
+        && exec
+        && let Some(st) = &file
+    {
+        crate::diag::register_fd_module(base, len, fd, off, st);
+    } else if fixed {
+        crate::diag::forget_modules(base, base + len);
     }
     super::fuse_cache::forget(base, len);
     if let Some(st) = &file
@@ -836,6 +844,7 @@ pub fn munmap(ctx: &GuestContext, a: [u64; 6]) -> i64 {
         DEFERRED_UNMAPS.with(|d| d.borrow_mut().push((addr, len)));
         vm_account::with(|s| s.unmap(addr, addr + len));
         super::vma_names::forget(addr, addr + len);
+        crate::diag::forget_modules(addr, addr + len);
         return 0;
     }
     if let Err(error) = super::verity_pager::forget(addr, len) {
@@ -849,6 +858,7 @@ pub fn munmap(ctx: &GuestContext, a: [u64; 6]) -> i64 {
     if result == 0 {
         vm_account::with(|s| s.unmap(addr, addr + len));
         super::vma_names::forget(addr, addr + len);
+        crate::diag::forget_modules(addr, addr + len);
         super::fuse_cache::forget(addr, len);
         if let Err(error) = super::verity_pager::reconcile_memberships() {
             return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
@@ -1691,6 +1701,13 @@ pub fn mremap(a: [u64; 6]) -> i64 {
     }
     let result = mremap_guest(a);
     if result >= 0 {
+        crate::diag::remap_modules(
+            old,
+            old_len,
+            result as u64,
+            new_len,
+            flags & MREMAP_DONTUNMAP != 0,
+        );
         super::vma_names::remap(
             old,
             old_len,

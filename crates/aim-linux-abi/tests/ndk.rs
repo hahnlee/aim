@@ -1318,6 +1318,25 @@ fn apk_library() {
     let at = apk.windows(4).position(|w| w == b"\x7fELF").unwrap() as u64;
     let host = g.runtime.join("data/local/tmp/app.apk");
     std::fs::write(&host, &apk).unwrap();
+    // Neither fd went through guest open. The same sites must be found
+    // in the standalone ELF and at their relocated offsets in the APK.
+    let sites_at = |path: &Path, offset| {
+        let file = std::fs::File::open(path).unwrap();
+        let aim_linux_abi::xrt::ExecSource::LoadTime(Some(sites)) =
+            aim_linux_abi::xrt::exec_source(file.as_raw_fd(), offset)
+        else {
+            panic!("missing sites for {}", path.display());
+        };
+        sites
+    };
+    let plain = sites_at(&so, 0);
+    let embedded = sites_at(&host, at);
+    assert!(!plain.sites.is_empty());
+    assert_eq!(plain.sites.len(), embedded.sites.len());
+    for (&(offset, kind, rt), &actual) in plain.sites.iter().zip(&embedded.sites) {
+        assert_eq!((at + offset, kind, rt), actual);
+    }
+
     for run in 0..2 {
         let (ok, out) = g.run(&[&prog, "/data/local/tmp/app.apk!/lib/arm64-v8a/libapk.so"]);
         println!("{out}");

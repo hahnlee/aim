@@ -9,6 +9,7 @@ use std::{
 mod leases;
 const MAGIC: &[u8; 8] = b"AIMVCTL1";
 const SIZE: usize = 80;
+const IDENTITY_BATCH: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Operation {
@@ -237,8 +238,42 @@ impl Channel {
         }
         Ok(())
     }
-    pub fn receive(&mut self) -> io::Result<(Frame, Option<PrivateFd>)> {
-        let mut bytes = [0u8; SIZE];
+    // No descriptors accompany these frames. Keep the stream format and
+    // bound the buffer even for a full 65,536-inode transaction.
+    fn send_identities(
+        &mut self,
+        begin: &Frame,
+        operation: Operation,
+        identities: BTreeSet<[u8; 36]>,
+    ) -> io::Result<()> {
+        let mut frames = Vec::with_capacity((identities.len() + 1).min(IDENTITY_BATCH));
+        frames.push(begin.encode());
+        let mut remaining = identities.into_iter();
+        loop {
+            frames.extend(
+                remaining
+                    .by_ref()
+                    .take(IDENTITY_BATCH - frames.len())
+                    .map(|identity| {
+                        Frame {
+                            operation,
+                            identity,
+                            ..begin.clone()
+                        }
+                        .encode()
+                    }),
+            );
+            if !self.peer.is_live() {
+                return Err(error(libc::ESRCH));
+            }
+            self.borrowed().write_all(frames.as_flattened())?;
+            if remaining.len() == 0 {
+                return Ok(());
+            }
+            frames.clear();
+        }
+    }
+    fn receive_part(&mut self, bytes: &mut [u8]) -> io::Result<(usize, Option<PrivateFd>)> {
         let (received, mut descriptors) = loop {
             let mut ready = libc::pollfd {
                 fd: self.stream.as_raw_fd(),
@@ -269,7 +304,7 @@ impl Channel {
             let result = crate::private_fd::receive_allocations(|| {
                 let mut vector = libc::iovec {
                     iov_base: bytes.as_mut_ptr().cast(),
-                    iov_len: SIZE,
+                    iov_len: bytes.len(),
                 };
                 let mut control = [0usize; 4];
                 let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -319,6 +354,12 @@ impl Channel {
                 other => break other?,
             }
         };
+        Ok((received, descriptors.pop()))
+    }
+
+    pub fn receive(&mut self) -> io::Result<(Frame, Option<PrivateFd>)> {
+        let mut bytes = [0u8; SIZE];
+        let (received, proof) = self.receive_part(&mut bytes)?;
         if received < SIZE {
             if self.borrowed().read_exact(&mut bytes[received..]).is_err() {
                 return Err(error(libc::EPROTO));
@@ -328,7 +369,52 @@ impl Channel {
         if !self.peer.is_live() {
             return Err(error(libc::ESRCH));
         }
-        Ok((frame, descriptors.pop()))
+        Ok((frame, proof))
+    }
+
+    // Stream reads need not end at a frame boundary. Process complete frames
+    // immediately and never consume the following handoff or its descriptor.
+    fn receive_identities(
+        &mut self,
+        begin: &Frame,
+        operation: Operation,
+        timeout: Duration,
+    ) -> io::Result<BTreeSet<[u8; 36]>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut identities = BTreeSet::new();
+        let count = begin.generation as usize;
+        let mut bytes = vec![0u8; count.min(IDENTITY_BATCH) * SIZE];
+        let mut pending = 0;
+        while identities.len() < count {
+            if std::time::Instant::now() >= deadline {
+                return Err(error(libc::ETIMEDOUT));
+            }
+            let limit = bytes.len().min((count - identities.len()) * SIZE);
+            let (n, proof) = self.receive_part(&mut bytes[pending..limit])?;
+            if proof.is_some() {
+                return Err(error(libc::EPROTO));
+            }
+            if !self.peer.is_live() {
+                return Err(error(libc::ESRCH));
+            }
+            let filled = pending + n;
+            let (frames, tail) = bytes[..filled].as_chunks::<SIZE>();
+            for &data in frames {
+                let next = Frame::decode(data)?;
+                if next.operation != operation
+                    || next.transaction != begin.transaction
+                    || next.generation != begin.generation
+                    || next.error != 0
+                    || !identities.insert(next.identity)
+                {
+                    return Err(error(libc::EPROTO));
+                }
+                crate::fsverity::Identity::from_bytes(&next.identity)?;
+            }
+            pending = tail.len();
+            bytes.copy_within(filled - pending..filled, 0);
+        }
+        Ok(identities)
     }
 }
 
@@ -1147,17 +1233,7 @@ impl Client {
             generation: identities.len() as u64,
             error: 0,
         };
-        channel.send(&frame, None)?;
-        for identity in identities {
-            channel.send(
-                &Frame {
-                    operation: Operation::UnmapIdentity,
-                    identity,
-                    ..frame.clone()
-                },
-                None,
-            )?;
-        }
+        channel.send_identities(&frame, Operation::UnmapIdentity, identities)?;
         let (reply, proof) = channel.receive()?;
         if reply.operation == Operation::Error {
             return Err(error(reply.error));
@@ -1173,6 +1249,64 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::process::{Command, Stdio};
+    #[test]
+    fn identity_stream_preserves_the_handoff_and_rejects_descriptors() {
+        use std::os::fd::AsFd;
+        let path = std::env::temp_dir().join(format!("aim-id-stream-{}", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        std::fs::remove_file(path).unwrap();
+        let timeout = Duration::from_secs(2);
+        let mut sender = Channel::new(client, None, timeout).unwrap();
+        let mut receiver = Channel::new(server, None, timeout).unwrap();
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let identity = crate::fsverity::Identity::from_fd(file.as_fd())
+            .unwrap()
+            .to_bytes();
+        let begin = Frame {
+            operation: Operation::ForkBegin,
+            transaction: 7,
+            identity: [0; 36],
+            generation: 1,
+            error: 0,
+        };
+        let item = Frame {
+            operation: Operation::ForkIdentity,
+            identity,
+            ..begin.clone()
+        };
+        let done = Frame {
+            operation: Operation::ForkHandoff,
+            ..begin.clone()
+        };
+        let bytes = item.encode();
+        sender.borrowed().write_all(&bytes[..13]).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            sender.borrowed().write_all(&bytes[13..]).unwrap();
+            sender.send(&done, None).unwrap();
+            sender
+        });
+        let ids = receiver
+            .receive_identities(&begin, Operation::ForkIdentity, timeout)
+            .unwrap();
+        assert_eq!(ids, BTreeSet::from([identity]));
+        let mut sender = writer.join().unwrap();
+        assert_eq!(
+            receiver.receive().unwrap().0.operation,
+            Operation::ForkHandoff
+        );
+        let proof = PrivateFd::adopt(file.into()).unwrap();
+        sender.send(&item, Some(&proof)).unwrap();
+        assert_eq!(
+            receiver
+                .receive_identities(&begin, Operation::ForkIdentity, timeout)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPROTO)
+        );
+    }
     #[test]
     fn disconnected_accepted_peer_is_rejected_before_socket_configuration() {
         // The peer's close disconnects only once no concurrent spawn's child still
@@ -2492,17 +2626,7 @@ impl Client {
             generation: identities.len() as u64,
             error: 0,
         };
-        channel.send(&frame, None)?;
-        for identity in identities {
-            channel.send(
-                &Frame {
-                    operation: Operation::ForkIdentity,
-                    identity,
-                    ..frame.clone()
-                },
-                None,
-            )?;
-        }
+        channel.send_identities(&frame, Operation::ForkIdentity, identities)?;
         let (reply, proof) = channel.receive()?;
         if reply.operation == Operation::Error {
             return Err(error(reply.error));
@@ -2589,24 +2713,8 @@ impl Server {
         if frame.generation > 65536 || frame.identity != [0; 36] || frame.error != 0 {
             return Err(error(libc::EPROTO));
         }
-        let deadline = std::time::Instant::now() + self.timeout;
-        let mut identities = BTreeSet::new();
-        for _ in 0..frame.generation {
-            if std::time::Instant::now() >= deadline {
-                return Err(error(libc::ETIMEDOUT));
-            }
-            let (next, proof) = channel.receive()?;
-            if proof.is_some()
-                || next.operation != Operation::ForkIdentity
-                || next.transaction != frame.transaction
-                || next.generation != frame.generation
-                || next.error != 0
-                || !identities.insert(next.identity)
-            {
-                return Err(error(libc::EPROTO));
-            }
-            crate::fsverity::Identity::from_bytes(&next.identity)?;
-        }
+        let identities =
+            channel.receive_identities(&frame, Operation::ForkIdentity, self.timeout)?;
         let guards =
             match self
                 .coordinator
@@ -2683,24 +2791,8 @@ impl Server {
         {
             return Err(error(libc::EPROTO));
         }
-        let deadline = std::time::Instant::now() + self.timeout;
-        let mut identities = BTreeSet::new();
-        for _ in 0..frame.generation {
-            if std::time::Instant::now() >= deadline {
-                return Err(error(libc::ETIMEDOUT));
-            }
-            let (next, proof) = channel.receive()?;
-            if proof.is_some()
-                || next.operation != Operation::UnmapIdentity
-                || next.transaction != frame.transaction
-                || next.generation != frame.generation
-                || next.error != 0
-                || !identities.insert(next.identity)
-            {
-                return Err(error(libc::EPROTO));
-            }
-            crate::fsverity::Identity::from_bytes(&next.identity)?;
-        }
+        let identities =
+            channel.receive_identities(&frame, Operation::UnmapIdentity, self.timeout)?;
         match self.coordinator.unmap_many(frame.transaction, &identities) {
             Ok(()) => channel.send(&frame, None),
             Err(failure) => {

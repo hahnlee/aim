@@ -5,8 +5,8 @@
 //! descriptor: stderr, or with `--stdio-null` a hidden copy of it, so that
 //! the guest's stdio can be `/dev/null` as init gives services.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 static LOG_FD: AtomicI32 = AtomicI32::new(2);
 
@@ -96,44 +96,130 @@ macro_rules! diag {
     };
 }
 
+#[derive(Clone)]
 struct Module {
     start: u64,
     end: u64,
-    name: String,
+    offset: u64,
+    file_offset: Option<u64>,
+    name: Arc<str>,
 }
 
-static MODULES: Mutex<Vec<Module>> = Mutex::new(Vec::new());
+type Modules = Vec<Module>;
+static MODULES: Mutex<Modules> = Mutex::new(Vec::new());
+
+fn modules() -> std::sync::MutexGuard<'static, Modules> {
+    MODULES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Keep disjoint live ranges. A surviving suffix still reports offsets
+// relative to the original mapping, including after another split.
+fn remove(modules: &mut Modules, lo: u64, hi: u64) -> usize {
+    let first = modules.partition_point(|m| m.end <= lo);
+    if lo >= hi || first == modules.len() || modules[first].start >= hi {
+        return first;
+    }
+    let end = first + modules[first..].partition_point(|m| m.start < hi);
+    let left = modules[first].start < lo;
+    let right = modules[end - 1].end > hi;
+    if left && right && end == first + 1 {
+        modules.insert(end, modules[first].clone());
+    } else {
+        modules.drain(first + usize::from(left)..end - usize::from(right));
+    }
+    if left {
+        modules[first].end = lo;
+    }
+    let at = first + usize::from(left);
+    if right {
+        let suffix = &mut modules[at];
+        suffix.offset += hi - suffix.start;
+        suffix.start = hi;
+    }
+    at
+}
+
+pub(crate) fn forget_modules(lo: u64, hi: u64) {
+    remove(&mut modules(), lo, hi);
+}
+
+pub(crate) fn remap_modules(old: u64, old_len: u64, new: u64, new_len: u64, keep_old: bool) {
+    let mut m = modules();
+    let mut moved = Vec::new();
+    // A zero old length aliases new_len bytes of a shared mapping.
+    let source_len = if old_len == 0 { new_len } else { old_len };
+    let limit = old + source_len.min(new_len);
+    let first = m.partition_point(|part| part.end <= old);
+    for module in m[first..].iter().take_while(|part| part.start < limit) {
+        let lo = module.start.max(old);
+        let mut part = module.clone();
+        part.offset += lo - module.start;
+        part.start = new + (lo - old);
+        part.end = if module.end >= old + source_len {
+            new + new_len
+        } else {
+            new + (module.end.min(limit) - old)
+        };
+        moved.push(part);
+    }
+    if !keep_old {
+        remove(&mut m, old, old + old_len);
+    }
+    let at = remove(&mut m, new, new + new_len);
+    m.splice(at..at, moved);
+}
 
 pub fn register_module(start: u64, end: u64, name: String) {
-    MODULES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(Module { start, end, name });
+    register(start, end, name.into(), None);
+}
+
+fn register(start: u64, end: u64, name: Arc<str>, file_offset: Option<u64>) {
+    if start >= end {
+        return;
+    }
+    let mut m = modules();
+    let at = remove(&mut m, start, end);
+    m.insert(
+        at,
+        Module {
+            start,
+            end,
+            offset: 0,
+            file_offset,
+            name,
+        },
+    );
 }
 
 /// Record an executable mapping created by the guest from an fd.
 pub(crate) fn register_fd_module(start: u64, len: u64, fd: i32, off: u64, st: &libc::stat) {
     let key = crate::cache::FileStat::from_libc(st);
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    let name = if let Some(p) = crate::xrt::original_guest_path_for(&key) {
+    let name = if let Some(p) = crate::xrt::translated_guest(&key) {
         p
-    } else if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0 {
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        let host = std::path::PathBuf::from(String::from_utf8_lossy(&buf[..len]).into_owned());
-        crate::vfs::guest_path_of_host(&host).unwrap_or_else(|| host.display().to_string())
+    } else if let Some(host) = crate::xrt::fd_path(fd) {
+        crate::vfs::guest_path_of_host(&host)
+            .unwrap_or_else(|| host.display().to_string())
+            .into()
     } else {
-        format!("fd {fd}")
+        format!("fd {fd}").into()
     };
-    register_module(start, start + len, format!("{name}+{off:#x}"));
+    register(start, start + len, name, Some(off));
 }
 
 pub fn describe(pc: u64) -> String {
-    let m = MODULES.lock().unwrap_or_else(|e| e.into_inner());
-    m.iter()
-        .rev()
-        .find(|m| (m.start..m.end).contains(&pc))
-        .map(|m| format!("{}+{:#x}", m.name, pc - m.start))
+    let m = modules();
+    let guest = m
+        .get(m.partition_point(|part| part.end <= pc))
+        .filter(|part| part.start <= pc)
+        .map(|m| {
+            let delta = m.offset + (pc - m.start);
+            match m.file_offset {
+                Some(off) => format!("{}+{off:#x}+{delta:#x}", m.name),
+                None => format!("{}+{delta:#x}", m.name),
+            }
+        });
+    drop(m);
+    guest
         .or_else(|| host_symbol(pc))
         .unwrap_or_else(|| "?".into())
 }
@@ -318,24 +404,86 @@ pub fn install_signal_handlers() {
 
 /// execve in place: the old image's mappings are gone.
 pub(crate) fn exec_reset() {
-    MODULES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    modules().clear();
 }
 
 /// Fork: the named executable mappings, for diagnostics.
 pub(crate) fn fork_save(w: &mut crate::sys::fork_state::Writer) {
-    let m = MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    let m = modules();
     w.seq(m.iter(), |w, m| {
         w.u64(m.start);
+        w.u64(m.offset);
         w.u64(m.end);
+        w.bool(m.file_offset.is_some());
+        if let Some(off) = m.file_offset {
+            w.u64(off);
+        }
         w.str(&m.name);
     });
 }
 
 pub(crate) fn fork_restore(r: &mut crate::sys::fork_state::Reader) {
-    let v = r.seq(|r| Module {
+    *modules() = r.seq(|r| Module {
         start: r.u64(),
+        offset: r.u64(),
         end: r.u64(),
-        name: r.str(),
+        file_offset: r.bool().then(|| r.u64()),
+        name: r.str().into(),
     });
-    *MODULES.lock().unwrap_or_else(|e| e.into_inner()) = v;
+}
+
+#[test]
+fn module_holes_preserve_offsets_and_retire_reused_addresses() {
+    let mut m = Modules::new();
+    let entry = |end| Module {
+        start: 10,
+        end,
+        offset: 0,
+        file_offset: Some(0),
+        name: "lib".into(),
+    };
+    m.push(entry(100));
+    remove(&mut m, 20, 40);
+    remove(&mut m, 45, 55);
+    assert_eq!(m[0].end, 20);
+    assert_eq!((m[1].end, m[1].offset), (45, 30));
+    assert_eq!(m[2].offset, 45);
+    remove(&mut m, 20, 55);
+    assert_eq!(m.len(), 2);
+    remove(&mut m, 0, 100);
+    assert!(m.is_empty());
+    for _ in 0..1000 {
+        m.push(entry(20));
+        remove(&mut m, 10, 20);
+        assert!(m.is_empty());
+    }
+}
+
+#[test]
+fn diagnostic_mapping_survives_remap_and_fork() {
+    if crate::sys::fdtab::isolated_kernel_test("diag::diagnostic_mapping_survives_remap_and_fork") {
+        return;
+    }
+    register(100, 200, "lib".into(), Some(64));
+    forget_modules(120, 140);
+    remap_modules(140, 60, 300, 80, false);
+    assert_eq!(describe(305), "lib+0x40+0x2d");
+    assert_eq!(describe(370), "lib+0x40+0x6e");
+    assert!(!modules().iter().any(|m| m.start == 140));
+    remap_modules(300, 80, 500, 30, true);
+    let mut writer = crate::sys::fork_state::Writer::default();
+    fork_save(&mut writer);
+    exec_reset();
+    fork_restore(&mut crate::sys::fork_state::Reader::new(
+        &writer.into_bytes(),
+    ));
+    assert_eq!(describe(305), "lib+0x40+0x2d");
+    assert_eq!(describe(505), "lib+0x40+0x2d");
+    assert_eq!(modules().last().unwrap().end, 530);
+    remap_modules(500, 0, 600, 20, false);
+    assert_eq!(describe(505), "lib+0x40+0x2d");
+    assert_eq!(describe(605), "lib+0x40+0x2d");
+    register_module(600, 610, "replacement".into());
+    assert_eq!(describe(605), "replacement+0x5");
+    assert_eq!(describe(615), "lib+0x40+0x37");
 }

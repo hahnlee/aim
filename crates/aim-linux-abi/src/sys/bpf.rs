@@ -26,8 +26,8 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::fdtab;
 use crate::errno::{self, E2BIG, EBADF, EEXIST, EFAULT, EINVAL, ENOENT, EPERM};
@@ -65,10 +65,12 @@ pub(super) fn objects_dir() -> PathBuf {
     })
 }
 fn create_object(header: Header, data_len: usize, initial: Option<&[u8]>, access: i32) -> i64 {
-    let result = Object::create(&objects_dir(), header, data_len, initial)
-        .and_then(|obj| PrivateFile::allocate(|| description(obj.id(), access)));
+    let result = Object::create(&objects_dir(), header, data_len, initial).and_then(|obj| {
+        let id = obj.id();
+        PrivateFile::allocate(|| description(id, access)).map(|file| (file, id))
+    });
     match result {
-        Ok(file) => publish_object(file.as_raw_fd()),
+        Ok((file, id)) => publish_object(file.as_raw_fd(), id, access),
         Err(e) => -(io_errno(e) as i64),
     }
 }
@@ -123,16 +125,21 @@ fn file_access(flags: u32) -> Result<i32, i64> {
 }
 /// Duplicate a fully initialized private description into a new guest
 /// slot, an object's (`fdtab::Kind::Bpf`) before the guest can reach it.
-fn publish_object(private: i32) -> i64 {
-    publish_object_with(private, fdtab::publish_typed_guest)
+fn publish_object(private: i32, id: u32, access: i32) -> i64 {
+    publish_object_with(private, id, access, fdtab::publish_typed_guest)
 }
-fn publish_object_with(private: i32, publish: impl FnOnce(i32) -> Result<(), errno::Errno>) -> i64 {
+fn publish_object_with(
+    private: i32,
+    id: u32,
+    access: i32,
+    publish: impl FnOnce(i32) -> Result<(), errno::Errno>,
+) -> i64 {
     let _guard = fdtab::lifecycle();
     let fd = unsafe { libc::fcntl(private, libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {
         return -(errno::last() as i64);
     }
-    fdtab::insert(fd, fdtab::Kind::Bpf);
+    fdtab::insert(fd, fdtab::Kind::Bpf(Description::new(id, access)));
     match publish(fd) {
         Ok(()) => fd as i64,
         Err(error) => {
@@ -148,8 +155,8 @@ fn publish_object_with(private: i32, publish: impl FnOnce(i32) -> Result<(), err
 /// An object's fd that arrived (by exec, binder or `SCM_RIGHTS`) as a
 /// plain fd.
 pub(super) fn adopt(fd: i32) {
-    if is_object(fd) {
-        fdtab::insert(fd, fdtab::Kind::Bpf);
+    if let Some(open) = Description::from_fd(fd) {
+        fdtab::insert(fd, fdtab::Kind::Bpf(open));
     }
 }
 
@@ -250,16 +257,42 @@ fn read_header(fd: i32) -> Option<(Header, libc::stat)> {
     st.st_ino = obj.id() as u64;
     Some((obj.header()?, st))
 }
-/// The mapping lives for the process. Release the fd before guest
-/// memory access or waiting for the shared map lock.
+/// An open BPF file fixes the object and its access mode. The first
+/// element operation resolves the map; MAPPED pins its storage for life.
+pub struct Description {
+    id: u32,
+    pub(super) access: i32,
+    map: OnceLock<Kernel>,
+}
+
+impl Description {
+    fn new(id: u32, access: i32) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            access,
+            map: OnceLock::new(),
+        })
+    }
+
+    pub(super) fn from_fd(fd: i32) -> Option<Arc<Self>> {
+        let (id, access) = token(fd)?;
+        Some(Self::new(id, access))
+    }
+
+    fn map(&self) -> Result<Map, i64> {
+        if let Some(kernel) = self.map.get() {
+            return Ok(kernel.0);
+        }
+        let obj = Object::get(&objects_dir(), self.id).map_err(|e| -(io_errno(e) as i64))?;
+        let map = mapped_object(obj)?;
+        Ok(self.map.get_or_init(|| Kernel(map)).0)
+    }
+}
+
+/// Release the fd before guest memory access or waiting for the map lock.
 fn with_map<R>(fd: i32, f: impl FnOnce(&Map, i32) -> Result<R, i64>) -> Result<R, i64> {
-    let (map, access) = fdtab::with_bpf_fd(fd, |raw| {
-        let (id, access) = token(raw).ok_or(-(EBADF as i64))?;
-        let obj = Object::get(&objects_dir(), id).map_err(|e| -(io_errno(e) as i64))?;
-        Ok::<_, i64>((mapped_object(obj)?, access))
-    })
-    .map_err(|e| -(e as i64))??;
-    f(&map, access)
+    let open = fdtab::bpf_description(fd).map_err(|e| -(e as i64))?;
+    f(&open.map()?, open.access)
 }
 
 /// The map behind `fd`, mapped into this process once.
@@ -748,9 +781,11 @@ fn obj_get(path: u64, file_flags: u32, path_fd: u32) -> i64 {
     };
     let fd = file.as_raw_fd();
     match read_header(fd) {
-        Some((h, _)) if h.kind == KIND_MAP || access == libc::O_RDWR => publish_object(fd),
+        Some((h, _)) if h.kind == KIND_MAP || access == libc::O_RDWR => {
+            publish_object(fd, h.id, access)
+        }
         Some((h, _)) => match PrivateFile::allocate(|| description(h.id, libc::O_RDWR)) {
-            Ok(f) => publish_object(f.as_raw_fd()),
+            Ok(f) => publish_object(f.as_raw_fd(), h.id, libc::O_RDWR),
             Err(e) => -(io_errno(e) as i64),
         },
         None => -(errno::EACCES as i64),
@@ -982,7 +1017,7 @@ mod tests {
         let private = PrivateFile::allocate(|| std::fs::File::open("/dev/null")).unwrap();
         let mut rejected = -1;
         assert_eq!(
-            publish_object_with(private.as_raw_fd(), |fd| {
+            publish_object_with(private.as_raw_fd(), 1, libc::O_RDONLY, |fd| {
                 rejected = fd;
                 super::super::fd_visibility::hide(fd)?;
                 fdtab::publish_typed_guest(fd)
@@ -1159,6 +1194,34 @@ mod tests {
             elem(read, MAP_UPDATE_ELEM, key.as_ptr(), value.as_mut_ptr(), 0),
             -(EPERM as i64)
         );
+        // Restoring duplicated pins rebuilds one open description from
+        // the inherited inode, without serializing a process-local map.
+        let copy = super::super::fs::dup([read as u64, 0, 0, 0, 0, 0]);
+        assert!(copy >= 0);
+        let before = fdtab::bpf_description(read as i32).unwrap();
+        let mut writer = super::super::fork_state::Writer::default();
+        fdtab::save_kinds(&mut writer, &[read as i32, copy as i32]);
+        let bytes = writer.into_bytes();
+        let mut reader = super::super::fork_state::Reader::new(&bytes);
+        fdtab::restore_kinds(&mut reader);
+        assert!(reader.ok() && reader.owner_error().is_none());
+        let after = fdtab::bpf_description(copy as i32).unwrap();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(
+            &after,
+            &fdtab::bpf_description(read as i32).unwrap()
+        ));
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.access, libc::O_RDONLY);
+        assert_eq!(
+            elem(copy, MAP_LOOKUP_ELEM, key.as_ptr(), value.as_mut_ptr(), 0),
+            0
+        );
+        assert_eq!(
+            elem(copy, MAP_UPDATE_ELEM, key.as_ptr(), value.as_mut_ptr(), 0),
+            -(EPERM as i64)
+        );
+        shut(copy);
         // Nor does its /proc/self/fd link reopen it, in any access.
         for flags in [0, 2] {
             let magic = std::ffi::CString::new(format!("/proc/self/fd/{read}")).unwrap();
@@ -1545,7 +1608,7 @@ mod tests {
         create[..5].copy_from_slice(&[HASH, 4, 4, 4, 0]);
         let fd = call(MAP_CREATE, &mut create);
         assert!(fd >= 0);
-        assert!(matches!(fdtab::get(fd as i32), Some(fdtab::Kind::Bpf)));
+        assert!(matches!(fdtab::get(fd as i32), Some(fdtab::Kind::Bpf(_))));
         let (_, st) = read_header(fd as i32).unwrap();
         let at = st.st_size - HEADER as i64 + std::mem::offset_of!(Header, max_entries) as i64;
         let many = (1u32 << 30).to_ne_bytes();
@@ -1577,7 +1640,7 @@ mod tests {
         let plain = unsafe { libc::fcntl(fd as i32, libc::F_DUPFD_CLOEXEC, 0) };
         assert!(plain >= 0 && fdtab::get(plain).is_none());
         fdtab::adopt(plain);
-        assert!(matches!(fdtab::get(plain), Some(fdtab::Kind::Bpf)));
+        assert!(matches!(fdtab::get(plain), Some(fdtab::Kind::Bpf(_))));
         fdtab::on_close(plain);
         unsafe { libc::close(plain) };
         assert_eq!(fs::close([fd, 0, 0, 0, 0, 0]), 0);

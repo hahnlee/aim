@@ -23,6 +23,8 @@ identities for chmod and chown. [File opens](boot-status/files.md#file-opens)
 use one mount snapshot for FUSE and kernel filesystem selection.
 The loader reads [translation index fields](boot-status/performance.md#translation-index-fields)
 directly from the mapped index or link target.
+[Executable module diagnostics](boot-status/performance.md#executable-module-lifetimes)
+retain live address ranges across unmap, replacement, remap and fork.
 
 [Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) reuse
 a control mapping per request. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
@@ -61,7 +63,9 @@ no longer creates a scratch directory for descriptor state.
 
 Boot-scoped shared memory holds credentials, process pages, mount
 journals, socket identities, fscrypt key membership and eBPF objects
-and attachments. Android still sees bpffs pin inodes. Ashmem and dma-buf
+and attachments. Android still sees bpffs pin inodes. Each open
+[BPF description](boot-status/performance.md#bpf-map-access) keeps its
+access mode and reuses the first validated map. Ashmem and dma-buf
 descriptors use anonymous shared memory with private metadata outside
 the guest mapping range. DATA retains encryption policy and volume secrets.
 
@@ -73,7 +77,8 @@ Lease pipes carry no data and need no nonblocking setup. The owner checks
 pipe identities only on writer import. Final close signals EOF to the owner.
 The three fs-verity listeners block on connections and a shared shutdown
 socket. Idle SCM channels wait for a full request or EOF. Authentication
-and response deadlines are unchanged.
+and response deadlines are unchanged. [Fork and unmap requests](boot-status/performance.md#verity-identity-batches)
+transfer up to 128 fs-verity frames at a time on the same authenticated stream.
 
 FD-based metadata changes use the inode stat revalidated under the lock
 for permission checks. File and directory creation reuse the initial child
@@ -97,6 +102,10 @@ exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
 Each calling thread now retains one request buffer up to 32 KiB.
 
+The [APK reader](boot-status/performance.md#apk-member-index) probes the
+22-byte ZIP footer first and retains eight bytes per directory entry.
+When an executable mapping arrives without an open record, the loader
+checks the ELF header before allocating for the entire file.
 Private executable mappings read into their fresh writable pages before
 rewriting. The loader, archive reader and copied-page refill reuse the
 owned output of an exact read. Protected reads authenticate before copyout. See the

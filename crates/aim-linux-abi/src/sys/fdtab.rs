@@ -70,9 +70,8 @@ pub enum Kind {
     Cgroup(Arc<super::cgroup::Open>),
     /// A pidfd (`wait`): a kqueue.
     PidFd(Arc<super::wait::PidFd>),
-    /// A bpf map, program or type information (`bpf`): an anon inode,
-    /// with no read, write or seek.
-    Bpf,
+    /// A BPF anon inode with no read, write or seek.
+    Bpf(Arc<super::bpf::Description>),
 }
 
 pub(super) struct PathProof(std::os::fd::OwnedFd);
@@ -1108,21 +1107,20 @@ fn try_borrow(fd: i32) -> Option<Borrow> {
     Some(Borrow(fd))
 }
 
-/// Borrow a known BPF object just long enough to resolve its mapping
-/// and access mode. Unclassified descriptors still need a full pin.
-pub(super) fn with_bpf_fd<T>(
+/// Capture the open description under the slot borrow. The arena keeps
+/// BPF objects alive even after a concurrent close or dup3.
+pub(super) fn bpf_description(
     fd: i32,
-    resolve: impl FnOnce(i32) -> T,
-) -> Result<T, crate::errno::Errno> {
+) -> Result<Arc<super::bpf::Description>, crate::errno::Errno> {
     use std::os::fd::AsRawFd;
     if let Some(_borrow) = try_borrow(fd) {
         require_guest_visible(fd)?;
-        if matches!(get(fd), Some(Kind::Bpf)) {
-            return Ok(resolve(fd));
+        if let Some(Kind::Bpf(open)) = get(fd) {
+            return Ok(open);
         }
     }
     let pin = pin_guest(fd)?;
-    Ok(resolve(pin.descriptor().as_raw_fd()))
+    super::bpf::Description::from_fd(pin.descriptor().as_raw_fd()).ok_or(crate::errno::EBADF)
 }
 
 /// Pin `fd` for one non-blocking I/O call (read, write, seek, stat). A regular
@@ -1652,7 +1650,7 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::Control(_)
             | Kind::Random
             | Kind::Ashmem
-            | Kind::Bpf
+            | Kind::Bpf(_)
             | Kind::ProxyFile
             | Kind::Kmsg(_)
             | Kind::Cgroup(_)
@@ -2245,10 +2243,10 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Control(a) => Arc::as_ptr(a) as *const (),
             Kind::TracePipe(a) => Arc::as_ptr(a) as *const (),
             Kind::Memory(o) => Arc::as_ptr(o).cast(),
+            Kind::Bpf(o) => Arc::as_ptr(o).cast(),
             Kind::SyncFile
             | Kind::Random
             | Kind::Ashmem
-            | Kind::Bpf
             | Kind::ProxyFile
             | Kind::ProcMem(_)
             | Kind::Path(_) => std::ptr::null(),
@@ -2333,7 +2331,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::SyncFile => w.u32(7),
             Kind::Random => w.u32(8),
             Kind::Ashmem => w.u32(13),
-            Kind::Bpf => w.u32(22),
+            Kind::Bpf(_) => w.u32(22),
             Kind::ProxyFile => w.u32(9),
             Kind::ProcMem(_) => w.u32(16),
             Kind::Path(path) => {
@@ -2394,7 +2392,13 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
             7 => Kind::SyncFile,
             8 => Kind::Random,
             13 => Kind::Ashmem,
-            22 => Kind::Bpf,
+            22 => match super::bpf::Description::from_fd(fd) {
+                Some(open) => Kind::Bpf(open),
+                None => {
+                    r.fail_descriptor("bpf", fd, crate::errno::EBADF);
+                    return (fd, None);
+                }
+            },
             9 => Kind::ProxyFile,
             18 => {
                 let shared = r.i32();
