@@ -142,14 +142,16 @@ runs it alone. The `client` module is what the syscall layer calls
 - **Open.** `openat("/dev/binder")` creates a Unix socket pair. The guest's
   fd is one end, and the other end goes to the daemon as a fileport. The
   daemon answers with a **file port** that stands for the open file.
-- **Threads.** The first ioctl of a guest thread asks the file port for a
-  **thread port**, which names the guest thread. A pool of daemon threads,
-  one per CPU, receives on the port set of every thread port (#553).
-- **Ioctls.** Each guest binder ioctl is one `mach_msg(SEND|RCV)` from the
-  calling thread to its thread port, answered through a send-once right.
-  The worker identifies the thread by its port. These requests and their
-  send-once replies omit the Mach audit trailer. Control messages still
-  request it, including opens that use the sender PID. Both peers borrow
+- **Threads.** All callers sharing an open description use its file port.
+  One worker per CPU receives from the set of file ports. Each ioctl and
+  delivery rejection carries the caller's tid as a trailing little-endian
+  i32. The driver still checks a rejected buffer against the file, tid
+  and transaction ID. Thread exit releases just that thread's driver state.
+  The client and daemon must use the same wire format (version 6).
+- **Ioctls.** Each guest binder ioctl is one `mach_msg(SEND|RCV)` on the
+  file port, answered through the caller's send-once right. The service
+  port still requests the Mach audit trailer for the sender PID at open.
+  File requests and ioctl replies omit that trailer. Both peers borrow
   inline payloads from their receive buffer during decoding. Out-of-line
   bytes are copied before unmapping. The worker borrows the write stream
   and parcel segments from either payload while running the ioctl.
@@ -225,6 +227,30 @@ per call. In eight pairs per DATA state, median guest-init time moved
 from 1,789 to 1,769 ms on empty DATA and 1,424 to 1,423 ms on restart.
 Only four pairs per state improved. SystemServer CPU at completion rose
 in six empty DATA pairs and four restarts.
+
+In two instrumented boots through the first second after completion,
+1,188 of 1,225 separate thread registrations were for BINDER_WRITE_READ
+with read capacity. The shared file port eliminates those registrations.
+In 12 alternating release pairs of 5,000 BINDER_VERSION and
+BINDER_THREAD_EXIT cycles on one open file with successive tids, median
+cycle time fell from 8.783 to 4.720 µs and process CPU from 8.989 to
+4.723 µs. Both improved in 11 pairs. Messages per cycle fell from six
+to four. The baseline returned an opening thread port with OPEN but
+requested a separate port for other threads. In 12 pairs of 20,000
+steady-state calls, median p50 was 9.79 vs 9.77 µs and p99 was 17.15
+vs 17.23 µs.
+
+With the same baseline, median paired guest-init changes were −0.15 ms
+on empty DATA (16/32 faster) and −4.08 ms on restart (9/16 faster).
+The first 16 empty DATA pairs gave +25 ms and a separate 16 pairs
+using two copied runtimes gave −13 ms. Across all 32 pairs the time
+waiting for odsign.key.done tracked KeyMint CPU (r = 0.986).
+At completion, guest-init CPU fell in 31/48 pairs. Tree CPU including
+exited children changed by +28 ms on empty DATA and −32 ms on restart.
+One second later, paired medians for tree CPU and summed footprint
+rose by 64 ms and 12 MiB on empty DATA and by 40 ms and 18 MiB on
+restart. The short samples include concurrent app starts and do not
+establish sustained savings.
 
 A small synchronous call has four Mach hops on its critical path.
 The caller sends to a daemon worker, which resumes the server's parked
@@ -386,7 +412,7 @@ These runs do not establish a boot speedup.
 - **Process release** (last close or death): the daemon's end of the
   readiness socket reads EOF once every guest fd for the file is closed,
   including at process exit and in forked children. The daemon then
-  releases the process, and its file and thread ports die with it:
+  releases the process, and its file port dies with it:
   - the process's nodes die;
   - each holder with a death registration gets `BR_DEAD_BINDER`;
   - callers waiting on the process's threads get `BR_DEAD_REPLY`;

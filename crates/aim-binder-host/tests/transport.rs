@@ -232,9 +232,18 @@ fn thread_exit_ignores_its_argument() {
     let client = Client::connect(&name).unwrap();
     let file = open(&client, 1000, "u:r:keystore:s0");
     write_read(&file, 300, &[], false).unwrap();
-    // libbinder's IPCThreadState::threadDestructor.
+    // A different guest thread can exit without retiring the shared port.
+    std::thread::spawn(move || {
+        file.ioctl(301, BINDER_THREAD_EXIT, 0, &mut NullFaults)
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+    write_read(&file, 300, &[], false).unwrap();
     file.ioctl(300, BINDER_THREAD_EXIT, 0, &mut NullFaults)
         .unwrap();
+    // Reuse the same tid after exit, through the same open description.
+    write_read(&file, 300, &[], false).unwrap();
 }
 
 /// A BINDER_WRITE_READ restarted after a signal carries its write buffer

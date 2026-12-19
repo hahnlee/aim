@@ -4,11 +4,10 @@
 //! | id | sent to | request | reply |
 //! | --- | --- | --- | --- |
 //! | [`OPEN`] | service port | device, O_NONBLOCK, euid, security context; the readiness socket as a fileport | status; the file port |
-//! | [`THREAD`] | file port | tid | status; the thread port |
 //! | [`MMAP`] | file port | guest address, length | status; the memory entry |
 //! | [`POLL`] | file port | tid | status, readiness drain |
 //! | [`INTERRUPT`] | file port | tid | status |
-//! | [`IOCTL`] | thread port | [`Ioctl`] | [`IoctlReply`] |
+//! | [`IOCTL`] | file port | [`Ioctl`], tid | [`IoctlReply`] |
 //! | [`FILES`] | service port | index of the first file | status, the number of files, then each file's device, inode and size from that index on; their memory entries |
 //! | [`INHERIT`] | service port | inherited readiness socket as a fileport | status; the original file port |
 //! | [`SOCKET_SCM_CHANNEL`] | service port | empty or byte 1 to request a registry view | status, authenticated endpoint, optional read-only memory entry |
@@ -20,11 +19,10 @@ use aim_binder_driver::Errno;
 pub const INHERIT: i32 = 0x6264_0013;
 pub const OPEN: i32 = 0x6264_0001;
 pub const FLUSH: i32 = 0x6264_0012;
-pub const THREAD: i32 = 0x6264_0002;
 pub const MMAP: i32 = 0x6264_0003;
 pub const POLL: i32 = 0x6264_0004;
 pub const IOCTL: i32 = 0x6264_0008;
-const IOCTL_VERSION: u32 = 5;
+const IOCTL_VERSION: u32 = 6;
 pub const REJECT_DELIVERY: i32 = 0x6264_000b;
 pub const INTERRUPT: i32 = 0x6264_0006;
 pub const MEMFD_CREATE: i32 = 0x6264_0019;
@@ -315,7 +313,7 @@ impl Ioctl {
         let segments: usize = self.segments.iter().map(|(_, b)| 12 + b.len()).sum();
         let fds = 8 * self.fds.len() + 4 * reserved.len();
         data.clear();
-        data.reserve(28 + self.arg.len() + segments + fds);
+        data.reserve(32 + self.arg.len() + segments + fds);
         let mut w = Writer(data);
         w.u32(IOCTL_VERSION).u32(self.cmd).bytes(&self.arg);
         w.u32(self.segments.len() as u32);
@@ -389,7 +387,7 @@ pub struct IoctlReply {
     pub file_classes: Vec<u32>,
     pub regular: Vec<Option<RegularMetadata>>,
     pub sockets: Vec<Option<aim_storage::socket_inode::Receipt>>,
-    /// Actual receiving buffer and transaction IDs, authenticated by its thread port.
+    /// Actual receiving buffer and transaction IDs, checked against the file, tid and transaction.
     pub deliveries: Vec<(u64, u64)>,
     /// Fds of freed fd arrays to close.
     pub closes: Vec<u32>,
