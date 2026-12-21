@@ -40,11 +40,12 @@ Mount changes replace the path map atomically. Readers already holding a
 descriptor keep their complete snapshot. In 48 serial headless boots
 bpfloader exited successfully and odsign verification passed every time.
 
-The rc parser reuses valid UTF-8 token buffers and moves service arguments
-into the parsed service. Six interleaved pairs of 15 original-image script
-loads had matching debug output and median times of 2.927 vs 2.754 ms.
-Across eight fresh boots the script stage fell from 4.75 to 4.33 ms while
-total boot stayed at 1.807 s.
+The rc tokenizer copies plain byte runs in one pass before decoding any
+quotes or escapes. Six interleaved pairs of 15 original-image script loads
+produced identical parsed debug output. Median load time fell from 2.732
+to 2.607 ms. Across eight fresh boots the script stage measured 5.124 vs
+4.169 ms and total boot 1.789 vs 1.779 s. The baseline included a 12.385 ms
+script stage, so the full boot difference cannot be attributed to parsing.
 
 The original image declares `vendor.uwb_hal` in both `init.ranchu.rc`
 and the UWB APEX (#3363). Duplicate diagnostics identify both locations.
