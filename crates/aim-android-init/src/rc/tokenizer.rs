@@ -99,23 +99,16 @@ impl<'a> Tokenizer<'a> {
                 }
                 b'"' => {
                     x += 1;
-                    loop {
-                        match self.at(x) {
-                            0 => {
-                                // Unterminated quoted thing.
-                                self.ptr = x;
-                                return Token::Eof;
-                            }
-                            b'"' => {
-                                x += 1;
-                                break;
-                            }
-                            byte => {
-                                text.push(byte);
-                                x += 1;
-                            }
-                        }
+                    let quoted = x;
+                    while !matches!(self.at(x), 0 | b'"') {
+                        x += 1;
                     }
+                    if self.at(x) == 0 {
+                        self.ptr = x;
+                        return Token::Eof;
+                    }
+                    text.extend_from_slice(&self.data[quoted..x]);
+                    x += 1;
                 }
                 b'\\' => {
                     x += 1;
