@@ -78,8 +78,16 @@ impl Tokenizer {
             }
         }
 
-        // text:
-        let mut text: Vec<u8> = Vec::new();
+        // Copy a plain token once. Quotes and escapes can start mid-token,
+        // so feed the prefix to the decoder when either appears.
+        let start = x;
+        while !matches!(
+            self.data[x],
+            0 | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\\'
+        ) {
+            x += 1;
+        }
+        let mut text = self.data[start..x].to_vec();
         loop {
             match self.at(x) {
                 0 => break,
@@ -212,6 +220,14 @@ mod tests {
             "    1 2 3\n\t\t\t\t4 5 6\n\r\r\r\r7 8 9",
             &[&["1", "2", "3"], &["4", "5", "6"], &["7", "8", "9"]],
         );
+    }
+
+    #[test]
+    fn plain_prefix_preserves_embedded_hash_quotes_and_escapes() {
+        run(r#"foo#bar" a"b\ c"#, &[&["foo#bar ab c"]]);
+        let mut tokenizer = Tokenizer::new(b"prefix\0ignored");
+        assert_eq!(tokenizer.next_token(), Token::Text("prefix".into()));
+        assert_eq!(tokenizer.next_token(), Token::Eof);
     }
 
     #[test]
