@@ -14,7 +14,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::args::DisplayMode;
+use crate::args::{DisplayMode, DisplayOptions};
 use crate::program;
 use crate::state::{self, Files, State};
 
@@ -96,7 +96,7 @@ fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
 /// log, and back once guest-init has laid out the guest.
 pub fn start(
     files: &Files,
-    mode: DisplayMode,
+    display: DisplayOptions,
     selected: &crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     check_free(files)?;
@@ -110,7 +110,7 @@ pub fn start(
         .arg(&files.data)
         .arg("run")
         .args(selected.arguments())
-        .args(mode.run_args());
+        .args(display.run_args());
     // SAFETY: setsid is async-signal-safe.
     unsafe {
         command.pre_exec(|| {
@@ -165,9 +165,12 @@ fn tail(path: &Path, bytes: u64) -> String {
 
 /// aim-display's arguments: its socket and capture file in the state
 /// directory, and the selected display mode.
-fn display_args(files: &Files, mode: DisplayMode) -> Vec<OsString> {
+fn display_args(files: &Files, display: DisplayOptions) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--socket".into(), files.display().into()];
-    match mode {
+    if display.video_stream {
+        args.push("--video-stream".into());
+    }
+    match display.mode {
         DisplayMode::Device => args.extend(["--size", "1080x1920"].map(OsString::from)),
         DisplayMode::Windows => {
             args.extend(["--mode", "windows", "--apps"].map(OsString::from));
@@ -288,12 +291,12 @@ fn end(children: &mut [Child], patience: Duration) -> Vec<u32> {
 
 fn start_display(
     files: &Files,
-    mode: DisplayMode,
+    display: DisplayOptions,
     selected: &crate::inputs::Inputs,
 ) -> Result<Child, String> {
     let _ = fs::remove_file(files.display());
     Command::new(selected.program("aim-display"))
-        .args(display_args(files, mode))
+        .args(display_args(files, display))
         .spawn()
         .map_err(|e| format!("aim-display: {e}"))
 }
@@ -319,7 +322,7 @@ fn display_state(
 /// SIGTERM, SIGINT or SIGHUP stops it.
 pub fn run(
     files: &Files,
-    mode: DisplayMode,
+    display: DisplayOptions,
     selected: crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
@@ -344,7 +347,7 @@ pub fn run(
     let mut state = State {
         pid: std::process::id(),
         guest: None,
-        mode,
+        mode: display.mode,
         started: now(),
         inputs: selected,
     };
@@ -356,7 +359,7 @@ pub fn run(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("clear cleanup receipt: {error}")),
     }
-    let result = supervise(files, &mut state);
+    let result = supervise(files, &mut state, display);
     let success = matches!(&result, Ok(code) if *code == ExitCode::SUCCESS);
     let detail = match &result {
         Ok(_) => String::new(),
@@ -447,8 +450,12 @@ impl DataBinding {
     }
 }
 
-fn supervise(files: &Files, state: &mut State) -> Result<ExitCode, String> {
-    let mut children = Children(vec![start_display(files, state.mode, &state.inputs)?]);
+fn supervise(
+    files: &Files,
+    state: &mut State,
+    display: DisplayOptions,
+) -> Result<ExitCode, String> {
+    let mut children = Children(vec![start_display(files, display, &state.inputs)?]);
     // guest-init prepares the boot while the display server starts, and
     // waits for it before anything that connects to it.
     let mut guest = Command::new(state.inputs.program("guest-init"))
@@ -845,10 +852,27 @@ mod tests {
     }
 
     #[test]
+    fn headless_display_receives_stream_and_refresh_options() {
+        let files = Files::of(Path::new("/d")).unwrap();
+        let args = display_args(
+            &files,
+            DisplayOptions {
+                mode: DisplayMode::Headless(120),
+                video_stream: true,
+            },
+        );
+        assert!(args.iter().any(|arg| arg == "--video-stream"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--refresh-rate", "120"])
+        );
+    }
+
+    #[test]
     fn the_display_server_lives_in_the_state_directory() {
         let files = Files::of(Path::new("/d")).unwrap();
         assert_eq!(
-            strings(&display_args(&files, DisplayMode::Device)),
+            strings(&display_args(&files, DisplayOptions::default())),
             [
                 "--socket",
                 "/d.aimctl/display",
@@ -858,8 +882,24 @@ mod tests {
                 "/d.aimctl/capture.bmp"
             ]
         );
+        assert!(
+            strings(&display_args(
+                &files,
+                DisplayOptions {
+                    video_stream: true,
+                    ..Default::default()
+                }
+            ))
+            .contains(&"--video-stream")
+        );
         assert_eq!(
-            strings(&display_args(&files, DisplayMode::Windows)),
+            strings(&display_args(
+                &files,
+                DisplayOptions {
+                    mode: DisplayMode::Windows,
+                    ..Default::default()
+                }
+            )),
             [
                 "--socket",
                 "/d.aimctl/display",
@@ -877,7 +917,13 @@ mod tests {
     fn resident_starts_the_selected_headless_clock() {
         let files = Files::of(Path::new("/d")).unwrap();
         for hz in [60, 90, 120] {
-            let args = display_args(&files, DisplayMode::Headless(hz));
+            let args = display_args(
+                &files,
+                DisplayOptions {
+                    mode: DisplayMode::Headless(hz),
+                    ..Default::default()
+                },
+            );
             assert_eq!(
                 strings(&args),
                 [
