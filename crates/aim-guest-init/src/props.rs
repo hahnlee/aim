@@ -164,30 +164,16 @@ pub fn mapped_properties(dir: &Path, property_info: Vec<u8>) -> Result<Propertie
     let info_path = dir.join(PROPERTY_INFO);
     fs::write(&info_path, &property_info).map_err(|e| format!("{}: {e}", info_path.display()))?;
     set_mode(&info_path, 0o444);
-    let mut names: Vec<String> = PropertyInfoArea::new(&property_info)?
-        .contexts()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    names.push(PROPERTIES_SERIAL.to_string());
-    let mut created = create_files(dir, &names);
-    let mut bases = HashMap::new();
-    let mut failure = None;
+    let mut names = PropertyInfoArea::new(&property_info)?.contexts();
+    names.push(PROPERTIES_SERIAL);
+    let mut created = create_files(dir, &names)?.into_iter();
+    let mut bases = HashMap::with_capacity(created.len());
+    // with_memory visits contexts in index order, then properties_serial.
     let areas = PropertyAreas::with_memory(property_info, |name| {
-        match created.remove(name).expect("created for every context") {
-            Ok(memory) => {
-                bases.insert(name.to_string(), memory.base() as usize);
-                AreaBacking::Mapped(memory)
-            }
-            Err(error) => {
-                failure.get_or_insert(format!("{}: {error}", dir.join(name).display()));
-                AreaBacking::Heap(HeapMemory::new(PA_SIZE))
-            }
-        }
+        let memory = created.next().expect("created for every context");
+        bases.insert(name.to_owned(), memory.base() as usize);
+        AreaBacking::Mapped(memory)
     })?;
-    if let Some(error) = failure {
-        return Err(error);
-    }
     debug_assert!(bases.contains_key(PROPERTIES_SERIAL));
     let mut service = PropertyService::with_areas(areas);
     service.set_waker(Box::new(SharedAreaWaker::new(bases, UlockShared)));
@@ -363,7 +349,7 @@ pub fn wait_property(dir: &Path, name: &str, value: &str, deadline: Instant) -> 
 /// writable shared mapping of a file costs about a millisecond each while
 /// the host's endpoint security agent looks at it (#337), and those waits
 /// overlap.
-fn create_files(dir: &Path, names: &[String]) -> HashMap<String, io::Result<MmapMemory>> {
+fn create_files(dir: &Path, names: &[&str]) -> Result<Vec<MmapMemory>, String> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
     let chunk = names.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
@@ -374,13 +360,15 @@ fn create_files(dir: &Path, names: &[String]) -> HashMap<String, io::Result<Mmap
                     names
                         .iter()
                         .map(|name| {
-                            let memory = MmapMemory::create_file(&dir.join(name), PA_SIZE);
-                            (name.clone(), memory)
+                            let path = dir.join(name);
+                            MmapMemory::create_file(&path, PA_SIZE)
+                                .map_err(|error| format!("{}: {error}", path.display()))
                         })
                         .collect::<Vec<_>>()
                 })
             })
             .collect();
+        // Join in chunk order regardless of which worker finishes first.
         workers
             .into_iter()
             .flat_map(|worker| worker.join().expect("area file thread"))
@@ -614,6 +602,19 @@ mod tests {
             );
         }
         drop(service);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn area_creation_reports_the_conflicting_path_without_replacing_it() {
+        let dir = std::env::temp_dir().join(format!("aim-area-conflict-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(PROPERTIES_SERIAL);
+        fs::write(&path, b"existing").unwrap();
+        let info = aim_android_init::props::build_trie(&[], "default", "string").unwrap();
+        let error = mapped_properties(&dir, info).err().unwrap();
+        assert!(error.starts_with(&format!("{}:", path.display())));
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
         fs::remove_dir_all(dir).unwrap();
     }
 
