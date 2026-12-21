@@ -2233,6 +2233,12 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
             w.u64(v);
         }
     });
+    fork_save_thread(w);
+}
+
+// Native fork inherits ACTIONS and the corresponding Darwin dispositions.
+// Only the guest thread record is rebuilt in the child.
+pub(super) fn fork_save_thread(w: &mut super::fork_state::Writer) {
     let th = current();
     w.u64(th.sig.mask());
     let alt = *lock(&th.sig.alt);
@@ -2256,6 +2262,10 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
             rt_sigaction([sig, act as *const KSigaction as u64, 0, 8, 0, 0]);
         }
     }
+    fork_restore_thread(r);
+}
+
+pub(super) fn fork_restore_thread(r: &mut super::fork_state::Reader) {
     let mask = r.u64();
     rt_sigprocmask([2, &mask as *const u64 as u64, 0, 8, 0, 0]);
     let alt = AltStack {

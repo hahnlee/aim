@@ -182,7 +182,9 @@ Use `aimctl start --android-logd` for Android logd.
 [launch variation](https://github.com/hahnlee/aim/issues/3109) affect measurements.
 
 Eligible headless and [GPU daemon](../tools/gpu-study/README.md) clients
-use [native fork](fork.md#android-zygote-study). Direct Metal requires spawn.
+use [native fork](fork.md#android-zygote-study). The child inherits signal
+dispositions and restores the calling thread's mask and alternate stack.
+Direct Metal requires spawn.
 A missing peer acknowledgement can also trigger
 [spawn fallback](https://github.com/hahnlee/aim/issues/3175).
 

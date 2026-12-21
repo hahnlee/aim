@@ -1646,6 +1646,40 @@ static void fork_timer(void) {
   puts("ok fork_timer");
 }
 
+static void fork_handler(int sig) { (void)sig; }
+
+static void fork_signal_state(void) {
+  static unsigned char stack[65536];
+  stack_t alt = {.ss_sp = stack, .ss_size = sizeof(stack)};
+  struct sigaction act = {.sa_handler = fork_handler, .sa_flags = SA_ONSTACK};
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  CHECK(sigaltstack(&alt, NULL) == 0, "altstack");
+  CHECK(sigaction(SIGUSR1, &act, NULL) == 0, "handler");
+  CHECK(signal(SIGUSR2, SIG_IGN) != SIG_ERR, "ignore");
+  CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0 && raise(SIGUSR1) == 0, "queue");
+  pid_t pid = fork();
+  CHECK(pid >= 0, "fork");
+  if (!pid) {
+    struct sigaction got;
+    stack_t ss;
+    CHECK(sigpending(&set) == 0 && !sigismember(&set, SIGUSR1), "pending inherited");
+    CHECK(sigprocmask(SIG_BLOCK, NULL, &set) == 0 && sigismember(&set, SIGUSR1) == 1, "mask");
+    CHECK(sigaction(SIGUSR1, NULL, &got) == 0 && got.sa_handler == fork_handler &&
+          (got.sa_flags & SA_ONSTACK), "handler lost");
+    CHECK(sigaltstack(NULL, &ss) == 0 && ss.ss_sp == stack && ss.ss_size == sizeof(stack) &&
+          !ss.ss_flags, "altstack lost");
+    CHECK(signal(SIGUSR2, SIG_DFL) == SIG_IGN, "ignore lost");
+    _exit(0);
+  }
+  int st;
+  CHECK(waitpid(pid, &st, 0) == pid && st == 0, "child");
+  CHECK(signal(SIGUSR2, SIG_DFL) == SIG_IGN, "parent disposition changed");
+  CHECK(sigpending(&set) == 0 && sigismember(&set, SIGUSR1) == 1, "parent pending lost");
+  puts("ok fork_signal_state");
+}
+
 // A blocked periodic signal and its overruns belong to the parent.
 // Reuse the signal in the child to check the replacement timer queue.
 static void fork_posix_timer(void) {
@@ -4463,6 +4497,7 @@ int main(int argc, char** argv) {
       {"clone_watches", clone_watches},
       {"clone_process_options", clone_process_options},
       {"fork_timer", fork_timer},
+      {"fork_signal_state", fork_signal_state},
       {"fork_posix_timer", fork_posix_timer},
       {"fork_socket_poll", fork_socket_poll},
       {"fork_queue_poll", fork_queue_poll},
