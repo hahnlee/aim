@@ -3335,9 +3335,11 @@ struct Walk {
 }
 
 impl Walk {
-    fn root() -> Self {
+    fn root(path_len: usize) -> Self {
+        let mut guest = String::with_capacity(path_len + 1);
+        guest.push('/');
         Self {
-            guest: "/".into(),
+            guest,
             host: None,
             unlocked: None,
         }
@@ -3346,7 +3348,7 @@ impl Walk {
     /// The walk that passed `dir`, a path of host names, naming its
     /// components as the guest does ([`visible`]).
     fn of(dir: &str, locking: bool) -> Result<Self, Errno> {
-        let mut walk = Self::root();
+        let mut walk = Self::root(dir.len());
         for name in dir.split('/').filter(|name| !name.is_empty()) {
             let name = name.as_bytes();
             if locking && let Some((lock, _)) = walk.lock(None)? {
@@ -3469,8 +3471,7 @@ fn resolve_inner(
     let locking = crate::sys::fscrypt::locking()?;
     // A checked walk relative to a directory fd starts where that
     // directory's path, by host names, leaves it: it is walked once.
-    let mut done = Walk::root();
-    done.guest.reserve(path.len());
+    let mut done = Walk::root(path.len());
     let mut host = PathBuf::with_capacity(root().as_os_str().len() + path.len() + 2);
     fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
         path.split(|&b| b == b'/').filter(|part| !part.is_empty())

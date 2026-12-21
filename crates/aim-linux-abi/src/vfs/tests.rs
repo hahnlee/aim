@@ -2,7 +2,7 @@
 fn fuse_lookup_tracks_mount_shadow_and_removal() {
     let (_view, dir) = super::test_view();
     let path = "/route-test/file";
-    let mut walk = Walk::root();
+    let mut walk = Walk::root(path.len());
     walk.guest = path.to_owned();
     let mut host = PathBuf::new();
     let options = crate::sys::fuse_mount::parse(
