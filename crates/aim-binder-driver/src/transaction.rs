@@ -528,21 +528,22 @@ impl State {
                 alloc.user_address(buffer_offset),
             )
         };
-        // A full buffer of plain data needs no translation or zero padding.
-        if data_size == buffer_size
+        let off_start = align8(data_size as u64).unwrap() as usize;
+        // Plain gathered parcels need only the bytes and their alignment
+        // padding. Clear the tail even when reusing a larger prior parcel.
+        if off_start == buffer_size
             && identify.is_none()
             && secctx_space == 0
             && let Some(data) = guest.gathered_bytes(tr.buffer, data_size)
             && data.len() == data_size
         {
-            self.procs[&target_proc]
-                .receive
-                .as_ref()
-                .unwrap()
-                .write(buffer_offset, data);
+            let memory = self.procs[&target_proc].receive.as_ref().unwrap();
+            memory.write(buffer_offset, data);
+            if data_size != off_start {
+                memory.write(buffer_offset + data_size, &[0; 8][..off_start - data_size]);
+            }
             return Ok(None);
         }
-        let off_start = align8(data_size as u64).unwrap() as usize;
         let sg_start = align8((off_start + offsets_size) as u64).unwrap() as usize;
         let sg_end = sg_start + extra_buffers_size as usize;
         let mut image = vec![0u8; buffer_size];

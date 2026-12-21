@@ -232,9 +232,18 @@ fn thread_exit_ignores_its_argument() {
     let client = Client::connect(&name).unwrap();
     let file = open(&client, 1000, "u:r:keystore:s0");
     write_read(&file, 300, &[], false).unwrap();
-    // libbinder's IPCThreadState::threadDestructor.
+    // A different guest thread can exit without retiring the shared port.
+    std::thread::spawn(move || {
+        file.ioctl(301, BINDER_THREAD_EXIT, 0, &mut NullFaults)
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+    write_read(&file, 300, &[], false).unwrap();
     file.ioctl(300, BINDER_THREAD_EXIT, 0, &mut NullFaults)
         .unwrap();
+    // Reuse the same tid after exit, through the same open description.
+    write_read(&file, 300, &[], false).unwrap();
 }
 
 /// A BINDER_WRITE_READ restarted after a signal carries its write buffer
@@ -276,7 +285,7 @@ fn plain_transactions_preserve_bytes_and_zero_reused_padding() {
     write_read(&mgr, 10, &enter, false).unwrap();
 
     let mut previous = None;
-    for len in [16384, 16381, 8, 1, 0] {
+    for len in [16384, 16380, 16381, 8, 7, 6, 5, 4, 3, 2, 1, 0] {
         let data = vec![0xa5; len];
         let call = TransactionData {
             flags: TF_ONE_WAY,
@@ -287,6 +296,11 @@ fn plain_transactions_preserve_bytes_and_zero_reused_padding() {
         let mut write = Vec::new();
         cmd(&mut write, BC_TRANSACTION, &call.encode());
         write_read(&caller, 11, &write, true).unwrap();
+        if previous.is_none() {
+            assert!(!readable(mgr.fd));
+            mgr.poll(10).unwrap();
+        }
+        wait_readable(mgr.fd);
         let read = write_read(&mgr, 10, &[], true).unwrap();
         let tr = returns(&read)
             .into_iter()

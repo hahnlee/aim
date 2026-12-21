@@ -1,19 +1,19 @@
 //! The daemon side: one [`Driver`] for every guest process of a profile.
 //!
 //! - The **service port** (a bootstrap name) takes `OPEN`. Each open file
-//!   gets a **file port** (`THREAD`, `MMAP`, `POLL`) and a readiness socket
+//!   gets a **file port** (`MMAP`, `POLL`) and a readiness socket
 //!   whose other end is the guest's binder fd.
 //! - The service port also answers `FILES`: the files whose pages this
 //!   process shares as memory objects ([`Server::share_file`]).
-//! - Each guest thread that issues binder ioctls gets a **thread port**. A
-//!   small pool of daemon threads receives on the set of all thread ports
+//! - All threads of an open file share its Mach port. A
+//!   small pool of daemon threads receives on the set of all file ports
 //!   and runs the ioctls; none blocks in the driver ([`Worker`]).
 //! - **Release** is the last close of the guest's binder fd, which includes
 //!   process death: the daemon's end of the readiness socket reads EOF.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use aim_binder_driver::{
     Credentials, Device, Driver, Errno, File, GuestProcess, ProcHandle, ReceiveMemory, Tid, errno,
@@ -441,7 +441,7 @@ impl Drop for SharedReceive {
 struct Readiness {
     socket: i32,
     ready: bool,
-    poll_tid: Option<Tid>,
+    poll_tid: Tid,
 }
 
 impl Readiness {
@@ -469,54 +469,140 @@ impl Readiness {
 struct OpenFile {
     handle: ProcHandle,
     socket_identity: (u64, u64),
-    readiness: Mutex<Readiness>,
-    /// Thread ports served for this file, destroyed at release.
-    threads: Mutex<Vec<Port>>,
+    socket: i32,
+    readiness: OnceLock<Mutex<Readiness>>,
 }
 
 impl OpenFile {
-    /// Re-evaluate readiness for the polling thread, with the readiness
-    /// lock held across the driver's poll so a concurrent wake is not lost.
+    // Install the notifier before sampling the queue. Work arriving during
+    // registration is visible to the initial poll even before publication.
+    fn poll(self: &Arc<Self>, driver: &Driver, tid: Tid) -> u32 {
+        let readiness = self.readiness.get_or_init(|| {
+            let weak = Arc::downgrade(self);
+            driver.set_notifier(
+                self.handle,
+                Arc::new(move |_| {
+                    if let Some(file) = weak.upgrade()
+                        && let Some(r) = file.readiness.get()
+                    {
+                        r.lock().unwrap().raise();
+                    }
+                }),
+            );
+            Mutex::new(Readiness {
+                socket: self.socket,
+                ready: false,
+                poll_tid: tid,
+            })
+        });
+        let mut r = readiness.lock().unwrap();
+        r.poll_tid = tid;
+        r.set(driver.poll(self.handle, tid).unwrap_or(true))
+    }
+
     fn refresh(&self, driver: &Driver) -> u32 {
-        let mut r = self.readiness.lock().unwrap();
-        match r.poll_tid {
-            Some(tid) => {
-                let ready = driver.poll(self.handle, tid).unwrap_or(true);
-                r.set(ready)
-            }
-            None => 0,
-        }
+        let Some(readiness) = self.readiness.get() else {
+            return 0;
+        };
+        let mut r = readiness.lock().unwrap();
+        let ready = driver.poll(self.handle, r.poll_tid).unwrap_or(true);
+        r.set(ready)
     }
 }
 
 /// Ports to send back, and payload after the status word.
 pub(crate) type ControlReply = (Vec<(Port, u32)>, Vec<u8>);
 
+fn control_message(result: Result<ControlReply, Errno>) -> Msg {
+    let mut w = Writer::default();
+    let (ports, extra) = match result {
+        Ok(r) => {
+            w.i32(0);
+            r
+        }
+        Err(e) => {
+            w.i32(e);
+            (Vec::new(), Vec::new())
+        }
+    };
+    w.0.extend_from_slice(&extra);
+    Msg {
+        id: wire::REPLY,
+        ports,
+        data: w.0,
+    }
+}
+
 pub struct Server {
     socket_service: crate::socket_scm::Service,
     driver: Arc<Driver>,
     service: Port,
     set: Port,
-    files: Mutex<HashMap<Port, Arc<OpenFile>>>,
     kq: i32,
     shared: Mutex<Vec<SharedFile>>,
     pool: Arc<Pool>,
 }
 
-/// The thread ports, served by the workers.
+/// The file ports, served by the workers.
 struct Pool {
     driver: Arc<Driver>,
-    /// The port set of every thread port.
+    /// The port set of every file port.
     set: Port,
-    threads: RwLock<HashMap<Port, (Arc<OpenFile>, Tid)>>,
+    files: RwLock<HashMap<Port, Arc<OpenFile>>>,
 }
 
 impl Pool {
-    /// Stop serving a thread port, unless release already destroyed it.
-    fn forget(&self, port: Port) {
-        if let Some((file, _)) = self.threads.write().unwrap().remove(&port) {
-            file.threads.lock().unwrap().retain(|p| *p != port);
-            mach::destroy_receive(port);
+    fn file_request(
+        &self,
+        file: &Arc<OpenFile>,
+        id: i32,
+        data: &[u8],
+    ) -> Result<ControlReply, Errno> {
+        let mut r = Reader::new(data);
+        match id {
+            wire::FLUSH => {
+                if !data.is_empty() {
+                    return Err(wire::EPROTO);
+                }
+                self.driver.flush(file.handle)?;
+                Ok((Vec::new(), Vec::new()))
+            }
+            wire::MMAP => {
+                let (vm_start, len) = (r.u64()?, r.u64()?);
+                let len = len.min(aim_binder_driver::MAX_MAPPING as u64);
+                let (entry, addr) = mach::new_shared_memory(len).map_err(|_| errno::ENOMEM)?;
+                // Fault in the first receive page before the driver publishes
+                // the buffer. First delivery holds the global Binder lock.
+                if len != 0 {
+                    // SAFETY: this fresh, writable mapping is still private.
+                    unsafe { (addr as *mut u8).write_volatile(0) };
+                }
+                let memory = Arc::new(SharedReceive {
+                    addr,
+                    len: len as usize,
+                });
+                match self
+                    .driver
+                    .mmap(file.handle, vm_start, len as usize, false, memory)
+                {
+                    Ok(()) => Ok((vec![(entry, mach::MOVE_SEND)], Vec::new())),
+                    Err(e) => {
+                        mach::release_send(entry);
+                        Err(e)
+                    }
+                }
+            }
+            wire::INTERRUPT => {
+                self.driver.interrupt(file.handle, r.i32()?);
+                Ok((Vec::new(), Vec::new()))
+            }
+            wire::POLL => {
+                let tid = r.i32()?;
+                let mut w = Writer::default();
+                w.u32(file.poll(&self.driver, tid));
+                Ok((Vec::new(), w.0))
+            }
+            _ => Err(errno::EINVAL),
         }
     }
 }
@@ -532,7 +618,7 @@ impl Server {
         let pool = Arc::new(Pool {
             driver: driver.clone(),
             set: mach::new_port_set().map_err(|kr| format!("port set: {kr:#x}"))?,
-            threads: RwLock::new(HashMap::new()),
+            files: RwLock::new(HashMap::new()),
         });
         // SAFETY: plain kqueue.
         let kq = unsafe { libc::kqueue() };
@@ -545,7 +631,6 @@ impl Server {
             driver,
             service,
             set,
-            files: Mutex::new(HashMap::new()),
             kq,
             shared: Mutex::new(Vec::new()),
             pool: pool.clone(),
@@ -659,35 +744,13 @@ impl Server {
                 descriptions.handle(&req)
             } else if req.local == self.service && req.id == wire::FILES {
                 self.shared_files(&req)
-            } else if req.local == self.service {
-                self.open(&req)
             } else {
-                let file = self.files.lock().unwrap().get(&req.local).cloned();
-                match file {
-                    Some(f) => self.file_request(&f, &req),
-                    None => Err(errno::EBADF),
-                }
+                self.open(&req)
             };
             for p in &req.ports {
                 mach::release_send(*p);
             }
-            let mut w = Writer::default();
-            let (ports, extra) = match result {
-                Ok(r) => {
-                    w.i32(0);
-                    r
-                }
-                Err(e) => {
-                    w.i32(e);
-                    (Vec::new(), Vec::new())
-                }
-            };
-            w.0.extend_from_slice(&extra);
-            let msg = Msg {
-                id: wire::REPLY,
-                ports,
-                data: w.0,
-            };
+            let msg = control_message(result);
             if req.local == self.service && req.id == wire::DRAIN_SOCKET_SCM {
                 // No file rights or registry guards survive this reply.
                 drain = Some((req.reply, msg));
@@ -737,7 +800,7 @@ impl Server {
             return Err(errno::EBADF);
         }
         // The registry pins each daemon endpoint against final close.
-        for (&port, file) in self.files.lock().unwrap().iter() {
+        for (&port, file) in self.pool.files.read().unwrap().iter() {
             if file.socket_identity == (peer, local) {
                 return Ok((vec![(port, mach::MAKE_SEND)], Vec::new()));
             }
@@ -776,6 +839,12 @@ impl Server {
             unsafe { libc::close(socket) };
             return Err(errno::ENOMEM);
         };
+        if mach::move_member(port, self.pool.set).is_err() {
+            mach::destroy_receive(port);
+            // SAFETY: this request still owns the socket.
+            unsafe { libc::close(socket) };
+            return Err(errno::ENOMEM);
+        }
         let creds = Credentials {
             pid: req.pid,
             euid,
@@ -786,24 +855,10 @@ impl Server {
         let file = Arc::new(OpenFile {
             handle,
             socket_identity,
-            readiness: Mutex::new(Readiness {
-                socket,
-                ready: false,
-                poll_tid: None,
-            }),
-            threads: Mutex::new(Vec::new()),
+            socket,
+            readiness: OnceLock::new(),
         });
-        let weak = Arc::downgrade(&file);
-        self.driver.set_notifier(
-            handle,
-            Arc::new(move |_| {
-                if let Some(f) = weak.upgrade() {
-                    f.readiness.lock().unwrap().raise();
-                }
-            }),
-        );
-        self.files.lock().unwrap().insert(port, file);
-        let _ = mach::move_member(port, self.set);
+        self.pool.files.write().unwrap().insert(port, file);
         let ev = libc::kevent {
             ident: socket as usize,
             filter: libc::EVFILT_READ,
@@ -815,68 +870,6 @@ impl Server {
         // SAFETY: registering our socket with our kqueue.
         unsafe { libc::kevent(self.kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
         Ok((vec![(port, mach::MAKE_SEND)], Vec::new()))
-    }
-
-    fn file_request(&self, file: &Arc<OpenFile>, req: &Received) -> Result<ControlReply, Errno> {
-        let mut r = Reader::new(&req.data);
-        match req.id {
-            wire::FLUSH => {
-                if !req.data.is_empty() || !req.ports.is_empty() {
-                    return Err(wire::EPROTO);
-                }
-                self.driver.flush(file.handle)?;
-                Ok((Vec::new(), Vec::new()))
-            }
-            wire::THREAD => {
-                let tid = r.i32()?;
-                let port = mach::new_port(false).map_err(|_| errno::ENOMEM)?;
-                file.threads.lock().unwrap().push(port);
-                let thread = (file.clone(), tid);
-                self.pool.threads.write().unwrap().insert(port, thread);
-                if mach::move_member(port, self.pool.set).is_err() {
-                    self.pool.forget(port);
-                    return Err(errno::ENOMEM);
-                }
-                Ok((vec![(port, mach::MAKE_SEND)], Vec::new()))
-            }
-            wire::MMAP => {
-                let (vm_start, len) = (r.u64()?, r.u64()?);
-                let len = len.min(aim_binder_driver::MAX_MAPPING as u64);
-                let (entry, addr) = mach::new_shared_memory(len).map_err(|_| errno::ENOMEM)?;
-                // Fault in the first receive page before the driver publishes
-                // the buffer. First delivery holds the global Binder lock.
-                if len != 0 {
-                    // SAFETY: this fresh, writable mapping is still private.
-                    unsafe { (addr as *mut u8).write_volatile(0) };
-                }
-                let memory = Arc::new(SharedReceive {
-                    addr,
-                    len: len as usize,
-                });
-                match self
-                    .driver
-                    .mmap(file.handle, vm_start, len as usize, false, memory)
-                {
-                    Ok(()) => Ok((vec![(entry, mach::MOVE_SEND)], Vec::new())),
-                    Err(e) => {
-                        mach::release_send(entry);
-                        Err(e)
-                    }
-                }
-            }
-            wire::INTERRUPT => {
-                self.driver.interrupt(file.handle, r.i32()?);
-                Ok((Vec::new(), Vec::new()))
-            }
-            wire::POLL => {
-                let tid = r.i32()?;
-                file.readiness.lock().unwrap().poll_tid = Some(tid);
-                let mut w = Writer::default();
-                w.u32(file.refresh(&self.driver));
-                Ok((Vec::new(), w.0))
-            }
-            _ => Err(errno::EINVAL),
-        }
     }
 
     /// Release files whose guest side is closed.
@@ -898,15 +891,11 @@ impl Server {
                 continue;
             }
             let port = ev.udata as usize as Port;
-            let Some(file) = self.files.lock().unwrap().remove(&port) else {
+            let Some(file) = self.pool.files.write().unwrap().remove(&port) else {
                 continue;
             };
             self.driver.release(file.handle);
             mach::destroy_receive(port);
-            let threads = std::mem::take(&mut *file.threads.lock().unwrap());
-            for t in threads {
-                self.pool.forget(t);
-            }
             // SAFETY: closing our end; kqueue drops the registration.
             unsafe { libc::close(fd) };
         }
@@ -996,34 +985,49 @@ impl Worker {
                 None => mach::receive_thread(&mut buf, self.0.set, None),
             };
             let Ok(req) = next else { continue };
-            let port = req.local;
             let own = match self.call(&req) {
                 Ok(call) => call.run(),
                 Err(a) => Some(a),
             };
             OUTBOX.with(|o| std::mem::swap(&mut resumed, o.borrow_mut().as_mut().unwrap()));
-            if own.as_ref().is_some_and(|a| a.exit) {
-                resumed.drain(..).chain(own).for_each(Answer::send);
-                self.0.forget(port);
-                continue;
-            }
             answer = own.or_else(|| resumed.pop());
             resumed.drain(..).for_each(Answer::send);
         }
     }
 
     fn call<'a>(&self, req: &'a mach::ThreadMessage<'_>) -> Result<Call<'a>, Answer> {
-        let thread = self.0.threads.read().unwrap().get(&req.local).cloned();
+        let file = self.0.files.read().unwrap().get(&req.local).cloned();
+        if !matches!(req.id, wire::IOCTL | wire::REJECT_DELIVERY) {
+            let result = if req.ports.is_empty() {
+                file.as_ref()
+                    .ok_or(errno::EBADF)
+                    .and_then(|f| self.0.file_request(f, req.id, &req.data))
+            } else {
+                for port in &req.ports {
+                    mach::release_send(*port);
+                }
+                Err(wire::EPROTO)
+            };
+            return Err(Answer {
+                to: req.reply,
+                msg: control_message(result),
+                files: Vec::new(),
+            });
+        }
+        let (data, tid) = match req.data.split_last_chunk::<4>() {
+            Some((data, tail)) => (data, i32::from_le_bytes(*tail)),
+            None => (&[][..], 0),
+        };
         if req.id == wire::REJECT_DELIVERY {
             let result = (|| {
-                if !req.ports.is_empty() || req.data.len() != 16 {
+                if !req.ports.is_empty() || data.len() != 16 {
                     return Err(wire::EPROTO);
                 }
-                let (file, tid) = thread.as_ref().ok_or(errno::EBADF)?;
-                let mut reader = Reader::new(&req.data);
+                let file = file.as_ref().ok_or(errno::EBADF)?;
+                let mut reader = Reader::new(data);
                 self.0
                     .driver
-                    .reject_delivery(file.handle, *tid, reader.u64()?, reader.u64()?)
+                    .reject_delivery(file.handle, tid, reader.u64()?, reader.u64()?)
             })();
             for port in &req.ports {
                 mach::release_send(*port);
@@ -1035,20 +1039,19 @@ impl Worker {
                     ..Default::default()
                 },
                 Vec::new(),
-                false,
             ));
         }
 
-        // A thread port of a file being released is gone.
-        let status = if thread.is_some() {
+        // Release removes the file before destroying its port.
+        let status = if file.is_some() {
             wire::EPROTO
         } else {
             errno::EBADF
         };
-        let io = Ioctl::decode_segments(&req.data)
+        let io = Ioctl::decode_segments(data)
             .ok()
             .filter(|io| valid_exported_files(io, &req.ports));
-        let (Some(io), Some((file, tid))) = (io, thread) else {
+        let (Some(io), Some(file)) = (io, file) else {
             for p in &req.ports {
                 mach::release_send(*p);
             }
@@ -1056,7 +1059,7 @@ impl Worker {
                 status,
                 ..Default::default()
             };
-            return Err(Answer::new(req.reply, reply, Vec::new(), false));
+            return Err(Answer::new(req.reply, reply, Vec::new()));
         };
         let mut ports = req.ports.iter().copied();
         let files = io
@@ -1175,8 +1178,7 @@ impl Call<'_> {
         reply.status = result.err().unwrap_or(0);
         reply.arg = self.arg;
         reply.drain = self.file.refresh(&self.driver);
-        let exit = reply.status == 0 && self.cmd == aim_binder_driver::uapi::BINDER_THREAD_EXIT;
-        Answer::new(self.to, reply, self.guest.installed, exit)
+        Answer::new(self.to, reply, self.guest.installed)
     }
 }
 
@@ -1185,12 +1187,10 @@ struct Answer {
     to: Port,
     msg: Msg,
     files: Vec<File>,
-    /// The thread left the driver (`BINDER_THREAD_EXIT`).
-    exit: bool,
 }
 
 impl Answer {
-    fn new(to: Port, reply: IoctlReply, files: Vec<File>, exit: bool) -> Self {
+    fn new(to: Port, reply: IoctlReply, files: Vec<File>) -> Self {
         let ports = files
             .iter()
             .flat_map(|f| {
@@ -1208,12 +1208,7 @@ impl Answer {
             ports,
             data: reply.encode(),
         };
-        Self {
-            to,
-            msg,
-            files,
-            exit,
-        }
+        Self { to, msg, files }
     }
 
     /// Send it, or leave it to the worker this runs on.
@@ -2143,14 +2138,13 @@ mod close_flush_tests {
         let pool = Arc::new(Pool {
             driver: driver.clone(),
             set: mach::new_port_set().unwrap(),
-            threads: RwLock::new(HashMap::new()),
+            files: RwLock::new(HashMap::new()),
         });
         let server = Arc::new(Server {
             socket_service: crate::socket_scm::Service::start().unwrap(),
             driver: driver.clone(),
             service,
             set,
-            files: Mutex::new(HashMap::new()),
             kq: unsafe { libc::kqueue() },
             shared: Mutex::new(Vec::new()),
             pool,
@@ -2159,19 +2153,22 @@ mod close_flush_tests {
         let worker_server = server.clone();
         let worker = std::thread::spawn(move || {
             let mut buffer = Buffer::default();
-            for _ in 0..2 {
-                let request = mach::receive(&mut buffer, worker_server.set).unwrap();
+            for set in [worker_server.set, worker_server.pool.set] {
+                let request = mach::receive(&mut buffer, set).unwrap();
                 let result = if request.id == wire::OPEN {
                     worker_server.open(&request)
                 } else {
                     let file = worker_server
+                        .pool
                         .files
-                        .lock()
+                        .read()
                         .unwrap()
                         .get(&request.local)
                         .unwrap()
                         .clone();
-                    worker_server.file_request(&file, &request)
+                    worker_server
+                        .pool
+                        .file_request(&file, request.id, &request.data)
                 };
                 for port in request.ports {
                     mach::release_send(port);
@@ -2210,8 +2207,9 @@ mod close_flush_tests {
             )
             .unwrap();
         let open = server
+            .pool
             .files
-            .lock()
+            .read()
             .unwrap()
             .get(&file.port)
             .unwrap()
@@ -2252,7 +2250,7 @@ mod close_flush_tests {
         assert!(raw >= 0);
         let pin = unsafe { OwnedFd::from_raw_fd(raw) };
         assert_eq!(unsafe { libc::close(file.fd) }, 0);
-        let peer = open.readiness.lock().unwrap().socket;
+        let peer = open.socket;
         let mut byte = 0u8;
         assert_eq!(
             unsafe {
@@ -2302,7 +2300,7 @@ mod close_flush_tests {
         );
         worker.join().unwrap();
         driver.release(open.handle);
-        server.files.lock().unwrap().remove(&file.port);
+        server.pool.files.write().unwrap().remove(&file.port);
         unsafe {
             libc::close(peer);
             libc::close(server.kq);

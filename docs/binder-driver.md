@@ -142,14 +142,16 @@ runs it alone. The `client` module is what the syscall layer calls
 - **Open.** `openat("/dev/binder")` creates a Unix socket pair. The guest's
   fd is one end, and the other end goes to the daemon as a fileport. The
   daemon answers with a **file port** that stands for the open file.
-- **Threads.** The first ioctl of a guest thread asks the file port for a
-  **thread port**, which names the guest thread. A pool of daemon threads,
-  one per CPU, receives on the port set of every thread port (#553).
-- **Ioctls.** Each guest binder ioctl is one `mach_msg(SEND|RCV)` from the
-  calling thread to its thread port, answered through a send-once right.
-  The worker identifies the thread by its port. These requests and their
-  send-once replies omit the Mach audit trailer. Control messages still
-  request it, including opens that use the sender PID. Both peers borrow
+- **Threads.** All callers sharing an open description use its file port.
+  One worker per CPU receives from the set of file ports. Each ioctl and
+  delivery rejection carries the caller's tid as a trailing little-endian
+  i32. The driver still checks a rejected buffer against the file, tid
+  and transaction ID. Thread exit releases just that thread's driver state.
+  The client and daemon must use the same wire format (version 6).
+- **Ioctls.** Each guest binder ioctl is one `mach_msg(SEND|RCV)` on the
+  file port, answered through the caller's send-once right. The service
+  port still requests the Mach audit trailer for the sender PID at open.
+  File requests and ioctl replies omit that trailer. Both peers borrow
   inline payloads from their receive buffer during decoding. Out-of-line
   bytes are copied before unmapping. The worker borrows the write stream
   and parcel segments from either payload while running the ioctl.
@@ -213,7 +215,52 @@ runs it alone. The `client` module is what the syscall layer calls
   the polling thread would find work. Every ioctl answer says whether the
   shim must drain that byte, which keeps it level-triggered like
   `binder_poll`. The polling thread is registered from `epoll_ctl` and
-  `ppoll`, the paths from which Linux calls `binder_poll`.
+  `ppoll`, the paths from which Linux calls `binder_poll`. The first poll
+  installs the notifier before checking queued work. Files used only for
+  blocking ioctls skip the readiness lock and socket notifications.
+
+Across 12 alternating release pairs of 20,000 small calls against
+53487a4b8, median worker CPU fell from 7.542 to 7.456 µs per call and
+round-trip p50 from 10.855 to 10.750 µs (9/12 pairs each). Both builds
+used six messages, seven Mach syscalls and 6.115 median context switches
+per call. In eight pairs per DATA state, median guest-init time moved
+from 1,789 to 1,769 ms on empty DATA and 1,424 to 1,423 ms on restart.
+Only four pairs per state improved. SystemServer CPU at completion rose
+in six empty DATA pairs and four restarts.
+
+In two instrumented boots through the first second after completion,
+1,188 of 1,225 separate thread registrations were for BINDER_WRITE_READ
+with read capacity. The shared file port eliminates those registrations.
+In 12 alternating release pairs of 5,000 BINDER_VERSION and
+BINDER_THREAD_EXIT cycles on one open file with successive tids, median
+cycle time fell from 8.783 to 4.720 µs and process CPU from 8.989 to
+4.723 µs. Both improved in 11 pairs. Messages per cycle fell from six
+to four. The baseline returned an opening thread port with OPEN but
+requested a separate port for other threads. In 12 pairs of 20,000
+steady-state calls, median p50 was 9.79 vs 9.77 µs and p99 was 17.15
+vs 17.23 µs.
+
+With the same baseline, median paired guest-init changes were −0.15 ms
+on empty DATA (16/32 faster) and −4.08 ms on restart (9/16 faster).
+The first 16 empty DATA pairs gave +25 ms and a separate 16 pairs
+using two copied runtimes gave −13 ms. Across all 32 pairs the time
+waiting for odsign.key.done tracked KeyMint CPU (r = 0.986).
+At completion, guest-init CPU fell in 31/48 pairs. Tree CPU including
+exited children changed by +28 ms on empty DATA and −32 ms on restart.
+One second later, paired medians for tree CPU and summed footprint
+rose by 64 ms and 12 MiB on empty DATA and by 40 ms and 18 MiB on
+restart. The short samples include concurrent app starts and do not
+establish sustained savings.
+
+Two additional series alternated builds on clones of one stopped DATA
+volume. At 10 s, paired median tree CPU and footprint changes were
+−0.84 s and −3.9 MiB in eight pairs, then +0.82 s and +18.3 MiB in
+four more pairs with the opposite starting order. In that second
+series the 30 s changes were +0.66 s and +25.9 MiB (higher in 3/4
+pairs each). SystemServer footprint fell in all four (−2.4 MiB).
+Tree CPU from 10 to 30 s fell in three pairs. Keyboard and Play Store
+CPU varied substantially across runs. The samples do not establish
+the cause of the tree-wide differences.
 
 A small synchronous call has four Mach hops on its critical path.
 The caller sends to a daemon worker, which resumes the server's parked
@@ -295,9 +342,10 @@ Linux's `binder_alloc_copy_user_to_buffer` does. The layout is:
 
 The sender's shim gathers data, offsets and `BINDER_TYPE_PTR` payloads into
 its message. The driver copies a plain parcel from that snapshot straight
-into the mapping if its data fills the allocation exactly and it needs no
-security context or shadow copy. Padding, object translation and extra
-buffers still use a zeroed temporary image. Command streams up to 128
+into the mapping when the aligned data fills the allocation and it needs
+no security context or shadow copy. The driver writes up to seven zero
+bytes after the data before publishing the transaction. Object translation
+and extra buffers still use a zeroed temporary image. Command streams up to 128
 bytes use stack storage, enough for `BC_FREE_BUFFER` and a transaction.
 
 Across 12 alternating release pairs of 20,000 calls against d7537dc14,
@@ -307,6 +355,18 @@ median worker CPU for a 16 KiB request and eight-byte reply fell from
 In separate instrumented pairs, mean request time in `copy_transaction`
 under the lock fell in all 12 pairs at both sizes. The medians of those
 means were 663 vs 187 ns for 16 KiB and 80 vs 29 ns for 64 bytes.
+
+In one instrumented empty DATA boot and restart, 17,950 of 54,027
+transactions had plain data with four bytes of padding. Their payloads
+totaled 13,217,416 bytes. In separate release runs against d20e92289
+with 20,000 calls per sample and eight-byte replies, median worker CPU
+for 16,380-byte requests fell from 9.086 to 8.572 µs (8/8 pairs).
+Round-trip p50 fell from 12.42 to 12.02 µs and p99 rose from 20.19 to
+20.27 µs. For 60-byte requests, worker CPU rose from 7.105 to 7.168 µs
+and p50 from 10.00 to 10.02 µs (12 pairs). Guest-init was faster in
+7/12 empty DATA pairs and 1/4 restarts. SystemServer CPU at completion
+rose in 8/12 empty DATA pairs while its footprint fell in 11/12.
+These runs do not establish a boot speedup.
 
 ## Object translation
 
@@ -362,7 +422,7 @@ means were 663 vs 187 ns for 16 KiB and 80 vs 29 ns for 64 bytes.
 - **Process release** (last close or death): the daemon's end of the
   readiness socket reads EOF once every guest fd for the file is closed,
   including at process exit and in forked children. The daemon then
-  releases the process, and its file and thread ports die with it:
+  releases the process, and its file port dies with it:
   - the process's nodes die;
   - each holder with a death registration gets `BR_DEAD_BINDER`;
   - callers waiting on the process's threads get `BR_DEAD_REPLY`;

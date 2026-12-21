@@ -1169,6 +1169,7 @@ fn native_fork_default() {
         ("clone_process_options", 1),
         ("clone_new_mount_namespace", 1),
         ("fork_timer", 2),
+        ("fork_signal_state", 1),
         ("fork_posix_timer", 4),
         ("fork_socket_poll", 2),
         ("fork_queue_poll", 2),

@@ -194,7 +194,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
     let mut w = state::Writer::default();
     procfs::fork_save(&mut w);
     w.i32(cred::thread_nice(thread::gettid() as i32));
-    signal::fork_save(&mut w);
+    signal::fork_save_thread(&mut w);
     thread::fork_save(&mut w);
     crate::sys::cgroup::fork_save(&mut w);
     crate::sys::epoll::save_edges(&mut w)?;
@@ -405,7 +405,7 @@ fn restore(
     crate::sys::procrec::restore_native_record(&mut reader)?;
     cred::reopen_fork_entry(reader.i32())?;
     thread::rebind_fork_child(ctx);
-    signal::fork_restore(&mut reader);
+    signal::fork_restore_thread(&mut reader);
     thread::fork_restore(&mut reader);
     crate::sys::cgroup::fork_restore(&mut reader);
     let cleared = crate::sys::epoll::load_edges(&mut reader);

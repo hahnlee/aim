@@ -7,6 +7,7 @@
 //! Guest fds are host fds.
 
 use std::cell::RefCell;
+#[cfg(test)]
 use std::collections::HashMap;
 
 use aim_binder_driver::uapi::*;
@@ -93,8 +94,6 @@ struct ThreadState {
     buf: Buffer,
     request: Vec<u8>,
     reply: Port,
-    /// Thread port by file port.
-    threads: HashMap<Port, Port>,
     reserved: Placeholders,
 }
 
@@ -105,9 +104,6 @@ struct ThreadState {
 impl Drop for ThreadState {
     fn drop(&mut self) {
         self.reserved.close();
-        for (_, port) in self.threads.drain() {
-            mach::release_send(port);
-        }
         if self.reply != 0 {
             mach::destroy_receive(self.reply);
         }
@@ -145,7 +141,6 @@ pub fn release_placeholders() {
 pub fn after_native_fork() {
     THREAD.with(|slot| {
         if let Some(mut old) = slot.borrow_mut().take() {
-            old.threads.clear();
             old.reply = 0;
         }
     });
@@ -226,7 +221,6 @@ fn with_thread<R>(f: impl FnOnce(&mut ThreadState) -> R) -> Result<R, Errno> {
                 buf: Buffer::default(),
                 request: Vec::new(),
                 reply,
-                threads: HashMap::new(),
                 reserved: Placeholders::default(),
             });
         }
@@ -236,15 +230,12 @@ fn with_thread<R>(f: impl FnOnce(&mut ThreadState) -> R) -> Result<R, Errno> {
 
 /// The calling thread after its process replaced its program in place
 /// (execve): its placeholder fds went with the old image (close-on-exec),
-/// and its thread ports serve files the process may no longer have.
+/// so discard their bookkeeping.
 pub fn forget_thread() {
     THREAD.with(|t| {
         if let Some(t) = t.borrow_mut().as_mut() {
             // Close-on-exec closed them with the old image.
             t.reserved = Placeholders::default();
-            for (_, port) in t.threads.drain() {
-                mach::release_send(port);
-            }
         }
     });
 }
@@ -747,18 +738,6 @@ impl BinderFile {
         Ok(r)
     }
 
-    fn thread_port(&self, t: &mut ThreadState, tid: i32) -> Result<Port, Errno> {
-        if let Some(p) = t.threads.get(&self.port) {
-            return Ok(*p);
-        }
-        let mut w = Writer::default();
-        w.i32(tid);
-        let r = self.control(t, wire::THREAD, w.0)?;
-        let p = *r.ports.first().ok_or(wire::EPROTO)?;
-        t.threads.insert(self.port, p);
-        Ok(p)
-    }
-
     /// Flush this actual open description after a public Linux fd close.
     /// The caller retains a private close pin until this acknowledgement.
     pub fn flush(&self) -> Result<(), Errno> {
@@ -941,21 +920,22 @@ impl BinderFile {
                     t.reserved.refill(reserve);
                     io.grow = t.reserved.fds.len() >= reserve;
                 }
-                let port = self.thread_port(t, tid)?;
                 let reserved = if reads {
                     t.reserved.fds.as_slice()
                 } else {
                     &[]
                 };
+                let mut data = io.encode_into(
+                    std::mem::take(&mut t.request),
+                    reserved.iter().map(|&fd| fd as u32),
+                );
+                data.extend_from_slice(&tid.to_le_bytes());
                 let msg = Msg {
                     id: wire::IOCTL,
                     ports,
-                    data: io.encode_into(
-                        std::mem::take(&mut t.request),
-                        reserved.iter().map(|&fd| fd as u32),
-                    ),
+                    data,
                 };
-                let r = match mach::call_thread(&mut t.buf, port, t.reply, &msg) {
+                let r = match mach::call_thread(&mut t.buf, self.port, t.reply, &msg) {
                     Ok(r) if r.id == wire::REPLY => r,
                     _ => return Err(EIO),
                 };
@@ -983,7 +963,7 @@ impl BinderFile {
                     for port in r.ports {
                         mach::release_send(port);
                     }
-                    reject_deliveries(t, port, &reply)?;
+                    reject_deliveries(t, self.port, tid, &reply)?;
                     return Err(wire::EPROTO);
                 }
                 let mut ports = r.ports.into_iter();
@@ -1004,7 +984,7 @@ impl BinderFile {
                             }
                             t.reserved.take(*fd as i32);
                         }
-                        reject_deliveries(t, port, &reply)?;
+                        reject_deliveries(t, self.port, tid, &reply)?;
                         return Err(error);
                     }
                     writers.push(
@@ -1018,12 +998,6 @@ impl BinderFile {
                         },
                     );
                     t.reserved.take(*fd as i32);
-                }
-                if cmd == BINDER_THREAD_EXIT
-                    && reply.status == 0
-                    && let Some(p) = t.threads.remove(&self.port)
-                {
-                    mach::release_send(p);
                 }
                 Ok((reply, writers))
             },
@@ -1042,8 +1016,7 @@ impl BinderFile {
                     }
                 }
                 with_thread(|t| -> Result<(), Errno> {
-                    let port = self.thread_port(t, tid)?;
-                    reject_deliveries(t, port, &reply)
+                    reject_deliveries(t, self.port, tid, &reply)
                 })??;
                 self.drain(reply.drain);
                 return Err(error);
@@ -1080,11 +1053,12 @@ impl BinderFile {
 fn reject_deliveries(
     thread: &mut ThreadState,
     port: Port,
+    tid: i32,
     reply: &IoctlReply,
 ) -> Result<(), Errno> {
     for (buffer, id) in reply.deliveries.iter().rev() {
         let mut data = Writer::default();
-        data.u64(*buffer).u64(*id);
+        data.u64(*buffer).u64(*id).i32(tid);
         let result = call(
             thread,
             port,

@@ -442,7 +442,7 @@ fn encode(buf: &mut Buffer, msg: &Msg, remote: (Port, u32), local: (Port, u32)) 
     at as u32
 }
 
-/// A thread port identifies the Binder thread, and a send-once right routes
+/// An ioctl port identifies the Binder file, and a send-once right routes
 /// the answer. Both peers decode inline bytes before reusing their buffers.
 /// Control messages still carry the audit pid in [`Received`].
 pub(crate) struct ThreadMessage<'a> {

@@ -100,7 +100,14 @@ A slot’s current role still controls visibility across close, reuse and fork.
 Process record lookups use the PID index. Guest [memory reports](boot-status/files.md#memory-reports)
 exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
-Each calling thread now retains one request buffer up to 32 KiB.
+Each calling thread retains one request buffer up to 32 KiB.
+Binder threads share the [open file’s Mach port](binder-driver.md#driverprocess-path)
+and send their tid with each ioctl. Registration costs fell, while
+post-boot CPU and memory varied across matched DATA clones.
+Binder installs readiness notifications on first poll and checks for
+work already queued before registration.
+[Plain Binder parcels](binder-driver.md#receive-buffers) go directly from
+the transport snapshot to the receive mapping even with alignment padding.
 
 The [APK reader](boot-status/performance.md#apk-member-index) probes the
 22-byte ZIP footer first and retains eight bytes per directory entry.
@@ -175,7 +182,9 @@ Use `aimctl start --android-logd` for Android logd.
 [launch variation](https://github.com/hahnlee/aim/issues/3109) affect measurements.
 
 Eligible headless and [GPU daemon](../tools/gpu-study/README.md) clients
-use [native fork](fork.md#android-zygote-study). Direct Metal requires spawn.
+use [native fork](fork.md#android-zygote-study). The child inherits signal
+dispositions and restores the calling thread's mask and alternate stack.
+Direct Metal requires spawn.
 A missing peer acknowledgement can also trigger
 [spawn fallback](https://github.com/hahnlee/aim/issues/3175).
 
