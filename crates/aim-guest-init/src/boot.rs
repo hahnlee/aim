@@ -986,11 +986,13 @@ impl Boot {
             let holder = std::fs::canonicalize(linux_run_binary.with_file_name("aim-lock-holder"))
                 .map_err(|error| format!("configured POSIX lock holder: {error}"))?;
             let controller = Arc::new(
-                aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
-                    endpoint,
-                    holder,
-                    startup_timeout: Duration::from_secs(5),
-                })
+                aim_storage::posix_broker::Controller::start_for_boot(
+                    aim_storage::posix_broker::Config {
+                        endpoint,
+                        holder,
+                        startup_timeout: Duration::from_secs(5),
+                    },
+                )
                 .map_err(|error| error.to_string())?,
             );
             let table = std::fs::canonicalize(layout.identity_dir().join("by-pid"))

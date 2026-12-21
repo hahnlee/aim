@@ -57,6 +57,8 @@ flowchart TD
     Props --> SpawnGPU["Spawn GPU daemon"]
     SpawnGPU --> RC["Publish APEX list and load init scripts"]
     RC --> Owners["POSIX and PTY owners"]
+    Owners --> Spare["Prepare one unassigned POSIX lock holder"]
+    Spare --> Lock["First admitted lock client claims holder"]
     Owners --> Wait["wait_for_display"]
     Display --> Wait
     Wait --> Host["Binder host and native services"]
