@@ -252,9 +252,55 @@ fn explicit_shutdown_releases_endpoint_while_an_arc_is_retained() {
         retained.owner_config().unwrap_err().raw_os_error(),
         Some(libc::ESRCH)
     );
-    let next = Controller::start(config).unwrap();
+    let next = Controller::start_for_boot(config).unwrap();
     next.shutdown().unwrap();
 }
+#[test]
+fn failed_prelaunch_retries_on_first_real_request() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let endpoint = format!("com.aim.posix-retry.{}", std::process::id());
+    let dir = std::env::temp_dir().join(&endpoint);
+    std::fs::create_dir(&dir).unwrap();
+    let holder = dir.join("holder");
+    symlink(
+        env!("CARGO_BIN_EXE_aim-lock-holder"),
+        dir.join("holder.real"),
+    )
+    .unwrap();
+    std::fs::write(
+        &holder,
+        r#"#!/bin/sh
+if [ ! -e "$0.failed" ]; then
+    : > "$0.failed"
+    exit 1
+fi
+exec "$0.real" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let controller = Controller::start_for_boot(Config {
+        endpoint: endpoint.clone(),
+        holder,
+        startup_timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+    let path = dir.join("file");
+    std::fs::write(&path, b"test").unwrap();
+    let mut guest = Guest::spawn();
+    let owner = guest.owner(41004);
+    controller.register_guest(owner).unwrap();
+    guest.init(&endpoint, &path);
+    assert_eq!(guest.call("attach")[2], 41004);
+    assert_eq!(guest.call("register")[0], 0);
+    assert!(dir.join("holder.failed").exists());
+    let process = controller.holder_process(owner.process).unwrap();
+    guest.quit();
+    controller.shutdown().unwrap();
+    assert!(!process.is_live());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn controller_owns_two_guest_incarnations_and_real_lock_lifetimes() {
     let directory = std::env::temp_dir().join(format!(
@@ -273,7 +319,7 @@ fn controller_owns_two_guest_incarnations_and_real_lock_lifetimes() {
         std::process::id(),
         directory.file_name().unwrap().to_string_lossy()
     );
-    let controller = Controller::start(Config {
+    let controller = Controller::start_for_boot(Config {
         endpoint: endpoint.clone(),
         holder: std::path::PathBuf::from(env!("CARGO_BIN_EXE_aim-lock-holder")),
         startup_timeout: Duration::from_secs(3),

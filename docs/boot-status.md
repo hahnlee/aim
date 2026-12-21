@@ -97,6 +97,14 @@ FUSE marker probes under the FD lifecycle lock. Overlapping BINDER_WRITE_READ
 calls on the same process and Binder port can share a private duplicate.
 The last caller releases it, even after a concurrent guest close.
 
+Guest-init prelaunches one unassigned POSIX lock holder during DATA
+attachment. If startup fails the first admitted client retries on demand.
+In [16 interleaved fresh boots](https://github.com/hahnlee/aim/issues/3346)
+against fc33b2a3d, replacing the holder executable with identical bytes
+before each pair gave median IVold.EarlyBootEnded times of 67.39 vs
+10.76 ms on the first boot and 10.68 vs 9.21 ms on reuse. Each median
+covers four runs. DATA attachment and other waits also varied.
+
 POSIX lock holders handle [nonblocking requests](boot-status/performance.md#record-locks)
 on their receive thread. Conflicting blocking locks retain cancellable workers.
 

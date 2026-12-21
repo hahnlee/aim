@@ -405,10 +405,10 @@ this cuts header reads from 2,261,672 to 680 bytes per load. Across
 0.15 ms and loading including stack setup from 17.31 to 10.50 ms
 (four instrumented repeat boots per build, 2026-12-14).
 
-A process's POSIX lock holder (`aim-lock-holder`) starts
-at its first lock, for a process init launches as for a fork child;
-init's launches had each waited about 8 ms for one, so zygote-start
-came 0.25-0.35 s later on a warm boot (2026-11-11).
+Guest-init prepares one unassigned `aim-lock-holder` while DATA attaches.
+The first admitted lock client claims it. Subsequent holders start on
+demand, including for fork children. Starting a holder synchronously for
+every init launch delayed Zygote by 0.25–0.35 s on a warm boot (2026-11-11).
 
 ## Early service waits
 
