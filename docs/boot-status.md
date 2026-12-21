@@ -203,8 +203,11 @@ second odrefresh run to restart. The trace tool now flags ART cache
 removal in odsign logs. Across three odrefresh launches per probe,
 native fork launch to child readiness took 1.2–1.9 ms and in-place exec
 through the start of descriptor closing took 0.7–1.1 ms. The first ART
-version log followed that exec marker by 16–31 ms. ELF interpreter
-validation now shares one file size lookup across both bounds checks.
+version log followed that exec marker by 16–31 ms. In-place exec now
+reuses the verified ELF descriptor from classification for interpreter
+validation, with one file size lookup for both bounds checks. Across 12
+interleaved pairs of 60 bionic self-execs, median time per exec fell from
+1.807 to 1.784 ms. Eight fresh boots showed no clear end-to-end gain.
 
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.

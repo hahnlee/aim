@@ -40,6 +40,7 @@ use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 
+use super::verified_source::VerifiedSource;
 use crate::context::{self, GuestContext};
 use crate::errno::{self, EACCES, EFAULT, EINVAL, ELOOP, ENOENT, ENOEXEC};
 use crate::sys::guest_cstr;
@@ -211,7 +212,7 @@ fn guest_strv(p: u64, budget: &mut usize) -> Result<Vec<CString>, errno::Errno> 
 }
 
 enum Kind {
-    Elf,
+    Elf(VerifiedSource),
     /// Interpreter and its optional argument.
     Script(Vec<u8>, Option<Vec<u8>>),
 }
@@ -265,8 +266,7 @@ fn classify(host: &CStr) -> Result<Kind, i64> {
         {
             return Err(-(EACCES as i64));
         }
-        let source = super::verified_source::VerifiedSource::open(host, true)
-            .map_err(|error| -(error as i64))?;
+        let source = VerifiedSource::open(host, true).map_err(|error| -(error as i64))?;
         let mut buf = [0u8; BINPRM_BUF_SIZE];
         let n = source
             .read_at(&mut buf, 0)
@@ -280,7 +280,7 @@ fn classify(host: &CStr) -> Result<Kind, i64> {
             && buf[5] == 1
             && u16::from_le_bytes([buf[18], buf[19]]) == EM_AARCH64;
         if elf {
-            Ok(Kind::Elf)
+            Ok(Kind::Elf(source))
         } else {
             Err(-(ENOEXEC as i64))
         }
@@ -358,10 +358,10 @@ fn exec(ctx: &mut GuestContext, dirfd: i32, path: u64, argv: u64, envp: u64, fla
     };
     trace_stage("resolve.leave");
     trace_stage("interpret.enter");
-    match interpret(target, &filename, argv) {
-        Ok((target, argv)) => {
+    match resolve_program(target, &filename, argv) {
+        Ok((target, argv, source)) => {
             trace_stage("interpret.leave");
-            in_place(ctx, &target, &argv, &envp, &filename)
+            in_place(ctx, &target, source, &argv, &envp, &filename)
                 .unwrap_or_else(|| relaunch(&target.guest, &argv, &envp, &filename))
         }
         Err(e) => e,
@@ -373,6 +373,7 @@ fn exec(ctx: &mut GuestContext, dirfd: i32, path: u64, argv: u64, envp: u64, fla
 fn in_place(
     ctx: &mut GuestContext,
     target: &vfs::Resolved,
+    source: VerifiedSource,
     argv: &[CString],
     envp: &[CString],
     execfn: &[u8],
@@ -388,7 +389,7 @@ fn in_place(
     }
     trace_stage("in-place.interpreter");
     // What Linux checks before the point of no return: the interpreter.
-    let interp = match crate::loader::interpreter_errno(&target.host) {
+    let interp = match crate::loader::interpreter_errno(source) {
         Ok(interp) => interp,
         Err(error) => return Some(-(error as i64)),
     };
@@ -464,15 +465,23 @@ fn in_place(
 /// that runs, rewriting `argv` (never empty) as Linux does. `filename` is
 /// the name the first file was executed by.
 pub fn interpret(
+    target: vfs::Resolved,
+    filename: &[u8],
+    argv: Vec<CString>,
+) -> Result<(vfs::Resolved, Vec<CString>), i64> {
+    resolve_program(target, filename, argv).map(|(target, argv, _)| (target, argv))
+}
+
+fn resolve_program(
     mut target: vfs::Resolved,
     filename: &[u8],
     mut argv: Vec<CString>,
-) -> Result<(vfs::Resolved, Vec<CString>), i64> {
+) -> Result<(vfs::Resolved, Vec<CString>, VerifiedSource), i64> {
     let mut interp_of = filename.to_vec();
     let mut depth = 0;
     loop {
         match classify(&target.host)? {
-            Kind::Elf => return Ok((target, argv)),
+            Kind::Elf(source) => return Ok((target, argv, source)),
             Kind::Script(interp, arg) => {
                 if depth == MAX_INTERP_DEPTH {
                     return Err(-(ELOOP as i64));
