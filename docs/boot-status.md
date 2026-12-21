@@ -40,12 +40,13 @@ Mount changes replace the path map atomically. Readers already holding a
 descriptor keep their complete snapshot. In 48 serial headless boots
 bpfloader exited successfully and odsign verification passed every time.
 
-The rc tokenizer copies plain byte runs in one pass before decoding any
-quotes or escapes. Six interleaved pairs of 15 original-image script loads
-produced identical parsed debug output. Median load time fell from 2.732
-to 2.607 ms. Across eight fresh boots the script stage measured 5.124 vs
-4.169 ms and total boot 1.789 vs 1.779 s. The baseline included a 12.385 ms
-script stage, so the full boot difference cannot be attributed to parsing.
+The rc tokenizer borrows script bytes, copies plain token runs in bulk and
+supplies init's trailing newline and NUL at the input boundary. This saves
+one full-file copy per script. Six interleaved pairs of 15 original-image
+loads produced identical parsed debug output with median load times of
+2.613 and 2.598 ms. Across eight fresh boots the script stage measured
+3.979 vs 4.054 ms and total boot 1.795 vs 1.804 s. The odsign wait varied
+from 120 to 202 ms, so these runs establish no boot speedup.
 
 The original image declares `vendor.uwb_hal` in both `init.ranchu.rc`
 and the UWB APEX (#3363). Duplicate diagnostics identify both locations.
