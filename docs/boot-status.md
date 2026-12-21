@@ -18,7 +18,8 @@ See [process record measurements](boot-status/performance.md#process-record-mapp
 and the [earlier CPU and memory comparison](boot-status/performance.md#native-runtime-comparison).
 
 [App data setup](boot-status/files.md#app-data-setup) reuses resolved
-parent paths for mkdirat, short stack buffers for lstat and pinned inode
+parent buffers for mkdirat and defers guest path copies until fallback.
+It uses short stack buffers for lstat and pinned inode
 identities for chmod and chown. [File opens](boot-status/files.md#file-opens)
 use one mount snapshot for FUSE and kernel filesystem selection.
 The loader reads [translation index fields](boot-status/performance.md#translation-index-fields)
