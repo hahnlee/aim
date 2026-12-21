@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::libbase::{is_c_space, split, trim};
+use crate::libbase::{is_c_space, trim};
 
 /// Default context and type init passes to `BuildTrie`.
 pub const DEFAULT_CONTEXT: &str = "u:object_r:default_prop:s0";
@@ -112,8 +112,8 @@ pub fn parse_property_info_file(
     entries: &mut Vec<PropertyInfoEntry>,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    for line in split(contents, '\n') {
-        let trimmed = trim(&line);
+    for line in contents.split('\n') {
+        let trimmed = trim(line);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -210,24 +210,21 @@ impl TrieBuilder {
         let context = Some(entry.context.clone());
         let type_ = Some(entry.type_.clone());
 
-        let mut pieces = split(&entry.name, '.');
-        let mut ends_with_dot = false;
-        if pieces.last().is_some_and(String::is_empty) {
-            ends_with_dot = true;
-            pieces.pop();
-        }
-        // Split never returns an empty vector, but "." leaves nothing after
-        // popping; upstream then reads front() of an empty vector (UB).
-        if pieces.is_empty() {
-            return Err(format!("Unable to add '{}'", entry.name));
-        }
+        let mut pieces = entry.name.split('.');
+        let last = pieces.next_back().unwrap();
+        let ends_with_dot = last.is_empty();
+        let last = if ends_with_dot {
+            pieces
+                .next_back()
+                .ok_or_else(|| format!("Unable to add '{}'", entry.name))?
+        } else {
+            last
+        };
         let mut node = &mut self.root;
-        while pieces.len() > 1 {
-            let piece = pieces.remove(0);
-            let index = node.child_index_or_add(&piece);
+        for piece in pieces {
+            let index = node.child_index_or_add(piece);
             node = &mut node.children[index];
         }
-        let last = pieces.remove(0);
         if entry.exact_match {
             if node.exact_matches.iter().any(|e| e.name == last) {
                 return Err(format!(
@@ -236,7 +233,7 @@ impl TrieBuilder {
                 ));
             }
             node.exact_matches.push(EntryBuilder {
-                name: last,
+                name: last.to_owned(),
                 context,
                 type_,
             });
@@ -248,12 +245,12 @@ impl TrieBuilder {
                 ));
             }
             node.prefixes.push(EntryBuilder {
-                name: last,
+                name: last.to_owned(),
                 context,
                 type_,
             });
         } else {
-            let index = node.child_index_or_add(&last);
+            let index = node.child_index_or_add(last);
             let child = &mut node.children[index];
             if child.entry.context.is_some() || child.entry.type_.is_some() {
                 return Err(format!(
