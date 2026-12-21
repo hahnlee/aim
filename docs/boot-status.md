@@ -209,6 +209,11 @@ validation, with one file size lookup for both bounds checks. Across 12
 interleaved pairs of 60 bionic self-execs, median time per exec fell from
 1.807 to 1.784 ms. Eight fresh boots showed no clear end-to-end gain.
 
+The arm64 memory-lock syscalls strip pointer tags before page alignment
+(#3350). All 35 failing keystore2 munlock calls in a diagnostic boot had
+a tagged address. Three fresh boots after the fix passed odsign verification
+without the early ZVec munlock ENOMEM messages.
+
 Four instrumented odrefresh launches reached the first guest syscall
 40–62 µs after the descriptor-close marker. Across six separate launches,
 the first 4,096 guest calls spent 8.8–10.5 ms in openat and 2.3–3.5 ms in
