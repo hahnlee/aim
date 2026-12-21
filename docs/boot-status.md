@@ -234,8 +234,10 @@ VFS walks size the guest buffer for the root slash, directory base and
 input path before appending components. In eight interleaved pairs of
 10,000 original bionic calls relative to a directory fd, including the
 base in the initial allocation moved median faccessat from 3.375 to
-3.303 µs and openat plus close from 12.632 to 12.540 µs. These measurements
-do not establish a boot speedup.
+3.303 µs and openat plus close from 12.632 to 12.540 µs. Reverse lookups
+now borrow the fixed root and its cached canonical path while resolving
+symlink aliases afresh per view. This removed two common path copies but
+showed no consistent open latency change or established boot speedup.
 
 Ordinary path components now use one mount lookup for FUSE routing and
 host translation. Each component still checks search permissions and

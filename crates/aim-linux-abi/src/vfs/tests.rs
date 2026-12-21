@@ -1070,7 +1070,10 @@ fn canonical_host_requires_an_exact_existing_path() {
         real.join("missing"),
     ] {
         assert!(!host_path_is_canonical(&path));
-        assert_eq!(canonical_host(&path), path.canonicalize().ok());
+        assert_eq!(
+            canonical_host(&path).as_deref(),
+            path.canonicalize().ok().as_deref()
+        );
     }
     std::fs::remove_file(alias).unwrap();
     std::fs::remove_dir_all(real).unwrap();
