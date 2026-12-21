@@ -101,6 +101,11 @@ Process record lookups use the PID index. Guest [memory reports](boot-status/fil
 exclude the runtime's own kernel tables. Binder reads encode reserved
 descriptors directly and reuse the request argument for reply copyout.
 Each calling thread retains one request buffer up to 32 KiB.
+ARM64 signal frames expose the same virtual x18 shadow stack cursor
+as ptrace. Sigreturn accepts aligned cursor changes within the thread's
+shadow stack. [Raw x18 use](adr/0012-original-android-userspace.md)
+still depends on Darwin register behavior.
+
 Binder threads share the [open file’s Mach port](binder-driver.md#driverprocess-path)
 and send their tid with each ioctl. Registration costs fell, while
 post-boot CPU and memory varied across matched DATA clones.
