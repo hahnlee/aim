@@ -338,15 +338,50 @@ fn select_parser_cache(staged: &std::path::Path, config: Option<&str>) -> std::i
 /// is in `to` has them; a boot that stops part way adopts what is left
 /// again at the next.
 fn place(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<usize> {
+    // The parser cache accounts for about half the staged inodes. Merge
+    // its parent independently only when both trees already have that
+    // directory. Keep the normal traversal's no-symlink boundary.
+    let cache = std::path::Path::new(data::PARSER_CACHE);
+    let system = cache.parent().unwrap();
+    let directory = |path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let existing =
+        |root: &std::path::Path| directory(root.join("data")) && directory(root.join(system));
+    if existing(from) && existing(to) && directory(from.join(cache)) {
+        let source = from.join(system);
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .spawn_scoped(scope, || merge(&source, &to.join(system), None));
+            let Ok(worker) = worker else {
+                return merge(from, to, None);
+            };
+            let rest = merge(from, to, Some(&source));
+            let cached = worker
+                .join()
+                .map_err(|_| std::io::Error::other("template worker panicked"))??;
+            Ok(cached + rest?)
+        })
+    } else {
+        merge(from, to, None)
+    }
+}
+
+fn merge(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    skip: Option<&std::path::Path>,
+) -> std::io::Result<usize> {
     let inheritance = aim_storage::fscrypt::TreeInheritance::from_parent(to)?;
     let mut moved = 0;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if skip == Some(source.as_path()) {
+            continue;
+        }
         if entry.file_type()?.is_dir()
             && std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir())
         {
-            moved += place(&source, &target)?;
+            moved += merge(&source, &target, skip)?;
         } else {
             moved += inheritance.apply(&entry)?;
             std::fs::rename(&source, &target)?;
@@ -539,7 +574,13 @@ mod tests {
         for i in 0..65 {
             std::fs::write(staged.join(format!("data/system/users/0/{i}")), []).unwrap();
         }
-        assert_eq!(place(&staged, &volume).unwrap(), 7 + 65);
+        let cache = staged.join(data::PARSER_CACHE);
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("parcel"), "cached").unwrap();
+        assert_eq!(place(&staged, &volume).unwrap(), 7 + 65 + 2);
+        let parcel = policy("data/system/package_cache/parcel").unwrap();
+        assert_eq!(parcel[..24], context[..24]);
+        assert_ne!(parcel[24..], policy(data::PARSER_CACHE).unwrap()[24..]);
         let mut nonces = std::collections::HashSet::new();
         for i in 0..65 {
             let placed = policy(&format!("data/system/users/0/{i}")).unwrap();
