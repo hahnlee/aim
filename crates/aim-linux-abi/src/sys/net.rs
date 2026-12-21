@@ -3489,7 +3489,8 @@ fn receive(
 
 // ---- syscalls ---------------------------------------------------------------
 
-pub fn sendto(a: [u64; 6]) -> i64 {
+pub fn sendto(mut a: [u64; 6]) -> i64 {
+    a[1] = super::user_memory::user_addr(a[1]);
     super::close_effects::run(|| {
         let input = match SocketInput::capture(a[0] as i32) {
             Ok(input) => input,
@@ -3503,7 +3504,8 @@ pub fn sendto(a: [u64; 6]) -> i64 {
     })
 }
 
-pub fn recvfrom(a: [u64; 6]) -> i64 {
+pub fn recvfrom(mut a: [u64; 6]) -> i64 {
+    a[1] = super::user_memory::user_addr(a[1]);
     super::close_effects::run(|| {
         let input = match SocketInput::capture(a[0] as i32) {
             Ok(input) => input,

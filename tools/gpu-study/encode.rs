@@ -68,8 +68,9 @@ impl Message {
                 // Only the renderer knows whether the current VAO has an
                 // element buffer. Never treat an offset as a guest pointer.
                 if l.word() != 0 {
-                    let offsets =
-                        unsafe { std::slice::from_raw_parts(indices as *const u8, draws * 8) };
+                    let offsets = unsafe {
+                        std::slice::from_raw_parts(buffer_addr(indices) as *const u8, draws * 8)
+                    };
                     l.socket.write_all(offsets).unwrap();
                 } else {
                     let mut writer = std::io::BufWriter::new(&mut l.socket);
@@ -80,7 +81,9 @@ impl Message {
                         if n != 0 {
                             let ptr = unsafe { *(indices as *const *const u8).add(i) };
                             writer
-                                .write_all(unsafe { std::slice::from_raw_parts(ptr, n) })
+                                .write_all(unsafe {
+                                    std::slice::from_raw_parts(ptr.map_addr(buffer_addr), n)
+                                })
                                 .unwrap();
                         }
                     }
@@ -99,7 +102,8 @@ impl Message {
                     if length < 0 {
                         self.outputs.push((ptr, n));
                     } else if n > 0 {
-                        let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, n) };
+                        let data =
+                            unsafe { std::slice::from_raw_parts(buffer_addr(ptr) as *const u8, n) };
                         l.socket.write_all(data).unwrap();
                     }
                 }

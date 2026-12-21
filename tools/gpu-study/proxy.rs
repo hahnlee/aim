@@ -39,14 +39,14 @@ fn data<'a>(p: *const u8, n: usize) -> &'a [u8] {
         return &[];
     }
     assert!(!p.is_null());
-    unsafe { std::slice::from_raw_parts(p, n) }
+    unsafe { std::slice::from_raw_parts(p.map_addr(buffer_addr), n) }
 }
 impl Link {
     pub(super) fn copy_to(&mut self, p: *mut u8, n: usize) {
         assert!(n <= LIMIT);
         if n > 0 {
             assert!(!p.is_null());
-            unsafe { self.receive(std::slice::from_raw_parts_mut(p, n)) }
+            unsafe { self.receive(std::slice::from_raw_parts_mut(p.map_addr(buffer_addr), n)) }
         }
     }
     pub(super) fn state(&self) -> std::sync::MutexGuard<'_, State> {

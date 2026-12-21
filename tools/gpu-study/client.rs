@@ -135,6 +135,16 @@ impl Drop for Link {
     }
 }
 
+// Android heap pointers can carry a top-byte tag. Darwin socket I/O
+// requires the underlying address. Never adjust GL handles or offsets.
+fn buffer_addr(addr: usize) -> usize {
+    if addr & (1 << 55) == 0 {
+        addr & ((1 << 56) - 1)
+    } else {
+        addr
+    }
+}
+
 impl Link {
     fn region(&mut self, op: u8) -> shared::Mapping {
         self.submit(op, &[], &[]);
@@ -697,6 +707,21 @@ unsafe extern "C" fn aim_gpu_platform_v1(func: u32, args: *mut c_void) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tagged_readback_reaches_the_guest_buffer() {
+        let (mut control, mut daemon) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = UnixStream::from(descriptor::recv(&daemon).unwrap().unwrap());
+            daemon.write_all(&[WORKER_READY]).unwrap();
+            peer.write_all(&[42]).unwrap();
+        });
+        let mut byte = 0u8;
+        let tagged = (&raw mut byte).map_addr(|addr| addr | (0xb4 << 56));
+        attach(&mut control).unwrap().copy_to(tagged, 1);
+        server.join().unwrap();
+        assert_eq!(byte, 42);
+    }
 
     #[test]
     fn worker_must_be_acknowledged_before_use() {

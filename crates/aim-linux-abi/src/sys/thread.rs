@@ -87,6 +87,7 @@ pub struct Thread {
     pub(super) fork_wait: fork_wait::Wait,
     clear_child_tid: AtomicU64,
     robust_list: AtomicU64,
+    pub(super) tagged_addr: AtomicBool,
     slack: AtomicU64,
     default_slack: AtomicU64,
     /// `comm`, as PR_SET_NAME sets it.
@@ -141,6 +142,7 @@ impl Thread {
             fork_wait: fork_wait::Wait::default(),
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
+            tagged_addr: AtomicBool::new(false),
             slack: AtomicU64::new(50_000),
             default_slack: AtomicU64::new(50_000),
             name: Mutex::new([0; 16]),
@@ -723,6 +725,8 @@ fn spawn(ctx: &GuestContext, flags: u64, newsp: u64, ptid: u64, tls: u64, ctid: 
             parent.sig.mask(),
             Some(reservation),
         ));
+        th.tagged_addr
+            .store(parent.tagged_addr.load(SeqCst), SeqCst);
         th.inherit_slack(parent.timer_slack(None));
         *th.name.lock().unwrap() = *parent.name.lock().unwrap();
         for (d, s) in [
@@ -1007,6 +1011,7 @@ pub(super) fn restore_scs(th: &Thread, cursor: u64) -> bool {
 /// loader names the new program, [`name_program`]).
 pub(super) fn exec_reset() {
     let th = current().expect("exec from a thread without a guest context");
+    th.tagged_addr.store(false, SeqCst);
     th.clear_child_tid.store(0, SeqCst);
     th.robust_list.store(0, SeqCst);
     context::set_guest_tp(0);
@@ -1021,6 +1026,7 @@ pub(super) fn exec_reset() {
 /// child's main thread takes.
 pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
     let th = current().expect("fork from a thread without a guest context");
+    w.bool(th.tagged_addr.load(SeqCst));
     w.u64(th.timer_slack(None));
     w.bytes(&*th.name.lock().unwrap_or_else(|e| e.into_inner()));
     for v in [&th.sched.nice, &th.sched.policy, &th.sched.priority] {
@@ -1031,6 +1037,7 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     let th = current().expect("fork child without a guest context");
     let mut name = [0u8; 16];
+    th.tagged_addr.store(r.bool(), SeqCst);
     th.inherit_slack(r.u64());
     let saved = r.bytes();
     let n = saved.len().min(16);
