@@ -471,12 +471,8 @@ pub fn translate_fault(hsig: i32, host_code: i32, si_addr: u64, m: &DarwinMconte
     let (signo, code, addr) = match hsig {
         libc::SIGSEGV | libc::SIGBUS => {
             let raw = if stale { si_addr } else { m.far };
-            // arm64 untagged_addr leaves upper-range addresses intact.
-            // Only siginfo may expose the tag, never the VM lookup or sigcontext.
-            if raw & (1 << 55) == 0 {
-                tag = raw & (0xff << 56);
-            }
-            let addr = raw ^ tag;
+            let addr = super::mem::untagged_addr(raw);
+            tag = raw ^ addr;
             if data_abort && esr & 0x3f == 0x21 {
                 (SIGBUS, BUS_ADRALN, addr)
             } else if (super::window::BASE..super::window::BASE + 0x1000).contains(&addr) {

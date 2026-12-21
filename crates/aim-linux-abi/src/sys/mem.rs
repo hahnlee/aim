@@ -827,6 +827,16 @@ thread_local! {
     static DEFERRED_UNMAPS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
+// arm64 untagged_addr preserves upper-range addresses. Only apply it
+// to VM operations accepting tags, never to mmap placement hints.
+pub(super) fn untagged_addr(addr: u64) -> u64 {
+    if addr & (1 << 55) == 0 {
+        addr & ((1 << 56) - 1)
+    } else {
+        addr
+    }
+}
+
 /// The syscall stub keeps x16, x17 and x30 in the 32 bytes below the guest
 /// sp until the syscall returns. bionic's `_exit_with_stack_teardown` unmaps
 /// the calling thread's own stack and then calls `exit`, so an munmap that
@@ -834,7 +844,7 @@ thread_local! {
 pub fn munmap(ctx: &GuestContext, a: [u64; 6]) -> i64 {
     let _epoch = super::verity_pager::mutation();
     let _mapping = super::memfd::mapping_change();
-    let (addr, len) = (a[0], page_up(a[1]));
+    let (addr, len) = (untagged_addr(a[0]), page_up(a[1]));
     super::verity_pager::wait_pending(addr, len);
     if addr & (PAGE - 1) != 0 {
         return -(EINVAL as i64);
@@ -932,7 +942,8 @@ fn file_backed(addr: u64) -> bool {
 /// - Other pieces are not executable, so nothing runs them: they are made
 ///   readable if needed, scanned and rewritten (a private file mapping
 ///   gets its own copy of each page written), then protected.
-pub fn mprotect(a: [u64; 6]) -> i64 {
+pub fn mprotect(mut a: [u64; 6]) -> i64 {
+    a[0] = untagged_addr(a[0]);
     let _epoch = super::verity_pager::exclusive_mutation();
     let (addr, len) = (a[0], page_up(a[1]));
     if super::verity_pager::failed_range(addr, len) {
@@ -1523,7 +1534,8 @@ fn refill_copy(lo: u64, n: u64, prot: i32) -> Result<(), i64> {
     Ok(())
 }
 
-pub fn madvise(a: [u64; 6]) -> i64 {
+pub fn madvise(mut a: [u64; 6]) -> i64 {
+    a[0] = untagged_addr(a[0]);
     let Some(len) = a[1].checked_add(PAGE - 1).map(|n| n & !(PAGE - 1)) else {
         return -(EINVAL as i64);
     };

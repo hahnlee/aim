@@ -499,7 +499,11 @@ static void test_null_deref_recovery(void) {
   }
   report("sigsegv_siglongjmp_roundtrip", lat, N);
   sigaction(SIGSEGV, &old, NULL);
-  munmap(ro, 16384);
+  void *base = (void *)((uintptr_t)ro | (0xabULL << 56));
+  CHECK(t, syscall(SYS_mprotect, base, 16384, PROT_READ | PROT_WRITE) == 0, "tagged mprotect");
+  *(volatile char *)ro = 42;
+  CHECK(t, syscall(SYS_madvise, base, 16384, MADV_DONTNEED) == 0 && *(volatile char *)ro == 0, "tagged discard");
+  CHECK(t, syscall(SYS_munmap, base, 16384) == 0, "tagged munmap");
   printf("ok %s\n", t);
 }
 
