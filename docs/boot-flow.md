@@ -54,12 +54,14 @@ flowchart TD
     SKU --> Props
     Density --> Props["Publish initial properties"]
     Inputs --> Props
-    Props --> RC["Publish APEX list and load init scripts"]
+    Props --> SpawnGPU["Spawn GPU daemon"]
+    SpawnGPU --> RC["Publish APEX list and load init scripts"]
     RC --> Owners["POSIX and PTY owners"]
     Owners --> Wait["wait_for_display"]
     Display --> Wait
     Wait --> Host["Binder host and native services"]
-    Host --> GPU["GPU daemon handshake"]
+    SpawnGPU --> GPU["Collect GPU daemon handshake"]
+    Host --> GPU
     GPU --> Prep["DataMount::prepare"]
     Disk --> Prep
     Prep --> Ready["prepared"]
@@ -76,7 +78,8 @@ flowchart TD
   result later. Otherwise preparation waits before services start.
   `APEX list written` describes host preparation. Guest activation follows
   at F. The `prepare` lane measures intervals between marks, so
-  `display server up` only includes the remaining wait at that point.
+  `display server up` and `GPU daemon ready` include only the remaining
+  wait at each point.
 
 On native reboot, guest-init execs its replacement with the same PID.
 The watcher observes NOTE_EXEC, retires old namespace members and releases

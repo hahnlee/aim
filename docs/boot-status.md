@@ -46,6 +46,12 @@ from 82.68 to 80.60 ms fresh and 95.07 to 92.46 ms on restart (15/16
 pairs faster). Full boot medians were mixed at 1.930 vs 1.948 s fresh
 and 1.600 vs 1.597 s on restart.
 
+Guest-init starts the GPU daemon after publishing properties and checks
+its handshake after Binder registration. In eight interleaved fresh
+headless boots against e7d2a46ef, median renderer startup on the critical
+path fell from 8.57 to 0.33 ms (spawn plus remaining wait). Median
+preparation fell from 95.11 to 85.77 ms. Full boot varied more widely.
+
 Guest-init queries display density in parallel with runtime and property
 area setup. The property preparation interval fell by about 4 ms in
 48 alternating headless boots (20 of 24 pairs faster).

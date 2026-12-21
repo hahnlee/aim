@@ -908,6 +908,17 @@ impl Boot {
         // ueventd's role: there is no coldboot to wait for.
         properties.init_set(COLD_BOOT_DONE_PROP, "true");
         mark("properties initialized");
+        // Only the private socket and bundle are needed. Overlap renderer
+        // startup with init script loading and host service registration.
+        let renderer = match (&options.gpu_daemon, options.mode) {
+            (Some(bundle), RunMode::Run) => {
+                let pending =
+                    crate::gpu::Starting::start(bundle).map_err(|e| format!("GPU daemon: {e}"))?;
+                mark("GPU daemon spawned");
+                Some(pending)
+            }
+            _ => None,
+        };
         report.diagnostics = diagnostics.iter().map(|d| d.to_string()).collect();
 
         std::fs::write(layout.apex_info_list(), &xml).map_err(|e| e.to_string())?;
@@ -1135,17 +1146,13 @@ impl Boot {
             aim_services::volume::start_for_namespace(server.driver(), native_pid);
             mark("binder host and native services started");
         }
-        // The renderer needs only its bundle and private socket. Finish
-        // its handshake while the data volume is still attaching.
-        let gpu_daemon = match (&options.gpu_daemon, options.mode) {
-            (Some(bundle), RunMode::Run) => {
-                let renderer =
-                    crate::gpu::Daemon::start(bundle).map_err(|e| format!("GPU daemon: {e}"))?;
-                mark("GPU daemon ready");
-                Some(renderer)
-            }
-            _ => None,
-        };
+        let gpu_daemon = renderer
+            .map(crate::gpu::Starting::finish)
+            .transpose()
+            .map_err(|e| format!("GPU daemon: {e}"))?;
+        if gpu_daemon.is_some() {
+            mark("GPU daemon ready");
+        }
         if options.mode == RunMode::Run {
             // Images without an unconditional fs mount still need DATA
             // before the first service can start.
