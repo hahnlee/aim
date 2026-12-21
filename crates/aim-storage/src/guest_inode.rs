@@ -42,6 +42,27 @@ pub struct GuestInode {
     pub mode: Option<u32>,
 }
 
+impl GuestInode {
+    /// Serialize one shared ownership record without allocating field strings.
+    pub fn journal_line(self, key: &str) -> String {
+        use std::fmt::Write;
+        // Two decimal u32s, one octal u32, three tabs and a newline.
+        let mut line = String::with_capacity(key.len() + 35);
+        line.push_str(key);
+        for id in [self.uid, self.gid] {
+            match id {
+                Some(id) => write!(line, "\t{id}").unwrap(),
+                None => line.push_str("\t-"),
+            }
+        }
+        match self.mode {
+            Some(mode) => writeln!(line, "\t{mode:o}").unwrap(),
+            None => line.push_str("\t-\n"),
+        }
+        line
+    }
+}
+
 pub fn encode(a: GuestInode) -> [u8; 20] {
     let mut b = [0u8; 20];
     b[..5].copy_from_slice(b"DAGI\x01");
@@ -166,6 +187,27 @@ pub fn change(path: &Path, a: GuestInode) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_fields_preserve_absent_zero_and_full_width_values() {
+        let attrs = GuestInode {
+            uid: Some(0),
+            gid: None,
+            mode: Some(0o4755),
+        };
+        assert_eq!(attrs.journal_line("/a"), "/a\t0\t-\t4755\n");
+        let max = Some(u32::MAX);
+        let attrs = GuestInode {
+            uid: max,
+            gid: max,
+            mode: max,
+        };
+        assert_eq!(
+            attrs.journal_line("/b"),
+            "/b\t4294967295\t4294967295\t37777777777\n"
+        );
+        assert_eq!(GuestInode::default().journal_line("/c"), "/c\t-\t-\t-\n");
+    }
 
     #[test]
     fn same_encoding_as_the_syscall_layer() {
