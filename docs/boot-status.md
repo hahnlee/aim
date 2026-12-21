@@ -173,6 +173,11 @@ past EOF raise SIGBUS until regrowth. Standalone linux-run starts a memfd-only b
 It uses the same Mach entries and exits after its parent and the last
 transferred description are gone.
 
+Guest-init reuses the fscrypt owner prepared for each DATA mount. Policy
+changes still read live state under the shared lock. In eight interleaved
+fresh headless boots against 1b09ab55a, the median sum of init commands
+with an encryption option fell from 24.72 to 22.47 ms.
+
 With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.

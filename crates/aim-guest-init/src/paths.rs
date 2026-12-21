@@ -629,7 +629,7 @@ impl Layout {
     /// Creates the persistent directories, once the data directory is
     /// mounted. Removes, in the background, the runtime directory earlier
     /// layouts kept in it (`<data>/run`).
-    pub fn prepare_data(&self) -> io::Result<Sweep> {
+    pub fn prepare_data(&self) -> io::Result<(Sweep, aim_storage::fscrypt::Owner)> {
         for name in DATA_DIRS {
             fs::create_dir_all(self.data.join(name))?;
         }
@@ -645,7 +645,7 @@ impl Layout {
         locator.extend_from_slice(verity.as_os_str().as_bytes());
         fs::write(self.runtime.join("fs-verity-root"), locator)?;
         // The data filesystem's fscrypt keyring and policy roots (ADR 0016).
-        aim_storage::fscrypt::Owner::prepare(&self.runtime, &self.data)?;
+        let owner = aim_storage::fscrypt::Owner::prepare(&self.runtime, &self.data)?;
         // The mount point of /data/user/0, a symlink to /data/data in
         // earlier layouts (#221).
         let user0 = self.data.join("data/user/0");
@@ -655,9 +655,9 @@ impl Layout {
         fs::create_dir_all(&user0)?;
         let old = self.data.join("run");
         if old != self.runtime && old.join(RUNTIME_MARKER).exists() {
-            return remove_in_background(old);
+            return Ok((remove_in_background(old)?, owner));
         }
-        Ok(Sweep(None))
+        Ok((Sweep(None), owner))
     }
 }
 
