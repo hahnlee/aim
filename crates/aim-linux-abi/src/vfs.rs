@@ -3331,20 +3331,22 @@ pub fn resolve_checked_new(
 /// the lock and host path only when names need translation.
 fn dir_lock(
     dir: &str,
+    host: &mut PathBuf,
     unlocked: &mut Option<PathBuf>,
     stat: Option<&libc::stat>,
 ) -> Result<Option<(Lock, CString)>, Errno> {
-    let (host, area) = lookup(dir);
+    let area = lookup_into(dir, host);
     if unlocked.as_ref().is_some_and(|root| host.starts_with(root))
-        || crate::sys::fscrypt::off_data(&host, area)?
+        || crate::sys::fscrypt::off_data(host, area)?
     {
         return Ok(None);
     }
-    let path = host_cstring(host)?;
+    let mut buf = [0; 256];
+    let path = host_name(host, &mut buf).ok_or(errno::EINVAL)?;
     match crate::sys::fscrypt::path_lock(&path, stat)? {
-        lock @ Lock::Locked(..) => Ok(Some((lock, path))),
+        lock @ Lock::Locked(..) => Ok(Some((lock, path.into_owned()))),
         Lock::Unlocked => {
-            *unlocked = Some(OsString::from_vec(path.into_bytes()).into());
+            *unlocked = Some(std::mem::take(host));
             Ok(None)
         }
         Lock::Plain => Ok(None),
@@ -3360,6 +3362,7 @@ struct Walk {
     /// The host path of the last encrypted directory passed whose key is
     /// present ([`dir_lock`]).
     unlocked: Option<PathBuf>,
+    lock_path: PathBuf,
 }
 
 impl Walk {
@@ -3370,6 +3373,7 @@ impl Walk {
             guest,
             host: None,
             unlocked: None,
+            lock_path: PathBuf::new(),
         }
     }
 
@@ -3392,6 +3396,7 @@ impl Walk {
     fn lock(&mut self, stat: Option<&libc::stat>) -> Result<Option<(Lock, CString)>, Errno> {
         dir_lock(
             self.host.as_deref().unwrap_or(&self.guest),
+            &mut self.lock_path,
             &mut self.unlocked,
             stat,
         )
