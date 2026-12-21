@@ -148,25 +148,25 @@ pub const PROPERTY_CONTEXTS_FILES_RAMDISK: &[&str] = &[
 // TrieBuilder
 
 #[derive(Debug)]
-struct EntryBuilder {
-    name: String,
-    context: Option<String>,
-    type_: Option<String>,
+struct EntryBuilder<'a> {
+    name: &'a str,
+    context: Option<&'a str>,
+    type_: Option<&'a str>,
 }
 
 #[derive(Debug)]
-struct BuilderNode {
-    entry: EntryBuilder,
-    children: Vec<BuilderNode>,
-    prefixes: Vec<EntryBuilder>,
-    exact_matches: Vec<EntryBuilder>,
+struct BuilderNode<'a> {
+    entry: EntryBuilder<'a>,
+    children: Vec<BuilderNode<'a>>,
+    prefixes: Vec<EntryBuilder<'a>>,
+    exact_matches: Vec<EntryBuilder<'a>>,
 }
 
-impl BuilderNode {
-    fn new(name: &str) -> Self {
+impl<'a> BuilderNode<'a> {
+    fn new(name: &'a str) -> Self {
         Self {
             entry: EntryBuilder {
-                name: name.to_string(),
+                name,
                 context: None,
                 type_: None,
             },
@@ -176,7 +176,7 @@ impl BuilderNode {
         }
     }
 
-    fn child_index_or_add(&mut self, name: &str) -> usize {
+    fn child_index_or_add(&mut self, name: &'a str) -> usize {
         if let Some(index) = self.children.iter().position(|c| c.entry.name == name) {
             return index;
         }
@@ -185,30 +185,30 @@ impl BuilderNode {
     }
 }
 
-struct TrieBuilder {
-    root: BuilderNode,
-    contexts: BTreeSet<String>,
-    types: BTreeSet<String>,
+struct TrieBuilder<'a> {
+    root: BuilderNode<'a>,
+    contexts: BTreeSet<&'a str>,
+    types: BTreeSet<&'a str>,
 }
 
-impl TrieBuilder {
-    fn new(default_context: &str, default_type: &str) -> Self {
+impl<'a> TrieBuilder<'a> {
+    fn new(default_context: &'a str, default_type: &'a str) -> Self {
         let mut root = BuilderNode::new("root");
-        root.entry.context = Some(default_context.to_string());
-        root.entry.type_ = Some(default_type.to_string());
+        root.entry.context = Some(default_context);
+        root.entry.type_ = Some(default_type);
         Self {
             root,
-            contexts: BTreeSet::from([default_context.to_string()]),
-            types: BTreeSet::from([default_type.to_string()]),
+            contexts: BTreeSet::from([default_context]),
+            types: BTreeSet::from([default_type]),
         }
     }
 
-    fn add(&mut self, entry: &PropertyInfoEntry) -> Result<(), String> {
+    fn add(&mut self, entry: &'a PropertyInfoEntry) -> Result<(), String> {
         // StringPointerFromContainer inserts even when the entry then fails.
-        self.contexts.insert(entry.context.clone());
-        self.types.insert(entry.type_.clone());
-        let context = Some(entry.context.clone());
-        let type_ = Some(entry.type_.clone());
+        self.contexts.insert(entry.context.as_str());
+        self.types.insert(entry.type_.as_str());
+        let context = Some(entry.context.as_str());
+        let type_ = Some(entry.type_.as_str());
 
         let mut pieces = entry.name.split('.');
         let last = pieces.next_back().unwrap();
@@ -233,7 +233,7 @@ impl TrieBuilder {
                 ));
             }
             node.exact_matches.push(EntryBuilder {
-                name: last.to_owned(),
+                name: last,
                 context,
                 type_,
             });
@@ -245,7 +245,7 @@ impl TrieBuilder {
                 ));
             }
             node.prefixes.push(EntryBuilder {
-                name: last.to_owned(),
+                name: last,
                 context,
                 type_,
             });
@@ -303,12 +303,12 @@ const TRIE_NODE_SIZE: usize = 28;
 
 struct Serializer<'a> {
     arena: Arena,
-    contexts: &'a [String],
-    types: &'a [String],
+    contexts: &'a [&'a str],
+    types: &'a [&'a str],
 }
 
 impl Serializer<'_> {
-    fn serialize_strings(&mut self, strings: &[String]) {
+    fn serialize_strings(&mut self, strings: &[&str]) {
         let count_offset = self.arena.allocate(4);
         self.arena.write_u32(count_offset, strings.len() as u32);
         let array = self.arena.allocate(4 * strings.len());
@@ -318,20 +318,20 @@ impl Serializer<'_> {
         }
     }
 
-    fn index_of(set: &[String], value: &Option<String>) -> u32 {
+    fn index_of(set: &[&str], value: Option<&str>) -> u32 {
         match value {
             Some(value) if !value.is_empty() => set
-                .binary_search(value)
+                .binary_search(&value)
                 .map_or(u32::MAX, |index| index as u32),
             _ => u32::MAX,
         }
     }
 
-    fn write_property_entry(&mut self, entry: &EntryBuilder) -> u32 {
-        let context_index = Self::index_of(self.contexts, &entry.context);
-        let type_index = Self::index_of(self.types, &entry.type_);
+    fn write_property_entry(&mut self, entry: &EntryBuilder<'_>) -> u32 {
+        let context_index = Self::index_of(self.contexts, entry.context);
+        let type_index = Self::index_of(self.types, entry.type_);
         let offset = self.arena.allocate(PROPERTY_ENTRY_SIZE);
-        let name_offset = self.arena.allocate_string(&entry.name);
+        let name_offset = self.arena.allocate_string(entry.name);
         self.arena.write_u32(offset, name_offset);
         self.arena.write_u32(offset + 4, entry.name.len() as u32);
         self.arena.write_u32(offset + 8, context_index);
@@ -339,7 +339,7 @@ impl Serializer<'_> {
         offset
     }
 
-    fn write_trie_node(&mut self, node: &BuilderNode) -> u32 {
+    fn write_trie_node(&mut self, node: &BuilderNode<'_>) -> u32 {
         let trie = self.arena.allocate(TRIE_NODE_SIZE);
         let entry = self.write_property_entry(&node.entry);
         self.arena.write_u32(trie, entry);
