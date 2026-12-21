@@ -216,7 +216,10 @@ without the early ZVec munlock ENOMEM messages. The same normalization
 applies to msync and the source of mremap (#3353), preserving the fixed
 destination. For process_vm_readv and process_vm_writev (#3355), local
 buffers follow the calling thread's tagged-address control while remote
-ranges are untagged independently. The original bionic memory and ptrace
+ranges are untagged independently. Each iovec list uses inline storage
+for up to eight entries. Across six interleaved runs per build of 30,000
+self-reads, median time per eight-entry call moved from 2.888 to 2.845 µs.
+This microbenchmark does not establish a boot gain. The bionic memory and ptrace
 suites and two fresh boots passed.
 
 Four instrumented odrefresh launches reached the first guest syscall

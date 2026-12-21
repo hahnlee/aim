@@ -2193,9 +2193,10 @@ pub fn process_vm_rw(write: bool, a: [u64; 6]) -> i64 {
     if flags != 0 || lcnt > 1024 || rcnt > 1024 {
         return -(EINVAL as i64);
     }
-    // SAFETY: guest iovec arrays of the given counts.
-    let iov = |p: u64, n: u64, addr: fn(u64) -> u64| -> Result<Vec<(u64, u64)>, i32> {
-        let mut vectors = Vec::new();
+    // Match Linux UIO_FASTIOV for both local and remote arrays.
+    type Ranges = smallvec::SmallVec<[(u64, u64); 8]>;
+    let iov = |p: u64, n: u64, addr: fn(u64) -> u64| -> Result<Ranges, i32> {
+        let mut vectors = Ranges::with_capacity(n as usize);
         for index in 0..n {
             let vector = user_read!(p + index * 16, [u64; 2]);
             if vector[1] != 0 {
