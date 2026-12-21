@@ -3089,9 +3089,7 @@ mod tests {
         assert_eq!(owner(&format!("{base}/sym")).0, 1001);
         assert_eq!(owner(&b).0, 10123);
 
-        // A second boot starts with a fresh runtime directory: the owners
-        // are still there (#261).
-        let _ = std::fs::remove_file(dir.join("run/fs-attrs"));
+        assert!(!dir.join("run/fs-attrs").exists());
         assert_eq!(owner(&b), (10123, 10123, 0o640));
         assert_eq!(owner(&base), (1000, 1000, 0o771));
     }
@@ -3114,11 +3112,7 @@ mod tests {
             mode: Some(0o751),
         };
         attrs::record(attrs::Host::Image(&h), || guest.clone(), a);
-        let table = std::fs::read_to_string(dir.join("run/fs-attrs")).unwrap();
-        assert!(
-            table.contains(&format!("{guest}\t1000\t1001\t751\n")),
-            "{table}"
-        );
+        assert!(!dir.join("run/fs-attrs").exists());
         assert_eq!(owner(&guest), (1000, 1001, 0o751));
     }
 

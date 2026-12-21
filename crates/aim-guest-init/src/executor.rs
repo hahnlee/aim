@@ -1553,7 +1553,7 @@ mod cgroup_tests {
             Some(directory.join("run")),
         );
         layout.prepare().unwrap();
-        let mut fs = FsOps::new(layout.path_map(), layout.fs_attrs_file(), true);
+        let mut fs = FsOps::new(layout.path_map(), layout.runtime.clone(), true);
         let hierarchy = crate::fsops::CgroupV1 {
             controller: Controller::Cpuset,
             path: "/dev/cpuset".into(),
@@ -1617,7 +1617,7 @@ mod cgroup_tests {
             Some(directory.join("run")),
         );
         layout.prepare().unwrap();
-        let mut fs = FsOps::new(layout.path_map(), layout.fs_attrs_file(), true);
+        let mut fs = FsOps::new(layout.path_map(), layout.runtime.clone(), true);
         fs.mount("cgroup2", "none", "/sys/fs/cgroup", &[]).unwrap();
         let root = layout.cgroup_dir();
         let before = std::fs::metadata(&root).unwrap();
@@ -1797,7 +1797,7 @@ mod apex_linkerconfig_tests {
             rlimits: vec![],
             boot_epoch: Instant::now(),
         };
-        let fs = FsOps::new(first, layout.fs_attrs_file(), true);
+        let fs = FsOps::new(first, layout.runtime.clone(), true);
         let mut executor = GuestExecutor::new(props, Box::new(launcher), planner, fs, None);
         let exits = Arc::new(AtomicBool::new(false));
         executor.child_exits = Some(exits.clone());

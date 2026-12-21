@@ -892,10 +892,7 @@ mod tests {
         drop(held);
         // A durable metadata failure must fail allocation and close its new
         // master, rather than report an unowned successful terminal.
-        let journal = crate::vfs::runtime_dir().unwrap().join("fs-attrs");
-        let saved = journal.with_extension("pty-test-saved");
-        std::fs::rename(&journal, &saved).unwrap();
-        std::fs::create_dir(&journal).unwrap();
+        attrs::FAIL_ATTRS.with(|fail| fail.set(true));
         let failed = fs::openat_as(
             [
                 crate::vfs::LINUX_AT_FDCWD as u64,
@@ -907,9 +904,7 @@ mod tests {
             ],
             &shell,
         );
-        std::fs::remove_dir(&journal).unwrap();
-        std::fs::rename(saved, journal).unwrap();
-        assert_eq!(failed, -(crate::errno::EISDIR as i64));
+        assert_eq!(failed, -(crate::errno::ENOSPC as i64));
         assert!(crate::vfs::remove_mount("/dev").unwrap());
         std::fs::remove_dir_all(device).unwrap();
     }

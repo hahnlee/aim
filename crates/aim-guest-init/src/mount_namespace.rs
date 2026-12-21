@@ -536,7 +536,7 @@ mod tests {
         let mut child = Child(child);
         let child_process = ProcessIdentity::running(child.0.id() as i32).unwrap();
         process_namespace::register_mount_namespace(&table, child_process, bootstrap.id()).unwrap();
-        let mut ops = FsOps::new(map, root.join("attrs"), true);
+        let mut ops = FsOps::new(map, root.clone(), true);
         ops.set_path_map_file(layout.path_map_file());
         ops.set_mount_namespaces(owner);
         ops.enter_default_mount_namespace().unwrap();

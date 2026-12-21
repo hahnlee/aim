@@ -17,7 +17,6 @@
 //!   no other file can be made there.
 
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -121,9 +120,8 @@ pub struct FsOps {
     pub map: PathMap,
     /// Perform changes; a dry run only describes them.
     pub apply: bool,
-    attrs_file: PathBuf,
+    runtime: PathBuf,
     generation: Option<InodeState>,
-    attrs_writer: Option<fs::File>,
     kernfs_values: Vec<(String, String)>,
     attrs: Vec<AttrRecord>,
     /// Mount points of kernel filesystems that are not mounted here
@@ -166,13 +164,12 @@ pub const CGROUP_REASON: &str =
 type FsResult = Result<Effect, String>;
 
 impl FsOps {
-    pub fn new(map: PathMap, attrs_file: PathBuf, apply: bool) -> Self {
+    pub fn new(map: PathMap, runtime: PathBuf, apply: bool) -> Self {
         Self {
             map,
             apply,
-            attrs_file,
+            runtime,
             generation: None,
-            attrs_writer: None,
             kernfs_values: Vec::new(),
             attrs: Vec::new(),
             unmounted: Vec::new(),
@@ -511,41 +508,26 @@ impl FsOps {
                     crate::guest_inode::GuestInode { uid, gid, mode },
                 )
                 .is_ok();
-            if !on_inode && let Err(error) = self.append_attrs(&record) {
-                self.attrs_writer = None;
-                eprintln!("guest-init: fs-attrs: {error}");
-            }
-            if let Err(error) = self.advance_metadata_generation() {
-                eprintln!("guest-init: metadata generation: {error}");
+            let result = self.metadata_state().and_then(|state| {
+                if on_inode {
+                    state.epoch().fetch_add(1, Ordering::Release);
+                    Ok(())
+                } else {
+                    state.append_attrs(&record.line())
+                }
+            });
+            if let Err(error) = result {
+                eprintln!("guest-init: metadata: {error}");
             }
         }
         self.attrs.push(record);
     }
 
-    // The table is append-only and shared with guest processes.
-    fn append_attrs(&mut self, record: &AttrRecord) -> std::io::Result<()> {
-        let writer = match &mut self.attrs_writer {
-            Some(file) => file,
-            None => self.attrs_writer.insert(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.attrs_file)?,
-            ),
-        };
-        writer.write_all(record.line().as_bytes())
-    }
-
-    fn advance_metadata_generation(&mut self) -> std::io::Result<()> {
-        let Some(runtime) = self.attrs_file.parent() else {
-            return Ok(());
-        };
-        let generation = match &self.generation {
-            Some(generation) => generation,
-            None => self.generation.insert(InodeState::open(runtime)?),
-        };
-        generation.epoch().fetch_add(1, Ordering::Release);
-        Ok(())
+    fn metadata_state(&mut self) -> std::io::Result<&InodeState> {
+        if self.generation.is_none() {
+            self.generation = Some(InodeState::open(&self.runtime)?);
+        }
+        Ok(self.generation.as_ref().unwrap())
     }
 
     fn record_kernfs(&mut self, resolved: &Resolved, content: &str) -> FsResult {
@@ -1073,24 +1055,20 @@ mod tests {
     }
 
     #[test]
-    fn metadata_updates_are_visible_between_writers_and_retry_failed_opens() {
+    fn metadata_updates_are_visible_between_writers() {
         let (_root, layout) = temp_layout("metadata");
-        let table = layout.fs_attrs_file();
+        let table = layout.runtime.clone();
         let state = InodeState::open(&layout.runtime).unwrap();
         let mut first = FsOps::new(layout.path_map(), table.clone(), true);
         let mut second = FsOps::new(layout.path_map(), table.clone(), true);
-        fs::create_dir(&table).unwrap();
-        first.chmod(0o755, "/system/bin").unwrap();
-        assert!(first.attrs_writer.is_none());
-        assert!(first.generation.is_some());
-        fs::remove_dir(&table).unwrap();
+        assert!(!table.join("fs-attrs").exists());
         state.epoch().store(7, Ordering::Release);
         let mut expected = String::new();
         for i in 0..3 {
             let writer = if i == 1 { &mut second } else { &mut first };
             writer.chmod(0o700 + i as u32, "/system/bin").unwrap();
             expected.push_str(&writer.attrs().last().unwrap().line());
-            assert_eq!(fs::read_to_string(&table).unwrap(), expected);
+            assert_eq!(state.attrs(), expected.as_bytes());
             assert_eq!(state.epoch().load(Ordering::Acquire), 8 + i as u64);
         }
     }
@@ -1098,7 +1076,7 @@ mod tests {
     #[test]
     fn init_storage_bind_and_slave_keep_explicit_namespace_relations() {
         let (_root, layout) = temp_layout("storage-propagation");
-        let mut ops = FsOps::new(layout.path_map(), layout.fs_attrs_file(), true);
+        let mut ops = FsOps::new(layout.path_map(), layout.runtime.clone(), true);
         ops.set_path_map_file(layout.path_map_file());
         ops.mkdir("/mnt/user", Some(0o755), None, None).unwrap();
         ops.mkdir("/mnt/user/0", Some(0o755), None, None).unwrap();
@@ -1137,7 +1115,7 @@ mod tests {
     #[test]
     fn init_bind_mounts_become_path_map_entries() {
         let (_root, layout) = temp_layout("bind");
-        let mut ops = FsOps::new(layout.path_map(), layout.fs_attrs_file(), true);
+        let mut ops = FsOps::new(layout.path_map(), layout.runtime.clone(), true);
         ops.set_path_map_file(layout.path_map_file());
         ops.mkdir("/data/user_de", Some(0o711), None, None).unwrap();
         ops.mkdir("/data/user_de/0", Some(0o771), None, None)
@@ -1198,7 +1176,7 @@ mod tests {
     #[test]
     fn commands_act_on_mapped_areas() {
         let (_root, layout) = temp_layout("areas");
-        let mut ops = FsOps::new(layout.path_map(), layout.fs_attrs_file(), true);
+        let mut ops = FsOps::new(layout.path_map(), layout.runtime.clone(), true);
         assert!(matches!(
             ops.mkdir("/data/misc", Some(0o1771), Some(1000), Some(1000))
                 .unwrap(),
@@ -1252,7 +1230,8 @@ mod tests {
                 mode: None
             })
         );
-        let table = fs::read_to_string(layout.fs_attrs_file()).unwrap();
+        let journal = InodeState::open(&layout.runtime).unwrap();
+        let table = std::str::from_utf8(journal.attrs()).unwrap();
         assert!(!table.contains("/data/"), "{table}");
         assert!(table.contains("\t0\t0\t755\n"), "{table}");
         // Each recording moved the layer's metadata generation.
