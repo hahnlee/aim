@@ -10,10 +10,8 @@
 //!
 //! Paths with no writable host inode (the read-only image, which init
 //! `chown`s and `chmod`s, and synthesized `/proc` and `/sys` entries) are
-//! recorded in `<runtime>/fs-attrs` instead, as `<guest path>\t<uid|->\t
-//! <gid|->\t<octal mode|->` lines keyed by the path in its area
-//! (`vfs::attr_key`); the latest line wins field by field. That table is
-//! small and written almost only by init at boot.
+//! recorded in the runtime's shared append-only ownership journal.
+//! Each reader applies new records in order, field by field.
 //!
 //! Precedence: the guest attribute (its unrecorded fields are root's and
 //! the host permission bits); without one, the table, then an image file's
@@ -24,8 +22,6 @@
 use super::cred::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH};
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::io::Write;
-use std::path::PathBuf;
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicU32, AtomicU64, Ordering},
@@ -255,29 +251,27 @@ fn change(host: Host, call: impl Fn() -> i32) -> Result<bool, crate::errno::Errn
     result.map(|()| true)
 }
 
+#[derive(Default)]
 struct Table {
-    /// (size, mtime) of the file when read.
-    stamp: (i64, i64),
-    /// The metadata generation ([`mode_epoch`]) when the stamp was taken:
-    /// every writer of the table moves it after appending, so the table
-    /// is not looked at again while it stays.
-    epoch: Option<u64>,
+    consumed: usize,
     map: HashMap<String, Attr>,
 }
 
-static TABLE: Mutex<Option<Table>> = Mutex::new(None);
-
-fn file() -> Option<PathBuf> {
-    vfs::runtime_dir().map(|d| d.join("fs-attrs"))
-}
+static TABLE: std::sync::LazyLock<Mutex<Table>> = std::sync::LazyLock::new(Mutex::default);
 
 #[cfg(test)]
 pub(crate) fn tests_parse(text: &str) -> usize {
     parse(text).len()
 }
 
+#[cfg(test)]
 fn parse(text: &str) -> HashMap<String, Attr> {
     let mut map: HashMap<String, Attr> = HashMap::new();
+    apply_lines(&mut map, text);
+    map
+}
+
+fn apply_lines(map: &mut HashMap<String, Attr>, text: &str) {
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let [path, uid, gid, mode] = f[..] else {
@@ -296,7 +290,6 @@ fn parse(text: &str) -> HashMap<String, Attr> {
             e.mode = Some(v);
         }
     }
-    map
 }
 
 /// The table's attributes of a guest path.
@@ -311,38 +304,17 @@ fn table_lookup(guest: &str) -> Attr {
     }))
 }
 fn table_lookup_key(key: &str) -> Attr {
-    let Some(path) = file() else {
+    let Ok(state) = inode_state() else {
         return Attr::default();
     };
-    let epoch = mode_epoch().ok().map(|epoch| epoch.load(Ordering::Acquire));
-    let mut t = TABLE.lock().unwrap();
-    if epoch.is_none() || t.as_ref().is_none_or(|t| t.epoch != epoch) {
-        let Ok(md) = std::fs::metadata(&path) else {
-            return Attr::default();
-        };
-        use std::os::unix::fs::MetadataExt;
-        let stamp = (
-            md.size() as i64,
-            md.mtime_nsec() + md.mtime() * 1_000_000_000,
-        );
-        match t.as_mut() {
-            Some(table) if table.stamp == stamp => table.epoch = epoch,
-            _ => {
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                *t = Some(Table {
-                    stamp,
-                    epoch,
-                    map: parse(&text),
-                });
-            }
-        }
+    let mut table = TABLE.lock().unwrap();
+    let bytes = state.attrs();
+    if bytes.len() != table.consumed {
+        let text = std::str::from_utf8(&bytes[table.consumed..]).expect("UTF-8 ownership records");
+        apply_lines(&mut table.map, text);
+        table.consumed = bytes.len();
     }
-    t.as_ref()
-        .unwrap()
-        .map
-        .get(key)
-        .copied()
-        .unwrap_or_default()
+    table.map.get(key).copied().unwrap_or_default()
 }
 
 // Darwin devfs does not carry writable guest xattrs. Its allocated character
@@ -379,8 +351,15 @@ pub(super) fn character_attributes(host: Host) -> Result<Option<Attr>, crate::er
 fn table_record(guest: &str, a: Attr) -> Result<(), crate::errno::Errno> {
     table_record_key(&vfs::attr_key(guest), a)
 }
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_ATTRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 fn table_record_key(key: &str, a: Attr) -> Result<(), crate::errno::Errno> {
-    let path = file().ok_or(crate::errno::EIO)?;
+    #[cfg(test)]
+    if FAIL_ATTRS.with(|fail| fail.replace(false)) {
+        return Err(crate::errno::ENOSPC);
+    }
     let field = |v: Option<u32>| v.map_or("-".to_string(), |v| v.to_string());
     let line = format!(
         "{}\t{}\t{}\t{}\n",
@@ -389,18 +368,9 @@ fn table_record_key(key: &str, a: Attr) -> Result<(), crate::errno::Errno> {
         field(a.gid),
         a.mode.map_or("-".to_string(), |m| format!("{m:o}"))
     );
-    // One append-mode write per line, so concurrent writers do not
-    // interleave.
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
-    file.write_all(line.as_bytes())
-        .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?;
-    // Lookups read the table again once the generation moves.
-    mode_epoch()?.fetch_add(1, Ordering::Release);
-    Ok(())
+    inode_state()?
+        .append_attrs(&line)
+        .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))
 }
 
 /// An inode's attributes as last read, valid while its ctime is (every
@@ -1260,6 +1230,7 @@ mod tests {
         let host = Host::Fd(file.as_raw_fd());
         let stat = host_stat(host).unwrap();
         println!("inode-child-ready");
+        use std::io::Write as _;
         std::io::stdout().flush().unwrap();
         with_inode_lock(host, &stat, || {
             record_checked(
@@ -1434,26 +1405,18 @@ mod tests {
     }
 
     #[test]
-    fn the_table_is_read_again_only_when_the_generation_moves() {
+    fn readers_merge_new_records_from_another_handle() {
         let (_guard, _root) = crate::vfs::test_view();
-        let append = |uid: u32| {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(file().unwrap())
-                .unwrap();
-            file.write_all(format!("/table-generation\t{uid}\t-\t-\n").as_bytes())
-                .unwrap();
-        };
-        let advance = || mode_epoch().unwrap().fetch_add(1, Ordering::Release);
-        append(1234);
-        advance();
+        let writer = InodeState::open(vfs::runtime_dir().unwrap()).unwrap();
+        writer
+            .append_attrs("/table-generation\t1234\t42\t-\n")
+            .unwrap();
         assert_eq!(table_lookup_key("/table-generation").uid, Some(1234));
-        // A writer appends, then moves the generation (guest-init too).
-        append(4321);
-        assert_eq!(table_lookup_key("/table-generation").uid, Some(1234));
-        advance();
-        assert_eq!(table_lookup_key("/table-generation").uid, Some(4321));
+        writer
+            .append_attrs("/table-generation\t4321\t-\t-\n")
+            .unwrap();
+        let a = table_lookup_key("/table-generation");
+        assert_eq!((a.uid, a.gid), (Some(4321), Some(42)));
     }
 
     /// A creation records its owner and its mode in one attribute write,
@@ -1602,14 +1565,8 @@ mod tests {
             ),
             Err(crate::errno::EBADF)
         );
-        let path = file().unwrap();
-        let backup = path.with_extension("checked-record-backup");
-        let previous = path.exists();
-        if previous {
-            std::fs::rename(&path, &backup).unwrap();
-        }
-        std::fs::create_dir(&path).unwrap();
-        let fixture = path.with_extension("readonly-fixture");
+        let fixture = vfs::runtime_dir().unwrap().join("readonly-fixture");
+        FAIL_ATTRS.with(|fail| fail.set(true));
         std::fs::write(&fixture, b"readonly").unwrap();
         use std::os::unix::ffi::OsStrExt;
         let image = std::ffi::CString::new(fixture.as_os_str().as_bytes()).unwrap();
@@ -1621,12 +1578,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        std::fs::remove_dir(&path).unwrap();
         std::fs::remove_file(fixture).unwrap();
-        if previous {
-            std::fs::rename(&backup, &path).unwrap();
-        }
-        assert_eq!(result, Err(crate::errno::EISDIR));
+        assert_eq!(result, Err(crate::errno::ENOSPC));
     }
 
     #[test]

@@ -472,9 +472,6 @@ impl Layout {
     pub fn path_map_file(&self) -> PathBuf {
         self.runtime.join("path-map")
     }
-    pub fn fs_attrs_file(&self) -> PathBuf {
-        self.runtime.join("fs-attrs")
-    }
     pub fn sockets_file(&self) -> PathBuf {
         self.runtime.join("sockets")
     }

@@ -2,6 +2,15 @@
 
 [Boot timeline](timeline.md)
 
+## Shared ownership journal
+
+After four warmup boots, eight interleaved pairs per mode compared the
+file and shared-memory implementations. Median fresh boot was 1784.5 vs
+1786.2 ms and restart was 1390.9 vs 1376.9 ms. Restart improved in six
+pairs and fresh boot in four. Median footprint at completion rose by
+12 MiB fresh and fell by 5 MiB on restart. All 32 boots verified odsign.
+Only the file build created `fs-attrs`.
+
 ## App data setup
 
 Binder transaction 5 and the installd target TID distinguish the deferred

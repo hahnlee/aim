@@ -298,7 +298,7 @@ thread's working directory with `pthread_fchdir_np(dirfd)` for the duration
 of the call (`src/unixsock.rs`). The layer should do the same. It must return
 the guest path, not the host path, from `getsockname`/`getpeername`.
 
-## 6. Ownership and modes: on the inode, and `<runtime>/fs-attrs`
+## 6. Inode ownership and the shared fallback table
 
 The host cannot `chown` to Android ids. The guest owner and mode of a file
 with a writable host inode (the path map's `rw`, `cgroup2` and `bpf` areas,
@@ -326,8 +326,11 @@ inode.
 
 Paths with no writable host inode (the read-only image, whose directories
 init `mkdir`s and `chmod`s, and `/proc` or `/sys` entries with no host file)
-are recorded in the per-boot table `<runtime>/fs-attrs`, one tab-separated
-line per change:
+use the runtime's shared kernfs mapping. Writers serialize appends to a
+sparse 64 MiB arena and publish the new length only after copying a complete
+record. A full arena returns `ENOSPC`. Readers apply only the newly published
+suffix to their local maps. The journal retires with the runtime and uses one
+tab-separated line per change.
 
 ```
 <guest path>	<uid|->	<gid|->	<octal mode|->

@@ -1708,7 +1708,7 @@ pub fn root() -> &'static Path {
     &vfs().root
 }
 
-/// The guest-init runtime directory (`<runtime>/fs-attrs`, `sockets`,
+/// The guest-init runtime directory (`sockets`,
 /// `identity`), when running under a path map.
 pub fn runtime_dir() -> Option<&'static Path> {
     VFS.get()?.runtime.as_deref()

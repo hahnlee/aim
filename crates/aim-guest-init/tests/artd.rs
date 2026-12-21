@@ -69,7 +69,7 @@ fn fixture(tag: &str) -> (common::TempDir, GuestExecutor) {
         rlimits: vec![],
         boot_epoch: Instant::now(),
     };
-    let fs = FsOps::new(layout.path_map(), layout.fs_attrs_file(), false);
+    let fs = FsOps::new(layout.path_map(), layout.runtime.clone(), false);
     let mut executor = GuestExecutor::new(props, Box::new(launcher), planner, fs, Some(allowed()));
     executor.sync_services(&parsed.services);
     (root, executor)

@@ -43,7 +43,7 @@ struct Table {
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
-    records: [Arena; 9],
+    records: [Arena; 10],
     keyring: crate::fscrypt::Keyring,
     mount_ids: AtomicU64,
     propagation: AtomicU64,
@@ -76,6 +76,7 @@ pub(crate) enum Kind {
     Groups,
     Bpf,
     Hooks,
+    FsAttrs,
 }
 pub(crate) struct Records {
     region: Arc<Region>,
@@ -707,6 +708,34 @@ pub struct Creations {
 }
 
 impl InodeState {
+    /// Append one fallback ownership record. Only the unpublished suffix
+    /// is writable, even after recovery from a dead writer.
+    pub fn append_attrs(&self, line: &str) -> io::Result<()> {
+        let records = Records::acquire(self.0.clone(), Kind::FsAttrs)?;
+        let start = records.len();
+        let end = start
+            .checked_add(line.len())
+            .filter(|&n| n <= CAPACITY)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSPC))?;
+        // SAFETY: the arena lock excludes other writers and the range is
+        // in bounds and disjoint from all previously published records.
+        unsafe {
+            std::ptr::copy_nonoverlapping(line.as_ptr(), records.data().add(start), line.len())
+        };
+        records.grow(end)?;
+        self.epoch().fetch_add(1, Release);
+        Ok(())
+    }
+
+    /// The published prefix is immutable for the runtime's lifetime.
+    pub fn attrs(&self) -> &[u8] {
+        // SAFETY: the state pins this mapping. Acquire pairs with grow's
+        // release store and later writers touch only the remaining space.
+        let arena = unsafe { &(*(self.0.0 as *const Table)).records[Kind::FsAttrs as usize] };
+        let len = (arena.len.load(Acquire) as usize).min(CAPACITY);
+        unsafe { std::slice::from_raw_parts(arena.data.0.get().cast(), len) }
+    }
+
     pub(crate) fn process_index(&self) -> io::Result<Records> {
         Records::acquire(self.0.clone(), Kind::ProcIndex)
     }

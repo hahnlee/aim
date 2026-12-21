@@ -1198,7 +1198,7 @@ impl Boot {
             rlimits: Vec::new(),
             boot_epoch: epoch,
         };
-        let mut fs = FsOps::new(map, layout.fs_attrs_file(), options.mode == RunMode::Run);
+        let mut fs = FsOps::new(map, layout.runtime.clone(), options.mode == RunMode::Run);
         fs.set_path_map_file(layout.path_map_file());
         if let Some(owner) = mount_namespaces {
             fs.set_mount_namespaces(owner);

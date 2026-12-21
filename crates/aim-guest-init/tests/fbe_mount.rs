@@ -53,7 +53,7 @@ fn boot(root: &Path, image: &Path) -> GuestExecutor {
         rlimits: vec![],
         boot_epoch: Instant::now(),
     };
-    let fs = FsOps::new(layout.path_map(), layout.fs_attrs_file(), false);
+    let fs = FsOps::new(layout.path_map(), layout.runtime.clone(), false);
     let mut executor = GuestExecutor::new(props, Box::new(launcher), planner, fs, None);
     let data = DataMount::start(layout, None, None, None, Instant::now()).unwrap();
     executor.data = Some(Rc::new(RefCell::new(data)));
