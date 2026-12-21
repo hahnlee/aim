@@ -290,10 +290,8 @@ impl AreaReader {
             *self.info.lock().unwrap() = None;
             invalid(PROPERTY_INFO, e)
         })?;
-        let (index, _) = info.property_info_indexes(name);
-        let context = *info
-            .contexts()
-            .get(index as usize)
+        let context = info
+            .context_for(name)
             .ok_or_else(|| invalid(PROPERTY_INFO, format!("no context for {name}")))?;
         let area = self.mapping(context)?;
         // SAFETY: the mapping is page aligned and lives as long as `area`;
@@ -396,9 +394,7 @@ fn create_files(dir: &Path, names: &[String]) -> HashMap<String, io::Result<Mmap
 /// which costs 1-3 ms in a guest process while this process holds the file
 /// mapped writable (the host's endpoint security agent, #337).
 pub fn share_areas(properties: &Properties, server: &Server) {
-    let areas = properties.areas();
-    let all = areas.contexts().iter().filter_map(|c| areas.area(c));
-    for area in all.chain([areas.serial_area()]) {
+    for area in properties.areas().all_areas() {
         if let AreaBacking::Mapped(m) = area.memory()
             && let Ok(entry) = mach::share_read_only(m.base as u64, m.len as u64)
         {
@@ -594,13 +590,20 @@ mod tests {
 
     #[test]
     fn area_reader_follows_the_shared_areas_and_retries_what_is_missing() {
-        use aim_android_init::props::build_trie;
+        use aim_android_init::props::{PropertyInfoEntry, build_trie};
 
         let dir = std::env::temp_dir().join(format!("aim-area-reader-{}", std::process::id()));
         let reader = AreaReader::new(&dir);
         assert!(reader.get("debug.value").is_err());
-        let info = build_trie(&[], "u:object_r:default_prop:s0", "string").unwrap();
+        let entry = PropertyInfoEntry::new("debug.", "u:object_r:debug_prop:s0", "string", false);
+        let info = build_trie(&[entry], "u:object_r:default_prop:s0", "string").unwrap();
         let mut service = mapped_properties(&dir, info).unwrap();
+        assert_eq!(service.areas().all_areas().count(), 3);
+        assert!(service.init_set("other.value", "fallback").is_success());
+        assert_eq!(
+            reader.get("other.value").unwrap().as_deref(),
+            Some("fallback")
+        );
         assert_eq!(reader.get("debug.value").unwrap(), None);
         for value in ["added", "updated", "a longer value than the first two"] {
             assert!(service.init_set("debug.value", value).is_success());

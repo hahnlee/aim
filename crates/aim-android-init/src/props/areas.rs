@@ -117,6 +117,11 @@ impl<M: AreaMemory> PropertyAreas<M> {
         Some(&self.areas[index])
     }
 
+    /// Context mappings in property_info order, followed by properties_serial.
+    pub fn all_areas(&self) -> impl Iterator<Item = &PropArea<M>> {
+        self.areas.iter().chain([&self.serial])
+    }
+
     pub fn serial_area(&self) -> &PropArea<M> {
         &self.serial
     }
@@ -249,10 +254,8 @@ pub fn read_from_dir(dir: &Path, name: &str) -> io::Result<Option<String>> {
     };
     let info = fs::read(dir.join(PROPERTY_INFO))?;
     let info = PropertyInfoArea::new(&info).map_err(|e| invalid(PROPERTY_INFO, e))?;
-    let (index, _) = info.property_info_indexes(name);
-    let context = *info
-        .contexts()
-        .get(index as usize)
+    let context = info
+        .context_for(name)
         .ok_or_else(|| invalid(PROPERTY_INFO, format!("no context for {name}")))?;
     let area = fs::read(dir.join(context))?;
     let area = PropAreaReader::new(&area).map_err(|e| invalid(context, e))?;

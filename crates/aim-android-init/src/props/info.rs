@@ -496,6 +496,12 @@ impl<'a> PropertyInfoArea<'a> {
         (0..self.num_contexts()).map(|i| self.context(i)).collect()
     }
 
+    /// Resolve one context without materializing the full context table.
+    pub fn context_for(&self, name: &str) -> Option<&'a str> {
+        let (index, _) = self.property_info_indexes(name);
+        (index < self.num_contexts()).then(|| self.context(index))
+    }
+
     fn root(&self) -> TrieNodeView {
         TrieNodeView {
             base: self.u32_at(20),
