@@ -245,6 +245,13 @@ faccessat per launch. A separate path trace of both launches in one boot
 attributed 361 opens and 347 access checks per launch to
 `/dev/__properties__`. This call window can extend past the first ART log.
 
+VFS walks stream the directory base before the relative path and reserve
+the component stack for symlink expansions. The host buffer includes the
+base length. In two interleaved comparisons of eight batches per build
+(10,000 calls per batch, resolving `../bin/linker64` from `/system/lib64`),
+median faccessat fell from 3.029 to 2.956 µs and 2.960 to 2.922 µs.
+Openat plus close moved in opposite directions by less than 0.03 µs.
+
 VFS walks size the guest buffer for the root slash, directory base and
 input path before appending components. In eight interleaved pairs of
 10,000 original bionic calls relative to a directory fd, including the
