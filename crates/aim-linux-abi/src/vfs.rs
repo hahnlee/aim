@@ -3182,28 +3182,28 @@ fn image_node(host: &OsStr) -> Option<ImageNode> {
     IMAGE_LINKS.read().as_ref()?.get(host).cloned()
 }
 
+/// Borrow the caller's buffer for short paths. Never truncate long names
+/// or accept embedded NULs.
+pub(crate) fn host_name<'a>(path: &Path, buf: &'a mut [u8]) -> Option<Cow<'a, std::ffi::CStr>> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= buf.len() {
+        return CString::new(bytes).ok().map(Cow::Owned);
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    buf[bytes.len()] = 0;
+    std::ffi::CStr::from_bytes_with_nul(&buf[..=bytes.len()])
+        .ok()
+        .map(Cow::Borrowed)
+}
+
 /// The target of `host` if it is a symlink, else (where an lstat found it)
 /// its stat: a walk's check of the directory it is then needs no stat of
 /// its own.
 fn link_target(host: &Path, area: Area) -> ImageNode {
     let node = |host: &Path| {
-        // Most walks fit the host path and its terminator on the stack.
-        // Keep the full path for longer names and reject embedded NULs.
-        let bytes = host.as_os_str().as_bytes();
-        let mut buf = [0u8; 256];
-        let owned;
-        let name = if bytes.len() < buf.len() {
-            buf[..bytes.len()].copy_from_slice(bytes);
-            let Ok(name) = std::ffi::CStr::from_bytes_with_nul(&buf[..=bytes.len()]) else {
-                return (None, None);
-            };
-            name
-        } else {
-            let Ok(path) = CString::new(bytes) else {
-                return (None, None);
-            };
-            owned = path;
-            owned.as_c_str()
+        let mut buf = [0; 256];
+        let Some(name) = host_name(host, &mut buf) else {
+            return (None, None);
         };
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::lstat(name.as_ptr(), &mut stat) } < 0 {

@@ -397,9 +397,10 @@ fn openat_owned(a: [u64; 6], id: &super::cred::Identity) -> i64 {
             return openat_host(&r, flags, mode, id, Some(&dir));
         }
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let mut parent_buf = [0; 256];
         let parent = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()))
             .parent()
-            .and_then(|path| CString::new(path.as_os_str().as_bytes()).ok());
+            .and_then(|path| vfs::host_name(path, &mut parent_buf));
         let parent = parent.ok_or(EINVAL as i64).and_then(|parent| {
             if unsafe { libc::stat(parent.as_ptr(), &mut stat) } < 0 {
                 Err(errno::last() as i64)

@@ -239,6 +239,11 @@ now borrow the fixed root and its cached canonical path while resolving
 symlink aliases afresh per view. This removed two common path copies but
 showed no consistent open latency change or established boot speedup.
 
+Writable opens use the same 256-byte stack buffer policy as symlink
+checks for parent paths, falling back to owned storage for longer names.
+Two eight-boot comparisons disagreed on direction (20 ms slower and
+24 ms faster). No consistent boot gain was established.
+
 Ordinary path components now use one mount lookup for FUSE routing and
 host translation. Each component still checks search permissions and
 reselects the mount. Across 16 interleaved fresh boots (eight per build),

@@ -1270,3 +1270,17 @@ fn link_lookup_preserves_full_paths_across_buffer_boundary() {
     }
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn host_name_keeps_the_full_path_and_checks_for_nuls() {
+    let mut buf = [0xff; 4];
+    let short = host_name(Path::new("/ab"), &mut buf).unwrap();
+    assert!(matches!(short, Cow::Borrowed(_)));
+    assert_eq!(short.to_bytes_with_nul(), b"/ab\0");
+    let long = host_name(Path::new("/abc"), &mut buf).unwrap();
+    assert!(matches!(long, Cow::Owned(_)));
+    assert_eq!(long.to_bytes_with_nul(), b"/abc\0");
+    for path in ["/\0b", "/a\0b"] {
+        assert!(host_name(Path::new(path), &mut buf).is_none());
+    }
+}
