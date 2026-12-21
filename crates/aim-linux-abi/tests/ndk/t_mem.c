@@ -127,6 +127,11 @@ static void membarrier_and_vm_readv(void) {
   CHECK(process_vm_readv(getpid(), l, 2, &r, 1, 0) == 16 && !memcmp(dst, src, 16));
   CHECK(prctl(PR_SET_TAGGED_ADDR_CTRL, saved, 0, 0, 0) == 0);
   l[0].iov_base = dst;
+  // Cross the eight-entry inline boundary and skip an empty segment.
+  struct iovec many[10];
+  for (int i = 0; i < 10; ++i) many[i] = (struct iovec){dst + i, i != 9};
+  memset(dst, 0, sizeof(dst));
+  CHECK(process_vm_readv(getpid(), many, 10, &r, 1, 0) == 9 && !memcmp(dst, src, 9));
   struct iovec bad = {(void*)16, 16};
   CHECK(process_vm_readv(getpid(), l, 1, &bad, 1, 0) == -1 && errno == EFAULT);
 }
