@@ -18,9 +18,9 @@ See [process record measurements](boot-status/performance.md#process-record-mapp
 and the [earlier CPU and memory comparison](boot-status/performance.md#native-runtime-comparison).
 
 The [ownership fallback table](guest-init-contract.md#6-inode-ownership-and-the-shared-fallback-table)
-uses per-boot shared memory. Both writers format each record in one buffer.
-Readers borrow path keys from the immutable
-published records. Writable files retain their APFS xattrs.
+uses per-boot shared memory. Writers copy the key directly and format
+the remaining fields in a 35-byte stack buffer. Readers borrow path keys
+from the immutable published records. Writable files retain their APFS xattrs.
 
 [App data setup](boot-status/files.md#app-data-setup) reuses resolved
 parent buffers for mkdirat and defers guest path copies until fallback.

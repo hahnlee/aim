@@ -361,14 +361,13 @@ fn table_record_key(key: &str, a: Attr) -> Result<(), crate::errno::Errno> {
     if FAIL_ATTRS.with(|fail| fail.replace(false)) {
         return Err(crate::errno::ENOSPC);
     }
-    let line = aim_storage::guest_inode::GuestInode {
+    let attrs = aim_storage::guest_inode::GuestInode {
         uid: a.uid,
         gid: a.gid,
         mode: a.mode,
-    }
-    .journal_line(key);
+    };
     inode_state()?
-        .append_attrs(&line)
+        .append_attrs(key, attrs)
         .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))
 }
 
@@ -1417,11 +1416,25 @@ mod tests {
         let (_guard, _root) = crate::vfs::test_view();
         let writer = InodeState::open(vfs::runtime_dir().unwrap()).unwrap();
         writer
-            .append_attrs("/table-generation\t1234\t42\t-\n")
+            .append_attrs(
+                "/table-generation",
+                aim_storage::guest_inode::GuestInode {
+                    uid: Some(1234),
+                    gid: Some(42),
+                    mode: None,
+                },
+            )
             .unwrap();
         assert_eq!(table_lookup_key("/table-generation").uid, Some(1234));
         writer
-            .append_attrs("/table-generation\t4321\t-\t-\n")
+            .append_attrs(
+                "/table-generation",
+                aim_storage::guest_inode::GuestInode {
+                    uid: Some(4321),
+                    gid: None,
+                    mode: None,
+                },
+            )
             .unwrap();
         let a = table_lookup_key("/table-generation");
         assert_eq!((a.uid, a.gid), (Some(4321), Some(42)));
