@@ -3474,6 +3474,13 @@ fn resolve_inner(
     fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
         path.split(|&b| b == b'/').filter(|part| !part.is_empty())
     }
+    fn push_target(pending: &mut Vec<Vec<u8>>, target: Vec<u8>) {
+        if !target.is_empty() && !target.contains(&b'/') {
+            pending.push(target);
+        } else {
+            pending.extend(parts(&target).rev().map(<[u8]>::to_vec));
+        }
+    }
     // Only symlink expansions need a stack ahead of the remaining input.
     let mut pending = Vec::new();
     let mut base = String::new();
@@ -3512,7 +3519,11 @@ fn resolve_inner(
     } else {
         None
     };
-    while let Some(c) = pending.pop().or_else(|| input.next().map(Cow::Borrowed)) {
+    while let Some(c) = pending
+        .pop()
+        .map(Cow::Owned)
+        .or_else(|| input.next().map(Cow::Borrowed))
+    {
         // The checks stat the directory by its host names.
         check(done.host_path(), known.as_ref())?;
         match c.as_ref() {
@@ -3563,7 +3574,7 @@ fn resolve_inner(
                 if target.first() == Some(&b'/') {
                     done.clear();
                 }
-                pending.extend(parts(&target).rev().map(|part| Cow::Owned(part.to_vec())));
+                push_target(&mut pending, target);
                 continue;
             }
         };
@@ -3575,7 +3586,7 @@ fn resolve_inner(
             before(directory.as_ref());
         }
         let (target, stat) = link_target(&host, area);
-        let Some(mut target) = target else {
+        let Some(target) = target else {
             if is_last {
                 if area == Area::Writable
                     && let Some((out, _)) = last
@@ -3587,6 +3598,7 @@ fn resolve_inner(
             known = stat;
             continue;
         };
+        let mut target = target.into_os_string().into_vec();
         // A symlink off the data filesystem or below an encrypted directory
         // whose key is present is not locked ([`dir_lock`]).
         if locking
@@ -3597,20 +3609,17 @@ fn resolve_inner(
             && !crate::sys::fscrypt::off_data(&host, area)?
         {
             let link = host_cstring(host.clone())?;
-            let bytes =
-                crate::sys::fscrypt::link_target(&link, target.into_os_string().into_vec())?;
-            target = PathBuf::from(OsStr::from_bytes(&bytes));
+            target = crate::sys::fscrypt::link_target(&link, target)?;
         }
         links += 1;
         if links > MAX_SYMLINKS {
             return Err(errno::ELOOP);
         }
         done.pop();
-        let t = target.as_os_str().as_bytes();
-        if t.first() == Some(&b'/') {
+        if target.first() == Some(&b'/') {
             done.clear();
         }
-        pending.extend(parts(t).rev().map(|part| Cow::Owned(part.to_vec())));
+        push_target(&mut pending, target);
     }
     let area = lookup_into(done.host_path(), &mut host);
     done.finish(host, area)
