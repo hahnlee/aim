@@ -212,7 +212,9 @@ interleaved pairs of 60 bionic self-execs, median time per exec fell from
 The arm64 memory-lock syscalls strip pointer tags before page alignment
 (#3350). All 35 failing keystore2 munlock calls in a diagnostic boot had
 a tagged address. Three fresh boots after the fix passed odsign verification
-without the early ZVec munlock ENOMEM messages.
+without the early ZVec munlock ENOMEM messages. The same normalization
+applies to msync and the source of mremap (#3353), preserving the fixed
+destination. The original bionic memory suite and two fresh boots passed.
 
 Four instrumented odrefresh launches reached the first guest syscall
 40–62 µs after the descriptor-close marker. Across six separate launches,

@@ -22,6 +22,15 @@ static char* anon(size_t len, int prot, int flags) {
   return mmap(NULL, len, prot, MAP_ANONYMOUS | flags, -1, 0);
 }
 
+static void tagged_ranges(void) {
+  char* a = anon(2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+  CHECK(a != MAP_FAILED);
+  uintptr_t tagged = (uintptr_t)a | (UINT64_C(0xb4) << 56);
+  CHECK(syscall(SYS_msync, tagged, PG, MS_SYNC) == 0);
+  CHECK(syscall(SYS_mremap, tagged, 2 * PG, PG, 0, 0) == (long)a);
+  CHECK(munmap(a, PG) == 0);
+}
+
 static void mremap_moves(void) {
   char* a = anon(2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE);
   CHECK(a != MAP_FAILED);
@@ -259,6 +268,7 @@ static void jit_dual_mapping(void) {
 }
 
 int main(void) {
+  RUN(tagged_ranges);
   RUN(mremap_moves);
   RUN(madvise_dontneed);
   RUN(mincore_msync_mlock);
