@@ -35,8 +35,8 @@ pub(crate) fn identity_from_stat(stat: &libc::stat) -> io::Result<[u8; 36]> {
 }
 
 /// Authenticate the backing incarnation and access mode at the transport
-/// boundary. The receiving inode owner additionally admits the writer lock
-/// against its configured lock directory; it never acquires a replacement lock.
+/// boundary. The receiving inode owner verifies the actual writer claim
+/// against the inode before adopting it.
 pub fn validate(
     backing: BorrowedFd<'_>,
     writer: Option<BorrowedFd<'_>>,
@@ -58,7 +58,11 @@ pub fn validate(
     {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    if let Some(writer) = writer {
+    // The lease daemon issues anonymous pipe writers. Standalone inode
+    // owners use regular lock files. Neither is the backing file.
+    if let Some(writer) = writer
+        && aim_storage::pipe_identity::key(writer.as_raw_fd())?.is_none()
+    {
         identity(writer)?;
     }
     Ok(())

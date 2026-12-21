@@ -106,6 +106,10 @@ and send their tid with each ioctl. Registration costs fell, while
 post-boot CPU and memory varied across matched DATA clones.
 Binder installs readiness notifications on first poll and checks for
 work already queued before registration.
+Writable regular files carry the lease daemon's anonymous pipe writer
+through Binder and SCM_RIGHTS. The receiving inode owner checks the
+claim before adoption. Rejecting that pipe during transport previously
+caused [partial Binder writes during TTS disconnect](https://github.com/hahnlee/aim/issues/3332).
 [Plain Binder parcels](binder-driver.md#receive-buffers) go directly from
 the transport snapshot to the receive mapping even with alignment padding.
 
