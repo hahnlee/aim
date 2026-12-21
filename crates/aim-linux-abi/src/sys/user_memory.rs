@@ -88,7 +88,7 @@ pub(super) fn iovs(address: u64, count: u64) -> Result<smallvec::SmallVec<[libc:
     if count > 1024 {
         return Err(-(errno::EINVAL as i64));
     }
-    let mut vectors = smallvec::SmallVec::new();
+    let mut vectors = smallvec::SmallVec::<[libc::iovec; 8]>::new();
     if count != 0 {
         let n = count as usize;
         vectors
@@ -103,6 +103,9 @@ pub(super) fn iovs(address: u64, count: u64) -> Result<smallvec::SmallVec<[libc:
         .map_err(|error| -(error as i64))?;
         // SAFETY: the complete array was copied and every bit pattern is valid.
         unsafe { vectors.set_len(n) };
+        for v in &mut vectors {
+            v.iov_base = user_addr(v.iov_base as u64) as *mut _;
+        }
     }
     Ok(vectors)
 }
@@ -265,6 +268,19 @@ extern "C" fn aim_resolve_user_fault() -> i32 {
     }
 }
 
+// Direct Darwin I/O and VM lookups need the same address as the copy loop.
+#[inline]
+pub(super) fn user_addr(addr: u64) -> u64 {
+    if addr >> 56 != 0
+        && super::thread::current()
+            .is_some_and(|th| th.tagged_addr.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        super::mem::untagged_addr(addr)
+    } else {
+        addr
+    }
+}
+
 fn transfer(source: u64, destination: u64, length: usize) -> Result<(), Errno> {
     // Unaligned pairs are safe when neither endpoint can straddle a page fault.
     let within_page = |p: u64| length as u64 <= PAGE - p % PAGE;
@@ -282,6 +298,8 @@ fn transfer_with(
     length: usize,
     copy: unsafe extern "C" fn(u64, u64, usize) -> CopyResult,
 ) -> Result<(), Errno> {
+    let source = user_addr(source);
+    let destination = user_addr(destination);
     range(source, length)?;
     range(destination, length)?;
     initialize_fault_slot();
@@ -387,12 +405,14 @@ fn probe(address: u64, end: u64) -> Result<(), Errno> {
 
 /// Prepare a readable user range before acquiring descriptor/I/O locks.
 pub(super) fn prepare_read(address: u64, length: usize) -> Result<(), Errno> {
+    let address = user_addr(address);
     let end = prepare(address, length, Access::Read)?;
     probe(address, end)
 }
 
 /// Prepare a writable user range before acquiring descriptor/I/O locks.
 pub(super) fn prepare_write(address: u64, length: usize) -> Result<(), Errno> {
+    let address = user_addr(address);
     let end = prepare(address, length, Access::Write)?;
     let mut at = address;
     while at < end {
@@ -417,6 +437,7 @@ pub(super) fn prepare_file_write(
     length: usize,
     positioned: bool,
 ) -> Result<(), Errno> {
+    let address = user_addr(address);
     let end = prepare(address, length, Access::Write)?;
     if !positioned && length != 0 && address / PAGE != (end - 1) / PAGE {
         return prepare_write(address, length);

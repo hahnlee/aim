@@ -25,6 +25,8 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/uio.h>
+#include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -280,6 +282,54 @@ static void test_barrier_epoll(void) {
   close(fd);
   close(peer.ep);
   CHECK(t, !failed && peer.result && again == 0, "one-shot delivery across barriers");
+}
+
+static void *tagged_child(void *arg) {
+  (void)arg;
+  long inherited = prctl(PR_GET_TAGGED_ADDR_CTRL, 0L, 0L, 0L, 0L);
+  if (prctl(PR_SET_TAGGED_ADDR_CTRL, 0L, 0L, 0L, 0L)) return NULL;
+  return (void *)inherited;
+}
+
+static void test_tagged_io(void) {
+  const char *t = "tagged_io";
+  long old = prctl(PR_GET_TAGGED_ADDR_CTRL, 0L, 0L, 0L, 0L);
+  CHECK(t, old == 0 || old == 1, "get");
+  CHECK(t, prctl(PR_SET_TAGGED_ADDR_CTRL, 2L, 0L, 0L, 0L) == -1 && errno == EINVAL, "MTE");
+  CHECK(t, prctl(PR_GET_TAGGED_ADDR_CTRL, 1L, 0L, 0L, 0L) == -1 && errno == EINVAL, "reserved");
+  CHECK(t, prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE, 0L, 0L, 0L) == 0, "enable");
+  pthread_t child;
+  void *result;
+  CHECK(t, pthread_create(&child, NULL, tagged_child, NULL) == 0, "create");
+  CHECK(t, pthread_join(child, &result) == 0 && result == (void *)1, "inherit");
+  CHECK(t, prctl(PR_GET_TAGGED_ADDR_CTRL, 0L, 0L, 0L, 0L) == 1, "isolated");
+  int fd[2];
+  CHECK(t, pipe(fd) == 0, "pipe");
+  char buf[] = "ok";
+  void *ptr = (void *)((uintptr_t)buf | (0xabULL << 56));
+  struct iovec v = {ptr, 2};
+  void *vec = (void *)((uintptr_t)&v | (0xcdULL << 56));
+  CHECK(t, syscall(SYS_write, fd[1], ptr, 2) == 2, "write");
+  CHECK(t, syscall(SYS_writev, fd[1], vec, 1) == 2, "writev");
+  close(fd[1]);
+  buf[0] = 0;
+  CHECK(t, syscall(SYS_read, fd[0], ptr, 2) == 2 && !strcmp(buf, "ok"), "read");
+  buf[0] = 0;
+  CHECK(t, syscall(SYS_readv, fd[0], vec, 1) == 2 && !strcmp(buf, "ok"), "readv");
+  close(fd[0]);
+  CHECK(t, socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0, "socketpair");
+  CHECK(t, syscall(SYS_sendto, fd[0], ptr, 2, 0, NULL, 0) == 2, "sendto");
+  close(fd[0]);
+  buf[0] = 0;
+  CHECK(t, syscall(SYS_recvfrom, fd[1], ptr, 2, 0, NULL, NULL) == 2 && !strcmp(buf, "ok"), "recvfrom");
+  close(fd[1]);
+  char *page = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(t, page != MAP_FAILED, "map");
+  buf[0] = 42;
+  CHECK(t, syscall(SYS_mincore, page, 16384, ptr) == 0 && (unsigned char)buf[0] <= 1, "mincore");
+  munmap(page, 16384);
+  CHECK(t, prctl(PR_SET_TAGGED_ADDR_CTRL, old, 0L, 0L, 0L) == 0, "restore");
+  printf("ok %s\n", t);
 }
 
 static void test_futex(void) {
@@ -1379,6 +1429,7 @@ static const struct test tests[] = {
     {"create_join_detach", test_create_join_detach},
     {"mutex_condvar", test_mutex_condvar},
     {"barrier_epoll", test_barrier_epoll},
+    {"tagged_io", test_tagged_io},
     {"futex", test_futex},
     {"shared_futex", test_shared_futex},
     {"pthread_kill_sa_onstack", test_pthread_kill_onstack},

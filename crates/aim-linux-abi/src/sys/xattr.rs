@@ -393,6 +393,7 @@ fn pin_target(
 
 /// setxattr (5), lsetxattr (6), fsetxattr (7).
 pub fn setxattr(nr: u64, mut a: [u64; 6]) -> i64 {
+    a[2] = super::user_memory::user_addr(a[2]);
     let _pin = match pin_target(nr, 7, &mut a) {
         Ok(pin) => pin,
         Err(error) => return error,
@@ -406,6 +407,7 @@ pub fn setxattr(nr: u64, mut a: [u64; 6]) -> i64 {
 
 /// getxattr (8), lgetxattr (9), fgetxattr (10).
 pub fn getxattr(nr: u64, mut a: [u64; 6]) -> i64 {
+    a[2] = super::user_memory::user_addr(a[2]);
     let _pin = match pin_target(nr, 10, &mut a) {
         Ok(pin) => pin,
         Err(error) => return error,
@@ -419,6 +421,7 @@ pub fn getxattr(nr: u64, mut a: [u64; 6]) -> i64 {
 
 /// listxattr (11), llistxattr (12), flistxattr (13).
 pub fn listxattr(nr: u64, mut a: [u64; 6]) -> i64 {
+    a[1] = super::user_memory::user_addr(a[1]);
     let _pin = match pin_target(nr, 13, &mut a) {
         Ok(pin) => pin,
         Err(error) => return error,

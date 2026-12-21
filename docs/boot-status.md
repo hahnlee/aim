@@ -106,8 +106,12 @@ as ptrace. Sigreturn accepts aligned cursor changes within the thread's
 shadow stack. [Raw x18 use](adr/0012-original-android-userspace.md)
 still depends on Darwin register behavior. For [tagged user addresses](https://www.kernel.org/doc/html/latest/arch/arm64/tagged-pointers.html),
 fault classification, sigcontext, mprotect, madvise and munmap use the
-untagged address. A handler
-can request tag bits in si_addr with SA_EXPOSE_TAGBITS.
+untagged address. A handler can request tag bits in si_addr with SA_EXPOSE_TAGBITS.
+Bionic can enable tagged buffers per thread with PR_SET_TAGGED_ADDR_CTRL.
+The setting survives clone and fork and resets on exec. User copies, scalar
+and vectored file I/O, socket payloads and extended attributes strip the tag
+before host I/O. The GPU proxy also strips tags from guest buffers passed
+to Darwin sockets. MTE control bits remain unsupported.
 
 Binder threads share the [open file’s Mach port](binder-driver.md#driverprocess-path)
 and send their tid with each ioctl. Registration costs fell, while

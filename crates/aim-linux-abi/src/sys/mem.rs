@@ -1954,7 +1954,11 @@ fn mremap_inner(a: [u64; 6]) -> i64 {
 }
 
 pub fn mincore(a: [u64; 6]) -> i64 {
-    let (addr, len, vec) = (a[0], page_up(a[1]), a[2]);
+    let (addr, len, vec) = (
+        untagged_addr(a[0]),
+        page_up(a[1]),
+        super::user_memory::user_addr(a[2]),
+    );
     if addr & (PAGE - 1) != 0 {
         return -(EINVAL as i64);
     }

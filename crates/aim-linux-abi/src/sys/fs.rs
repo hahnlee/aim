@@ -1404,7 +1404,8 @@ fn one(buf: u64, len: usize) -> [libc::iovec; 1] {
     }]
 }
 
-pub fn read(a: [u64; 6]) -> i64 {
+pub fn read(mut a: [u64; 6]) -> i64 {
+    a[1] = super::user_memory::user_addr(a[1]);
     let (fd, buf, len) = (a[0] as i32, a[1], a[2] as usize);
     if let Some(r) = super::private_offset::read_cached(fd, buf, len) {
         return r;
@@ -1416,7 +1417,8 @@ pub fn read(a: [u64; 6]) -> i64 {
     errno::check(unsafe { libc::read(fd, buf as *mut _, len) } as i64)
 }
 
-pub fn write(a: [u64; 6]) -> i64 {
+pub fn write(mut a: [u64; 6]) -> i64 {
+    a[1] = super::user_memory::user_addr(a[1]);
     let (fd, buf, len) = (a[0] as i32, a[1], a[2] as usize);
     if let Some(r) = special_write(fd, &one(buf, len)) {
         return r;
@@ -1429,7 +1431,8 @@ pub fn write(a: [u64; 6]) -> i64 {
     errno::check(unsafe { libc::write(fd, buf as *const _, len) } as i64)
 }
 
-pub fn pread64(a: [u64; 6]) -> i64 {
+pub fn pread64(mut a: [u64; 6]) -> i64 {
+    a[1] = super::user_memory::user_addr(a[1]);
     if let Some(r) = special_pio(a[0] as i32, a[1], a[2] as usize, a[3] as i64, false) {
         return r;
     }
@@ -1439,7 +1442,8 @@ pub fn pread64(a: [u64; 6]) -> i64 {
     )
 }
 
-pub fn pwrite64(a: [u64; 6]) -> i64 {
+pub fn pwrite64(mut a: [u64; 6]) -> i64 {
+    a[1] = super::user_memory::user_addr(a[1]);
     if let Some(r) = special_pio(a[0] as i32, a[1], a[2] as usize, a[3] as i64, true) {
         return r;
     }

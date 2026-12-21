@@ -54,6 +54,8 @@ const PR_GET_TIMERSLACK: u64 = 30;
 const PR_SET_TIMERSLACK: u64 = 29;
 const PR_SET_NO_NEW_PRIVS: u64 = 38;
 const PR_GET_NO_NEW_PRIVS: u64 = 39;
+const PR_SET_TAGGED_ADDR_CTRL: u64 = 55;
+const PR_GET_TAGGED_ADDR_CTRL: u64 = 56;
 const PR_SET_VMA: u64 = 0x53564d41;
 const PR_SET_PTRACER: u64 = 0x59616d61;
 
@@ -95,6 +97,17 @@ pub fn prctl(a: [u64; 6]) -> i64 {
         return r;
     }
     match a[0] {
+        // Only PR_TAGGED_ADDR_ENABLE is supported, not MTE control bits.
+        PR_SET_TAGGED_ADDR_CTRL if a[1] <= 1 && a[2..5] == [0; 3] => {
+            super::thread::current()
+                .unwrap()
+                .tagged_addr
+                .store(a[1] != 0, Relaxed);
+            0
+        }
+        PR_GET_TAGGED_ADDR_CTRL if a[1..5] == [0; 4] => {
+            super::thread::current().unwrap().tagged_addr.load(Relaxed) as i64
+        }
         PR_SET_VMA => super::vma_names::prctl_set_vma(a[1], a[2], a[3], a[4]),
         PR_SET_NO_NEW_PRIVS | PR_SET_PTRACER => 0,
         PR_GET_NO_NEW_PRIVS => 0,
