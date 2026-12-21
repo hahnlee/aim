@@ -988,6 +988,20 @@ pub fn alone() -> bool {
     with_table(|t| t.len() == 1) && current().is_some_and(|th| th.tid == pid())
 }
 
+/// A signal frame may unwind the guest shadow stack, but cannot redirect
+/// the runtime's shadow stack slot outside this thread's allocation.
+pub(super) fn restore_scs(th: &Thread, cursor: u64) -> bool {
+    let stacks = th.stacks.lock().unwrap();
+    let Some(stacks) = stacks.as_ref() else {
+        return false;
+    };
+    if !stacks.contains_scs_cursor(cursor) {
+        return false;
+    }
+    context::set_guest_scs(cursor);
+    true
+}
+
 /// execve in place, on the process's only thread: no clear_child_tid or
 /// robust list, no thread pointer and an empty shadow call stack (the
 /// loader names the new program, [`name_program`]).

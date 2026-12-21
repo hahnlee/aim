@@ -201,8 +201,7 @@ pub fn guest_scs() -> u64 {
     unsafe { slot_ptr(slot::SCS).read() }
 }
 
-/// Set the guest shadow-call-stack pointer of the current thread (a fork
-/// child taking over its parent's shadow stack).
+/// Set the guest shadow-call-stack pointer of the current thread.
 pub fn set_guest_scs(v: u64) {
     // SAFETY: slot claimed in `init_thread`.
     unsafe { slot_ptr(slot::SCS).write(v) }
@@ -294,6 +293,10 @@ impl HostStacks {
 
     pub(crate) fn scs(&self) -> u64 {
         self.base + SCS_GUARD as u64
+    }
+
+    pub(crate) fn contains_scs_cursor(&self, cursor: u64) -> bool {
+        cursor.is_multiple_of(8) && (self.scs()..=self.scs() + SCS_SIZE as u64).contains(&cursor)
     }
 
     fn altstack(&self) -> u64 {

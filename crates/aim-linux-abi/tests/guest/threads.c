@@ -490,6 +490,42 @@ static void test_null_deref_recovery(void) {
   printf("ok %s\n", t);
 }
 
+static volatile uintptr_t scs_outer, scs_nested, scs_resumed;
+
+static void scs_handler(int sig, siginfo_t *info, void *ctx) {
+  (void)info;
+  mcontext_t *mc = &((ucontext_t *)ctx)->uc_mcontext;
+  if (sig == SIGSEGV) {
+    scs_nested = mc->regs[18];
+    mc->pc += 4;
+  } else if (!scs_outer) {
+    scs_outer = mc->regs[18];
+    // A nested fault sees one shadow return address on the stack.
+    __asm__ volatile("str x30, [x18], #8\nmov x0, #16\nldr x0, [x0]\nldr x30, [x18, #-8]!"
+                     ::: "x0", "memory");
+    mc->regs[18] += 8;
+  } else {
+    scs_resumed = mc->regs[18];
+    mc->regs[18] = scs_outer;
+  }
+}
+
+static void test_signal_scs(void) {
+  const char *t = "signal_scs";
+  struct sigaction sa = {0}, usr, segv;
+  sa.sa_sigaction = scs_handler;
+  sa.sa_flags = SA_SIGINFO;
+  scs_outer = scs_nested = scs_resumed = 0;
+  CHECK(t, sigaction(SIGUSR1, &sa, &usr) == 0, "install SIGUSR1");
+  CHECK(t, sigaction(SIGSEGV, &sa, &segv) == 0, "install SIGSEGV");
+  CHECK(t, raise(SIGUSR1) == 0 && raise(SIGUSR1) == 0, "raise");
+  sigaction(SIGSEGV, &segv, NULL);
+  sigaction(SIGUSR1, &usr, NULL);
+  CHECK(t, scs_outer && scs_nested == scs_outer + 8, "nested x18");
+  CHECK(t, scs_resumed == scs_outer + 8, "restored x18");
+  printf("ok %s\n", t);
+}
+
 // Fault -> handler that fixes the pc in the ucontext -> rt_sigreturn resumes
 // (ART's implicit null check path). The faulting load is 4 bytes; skip it.
 static void skip_handler(int sig, siginfo_t *si, void *ucv) {
@@ -1330,6 +1366,7 @@ static const struct test tests[] = {
     {"shared_futex", test_shared_futex},
     {"pthread_kill_sa_onstack", test_pthread_kill_onstack},
     {"null_deref_siglongjmp", test_null_deref_recovery},
+    {"signal_scs", test_signal_scs},
     {"fault_handler_sigreturn", test_sigreturn_resume},
     {"raise", test_raise_latency},
     {"async_signal", test_async_latency},

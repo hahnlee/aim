@@ -858,11 +858,20 @@ pub fn interruptible<R>(wake: &(dyn Fn() + Sync), f: impl FnOnce() -> R) -> Opti
 }
 
 /// Build the frame for `t` and apply Linux's mask and SA_RESETHAND rules.
-fn frame(th: &Thread, cpu: &Cpu, t: &Taken, uc_mask: u64, esr: u64, fault: u64) -> Option<Entry> {
+fn frame(
+    th: &Thread,
+    mut cpu: Cpu,
+    t: &Taken,
+    uc_mask: u64,
+    esr: u64,
+    fault: u64,
+) -> Option<Entry> {
     if !th.accepts_signals() {
         return None;
     }
     let sig = t.info.signo;
+    // Match ptrace: guest x18 is the virtual shadow stack cursor.
+    cpu.x[18] = context::guest_scs();
     let d = sigframe::Delivery {
         info: &t.info,
         act: &t.act,
@@ -873,7 +882,7 @@ fn frame(th: &Thread, cpu: &Cpu, t: &Taken, uc_mask: u64, esr: u64, fault: u64) 
     };
     // SAFETY: the guest stack (or alternate stack) the frame goes on is the
     // guest's own; a bad one faults like Linux's forced SIGSEGV.
-    let e = unsafe { sigframe::setup(cpu, &d, &mut lock(&th.sig.alt)) }
+    let e = unsafe { sigframe::setup(&cpu, &d, &mut lock(&th.sig.alt)) }
         .unwrap_or_else(|_| die(sigframe::SIGSEGV));
     let mut add = t.act.mask;
     if t.act.flags & SA_NODEFER == 0 {
@@ -1034,7 +1043,7 @@ extern "C" fn linux_abi_deliver(ctx: *mut GuestContext) {
         let uc_mask = lock(&th.sig.saved_mask)
             .take()
             .unwrap_or_else(|| th.sig.mask());
-        if let Some(entry) = frame(th, &cpu, &t, uc_mask, 0, 0) {
+        if let Some(entry) = frame(th, cpu, &t, uc_mask, 0, 0) {
             entry.to_ctx(ctx);
         }
     };
@@ -1049,7 +1058,7 @@ fn deliver_to_mc(th: &Thread, m: &mut DarwinMcontext) {
     super::ptrace::trap_stop(th.tid, &Cpu::from_mc(m));
     while let Some(t) = take(th) {
         let cpu = Cpu::from_mc(m);
-        let Some(entry) = frame(th, &cpu, &t, th.sig.mask(), 0, 0) else {
+        let Some(entry) = frame(th, cpu, &t, th.sig.mask(), 0, 0) else {
             break;
         };
         entry.to_mc(m);
@@ -1210,7 +1219,7 @@ extern "C" fn finish_verity_fault() -> ! {
         die(info.signo);
     }
     let cpu = Cpu::from_ctx(ctx);
-    let Some(entry) = frame(th, &cpu, &Taken { info, act }, mask, esr, address) else {
+    let Some(entry) = frame(th, cpu, &Taken { info, act }, mask, esr, address) else {
         die(info.signo);
     };
     entry.to_ctx(ctx);
@@ -1413,7 +1422,7 @@ fn guest_fault(
     });
     let cpu = Cpu::from_mc(m);
     let t = Taken { info: f.info, act };
-    let Some(entry) = frame(th, &cpu, &t, mask, f.esr, f.fault_address) else {
+    let Some(entry) = frame(th, cpu, &t, mask, f.esr, f.fault_address) else {
         return Some(sig);
     };
     entry.to_mc(m);
@@ -2163,10 +2172,14 @@ pub fn sigaltstack(ctx: &GuestContext, a: [u64; 6]) -> i64 {
 pub fn rt_sigreturn(ctx: &mut GuestContext) -> i64 {
     let th = current();
     // SAFETY: the frame the guest handler returned from.
-    let Some((cpu, mask, saved)) = (unsafe { sigframe::restore(ctx.sp) }) else {
+    let Some((mut cpu, mask, saved)) = (unsafe { sigframe::restore(ctx.sp) }) else {
         crate::diag!("[linux-abi] rt_sigreturn: bad frame at {:#x}", ctx.sp);
         die(sigframe::SIGSEGV);
     };
+    let scs = std::mem::take(&mut cpu.x[18]);
+    if scs != context::guest_scs() && !thread::restore_scs(th, scs) {
+        die(sigframe::SIGSEGV);
+    }
     th.sig.mask.store(mask & !UNBLOCKABLE, SeqCst);
     {
         // Linux restore_altstack: only when not running on the alternate
