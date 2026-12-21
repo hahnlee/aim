@@ -322,7 +322,7 @@ pub(crate) fn is_valid_service_name(name: &str) -> bool {
 
 /// `ServiceParser::ParseSection`.
 pub(crate) fn begin_service(
-    args: &[String],
+    args: Vec<String>,
     filename: &str,
     line: usize,
     vendor_subcontext: bool,
@@ -331,11 +331,12 @@ pub(crate) fn begin_service(
     if args.len() < 3 {
         return Err("services must have a name and a program".to_string());
     }
-    let name = &args[1];
-    if !is_valid_service_name(name) {
+    let mut args = args.into_iter();
+    let name = args.nth(1).unwrap();
+    if !is_valid_service_name(&name) {
         return Err(format!("invalid service name '{name}'"));
     }
-    let mut program: Vec<String> = args[2..].to_vec();
+    let mut program: Vec<String> = args.collect();
     if env.vendor_api_level <= super::expand::ANDROID_API_P && program[0] == "/sbin/watchdogd" {
         program[0] = "/system/bin/watchdogd".to_string();
     }
@@ -343,7 +344,7 @@ pub(crate) fn begin_service(
         program[0] = "/system/bin/charger".to_string();
     }
     Ok(Service::new(
-        name.clone(),
+        name,
         program,
         filename,
         line,

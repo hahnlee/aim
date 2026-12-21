@@ -156,7 +156,10 @@ impl Tokenizer {
             }
         }
         self.ptr = x;
-        Token::Text(String::from_utf8_lossy(&text).into_owned())
+        Token::Text(
+            String::from_utf8(text)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        )
     }
 
     /// `\ <lf>`: count the line, skip the newline and any leading blanks.
@@ -262,6 +265,16 @@ mod tests {
             &[&["crlfspace", "cont"]],
         );
         run("crspace \\\rcont", &[&["crspace", "cont"]]);
+    }
+
+    #[test]
+    fn invalid_utf8_preserves_surrounding_text() {
+        let mut tokenizer = Tokenizer::new(b"left\xffright next");
+        assert_eq!(
+            tokenizer.next_token(),
+            Token::Text("left\u{fffd}right".into())
+        );
+        assert_eq!(tokenizer.next_token(), Token::Text("next".into()));
     }
 
     #[test]
