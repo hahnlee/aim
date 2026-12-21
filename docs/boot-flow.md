@@ -186,7 +186,14 @@ flowchart TD
     PM --> Core["startCoreServices"]
     Core --> Other["startOtherServices"]
     Other --> AM["ActivityManagerService.systemReady and callbacks"]
-    AM --> User["User 0 startup · RoleService"]
+    AM --> Net["NetworkPolicyManagerService.systemReady"]
+    Net --> Data["PMS.waitForAppDataPrepared"]
+    PM -.-> Reconcile["Deferred reconcileAppsData"]
+    Reconcile --> Data
+    AM -.-> Prep["WebViewFactoryPreparation"]
+    Data --> Phase["PhaseThirdPartyAppsCanStart · join WebView preparation"]
+    Prep --> Phase
+    Phase --> User["User 0 startup · RoleService"]
     User --> Hash{"Stored package state matches?"}
     Hash -->|yes| Return["Role callback returns"]
     Hash -->|no| Grant["Grant default roles via RoleControllerService"]
@@ -204,6 +211,11 @@ flowchart TD
   `epoll_pwait`, read eight bytes and woke the waiting main thread via
   futex. Correlate thread IDs, descriptors and wakeups before attributing
   a wait to this branch.
+* **Third-party startup** — [SystemServer](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r1/services/java/com/android/server/SystemServer.java#3348)
+  waits for app data before logging `PhaseThirdPartyAppsCanStart`. In eight
+  fresh boots, deferred reconciliation of 260 packages finished in the same
+  logged millisecond as this marker every time. The first phase 600 callback
+  followed within 1 ms. WebViewLoader can still be running at that point.
 * **App data** — During package setup, SystemServer calls
   `IInstalld.createAppDataBatched` (transaction 5 on the pinned interface).
   Match the caller PID and main TID to the target PID and TID in the

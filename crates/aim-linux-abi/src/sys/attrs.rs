@@ -910,7 +910,8 @@ pub(super) fn created_with(
     if !recording() {
         return Ok(());
     }
-    let guest = guest();
+    // The checked parent and inode xattr paths need no guest path copy.
+    let mut guest = std::cell::LazyCell::new(guest);
     let resolved;
     let mut parent_stat_buf: libc::stat;
     let (parent, parent_stat) = if let Some(pair) = checked_parent {
@@ -946,7 +947,7 @@ pub(super) fn created_with(
     record_inode(
         host,
         child,
-        || guest,
+        || std::mem::take(&mut *guest),
         Attr {
             uid: Some(uid),
             gid: Some(gid),

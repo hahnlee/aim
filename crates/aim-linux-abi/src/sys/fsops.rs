@@ -11,7 +11,7 @@ use crate::errno::{self, EINVAL, ENOENT, ENOSPC};
 use crate::sys::{guest_cstr, procfs};
 use crate::vfs::{self, Resolved};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_SYMLINK_FOLLOW: u64 = 0x400;
@@ -62,7 +62,7 @@ fn mkdir_parent(r: &Resolved) -> Option<(std::ffi::CString, libc::stat)> {
     if child.parent()? != mapped {
         return None;
     }
-    let path = std::ffi::CString::new(mapped.as_os_str().as_bytes()).ok()?;
+    let path = std::ffi::CString::new(mapped.into_os_string().into_vec()).ok()?;
     let host = Host::Path(&path);
     let mut stat = attrs::host_stat(host).ok()?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {

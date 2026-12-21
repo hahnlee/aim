@@ -4,6 +4,12 @@
 
 ## App data setup
 
+In 16 interleaved fresh boots, reusing the mapped parent buffer and
+deferring the guest path copy left the interval from network policy
+readiness entry to phase 600 entry essentially unchanged (77.5 vs 78 ms).
+Boot medians were 1794 vs 1768 ms, with odsign waits of 164 vs 141 ms
+before SystemServer started. These timings establish no app data speedup.
+
 In four diagnostic boots at 2faa1d2bd, the driver took 27.8 and 29.4 ms
 from the SystemServer main thread’s `IInstalld.createAppDataBatched`
 request to the reply on first boot. On the target thread, 130 mkdirat,
