@@ -132,6 +132,20 @@ static void membarrier_and_vm_readv(void) {
   for (int i = 0; i < 10; ++i) many[i] = (struct iovec){dst + i, i != 9};
   memset(dst, 0, sizeof(dst));
   CHECK(process_vm_readv(getpid(), many, 10, &r, 1, 0) == 9 && !memcmp(dst, src, 9));
+  // Import both complete lists before copying any payload.
+  char* pages = anon(2 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE);
+  CHECK(pages != MAP_FAILED);
+  struct iovec* edge = (struct iovec*)(pages + PG) - 1;
+  edge[0] = l[0];
+  edge[1] = l[1];
+  CHECK(process_vm_readv(getpid(), edge, 2, &r, 1, 0) == 16);
+  CHECK(mprotect(pages + PG, PG, PROT_NONE) == 0);
+  dst[0] = 0;
+  CHECK(process_vm_readv(getpid(), edge, 2, &r, 1, 0) == -1 && errno == EFAULT);
+  edge[0] = r;
+  CHECK(process_vm_readv(getpid(), l, 2, edge, 2, 0) == -1 && errno == EFAULT);
+  CHECK(dst[0] == 0);
+  CHECK(munmap(pages, 2 * PG) == 0);
   struct iovec bad = {(void*)16, 16};
   CHECK(process_vm_readv(getpid(), l, 1, &bad, 1, 0) == -1 && errno == EFAULT);
 }
