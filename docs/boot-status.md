@@ -209,6 +209,27 @@ validation, with one file size lookup for both bounds checks. Across 12
 interleaved pairs of 60 bionic self-execs, median time per exec fell from
 1.807 to 1.784 ms. Eight fresh boots showed no clear end-to-end gain.
 
+Four instrumented odrefresh launches reached the first guest syscall
+40–62 µs after the descriptor-close marker. Across six separate launches,
+the first 4,096 guest calls spent 8.8–10.5 ms in openat and 2.3–3.5 ms in
+faccessat per launch. A separate path trace of both launches in one boot
+attributed 361 opens and 347 access checks per launch to
+`/dev/__properties__`. This call window can extend past the first ART log.
+
+Ordinary path components now use one mount lookup for FUSE routing and
+host translation. Each component still checks search permissions and
+reselects the mount. Across 16 interleaved fresh boots (eight per build),
+median sampled process CPU at boot completion moved from 5.394 to 5.333 s.
+Boot medians were 1.818 and 1.804 s, but the two batches disagreed on
+direction. Median odsign wait rose from 148 to 164 ms, then reversed
+from 172 to 151 ms in 16 more interleaved fresh boots with early logcat.
+The interval from the missing Keystore key message to initialization
+ranged from 23 to 131 ms. Subtracting that interval per run left median
+waits of 101.2 and 100.5 ms. Both odrefresh launches reached their first
+ART logs in comparable times measured from key initialization and the
+first exit respectively (32 and 31 ms medians on both builds). The first
+batch lacked key timings. No consistent boot or odsign change was established.
+
 Device and window-mode boots also reached `sys.boot_completed=1` after
 standalone App Host removal.
 Settings resumed and rendered in both fullscreen and freeform. The
