@@ -239,6 +239,13 @@ now borrow the fixed root and its cached canonical path while resolving
 symlink aliases afresh per view. This removed two common path copies but
 showed no consistent open latency change or established boot speedup.
 
+The init property writer compares immutable trie names in place. In six
+interleaved runs per build of 128,000 lookups over 128 synthetic names,
+median time per lookup fell from 232 to 27.5 ns. Across eight fresh boots
+the broader property preparation stage moved from 48.6 to 47.5 ms.
+Concurrent disk attachment and variable odsign waits prevent attributing
+the full boot difference to property lookup.
+
 Writable opens use the same 256-byte stack buffer policy as symlink
 checks for parent paths, falling back to owned storage for longer names.
 Two eight-boot comparisons disagreed on direction (20 ms slower and

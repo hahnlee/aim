@@ -238,9 +238,13 @@ impl<M: AreaMemory> PropArea<M> {
         Some(offset)
     }
 
-    fn node_name(&self, node: usize) -> Vec<u8> {
+    fn node_name(&self, node: usize) -> &[u8] {
         let len = self.word(node).load(Ordering::Relaxed) as usize;
-        self.read_bytes(node + TRIE_NODE_SIZE, len)
+        let start = node + TRIE_NODE_SIZE;
+        assert!(start + len <= self.data_size);
+        // SAFETY: published node names are immutable. The checked range
+        // excludes the mutable links and stays mapped for the area lifetime.
+        unsafe { std::slice::from_raw_parts(self.data_ptr(start), len) }
     }
 
     /// `to_prop_obj` bounds rule: offsets past `pa_data_size_` are null.
@@ -252,7 +256,7 @@ impl<M: AreaMemory> PropArea<M> {
     fn find_trie_node(&self, trie: usize, name: &[u8], alloc: bool) -> Option<usize> {
         let mut current = trie;
         loop {
-            let ordering = cmp_prop_name(name, &self.node_name(current));
+            let ordering = cmp_prop_name(name, self.node_name(current));
             if ordering == 0 {
                 return Some(current);
             }
