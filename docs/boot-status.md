@@ -246,8 +246,8 @@ attributed 361 opens and 347 access checks per launch to
 `/dev/__properties__`. This call window can extend past the first ART log.
 
 VFS walks stream the directory base before the relative path and reserve
-the component stack for symlink expansions. Single-component link targets
-move directly onto that stack on both host and FUSE paths. Decrypted
+a stack for symlink expansions. Each active host or FUSE link keeps one
+target buffer and a cursor, avoiding per-component copies. Decrypted
 targets stay in their byte buffers through expansion. The host buffer includes the
 base length. In two interleaved comparisons of eight batches per build
 (10,000 calls per batch, resolving `../bin/linker64` from `/system/lib64`),

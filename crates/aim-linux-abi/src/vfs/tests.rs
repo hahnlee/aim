@@ -172,6 +172,12 @@ fn writable_stat_belongs_only_to_the_final_component_of_this_walk() {
             .unwrap()
             .1
     };
+    symlink("sub//../link", root.join("nested")).unwrap();
+    symlink("/data/walk-stat/nested", root.join("absolute")).unwrap();
+    assert_eq!(
+        query(b"/data/walk-stat/absolute", true).unwrap().st_ino,
+        file.metadata().unwrap().ino()
+    );
     let link = b"/data/walk-stat/link";
     let st = query(link, true).unwrap();
     assert_eq!(st.st_ino, file.metadata().unwrap().ino());
