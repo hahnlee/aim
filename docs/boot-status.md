@@ -104,7 +104,9 @@ Each calling thread retains one request buffer up to 32 KiB.
 ARM64 signal frames expose the same virtual x18 shadow stack cursor
 as ptrace. Sigreturn accepts aligned cursor changes within the thread's
 shadow stack. [Raw x18 use](adr/0012-original-android-userspace.md)
-still depends on Darwin register behavior.
+still depends on Darwin register behavior. For [tagged user addresses](https://www.kernel.org/doc/html/latest/arch/arm64/tagged-pointers.html),
+fault classification and sigcontext use the untagged address. A handler
+can request tag bits in si_addr with SA_EXPOSE_TAGBITS.
 
 Binder threads share the [open file’s Mach port](binder-driver.md#driverprocess-path)
 and send their tid with each ioctl. Registration costs fell, while

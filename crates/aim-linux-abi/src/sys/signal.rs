@@ -1421,7 +1421,13 @@ fn guest_fault(
         esr: f.esr as u32,
     });
     let cpu = Cpu::from_mc(m);
-    let t = Taken { info: f.info, act };
+    let mut info = f.info;
+    if matches!(sig, sigframe::SIGSEGV | sigframe::SIGBUS)
+        && act.flags & sigframe::SA_EXPOSE_TAGBITS == 0
+    {
+        info.fields[0] = f.fault_address;
+    }
+    let t = Taken { info, act };
     let Some(entry) = frame(th, cpu, &t, mask, f.esr, f.fault_address) else {
         return Some(sig);
     };

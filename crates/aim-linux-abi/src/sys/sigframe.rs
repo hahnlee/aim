@@ -14,6 +14,7 @@ pub const SIGBUS: i32 = 7;
 pub const SIGFPE: i32 = 8;
 pub const SIGSEGV: i32 = 11;
 
+pub const SA_EXPOSE_TAGBITS: u64 = 0x800;
 pub const SA_SIGINFO: u64 = 0x4;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
@@ -466,9 +467,16 @@ pub fn translate_fault(hsig: i32, host_code: i32, si_addr: u64, m: &DarwinMconte
     let stale = !matches!(ec, 0x20 | 0x21 | 0x24 | 0x25);
     let data_abort = ec == 0x24 || ec == 0x25;
     let insn_abort = ec == 0x20 || ec == 0x21 || (stale && si_addr == m.pc);
+    let mut tag = 0;
     let (signo, code, addr) = match hsig {
         libc::SIGSEGV | libc::SIGBUS => {
-            let addr = if stale { si_addr } else { m.far };
+            let raw = if stale { si_addr } else { m.far };
+            // arm64 untagged_addr leaves upper-range addresses intact.
+            // Only siginfo may expose the tag, never the VM lookup or sigcontext.
+            if raw & (1 << 55) == 0 {
+                tag = raw & (0xff << 56);
+            }
+            let addr = raw ^ tag;
             if data_abort && esr & 0x3f == 0x21 {
                 (SIGBUS, BUS_ADRALN, addr)
             } else if (super::window::BASE..super::window::BASE + 0x1000).contains(&addr) {
@@ -511,7 +519,7 @@ pub fn translate_fault(hsig: i32, host_code: i32, si_addr: u64, m: &DarwinMconte
     };
     let mem = signo == SIGSEGV || signo == SIGBUS;
     Fault {
-        info: Siginfo::fault(signo, code, addr),
+        info: Siginfo::fault(signo, code, addr | tag),
         // A stale ESR describes some other exception: the guest gets none.
         esr: if mem && !stale { esr } else { 0 },
         fault_address: if mem { addr } else { 0 },
