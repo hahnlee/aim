@@ -2033,8 +2033,9 @@ pub fn mlock(nr: u64, a: [u64; 6]) -> i64 {
         return -(errno::EPERM as i64);
     }
     // Linux accepts unaligned addresses and charges every touched page.
-    let addr = a[0] & !(PAGE - 1);
-    let Some(end) = a[0]
+    let start = untagged_addr(a[0]);
+    let addr = start & !(PAGE - 1);
+    let Some(end) = start
         .checked_add(a[1])
         .and_then(|n| n.checked_add(PAGE - 1))
         .map(|n| n & !(PAGE - 1))
@@ -2434,6 +2435,15 @@ mod tests {
         assert_eq!(lock(at + 2, 1), 0, "overlap is charged only once");
         assert_eq!(lock(at + PAGE, 1), -(ENOMEM as i64));
         assert_eq!(unlock(at + 1, 1), 0);
+        let tagged = at | (0xb4_u64 << 56);
+        assert_eq!(lock(tagged + 1, 32), 0);
+        assert!(vmmap::region_at(at).unwrap().usage.wired);
+        assert_eq!(unlock(tagged + 1, 32), 0);
+        assert!(!vmmap::region_at(at).unwrap().usage.wired);
+        assert_eq!(unlock(at + 2, 1), 0, "same page already unlocked");
+        assert_eq!(lock(at + PAGE, 1), 0);
+        assert_eq!(unlock(at, 3 * PAGE), 0, "partially locked range");
+        assert!(!vmmap::region_at(at + PAGE).unwrap().usage.wired);
         assert!(!vmmap::region_at(at).unwrap().usage.wired);
         assert_eq!(lock(at + PAGE, 1), 0);
         assert_eq!(unlock(at + PAGE, 1), 0);
