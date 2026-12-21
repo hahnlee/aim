@@ -3474,15 +3474,9 @@ fn resolve_inner(
     fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
         path.split(|&b| b == b'/').filter(|part| !part.is_empty())
     }
-    fn push_target(pending: &mut Vec<Vec<u8>>, target: Vec<u8>) {
-        if !target.is_empty() && !target.contains(&b'/') {
-            pending.push(target);
-        } else {
-            pending.extend(parts(&target).rev().map(<[u8]>::to_vec));
-        }
-    }
-    // Only symlink expansions need a stack ahead of the remaining input.
-    let mut pending = Vec::new();
+    // Keep one buffer and a cursor per active link. A nested link runs
+    // before the unconsumed suffix of its parent.
+    let mut pending: Vec<(Vec<u8>, usize)> = Vec::new();
     let mut base = String::new();
     // A checked walk relative to a directory fd starts where that
     // directory's path, by host names, leaves it: it is walked once.
@@ -3519,14 +3513,32 @@ fn resolve_inner(
     } else {
         None
     };
-    while let Some(c) = pending
-        .pop()
-        .map(Cow::Owned)
-        .or_else(|| input.next().map(Cow::Borrowed))
-    {
+    loop {
+        let depth = pending.len();
+        let (c, exhausted) = if let Some((target, pos)) = pending.last_mut() {
+            let start = *pos;
+            while *pos < target.len() && target[*pos] != b'/' {
+                *pos += 1;
+            }
+            let part = &target[start..*pos];
+            while target.get(*pos) == Some(&b'/') {
+                *pos += 1;
+            }
+            if part.is_empty() {
+                if *pos == target.len() {
+                    pending.pop();
+                }
+                continue;
+            }
+            (part, *pos == target.len())
+        } else if let Some(part) = input.next() {
+            (part, false)
+        } else {
+            break;
+        };
         // The checks stat the directory by its host names.
         check(done.host_path(), known.as_ref())?;
-        match c.as_ref() {
+        match c {
             b"." => continue,
             b".." => {
                 fuse_walk = None;
@@ -3537,8 +3549,11 @@ fn resolve_inner(
             _ => {}
         }
         let directory = known.take();
-        let is_last = pending.is_empty() && input.peek().is_none();
-        done.push(&c, locking, new && is_last, directory.as_ref())?;
+        let is_last = depth == usize::from(exhausted) && input.peek().is_none();
+        done.push(c, locking, new && is_last, directory.as_ref())?;
+        if exhausted {
+            pending.pop();
+        }
         if is_last && !follow_last {
             break;
         }
@@ -3574,7 +3589,7 @@ fn resolve_inner(
                 if target.first() == Some(&b'/') {
                     done.clear();
                 }
-                push_target(&mut pending, target);
+                pending.push((target, 0));
                 continue;
             }
         };
@@ -3619,7 +3634,7 @@ fn resolve_inner(
         if target.first() == Some(&b'/') {
             done.clear();
         }
-        push_target(&mut pending, target);
+        pending.push((target, 0));
     }
     let area = lookup_into(done.host_path(), &mut host);
     done.finish(host, area)
