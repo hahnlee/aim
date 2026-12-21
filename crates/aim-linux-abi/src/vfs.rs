@@ -3474,11 +3474,9 @@ fn resolve_inner(
     fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
         path.split(|&b| b == b'/').filter(|part| !part.is_empty())
     }
-    // Consume the caller's components in place. Only directory bases and
-    // symlink expansions need a stack ahead of the remaining input.
-    let mut input = parts(path).peekable();
+    // Only symlink expansions need a stack ahead of the remaining input.
     let mut pending = Vec::new();
-    let base;
+    let mut base = String::new();
     // A checked walk relative to a directory fd starts where that
     // directory's path, by host names, leaves it: it is walked once.
     let mut done = if path[0] == b'/' {
@@ -3491,7 +3489,6 @@ fn resolve_inner(
         };
         if !relative_base {
             base = if host_names { visible(dir)? } else { dir };
-            pending.extend(parts(base.as_bytes()).rev().map(Cow::Borrowed));
             Walk::root(base.len() + path.len())
         } else if host_names {
             Walk::of(&dir, locking, path.len())?
@@ -3503,8 +3500,8 @@ fn resolve_inner(
             walk
         }
     };
-    let mut host =
-        PathBuf::with_capacity(root().as_os_str().len() + done.guest.len() + path.len() + 1);
+    let mut input = parts(base.as_bytes()).chain(parts(path)).peekable();
+    let mut host = PathBuf::with_capacity(root().as_os_str().len() + done.guest.capacity());
     let mut links = 0;
     let mut fuse_walk = None;
     // The host lstat of the walk's last component, where one was taken;
