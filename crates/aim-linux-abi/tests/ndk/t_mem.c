@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -111,6 +112,21 @@ static void membarrier_and_vm_readv(void) {
   struct iovec l[2] = {{dst, 7}, {dst + 7, 9}};
   struct iovec r = {src, 16};
   CHECK(process_vm_readv(getpid(), l, 2, &r, 1, 0) == 16 && !memcmp(dst, src, 16));
+  r.iov_base = (void*)((uintptr_t)src | (UINT64_C(0xb4) << 56));
+  memset(dst, 0, sizeof(dst));
+  CHECK(process_vm_readv(getpid(), l, 2, &r, 1, 0) == 16 && !memcmp(dst, src, 16));
+  dst[0] = 'T';
+  CHECK(process_vm_writev(getpid(), l, 2, &r, 1, 0) == 16 && !memcmp(dst, src, 16));
+  int saved = prctl(PR_GET_TAGGED_ADDR_CTRL, 0, 0, 0, 0);
+  CHECK(saved >= 0);
+  l[0].iov_base = (void*)((uintptr_t)dst | (UINT64_C(0xb4) << 56));
+  CHECK(prctl(PR_SET_TAGGED_ADDR_CTRL, 0, 0, 0, 0) == 0);
+  CHECK(process_vm_readv(getpid(), l, 2, &r, 1, 0) == -1 && errno == EFAULT);
+  CHECK(prctl(PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE, 0, 0, 0) == 0);
+  memset(dst, 0, sizeof(dst));
+  CHECK(process_vm_readv(getpid(), l, 2, &r, 1, 0) == 16 && !memcmp(dst, src, 16));
+  CHECK(prctl(PR_SET_TAGGED_ADDR_CTRL, saved, 0, 0, 0) == 0);
+  l[0].iov_base = dst;
   struct iovec bad = {(void*)16, 16};
   CHECK(process_vm_readv(getpid(), l, 1, &bad, 1, 0) == -1 && errno == EFAULT);
 }
