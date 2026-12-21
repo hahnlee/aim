@@ -2868,9 +2868,9 @@ pub fn load_own_mounts(text: &str) -> Result<(), Errno> {
 /// resolved once per view; a later read observes mount and symlink changes.
 pub(crate) struct HostPathView {
     visible: Arc<Visible>,
-    root: PathBuf,
+    root: &'static Path,
     canonical_mounts: std::cell::OnceCell<Vec<(String, PathBuf)>>,
-    canonical_root: std::cell::OnceCell<PathBuf>,
+    canonical_root: std::cell::OnceCell<Cow<'static, Path>>,
 }
 
 /// The visible mounts of a mount table, by guest and host path.
@@ -2901,7 +2901,7 @@ impl HostPathView {
                     .collect();
                 let aliases = all
                     .iter()
-                    .filter(|(_, host)| canonical_host(host).as_ref() != Some(host))
+                    .filter(|(_, host)| canonical_host(host).as_deref() != Some(host.as_path()))
                     .cloned()
                     .collect();
                 let current = Arc::new(Visible {
@@ -2915,7 +2915,7 @@ impl HostPathView {
         drop(visible);
         Some(Self {
             visible: current,
-            root: v.root.clone(),
+            root: &v.root,
             canonical_mounts: std::cell::OnceCell::new(),
             canonical_root: std::cell::OnceCell::new(),
         })
@@ -2934,22 +2934,24 @@ impl HostPathView {
             self.visible
                 .aliases
                 .iter()
-                .filter_map(|(guest, path)| canonical_host(path).map(|path| (guest.clone(), path)))
+                .filter_map(|(guest, path)| {
+                    canonical_host(path).map(|path| (guest.clone(), path.into_owned()))
+                })
                 .collect()
         });
         // The implicit root competes with bind aliases of the same host tree;
         // a later alias cannot rename ordinary paths already rooted at `/`.
         let root = self
             .canonical_root
-            .get_or_init(|| canonical_host(&self.root).unwrap_or_else(|| self.root.clone()));
+            .get_or_init(|| canonical_host(self.root).unwrap_or(Cow::Borrowed(self.root)));
         let mounts = self
             .visible
             .mounts
             .iter()
             .chain(canonical)
             .map(|(guest, host)| (guest.as_str(), host.as_path()));
-        let alias = (root.as_os_str() != self.root.as_os_str()).then_some(("/", root.as_path()));
-        for (guest, prefix) in mounts.chain([("/", self.root.as_path())]).chain(alias) {
+        let alias = (root.as_os_str() != self.root.as_os_str()).then_some(("/", root.as_ref()));
+        for (guest, prefix) in mounts.chain([("/", self.root)]).chain(alias) {
             let len = prefix.as_os_str().len();
             if best.is_none_or(|(n, name, _)| len > n || (len == n && guest.len() < name.len()))
                 && let Some(rest) = strip_host_prefix(host, prefix)
@@ -3009,23 +3011,23 @@ fn host_path_is_canonical(path: &Path) -> bool {
 /// The canonical form of a mount's host path. A path that was already
 /// canonical stays so and is resolved once per process; one through a
 /// symlink is resolved again each time, so a retargeted alias is seen.
-fn canonical_host(path: &Path) -> Option<PathBuf> {
+fn canonical_host(path: &Path) -> Option<Cow<'_, Path>> {
     // Hashed as bytes: Path's own ordering compares component by component.
     static CANONICAL: std::sync::LazyLock<Mutex<HashSet<std::ffi::OsString>>> =
         std::sync::LazyLock::new(Default::default);
     if CANONICAL.lock().unwrap().contains(path.as_os_str()) {
-        return Some(path.to_path_buf());
+        return Some(Cow::Borrowed(path));
     }
     let canonical = if host_path_is_canonical(path) {
-        path.to_path_buf()
+        Cow::Borrowed(path)
     } else {
-        path.canonicalize().ok()?
+        Cow::Owned(path.canonicalize().ok()?)
     };
-    if canonical == path {
+    if canonical.as_ref() == path {
         CANONICAL
             .lock()
             .unwrap()
-            .insert(canonical.clone().into_os_string());
+            .insert(canonical.as_os_str().to_owned());
     }
     Some(canonical)
 }
