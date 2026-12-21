@@ -446,11 +446,12 @@ static void test_pthread_kill_onstack(void) {
 }
 
 static sigjmp_buf jb;
-static volatile void *fault_addr;
+static void *volatile fault_addr;
+static volatile uintptr_t context_addr;
 static volatile int fault_code;
 static void segv_handler(int sig, siginfo_t *si, void *uc) {
   (void)sig;
-  (void)uc;
+  context_addr = ((ucontext_t *)uc)->uc_mcontext.fault_address;
   fault_addr = si->si_addr;
   fault_code = si->si_code;
   siglongjmp(jb, 1);
@@ -476,6 +477,18 @@ static void test_null_deref_recovery(void) {
   }
   CHECK(t, fault_addr == ro + 100 && fault_code == SEGV_ACCERR, "si_addr %p (want %p) si_code %d", fault_addr, ro + 100,
         fault_code);
+  uintptr_t plain = (uintptr_t)(ro + 100);
+  uintptr_t tagged = plain | (0xabULL << 56);
+  for (int expose = 0; expose < 2; expose++) {
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | (expose ? SA_EXPOSE_TAGBITS : 0);
+    CHECK(t, sigaction(SIGSEGV, &sa, NULL) == 0, "tagged sigaction");
+    if (sigsetjmp(jb, 1) == 0) {
+      *(volatile char *)tagged = 1;
+      CHECK(t, 0, "no tagged fault");
+    }
+    CHECK(t, fault_code == SEGV_ACCERR && context_addr == plain, "tagged fault context");
+    CHECK(t, (uintptr_t)fault_addr == (expose ? tagged : plain), "tagged si_addr");
+  }
   // The signal mask was restored by siglongjmp: the next fault is caught too.
   enum { N = 5000 };
   static uint64_t lat[N];
