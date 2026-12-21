@@ -207,7 +207,7 @@ impl<'a> Parser<'a> {
         match args[0].as_str() {
             "service" => {
                 let vendor = self.path_in_vendor_subcontext(filename);
-                service::begin_service(&args, filename, line, vendor, &self.env)
+                service::begin_service(args, filename, line, vendor, &self.env)
                     .map(|service| Section::Service(Box::new(service)))
             }
             "on" => {
@@ -255,12 +255,11 @@ impl<'a> Parser<'a> {
     ) -> Result<(), String> {
         match section {
             Section::Service(service) => {
-                let filename = service.filename.clone();
                 match service::parse_option(service, args, line, &self.scripts.services, &self.env)
                 {
                     OptionOutcome::Ok => Ok(()),
                     OptionOutcome::Warning(warning) => {
-                        self.warning(&filename, line, warning);
+                        self.warning(&service.filename, line, warning);
                         Ok(())
                     }
                     OptionOutcome::Error(error) => Err(error),
