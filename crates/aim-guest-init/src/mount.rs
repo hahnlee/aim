@@ -26,6 +26,7 @@ pub struct DataMount {
     mounted: Option<(Duration, Duration)>,
     /// Declared before the image: finishes before it is detached.
     sweep: Option<Sweep>,
+    fscrypt: Option<Arc<aim_storage::fscrypt::Owner>>,
     verity: Option<aim_storage::verity_control::RunningServer>,
     deferred: bool,
     image: Option<DataImage>,
@@ -122,6 +123,7 @@ impl DataMount {
             attached: None,
             mounted: None,
             sweep: None,
+            fscrypt: None,
             verity: None,
             deferred: false,
             image: None,
@@ -169,7 +171,9 @@ impl DataMount {
         }
         self.finish_attach(start)?;
         let prepare = Instant::now();
-        self.sweep = Some(self.layout.prepare_data().map_err(|e| e.to_string())?);
+        let (sweep, owner) = self.layout.prepare_data().map_err(|e| e.to_string())?;
+        self.sweep = Some(sweep);
+        self.fscrypt = Some(Arc::new(owner));
         if self.image.is_some() {
             boot_trace::span("init", "data directories and fscrypt prepared", "", prepare);
             let layout = &self.layout;
@@ -205,10 +209,10 @@ impl DataMount {
     }
 
     /// The data filesystem's fscrypt owner, which the mount prepared.
-    pub fn fscrypt(&self) -> Result<aim_storage::fscrypt::Owner, String> {
-        aim_storage::fscrypt::Owner::locate(&self.layout.runtime)
-            .and_then(|owner| owner.ok_or_else(|| std::io::ErrorKind::NotFound.into()))
-            .map_err(|e| format!("fscrypt: {e}"))
+    pub fn fscrypt(&self) -> Result<Arc<aim_storage::fscrypt::Owner>, String> {
+        self.fscrypt
+            .clone()
+            .ok_or_else(|| "fscrypt: DATA is not mounted".into())
     }
 
     /// Whether `/data` was written without file-based encryption: it has
@@ -400,9 +404,12 @@ mod tests {
         let layout = Layout::new(dir.join("image"), dir.join("data"), Some(dir.join("run")));
         std::fs::create_dir_all(&layout.runtime).unwrap();
         let mut mount = DataMount::start(layout, None, None, None, Instant::now()).unwrap();
+        assert!(mount.fscrypt().is_err());
         mount.mount().unwrap();
         assert!(!mount.predates_fbe().unwrap());
-        mount.fscrypt().unwrap().encrypt().unwrap();
+        let first = mount.fscrypt().unwrap();
+        first.encrypt().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &mount.fscrypt().unwrap()));
         std::fs::create_dir(dir.join("data/data/bootchart")).unwrap();
         assert!(!mount.predates_fbe().unwrap());
         // Marking again keeps what was recorded.

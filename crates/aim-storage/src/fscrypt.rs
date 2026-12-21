@@ -487,7 +487,7 @@ impl Owner {
     /// Creates the persistent directory and its secret under `data`, and
     /// an empty keyring, the shared page and the locator under `runtime`,
     /// then drops the policy roots that are gone.
-    pub fn prepare(runtime: &Path, data: &Path) -> io::Result<()> {
+    pub fn prepare(runtime: &Path, data: &Path) -> io::Result<Self> {
         let dir = data.join("fscrypt");
         fs::create_dir_all(&dir)?;
         if fs::symlink_metadata(&dir)?.file_type().is_symlink() {
@@ -523,7 +523,8 @@ impl Owner {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         let owner =
             Self::locate(runtime)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        owner.change(|_, _| Ok(()))
+        owner.change(|_, _| Ok(()))?;
+        Ok(owner)
     }
 
     /// The owner guest-init prepared under `runtime`, if any.
