@@ -78,17 +78,6 @@ pub struct AttrRecord {
     pub mode: Option<u32>,
 }
 
-impl AttrRecord {
-    pub fn line(&self) -> String {
-        aim_storage::guest_inode::GuestInode {
-            uid: self.uid,
-            gid: self.gid,
-            mode: self.mode,
-        }
-        .journal_line(&self.guest)
-    }
-}
-
 /// `strtoul(s, 0, 8)` as the builtins parse modes.
 pub fn parse_mode(text: &str) -> Result<u32, String> {
     u32::from_str_radix(text, 8).map_err(|_| format!("invalid mode '{text}'"))
@@ -511,7 +500,10 @@ impl FsOps {
                     state.epoch().fetch_add(1, Ordering::Release);
                     Ok(())
                 } else {
-                    state.append_attrs(&record.line())
+                    state.append_attrs(
+                        &record.guest,
+                        crate::guest_inode::GuestInode { uid, gid, mode },
+                    )
                 }
             });
             if let Err(error) = result {
@@ -1065,7 +1057,7 @@ mod tests {
         for i in 0..3 {
             let writer = if i == 1 { &mut second } else { &mut first };
             writer.chmod(0o700 + i as u32, "/system/bin").unwrap();
-            expected.push_str(&writer.attrs().last().unwrap().line());
+            expected.push_str(&format!("/system/bin\t-\t-\t70{i}\n"));
             assert_eq!(state.attrs(), expected.as_bytes());
             assert_eq!(state.epoch().load(Ordering::Acquire), 8 + i as u64);
         }

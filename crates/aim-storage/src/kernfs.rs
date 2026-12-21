@@ -198,8 +198,8 @@ mod tests {
                 .join(format!("aim-control-ipc-{parent}/kernfs/proc/sys/testing"));
             let root = std::env::temp_dir().join(format!("aim-control-ipc-{parent}"));
             let state = InodeState::open(&root).unwrap();
-            assert_eq!(state.attrs(), b"first\n");
-            state.append_attrs("second\n").unwrap();
+            assert_eq!(state.attrs(), b"first\t-\t-\t-\n");
+            state.append_attrs("second", GuestInode::default()).unwrap();
             state.creations(1, 42).begun.fetch_add(1, SeqCst);
             assert_eq!(read(&path).unwrap(), b"initial");
             change(
@@ -217,7 +217,7 @@ mod tests {
         assert!(create(&path, 0o640, b"initial").unwrap());
         let state = InodeState::open(&root).unwrap();
         state.epoch().store(6, SeqCst);
-        state.append_attrs("first\n").unwrap();
+        state.append_attrs("first", GuestInode::default()).unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -229,7 +229,7 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(state.epoch().load(SeqCst), 8);
-        assert_eq!(state.attrs(), b"first\nsecond\n");
+        assert_eq!(state.attrs(), b"first\t-\t-\t-\nsecond\t-\t-\t-\n");
         assert_eq!(state.creations(1, 42).begun.load(SeqCst), 1);
         assert_eq!(state.creations(1, 42).ended.load(SeqCst), 0);
         assert_eq!(attrs(&path).unwrap().gid, Some(81));

@@ -16,10 +16,11 @@ reduced median parse time from 25.09 to 13.33 µs for 400 synthetic records
 with 250 distinct paths. Eight interleaved batches per build each parsed
 the input 2,000 times. This isolates parsing and excludes boot time.
 
-Formatting 400 synthetic records in one buffer per record took 13.79 µs
-versus 51.02 µs with separate field strings. Both writers produced identical
-bytes. Each median covers eight interleaved batches of 500 iterations and
-excludes journal publication and boot time.
+Formatting and copying 400 synthetic records to a preallocated buffer
+took 14.71 µs with a temporary string per record and 9.90 µs with direct
+key copies and stack-formatted fields. Output matched byte for byte.
+Each median covers eight interleaved batches of 1,000 iterations.
+The benchmark excludes locking, publication and boot time.
 
 ## App data setup
 

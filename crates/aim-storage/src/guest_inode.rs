@@ -43,23 +43,22 @@ pub struct GuestInode {
 }
 
 impl GuestInode {
-    /// Serialize one shared ownership record without allocating field strings.
-    pub fn journal_line(self, key: &str) -> String {
-        use std::fmt::Write;
-        // Two decimal u32s, one octal u32, three tabs and a newline.
-        let mut line = String::with_capacity(key.len() + 35);
-        line.push_str(key);
+    /// Two decimal u32s, one octal u32, three tabs and a newline.
+    pub(crate) fn journal_fields(self, buf: &mut [u8; 35]) -> &[u8] {
+        use std::io::Write;
+        let mut out = &mut buf[..];
         for id in [self.uid, self.gid] {
             match id {
-                Some(id) => write!(line, "\t{id}").unwrap(),
-                None => line.push_str("\t-"),
+                Some(id) => write!(out, "\t{id}").unwrap(),
+                None => out.write_all(b"\t-").unwrap(),
             }
         }
         match self.mode {
-            Some(mode) => writeln!(line, "\t{mode:o}").unwrap(),
-            None => line.push_str("\t-\n"),
+            Some(mode) => writeln!(out, "\t{mode:o}").unwrap(),
+            None => out.write_all(b"\t-\n").unwrap(),
         }
-        line
+        let remaining = out.len();
+        &buf[..buf.len() - remaining]
     }
 }
 
@@ -195,7 +194,7 @@ mod tests {
             gid: None,
             mode: Some(0o4755),
         };
-        assert_eq!(attrs.journal_line("/a"), "/a\t0\t-\t4755\n");
+        assert_eq!(attrs.journal_fields(&mut [0; 35]), b"\t0\t-\t4755\n");
         let max = Some(u32::MAX);
         let attrs = GuestInode {
             uid: max,
@@ -203,10 +202,13 @@ mod tests {
             mode: max,
         };
         assert_eq!(
-            attrs.journal_line("/b"),
-            "/b\t4294967295\t4294967295\t37777777777\n"
+            attrs.journal_fields(&mut [0; 35]),
+            b"\t4294967295\t4294967295\t37777777777\n"
         );
-        assert_eq!(GuestInode::default().journal_line("/c"), "/c\t-\t-\t-\n");
+        assert_eq!(
+            GuestInode::default().journal_fields(&mut [0; 35]),
+            b"\t-\t-\t-\n"
+        );
     }
 
     #[test]

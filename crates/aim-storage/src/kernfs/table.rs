@@ -710,17 +710,22 @@ pub struct Creations {
 impl InodeState {
     /// Append one fallback ownership record. Only the unpublished suffix
     /// is writable, even after recovery from a dead writer.
-    pub fn append_attrs(&self, line: &str) -> io::Result<()> {
+    pub fn append_attrs(&self, key: &str, attrs: crate::guest_inode::GuestInode) -> io::Result<()> {
+        let mut buf = [0; 35];
+        let fields = attrs.journal_fields(&mut buf);
         let records = Records::acquire(self.0.clone(), Kind::FsAttrs)?;
         let start = records.len();
         let end = start
-            .checked_add(line.len())
+            .checked_add(key.len())
+            .and_then(|n| n.checked_add(fields.len()))
             .filter(|&n| n <= CAPACITY)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOSPC))?;
         // SAFETY: the arena lock excludes other writers and the range is
         // in bounds and disjoint from all previously published records.
         unsafe {
-            std::ptr::copy_nonoverlapping(line.as_ptr(), records.data().add(start), line.len())
+            let dst = records.data().add(start);
+            std::ptr::copy_nonoverlapping(key.as_ptr(), dst, key.len());
+            std::ptr::copy_nonoverlapping(fields.as_ptr(), dst.add(key.len()), fields.len());
         };
         records.grow(end)?;
         self.epoch().fetch_add(1, Release);
