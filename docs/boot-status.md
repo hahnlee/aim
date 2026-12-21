@@ -40,6 +40,10 @@ Mount changes replace the path map atomically. Readers already holding a
 descriptor keep their complete snapshot. In 48 serial headless boots
 bpfloader exited successfully and odsign verification passed every time.
 
+The original image declares `vendor.uwb_hal` in both `init.ranchu.rc`
+and the UWB APEX (#3363). Duplicate diagnostics identify both locations.
+The AIM overlay removes both sources, so the conflict is absent at boot.
+
 Guest-init reads APEX metadata and Mac settings before joining host
 discovery. In 32 alternating boots against b0802f763, preparation fell
 from 82.68 to 80.60 ms fresh and 95.07 to 92.46 ms on restart (15/16
