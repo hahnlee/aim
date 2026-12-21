@@ -249,8 +249,9 @@ VFS walks stream the directory base before the relative path and reserve
 a stack for symlink expansions. Each active host or FUSE link keeps one
 target buffer and a cursor, avoiding per-component copies. Walks share
 cached read-only image targets through reference-counted byte slices.
-Writable and FUSE targets retain their owned buffers. Decrypted
-targets stay in their byte buffers through expansion. The host buffer includes the
+Writable and FUSE targets retain their owned buffers. For fscrypt link
+checks, host paths up to 255 bytes use a stack buffer. Longer paths use
+an owned C string. The host buffer includes the
 base length. In two interleaved comparisons of eight batches per build
 (10,000 calls per batch, resolving `../bin/linker64` from `/system/lib64`),
 median faccessat fell from 3.029 to 2.956 µs and 2.960 to 2.922 µs.
