@@ -302,13 +302,13 @@ impl<'a> Parser<'a> {
             .iter()
             .position(|old| old.name == service.name)
         {
+            let old = &self.scripts.services[index];
             if !service.is_override {
                 return Err(format!(
-                    "ignored duplicate definition of service '{}'",
-                    service.name
+                    "ignored duplicate definition of service '{}' (previous definition at {}:{})",
+                    service.name, old.filename, old.line
                 ));
             }
-            let old = &self.scripts.services[index];
             if filename.starts_with("/apex/") && !old.updatable {
                 return Err(format!(
                     "cannot update a non-updatable service '{}' with a config in APEX",
@@ -530,6 +530,13 @@ service foo /system/bin/foo --flag "two words"
         assert_eq!(scripts.services.len(), 1);
         assert_eq!(scripts.services[0].args[0], "/c");
         assert_eq!(scripts.parse_error_count, 1);
+        let duplicate = scripts
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == crate::Severity::Error)
+            .unwrap();
+        assert_eq!(duplicate.line, 3);
+        assert!(duplicate.message.contains("/system/etc/init/test.rc:1"));
     }
 
     #[test]
