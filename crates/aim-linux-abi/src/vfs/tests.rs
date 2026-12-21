@@ -217,6 +217,15 @@ fn image_stat_requires_the_read_only_volume_and_a_non_link() {
             .1
             .is_none()
     );
+    let cached = || {
+        super::link_target(&root.join("link"), super::Area::Image)
+            .0
+            .unwrap()
+    };
+    let first = cached();
+    let second = cached();
+    assert_eq!(&*first, b"file");
+    assert_eq!(first.as_ptr(), second.as_ptr());
     assert!(resolve(false).image_stat().is_none());
 }
 
@@ -1268,7 +1277,10 @@ fn link_lookup_preserves_full_paths_across_buffer_boundary() {
     for len in [240, 255, 256, 257] {
         let path = base.join("x".repeat(len - base.as_os_str().len() - 1));
         std::os::unix::fs::symlink("target", &path).unwrap();
-        assert_eq!(link_target(&path, Area::Writable).0, Some("target".into()));
+        assert_eq!(
+            link_target(&path, Area::Writable).0.as_deref(),
+            Some(&b"target"[..])
+        );
         let mut invalid = path.into_os_string();
         invalid.push("\0suffix");
         let (link, stat) = link_target(Path::new(&invalid), Area::Writable);
