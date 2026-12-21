@@ -80,14 +80,12 @@ pub struct AttrRecord {
 
 impl AttrRecord {
     pub fn line(&self) -> String {
-        let field = |v: Option<u32>| v.map_or("-".to_string(), |v| v.to_string());
-        format!(
-            "{}\t{}\t{}\t{}\n",
-            self.guest,
-            field(self.uid),
-            field(self.gid),
-            self.mode.map_or("-".to_string(), |m| format!("{m:o}"))
-        )
+        aim_storage::guest_inode::GuestInode {
+            uid: self.uid,
+            gid: self.gid,
+            mode: self.mode,
+        }
+        .journal_line(&self.guest)
     }
 }
 

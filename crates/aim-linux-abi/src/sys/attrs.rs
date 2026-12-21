@@ -361,14 +361,12 @@ fn table_record_key(key: &str, a: Attr) -> Result<(), crate::errno::Errno> {
     if FAIL_ATTRS.with(|fail| fail.replace(false)) {
         return Err(crate::errno::ENOSPC);
     }
-    let field = |v: Option<u32>| v.map_or("-".to_string(), |v| v.to_string());
-    let line = format!(
-        "{}\t{}\t{}\t{}\n",
-        key,
-        field(a.uid),
-        field(a.gid),
-        a.mode.map_or("-".to_string(), |m| format!("{m:o}"))
-    );
+    let line = aim_storage::guest_inode::GuestInode {
+        uid: a.uid,
+        gid: a.gid,
+        mode: a.mode,
+    }
+    .journal_line(key);
     inode_state()?
         .append_attrs(&line)
         .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))
