@@ -214,7 +214,10 @@ The arm64 memory-lock syscalls strip pointer tags before page alignment
 a tagged address. Three fresh boots after the fix passed odsign verification
 without the early ZVec munlock ENOMEM messages. The same normalization
 applies to msync and the source of mremap (#3353), preserving the fixed
-destination. The original bionic memory suite and two fresh boots passed.
+destination. For process_vm_readv and process_vm_writev (#3355), local
+buffers follow the calling thread's tagged-address control while remote
+ranges are untagged independently. The original bionic memory and ptrace
+suites and two fresh boots passed.
 
 Four instrumented odrefresh launches reached the first guest syscall
 40–62 µs after the descriptor-close marker. Across six separate launches,

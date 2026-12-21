@@ -187,7 +187,7 @@ static void other_process_memory(void) {
   r = (struct iovec){(void*)16, 8};
   CHECK(process_vm_readv(c, &l, 1, &r, 1, 0) == -1 && errno == EFAULT);
   struct iovec src = {"written", 8};
-  r = (struct iovec){buffer, 8};
+  r = (struct iovec){(void*)((uintptr_t)buffer | (UINT64_C(0xb4) << 56)), 8};
   CHECK(process_vm_writev(c, &src, 1, &r, 1, 0) == 8);
   memset(got, 0, sizeof got);
   CHECK(process_vm_readv(c, &l, 1, &r, 1, 0) == 8 && strcmp(got, "written") == 0);

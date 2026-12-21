@@ -2194,17 +2194,20 @@ pub fn process_vm_rw(write: bool, a: [u64; 6]) -> i64 {
         return -(EINVAL as i64);
     }
     // SAFETY: guest iovec arrays of the given counts.
-    let iov = |p: u64, n: u64| -> Result<Vec<(u64, u64)>, i32> {
+    let iov = |p: u64, n: u64, addr: fn(u64) -> u64| -> Result<Vec<(u64, u64)>, i32> {
         let mut vectors = Vec::new();
         for index in 0..n {
             let vector = user_read!(p + index * 16, [u64; 2]);
             if vector[1] != 0 {
-                vectors.push((vector[0], vector[1]));
+                vectors.push((addr(vector[0]), vector[1]));
             }
         }
         Ok(vectors)
     };
-    let (l, r) = (user_try!(iov(local, lcnt)), user_try!(iov(remote, rcnt)));
+    // Local buffers follow the caller's tagged-address control. Linux
+    // strips tags independently when pinning remote pages, even for self.
+    let l = user_try!(iov(local, lcnt, super::user_memory::user_addr));
+    let r = user_try!(iov(remote, rcnt, untagged_addr));
     let owner = super::thread::owner(pid);
     // SAFETY: trivial.
     if pid <= 0 || owner != unsafe { libc::getpid() } {
