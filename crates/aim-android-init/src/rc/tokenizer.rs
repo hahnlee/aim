@@ -13,8 +13,8 @@ pub(crate) enum Token {
     Newline,
 }
 
-pub(crate) struct Tokenizer {
-    data: Vec<u8>,
+pub(crate) struct Tokenizer<'a> {
+    data: &'a [u8],
     ptr: usize,
     /// `parse_state.line`: incremented by line continuations here and by the
     /// parser on every `T_NEWLINE`.
@@ -22,13 +22,8 @@ pub(crate) struct Tokenizer {
     next_newline: bool,
 }
 
-impl Tokenizer {
-    /// `Parser::ParseData` appends `'\n'` and `'\0'` before tokenizing.
-    pub(crate) fn new(contents: &[u8]) -> Self {
-        let mut data = Vec::with_capacity(contents.len() + 2);
-        data.extend_from_slice(contents);
-        data.push(b'\n');
-        data.push(0);
+impl<'a> Tokenizer<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             ptr: 0,
@@ -38,7 +33,12 @@ impl Tokenizer {
     }
 
     fn at(&self, index: usize) -> u8 {
-        self.data.get(index).copied().unwrap_or(0)
+        // ParseData appends a newline and NUL even to newline-terminated files.
+        match self.data.get(index) {
+            Some(&byte) => byte,
+            None if index == self.data.len() => b'\n',
+            None => 0,
+        }
     }
 
     pub(crate) fn next_token(&mut self) -> Token {
@@ -81,10 +81,7 @@ impl Tokenizer {
         // Copy a plain token once. Quotes and escapes can start mid-token,
         // so feed the prefix to the decoder when either appears.
         let start = x;
-        while !matches!(
-            self.data[x],
-            0 | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\\'
-        ) {
+        while !matches!(self.at(x), 0 | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\\') {
             x += 1;
         }
         let mut text = self.data[start..x].to_vec();
@@ -207,6 +204,13 @@ mod tests {
     #[test]
     fn null() {
         run("", &[&[]]);
+    }
+
+    #[test]
+    fn implicit_line_ending() {
+        run("word\n", &[&["word"], &[]]);
+        run("word\\", &[]);
+        run("# comment", &[&[]]);
     }
 
     #[test]
