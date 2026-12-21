@@ -13,7 +13,12 @@ pub(crate) struct Daemon {
     child: Option<Child>,
 }
 
-impl Daemon {
+pub(crate) struct Starting {
+    daemon: Daemon,
+    deadline: Instant,
+}
+
+impl Starting {
     pub fn start(bundle: &Path) -> io::Result<Self> {
         // Keep the path short enough for sockaddr_un even on deep checkouts.
         let dir = PathBuf::from(format!(
@@ -23,7 +28,7 @@ impl Daemon {
             unsafe { (libc::arc4random() as u64) << 32 | libc::arc4random() as u64 }
         ));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        let mut daemon = Self { dir, child: None };
+        let mut daemon = Daemon { dir, child: None };
         fs::copy(bundle.join("libEGL.dylib"), daemon.dir.join("libEGL.dylib"))?;
         symlink("libEGL.dylib", daemon.dir.join("libGLESv2.dylib"))?;
         let child = Command::new(bundle.join("daemon"))
@@ -31,13 +36,24 @@ impl Daemon {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut ready = daemon.child.insert(child).stdout.take().unwrap();
+        daemon.child = Some(child);
+        Ok(Self {
+            daemon,
+            deadline: Instant::now() + Duration::from_secs(10),
+        })
+    }
+
+    pub fn finish(self) -> io::Result<Daemon> {
+        let Self {
+            mut daemon,
+            deadline,
+        } = self;
+        let mut ready = daemon.child.as_mut().unwrap().stdout.take().unwrap();
         let mut fd = libc::pollfd {
             fd: ready.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
         for expected in b"ready\n" {
             loop {
                 let ms = deadline
@@ -61,7 +77,9 @@ impl Daemon {
         }
         Ok(daemon)
     }
+}
 
+impl Daemon {
     pub fn check(&mut self) -> io::Result<()> {
         if let Some(status) = self.child.as_mut().unwrap().try_wait()? {
             return Err(io::Error::other(format!("renderer exited: {status}")));
@@ -113,7 +131,13 @@ mod tests {
         fs::write(bundle.join("libEGL.dylib"), b"client").unwrap();
         fs::write(&executable, "#!/bin/sh\necho ready\ncat >/dev/null\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut renderer = Daemon::start(&bundle).unwrap();
+        // A later preparation step may fail before the handshake is collected.
+        let pending = Starting::start(&bundle).unwrap();
+        let dir = pending.daemon.dir.clone();
+        drop(pending);
+        assert!(!dir.exists());
+
+        let mut renderer = Starting::start(&bundle).unwrap().finish().unwrap();
         renderer.check().unwrap();
         let dir = renderer.dir.clone();
         assert_eq!(
@@ -125,7 +149,7 @@ mod tests {
         assert!(!dir.exists());
 
         fs::write(&executable, "#!/bin/sh\necho bad\n").unwrap();
-        assert!(Daemon::start(&bundle).is_err());
+        assert!(Starting::start(&bundle).and_then(Starting::finish).is_err());
         fs::remove_dir_all(bundle).unwrap();
     }
 }
