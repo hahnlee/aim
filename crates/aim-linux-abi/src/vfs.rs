@@ -3171,10 +3171,27 @@ fn image_walk(
     false
 }
 
+#[derive(Clone)]
+enum LinkTarget {
+    Owned(Vec<u8>),
+    Image(Arc<[u8]>),
+}
+
+impl std::ops::Deref for LinkTarget {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Image(bytes) => bytes,
+        }
+    }
+}
+
 /// [`link_target`]'s answers for the read-only image (a symlink's target,
 /// else the lstat of what is there), which never change: resolving walks
 /// every component, and the image's paths are the most walked.
-type ImageNode = (Option<PathBuf>, Option<libc::stat>);
+type ImageNode = (Option<LinkTarget>, Option<libc::stat>);
 static IMAGE_LINKS: RwLock<Option<HashMap<OsString, ImageNode>>> = RwLock::new(None);
 const IMAGE_LINKS_MAX: usize = 1 << 14;
 
@@ -3200,6 +3217,7 @@ pub(crate) fn host_name<'a>(path: &Path, buf: &'a mut [u8]) -> Option<Cow<'a, st
 /// its stat: a walk's check of the directory it is then needs no stat of
 /// its own.
 fn link_target(host: &Path, area: Area) -> ImageNode {
+    let cache = area == Area::Image && vfs().mapped;
     let node = |host: &Path| {
         let mut buf = [0; 256];
         let Some(name) = host_name(host, &mut buf) else {
@@ -3212,9 +3230,17 @@ fn link_target(host: &Path, area: Area) -> ImageNode {
         if stat.st_mode & libc::S_IFMT != libc::S_IFLNK {
             return (None, Some(stat));
         }
-        (std::fs::read_link(host).ok(), None)
+        let target = std::fs::read_link(host).ok().map(|path| {
+            let bytes = path.into_os_string().into_vec();
+            if cache {
+                LinkTarget::Image(bytes.into())
+            } else {
+                LinkTarget::Owned(bytes)
+            }
+        });
+        (target, None)
     };
-    if area != Area::Image || !vfs().mapped {
+    if !cache {
         return node(host);
     }
     if let Some(known) = image_node(host.as_os_str()) {
@@ -3476,7 +3502,7 @@ fn resolve_inner(
     }
     // Keep one buffer and a cursor per active link. A nested link runs
     // before the unconsumed suffix of its parent.
-    let mut pending: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut pending: Vec<(LinkTarget, usize)> = Vec::new();
     let mut base = String::new();
     // A checked walk relative to a directory fd starts where that
     // directory's path, by host names, leaves it: it is walked once.
@@ -3589,7 +3615,7 @@ fn resolve_inner(
                 if target.first() == Some(&b'/') {
                     done.clear();
                 }
-                pending.push((target, 0));
+                pending.push((LinkTarget::Owned(target), 0));
                 continue;
             }
         };
@@ -3613,7 +3639,7 @@ fn resolve_inner(
             known = stat;
             continue;
         };
-        let mut target = target.into_os_string().into_vec();
+        let mut target = target;
         // A symlink off the data filesystem or below an encrypted directory
         // whose key is present is not locked ([`dir_lock`]).
         if locking
@@ -3624,7 +3650,11 @@ fn resolve_inner(
             && !crate::sys::fscrypt::off_data(&host, area)?
         {
             let link = host_cstring(host.clone())?;
-            target = crate::sys::fscrypt::link_target(&link, target)?;
+            let bytes = match target {
+                LinkTarget::Owned(bytes) => bytes,
+                LinkTarget::Image(bytes) => bytes.to_vec(),
+            };
+            target = LinkTarget::Owned(crate::sys::fscrypt::link_target(&link, bytes)?);
         }
         links += 1;
         if links > MAX_SYMLINKS {

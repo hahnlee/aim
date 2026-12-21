@@ -247,7 +247,9 @@ attributed 361 opens and 347 access checks per launch to
 
 VFS walks stream the directory base before the relative path and reserve
 a stack for symlink expansions. Each active host or FUSE link keeps one
-target buffer and a cursor, avoiding per-component copies. Decrypted
+target buffer and a cursor, avoiding per-component copies. Walks share
+cached read-only image targets through reference-counted byte slices.
+Writable and FUSE targets retain their owned buffers. Decrypted
 targets stay in their byte buffers through expansion. The host buffer includes the
 base length. In two interleaved comparisons of eight batches per build
 (10,000 calls per batch, resolving `../bin/linker64` from `/system/lib64`),
