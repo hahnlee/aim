@@ -147,14 +147,14 @@ pub const PROPERTY_CONTEXTS_FILES_RAMDISK: &[&str] = &[
 // ---------------------------------------------------------------------------
 // TrieBuilder
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct EntryBuilder {
     name: String,
     context: Option<String>,
     type_: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct BuilderNode {
     entry: EntryBuilder,
     children: Vec<BuilderNode>,
@@ -303,12 +303,12 @@ const TRIE_NODE_SIZE: usize = 28;
 
 struct Serializer<'a> {
     arena: Arena,
-    contexts: &'a BTreeSet<String>,
-    types: &'a BTreeSet<String>,
+    contexts: &'a [String],
+    types: &'a [String],
 }
 
 impl Serializer<'_> {
-    fn serialize_strings(&mut self, strings: &BTreeSet<String>) {
+    fn serialize_strings(&mut self, strings: &[String]) {
         let count_offset = self.arena.allocate(4);
         self.arena.write_u32(count_offset, strings.len() as u32);
         let array = self.arena.allocate(4 * strings.len());
@@ -318,11 +318,10 @@ impl Serializer<'_> {
         }
     }
 
-    fn index_of(set: &BTreeSet<String>, value: &Option<String>) -> u32 {
+    fn index_of(set: &[String], value: &Option<String>) -> u32 {
         match value {
             Some(value) if !value.is_empty() => set
-                .iter()
-                .position(|s| s == value)
+                .binary_search(value)
                 .map_or(u32::MAX, |index| index as u32),
             _ => u32::MAX,
         }
@@ -345,7 +344,7 @@ impl Serializer<'_> {
         let entry = self.write_property_entry(&node.entry);
         self.arena.write_u32(trie, entry);
 
-        let mut prefixes = node.prefixes.clone();
+        let mut prefixes = node.prefixes.iter().collect::<Vec<_>>();
         crate::cxx_sort::sort_by(&mut prefixes, |lhs, rhs| lhs.name.len() > rhs.name.len());
         self.arena.write_u32(trie + 12, prefixes.len() as u32);
         let prefix_array = self.arena.allocate(4 * prefixes.len());
@@ -356,7 +355,7 @@ impl Serializer<'_> {
                 .write_u32(prefix_array + 4 * index as u32, offset);
         }
 
-        let mut exact = node.exact_matches.clone();
+        let mut exact = node.exact_matches.iter().collect::<Vec<_>>();
         crate::cxx_sort::sort_by(&mut exact, |lhs, rhs| lhs.name < rhs.name);
         self.arena.write_u32(trie + 20, exact.len() as u32);
         let exact_array = self.arena.allocate(4 * exact.len());
@@ -366,7 +365,7 @@ impl Serializer<'_> {
             self.arena.write_u32(exact_array + 4 * index as u32, offset);
         }
 
-        let mut children = node.children.clone();
+        let mut children = node.children.iter().collect::<Vec<_>>();
         crate::cxx_sort::sort_by(&mut children, |lhs, rhs| lhs.entry.name < rhs.entry.name);
         self.arena.write_u32(trie + 4, children.len() as u32);
         let children_array = self.arena.allocate(4 * children.len());
@@ -391,20 +390,24 @@ pub fn build_trie(
     for entry in entries {
         builder.add(entry)?;
     }
+    // The sorted tables define the on-disk indexes. Look them up without
+    // rescanning the whole set for each property.
+    let contexts: Vec<_> = builder.contexts.into_iter().collect();
+    let types: Vec<_> = builder.types.into_iter().collect();
     let mut serializer = Serializer {
         arena: Arena { data: Vec::new() },
-        contexts: &builder.contexts,
-        types: &builder.types,
+        contexts: &contexts,
+        types: &types,
     };
     let header = serializer.arena.allocate(HEADER_SIZE);
     serializer.arena.write_u32(header, 1); // current_version
     serializer.arena.write_u32(header + 4, 1); // minimum_supported_version
     let contexts_offset = serializer.arena.size();
     serializer.arena.write_u32(header + 12, contexts_offset);
-    serializer.serialize_strings(&builder.contexts);
+    serializer.serialize_strings(&contexts);
     let types_offset = serializer.arena.size();
     serializer.arena.write_u32(header + 16, types_offset);
-    serializer.serialize_strings(&builder.types);
+    serializer.serialize_strings(&types);
     let size = serializer.arena.size();
     serializer.arena.write_u32(header + 8, size);
     let root = serializer.write_trie_node(&builder.root);

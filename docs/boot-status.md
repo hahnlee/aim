@@ -243,10 +243,13 @@ now borrow the fixed root and its cached canonical path while resolving
 symlink aliases afresh per view. This removed two common path copies but
 showed no consistent open latency change or established boot speedup.
 
-Init borrows property lines and trie components during parsing. Across
-six interleaved pairs of 50 original-image builds, median property-info
-creation fell from 1.769 to 1.635 ms with all 100,328 bytes unchanged.
-Two fresh boots passed without establishing an end-to-end speedup.
+Init borrows property lines and trie components, sorts references rather
+than cloning subtrees, and binary-searches sorted context and type tables.
+Across six interleaved pairs of 50 original-image builds, the serializer
+changes reduced median property-info creation from 1.608 to 0.648 ms.
+All 100,328 bytes matched. In eight fresh boots the broader property stage
+moved from 46.6 to 47.9 ms and total boot from 1.818 to 1.801 s. The
+odsign wait alone differed by 16 ms, so no boot gain is established.
 
 Property file workers return mappings in context order, avoiding a
 temporary name map. Eight interleaved pairs creating 351 synthetic contexts
