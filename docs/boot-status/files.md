@@ -11,6 +11,11 @@ pairs and fresh boot in four. Median footprint at completion rose by
 12 MiB fresh and fell by 5 MiB on restart. All 32 boots verified odsign.
 Only the file build created `fs-attrs`.
 
+Borrowing path keys and splitting fields without a temporary vector
+reduced median parse time from 25.09 to 13.33 µs for 400 synthetic records
+with 250 distinct paths. Eight interleaved batches per build each parsed
+the input 2,000 times. This isolates parsing and excludes boot time.
+
 ## App data setup
 
 Binder transaction 5 and the installd target TID distinguish the deferred

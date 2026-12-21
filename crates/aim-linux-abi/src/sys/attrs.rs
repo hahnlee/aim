@@ -254,7 +254,8 @@ fn change(host: Host, call: impl Fn() -> i32) -> Result<bool, crate::errno::Errn
 #[derive(Default)]
 struct Table {
     consumed: usize,
-    map: HashMap<String, Attr>,
+    // The process-wide InodeState pins the immutable published prefix.
+    map: HashMap<&'static str, Attr>,
 }
 
 static TABLE: std::sync::LazyLock<Mutex<Table>> = std::sync::LazyLock::new(Mutex::default);
@@ -265,21 +266,21 @@ pub(crate) fn tests_parse(text: &str) -> usize {
 }
 
 #[cfg(test)]
-fn parse(text: &str) -> HashMap<String, Attr> {
-    let mut map: HashMap<String, Attr> = HashMap::new();
+fn parse(text: &str) -> HashMap<&str, Attr> {
+    let mut map = HashMap::new();
     apply_lines(&mut map, text);
     map
 }
 
-fn apply_lines(map: &mut HashMap<String, Attr>, text: &str) {
+fn apply_lines<'a>(map: &mut HashMap<&'a str, Attr>, text: &'a str) {
     for line in text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        let [path, uid, gid, mode] = f[..] else {
+        let mut fields = line.split('\t');
+        let [Some(path), Some(uid), Some(gid), Some(mode), None] =
+            std::array::from_fn(|_| fields.next())
+        else {
             continue;
         };
-        let e = map
-            .entry(path.trim_end_matches('/').to_string())
-            .or_default();
+        let e = map.entry(path.trim_end_matches('/')).or_default();
         if let Ok(v) = uid.parse() {
             e.uid = Some(v);
         }
@@ -1103,6 +1104,15 @@ fn search_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_keys_borrow_the_first_record_and_ignore_bad_field_counts() {
+        let text = String::from("/dir/\t1\t2\t755\n/dir\t9\t-\t-\textra\n/dir\t8\t-\n");
+        let map = parse(&text);
+        let (key, value) = map.get_key_value("/dir").unwrap();
+        assert_eq!(key.as_ptr(), text.as_ptr());
+        assert_eq!(value.uid, Some(1));
+    }
 
     #[test]
     fn latest_line_wins_field_by_field() {
