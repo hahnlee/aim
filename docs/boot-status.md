@@ -20,7 +20,8 @@ and the [earlier CPU and memory comparison](boot-status/performance.md#native-ru
 [App data setup](boot-status/files.md#app-data-setup) reuses resolved
 parent buffers for mkdirat and defers guest path copies until fallback.
 It uses short stack buffers for lstat and pinned inode
-identities for chmod and chown. [File opens](boot-status/files.md#file-opens)
+identities for chmod and chown. Under the inode lock, these mutations
+reuse the guest xattr when device, inode and ctime match. [File opens](boot-status/files.md#file-opens)
 use one mount snapshot for FUSE and kernel filesystem selection.
 The loader reads [translation index fields](boot-status/performance.md#translation-index-fields)
 directly from the mapped index or link target.

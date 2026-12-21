@@ -152,8 +152,14 @@ fn decode_original(b: &[u8]) -> Option<Attr> {
 }
 
 /// Stores `a`'s recorded fields over the guest attribute of `host`.
-fn set_guest(host: Host, a: Attr) -> Result<bool, crate::errno::Errno> {
-    let b = encode(a.over(guest_attr(host).unwrap_or_default()));
+fn set_guest(host: Host, stat: &libc::stat, a: Attr) -> Result<bool, crate::errno::Errno> {
+    // A pinned fd under the inode lock can reuse the guest xattr read
+    // for permission checks. Never merge original or path-table defaults.
+    let known = match host {
+        Host::Fd(_) => cached_inode(stat).and_then(|(guest, _)| guest),
+        _ => None,
+    };
+    let b = encode(a.over(known.or_else(|| guest_attr(host)).unwrap_or_default()));
     set(host, GUEST, &b)
 }
 
@@ -782,7 +788,7 @@ fn record_inode(
     merge: bool,
 ) -> Result<(), crate::errno::Errno> {
     let epoch = mode_epoch()?;
-    let result = lock_current_inode(host, stat, |_| {
+    let result = lock_current_inode(host, stat, |current| {
         if stat.st_mode & libc::S_IFMT == libc::S_IFCHR {
             let previous = table_lookup_key(&device_key(&stat));
             if previous != Attr::default() {
@@ -790,7 +796,7 @@ fn record_inode(
             }
         }
         let stored = if merge {
-            set_guest(host, a)?
+            set_guest(host, &current, a)?
         } else {
             set(host, GUEST, &encode(a))?
         };

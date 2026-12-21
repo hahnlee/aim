@@ -4,6 +4,19 @@
 
 ## App data setup
 
+Binder transaction 5 and the installd target TID distinguish the deferred
+PMS worker batch from the initial main-thread batch. In eight interleaved
+diagnostic boots each deferred batch issued 1,085 calls each to mkdirat,
+fchmodat and fchownat. Reusing the recorded guest xattr on pinned fds
+under the inode lock moved median cumulative fchmodat time from 60.94 to
+53.19 ms and fchownat from 49.99 to 42.76 ms. Median batch time fell from
+377.70 to 361.72 ms. These timers include scheduling and instrumentation.
+
+In 16 separate fresh boots the median interval from network policy
+readiness entry to phase 600 entry fell from 78.5 to 59.5 ms. Earlier
+odsign waits rose from 145.1 to 161.5 ms. Overall boot medians were
+1767.5 and 1770.4 ms, with no demonstrated end-to-end speedup.
+
 In 16 interleaved fresh boots, reusing the mapped parent buffer and
 deferring the guest path copy left the interval from network policy
 readiness entry to phase 600 entry essentially unchanged (77.5 vs 78 ms).
