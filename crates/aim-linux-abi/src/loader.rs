@@ -621,8 +621,10 @@ fn validate_kernel_loads(phdrs: &[elf::Phdr]) -> Result<(), crate::errno::Errno>
     }
     Ok(())
 }
-pub(crate) fn interpreter_errno(host: &CStr) -> Result<Option<String>, crate::errno::Errno> {
-    let source = VerifiedSource::open(host, true)?;
+// Consume the descriptor used to classify the ELF before resetting guest FDs.
+pub(crate) fn interpreter_errno(
+    source: VerifiedSource,
+) -> Result<Option<String>, crate::errno::Errno> {
     let mut header = [0u8; 64];
     source.read_exact_at(&mut header, 0)?;
     let parsed = elf::parse_header(&header).map_err(|_| crate::errno::ENOEXEC)?;
