@@ -243,6 +243,12 @@ now borrow the fixed root and its cached canonical path while resolving
 symlink aliases afresh per view. This removed two common path copies but
 showed no consistent open latency change or established boot speedup.
 
+Native property readers index the selected context directly. Guest-init
+shares mapped areas in index order without searching by name. With 351
+synthetic contexts, the median cached AreaReader lookup across six
+interleaved runs per build (20,000 reads each) fell from 4.263 to 0.467 µs.
+Eight fresh boots showed no clear end-to-end change (1.787 vs 1.783 s).
+
 The init property writer compares immutable trie names in place. In six
 interleaved runs per build of 128,000 lookups over 128 synthetic names,
 median time per lookup fell from 232 to 27.5 ns. Across eight fresh boots
