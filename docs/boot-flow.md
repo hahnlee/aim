@@ -133,6 +133,11 @@ alongside it. The post-data actions wait for `apexd.status=activated`,
 trigger more actions. Check [image replacements](../image/overlay.toml)
 when identifying the executable behind an rc service name.
 
+The `IVold.User0` transaction ends before [template placement](../crates/aim-guest-init/src/mount.rs).
+The corresponding init wait includes placement. With a matching parser
+cache and existing system directories, one worker merges `data/system`
+while init merges its siblings. Both finish before init resumes.
+
 ## V and Z · Gates before SystemServer
 
 ```mermaid

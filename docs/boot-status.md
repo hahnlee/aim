@@ -186,6 +186,12 @@ changes still read live state under the shared lock. In eight interleaved
 fresh headless boots against 1b09ab55a, the median sum of init commands
 with an encryption option fell from 24.72 to 22.47 ms.
 
+On fresh DATA with a matching parser cache, guest-init merges the staged
+system directory alongside the rest of the template. In 16 interleaved
+headless boots against 3d705428c, median time from IVold.User0 reply to
+init resuming fell from 21.66 to 13.44 ms. All eight pairs improved in
+this interval. The concurrent worker joins before staging cleanup.
+
 With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
