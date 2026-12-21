@@ -3649,7 +3649,8 @@ fn resolve_inner(
                 .is_some_and(|root| host.starts_with(root))
             && !crate::sys::fscrypt::off_data(&host, area)?
         {
-            let link = host_cstring(host.clone())?;
+            let mut buf = [0; 256];
+            let link = host_name(&host, &mut buf).ok_or(errno::EINVAL)?;
             let bytes = match target {
                 LinkTarget::Owned(bytes) => bytes,
                 LinkTarget::Image(bytes) => bytes.to_vec(),
