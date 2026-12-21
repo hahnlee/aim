@@ -537,7 +537,7 @@ fn notify(pid: i32, tid: i32) -> Result<(), i64> {
 
 /// `process_vm_readv`/`writev` of another process `pid`: its ranges
 /// `remote`, and our buffers `local`. The count of bytes moved.
-pub fn remote_vm(write: bool, pid: i32, local: &[(u64, u64)], remote: &[(u64, u64)]) -> i64 {
+pub fn remote_vm(write: bool, pid: i32, local: &[libc::iovec], remote: &[libc::iovec]) -> i64 {
     let pid = match pidns::syscall_pid(pid) {
         Ok(pid) => pid,
         Err(error) => return error,
@@ -550,13 +550,13 @@ pub fn remote_vm(write: bool, pid: i32, local: &[(u64, u64)], remote: &[(u64, u6
         return -(EPERM as i64);
     }
     // As much of `remote` as `local` holds.
-    let mut room = local.iter().map(|l| l.1).sum::<u64>();
+    let mut room = local.iter().map(|l| l.iov_len as u64).sum::<u64>();
     let ranges: Vec<(u64, u64)> = remote
         .iter()
-        .map(|&(a, n)| {
-            let n = n.min(room);
+        .map(|v| {
+            let n = (v.iov_len as u64).min(room);
             room -= n;
-            (a, n)
+            (v.iov_base as u64, n)
         })
         .filter(|r| r.1 > 0)
         .collect();
@@ -742,21 +742,24 @@ pub(crate) fn remote_cgroup_policy(
     Ok(before)
 }
 
-fn gather(local: &[(u64, u64)]) -> Result<Vec<u8>, i32> {
+fn gather(local: &[libc::iovec]) -> Result<Vec<u8>, i32> {
     let mut v = Vec::new();
-    for &(a, n) in local {
+    for iov in local {
         // SAFETY: the guest's buffers.
-        v.extend_from_slice(&super::user_memory::read_exact(a, n as usize)?);
+        v.extend_from_slice(&super::user_memory::read_exact(
+            iov.iov_base as u64,
+            iov.iov_len,
+        )?);
     }
     Ok(v)
 }
 
-fn scatter(mut data: &[u8], local: &[(u64, u64)]) -> Result<(), i32> {
-    for &(a, n) in local {
-        let k = (n as usize).min(data.len());
+fn scatter(mut data: &[u8], local: &[libc::iovec]) -> Result<(), i32> {
+    for iov in local {
+        let k = iov.iov_len.min(data.len());
         // SAFETY: the guest's buffer of `n` bytes.
         user_try!(unsafe {
-            crate::sys::user_memory::copy_bytes(data.as_ptr() as *const u8, a as *mut u8, k)
+            crate::sys::user_memory::copy_bytes(data.as_ptr() as *const u8, iov.iov_base.cast(), k)
         });
         data = &data[k..];
     }

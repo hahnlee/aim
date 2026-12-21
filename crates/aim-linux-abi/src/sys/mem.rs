@@ -2193,36 +2193,35 @@ pub fn process_vm_rw(write: bool, a: [u64; 6]) -> i64 {
     if flags != 0 || lcnt > 1024 || rcnt > 1024 {
         return -(EINVAL as i64);
     }
-    // Match Linux UIO_FASTIOV for both local and remote arrays.
-    type Ranges = smallvec::SmallVec<[(u64, u64); 8]>;
-    let iov = |p: u64, n: u64, addr: fn(u64) -> u64| -> Result<Ranges, i32> {
-        let mut vectors = Ranges::with_capacity(n as usize);
-        for index in 0..n {
-            let vector = user_read!(p + index * 16, [u64; 2]);
-            if vector[1] != 0 {
-                vectors.push((addr(vector[0]), vector[1]));
-            }
-        }
-        Ok(vectors)
+    let mut l = match super::user_memory::iovs(local, lcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
-    // Local buffers follow the caller's tagged-address control. Linux
-    // strips tags independently when pinning remote pages, even for self.
-    let l = user_try!(iov(local, lcnt, super::user_memory::user_addr));
-    let r = user_try!(iov(remote, rcnt, untagged_addr));
+    let mut r = match super::user_memory::iovs(remote, rcnt) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    l.retain(|v| v.iov_len != 0);
+    r.retain(|v| v.iov_len != 0);
+    // Remote page pinning strips tags even when the caller disables them.
+    for v in &mut r {
+        v.iov_base = untagged_addr(v.iov_base as u64) as *mut _;
+    }
     let owner = super::thread::owner(pid);
     // SAFETY: trivial.
     if pid <= 0 || owner != unsafe { libc::getpid() } {
         return super::ptrace::remote_vm(write, owner, &l, &r);
     }
     let (mut li, mut lo, mut done) = (0usize, 0u64, 0u64);
-    for (rbase, rlen) in r {
+    for v in &r {
+        let (rbase, rlen) = (v.iov_base as u64, v.iov_len as u64);
         let mut ro = 0u64;
         while ro < rlen && li < l.len() {
-            let n = (rlen - ro).min(l[li].1 - lo);
+            let n = (rlen - ro).min(l[li].iov_len as u64 - lo);
             let (src, dst) = if write {
-                (l[li].0 + lo, rbase + ro)
+                (l[li].iov_base as u64 + lo, rbase + ro)
             } else {
-                (rbase + ro, l[li].0 + lo)
+                (rbase + ro, l[li].iov_base as u64 + lo)
             };
             let mut got = 0u64;
             // SAFETY: a fault-safe copy within our own task.
@@ -2236,7 +2235,7 @@ pub fn process_vm_rw(write: bool, a: [u64; 6]) -> i64 {
             done += n;
             ro += n;
             lo += n;
-            if lo == l[li].1 {
+            if lo == l[li].iov_len as u64 {
                 li += 1;
                 lo = 0;
             }
