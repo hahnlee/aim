@@ -2,6 +2,9 @@
 fn fuse_lookup_tracks_mount_shadow_and_removal() {
     let (_view, dir) = super::test_view();
     let path = "/route-test/file";
+    let mut walk = Walk::root();
+    walk.guest = path.to_owned();
+    let mut host = PathBuf::new();
     let options = crate::sys::fuse_mount::parse(
         b"fd=3,rootmode=40000,user_id=0,group_id=0,default_permissions",
     )
@@ -16,6 +19,7 @@ fn fuse_lookup_tracks_mount_shadow_and_removal() {
         false,
     )
     .unwrap();
+    assert!(matches!(walk.component(&mut host), Err(r) if r.relative == "file"));
     assert_eq!(super::fuse_route(path).unwrap().relative, "file");
     assert!(matches!(open_mount(path), OpenMount::Fuse(r) if r.relative == "file"));
     super::add_mount(
@@ -27,8 +31,11 @@ fn fuse_lookup_tracks_mount_shadow_and_removal() {
     )
     .unwrap();
     assert!(super::fuse_route(path).is_none());
+    assert!(matches!(walk.component(&mut host), Ok(Area::Writable)));
+    assert_eq!(host, dir.join("file"));
     assert!(matches!(open_mount(path), OpenMount::Other));
     assert!(super::remove_mount("/route-test").unwrap());
+    assert!(matches!(walk.component(&mut host), Err(r) if r.default_permissions));
     assert!(matches!(open_mount(path), OpenMount::Fuse(r) if r.default_permissions));
     assert!(super::fuse_route(path).unwrap().default_permissions);
     assert!(super::remove_mount("/route-test").unwrap());

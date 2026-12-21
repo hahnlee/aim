@@ -2189,15 +2189,18 @@ fn lookup_into(guest: &str, host: &mut PathBuf) -> Area {
         host.push(pts);
         return Area::HostDevice;
     }
-    let v = vfs();
-    if let Some((m, rest)) = holder(&v.mounts.read(), guest) {
+    mounted_path(guest, host, holder(&vfs().mounts.read(), guest))
+}
+
+fn mounted_path(guest: &str, host: &mut PathBuf, mount: Option<(&Mount, &str)>) -> Area {
+    if let Some((m, rest)) = mount {
         host.push(&m.host);
         if !rest.is_empty() {
             host.push(rest);
         }
         return m.area;
     }
-    host.push(&v.root);
+    host.push(root());
     host.push(guest.trim_start_matches('/'));
     Area::Image
 }
@@ -3422,6 +3425,25 @@ impl Walk {
         })
     }
 
+    // Select a component's FUSE route and backing path from one mount
+    // snapshot. Encrypted names and host devices have distinct routing rules.
+    fn component(&self, host: &mut PathBuf) -> Result<Area, FuseRoute> {
+        let guest = self.guest.as_str();
+        if self.host.is_some() || HOST_DEVICES.contains(&guest) || guest.starts_with("/dev/pts/") {
+            if let Some(route) = fuse_route(guest) {
+                return Err(route);
+            }
+            return Ok(lookup_into(self.host_path(), host));
+        }
+        let mounts = vfs().mounts.read();
+        let mount = holder(&mounts, guest);
+        if let Some(route) = mount.and_then(|(m, rest)| relative_route(m, rest)) {
+            return Err(route);
+        }
+        host.clear();
+        Ok(mounted_path(guest, host, mount))
+    }
+
     fn host_path(&self) -> &str {
         self.host.as_deref().unwrap_or(&self.guest)
     }
@@ -3509,37 +3531,40 @@ fn resolve_inner(
         if done.guest == "/proc" || done.guest.starts_with("/proc/") {
             continue;
         }
-        if let Some(route) = fuse_route(&done.guest) {
-            let next = match crate::sys::fuse_client::Walk::advance(&route, fuse_walk.as_ref()) {
-                Ok(next) => next,
-                Err(errno::ENOENT) if is_last => {
-                    fuse_walk = None;
+        let area = match done.component(&mut host) {
+            Ok(area) => area,
+            Err(route) => {
+                let next = match crate::sys::fuse_client::Walk::advance(&route, fuse_walk.as_ref())
+                {
+                    Ok(next) => next,
+                    Err(errno::ENOENT) if is_last => {
+                        fuse_walk = None;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if next.mode & libc::S_IFMT as u32 != libc::S_IFLNK as u32 {
+                    if !is_last && next.mode & libc::S_IFMT as u32 != libc::S_IFDIR as u32 {
+                        return Err(errno::ENOTDIR);
+                    }
+                    fuse_walk = Some(next);
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
-            if next.mode & libc::S_IFMT as u32 != libc::S_IFLNK as u32 {
-                if !is_last && next.mode & libc::S_IFMT as u32 != libc::S_IFDIR as u32 {
-                    return Err(errno::ENOTDIR);
+                fuse_walk = None;
+                links += 1;
+                if links > MAX_SYMLINKS {
+                    return Err(errno::ELOOP);
                 }
-                fuse_walk = Some(next);
+                done.pop();
+                let target = crate::sys::fuse_client::readlink_node(&route, next.node())?;
+                if target.first() == Some(&b'/') {
+                    done.clear();
+                }
+                pending.extend(parts(&target).rev().map(|part| Cow::Owned(part.to_vec())));
                 continue;
             }
-            fuse_walk = None;
-            links += 1;
-            if links > MAX_SYMLINKS {
-                return Err(errno::ELOOP);
-            }
-            done.pop();
-            let target = crate::sys::fuse_client::readlink_node(&route, next.node())?;
-            if target.first() == Some(&b'/') {
-                done.clear();
-            }
-            pending.extend(parts(&target).rev().map(|part| Cow::Owned(part.to_vec())));
-            continue;
-        }
+        };
         fuse_walk = None;
-        let area = lookup_into(done.host_path(), &mut host);
         if is_last
             && area == Area::Writable
             && let Some((_, before)) = &mut last
