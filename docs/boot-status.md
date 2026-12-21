@@ -230,6 +230,12 @@ faccessat per launch. A separate path trace of both launches in one boot
 attributed 361 opens and 347 access checks per launch to
 `/dev/__properties__`. This call window can extend past the first ART log.
 
+VFS walks allocate the guest prefix at the input path size plus one
+before writing the root slash. This removes an initial reallocation.
+Two interleaved batches disagreed on open/close time. In a separate
+eight-pair probe, median openat moved from 10.948 to 10.921 µs and close
+stayed near 1.385 µs. No consistent latency gain was measured.
+
 Ordinary path components now use one mount lookup for FUSE routing and
 host translation. Each component still checks search permissions and
 reselects the mount. Across 16 interleaved fresh boots (eight per build),
