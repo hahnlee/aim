@@ -1697,7 +1697,9 @@ fn move_to(old: u64, old_len: u64, new: u64, new_len: u64, keep_old: bool) -> Re
     Ok(())
 }
 
-pub fn mremap(a: [u64; 6]) -> i64 {
+pub fn mremap(mut a: [u64; 6]) -> i64 {
+    // Linux strips tags from the source, never from the placement address.
+    a[0] = untagged_addr(a[0]);
     let _epoch = super::verity_pager::mutation();
     let _mapping = super::memfd::mapping_change();
     let (old, old_len, new_len, flags) = (a[0], page_up(a[1]), page_up(a[2]), a[3]);
@@ -1986,7 +1988,7 @@ pub fn msync(a: [u64; 6]) -> i64 {
     const MS_ASYNC: u64 = 1;
     const MS_INVALIDATE: u64 = 2;
     const MS_SYNC: u64 = 4;
-    let (addr, len, flags) = (a[0], a[1], a[2]);
+    let (addr, len, flags) = (untagged_addr(a[0]), a[1], a[2]);
     if addr & (PAGE - 1) != 0
         || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
         || flags & (MS_ASYNC | MS_SYNC) == (MS_ASYNC | MS_SYNC)
