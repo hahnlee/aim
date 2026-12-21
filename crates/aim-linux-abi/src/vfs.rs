@@ -3080,7 +3080,7 @@ pub(crate) fn visible(guest: String) -> Result<String, Errno> {
     if !crate::sys::fscrypt::locking()? {
         return Ok(guest);
     }
-    Ok(Walk::of(&guest, true)?.guest)
+    Ok(Walk::of(&guest, true, 0)?.guest)
 }
 
 pub struct Resolved {
@@ -3347,8 +3347,8 @@ impl Walk {
 
     /// The walk that passed `dir`, a path of host names, naming its
     /// components as the guest does ([`visible`]).
-    fn of(dir: &str, locking: bool) -> Result<Self, Errno> {
-        let mut walk = Self::root(dir.len());
+    fn of(dir: &str, locking: bool, suffix_len: usize) -> Result<Self, Errno> {
+        let mut walk = Self::root(dir.len() + suffix_len);
         for name in dir.split('/').filter(|name| !name.is_empty()) {
             let name = name.as_bytes();
             if locking && let Some((lock, _)) = walk.lock(None)? {
@@ -3469,10 +3469,6 @@ fn resolve_inner(
         return Err(errno::ENOENT);
     }
     let locking = crate::sys::fscrypt::locking()?;
-    // A checked walk relative to a directory fd starts where that
-    // directory's path, by host names, leaves it: it is walked once.
-    let mut done = Walk::root(path.len());
-    let mut host = PathBuf::with_capacity(root().as_os_str().len() + path.len() + 2);
     fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
         path.split(|&b| b == b'/').filter(|part| !part.is_empty())
     }
@@ -3481,25 +3477,32 @@ fn resolve_inner(
     let mut input = parts(path).peekable();
     let mut pending = Vec::new();
     let base;
-    if path[0] != b'/' {
+    // A checked walk relative to a directory fd starts where that
+    // directory's path, by host names, leaves it: it is walked once.
+    let mut done = if path[0] == b'/' {
+        Walk::root(path.len())
+    } else {
         let (dir, host_names) = if dirfd == LINUX_AT_FDCWD {
             (cwd(), false)
         } else {
             guest_path_of_fd(dirfd)?
         };
-        if relative_base {
-            if host_names {
-                done = Walk::of(&dir, locking)?;
-            } else {
-                for part in dir.split('/').filter(|part| !part.is_empty()) {
-                    done.push(part.as_bytes(), locking, false, None)?;
-                }
-            }
-        } else {
+        if !relative_base {
             base = if host_names { visible(dir)? } else { dir };
             pending.extend(parts(base.as_bytes()).rev().map(Cow::Borrowed));
+            Walk::root(base.len() + path.len())
+        } else if host_names {
+            Walk::of(&dir, locking, path.len())?
+        } else {
+            let mut walk = Walk::root(dir.len() + path.len());
+            for part in parts(dir.as_bytes()) {
+                walk.push(part, locking, false, None)?;
+            }
+            walk
         }
-    }
+    };
+    let mut host =
+        PathBuf::with_capacity(root().as_os_str().len() + done.guest.len() + path.len() + 1);
     let mut links = 0;
     let mut fuse_walk = None;
     // The host lstat of the walk's last component, where one was taken;
