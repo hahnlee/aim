@@ -243,6 +243,13 @@ now borrow the fixed root and its cached canonical path while resolving
 symlink aliases afresh per view. This removed two common path copies but
 showed no consistent open latency change or established boot speedup.
 
+Property file workers return mappings in context order, avoiding a
+temporary name map. Eight interleaved pairs creating 351 synthetic contexts
+took 15.562 vs 15.534 ms at the median. In 16 fresh boots, the broader
+property stage rose from 43.3 to 48.5 ms while the preceding layout stage
+also rose (15.5 to 21.9 ms). The isolated test did not reproduce that
+slowdown. No boot gain can be attributed to this change.
+
 Native property readers index the selected context directly. Guest-init
 shares mapped areas in index order without searching by name. With 351
 synthetic contexts, the median cached AreaReader lookup across six
