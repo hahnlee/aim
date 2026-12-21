@@ -42,8 +42,8 @@ pub fn create_serialized_property_info(
     };
     let mut entries: Vec<PropertyInfoEntry> = Vec::new();
     for (index, file) in files.iter().enumerate() {
-        let contents = match image.read(file) {
-            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        let bytes = match image.read(file) {
+            Ok(bytes) => bytes,
             Err(error) => {
                 if index == 0 {
                     return Err(format!("Could not read properties from '{file}': {error}"));
@@ -51,6 +51,7 @@ pub fn create_serialized_property_info(
                 continue;
             }
         };
+        let contents = String::from_utf8_lossy(&bytes);
         for error in parse_property_info_file(&contents, require_prefix_or_exact, &mut entries) {
             diagnostics.push(Diagnostic::error(
                 *file,
@@ -196,7 +197,7 @@ impl<M: AreaMemory> Loader<'_, M> {
             while line.len() > 1 && is_c_space(line[line.len() - 1]) {
                 line = &line[..line.len() - 1];
             }
-            let line = String::from_utf8_lossy(line).into_owned();
+            let line = String::from_utf8_lossy(line);
 
             if line.starts_with("import ") && flen == 0 {
                 let rest =

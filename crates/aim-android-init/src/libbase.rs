@@ -162,11 +162,6 @@ pub(crate) fn parse_bool(s: &str) -> Option<bool> {
     }
 }
 
-/// `android::base::Split(s, delimiters)` for a single delimiter byte.
-pub(crate) fn split(s: &str, delimiter: char) -> Vec<String> {
-    s.split(delimiter).map(str::to_string).collect()
-}
-
 /// `android::base::Trim`.
 pub(crate) fn trim(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_ascii() && is_c_space(c as u8))
