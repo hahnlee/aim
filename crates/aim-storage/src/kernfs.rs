@@ -71,7 +71,7 @@ fn membership(dir: io::Result<Directory>, update: Option<&[u8]>) -> io::Result<V
 pub fn remove_group(path: &Path) -> io::Result<()> {
     let dir = Directory::open(path, &table::stat(path)?, false)?;
     std::fs::remove_dir_all(path)?;
-    dir.names(true);
+    dir.names(true)?;
     Ok(())
 }
 
@@ -172,7 +172,7 @@ pub fn names(fd: i32) -> io::Result<Vec<Vec<u8>>> {
         return Err(io::Error::last_os_error());
     }
     match at(fd, &st, false) {
-        Ok(dir) => Ok(dir.names(false)),
+        Ok(dir) => dir.names(false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
@@ -270,6 +270,49 @@ mod tests {
         );
         retire(&root).unwrap();
         assert_eq!(read(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The parent that must reap the holder may itself wait for the lock, and
+    /// kill(2) succeeds on a zombie.
+    #[test]
+    fn a_holder_that_exited_unreaped_is_gone() {
+        let root = std::env::temp_dir().join(format!("aim-zombie-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("control");
+        create(&path, 0o644, "one").unwrap();
+        let log = Notifications::open(&root).unwrap();
+        // SAFETY: the child only takes the locks, already mapped, and exits.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let (dir, name) = parts(&path, false).unwrap();
+            let _log = log.lock();
+            let _memfd = MemfdLock::acquire(&root).unwrap();
+            let _ = dir.access(name, |_| -> io::Result<((), _)> {
+                unsafe { libc::_exit(0) }
+            });
+        }
+        let mut info = unsafe { std::mem::zeroed() };
+        let exited = libc::WEXITED | libc::WNOWAIT;
+        assert_eq!(
+            unsafe { libc::waitid(libc::P_PID, child as u32, &mut info, exited) },
+            0
+        );
+        let (done, wait) = std::sync::mpsc::channel();
+        let (at, control) = (root.clone(), path.clone());
+        std::thread::spawn(move || {
+            let value = read(&control).unwrap();
+            drop(log.lock());
+            drop(MemfdLock::acquire(&at).unwrap());
+            done.send(value).unwrap();
+        });
+        let value = wait.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(value.unwrap(), b"one");
+        assert_eq!(
+            unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) },
+            child
+        );
+        retire(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -12,7 +12,7 @@ use std::{
     sync::{
         Arc, Mutex, Once,
         atomic::{
-            AtomicI32, AtomicU32, AtomicU64,
+            AtomicU32, AtomicU64,
             Ordering::{Acquire, Release},
         },
     },
@@ -34,8 +34,8 @@ struct Entry {
 }
 #[repr(C)]
 struct Table {
-    writer: AtomicI32,
-    memfd_owner: AtomicI32,
+    writer: super::ProcessLock,
+    memfd: super::ProcessLock,
     inode_epoch: AtomicU64,
     inode_locks: [super::inode_lock::Bucket; 256],
     lease_locks: [super::inode_lock::Bucket; 256],
@@ -363,20 +363,12 @@ impl Directory {
         })
     }
 
-    fn lock(&self) -> Guard<'_> {
-        let guard = Guard(self);
-        let pid = unsafe { libc::getpid() };
-        let lock = guard.lock();
-        while let Err(holder) = lock.compare_exchange(0, pid, Acquire, Acquire) {
-            if holder != pid
-                && unsafe { libc::kill(holder, 0) } < 0
-                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                let _ = lock.compare_exchange(holder, 0, Release, Acquire);
-            }
-            std::thread::yield_now();
-        }
-        guard
+    fn lock(&self) -> io::Result<Guard<'_>> {
+        let writer = unsafe { &(*(self.region.0 as *const Table)).writer };
+        Ok(Guard {
+            dir: self,
+            _lock: writer.lock()?,
+        })
     }
 
     // Cluster a directory's controls so enumeration stops at the same
@@ -392,7 +384,7 @@ impl Directory {
         name: &OsStr,
         op: impl FnOnce(Option<&[u8]>) -> io::Result<(R, Option<Vec<u8>>)>,
     ) -> io::Result<R> {
-        self.access_locked(&mut self.lock(), name, op)
+        self.access_locked(&mut self.lock()?, name, op)
     }
 
     fn access_locked<R>(
@@ -456,7 +448,7 @@ impl Directory {
     // after every chunk is ready, including when a writer dies mid-update.
     pub(super) fn membership(&self, update: Option<&[u8]>) -> io::Result<Vec<u8>> {
         const CHUNK: usize = MAX - 20;
-        let mut guard = self.lock();
+        let mut guard = self.lock()?;
         let header = OsStr::new("/members");
         let (bank, len) = self.access_locked(&mut guard, header, |old| {
             let Some(old) = old else {
@@ -501,8 +493,8 @@ impl Directory {
         Ok(out)
     }
 
-    pub(super) fn names(&self, remove: bool) -> Vec<Vec<u8>> {
-        let mut guard = self.lock();
+    pub(super) fn names(&self, remove: bool) -> io::Result<Vec<Vec<u8>>> {
+        let mut guard = self.lock()?;
         let mut out = Vec::new();
         for i in self.indices() {
             let (e, _) = guard.slot(i);
@@ -518,7 +510,7 @@ impl Directory {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 impl Entry {
@@ -537,21 +529,16 @@ impl Entry {
         Ok(())
     }
 }
-struct Guard<'a>(&'a Directory);
+struct Guard<'a> {
+    dir: &'a Directory,
+    _lock: super::InodeLock<'a>,
+}
 impl Guard<'_> {
-    fn lock(&self) -> &AtomicI32 {
-        unsafe { &(*(self.0.region.0 as *const Table)).writer }
-    }
     fn slot(&mut self, index: usize) -> (&mut Entry, &mut [[u8; MAX]; 2]) {
         // SAFETY: the retained mapping covers Table, and the guard
         // serializes all readers and writers, including across processes.
-        let table = self.0.region.0 as *mut Table;
+        let table = self.dir.region.0 as *mut Table;
         unsafe { (&mut (*table).entries[index], &mut (*table).large[index]) }
-    }
-}
-impl Drop for Guard<'_> {
-    fn drop(&mut self) {
-        self.lock().store(0, Release);
     }
 }
 
@@ -568,7 +555,7 @@ struct Record {
 }
 #[repr(C)]
 struct Journal {
-    owner: AtomicI32,
+    owner: super::ProcessLock,
     watching: AtomicU32,
     filters: [AtomicU32; 256],
     sequence: std::sync::atomic::AtomicU64,
@@ -609,19 +596,19 @@ impl Notifications {
     }
     pub fn lock(&self) -> NotificationGuard<'_> {
         let owner = unsafe { &(*self.ptr()).owner };
-        acquire(owner);
-        NotificationGuard(self)
+        NotificationGuard {
+            log: self,
+            _lock: owner.lock().expect("notification journal owner"),
+        }
     }
 }
-pub struct NotificationGuard<'a>(&'a Notifications);
-impl Drop for NotificationGuard<'_> {
-    fn drop(&mut self) {
-        unsafe { (*self.0.ptr()).owner.store(0, Release) }
-    }
+pub struct NotificationGuard<'a> {
+    log: &'a Notifications,
+    _lock: super::InodeLock<'a>,
 }
 impl NotificationGuard<'_> {
     pub fn sequence(&self) -> u64 {
-        unsafe { (*self.0.ptr()).sequence.load(Acquire) }
+        unsafe { (*self.log.ptr()).sequence.load(Acquire) }
     }
     pub fn push(&mut self, directory: u64, name: &[u8], mask: u32, cookie: u32) {
         if name.len() > 255 {
@@ -630,7 +617,7 @@ impl NotificationGuard<'_> {
         let n = self.sequence();
         // SAFETY: a single writer publishes only fully initialized records.
         unsafe {
-            let j = self.0.ptr();
+            let j = self.log.ptr();
             let r = &mut (*j).records[n as usize % RECORDS];
             r.directory = directory;
             r.name[..name.len()].copy_from_slice(name);
@@ -652,7 +639,7 @@ impl NotificationGuard<'_> {
             return false;
         }
         for n in start..end {
-            let r = unsafe { &(*self.0.ptr()).records[n as usize % RECORDS] };
+            let r = unsafe { &(*self.log.ptr()).records[n as usize % RECORDS] };
             if r.directory == directory {
                 let Some(name) = r.name.get(..r.len as usize) else {
                     return false;
@@ -664,33 +651,20 @@ impl NotificationGuard<'_> {
     }
 }
 
-fn acquire(owner: &AtomicI32) {
-    let pid = unsafe { libc::getpid() };
-    while let Err(other) = owner.compare_exchange(0, pid, Acquire, Acquire) {
-        if other != pid
-            && unsafe { libc::kill(other, 0) } < 0
-            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-        {
-            let _ = owner.compare_exchange(other, 0, Release, Acquire);
-        }
-        std::thread::yield_now();
-    }
-}
-
 pub struct MemfdLock(Arc<Region>);
 impl MemfdLock {
-    fn owner(&self) -> &AtomicI32 {
-        unsafe { &(*(self.0.0 as *const Table)).memfd_owner }
-    }
     pub fn acquire(root: &Path) -> io::Result<Self> {
-        let lock = Self(mapping(Identity::from_stat(&stat(root)?).to_bytes(), true)?);
-        acquire(lock.owner());
-        Ok(lock)
+        let region = mapping(Identity::from_stat(&stat(root)?).to_bytes(), true)?;
+        std::mem::forget(Self::word(&region).lock()?);
+        Ok(Self(region))
+    }
+    fn word(region: &Region) -> &super::ProcessLock {
+        unsafe { &(*(region.0 as *const Table)).memfd }
     }
 }
 impl Drop for MemfdLock {
     fn drop(&mut self) {
-        self.owner().store(0, Release);
+        Self::word(&self.0).release();
     }
 }
 

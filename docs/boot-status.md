@@ -87,7 +87,9 @@ Guest-init and Linux processes share the inode metadata generation and
 directory creation counters in the runtime kernfs mapping. Inode locks use exact
 device and inode keys in that mapping. Waiters reclaim abandoned locks
 after checking the Darwin PID and exec generation. Each of 256 buckets
-can hold 64 distinct active keys before returning ENOLCK.
+can hold 64 distinct active keys before returning ENOLCK. The control,
+notification, memfd, eventfd and file position locks use the same check, so
+a holder that exited is gone before its parent reaps it.
 
 Shared timerfd deadlines, asynchronous I/O ownership, epoll groups and
 CLONE_FILES membership use anonymous shared memory. Timer updates wake

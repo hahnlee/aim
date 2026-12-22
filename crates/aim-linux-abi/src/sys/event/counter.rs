@@ -11,7 +11,7 @@ struct State {
     count: AtomicU64,
     reads: AtomicU32,
     observed: AtomicU32,
-    owner: AtomicI32,
+    lock: aim_storage::kernfs::ProcessLock,
     // A hint cleared by the next read, even if a waiting writer exits.
     waiters: AtomicU32,
 }
@@ -148,14 +148,13 @@ impl EventFd {
     // even a blocking read. A full pipe suppresses the write filter.
     fn refresh(&self, fd: i32) {
         let state = self.state();
-        let pid = unsafe { libc::getpid() };
-        while let Err(other) = state.owner.compare_exchange(0, pid, SeqCst, SeqCst) {
-            if other != pid && unsafe { libc::kill(other, 0) } < 0 && errno::last() == errno::ESRCH
-            {
-                let _ = state.owner.compare_exchange(other, 0, SeqCst, SeqCst);
+        let _lock = match state.lock.lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                crate::diag!("eventfd lock: {error}");
+                return;
             }
-            std::thread::yield_now();
-        }
+        };
         let count = state.count.load(SeqCst);
         let full = count == u64::MAX - 1;
         let mut bytes = [0u8; 4096];
@@ -163,7 +162,6 @@ impl EventFd {
         while unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) } < 0 {
             if errno::last() != errno::EINTR {
                 crate::diag!("eventfd pipe query: errno {}", errno::last());
-                state.owner.store(0, SeqCst);
                 return;
             }
         }
@@ -194,7 +192,6 @@ impl EventFd {
                 }
             }
         }
-        state.owner.store(0, SeqCst);
     }
 
     pub(super) fn try_read(&self, fd: i32, buf: u64, len: usize) -> Option<i64> {

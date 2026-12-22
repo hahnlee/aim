@@ -81,6 +81,11 @@ impl ProcessLock {
         self.enter(current()?)
     }
 
+    /// For a holder that forgot its [`InodeLock`].
+    pub fn release(&self) {
+        self.0.store(0, Release);
+    }
+
     pub fn owner(&self) -> io::Result<Option<i32>> {
         loop {
             let id = self.0.load(Acquire);

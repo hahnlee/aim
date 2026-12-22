@@ -9,7 +9,7 @@ use crate::{
     errno::{self, Errno},
     vfs,
 };
-use aim_storage::kernfs;
+use aim_storage::kernfs::{self, ProcessLock};
 use std::{
     ffi::{CString, OsStr},
     os::unix::ffi::OsStrExt,
@@ -92,7 +92,7 @@ struct Header {
     owner_len: u32,
     reply: AtomicU64,
     reply_kind: AtomicI32,
-    position_owner: AtomicI32,
+    position: ProcessLock,
 }
 
 impl Header {
@@ -330,15 +330,7 @@ impl PositionLock {
         if map.header().magic != PROC_MEM {
             return Err(errno::EIO);
         }
-        let owner = &map.header().position_owner;
-        let pid = unsafe { libc::getpid() };
-        while let Err(other) = owner.compare_exchange(0, pid, Acquire, Relaxed) {
-            if other != pid && unsafe { libc::kill(other, 0) } < 0 && errno::last() == errno::ESRCH
-            {
-                let _ = owner.compare_exchange(other, 0, Release, Relaxed);
-            }
-            std::thread::yield_now();
-        }
+        std::mem::forget(map.header().position.lock().map_err(error)?);
         Ok(Self(map))
     }
     pub(super) fn get(&self) -> u64 {
@@ -350,7 +342,7 @@ impl PositionLock {
 }
 impl Drop for PositionLock {
     fn drop(&mut self) {
-        self.0.header().position_owner.store(0, Release);
+        self.0.header().position.release();
     }
 }
 
