@@ -14,7 +14,9 @@
 //! An app that ships a profile in its APK ([`oat_profile`]) is compiled
 //! with it (`speed-profile`, with an app image), as a device does in the
 //! background once the app has run. In the image its code is translated
-//! once and shared, which that under /data is not.
+//! once and shared, which that under /data is not. Its class loader
+//! context comes from its manifest ([`oat_context`]): an original without
+//! code may record another than the package manager's.
 //!
 //! Compile the edited services.jar with speed. Its profile still guides
 //! layout. Round-trip it through profman's text form to replace the
@@ -38,7 +40,7 @@
 //! includes beside the app, so that the node needs neither as an input.
 
 use super::boot_image::{Dex2oat, boot_image_location, oat_dex_locations, oat_key};
-use super::{device_services, oat_profile};
+use super::{device_services, oat_context, oat_profile};
 use crate::graph::{Action, Ctx, Dep, Node};
 use crate::log::Log;
 use aim_android_image::assemble::force_remove;
@@ -81,7 +83,7 @@ pub fn node() -> Node {
         inputs: Vec::new(),
         outputs: vec![out()],
         tools: Vec::new(),
-        recipe: 6,
+        recipe: 7,
         action: Action::Oat,
         boot: true,
     }
@@ -128,12 +130,13 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
     }
     odexes.sort();
     let boot_image = boot_image_location(&image)?;
+    let libraries = oat_context::libraries(&image, &PARTITIONS)?;
     let mut jobs = Vec::new();
     for odex in odexes {
         let host = image.join(&odex[1..]);
         let mut filter = oat_key(&host, "compiler-filter")?;
         let original = strip_checksums(&oat_key(&host, "classpath")?);
-        let context = with_device_services(&original);
+        let mut context = with_device_services(&original);
         let dex = oat_dex_locations(&host)?.swap_remove(0);
         let mut profile = None;
         if filter == "verify" {
@@ -142,6 +145,7 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
             }
             if profile.is_some() {
                 filter = "speed-profile".into();
+                context = oat_context::of(&image.join(&dex[1..]), &libraries)?;
             } else if context == original {
                 continue;
             }

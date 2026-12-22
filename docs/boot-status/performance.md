@@ -877,6 +877,7 @@ instead, the same apps' code is translated in each process:
 `speed` for all methods took 26 to 530 MB more footprint per app and started
 slower, and Calendar's `speed-profile` code started in 0.4 s.
 
-Messages' code is rejected (#3400): its original odex, whose class loader
-context the node keeps, does not name `SatelliteClient.jar`, which the
-package manager adds.
+ART accepts the code of all 28. Messages' original odex names a class
+loader context without `SatelliteClient.jar`, which the package manager
+adds, so the node derives the context from the manifest. Its starts are
+not measured: the app dies with signal 9 at each, compiled or not (#3402).
