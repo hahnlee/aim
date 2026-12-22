@@ -781,6 +781,10 @@ fn record_inode(
     a: Attr,
     merge: bool,
 ) -> Result<(), crate::errno::Errno> {
+    // Only a mode that may gain S_ISUID or S_ISGID ends the modes [`written`]
+    // keeps: it reads a kept one with either bit again itself.
+    let privileged = stat.st_mode & libc::S_IFMT == libc::S_IFREG
+        && a.mode.is_some_and(|mode| mode & 0o6000 != 0);
     let epoch = mode_epoch()?;
     let result = lock_current_inode(host, stat, |current| {
         if stat.st_mode & libc::S_IFMT == libc::S_IFCHR {
@@ -801,7 +805,9 @@ fn record_inode(
         }
         table_record(&guest(), a)
     });
-    epoch.fetch_add(1, Ordering::Release);
+    if privileged {
+        epoch.fetch_add(1, Ordering::Release);
+    }
     result
 }
 
@@ -848,6 +854,7 @@ pub(super) fn written(fd: i32, result: i64) -> i64 {
         if cached & 0o6000 == 0 || super::cred::capable(4) {
             return Ok(());
         }
+        forget_write_mode(fd);
         let initial = host_stat(Host::Fd(fd))?;
         with_inode_lock(Host::Fd(fd), &initial, || {
             let stat = stat()?;
