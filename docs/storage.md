@@ -48,6 +48,13 @@ bench`) keeps everything of `DATA` in `DATA.asif` beside it:
   kernel mount must agree. Recovery can still eject a confirmed attachment
   and retry with the combined diskutil command. All paths request
   `nobrowse` and `noatime`, including after a resize.
+  Finder examines every mounted volume when one appears, `nobrowse` or not,
+  and again when it is told that a directory in the volume's root changed its
+  metadata. That costs Finder and `diskarbitrationd` about a second of CPU each
+  time (18 volumes mounted). So init does not write a host mode the
+  directory already has (its ctime stays), and an fs-verity proof is published by
+  an exclusive rename, not a hard link, which XNU reports as a change of the
+  `fs-verity` directory.
   Normal teardown uses `diskutil eject` at boot end, timeout, SIGINT or
   SIGTERM. The volume holds `/data`, `/metadata` and `/cache`.
   Meanwhile the boot lays out its

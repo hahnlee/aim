@@ -267,7 +267,7 @@ impl Store {
         let target = self.path(identity);
         let mut published = false;
         let result = (|| {
-            match fs::hard_link(&prepared._temporary.0, &target) {
+            match rename_new(&prepared._temporary.0, &target) {
                 Ok(()) => published = true,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Err(Error::Linux(17));
@@ -282,11 +282,24 @@ impl Store {
             Ok(metadata)
         })();
         if result.is_err() && published {
-            fs::remove_file(&target)?;
+            rename_new(&target, &prepared._temporary.0)?;
             PrivateFile::allocate(|| File::open(&self.directory))?.sync_all()?;
         }
         result
     }
+}
+/// Renames `from` to `to`, which must not exist. A hard link and unlink would
+/// report a metadata change of the store itself, a directory of the data
+/// volume's root; Finder then examines every mounted volume.
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: NUL-terminated paths.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 fn nonce() -> Result<String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -967,6 +980,19 @@ mod tests {
             metadata.read_metadata(3, 0, 100).unwrap(),
             b"stored signature"
         );
+    }
+    #[test]
+    fn a_published_name_is_never_replaced() {
+        let files = Data::new();
+        let (new, old) = (files.0.join("new"), files.0.join("old"));
+        fs::write(&new, "new").unwrap();
+        fs::write(&old, "old").unwrap();
+        assert_eq!(
+            rename_new(&new, &old).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        assert_eq!(fs::read(&new).unwrap(), b"new");
     }
     #[test]
     fn admission_distinguishes_writers_enablers_and_enabled_state() {
