@@ -18,8 +18,10 @@ fails in every forked child, even when the parent never used Metal. A
 with ESRCH, apparently because it has no XPC domain for a process that did
 not exec. libSystem's `atfork` child handler already runs libxpc's fork
 hooks, and calling `_vproc_post_fork_ping` again in the child does not
-help. We found no public or private API that attaches a fork child to
-such a domain.
+help. On macOS 27 launchd does create the domain, but leaves it closed:
+libxpc marks the requests of a fork child. `xpc_add_bundle` and
+`xpc_init_services` do not open it. We found no public or private API that
+attaches a fork child to such a domain.
 
 Earlier Darwin fork builds also held the layer's locks across fork,
 used `__objc_fork_ok`, re-aliased the stub islands and waited for exiting
@@ -32,7 +34,11 @@ moves GLES compilation and EGL autorelease pools to a separate process.
 In a disposable Settings boot with the proxy, `vmmap` showed no
 `Metal.framework` in zygote64, system_server, SurfaceFlinger or Settings.
 The latter three mapped the proxy. That early run used spawned children.
-Vulkan forwards guest pointers to MoltenVK in process and was not exercised.
+Vulkan forwards guest pointers to MoltenVK in process, so a Darwin fork
+child has none: its driver fails to open with `ENODEV`
+([#3404](https://github.com/hahnlee/aim/issues/3404)). Loading MoltenVK there
+ended Messages and GMS UI processes: libobjc aborts a child that
+initializes a class first when the parent had several threads.
 
 A separate single-threaded diagnostic forked without exec against the live
 boot. The child's `bootstrap_look_up` succeeded for the Binder, POSIX lock

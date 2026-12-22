@@ -6,7 +6,8 @@
 
 use std::ffi::{CStr, c_void};
 
-use aim_host_vulkan::{MODULE, function, set_library_dir, table_identity};
+use aim_host_vulkan::{MODULE, forked, function, set_library_dir, table_identity};
+use aim_hostcall::errno::ENODEV;
 use aim_hostcall::vulkan::{FN_INIT, Init};
 
 const HWVULKAN_DISPATCH_MAGIC: usize = 0x01CD_C0DE;
@@ -132,4 +133,10 @@ fn instances_and_handles_through_the_table() {
     assert!(api >> 22 == 1 && (api >> 12) & 0x3ff >= 3);
 
     forward(c"vkDestroyInstance", &[instance as u64, 0]);
+
+    // A Darwin fork child has no Vulkan.
+    forked();
+    // SAFETY: FN_INIT's argument block.
+    let r = unsafe { (MODULE.call)(FN_INIT, (&raw mut init) as u64, size_of::<Init>() as u64) };
+    assert_eq!(r, -(ENODEV as i64));
 }

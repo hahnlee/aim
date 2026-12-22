@@ -23,7 +23,7 @@ use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use aim_hostcall::vulkan::{
     Attach, FN_ATTACH, FN_FENCE, FN_INIT, FN_SIGNAL, FN_TABLE_BASE, Init, Timeline, VERSION,
@@ -56,6 +56,17 @@ static LIBRARY_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Without it the guest driver's `FN_INIT` fails with `ENODEV`.
 pub fn set_library_dir(dir: &Path) {
     let _ = LIBRARY_DIR.set(dir.to_owned());
+}
+
+static FORKED: AtomicBool = AtomicBool::new(false);
+
+/// Record that this process is a Darwin fork child: `FN_INIT` fails with
+/// `ENODEV` from here on. libxpc tells launchd of the fork, and launchd then
+/// refuses the child Metal's compiler service. Loading MoltenVK could also
+/// end the process: libobjc aborts a fork child that initializes a class
+/// the parent had not (`docs/fork.md`).
+pub fn forked() {
+    FORKED.store(true, Ordering::Relaxed);
 }
 
 const EBADF: i64 = -(errno::EBADF as i64);
@@ -126,8 +137,9 @@ unsafe fn forward(i: usize, args: u64, len: u64) -> i64 {
     }
     let mut f = RESOLVED[i].load(Ordering::Relaxed);
     if f == 0 {
-        // A guest fork child is a fresh process: its driver was initialized
-        // in the parent, so MoltenVK is loaded on its first call here.
+        // A fork of a process that called this module is a fresh process:
+        // its driver was initialized in the parent, so MoltenVK is loaded on
+        // its first call here.
         if load().is_err() {
             return 0;
         }
@@ -255,6 +267,9 @@ fn init(a: &Init) -> i64 {
     let words = table::ENTRIES.len().div_ceil(64);
     if a.resolved == 0 || a.resolved_words != words as u64 {
         return EINVAL;
+    }
+    if FORKED.load(Ordering::Relaxed) {
+        return ENODEV;
     }
     if let Err(e) = load() {
         return e;

@@ -48,9 +48,13 @@ namespace, looks up `HMI` (a `hwvulkan_module_t`) and opens device `vk0`, a
   that the guest's generated table is the host's and returns which entry
   points MoltenVK resolved; `vkGet*ProcAddr` returns a thunk only for those.
 - Zygote preloads the driver when HWUI renders with Vulkan
-  (`vkEnumerateInstanceVersion`); no Metal object is made then. A guest fork
-  child is a fresh process (docs/fork.md): the host loads MoltenVK on the
-  child's first forwarded call.
+  (`vkEnumerateInstanceVersion`); no Metal object is made then. A fork of
+  a process that opened the driver is a fresh process (docs/fork.md): the
+  host loads MoltenVK on the child's first forwarded call.
+- In a Darwin fork child, as an app of a standard boot is, opening the device
+  fails with `ENODEV` and `vkCreateInstance` fails: Metal's compiler service
+  is out of its reach ([#3404](https://github.com/hahnlee/aim/issues/3404)).
+  WebView then uses GLES.
 - The driver needs only LL-NDK libraries: libc, libdl and
   `libnativewindow.so` (`AHardwareBuffer_*`, including the LL-NDK
   `AHardwareBuffer_getNativeHandle`).
@@ -294,7 +298,8 @@ declares Vulkan hardware level 0.
   and `.version=4206592` (1.3); `dumpsys gpu` reports `vulkanVersion =
   4206592`.
 
-- A full boot (2026-09-29, heavily loaded host), then `setprop
+- A full boot (2026-09-29, heavily loaded host, before apps used Darwin
+  fork), then `setprop
   debug.hwui.renderer skiavk` (HWUI reads it when an app process starts;
   for a test only, the default stays GLES):
   - Settings, Chrome and Clock start and draw with `Pipeline=Skia

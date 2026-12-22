@@ -298,6 +298,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         crate::VERITY_RUNTIME.lock().unwrap().take();
         // SAFETY: only the caller survived, with the proxy quiescent.
         unsafe { aim_host_gpu::reset_child() };
+        aim_host_vulkan::forked();
         posix_locks::reset_fork();
         let result = agents.reset_child().and_then(|_| {
             restore(

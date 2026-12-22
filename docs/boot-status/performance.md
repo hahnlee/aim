@@ -879,5 +879,5 @@ slower, and Calendar's `speed-profile` code started in 0.4 s.
 
 ART accepts the code of all 28. Messages' original odex names a class
 loader context without `SatelliteClient.jar`, which the package manager
-adds, so the node derives the context from the manifest. Its starts are
-not measured: the app dies with signal 9 at each, compiled or not (#3402).
+adds, so the node derives the context from the manifest. Its starts
+are not compared.
