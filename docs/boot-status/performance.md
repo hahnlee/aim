@@ -502,6 +502,24 @@ CPU for 2,000 complete `/proc/self/fd` listings fell from 55.38 to
 22.12 ms. The same processes took 66.07 and 66.16 ms for 30,000
 dup/close pairs. Each guest ran four batches.
 
+## Cgroup members
+
+Reading `cgroup.procs`, `tasks` or `cgroup.events` of a group other than the
+root looks only at the tasks the hierarchy's membership lists in it: a task
+it does not list is in the root. Listing every task of the guest means one
+remote read of each process's thread record. Guest CPU per open, read and
+close with about 60 processes running, two boots per side, alternating
+(2026-12-22):
+
+| Group | Before | After |
+| --- | ---: | ---: |
+| An app's, `cgroup.procs` | 1,637 µs | 49 µs |
+| `cpuset` background, `cgroup.procs` | 1,650 µs | 716 µs |
+| Root, `cgroup.procs` (still lists every task) | 1,624 µs | 1,821 µs |
+
+SystemServer's OomAdjuster reads the app groups. In a CPU profile of the 9 s
+from boot completion these reads took 15 ms instead of 584 ms.
+
 ## Record locks
 
 The client reuses the fstat result for both file size and inode identity.

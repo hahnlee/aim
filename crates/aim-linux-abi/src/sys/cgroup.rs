@@ -276,11 +276,40 @@ fn guest_tid(pid: i32, tid: i32) -> i32 {
     }
 }
 
+/// The live tasks whose group `within` accepts, with their process. Only
+/// the root has tasks that the membership does not list, so another
+/// group's are found without listing every task of the guest.
+fn tasks_within(m: &Membership, within: impl Fn(&str) -> bool) -> Vec<(i32, i32)> {
+    let mut tasks = if within("/") {
+        all_tasks()
+    } else {
+        let listed = |entries: &[(i32, Start, String)]| {
+            let entries = entries.iter().filter(|(.., group)| within(group));
+            entries.cloned().collect()
+        };
+        let mut tasks = changed_tasks(
+            &Membership::default(),
+            &Membership {
+                processes: listed(&m.processes),
+                threads: listed(&m.threads),
+            },
+        );
+        let mut running = HashMap::new();
+        tasks.retain(|&(pid, _)| {
+            *running
+                .entry(pid)
+                .or_insert_with(|| super::pidns::running(pid))
+        });
+        tasks
+    };
+    tasks.retain(|&(_, tid)| within(&group_of(m, tid)));
+    tasks
+}
+
 /// The tasks in group `group`, as `(guest pid, guest tid)`.
 fn members(m: &Membership, group: &str) -> Vec<(i32, i32)> {
-    let mut v: Vec<(i32, i32)> = all_tasks()
+    let mut v: Vec<(i32, i32)> = tasks_within(m, |of| of == group)
         .into_iter()
-        .filter(|&(_, tid)| group_of(m, tid) == group)
         .map(|(pid, tid)| (guest_tid(pid, pid), guest_tid(pid, tid)))
         .collect();
     v.sort_unstable();
@@ -312,12 +341,11 @@ fn content(open: &Open) -> Result<Vec<u8>, Errno> {
         }
         File::ResetStats => Err(EINVAL),
         File::Events => {
-            let state = snapshot(&open.root);
-            let populated = all_tasks().iter().any(|(_, tid)| {
-                let g = group_of(&state, *tid);
-                g == group || group == "/" || g.starts_with(&format!("{group}/"))
+            let below = format!("{group}/");
+            let tasks = tasks_within(&snapshot(&open.root), |of| {
+                of == group || group == "/" || of.starts_with(&below)
             });
-            Ok(format!("populated {}\n", u8::from(populated)).into_bytes())
+            Ok(format!("populated {}\n", u8::from(!tasks.is_empty())).into_bytes())
         }
         File::Controllers | File::SubtreeControl => Ok(Vec::new()),
         _ => aim_storage::kernfs::read(open.dir.join(&open.name))
@@ -801,6 +829,32 @@ mod tests {
         assert_eq!(group_for_owner(&m, 23, 10), "/background");
         assert_eq!(group_for_owner(&m, 21, 10), "/");
         assert_eq!(group_for_owner(&m, 22, 30), "/");
+    }
+
+    #[test]
+    fn a_groups_tasks_are_the_live_ones_whose_first_entry_names_it() {
+        let start = own_start().unwrap();
+        let mut m = Membership {
+            processes: vec![
+                (me(), start, "/a/b".into()),
+                (me(), start, "/shadowed".into()),
+                (i32::MAX, (1, 1), "/exited".into()),
+            ],
+            threads: Vec::new(),
+        };
+        let own = |m: &Membership, group: &str| {
+            let mut tasks = tasks_within(m, |of| of == group);
+            tasks.retain(|&(pid, _)| pid == me());
+            tasks
+        };
+        assert!(own(&m, "/a/b").contains(&(me(), me())));
+        assert!(tasks_within(&m, |of| of.starts_with("/a/")).contains(&(me(), me())));
+        assert!(tasks_within(&m, |of| of == "/shadowed").is_empty());
+        assert!(tasks_within(&m, |of| of == "/exited").is_empty());
+        assert!(!own(&m, "/").contains(&(me(), me())));
+        m.threads.push((me(), start, "/".into()));
+        assert!(!own(&m, "/a/b").contains(&(me(), me())));
+        assert!(own(&m, "/").contains(&(me(), me())));
     }
 
     /// A membership change affects the tasks whose first entry it changes,
