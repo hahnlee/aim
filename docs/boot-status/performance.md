@@ -556,20 +556,26 @@ the mapping. Refusal falls back to remapping. In a native test on macOS
 so populated private regions still use replacement to release the pages.
 Copied file ranges are restored in address order after either operation.
 
-After an empty discard, the same thread first queries the VM entry
-without requesting a vnode path. It checks the current range, sharing,
-protection and page counts again. Mixed or populated ranges use the
-full query. Median guest CPU per 1,000 iterations in eight alternating
-pairs against 07b7b8b6f:
+The runtime asks for the range's map entries with
+`mach_vm_region_recurse`'s short information, which says whether an entry is
+empty and whether a file backs it. Only a file-backed entry is asked for its
+path. `proc_pidinfo`'s region queries, with or without the path, count the
+resident pages of the whole entry, however little of it is discarded. Host
+time per query on macOS 27.0:
 
-| Operation | Before | After |
+| Entry | `proc_pidinfo` | Short information |
 | --- | ---: | ---: |
-| Discard untouched 256 KiB | 0.392 ms | 0.350 ms |
-| Discard untouched 1 MiB | 0.392 ms | 0.349 ms |
-| Write each page, discard 256 KiB, check zeros | 8.329 ms | 8.313 ms |
+| Untouched, 16 MiB | 0.6 µs | 1.4 µs |
+| Populated, 1 MiB | 2.3 µs | 2.9 µs |
+| Populated, 16 MiB | 11.9 µs | 1.8 µs |
+| Populated, 128 MiB | 62–81 µs | 0.8 µs |
 
-Both untouched sizes improved in all eight pairs. The write and discard
-test was faster in four pairs.
+ART's collector discards region by region in a heap that is one entry. In
+four boot pairs in alternating order (2026-12-22), Settings Intelligence,
+which indexes Settings after boot and collects throughout, used a median
+0.64 s of CPU until 7 s after boot completion instead of 1.57 s (0.62–0.67
+against 1.42–1.81). The boot time and the whole guest's CPU did not change
+beyond their spread.
 
 ## VM protections
 

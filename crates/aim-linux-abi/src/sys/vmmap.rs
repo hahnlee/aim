@@ -2,6 +2,7 @@
 //! madvise and memfd views.
 
 use crate::cache::FileStat;
+use crate::patch::vm;
 use aim_storage::kernfs::KernelMappings;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -153,6 +154,60 @@ pub fn info_at(addr: u64) -> Option<Info> {
     })
 }
 
+/// `struct vm_region_submap_short_info_64` (mach/vm_region.h).
+#[repr(C, packed(4))]
+struct SubmapShortInfo {
+    protection: u32,
+    max_protection: u32,
+    inheritance: u32,
+    offset: u64,
+    user_tag: u32,
+    ref_count: u32,
+    shadow_depth: u16,
+    external_pager: u8,
+    share_mode: u8,
+    is_submap: i32,
+    behavior: i32,
+    object_id: u32,
+    user_wired_count: u16,
+    flags: u16,
+}
+
+/// `info_at`, and whether the entry's memory ends in a pager's object (a
+/// file or shared memory), without counting the entry's pages. The counting
+/// queries take time in proportion to the resident pages of the whole
+/// entry, tens of microseconds in a populated heap.
+fn outline_at(addr: u64) -> Option<(Info, bool)> {
+    let (mut start, mut size) = (addr, 0u64);
+    // Deeper than any submap nests, so the entry is never a submap.
+    let mut depth = u32::MAX;
+    let mut r: SubmapShortInfo = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<SubmapShortInfo>() / 4) as u32;
+    // SAFETY: the kernel writes at most `count` ints into r.
+    let kr = unsafe {
+        vm::mach_vm_region_recurse(
+            vm::task(),
+            &mut start,
+            &mut size,
+            &mut depth,
+            (&mut r as *mut SubmapShortInfo).cast(),
+            &mut count,
+        )
+    };
+    (kr == 0).then(|| {
+        let info = Info {
+            start,
+            end: start + size,
+            prot: r.protection,
+            max_prot: r.max_protection,
+            shared: r.inheritance == VM_INHERIT_SHARE,
+            empty: u32::from(r.share_mode) == SM_EMPTY,
+            tag: r.user_tag,
+        };
+        (info, r.external_pager != 0)
+    })
+}
+
 fn entry_info(addr: u64) -> Option<ProcRegionWithPathInfo> {
     let mut r: ProcRegionWithPathInfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of::<ProcRegionWithPathInfo>() as i32;
@@ -220,10 +275,23 @@ pub fn region_at(addr: u64) -> Option<Region> {
 
 /// Like `regions`, without asking Darwin for vnode paths and metadata.
 pub fn infos(lo: u64, hi: u64) -> impl Iterator<Item = Info> {
+    clipped(lo, hi, |at| Some((info_at(at)?, ()))).map(|(i, ())| i)
+}
+
+/// `infos` through [`outline_at`].
+pub fn outlines(lo: u64, hi: u64) -> impl Iterator<Item = (Info, bool)> {
+    clipped(lo, hi, outline_at)
+}
+
+fn clipped<T>(
+    lo: u64,
+    hi: u64,
+    entry_at: impl Fn(u64) -> Option<(Info, T)>,
+) -> impl Iterator<Item = (Info, T)> {
     let mut cur = lo;
     std::iter::from_fn(move || {
         while cur < hi {
-            let mut i = info_at(cur)?;
+            let (mut i, more) = entry_at(cur)?;
             if i.start >= hi || i.end <= cur {
                 break;
             }
@@ -231,7 +299,7 @@ pub fn infos(lo: u64, hi: u64) -> impl Iterator<Item = Info> {
             i.end = i.end.min(hi);
             cur = i.end;
             if i.tag != super::window::TAG {
-                return Some(i);
+                return Some((i, more));
             }
         }
         None
@@ -246,7 +314,7 @@ pub fn guest_regions(lo: u64, hi: u64, kernel: &KernelMappings) -> impl Iterator
     std::iter::from_fn(move || {
         while let Some((start, end)) = kernel.above(cur) {
             // The page counts come with the next mapping above `cur` too.
-            if cur < start && crate::patch::vm::region(cur).is_some_and(|r| r.0 < start) {
+            if cur < start && vm::region(cur).is_some_and(|r| r.0 < start) {
                 break;
             }
             cur = end;
@@ -312,4 +380,49 @@ fn mapped_file_identity_matches_the_translation_key() {
     // SAFETY: release only the mapping made above.
     assert_eq!(unsafe { libc::munmap(p, len) }, 0);
     assert_eq!(region.file.unwrap().1, expected);
+}
+
+#[test]
+fn outlines_agree_with_the_counting_queries() {
+    use std::os::fd::AsRawFd;
+
+    let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let len = super::mem::PAGE as usize;
+    let map = |prot, flags, fd| {
+        // SAFETY: a fresh mapping where Darwin likes.
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, flags, fd, 0) };
+        assert_ne!(p, libc::MAP_FAILED);
+        p
+    };
+    let rw = libc::PROT_READ | libc::PROT_WRITE;
+    let anon = libc::MAP_ANON | libc::MAP_PRIVATE;
+    let fd = file.as_raw_fd();
+    // (mapping, write to it, file-backed)
+    for (p, write, backed) in [
+        (map(rw, anon, -1), false, false),
+        (map(rw, anon, -1), true, false),
+        (map(rw, libc::MAP_PRIVATE, fd), false, true),
+        (map(rw, libc::MAP_PRIVATE, fd), true, true),
+        (map(libc::PROT_READ, libc::MAP_SHARED, fd), false, true),
+    ] {
+        if write {
+            // SAFETY: the writable mapping made above.
+            unsafe { p.cast::<u8>().write_volatile(1) };
+        }
+        let (lo, hi) = (p as u64, p as u64 + len as u64);
+        let mut entries = outlines(lo, hi);
+        let (outline, file) = entries.next().unwrap();
+        assert!(entries.next().is_none());
+        let info = info_at(lo).unwrap();
+        assert_eq!((outline.start, outline.end), (lo, hi));
+        assert_eq!(
+            (outline.prot, outline.max_prot, outline.shared, outline.tag),
+            (info.prot, info.max_prot, info.shared, info.tag)
+        );
+        assert_eq!(outline.empty, info.empty);
+        assert_eq!(file, backed);
+        assert_eq!(file, region_at(lo).unwrap().file.is_some());
+        // SAFETY: release only the mapping made above.
+        assert_eq!(unsafe { libc::munmap(p, len) }, 0);
+    }
 }
