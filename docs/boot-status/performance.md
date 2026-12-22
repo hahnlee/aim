@@ -520,6 +520,23 @@ Guest medians, both builds in alternating boots:
 
 Boot time and guest CPU after boot show no clear change.
 
+A pin asks for the host type (`fstat`) only of a descriptor the table does
+not know. A regular file's transfer does not compare the descriptor's inode
+with its description's: the pin holds both, by a borrow that a closer waits
+for or by a duplicate taken with the table entry. The comparison is a debug
+assertion; the test suites and a full boot ran with it enabled. Guest CPU
+per operation, four alternating boots:
+
+| Operation | Before | After |
+|---|---:|---:|
+| eventfd write and read | 1.73 µs | 1.02 µs |
+| `pread`, 4 KiB | 0.58 µs | 0.35 µs |
+| `pwrite`, 4 KiB | 1.41 µs | 1.17 µs |
+| seek and write, 100 B | 1.59 µs | 1.36 µs |
+| socket write and `read` | 3.21 µs | 2.85 µs |
+| socket `send` and `recv` | 2.73 µs | 2.38 µs |
+| socket `sendmsg` and `recvmsg` | 2.75 µs | 2.40 µs |
+
 ## Read destinations
 
 A read that consumes what it copies (an eventfd, pipe or socket, or a file
