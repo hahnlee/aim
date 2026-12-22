@@ -8,7 +8,7 @@ import subprocess
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
-build = root / "_build/angle-source/out/AimRelease"
+build = (root / "_build/angle-source/out/AimRelease").resolve()
 out = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else root / "target/aim/gpu-study/angle"
 out.mkdir(exist_ok=True, parents=True)
 metal = build.parents[1] / "src/libANGLE/renderer/metal"

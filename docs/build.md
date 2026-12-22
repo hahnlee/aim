@@ -364,10 +364,12 @@ their keys include the lockfile, with no locally installed JDK probe.
 ## ANGLE
 
 `cargo aim build gpu-daemon` builds the boot renderer and client under
-`target/aim/gpu-daemon` from the pinned ANGLE build. Standard boots and
-`userdata/template` use that bundle. The isolated `cargo aim template`
-command requires the existing bundle and checks its hash before and after
-first boot. To run with direct ANGLE and spawned children, use
+`target/aim/gpu-daemon` from the pinned ANGLE build. The daemon finds
+ANGLE beside itself, so another worktree can use a copy of the bundle.
+Standard boots and `userdata/template` use that bundle. The isolated
+`cargo aim template` command requires the existing bundle and checks its
+hash before and after first boot. To run with direct ANGLE and spawned
+children, use
 `cargo aim boot -- --gpu _build/angle-source/out/AimRelease`.
 
 The `angle` node checks that `_build/angle-source` is the pin of
