@@ -234,6 +234,11 @@ fn socket_path(fd: RawFd, peer: bool) -> Result<PathBuf, Errno> {
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 pub fn marker(fd: RawFd) -> Option<i32> {
+    // An fd table entry of another kind than a socket needs no getsockopt.
+    use super::fdtab::Kind;
+    if !matches!(super::fdtab::get(fd), None | Some(Kind::Sock(_))) {
+        return None;
+    }
     let value = raw_marker(fd)?;
     let (key, number) = descriptor(fd).ok()?;
     if value == FILE_MARKER {
