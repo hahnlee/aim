@@ -103,6 +103,19 @@ fn inherit(host: &Path) -> std::io::Result<()> {
 
 use aim_storage::kernfs::InodeState;
 
+/// Records `inode` under the lock guest processes take to change an inode's
+/// attribute: they keep what they stored by the ctime it left.
+fn change_locked(
+    state: &InodeState,
+    host: &Path,
+    inode: crate::guest_inode::GuestInode,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(host)?;
+    let _lock = state.lock(meta.dev() as i32, meta.ino())?;
+    crate::guest_inode::change(host, inode)
+}
+
 pub struct FsOps {
     pub map: PathMap,
     /// Perform changes; a dry run only describes them.
@@ -489,21 +502,15 @@ impl FsOps {
             mode,
         };
         if self.apply {
-            let on_inode = matches!(resolved.area, Area::Writable { .. } | Area::Kernfs { .. })
-                && crate::guest_inode::change(
-                    &resolved.host,
-                    crate::guest_inode::GuestInode { uid, gid, mode },
-                )
-                .is_ok();
+            let inode = crate::guest_inode::GuestInode { uid, gid, mode };
             let result = self.metadata_state().and_then(|state| {
+                let on_inode = matches!(resolved.area, Area::Writable { .. } | Area::Kernfs { .. })
+                    && change_locked(state, &resolved.host, inode).is_ok();
                 if on_inode {
                     state.epoch().fetch_add(1, Ordering::Release);
                     Ok(())
                 } else {
-                    state.append_attrs(
-                        &record.guest,
-                        crate::guest_inode::GuestInode { uid, gid, mode },
-                    )
+                    state.append_attrs(&record.guest, inode)
                 }
             });
             if let Err(error) = result {

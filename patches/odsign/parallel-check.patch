@@ -1,0 +1,55 @@
+--- a/ondevice-signing/odsign_main.cpp
++++ b/ondevice-signing/odsign_main.cpp
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <filesystem>
+ #include <fstream>
+ #include <iomanip>
+@@ -495,8 +496,25 @@
+         stats_reporter->SetOdsignRecordEnabled(false);
+         return 0;
+     }
+-    auto keystoreResult =
+-        KeystoreKey::getInstance(kPublicKeySignature, kKeyAlias, kKeyNspace, kKeyBootLevel);
++    const bool supportsFsVerity = SupportsFsVerity();
++    using ExitCode = art::odrefresh::ExitCode;
++    ExitCode checkResult{};
++    bool started = false;
++    auto keystoreResult = [&]() {
++        // Only the full verification path is independent of CompOS and certificate setup.
++        // Join before returning even on key failure: --check can remove ART files.
++        pthread_t worker{};
++        if (!supportsFsVerity) {
++            started = pthread_create(&worker, nullptr, [](void* out) -> void* {
++                *static_cast<ExitCode*>(out) = checkArtifacts();
++                return nullptr;
++            }, &checkResult) == 0;
++        }
++        auto join = android::base::make_scope_guard([&]() {
++            if (started) CHECK_EQ(pthread_join(worker, nullptr), 0);
++        });
++        return KeystoreKey::getInstance(kPublicKeySignature, kKeyAlias, kKeyNspace, kKeyBootLevel);
++    }();
+     if (!keystoreResult.ok()) {
+         LOG(ERROR) << "Could not create keystore key: " << keystoreResult.error();
+         odsign_record->status =
+@@ -505,7 +523,6 @@
+     }
+     SigningKey* key = keystoreResult.value();
+ 
+-    bool supportsFsVerity = SupportsFsVerity();
+     if (!supportsFsVerity) {
+         LOG(INFO) << "Device doesn't support fsverity. Falling back to full verification.";
+     }
+@@ -534,7 +551,7 @@
+     bool digests_verified = false;
+     art::odrefresh::ExitCode odrefresh_status =
+         useCompOs ? CheckCompOsPendingArtifacts(*key, &digests_verified, stats_reporter.get())
+-                  : checkArtifacts();
++                  : (started ? checkResult : checkArtifacts());
+ 
+     // The artifacts dir doesn't necessarily need to exist; if the existing
+     // artifacts on the system partition are valid, those can be used.

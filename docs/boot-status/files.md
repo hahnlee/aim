@@ -22,6 +22,11 @@ key copies and stack-formatted fields. Output matched byte for byte.
 Each median covers eight interleaved batches of 1,000 iterations.
 The benchmark excludes locking, publication and boot time.
 
+Formatting 1,000 synthetic devfs ownership keys took 73.98 µs with owned
+strings and 44.92 µs with stack buffers. The keys matched byte for byte.
+After four warmup batches per build, each median covers 16 interleaved
+batches of 100 iterations. This measures formatting alone.
+
 ## App data setup
 
 Binder transaction 5 and the installd target TID distinguish the deferred
@@ -31,6 +36,16 @@ fchmodat and fchownat. Reusing the recorded guest xattr on pinned fds
 under the inode lock moved median cumulative fchmodat time from 60.94 to
 53.19 ms and fchownat from 49.99 to 42.76 ms. Median batch time fell from
 377.70 to 361.72 ms. These timers include scheduling and instrumentation.
+
+A store under the inode lock now remembers the attribute with the ctime
+it left, so the next call skips an xattr read. On an APFS directory that
+read took 5.6 µs against 0.2 µs for fstat. guest-init takes the same lock
+for its own changes. In 16 interleaved diagnostic boots median fchmodat
+time fell from 53.2 to 44.6 ms, fchownat from 42.6 to 35.0 ms and
+newfstatat from 35.0 to 29.3 ms. mkdirat rose from 96.7 to 99.8 ms for its
+extra lstat. Median batch time fell from 360.3 to 341.5 ms. In 24
+uninstrumented fresh boots the medians were 1761 vs 1759 ms, with no
+demonstrated end-to-end speedup.
 
 In 16 separate fresh boots the median interval from network policy
 readiness entry to phase 600 entry fell from 78.5 to 59.5 ms. Earlier
