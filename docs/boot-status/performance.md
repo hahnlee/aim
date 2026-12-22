@@ -561,6 +561,24 @@ Guest CPU eight directories deep on /data, four alternating boots:
 | create, close and unlink | 160.1 µs | 109.4 µs |
 | mkdir and rmdir | 134.0 µs | 85.3 µs |
 
+## Socket creation
+
+An internet socket takes its creator's v2 cgroup once, for the creation
+program and for the ancestry the socket keeps. It used to read the group in
+every cgroup hierarchy, twice, with an open and a lock of each. A pin also
+duplicates its descriptor to the highest hidden base without asking for the
+descriptor table's size, which only a smaller table needs. Guest CPU per
+operation, four alternating boots:
+
+| Operation | Before | After |
+|---|---:|---:|
+| `AF_INET` stream socket and close | 142.9 µs | 34.6 µs |
+| `AF_INET6` datagram socket and close | 140.0 µs | 33.4 µs |
+| `AF_UNIX` stream socket and close | 7.9 µs | 7.7 µs |
+| eventfd write and read | 1.02 µs | 0.82 µs |
+| socket `sendmsg` and `recvmsg` | 2.40 µs | 2.20 µs |
+| pipe write and read | 4.75 µs | 4.58 µs |
+
 ## Read destinations
 
 A read that consumes what it copies (an eventfd, pipe or socket, or a file

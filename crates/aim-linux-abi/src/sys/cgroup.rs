@@ -168,6 +168,11 @@ fn group_for_owner(m: &Membership, tid: i32, owner: i32) -> &str {
         .map_or("/", |(.., g)| g.as_str())
 }
 
+/// The group of thread `tid` in the hierarchy at `root`.
+pub(crate) fn group_in(root: &Path, tid: i32) -> String {
+    group_of(&snapshot(root), tid)
+}
+
 /// The membership of the hierarchy at `root`, read under a shared lock.
 fn snapshot(root: &Path) -> Membership {
     let _own = super::fork::spawn::own_fds();
@@ -672,11 +677,11 @@ pub fn proc_cgroup(_pid: i32, tid: i32) -> String {
             "{}:{}:{}\n",
             controller.hierarchy_id(),
             controller.name(),
-            group_of(&snapshot(&root), tid)
+            group_in(&root, tid)
         ));
     }
     let v2 = vfs::kernel_fs_root("cgroup2")
-        .map(|root| group_of(&snapshot(&root), tid))
+        .map(|root| group_in(&root, tid))
         .unwrap_or_else(|| "/".into());
     out.push_str(&format!("0::{v2}\n"));
     out

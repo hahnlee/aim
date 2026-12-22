@@ -1017,7 +1017,12 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
                 && fuse.is_none();
         }
         // Straight into the hidden range, so that hiding moves nothing.
-        let held = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, hidden_base()) };
+        // The highest base a table can have needs no table size; a smaller
+        // table refuses it.
+        let mut held = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, OPEN_MAX * 3 / 4) };
+        if held < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            held = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, hidden_base()) };
+        }
         if held < 0 {
             return Err(std::io::Error::last_os_error());
         }
