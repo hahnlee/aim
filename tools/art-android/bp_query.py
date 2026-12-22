@@ -198,7 +198,7 @@ def flatten(body):
                     merge(flat, flatten(props))
         elif key == "shared" and isinstance(value, dict):
             merge(flat, flatten(value))
-        elif key in ("static", "host", "lto", "sanitize"):
+        elif key in ("static", "host", "sanitize"):
             continue
         else:
             merge(flat, {key: value})

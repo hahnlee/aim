@@ -52,6 +52,19 @@ genrule {
     out: ["version.h"],
     tool_files: ["write.py"],
 }
+cc_defaults {
+    name: "profiled_defaults",
+    afdo: true,
+}
+cc_library {
+    name: "profiled",
+    defaults: ["profiled_defaults"],
+    target: { android: { lto: { thin: true } } },
+}
+cc_library {
+    name: "opted_out",
+    lto: { never: true },
+}
 """
 
 
@@ -108,6 +121,13 @@ class Fixture(unittest.TestCase):
             f"  cmd = cd {self.root} && python3 stats/write.py --in=stats/atoms.proto "
             "--out=/g/version.h",
         ])
+
+    def test_lto_follows_the_module(self):
+        flags = ["-flto=thin", "-fsplit-lto-unit"]
+        limit = "-Wl,-plugin-opt,-import-instr-limit="
+        self.assertEqual(self.build.lto("profiled"), (flags, flags + [limit + "40"]))
+        self.assertEqual(self.build.lto("protos"), (flags, flags + [limit + "5"]))
+        self.assertEqual(self.build.lto("opted_out"), ([], []))
 
 
 if __name__ == "__main__":

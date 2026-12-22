@@ -87,6 +87,10 @@ DEVICE_CFLAGS = [
     "-Wno-missing-field-initializers",
 ]
 
+# Soong builds every arm64 device module and its static dependencies with
+# ThinLTO unless the module opts out (`lto: { never: true }`; cc/lto.go).
+LTO_CFLAGS = ["-flto=thin", "-fsplit-lto-unit"]
+
 BP_FILES = [
     "art/build/Android.bp",
     "art/runtime/Android.bp",
@@ -165,6 +169,16 @@ class Build:
             else:
                 result.append(os.path.join(root, src))
         return result
+
+    def lto(self, module):
+        """A module's ThinLTO compiler and linker flags (cc/lto.go). One built
+        with a profile imports larger functions from other files. The profiles
+        themselves are not in the pinned sources."""
+        props = bp_query.resolve(self.modules, module) if module in self.modules else {}
+        if props.get("lto", {}).get("never"):
+            return [], []
+        limit = 40 if props.get("afdo") else 5
+        return LTO_CFLAGS, LTO_CFLAGS + [f"-Wl,-plugin-opt,-import-instr-limit={limit}"]
 
     # -- generated sources --------------------------------------------------
 
@@ -368,14 +382,14 @@ class Build:
         self.emit(f"build {out}: link {' '.join(objs)} | {' '.join(inputs)}")
         self.emit(f"  soname = {name}.so")
         self.emit(f"  libs = {libs} {' '.join(list(archives) + shared_libs)}")
-        self.emit(f"  ldflags = {extra_ldflags}")
+        self.emit(f"  ldflags = {' '.join(self.lto(name)[1])} {extra_ldflags}")
         return out
 
     def executable(self, name, objs, static_libs, shared_libs):
         out = os.path.join(self.out, "bin", name)
         self.emit(f"build {out}: link_exe {' '.join(objs)} | {' '.join(static_libs + shared_libs)}")
         self.emit(f"  libs = {' '.join(static_libs)} {' '.join(shared_libs)}")
-        self.emit("  ldflags = ")
+        self.emit(f"  ldflags = {' '.join(self.lto(name)[1])}")
         return out
 
     def image_lib(self, *candidates):
@@ -402,14 +416,15 @@ class Build:
         def flags_for(module, extra=()):
             module_cflags = [f for f in self.query(module, "cflags") if f != "-Werror"]
             cflags = " ".join(shlex.quote(f) for f in
-                              DEVICE_CFLAGS + ART_GLOBAL_CFLAGS + module_cflags + list(extra))
+                              DEVICE_CFLAGS + self.lto(module)[0] + ART_GLOBAL_CFLAGS +
+                              module_cflags + list(extra))
             asflags = " ".join(ART_GLOBAL_ASFLAGS + self.query(module, "asflags"))
             return {"cxx": f"{include_flags} {cflags}", "cc": f"{include_flags} {cflags}",
                     "asm": f"{include_flags} {asflags} -D__ASSEMBLY__"}
 
         external_flags = {
-            "cxx": f"{include_flags} {' '.join(DEVICE_CFLAGS)} -O2",
-            "cc": f"{include_flags} {' '.join(DEVICE_CFLAGS)} -O2",
+            "cxx": f"{include_flags} {' '.join(DEVICE_CFLAGS + LTO_CFLAGS)} -O2",
+            "cc": f"{include_flags} {' '.join(DEVICE_CFLAGS + LTO_CFLAGS)} -O2",
             "asm": include_flags,
         }
 
@@ -612,7 +627,7 @@ class Build:
         defines = ("-DBORINGSSL_IMPLEMENTATION -DBORINGSSL_ANDROID_SYSTEM -DOPENSSL_SMALL "
                    "-fvisibility=hidden")
         include = f"-I{os.path.join(root, 'include')} -I{includes[0]}"
-        base = f"{include} {' '.join(DEVICE_CFLAGS)} -O2 {defines}"
+        base = f"{include} {' '.join(DEVICE_CFLAGS + LTO_CFLAGS)} -O2 {defines}"
         flags = {"cxx": base, "cc": base, "asm": f"{include} {defines}"}
         return self.static_lib("libcrypto_static",
                                [os.path.join(root, s) for s in files], flags)
@@ -801,7 +816,7 @@ class Build:
         clang = os.path.join(self.toolchain, "bin/clang++")
         cmd = ([clang, f"--target=aarch64-linux-android{self.args.api}", "-std=gnu++20", "-S",
                 "-Wno-error"] + shlex.split(flags["cxx"]) +
-               [os.path.join(self.art, "tools/cpp-define-generator/asm_defines.cc"),
+               ["-fno-lto", os.path.join(self.art, "tools/cpp-define-generator/asm_defines.cc"),
                 "-o", assembly])
         run(cmd)
         text = subprocess.run([sys.executable,
