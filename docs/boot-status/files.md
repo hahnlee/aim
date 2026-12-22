@@ -541,6 +541,32 @@ the same stopped guest without instrumentation. Median completion was
 odsign and native SystemServer fork. A separate boot rendered all five
 apps with 83 native forks and no fallback.
 
+## Permission to change a directory
+
+mkdir, mknod, symlink, link and rename search every directory of their paths
+and need write and search permission on the directory they change, as open
+and unlink do. An existing name is EEXIST before either check, and on a
+read-only mount. rename also honours a sticky directory for its source and
+for a target it replaces, needs write permission on a directory that changes
+parents, and refuses `.`, `..` and mount points with EBUSY. utimensat sets
+times only for the inode's owner or CAP_FOWNER; a writer may set both to now.
+
+GMS (its own uid) no longer makes `files`, `shared_prefs` and `databases` in
+the data directory of the services framework, which is 0700 and of another
+uid. In a boot with Settings, Chrome, Messages, Play Store and Photos
+started, that was the only access newly refused.
+
+Guest CPU of a privileged caller, two alternating boots each (#3419):
+
+| Operation | Before | After |
+|---|---:|---:|
+| rename in one directory | 34.0 µs | 48.6 µs |
+| mkdir and rmdir | 84.9 µs | 90.4 µs |
+| link and unlink | 197.5 µs | 203.9 µs |
+| symlink and unlink | 74.0 µs | 74.8 µs |
+| utimensat | 7.7 µs | 14.3 µs |
+| futimens | 4.4 µs | 10.2 µs |
+
 ## Kernel directory search
 
 The sysfs root, its `fs` directory and the SELinux mount skip regular
