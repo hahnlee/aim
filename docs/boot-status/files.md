@@ -407,6 +407,20 @@ candidate and no controls logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/
 A separate candidate boot rendered all five apps with 82 native forks
 and no fallback.
 
+### Synthetic file reads
+
+An open synthetic /proc or /sys file keeps the mapping of its shared
+object until its last alias in the process closes. Each read used to map
+and unmap the whole object. SystemServer reads its 3.3 MB smaps about
+1 KB at a time before PackageManager starts. In eight interleaved
+diagnostic boots those 3,250 reads fell from 18.8–25.3 to 6.2–8.1 ms.
+
+In 32 interleaved restarts SystemServer entry to PackageManager start was
+shorter in every pair. Median boot fell from 1390 to 1377 ms (27 pairs
+faster, median pair difference 15 ms). In 48 fresh pairs Zygote to boot
+completion fell from 1150 to 1140 ms (39 faster), while the total was
+1745 vs 1740 ms (28 faster), within the odsign key setup variation.
+
 ### Referenced pages
 
 In a diagnostic boot of 48bb56678, 30 of 2,762 `mincore` calls covered

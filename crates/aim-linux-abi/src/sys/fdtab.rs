@@ -47,7 +47,7 @@ pub enum Kind {
     /// `/proc`/`/sys` directory.
     Dir(Arc<Mutex<super::dir::DirStream>>),
     /// Synthetic file snapshot and optional transaction owner in a shared open description.
-    Snapshot(Arc<str>),
+    Snapshot(Arc<super::control::Snapshot>),
     /// An empty tracefs event stream, backed by a datagram receive queue.
     TracePipe(Arc<super::tracefs::Open>),
     ProcMem(super::proc_mem::Open),
@@ -2361,9 +2361,9 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u32(21);
                 pidfd.save(w);
             }
-            Kind::Snapshot(name) => {
+            Kind::Snapshot(open) => {
                 w.u32(23);
-                w.str(name);
+                w.str(&open.name);
             }
             Kind::Evdev(_) | Kind::Binder(_) => unreachable!(),
         }
@@ -2427,7 +2427,7 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                     return (fd, None);
                 }
             },
-            23 => Kind::Snapshot(r.str().into()),
+            23 => Kind::Snapshot(super::control::Snapshot::named(&r.str())),
             21 => Kind::PidFd(super::wait::PidFd::load(r)),
             14 => Kind::Kmsg(Arc::new(super::kmsg::Open::restore(r.bool()))),
             // A group removed since keeps its open files as plain ones.

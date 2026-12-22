@@ -273,7 +273,7 @@ fn mmap_guest(mut a: [u64; 6], mapped: impl FnOnce(u64)) -> i64 {
     if matches!(held.kind(), Some(super::fdtab::Kind::Path(_))) {
         return -(crate::errno::EBADF as i64);
     }
-    let status = matches!(held.kind(),Some(super::fdtab::Kind::Snapshot(name)) if name.as_ref() == super::selinuxfs::STATUS);
+    let status = matches!(held.kind(),Some(super::fdtab::Kind::Snapshot(open)) if &*open.name == super::selinuxfs::STATUS);
     if !status && super::control::shared(held.kind())
         || matches!(held.kind(), Some(super::fdtab::Kind::ProcMem(_)))
     {

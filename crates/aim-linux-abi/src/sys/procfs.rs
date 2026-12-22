@@ -108,8 +108,8 @@ pub(super) fn fd_guest_path_known(
     fd: i32,
     known: Option<(&FileStat, &Path)>,
 ) -> Result<String, Errno> {
-    if let Some(Kind::Snapshot(name)) = fdtab::get(fd) {
-        return Ok(name.to_string());
+    if let Some(Kind::Snapshot(open)) = fdtab::get(fd) {
+        return Ok(open.name.to_string());
     }
     if let Some(host) = super::control::path(fd)? {
         return vfs::guest_path_of_host(&host).ok_or(ENOENT);
