@@ -477,6 +477,8 @@ with that profile (`speed-profile`, with an app image). On a device
 androidx's ProfileInstaller transcodes the asset when the app first runs and
 background dexopt compiles it once the device has idled on power for a while;
 the node transcodes it itself (`oat_profile.rs`, version `010` to `015`).
+Their class loader context comes from the manifest's `<uses-library>`s and
+the image's declarations (`oat_context.rs`), as the package manager's does.
 Code in the image also has its translation in the shared cache, which code
 background dexopt leaves under `/data` has not. An update of the app from the
 store is installed under `/data` and compiled there as the original does.
