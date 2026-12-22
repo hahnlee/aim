@@ -166,11 +166,17 @@ fn store_guest(host: Host, stat: &libc::stat, a: Attr) -> Result<bool, crate::er
     if !set(host, GUEST, &encode(a))? {
         return Ok(false);
     }
+    // The inode lock keeps other writers out: this one's generation is the
+    // attribute's.
+    if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        directory_changed(stat.st_ino);
+    }
+    let generation = directory_generation(stat);
     // A path can name another inode by now.
     if let Ok(stored) = host_stat(host)
         && (stored.st_dev, stored.st_ino) == (stat.st_dev, stat.st_ino)
     {
-        remember(&stored, Some(a), None);
+        remember(&stored, generation, Some(a), None);
     }
     Ok(true)
 }
@@ -395,9 +401,11 @@ fn table_record_key(key: &str, a: Attr) -> Result<(), crate::errno::Errno> {
 }
 
 /// An inode's attributes as last read, valid while its ctime is (every
-/// attribute change updates it, in any process).
+/// attribute change updates it, in any process), or a data directory's
+/// while its generation is, as each entry made in it moves its ctime.
 struct Known {
     ctime: (i64, i64),
+    generation: Option<u32>,
     guest: Option<Attr>,
     original: Option<Attr>,
 }
@@ -445,6 +453,7 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
             );
             let k = Known {
                 ctime: (word(&b[12..20]), word(&b[20..28])),
+                generation: None,
                 guest: attr(1, 29),
                 original: attr(2, 49),
             };
@@ -457,7 +466,88 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
 fn cached_inode(st: &libc::stat) -> Option<(Option<Attr>, Option<Attr>)> {
     let inodes = INODES.lock().unwrap();
     let k = inodes.as_ref()?.get(&(st.st_dev, st.st_ino))?;
-    (k.ctime == (st.st_ctime, st.st_ctime_nsec)).then_some((k.guest, k.original))
+    (k.ctime == (st.st_ctime, st.st_ctime_nsec)
+        || k.generation.is_some() && k.generation == directory_generation(st))
+    .then_some((k.guest, k.original))
+}
+
+/// The generation of `st`, if it is a directory of the data filesystem.
+fn directory_generation(st: &libc::stat) -> Option<u32> {
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || super::fscrypt::data_device() != Ok(Some(st.st_dev))
+    {
+        return None;
+    }
+    Some(inode_state().ok()?.directory_generation(st.st_ino))
+}
+
+/// The guest renamed or removed directory `inode`, or changed its owner or
+/// mode.
+pub(super) fn directory_changed(inode: u64) {
+    if let Ok(state) = inode_state() {
+        state.directory_changed(inode);
+    }
+}
+
+/// Directories of the data filesystem by host path, as a walk last passed
+/// them: Linux's dentries. One is good while the walk came through the same
+/// parent and the directory's generation stands; the owner and mode its
+/// stat leads to ([`cached_inode`]) then stand too. A directory the host
+/// removes behind the guest's back is the operation's own to miss.
+struct Dentry {
+    parent: (i32, u64),
+    stat: libc::stat,
+    generation: u32,
+}
+static DENTRIES: parking_lot::RwLock<Option<HashMap<std::ffi::OsString, Dentry>>> =
+    parking_lot::RwLock::new(None);
+
+/// The directory at `host`, in directory `parent`, on data device `device`;
+/// else what `lookup` finds there, kept if it is one. The stat's times,
+/// links and size may be old.
+pub(crate) fn walked_directory<T>(
+    host: &std::path::Path,
+    parent: &libc::stat,
+    device: i32,
+    lookup: impl FnOnce() -> (Option<T>, Option<libc::stat>),
+) -> (Option<T>, Option<libc::stat>) {
+    let Ok(state) = inode_state() else {
+        return lookup();
+    };
+    let parent = (parent.st_dev, parent.st_ino);
+    if let Some(known) = DENTRIES
+        .read()
+        .as_ref()
+        .and_then(|map| map.get(host.as_os_str()))
+        .filter(|known| known.parent == parent)
+        && known.generation == state.directory_generation(known.stat.st_ino)
+    {
+        return (None, Some(known.stat));
+    }
+    let changes = state.directory_changes();
+    let found = lookup();
+    if let (None, Some(stat)) = &found
+        && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+        && stat.st_dev == device
+    {
+        let generation = state.directory_generation(stat.st_ino);
+        if state.directory_changes() == changes {
+            let mut dentries = DENTRIES.write();
+            let map = dentries.get_or_insert_with(HashMap::new);
+            if map.len() >= INODES_MAX {
+                map.clear();
+            }
+            map.insert(
+                host.as_os_str().to_owned(),
+                Dentry {
+                    parent,
+                    stat: *stat,
+                    generation,
+                },
+            );
+        }
+    }
+    found
 }
 
 /// Read-only files created by a host service often have neither owner
@@ -486,6 +576,7 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     if let Some(attrs) = cached_inode(st) {
         return attrs;
     }
+    let generation = directory_generation(st);
     let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
         (
             None,
@@ -503,12 +594,12 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     } else {
         (None, original(host))
     };
-    remember(st, guest, original);
+    remember(st, generation, guest, original);
     (guest, original)
 }
 
 /// Keeps the attributes of the inode `st` describes ([`INODES`]).
-fn remember(st: &libc::stat, guest: Option<Attr>, original: Option<Attr>) {
+fn remember(st: &libc::stat, generation: Option<u32>, guest: Option<Attr>, original: Option<Attr>) {
     let mut inodes = INODES.lock().unwrap();
     let map = inodes.get_or_insert_with(HashMap::new);
     if map.len() >= INODES_MAX {
@@ -518,6 +609,7 @@ fn remember(st: &libc::stat, guest: Option<Attr>, original: Option<Attr>) {
         (st.st_dev, st.st_ino),
         Known {
             ctime: (st.st_ctime, st.st_ctime_nsec),
+            generation,
             guest,
             original,
         },

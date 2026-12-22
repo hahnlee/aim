@@ -386,6 +386,11 @@ pub(crate) fn locking() -> Result<bool, Errno> {
     Ok(owner()?.is_some_and(Owner::locking))
 }
 
+/// The host device of the data filesystem.
+pub(crate) fn data_device() -> Result<Option<i32>, Errno> {
+    Ok(owner()?.map(|owner| owner.device() as i32))
+}
+
 /// Whether an inode is locked.
 pub(crate) enum Lock {
     /// It has no policy.

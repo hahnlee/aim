@@ -914,7 +914,12 @@ impl FsOps {
             Area::Writable { .. } => {
                 if self.apply {
                     let result = if directory {
-                        fs::remove_dir(&resolved.host)
+                        use std::os::unix::fs::MetadataExt;
+                        fs::symlink_metadata(&resolved.host).and_then(|meta| {
+                            fs::remove_dir(&resolved.host)?;
+                            aim_storage::kernfs::directory_changed(meta.ino());
+                            Ok(())
+                        })
                     } else {
                         fs::remove_file(&resolved.host)
                     };

@@ -417,6 +417,9 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                     }
                 });
             if result == 0 {
+                if directory {
+                    attrs::directory_changed(target.st_ino);
+                }
                 return super::fscrypt::removed(root)
                     .map(|_| 0)
                     .unwrap_or_else(|error| -(error as i64));
@@ -662,15 +665,15 @@ fn fd_in_bpffs(fd: i32) -> bool {
 
 /// `vfs_rename`'s checks: `old` leaves its directory and `new` is made in,
 /// or replaced or exchanged from, its own. A directory that changes parents
-/// has its `..` written.
+/// has its `..` written. Gives the inodes of what are directories.
 fn may_rename(
     old: &Resolved,
     new: &Resolved,
     flags: u64,
     id: &super::cred::Identity,
-) -> Result<(), i64> {
+) -> Result<[Option<u64>; 2], i64> {
     if !attrs::recording() {
-        return Ok(());
+        return Ok([None; 2]);
     }
     let source = super::fs::stat_resolved(old, false)?;
     let target = match super::fs::stat_resolved(new, false) {
@@ -679,9 +682,12 @@ fn may_rename(
         Err(error) if error == -(ENOENT as i64) && flags & RENAME_EXCHANGE == 0 => None,
         Err(error) => return Err(error),
     };
+    let is_directory = |stat: &libc::stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR;
+    let directories =
+        [Some(source), target].map(|stat| stat.filter(is_directory).map(|stat| stat.st_ino));
     if target.is_some_and(|target| (target.st_dev, target.st_ino) == (source.st_dev, source.st_ino))
     {
-        return Ok(());
+        return Ok(directories);
     }
     let (from, to) = (parent_of(old)?, parent_of(new)?);
     let moved = from.guest != to.guest;
@@ -697,9 +703,8 @@ fn may_rename(
         None if !directory_permits(&to, 3, id) => return Err(-(crate::errno::EACCES as i64)),
         None => {}
     }
-    let keeps_parent = |stat: &libc::stat| {
-        !moved || stat.st_mode & libc::S_IFMT != libc::S_IFDIR || directory_permits(stat, 2, id)
-    };
+    let keeps_parent =
+        |stat: &libc::stat| !moved || !is_directory(stat) || directory_permits(stat, 2, id);
     if !keeps_parent(&source)
         || flags & RENAME_EXCHANGE != 0 && !target.as_ref().is_none_or(keeps_parent)
     {
@@ -708,7 +713,7 @@ fn may_rename(
     if vfs::is_mountpoint(&old.guest) || vfs::is_mountpoint(&new.guest) {
         return Err(-(crate::errno::EBUSY as i64));
     }
-    Ok(())
+    Ok(directories)
 }
 
 pub fn renameat2(a: [u64; 6]) -> i64 {
@@ -770,9 +775,10 @@ fn renameat2_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         (Some(_), None) | (None, Some(_)) => return -EXDEV,
         _ => {}
     }
-    if let Err(error) = may_rename(&old, &new, flags, id) {
-        return error;
-    }
+    let directories = match may_rename(&old, &new, flags, id) {
+        Ok(directories) => directories,
+        Err(error) => return error,
+    };
     if vfs::cgroup(&old.guest).is_some() || vfs::cgroup(&new.guest).is_some() {
         // kernfs_iop_rename takes no flags.
         if flags != 0 {
@@ -808,6 +814,9 @@ fn renameat2_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         } else {
             -(e as i64)
         };
+    }
+    for inode in directories.into_iter().flatten() {
+        attrs::directory_changed(inode);
     }
     // Owners and modes are attributes of the inodes: they moved along.
     0
