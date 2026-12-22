@@ -87,9 +87,16 @@ pub fn parse_mode(text: &str) -> Result<u32, String> {
 /// and the guest mode is the recorded one, so the owner keeps rw(x) on
 /// the host: `mkdir /data/user 0511 system system` must not stop root
 /// creating `/data/user/0` in it. The layer's `fchmodat` does the same.
-fn host_permissions(mode: u32, host: &Path) -> fs::Permissions {
-    let owner = if host.is_dir() { 0o700 } else { 0o600 };
-    fs::Permissions::from_mode(mode | owner)
+///
+/// A mode the host already has is not written again: a chmod of a directory
+/// in the data volume's root makes Finder examine every mounted volume.
+fn set_host_mode(host: &Path, mode: u32) -> std::io::Result<()> {
+    let meta = fs::metadata(host)?;
+    let mode = mode | if meta.is_dir() { 0o700 } else { 0o600 };
+    if meta.permissions().mode() & 0o7777 == mode & 0o7777 {
+        return Ok(());
+    }
+    fs::set_permissions(host, fs::Permissions::from_mode(mode))
 }
 
 /// A new inode of a writable area takes its directory's fscrypt policy,
@@ -553,7 +560,7 @@ impl FsOps {
     }
 
     /// `do_mkdir`. The guest mode is recorded; on the host the owner
-    /// keeps access (`host_permissions`).
+    /// keeps access (`set_host_mode`).
     pub fn mkdir(
         &mut self,
         path: &str,
@@ -579,7 +586,7 @@ impl FsOps {
                         }
                         Err(e) => return Err(format!("mkdir() failed on {path}: {e}")),
                     }
-                    fs::set_permissions(&resolved.host, fs::Permissions::from_mode(mode | 0o700))
+                    set_host_mode(&resolved.host, mode)
                         .map_err(|e| format!("fchmodat() failed on {path}: {e}"))?;
                 }
                 if let Some((controller, root)) = self.cgroup_of(&resolved)
@@ -706,7 +713,7 @@ impl FsOps {
         match &resolved.area {
             Area::Writable { .. } => {
                 if self.apply {
-                    fs::set_permissions(&resolved.host, host_permissions(mode, &resolved.host))
+                    set_host_mode(&resolved.host, mode)
                         .map_err(|e| format!("fchmodat() failed: {e}"))?;
                 }
                 self.record_attrs(&resolved, None, None, Some(mode));
@@ -1073,6 +1080,26 @@ mod tests {
             assert_eq!(state.attrs(), expected.as_bytes());
             assert_eq!(state.epoch().load(Ordering::Acquire), 8 + i as u64);
         }
+    }
+
+    /// The `/data` and `/cache` of a data volume that booted before.
+    #[test]
+    fn a_mode_the_host_has_is_not_written_again() {
+        use std::os::unix::fs::MetadataExt;
+        let (_root, layout) = temp_layout("same-mode");
+        let mut ops = FsOps::new(layout.path_map(), layout.runtime.clone(), true);
+        ops.mkdir("/data/again", Some(0o770), None, None).unwrap();
+        let host = ops.resolve("/data/again", true).unwrap().host;
+        let state = || {
+            let m = fs::metadata(&host).unwrap();
+            (m.mode() & 0o7777, m.ctime(), m.ctime_nsec())
+        };
+        let first = state();
+        ops.mkdir("/data/again", Some(0o770), None, None).unwrap();
+        ops.chmod(0o770, "/data/again").unwrap();
+        assert_eq!(state(), first);
+        ops.chmod(0o711, "/data/again").unwrap();
+        assert_eq!(state().0, 0o711);
     }
 
     #[test]
