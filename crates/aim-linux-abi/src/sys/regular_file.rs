@@ -31,6 +31,8 @@ struct Configuration {
     store: Arc<Store>,
     leases: PathBuf,
     dev: i32,
+    /// Host directories of the guest filesystems beside /data.
+    siblings: [PathBuf; 2],
 }
 static CONFIGURATION: OnceLock<Result<Option<Configuration>, Errno>> = OnceLock::new();
 fn configuration() -> Result<Option<&'static Configuration>, Errno> {
@@ -89,9 +91,15 @@ fn load_configuration(runtime: &Path) -> Result<Option<Configuration>, Errno> {
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(&path).map_err(io)?.dev() as i32
     };
+    let siblings = ["metadata", "cache"].map(|name| path.with_file_name(name));
     let leases = runtime.join("fs-verity-leases");
     let store = Arc::new(Store::new(&path, &leases).map_err(core)?);
-    Ok(Some(Configuration { store, leases, dev }))
+    Ok(Some(Configuration {
+        store,
+        leases,
+        dev,
+        siblings,
+    }))
 }
 pub struct Description {
     pub flags: u64,
@@ -167,8 +175,31 @@ impl Description {
         Ok(())
     }
 }
+/// The filesystem beside /data that holds `host`: /metadata or /cache. They
+/// share the data volume's host device, but only /data has the fstab's
+/// `fsverity` and `fileencryption`, and a name cannot move between them.
+pub(super) fn sibling(host: &Path) -> Result<Option<&'static Path>, Errno> {
+    Ok(configuration()?.and_then(|configuration| {
+        let mut siblings = configuration.siblings.iter().map(PathBuf::as_path);
+        siblings.find(|root| host.starts_with(root))
+    }))
+}
+/// [`sibling`] of an open file.
+pub(super) fn fd_sibling(fd: i32) -> Result<Option<&'static Path>, Errno> {
+    crate::xrt::fd_path(fd).map_or(Ok(None), |host| sibling(&host))
+}
+/// `host` names the opened file.
 pub(super) fn adopt_opened(
     fd: BorrowedFd<'_>,
+    host: &Path,
+    flags: u64,
+    image: Option<libc::stat>,
+) -> Result<(libc::stat, Option<Arc<Description>>), Errno> {
+    adopt(fd, Some(host), flags, image)
+}
+fn adopt(
+    fd: BorrowedFd<'_>,
+    host: Option<&Path>,
     flags: u64,
     image: Option<libc::stat>,
 ) -> Result<(libc::stat, Option<Arc<Description>>), Errno> {
@@ -187,6 +218,11 @@ pub(super) fn adopt_opened(
     let Some(configuration) = configuration()?.filter(|c| c.dev == stat.st_dev) else {
         return Ok((stat, None));
     };
+    if let Some(host) = host
+        && sibling(host)?.is_some()
+    {
+        return Ok((stat, None));
+    }
     // Let Darwin page in a small DATA file while the open description
     // is built. Advice is optional. The actual read still checks verity.
     if flags & (super::fs::O_ACCMODE | super::fs::O_TRUNC | super::fs::O_PATH) == 0
@@ -206,7 +242,7 @@ pub(crate) fn adopt_kernel(
     fd: BorrowedFd<'_>,
     flags: u64,
 ) -> Result<Option<Arc<Description>>, Errno> {
-    adopt_opened(fd, flags, None).map(|(_, description)| description)
+    adopt(fd, None, flags, None).map(|(_, description)| description)
 }
 pub(crate) fn configured_store() -> Result<Option<Arc<Store>>, Errno> {
     configuration()

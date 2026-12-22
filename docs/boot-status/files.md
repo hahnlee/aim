@@ -436,6 +436,25 @@ faster, median pair difference 15 ms). In 48 fresh pairs Zygote to boot
 completion fell from 1150 to 1140 ms (39 faster), while the total was
 1745 vs 1740 ms (28 faster), within the odsign key setup variation.
 
+### Volumes beside DATA
+
+/metadata and /cache share the host volume of /data, and the ABI used to
+treat their files as DATA. The original fstab gives `fsverity` and
+`fileencryption` to /data alone. Files on the other two now take no verity
+admission or encryption policy lookup, their verity and fscrypt ioctls
+return EOPNOTSUPP, and rename or link between the three returns EXDEV.
+
+Zygote preload maps about 90 aconfig storage files from /metadata. Each
+mapping took two round trips to the verity owner, about 80 µs in total,
+and now takes about 7 µs. All mmap calls in preload fell from 10.4–11.7 to
+3.9–4.7 ms in diagnostic restarts.
+
+In 32 interleaved restarts preload fell from 166.5 to 160.5 ms (27 pairs
+faster) and odsign started 7.9 ms earlier (26, median pair difference). In
+24 fresh pairs preload fell from 166 to 156 ms (19) and odsign started
+23.4 ms earlier (23). Boot completion was 8.3 ms faster on restart (18 of
+32) and 20.1 ms fresh (15 of 24), within the variation of later stages.
+
 ### Referenced pages
 
 In a diagnostic boot of 48bb56678, 30 of 2,762 `mincore` calls covered

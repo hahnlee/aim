@@ -611,16 +611,20 @@ fn openat_host(
     } else {
         // SAFETY: this open owns the unpublished descriptor until adoption finishes.
         let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        let (opened, description) =
-            match super::regular_file::adopt_opened(source, flags, image_stat) {
-                Ok(opened) => opened,
-                Err(error) => {
-                    unsafe {
-                        libc::close(fd);
-                    }
-                    return -(error as i64);
+        let (opened, description) = match super::regular_file::adopt_opened(
+            source,
+            std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes())),
+            flags,
+            image_stat,
+        ) {
+            Ok(opened) => opened,
+            Err(error) => {
+                unsafe {
+                    libc::close(fd);
                 }
-            };
+                return -(error as i64);
+            }
+        };
         // Quiet covers creation, not rename or chmod. If the regular
         // file changed since the walk, check the actual open description.
         if let Some(old) = permission_stat
