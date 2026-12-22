@@ -581,8 +581,8 @@ The boot image extension holds all 31 mainline BCP jars, as the original's,
 and the 29 oat files with code (system_server's class path,
 `org.apache.http.legacy`, six `speed` apps) are compiled for it by the `oat`
 node (docs/art-exception-patches.md, "Other oat files"); the image's
-dexoptanalyzer finds them usable, the originals not. The 139 `verify` odex
-files are still rejected ("Read barrier state mismatch": no CMC without
+dexoptanalyzer finds them usable, the originals not. The `verify` odex files
+left (111; "Apps with a profile" below) are still rejected ("Read barrier state mismatch": no CMC without
 userfaultfd, #442) and their vdex used. On four fresh-data smoke boots at
 load 4-17 rising to 40-60 (two before, two after), `sys.boot_completed`
 came at 50-51 s either way and `boot_progress_enable_screen` at 36.5-40.7 s
@@ -842,3 +842,41 @@ them. The smaller profiles were not measured on Macs of their size.
 `heapsize` cannot follow the memory further: 960 MiB starts, 1 GiB does not.
 Concurrent copying reserves twice the size in one piece, and the boot image
 at `ART_BASE_ADDRESS` splits the 4 GiB window into about 1,790 and 2,036 MiB.
+
+## Apps with a profile
+
+28 of the image's apps ship a baseline profile and no code. The original
+leaves them to background dexopt, which needs a device idle on power and,
+in a guest that has just started, has not run; until then they are
+interpreted and compiled by the JIT at every start. The `oat` node compiles
+them with that profile (docs/art-exception-patches.md, "Other oat files").
+
+Four alternating pairs on fresh clones of each image's template, 32 GiB
+Mac, medians, first start after boot; CPU and instructions are the app
+process's in the 2 s after the start:
+
+| App | Start, ms | CPU, s | Instructions, G | Footprint, MB |
+| --- | --- | --- | --- | --- |
+| Maps | 274 to 227 | 0.65 to 0.44 | 4.3 to 3.1 | 131 to 131 |
+| YouTube | 257 to 200 | 0.86 to 0.69 | 6.1 to 3.9 | 204 to 206 |
+| Contacts | 141 to 104 | 0.88 to 0.56 | 4.0 to 2.2 | 86 to 82 |
+| Calendar | see below | 1.02 to 0.80 | 6.2 to 4.6 | 183 to 182 |
+| Photos | 117 to 113 | 0.66 to 0.54 | 5.5 to 4.4 | 110 to 123 |
+| Play Store | 136 to 141 | 0.52 to 0.43 | 3.5 to 3.0 | 123 to 123 |
+| Clock | 93 to 94 | 0.19 to 0.18 | 1.3 to 1.2 | 66 to 64 |
+
+A second start gains the same CPU (3.9 to 3.0 s over the seven apps, Gmail
+in YouTube's place) but no clear start time. Boot time and the guest's
+footprint do not change. Calendar without an account opens the sign-in page
+over itself; the page is drawn 284 to 233 ms after the start (five boots
+each), while the covered window, which `am start -W` reports, is sometimes
+drawn 0.1 s later than before.
+
+The compiled code adds 0.6 GB to the derived image. Compiled in the guest
+instead, the same apps' code is translated in each process:
+`speed` for all methods took 26 to 530 MB more footprint per app and started
+slower, and Calendar's `speed-profile` code started in 0.4 s.
+
+Messages' code is rejected (#3400): its original odex, whose class loader
+context the node keeps, does not name `SatelliteClient.jar`, which the
+package manager adds.

@@ -470,7 +470,18 @@ are compiled again by the `oat` node, as each original's header records
 path, `<jar>.prof`, app image), against the regenerated boot image. services.jar
 uses `speed` even though its original records `speed-profile`.
 For this `system-server` output, profman turns the original profile into text
-and back against the edited jar. The node writes `target/aim/oat/overlay.toml`,
+and back against the edited jar.
+
+The 28 `verify` apps whose APK has `assets/dexopt/baseline.prof` are compiled
+with that profile (`speed-profile`, with an app image). On a device
+androidx's ProfileInstaller transcodes the asset when the app first runs and
+background dexopt compiles it once the device has idled on power for a while;
+the node transcodes it itself (`oat_profile.rs`, version `010` to `015`).
+Code in the image also has its translation in the shared cache, which code
+background dexopt leaves under `/data` has not. An update of the app from the
+store is installed under `/data` and compiled there as the original does.
+
+The node writes `target/aim/oat/overlay.toml`,
 which `image/overlay.toml` includes; the image's dexoptanalyzer then answers
 "no dexopt needed" for them (the originals: "dex2oat for filter"). The
 device's own APKs (the `device-services` node's apps) are compiled too,

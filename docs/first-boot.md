@@ -43,11 +43,11 @@ against 0.63 s, `pms_ready` to `ams_ready` 2.57 / 2.57 s against 0.45 s.
 PMS and dexopt make 5.3 s of the 5.5 s difference, the data image's
 creation 0.5 s.
 
-**Dexopt.** After the first boot (`dumpsys package dexopt`), 105 system
+**Dexopt.** After the first boot (`dumpsys package dexopt`), 73 system
 apps run their image odex's vdex (`[status=verify] [reason=vdex]`: ART
 rejects the odex itself, #442, but the vdex serves and nothing is
-compiled), 6 run the `oat` node's compiled code (`speed`,
-`reason=prebuilt`), and GMS's secondary dex files, which GMS itself
+compiled), 33 run the `oat` node's compiled code (6 `speed`, 27
+`speed-profile`, `reason=prebuilt`), and GMS's secondary dex files, which GMS itself
 writes into its data after boot, run from their APKs. First-boot dexopt
 compiled 24
 packages, all without an odex in the image: 21 APKs inside APEXes, the
