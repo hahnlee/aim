@@ -10,7 +10,9 @@ description = "Case-sensitive APFS disk images for the guest: the compressed sys
 aim-android-xml = { path = "../aim-android-xml" }
 aim-hostcall.workspace = true
 libc.workspace = true
-sha2.workspace = true
+# sha2 0.10 gates its ARM64 hardware backend behind asm. The runtime, init and
+# logd link this crate; the Android daemons have no C toolchain for asm.
+sha2 = { workspace = true, features = ["asm"] }
 hmac = "0.12"
 
 [dev-dependencies]

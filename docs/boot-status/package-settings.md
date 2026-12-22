@@ -513,5 +513,5 @@ reader compares actual restored flags and serialized public-key class/byte hashe
 for all 243 packages and 16 shared UIDs.
 Signature digests use the sha2 crate's ARM64 hardware backend (#2422): on a
 warm second boot the 42 APEX verifications take about 0.21 s instead of 0.34 s.
-The workspace dependency selects that backend for every crate. A log write,
+`aim-storage` selects that backend for the runtime, init and logd. A log write,
 which hashes its record, took 2.02 vs 2.54 µs of CPU in alternating guest runs.
