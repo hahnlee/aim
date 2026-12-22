@@ -815,3 +815,30 @@ presented handler while Core Animation ran an earlier one, so a present
 fence never signaled and RenderEngine waited on it for ever. Fixed
 (docs/composer.md, "Buffers and presents"); 20 force-stops of a visible
 Settings in one boot then passed.
+
+## App heap limits
+
+The original image has the heap limits of a 2 GB phone. aim-guest-init sets
+them for the Mac's memory instead (`crates/aim-guest-init/src/heap.rs`):
+AOSP's 4 GB phone profile below 16 GiB, its 6 GB one below 32 GiB, and
+above that a larger one. The free space a collection leaves
+(`heapminfree`, `heapmaxfree`) decides how often the next one runs; app
+heaps here stayed far below the limits.
+
+On a 32 GiB Mac, alternating boots from stopped DATA clones each opened ten
+apps and scrolled two. Medians of three, from two sessions; each is compared
+with its own 2 GB runs:
+
+| | 2 GB | 4 GB | 2 GB | 6 GB | 32 GiB Mac |
+| --- | --- | --- | --- | --- | --- |
+| Collections in system_server and two GMS processes | 46 | 26 | 49 | 13 | 11 |
+| Their time | 1,131 ms | 704 ms | 1,071 ms | 413 ms | 423 ms |
+| Guest instructions | 347.5 G | 343.1 G | 349.4 G | 338.0 G | 332.1 G |
+| Physical footprint at the end | 5,669 MB | 5,703 MB | 5,657 MB | 5,814 MB | 5,880 MB |
+
+App start times overlapped and Settings scrolled without jank in all of
+them. The smaller profiles were not measured on Macs of their size.
+
+`heapsize` cannot follow the memory further: 960 MiB starts, 1 GiB does not.
+Concurrent copying reserves twice the size in one piece, and the boot image
+at `ART_BASE_ADDRESS` splits the 4 GiB window into about 1,790 and 2,036 MiB.

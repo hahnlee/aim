@@ -20,6 +20,7 @@ aim-android-init = { path = "../aim-android-init" }
 aim-binder-host = { path = "../aim-binder-host" }
 aim-host-camera = { path = "../aim-host-camera" }
 aim-host-display = { path = "../aim-host-display" }
+aim-host-memory = { path = "../aim-host-memory" }
 aim-host-sensors = { path = "../aim-host-sensors" }
 aim-services = { path = "../aim-services" }
 aim-hostcall.workspace = true

@@ -171,6 +171,7 @@ dependencies = [
  "aim-binder-host",
  "aim-host-camera",
  "aim-host-display",
+ "aim-host-memory",
  "aim-host-sensors",
  "aim-hostcall",
  "aim-paths",

@@ -895,11 +895,15 @@ impl Boot {
         for (name, value) in &mac {
             properties.init_set(name, value);
         }
-        // The Mac's SoC, which the device's vendor build.prop leaves to it,
-        // and the density its main display shows the device at.
+        // The Mac's SoC and the heap limits for its memory, which the
+        // device's vendor build.prop leaves to it, and the density its main
+        // display shows the device at.
         if options.mode == RunMode::Run {
             for (name, value) in crate::soc::properties() {
                 properties.init_set(name, &value);
+            }
+            for (name, value) in crate::heap::of(aim_host_memory::total()) {
+                properties.init_set(name, value);
             }
             if let Some(density) = density {
                 properties.init_set(aim_host_display::density::PROP, &density.to_string());
