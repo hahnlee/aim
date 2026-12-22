@@ -422,6 +422,20 @@ fell from 112 to 103 ms (30 pairs faster) and median boot from 1381 to
 Zygote to boot completion fell from 1156 to 1140 ms (20 faster). The
 fresh total also moved with odsign key setup and shows no reliable size.
 
+### Sharing of mapped BPF objects
+
+A mapping of a BPF object, like any second view of existing memory, keeps
+which parts of its source fork children share. The layer read that from
+`proc_regioninfo`, which also counts the pages of the source's whole
+entry. A BPF object lives in one of the kernel tables above, so the two
+mappings of a ring buffer SystemServer opens took 4–5 and 7 ms. It now
+asks `mach_vm_region` for the inheritance alone. In 48 alternating pairs
+(2026-12-22) SystemServer reached PackageManager 14–15 ms sooner in every
+pair. Work in parallel absorbs part of that: Zygote start to boot
+completion fell by a median of 5.7 ms on restarts (20 of 32) and 9.6 ms
+on fresh boots (12 of 16), and the change in total boot time was within
+the variation between runs.
+
 ### Synthetic file reads
 
 An open synthetic /proc or /sys file keeps the mapping of its shared

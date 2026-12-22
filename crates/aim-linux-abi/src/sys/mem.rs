@@ -1123,10 +1123,8 @@ pub(super) fn remap_known_shared(dst: u64, src: u64, len: u64) -> Result<(), i64
 pub(super) fn remap_shared(dst: u64, src: u64, len: u64) -> Result<(), i64> {
     remap_alias(dst, src, len, VM_INHERIT_COPY)?;
     // mach_vm_remap sets the inheritance given; keep the source's sharing.
-    for r in vmmap::infos(src, src + len) {
-        if r.shared {
-            inherit_shared(dst + (r.start - src), r.end - r.start);
-        }
+    for (start, end) in patch::vm::inherited_shared(src, src + len) {
+        inherit_shared(dst + (start - src), end - start);
     }
     Ok(())
 }
@@ -2617,6 +2615,20 @@ mod tests {
         copies::forget(base, base + 5 * PAGE);
         // SAFETY: release the test mapping, including the replaced pages.
         assert_eq!(unsafe { libc::munmap(base as *mut _, 5 * page) }, 0);
+    }
+
+    #[test]
+    fn remap_shared_keeps_the_inheritance_of_each_part() {
+        let source = allocate(3 * PAGE).unwrap();
+        inherit_shared(source + PAGE, PAGE);
+        let alias = allocate(2 * PAGE).unwrap();
+        remap_shared(alias, source + PAGE, 2 * PAGE).unwrap();
+        let shared: Vec<_> = patch::vm::inherited_shared(alias, alias + 2 * PAGE).collect();
+        assert_eq!(shared, [(alias, alias + PAGE)]);
+        let clipped: Vec<_> = patch::vm::inherited_shared(source, source + 3 * PAGE).collect();
+        assert_eq!(clipped, [(source + PAGE, source + 2 * PAGE)]);
+        window::unmap(source, 3 * PAGE);
+        window::unmap(alias, 2 * PAGE);
     }
 
     #[test]

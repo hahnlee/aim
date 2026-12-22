@@ -80,6 +80,7 @@ pub mod vm {
     pub const VM_FLAGS_ANYWHERE: i32 = 1;
     pub const VM_FLAGS_OVERWRITE: i32 = 0x4000;
     pub const VM_INHERIT_COPY: u32 = 1;
+    const VM_INHERIT_SHARE: i32 = 0;
     pub const VM_REGION_BASIC_INFO_64: i32 = 9;
 
     pub fn task() -> libc::mach_port_t {
@@ -91,6 +92,24 @@ pub mod vm {
     /// following) `addr`, with its bounds.
     pub fn region(addr: u64) -> Option<(u64, u64, i32, bool)> {
         basic_region(addr).map(|(lo, hi, info)| (lo, hi, info[0], info[3] != 0))
+    }
+
+    /// The parts of `[lo, hi)` that fork children inherit as shared. Unlike
+    /// [`crate::sys::vmmap`]'s walk this does not count the regions' pages,
+    /// which takes milliseconds in a runtime table's reservation.
+    pub fn inherited_shared(lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> {
+        let mut at = lo;
+        std::iter::from_fn(move || {
+            while at < hi {
+                let (start, end, info) = basic_region(at).filter(|r| r.0 < hi)?;
+                let part = (start.max(at), end.min(hi));
+                at = part.1;
+                if info[2] == VM_INHERIT_SHARE {
+                    return Some(part);
+                }
+            }
+            None
+        })
     }
 
     /// Only prove write eligibility when one region covers the whole request.
