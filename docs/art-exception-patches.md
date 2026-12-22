@@ -350,6 +350,10 @@ cargo aim build art
   `java.lang.String` links with a wrong vtable and `InitWithoutImage`
   aborts with "Class mismatch"), `-fno-strict-aliasing`, `-funwind-tables`,
   `-fno-short-enums` and `-fno-omit-frame-pointer`.
+- **ThinLTO** follows Soong's `cc/lto.go`: every device library and the
+  static libraries linked into it, except where `Android.bp` says
+  `lto: { never: true }` (`libperfetto_hprof`), importing functions of up to
+  40 instructions in the modules marked `afdo` and 5 in the others.
 - **BoringSSL:** `dex2oat64` links `libcrypto_static` built from the fetched
   `external/boringssl/src` (`gen/sources.json`: the bcm and crypto sources and
   their Linux assembly, the flags of `external/boringssl/Android.bp`), as
@@ -366,7 +370,18 @@ cargo aim build art
   the JIT, and `dex2oat64` regenerates the boot image. A full build takes
   about 3.5 minutes on this machine (NDK clang runs under Rosetta).
 - **Deviations:** `-Werror` is off (NDK clang 19 vs the platform's
-  newer clang).
+  newer clang). The `afdo` modules (libart, libartbase) are built without
+  their profiles, which the pinned sources do not hold, and without the
+  register allocation model Soong passes to the LTO link.
+
+ThinLTO took the stripped libart from 18.1 to 17.3 MB and left the boot
+image and oat files byte for byte the same. In a Java benchmark (2026-12-22,
+12 to 16 runs a side in alternating boots) an explicit collection of a
+small heap took 0.76 instead of 0.83 ms and interpreted code ran 4 to 7 %
+faster. A collection with 2 million live objects (41 ms), compiled code
+and allocation from it changed by 2 % or less. Boot did not change: over 64
+restart pairs Zygote start to boot completion differed by a median of
++1.0 ms (31 faster), with the same CPU time and memory.
 
 The rebuilt set must replace, as a unit, every ART APEX library that links
 libart's C++ internals: libart, libartbase, libdexfile, libprofile,
