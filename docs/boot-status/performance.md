@@ -537,6 +537,20 @@ per operation, four alternating boots:
 | socket `send` and `recv` | 2.73 µs | 2.38 µs |
 | socket `sendmsg` and `recvmsg` | 2.75 µs | 2.40 µs |
 
+## Removing names
+
+`unlinkat` walks its path once. The search check of each directory uses the
+walk's own stat of it, and the parent and the target are read by the host
+paths the walk ended at; only a mount root or a locked directory's no-key
+name takes a second walk for the parent. Each directory used to be checked
+by a walk from the root, so the cost grew with the square of the depth.
+Guest CPU eight directories deep on /data, four alternating boots:
+
+| Operation | Before | After |
+|---|---:|---:|
+| create, close and unlink | 160.1 µs | 109.4 µs |
+| mkdir and rmdir | 134.0 µs | 85.3 µs |
+
 ## Read destinations
 
 A read that consumes what it copies (an eventfd, pipe or socket, or a file

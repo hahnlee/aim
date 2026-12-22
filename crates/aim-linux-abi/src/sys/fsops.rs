@@ -48,28 +48,36 @@ fn resolve_w_bytes(dirfd: u64, p: &[u8], follow: bool) -> Result<Resolved, i64> 
     Ok(r)
 }
 
-/// The creation walk already followed parent symlinks. Reuse that path
-/// only when the guest parent maps to the actual host parent. Mount roots
-/// and translated fscrypt names can require a separate walk.
-fn mkdir_parent(r: &Resolved) -> Option<(std::ffi::CString, libc::stat)> {
-    if !attrs::recording() {
-        return None;
-    }
+/// The directory `r` is in. The walk already followed its symlinks: reuse
+/// that path only when the guest parent maps to the actual host parent.
+/// Mount roots and translated fscrypt names can require a separate walk.
+fn walked_parent(r: &Resolved) -> Option<Resolved> {
     let (name, _) = r.guest.rsplit_once('/')?;
     let name = if name.is_empty() { "/" } else { name };
-    let (mapped, _) = vfs::lookup(name);
+    let (mapped, area) = vfs::lookup(name);
     let child = std::path::Path::new(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
     if child.parent()? != mapped {
         return None;
     }
-    let path = std::ffi::CString::new(mapped.into_os_string().into_vec()).ok()?;
-    let host = Host::Path(&path);
+    Some(Resolved {
+        host: std::ffi::CString::new(mapped.into_os_string().into_vec()).ok()?,
+        guest: name.to_owned(),
+        area,
+        unlocked: false,
+    })
+}
+fn mkdir_parent(r: &Resolved) -> Option<(std::ffi::CString, libc::stat)> {
+    if !attrs::recording() {
+        return None;
+    }
+    let parent = walked_parent(r)?;
+    let host = Host::Path(&parent.host);
     let mut stat = attrs::host_stat(host).ok()?;
     if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
         return None;
     }
-    attrs::apply(host, || name.to_owned(), &mut stat);
-    Some((path, stat))
+    attrs::apply(host, || parent.guest.clone(), &mut stat);
+    Some((parent.host, stat))
 }
 
 pub fn mkdirat(a: [u64; 6]) -> i64 {
@@ -248,28 +256,21 @@ fn sticky_permits(parent: &libc::stat, target: &libc::stat, id: &super::cred::Id
         || id.uid[3] == target.st_uid
         || id.cap_eff & (1 << 3) != 0
 }
-fn unlink_permissions(r: &Resolved, id: &super::cred::Identity) -> Result<(), i64> {
+fn unlink_permissions(
+    parent: &Resolved,
+    target: &Result<libc::stat, i64>,
+    id: &super::cred::Identity,
+) -> Result<(), i64> {
     if !attrs::recording() {
         return Ok(());
     }
-    let parent = std::path::Path::new(&r.guest)
-        .parent()
-        .ok_or(-crate::errno::EBUSY as i64)?;
-    let directory = super::fs::stat_at(
-        crate::vfs::LINUX_AT_FDCWD,
-        parent.as_os_str().as_encoded_bytes(),
-        0,
-    )?;
-    let target = super::fs::stat_at(
-        crate::vfs::LINUX_AT_FDCWD,
-        r.guest.as_bytes(),
-        AT_SYMLINK_NOFOLLOW,
-    )?;
+    let directory = super::fs::stat_resolved(parent, true)?;
+    let target = target.as_ref().map_err(|error| *error)?;
     if !directory_permits(&directory, 3, id) {
         return Err(-crate::errno::EACCES as i64);
     }
     if directory.st_mode as u32 & libc::S_ISVTX as u32 != 0 {
-        if !sticky_permits(&directory, &target, id) {
+        if !sticky_permits(&directory, target, id) {
             return Err(-EPERM);
         }
     }
@@ -293,32 +294,17 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         return -(crate::errno::EBADF as i64);
     }
 
-    if let Ok(resolved) = vfs::resolve(a[0] as i32, path, false) {
-        if let Some(route) = vfs::fuse_route(&resolved.guest) {
-            return super::fuse_client::unlink(&route, a[2] & AT_REMOVEDIR != 0)
-                .map(|_| 0)
-                .unwrap_or_else(|error| -(error as i64));
-        }
-    }
-    let resolved = vfs::resolve_checked(a[0] as i32, path, false, |directory, _| {
-        if !attrs::recording() {
-            return Ok(());
-        }
-        let directory = vfs::visible(directory.to_string())?;
-        let st = super::fs::stat_at(crate::vfs::LINUX_AT_FDCWD, directory.as_bytes(), 0)
-            .map_err(|error| -error as i32)?;
-        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
-            return Err(crate::errno::ENOTDIR);
-        }
-        if directory_permits(&st, 1, id) {
-            Ok(())
-        } else {
-            Err(crate::errno::EACCES)
-        }
+    let resolved = vfs::resolve_checked(a[0] as i32, path, false, |directory, known| {
+        attrs::search(directory, id, attrs::FS, known)
     })
     .map_err(|error| -i64::from(error));
     match resolved {
         Ok(r) => {
+            if let Some(route) = vfs::fuse_route(&r.guest) {
+                return super::fuse_client::unlink(&route, a[2] & AT_REMOVEDIR != 0)
+                    .map(|_| 0)
+                    .unwrap_or_else(|error| -(error as i64));
+            }
             let last = path
                 .split(|&byte| byte == b'/')
                 .rfind(|component| !component.is_empty());
@@ -349,37 +335,35 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
             if let Some(result) = devpts_remove(&r, a[2] & AT_REMOVEDIR != 0) {
                 return result;
             }
-            let parent = std::path::Path::new(&r.guest).parent().unwrap();
-            let parent = match vfs::resolve(
-                crate::vfs::LINUX_AT_FDCWD,
-                parent.as_os_str().as_encoded_bytes(),
-                true,
-            ) {
-                Ok(parent) => parent,
-                Err(error) => return -i64::from(error),
+            let parent = match walked_parent(&r) {
+                Some(parent) => parent,
+                None => {
+                    let parent = std::path::Path::new(&r.guest).parent().unwrap();
+                    match vfs::resolve(
+                        crate::vfs::LINUX_AT_FDCWD,
+                        parent.as_os_str().as_encoded_bytes(),
+                        true,
+                    ) {
+                        Ok(parent) => parent,
+                        Err(error) => return -i64::from(error),
+                    }
+                }
             };
             if let Err(error) = check_writable(&parent) {
                 return error;
             }
+            let target = super::fs::stat_resolved(&r, false);
             if a[2] & AT_REMOVEDIR == 0 && path.last() == Some(&b'/') {
-                return match super::fs::stat_at(
-                    crate::vfs::LINUX_AT_FDCWD,
-                    r.guest.as_bytes(),
-                    AT_SYMLINK_NOFOLLOW,
-                ) {
+                return match target {
                     Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => -EISDIR,
                     Ok(_) => -crate::errno::ENOTDIR as i64,
                     Err(error) => error,
                 };
             }
-            if let Err(error) = unlink_permissions(&r, id) {
+            if let Err(error) = unlink_permissions(&parent, &target, id) {
                 return error;
             }
-            let target = match super::fs::stat_at(
-                crate::vfs::LINUX_AT_FDCWD,
-                r.guest.as_bytes(),
-                AT_SYMLINK_NOFOLLOW,
-            ) {
+            let target = match target {
                 Ok(target) => target,
                 Err(error) => return error,
             };
