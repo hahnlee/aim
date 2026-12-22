@@ -417,9 +417,59 @@ struct Known {
     original: Option<Attr>,
 }
 
+impl Known {
+    fn holds(&self, st: &libc::stat) -> bool {
+        self.ctime == (st.st_ctime, st.st_ctime_nsec)
+            || self.generation.is_some() && self.generation == directory_generation(st)
+    }
+
+    /// For [`InodeState::remember`]: per attribute its ids in a word and 16
+    /// bits of mode and presence.
+    fn pack(&self) -> [u64; 5] {
+        let ids = |a: Option<Attr>| {
+            let a = a.unwrap_or_default();
+            u64::from(a.uid.unwrap_or(0)) | u64::from(a.gid.unwrap_or(0)) << 32
+        };
+        let bits = |a: Option<Attr>| {
+            a.map_or(0, |a| {
+                u64::from(a.mode.unwrap_or(0) & 0o7777)
+                    | (a.uid.is_some() as u64) << 12
+                    | (a.gid.is_some() as u64) << 13
+                    | (a.mode.is_some() as u64) << 14
+                    | 1 << 15
+            })
+        };
+        [
+            self.ctime.0 as u64,
+            self.ctime.1 as u64 | u64::from(self.generation.unwrap_or(0)) << 32,
+            ids(self.guest),
+            ids(self.original),
+            bits(self.guest) | bits(self.original) << 16 | (self.generation.is_some() as u64) << 32,
+        ]
+    }
+
+    fn unpack([seconds, rest, guest, original, bits]: [u64; 5]) -> Known {
+        let attr = |ids: u64, bits: u64| {
+            (bits & 1 << 15 != 0).then(|| Attr {
+                uid: (bits & 1 << 12 != 0).then_some(ids as u32),
+                gid: (bits & 1 << 13 != 0).then_some((ids >> 32) as u32),
+                mode: (bits & 1 << 14 != 0).then_some(bits as u32 & 0o7777),
+            })
+        };
+        Known {
+            ctime: (seconds as i64, i64::from(rest as u32)),
+            generation: (bits & 1 << 32 != 0).then_some((rest >> 32) as u32),
+            guest: attr(guest, bits),
+            original: attr(original, bits >> 16),
+        }
+    }
+}
+
 /// Reading an attribute costs about 15 µs on the development Mac, 10 to 30
 /// times a stat, so each process keeps what it read, by (dev, ino), and a
-/// fork child starts with its parent's (an app with what zygote read).
+/// fork child starts with its parent's (an app with what zygote read). The
+/// runtime's processes share it through [`InodeState::remember`], so an exec
+/// need not read again what another process did.
 static INODES: Mutex<Option<HashMap<(i32, u64), Known>>> = Mutex::new(None);
 const INODES_MAX: usize = 1 << 16;
 
@@ -471,17 +521,30 @@ pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
 }
 
 fn cached_inode(st: &libc::stat) -> Option<(Option<Attr>, Option<Attr>)> {
-    let inodes = INODES.lock().unwrap();
-    let k = inodes.as_ref()?.get(&(st.st_dev, st.st_ino))?;
-    (k.ctime == (st.st_ctime, st.st_ctime_nsec)
-        || k.generation.is_some() && k.generation == directory_generation(st))
-    .then_some((k.guest, k.original))
+    if let Some(k) = INODES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|inodes| inodes.get(&(st.st_dev, st.st_ino)))
+        && k.holds(st)
+    {
+        return Some((k.guest, k.original));
+    }
+    let k = Known::unpack(inode_state().ok()?.remembered(st.st_dev, st.st_ino)?);
+    if !k.holds(st) {
+        return None;
+    }
+    let attrs = (k.guest, k.original);
+    keep(st, k);
+    Some(attrs)
 }
 
-/// The generation of `st`, if it is a directory of the data filesystem.
+/// The generation of `st`, if it is a directory of the data filesystem or of
+/// the one the guest's `/dev` is on.
 pub(super) fn directory_generation(st: &libc::stat) -> Option<u32> {
     if st.st_mode & libc::S_IFMT != libc::S_IFDIR
         || super::fscrypt::data_device() != Ok(Some(st.st_dev))
+            && vfs::dev_root().is_none_or(|(_, device)| device != st.st_dev)
     {
         return None;
     }
@@ -496,8 +559,8 @@ pub(super) fn directory_changed(inode: u64) {
     }
 }
 
-/// Directories of the data filesystem by host path, as a walk last passed
-/// them: Linux's dentries. One is good while the walk came through the same
+/// Directories of the data filesystem and `/dev` by host path, as a walk last
+/// passed them: Linux's dentries. One is good while the walk came through the same
 /// parent and the directory's generation stands; the owner and mode its
 /// stat leads to ([`cached_inode`]) then stand too. A directory the host
 /// removes behind the guest's back is the operation's own to miss.
@@ -509,19 +572,18 @@ struct Dentry {
 static DENTRIES: parking_lot::RwLock<Option<HashMap<std::ffi::OsString, Dentry>>> =
     parking_lot::RwLock::new(None);
 
-/// The directory at `host`, in directory `parent`, on data device `device`;
+/// The directory at `host`, in directory `parent`, on host device `device`;
 /// else what `lookup` finds there, kept if it is one. The stat's times,
 /// links and size may be old.
 pub(crate) fn walked_directory<T>(
     host: &std::path::Path,
-    parent: &libc::stat,
+    parent: (i32, u64),
     device: i32,
     lookup: impl FnOnce() -> (Option<T>, Option<libc::stat>),
 ) -> (Option<T>, Option<libc::stat>) {
     let Ok(state) = inode_state() else {
         return lookup();
     };
-    let parent = (parent.st_dev, parent.st_ino);
     if let Some(known) = DENTRIES
         .read()
         .as_ref()
@@ -607,20 +669,25 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
 
 /// Keeps the attributes of the inode `st` describes ([`INODES`]).
 fn remember(st: &libc::stat, generation: Option<u32>, guest: Option<Attr>, original: Option<Attr>) {
+    let known = Known {
+        ctime: (st.st_ctime, st.st_ctime_nsec),
+        generation,
+        guest,
+        original,
+    };
+    if let Ok(state) = inode_state() {
+        state.remember(st.st_dev, st.st_ino, known.pack());
+    }
+    keep(st, known);
+}
+
+fn keep(st: &libc::stat, known: Known) {
     let mut inodes = INODES.lock().unwrap();
     let map = inodes.get_or_insert_with(HashMap::new);
     if map.len() >= INODES_MAX {
         map.clear();
     }
-    map.insert(
-        (st.st_dev, st.st_ino),
-        Known {
-            ctime: (st.st_ctime, st.st_ctime_nsec),
-            generation,
-            guest,
-            original,
-        },
-    );
+    map.insert((st.st_dev, st.st_ino), known);
 }
 
 /// The recorded owner and mode of `host`, whose stat is `st` (None where
@@ -1654,6 +1721,73 @@ mod tests {
             })
         );
         std::fs::remove_dir_all(root.join("data/created-once")).unwrap();
+    }
+
+    #[test]
+    fn processes_share_what_they_read() {
+        use std::os::fd::AsRawFd;
+        let (_guard, root) = crate::vfs::test_view();
+        let path = root.join(format!("data/shared-attrs-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let host = Host::Fd(file.as_raw_fd());
+        // An exec'd process has read nothing itself.
+        let known = || {
+            *INODES.lock().unwrap() = None;
+            cached_inode(&host_stat(host).unwrap())
+        };
+        assert_eq!(known(), None);
+        lookup(host, String::new);
+        assert_eq!(known(), Some((None, None)));
+        let stored = Attr {
+            uid: Some(u32::MAX - 1),
+            gid: None,
+            mode: Some(0o7777),
+        };
+        record_checked(host, String::new, stored).unwrap();
+        assert_eq!(known(), Some((Some(stored), None)));
+        aim_storage::guest_inode::change(
+            &path,
+            aim_storage::guest_inode::GuestInode {
+                gid: Some(9),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(known(), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_reading_survives_its_shared_form() {
+        let attrs = [
+            None,
+            Some(Attr::default()),
+            Some(Attr {
+                uid: Some(0),
+                gid: Some(u32::MAX),
+                mode: Some(0),
+            }),
+        ];
+        for guest in attrs {
+            for original in attrs {
+                for generation in [None, Some(0), Some(u32::MAX)] {
+                    let k = Known::unpack(
+                        Known {
+                            ctime: (-1, 999_999_999),
+                            generation,
+                            guest,
+                            original,
+                        }
+                        .pack(),
+                    );
+                    assert_eq!(k.ctime, (-1, 999_999_999));
+                    assert_eq!(
+                        (k.generation, k.guest, k.original),
+                        (generation, guest, original)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

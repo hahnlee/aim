@@ -13,7 +13,8 @@ use std::{
         Arc, Mutex, Once,
         atomic::{
             AtomicU32, AtomicU64,
-            Ordering::{Acquire, Release},
+            Ordering::{Acquire, Relaxed, Release},
+            fence,
         },
     },
 };
@@ -41,6 +42,7 @@ struct Table {
     lease_locks: [super::inode_lock::Bucket; 256],
     creations: [Creations; CREATION_SLOTS],
     directories: Directories,
+    remembered: [Remembered; REMEMBERED_SLOTS],
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
@@ -680,6 +682,19 @@ struct Directories {
     generations: [AtomicU32; DIRECTORY_SLOTS],
 }
 
+const REMEMBERED_SLOTS: usize = 16384;
+
+/// What a process last read of an inode, for the others to use. `sequence`
+/// is odd while a writer fills the slot. One that dies there loses the slot
+/// for the runtime's lifetime, which costs lookups.
+#[repr(C)]
+struct Remembered {
+    sequence: AtomicU64,
+    inode: AtomicU64,
+    device: AtomicU64,
+    value: [AtomicU64; 5],
+}
+
 /// [`InodeState::directory_changed`] for a host process, which holds no
 /// table of its own accord.
 pub fn directory_changed(inode: u64) {
@@ -843,11 +858,91 @@ impl InodeState {
         self.generation(inode).fetch_add(1, Release);
     }
 
+    fn remembered_slot(&self, device: i32, inode: u64) -> &Remembered {
+        let hash = (inode ^ (device as u32 as u64) << 32).wrapping_mul(0x9e3779b97f4a7c15);
+        // SAFETY: as for epoch, every field is atomic.
+        unsafe { &(*(self.0.0 as *const Table)).remembered[(hash >> 50) as usize] }
+    }
+
+    /// What a process of this runtime last [`remember`](Self::remember)ed of
+    /// the inode, if another inode has not taken its slot. The value says
+    /// itself whether it still holds.
+    pub fn remembered(&self, device: i32, inode: u64) -> Option<[u64; 5]> {
+        let slot = self.remembered_slot(device, inode);
+        let sequence = slot.sequence.load(Acquire);
+        if sequence & 1 != 0
+            || slot.inode.load(Relaxed) != inode
+            || slot.device.load(Relaxed) != device as u32 as u64
+        {
+            return None;
+        }
+        let value = std::array::from_fn(|i| slot.value[i].load(Relaxed));
+        fence(Acquire);
+        (slot.sequence.load(Relaxed) == sequence).then_some(value)
+    }
+
+    /// Keeps `value` for the inode, unless another process fills the slot.
+    pub fn remember(&self, device: i32, inode: u64, value: [u64; 5]) {
+        let slot = self.remembered_slot(device, inode);
+        let sequence = slot.sequence.load(Relaxed);
+        if sequence & 1 != 0
+            || slot
+                .sequence
+                .compare_exchange(sequence, sequence + 1, Acquire, Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        fence(Release);
+        slot.inode.store(inode, Relaxed);
+        slot.device.store(device as u32 as u64, Relaxed);
+        for (to, from) in slot.value.iter().zip(value) {
+            to.store(from, Relaxed);
+        }
+        slot.sequence.store(sequence + 2, Release);
+    }
+
     pub fn creations(&self, device: i32, inode: u64) -> &Creations {
         // Collisions only cause an opener to take the directory lock.
         let slot =
             (inode ^ (device as u32 as u64).wrapping_mul(0x9e3779b9)) as usize % CREATION_SLOTS;
         // SAFETY: as for epoch, both counters are atomic.
         unsafe { &(*(self.0.0 as *const Table)).creations[slot] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remembered_value_is_whole_and_its_inodes() {
+        let root = std::env::temp_dir().join(format!("aim-remembered-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let state = InodeState::open(&root).unwrap();
+        assert_eq!(state.remembered(1, 7), None);
+        std::thread::scope(|scope| {
+            for writer in 0..4u64 {
+                let state = &state;
+                scope.spawn(move || {
+                    for i in 0..50_000 {
+                        state.remember(1, 7, [writer << 32 | i; 5]);
+                        let value = state.remembered(1, 7).unwrap_or_default();
+                        assert_eq!(value, [value[0]; 5]);
+                    }
+                });
+            }
+        });
+        state.remember(1, 7, [5; 5]);
+        assert_eq!(state.remembered(1, 7), Some([5; 5]));
+        assert_eq!(state.remembered(2, 7), None);
+        // A writer that died in the slot.
+        let slot = state.remembered_slot(1, 7);
+        slot.sequence.fetch_add(1, Release);
+        assert_eq!(state.remembered(1, 7), None);
+        state.remember(1, 7, [6; 5]);
+        assert_eq!(state.remembered(1, 7), None);
+        crate::kernfs::retire(&root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
