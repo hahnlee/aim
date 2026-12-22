@@ -2,6 +2,7 @@
 //! madvise and memfd views.
 
 use crate::cache::FileStat;
+use aim_storage::kernfs::KernelMappings;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -234,6 +235,25 @@ pub fn infos(lo: u64, hi: u64) -> impl Iterator<Item = Info> {
             }
         }
         None
+    })
+}
+
+/// `regions` without the runtime's `kernel` tables. Darwin takes
+/// milliseconds to count the pages of one, whose reservation spans GiBs,
+/// so the walk steps over them instead of asking.
+pub fn guest_regions(lo: u64, hi: u64, kernel: &KernelMappings) -> impl Iterator<Item = Region> {
+    let mut cur = lo;
+    std::iter::from_fn(move || {
+        while let Some((start, end)) = kernel.above(cur) {
+            // The page counts come with the next mapping above `cur` too.
+            if cur < start && crate::patch::vm::region(cur).is_some_and(|r| r.0 < start) {
+                break;
+            }
+            cur = end;
+        }
+        let r = regions(cur, hi).next()?;
+        cur = r.end;
+        Some(r)
     })
 }
 

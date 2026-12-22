@@ -22,6 +22,7 @@ use super::vmmap;
 use crate::cache::FileStat;
 use crate::errno::{self, EACCES, ENOENT, Errno};
 use crate::vfs::{self, Area};
+use aim_storage::kernfs::KernelMappings;
 
 /// What a synthesized path is.
 pub enum Node {
@@ -674,7 +675,9 @@ fn vmas_with_probe(probe: u64) -> Vec<Vma> {
         let upper = std::iter::once_with(|| worker.join().expect("guest VM map"))
             .flatten()
             .flatten();
-        describe_regions(vmmap::regions(0, split).chain(upper))
+        let kernel = aim_storage::kernfs::kernel_mappings();
+        let lower = vmmap::guest_regions(0, split, &kernel);
+        describe_regions(lower.chain(upper), &kernel)
     })
 }
 
@@ -698,15 +701,20 @@ fn whole_regions(mut lo: u64, hi: u64) -> Option<Vec<vmmap::Region>> {
 
 /// This process's mappings in `[lo, hi)`, cut to it.
 pub(super) fn vmas_in(lo: u64, hi: u64) -> Vec<Vma> {
-    describe_regions(vmmap::regions(lo, hi))
+    let kernel = aim_storage::kernfs::kernel_mappings();
+    describe_regions(vmmap::guest_regions(lo, hi, &kernel), &kernel)
 }
 
-fn describe_regions(regions: impl Iterator<Item = vmmap::Region>) -> Vec<Vma> {
+fn describe_regions(
+    regions: impl Iterator<Item = vmmap::Region>,
+    kernel: &KernelMappings,
+) -> Vec<Vma> {
     let paths = vfs::HostPathView::capture();
     let stack = stack().unwrap_or_default();
     let mut out = Vec::new();
-    let internal = aim_storage::kernfs::kernel_mappings();
-    let mut regions = regions.filter(|r| !internal(r.start, r.end)).peekable();
+    let mut regions = regions
+        .filter(|r| !kernel.contain(r.start, r.end))
+        .peekable();
     while let Some(mut r) = regions.next() {
         // The string pages are the top of the stack, mapped from the
         // process record (`procrec`): one `[stack]` with the rest.
@@ -2436,6 +2444,19 @@ mod tests {
         let alias = crate::patch::vm::alias(base, PAGE, None, libc::PROT_READ).unwrap();
         let maps = super::vmas();
         let clipped = super::vmas_in(base, base + PAGE);
+        // The walk steps over the table and keeps both its neighbours.
+        let kernel = aim_storage::kernfs::kernel_mappings();
+        let (lo, hi) = kernel.above(base).unwrap();
+        let (lo, hi) = (lo - 4 * PAGE, hi + 4 * PAGE);
+        let bounds = |r: super::vmmap::Region| (r.start, r.end);
+        let stepped: Vec<_> = super::vmmap::guest_regions(lo, hi, &kernel)
+            .map(bounds)
+            .collect();
+        let filtered: Vec<_> = super::vmmap::regions(lo, hi)
+            .filter(|r| !kernel.contain(r.start, r.end))
+            .map(bounds)
+            .collect();
+        drop(kernel);
         // SAFETY: only the test alias is released here.
         unsafe { libc::munmap(alias as *mut _, PAGE as usize) };
         drop(record);
@@ -2448,6 +2469,7 @@ mod tests {
         assert!(!visible(base));
         assert!(visible(alias));
         assert!(clipped.is_empty());
+        assert_eq!(stepped, filtered);
     }
 
     #[test]

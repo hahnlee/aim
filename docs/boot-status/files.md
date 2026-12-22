@@ -407,6 +407,21 @@ candidate and no controls logged a [GMS SIGSEGV](https://github.com/hahnlee/aim/
 A separate candidate boot rendered all five apps with 82 native forks
 and no fallback.
 
+### Kernel tables in the VM walk
+
+The maps and smaps walk steps over the runtime's kernel tables. It used
+to query them and drop the result. Each table reserves 4.6 GiB, and
+Darwin took 5.2 to 8.0 ms to count the pages of one in SystemServer. A basic region
+query finds the next mapping below a table without counting pages. In
+eight interleaved diagnostic boots SystemServer's smaps open fell from
+22.4–26.2 to 13.8–14.4 ms.
+
+In 32 interleaved restarts SystemServer entry to PackageManager start
+fell from 112 to 103 ms (30 pairs faster) and median boot from 1381 to
+1366 ms (25 faster, median pair difference 9 ms). In 24 fresh pairs
+Zygote to boot completion fell from 1156 to 1140 ms (20 faster). The
+fresh total also moved with odsign key setup and shows no reliable size.
+
 ### Synthetic file reads
 
 An open synthetic /proc or /sys file keeps the mapping of its shared

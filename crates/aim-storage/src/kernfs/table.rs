@@ -167,17 +167,30 @@ struct Mapping {
 static MAPS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 /// Pin the runtime's kernel tables during a guest VM walk. Aliases mapped
 /// elsewhere (including guest stack pages) remain guest-visible.
-pub fn kernel_mappings() -> impl Fn(u64, u64) -> bool {
-    let regions: Vec<_> = MAPS
+pub fn kernel_mappings() -> KernelMappings {
+    let mut regions: Vec<_> = MAPS
         .lock()
         .unwrap()
         .iter()
         .map(|m| m.region.clone())
         .collect();
-    move |start, end| {
-        regions
+    regions.sort_unstable_by_key(|r| r.0);
+    KernelMappings(regions)
+}
+
+/// The pinned tables' mappings, in address order.
+pub struct KernelMappings(Vec<Arc<Region>>);
+impl KernelMappings {
+    /// The first one ending above `address`.
+    pub fn above(&self, address: u64) -> Option<(u64, u64)> {
+        self.0
             .iter()
-            .any(|r| start >= r.0 as u64 && end <= (r.0 + LEN) as u64)
+            .map(|r| (r.0 as u64, (r.0 + LEN) as u64))
+            .find(|&(_, end)| end > address)
+    }
+    pub fn contain(&self, start: u64, end: u64) -> bool {
+        self.above(start)
+            .is_some_and(|(lo, hi)| lo <= start && end <= hi)
     }
 }
 
