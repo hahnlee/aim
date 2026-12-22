@@ -149,14 +149,18 @@ pub(super) fn encrypted(host: Host) -> Result<bool, Errno> {
     Ok(active()? && context(host).is_some())
 }
 
-/// `fscrypt_prepare_new_inode`: `child`, just created in `parent` (on
-/// host device `device`), takes the parent's policy with a nonce of its
-/// own.
-pub(super) fn inherit(parent: Host, device: i32, child: Host, mode: u16) -> Result<(), Errno> {
-    if !active()? || owner()?.is_none_or(|owner| owner.device() != device as u64) {
+/// `fscrypt_prepare_new_inode`: `child`, just created in `parent`, whose
+/// stat is `stat`, takes the parent's policy with a nonce of its own.
+pub(super) fn inherit(
+    parent: &CStr,
+    stat: &libc::stat,
+    child: Host,
+    mode: u16,
+) -> Result<(), Errno> {
+    if !active()? || data_device()? != Some(stat.st_dev) {
         return Ok(());
     }
-    let Some(context) = context(parent) else {
+    let Some(context) = directory_context(parent, Some(stat)) else {
         return Ok(());
     };
     if !encryptable(mode & libc::S_IFMT) {
@@ -289,6 +293,7 @@ fn entries(fd: i32, path: &CStr, all: bool) -> Result<Vec<CString>, Errno> {
 /// before this and stores it after keeps it.)
 fn withdraw(fd: i32, names: &[CString]) -> Result<(), Errno> {
     attrs::remove(Host::Fd(fd), CONTEXT)?;
+    attrs::directory_changed(host_stat(Host::Fd(fd))?.st_ino);
     let mut path = [0u8; libc::PATH_MAX as usize];
     if unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
         return Err(errno::last());
@@ -355,6 +360,7 @@ fn set_policy(owner: &Owner, fd: i32, arg: u64, id: &Identity) -> Result<i64, Er
                 _ => [&wanted[..], &[0; NONCE][..]].concat(),
             };
             store(Host::Fd(fd), &renewed(&context))?;
+            attrs::directory_changed(stat.st_ino);
             // Creates do not take the inode lock; one may have come between
             // the check and the store.
             let names = entries(fd, c".", true)?;
@@ -550,12 +556,19 @@ fn plaintext(
     Ok(valid.then_some(plain))
 }
 
-/// Directories' contexts as path walks read them, by (dev, ino), valid
-/// while the directory's ctime is (setting a policy changes it, in any
-/// process): a walk passes the same directories again and again while a key
-/// is absent, and reading an attribute costs 10 to 30 times a stat.
-static CONTEXTS: std::sync::Mutex<Option<HashMap<(i32, u64), ((i64, i64), Option<Vec<u8>>)>>> =
-    std::sync::Mutex::new(None);
+/// A directory's context as read when it had this ctime and generation.
+struct Known {
+    ctime: (i64, i64),
+    generation: Option<u32>,
+    context: Option<Vec<u8>>,
+}
+
+/// Directories' contexts by (dev, ino), valid while the directory's ctime
+/// or generation is (setting a policy changes both, in any process): walks
+/// pass the same directories again and again while a key is absent, new
+/// inodes take their directory's, and reading an attribute costs 10 to 30
+/// times a stat.
+static CONTEXTS: std::sync::Mutex<Option<HashMap<(i32, u64), Known>>> = std::sync::Mutex::new(None);
 const CONTEXTS_MAX: usize = 1 << 14;
 
 /// The context of the directory `dir`, whose host lstat `stat` is where
@@ -572,10 +585,11 @@ fn directory_context(dir: &CStr, stat: Option<&libc::stat>) -> Option<Vec<u8>> {
     };
     let key = (stat.st_dev, stat.st_ino);
     let ctime = (stat.st_ctime, stat.st_ctime_nsec);
-    if let Some((at, known)) = CONTEXTS.lock().unwrap().as_ref().and_then(|m| m.get(&key))
-        && *at == ctime
+    let generation = attrs::directory_generation(stat);
+    if let Some(known) = CONTEXTS.lock().unwrap().as_ref().and_then(|m| m.get(&key))
+        && (known.ctime == ctime || generation.is_some() && known.generation == generation)
     {
-        return known.clone();
+        return known.context.clone();
     }
     let read = context(Host::Path(dir));
     let mut contexts = CONTEXTS.lock().unwrap();
@@ -583,7 +597,14 @@ fn directory_context(dir: &CStr, stat: Option<&libc::stat>) -> Option<Vec<u8>> {
     if map.len() >= CONTEXTS_MAX {
         map.clear();
     }
-    map.insert(key, (ctime, read.clone()));
+    map.insert(
+        key,
+        Known {
+            ctime,
+            generation,
+            context: read.clone(),
+        },
+    );
     read
 }
 

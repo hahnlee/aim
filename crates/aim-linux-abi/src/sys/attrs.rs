@@ -155,8 +155,15 @@ fn set_guest(host: Host, stat: &libc::stat, a: Attr) -> Result<bool, crate::errn
         Host::Fd(_) => cached_inode(stat).and_then(|(guest, _)| guest),
         _ => None,
     };
-    let a = a.over(known.or_else(|| guest_attr(host)).unwrap_or_default());
-    store_guest(host, stat, a)
+    let known = known.or_else(|| guest_attr(host));
+    let new = a.over(known.unwrap_or_default());
+    // A chmod to the recorded mode: the host's own moved the ctime.
+    if a.uid.is_none() && a.gid.is_none() && known == Some(new) && matches!(host, Host::Fd(_)) {
+        let generation = directory_generation(stat);
+        remember(&host_stat(host)?, generation, known, None);
+        return Ok(true);
+    }
+    store_guest(host, stat, new)
 }
 
 /// Stores `a` as the guest attribute of `host`, inode `stat`. The caller
@@ -472,7 +479,7 @@ fn cached_inode(st: &libc::stat) -> Option<(Option<Attr>, Option<Attr>)> {
 }
 
 /// The generation of `st`, if it is a directory of the data filesystem.
-fn directory_generation(st: &libc::stat) -> Option<u32> {
+pub(super) fn directory_generation(st: &libc::stat) -> Option<u32> {
     if st.st_mode & libc::S_IFMT != libc::S_IFDIR
         || super::fscrypt::data_device() != Ok(Some(st.st_dev))
     {
@@ -481,8 +488,8 @@ fn directory_generation(st: &libc::stat) -> Option<u32> {
     Some(inode_state().ok()?.directory_generation(st.st_ino))
 }
 
-/// The guest renamed or removed directory `inode`, or changed its owner or
-/// mode.
+/// The guest renamed or removed directory `inode`, or changed its owner,
+/// mode or encryption policy.
 pub(super) fn directory_changed(inode: u64) {
     if let Ok(state) = inode_state() {
         state.directory_changed(inode);
@@ -1038,7 +1045,7 @@ pub(super) fn created_with(
     let child = host_stat(host)?;
     let mut mode = mode(child.st_mode);
     let (uid, mut gid) = ids(FS);
-    super::fscrypt::inherit(Host::Path(parent), parent_stat.st_dev, host, child.st_mode)?;
+    super::fscrypt::inherit(parent, parent_stat, host, child.st_mode)?;
     if parent_stat.st_mode & libc::S_ISGID != 0 {
         gid = parent_stat.st_gid;
         if child.st_mode & libc::S_IFMT == libc::S_IFDIR {

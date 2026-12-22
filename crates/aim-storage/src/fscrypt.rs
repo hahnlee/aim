@@ -318,18 +318,28 @@ fn store(path: &Path, context: &[u8]) -> io::Result<()> {
             result
         }
         result => result,
+    }?;
+    changed(path)
+}
+
+/// The policy of `path` changed: a guest may remember a directory's.
+fn changed(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        crate::kernfs::directory_changed(metadata.ino());
     }
+    Ok(())
 }
 
 fn withdraw(path: &Path) -> io::Result<()> {
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    if unsafe { libc::removexattr(path.as_ptr(), CONTEXT.as_ptr(), libc::XATTR_NOFOLLOW) } < 0 {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    if unsafe { libc::removexattr(name.as_ptr(), CONTEXT.as_ptr(), libc::XATTR_NOFOLLOW) } < 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ENOATTR) {
             return Err(error);
         }
     }
-    Ok(())
+    changed(path)
 }
 
 /// `fscrypt_prepare_new_inode` for an inode a host-side owner made (init's

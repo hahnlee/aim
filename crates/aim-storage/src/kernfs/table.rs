@@ -698,7 +698,8 @@ const CREATION_SLOTS: usize = 4096;
 const DIRECTORY_SLOTS: usize = 4096;
 
 /// Changes of a directory a lookup may remember: its guest owner and mode,
-/// a rename and its removal. Entries made in it are none.
+/// its encryption policy, a rename and its removal. Entries made in it are
+/// none.
 #[repr(C)]
 struct Directories {
     changes: AtomicU64,
