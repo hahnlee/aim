@@ -495,6 +495,10 @@ impl Description {
                         libc::pread(fd.as_raw_fd(), buf.iov_base, buf.iov_len, at)
                     }
                     (None, false, [buf]) => libc::read(fd.as_raw_fd(), buf.iov_base, buf.iov_len),
+                    (Some(at), true, [buf]) => {
+                        libc::pwrite(fd.as_raw_fd(), buf.iov_base, buf.iov_len, at)
+                    }
+                    (None, true, [buf]) => libc::write(fd.as_raw_fd(), buf.iov_base, buf.iov_len),
                     (Some(position), true, _) => {
                         libc::pwritev(fd.as_raw_fd(), iov.as_ptr(), iov.len() as i32, position)
                     }

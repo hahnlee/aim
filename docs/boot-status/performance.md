@@ -484,6 +484,16 @@ sequentially and 346 to 307 ns at a fixed offset. In 16 serial boots
 against 8ba6793df, median guest-init time was 1.943 vs 1.907 s fresh
 and 1.645 vs 1.677 s on restart. Overall boot impact is inconclusive.
 
+A write drops S_ISUID and S_ISGID, so each descriptor keeps the mode its
+last write found, until a guest-wide epoch moves. Only recording a mode with
+one of those bits on a regular file moves it; every created file, chown and
+chmod used to, and the next write of each descriptor in the guest then read
+its inode's attributes again. A `pwrite` of 100 bytes after a chmod of
+another file takes 1.4 µs more than the chmod alone, where it took 6.4 µs
+(five boots per side). In ten further boots, five per side, guest CPU
+until 7 s after boot was 41.3 s before and 41.0 s after, with overlapping
+ranges.
+
 ## Mapping reports
 
 In 12 alternating pairs an arm64 process split 2,048 anonymous pages
