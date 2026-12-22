@@ -155,8 +155,24 @@ fn set_guest(host: Host, stat: &libc::stat, a: Attr) -> Result<bool, crate::errn
         Host::Fd(_) => cached_inode(stat).and_then(|(guest, _)| guest),
         _ => None,
     };
-    let b = encode(a.over(known.or_else(|| guest_attr(host)).unwrap_or_default()));
-    set(host, GUEST, &b)
+    let a = a.over(known.or_else(|| guest_attr(host)).unwrap_or_default());
+    store_guest(host, stat, a)
+}
+
+/// Stores `a` as the guest attribute of `host`, inode `stat`. The caller
+/// holds the inode lock, which every guest attribute writer takes, so the
+/// ctime the store leaves is `a`'s and later lookups need not read it.
+fn store_guest(host: Host, stat: &libc::stat, a: Attr) -> Result<bool, crate::errno::Errno> {
+    if !set(host, GUEST, &encode(a))? {
+        return Ok(false);
+    }
+    // A path can name another inode by now.
+    if let Ok(stored) = host_stat(host)
+        && (stored.st_dev, stored.st_ino) == (stat.st_dev, stat.st_ino)
+    {
+        remember(&stored, Some(a), None);
+    }
+    Ok(true)
 }
 
 /// Stores the private attribute `name` of `host`, a writable host inode,
@@ -320,11 +336,18 @@ fn table_lookup_key(key: &str) -> Attr {
 
 // Darwin devfs does not carry writable guest xattrs. Its allocated character
 // inode has a real generation identity; a reused slave number is a new inode.
-fn device_key(st: &libc::stat) -> String {
-    format!(
+fn device_key<'a>(st: &libc::stat, buf: &'a mut [u8; 96]) -> &'a str {
+    use std::io::Write;
+    // Prefix and separators, two 32-bit and three 64-bit decimal fields.
+    let mut out = &mut buf[..];
+    write!(
+        out,
         "/@devfs/{}/{}/{}/{}/{}",
         st.st_dev, st.st_ino, st.st_gen, st.st_birthtime, st.st_birthtime_nsec
     )
+    .unwrap();
+    let remaining = out.len();
+    std::str::from_utf8(&buf[..buf.len() - remaining]).unwrap()
 }
 /// Only actual PTY allocation creates a devfs owner binding. Other character
 /// devices retain their existing inode/xattr/table metadata path.
@@ -337,7 +360,7 @@ pub(super) fn allocated_character(host: Host, attributes: Attr) -> Result<(), cr
         return Err(crate::errno::EINVAL);
     }
     lock_current_inode(host, stat, |_| {
-        table_record_key(&device_key(&stat), attributes)
+        table_record_key(device_key(&stat, &mut [0; 96]), attributes)
     })
 }
 pub(super) fn character_attributes(host: Host) -> Result<Option<Attr>, crate::errno::Errno> {
@@ -345,7 +368,7 @@ pub(super) fn character_attributes(host: Host) -> Result<Option<Attr>, crate::er
     if stat.st_mode & libc::S_IFMT != libc::S_IFCHR {
         return Ok(None);
     }
-    let attributes = table_lookup_key(&device_key(&stat));
+    let attributes = table_lookup_key(device_key(&stat, &mut [0; 96]));
     Ok((attributes != Attr::default()).then_some(attributes))
 }
 
@@ -463,8 +486,6 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     if let Some(attrs) = cached_inode(st) {
         return attrs;
     }
-    let key = (st.st_dev, st.st_ino);
-    let ctime = (st.st_ctime, st.st_ctime_nsec);
     let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
         (
             None,
@@ -482,20 +503,25 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     } else {
         (None, original(host))
     };
+    remember(st, guest, original);
+    (guest, original)
+}
+
+/// Keeps the attributes of the inode `st` describes ([`INODES`]).
+fn remember(st: &libc::stat, guest: Option<Attr>, original: Option<Attr>) {
     let mut inodes = INODES.lock().unwrap();
     let map = inodes.get_or_insert_with(HashMap::new);
     if map.len() >= INODES_MAX {
         map.clear();
     }
     map.insert(
-        key,
+        (st.st_dev, st.st_ino),
         Known {
-            ctime,
+            ctime: (st.st_ctime, st.st_ctime_nsec),
             guest,
             original,
         },
     );
-    (guest, original)
 }
 
 /// The recorded owner and mode of `host`, whose stat is `st` (None where
@@ -505,7 +531,7 @@ fn lookup_stat(host: Host, guest: impl FnOnce() -> String, st: &libc::stat) -> A
         return Attr::default();
     }
     if st.st_mode & libc::S_IFMT == libc::S_IFCHR {
-        let device = table_lookup_key(&device_key(st));
+        let device = table_lookup_key(device_key(st, &mut [0; 96]));
         if device != Attr::default() {
             return device;
         }
@@ -513,10 +539,10 @@ fn lookup_stat(host: Host, guest: impl FnOnce() -> String, st: &libc::stat) -> A
     effective_attr(st, inode_attrs(host, st), guest)
 }
 
-fn effective_attr(
+fn effective_attr<S: AsRef<str>>(
     st: &libc::stat,
     (inode, original): (Option<Attr>, Option<Attr>),
-    guest: impl FnOnce() -> String,
+    guest: impl FnOnce() -> S,
 ) -> Attr {
     if let Some(a) = inode {
         return a;
@@ -526,7 +552,7 @@ fn effective_attr(
     if vfs::on_read_only_root(st.st_dev) {
         return original.unwrap_or_default();
     }
-    let a = table_lookup(&guest());
+    let a = table_lookup(guest().as_ref());
     if a.complete() {
         return a;
     }
@@ -758,15 +784,17 @@ fn record_inode(
     let epoch = mode_epoch()?;
     let result = lock_current_inode(host, stat, |current| {
         if stat.st_mode & libc::S_IFMT == libc::S_IFCHR {
-            let previous = table_lookup_key(&device_key(&stat));
+            let mut buf = [0; 96];
+            let key = device_key(&stat, &mut buf);
+            let previous = table_lookup_key(key);
             if previous != Attr::default() {
-                return table_record_key(&device_key(&stat), a.over(previous));
+                return table_record_key(key, a.over(previous));
             }
         }
         let stored = if merge {
             set_guest(host, &current, a)?
         } else {
-            set(host, GUEST, &encode(a))?
+            store_guest(host, &current, a)?
         };
         if stored {
             return Ok(());
@@ -996,7 +1024,7 @@ fn host_path_stat(
         && stat.st_mode & libc::S_IFMT == libc::S_IFDIR
         && let Some(attrs) = cached_inode(&stat)
     {
-        let attr = effective_attr(&stat, attrs, || guest.to_owned());
+        let attr = effective_attr(&stat, attrs, || guest);
         apply_attr(attr, &mut stat);
         return Ok(stat);
     }
@@ -1109,6 +1137,20 @@ mod tests {
         let (key, value) = map.get_key_value("/dir").unwrap();
         assert_eq!(key.as_ptr(), text.as_ptr());
         assert_eq!(value.uid, Some(1));
+    }
+
+    #[test]
+    fn device_key_preserves_full_width_generation_identity() {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_dev = i32::MIN;
+        st.st_ino = u64::MAX;
+        st.st_gen = u32::MAX;
+        st.st_birthtime = i64::MIN;
+        st.st_birthtime_nsec = i64::MIN;
+        assert_eq!(
+            device_key(&st, &mut [0; 96]),
+            "/@devfs/-2147483648/18446744073709551615/4294967295/-9223372036854775808/-9223372036854775808"
+        );
     }
 
     #[test]
@@ -1506,6 +1548,40 @@ mod tests {
             })
         );
         std::fs::remove_dir_all(root.join("data/created-once")).unwrap();
+    }
+
+    #[test]
+    fn a_store_is_remembered_until_the_inode_changes() {
+        use std::os::fd::AsRawFd;
+        let (_guard, root) = crate::vfs::test_view();
+        let path = root.join(format!("data/stored-attrs-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let change = |uid, mode| Attr {
+            uid,
+            mode,
+            ..Default::default()
+        };
+        let known = || cached_inode(&host_stat(Host::Fd(file.as_raw_fd())).unwrap());
+        for host in [Host::Fd(file.as_raw_fd()), Host::Path(&name)] {
+            record_checked(host, String::new, change(Some(7), None)).unwrap();
+            record_checked(host, String::new, change(None, Some(0o640))).unwrap();
+            let stored = change(Some(7), Some(0o640));
+            assert_eq!(known(), Some((Some(stored), None)));
+            assert_eq!(guest_attr(host), Some(stored));
+            // Another process's store changes the ctime.
+            aim_storage::guest_inode::change(
+                &path,
+                aim_storage::guest_inode::GuestInode {
+                    uid: Some(8),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(known(), None);
+            assert_eq!(lookup(host, String::new).uid, Some(8));
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

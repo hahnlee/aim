@@ -21,6 +21,8 @@ The [ownership fallback table](guest-init-contract.md#6-inode-ownership-and-the-
 uses per-boot shared memory. Writers copy the key directly and format
 the remaining fields in a 35-byte stack buffer. Readers borrow path keys
 from the immutable published records. Writable files retain their APFS xattrs.
+Character device lookups format the devfs identity on the stack and reuse
+the key when updating ownership.
 
 [App data setup](boot-status/files.md#app-data-setup) reuses resolved
 parent buffers for mkdirat and defers guest path copies until fallback.
@@ -218,6 +220,13 @@ With one v2 template, DATA attachment overlaps SKU
 discovery. Four alternating fresh pairs with the same template reduced
 median init wait from 76.6 to 33.9 ms and boot time from 1877 to 1856 ms.
 
+The image runs stock odsign with serial key setup and ART checking.
+The unshipped [overlap experiment](../patches/odsign/parallel-check.patch)
+applies at the root of AOSP system/security android-16.0.0_r1. It starts
+one odrefresh check during key setup only without fs-verity, joining
+before error cleanup or digest verification. Only the isolated control
+flow has been tested, without a platform build or boot measurement.
+
 Early monotonic logcat in two separate fresh/restart pairs put odsign
 key setup at 45–46/5–6 ms and subsequent verification and signing at
 71–80/46 ms. Staging ART cache-info.xml alone shifted the
@@ -251,6 +260,13 @@ the first 4,096 guest calls spent 8.8–10.5 ms in openat and 2.3–3.5 ms in
 faccessat per launch. A separate path trace of both launches in one boot
 attributed 361 opens and 347 access checks per launch to
 `/dev/__properties__`. This call window can extend past the first ART log.
+
+Cached directory search borrows the guest path for fallback ownership
+lookups. Across 32 interleaved boots the median from Keystore initialization
+to the first odrefresh ART version log was 31 vs 30.5 ms fresh and 32 ms
+for both on restart. Fresh key setup varied separately. Eight additional
+Binder traces showed KeyMint generation calls spanning 29–102 ms. The
+fresh boot difference cannot be attributed to this path change.
 
 VFS walks stream the directory base before the relative path and reserve
 a stack for symlink expansions. Each active host or FUSE link keeps one
