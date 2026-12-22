@@ -37,8 +37,7 @@ use aim_storage::private_fd::PrivateFile;
 use std::os::fd::AsRawFd;
 
 mod sock_create;
-pub(crate) use sock_create::check as socket_create;
-pub(crate) use sock_create::{bind as socket_bind, membership as socket_cgroup};
+pub(crate) use sock_create::{bind as socket_bind, create as socket_create};
 
 const MAP_CREATE: u64 = 0;
 const MAP_LOOKUP_ELEM: u64 = 1;

@@ -335,53 +335,38 @@ pub(super) fn attach(a: &[u32], detach: bool) -> Result<(), Errno> {
     Ok(())
 }
 
-pub(crate) fn check() -> Result<(), Errno> {
-    let Some(root) = vfs::kernel_fs_root("cgroup2") else {
-        return Ok(());
-    };
-    let root = root.canonicalize().map_err(io)?;
-    let membership = super::super::cgroup::proc_cgroup(0, super::super::thread::gettid() as i32);
-    let group = membership
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .ok_or(EINVAL)?;
-    let group = root.join(group.trim_start_matches('/'));
-    let (uid, gid) = super::super::attrs::ids(super::super::attrs::REAL);
-    for group in group.ancestors().take_while(|p| p.starts_with(&root)) {
-        let path = attachment(group, &root, ATTACH)?;
-        let Some(id) = Hooks::open(&objects_dir())
-            .map_err(io)?
-            .access(&path, None, false)
-            .map_err(io)?
-        else {
-            continue;
-        };
-        return if program_for(id)?.run(uid, gid, &[])? == 1 {
-            Ok(())
-        } else {
-            Err(EPERM)
-        };
-    }
-    Ok(())
-}
-
-/// Socket cgroup ancestry is fixed at creation (sock_cgroup_ptr), even if
-/// the task migrates or passes the socket to a different process.
-pub(crate) fn membership() -> Result<Vec<String>, Errno> {
+/// Run the creation program of the calling task's nearest cgroup that has
+/// one, and return the identities of its cgroup and those above it. Socket
+/// cgroup ancestry is fixed at creation (sock_cgroup_ptr), even if the task
+/// migrates or passes the socket to a different process.
+pub(crate) fn create() -> Result<Vec<String>, Errno> {
     let Some(root) = vfs::kernel_fs_root("cgroup2") else {
         return Ok(Vec::new());
     };
     let root = root.canonicalize().map_err(io)?;
-    let membership = super::super::cgroup::proc_cgroup(0, super::super::thread::gettid() as i32);
-    let group = membership
-        .lines()
-        .find_map(|l| l.strip_prefix("0::"))
-        .ok_or(EINVAL)?;
-    root.join(group.trim_start_matches('/'))
+    let group = super::super::cgroup::group_in(&root, super::super::thread::gettid() as i32);
+    let groups = root
+        .join(group.trim_start_matches('/'))
         .ancestors()
         .take_while(|p| p.starts_with(&root))
         .map(|p| identity(p, &root))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let hook = directory(ATTACH);
+    for group in &groups {
+        let Some(id) = Hooks::open(&objects_dir())
+            .map_err(io)?
+            .access(&hook.join(group), None, false)
+            .map_err(io)?
+        else {
+            continue;
+        };
+        let (uid, gid) = super::super::attrs::ids(super::super::attrs::REAL);
+        if program_for(id)?.run(uid, gid, &[])? != 1 {
+            return Err(EPERM);
+        }
+        break;
+    }
+    Ok(groups)
 }
 
 // Program extents are immutable for the boot. Resolve the attachment on
@@ -995,7 +980,7 @@ mod tests {
             }
         }
         // The actual code recognizes these protocols; unknown protocols pass.
-        let groups = membership().unwrap();
+        let groups = create().unwrap();
         let address = bind_address(2, 0x1234);
         let key = ((0x1234u16.to_be() as u32) >> 6).to_ne_bytes();
         let saved = kernel.lookup(&key);
@@ -1084,7 +1069,7 @@ mod tests {
             close(fd);
         };
         migrate(c"/sys/fs/cgroup/child/cgroup.procs");
-        let original_groups = membership().unwrap();
+        let original_groups = create().unwrap();
         let original = socket(2, 2);
         assert!(original >= 0);
         let sections = image_sections(&image);
