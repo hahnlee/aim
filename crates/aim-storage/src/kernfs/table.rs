@@ -40,6 +40,7 @@ struct Table {
     inode_locks: [super::inode_lock::Bucket; 256],
     lease_locks: [super::inode_lock::Bucket; 256],
     creations: [Creations; CREATION_SLOTS],
+    directories: Directories,
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
@@ -694,6 +695,24 @@ impl Drop for MemfdLock {
 }
 
 const CREATION_SLOTS: usize = 4096;
+const DIRECTORY_SLOTS: usize = 4096;
+
+/// Changes of a directory a lookup may remember: its guest owner and mode,
+/// its encryption policy, a rename and its removal. Entries made in it are
+/// none.
+#[repr(C)]
+struct Directories {
+    changes: AtomicU64,
+    generations: [AtomicU32; DIRECTORY_SLOTS],
+}
+
+/// [`InodeState::directory_changed`] for a host process, which holds no
+/// table of its own accord.
+pub fn directory_changed(inode: u64) {
+    for map in MAPS.lock().unwrap().iter() {
+        InodeState(map.region.clone()).directory_changed(inode);
+    }
+}
 
 /// Shared by guest-init and the syscall layer for the runtime's lifetime.
 #[derive(Clone)]
@@ -820,6 +839,34 @@ impl InodeState {
     pub fn epoch(&self) -> &AtomicU64 {
         // SAFETY: the region owns the mapping and the field is atomic.
         unsafe { &(*(self.0.0 as *const Table)).inode_epoch }
+    }
+
+    fn directories(&self) -> &Directories {
+        // SAFETY: as for epoch, every field is atomic.
+        unsafe { &(*(self.0.0 as *const Table)).directories }
+    }
+
+    fn generation(&self, inode: u64) -> &AtomicU32 {
+        // Collisions only cost a lookup.
+        &self.directories().generations[inode as usize % DIRECTORY_SLOTS]
+    }
+
+    /// How many directories changed: unmoved across a stat, the inode's
+    /// [`directory_generation`](Self::directory_generation) belongs to it.
+    pub fn directory_changes(&self) -> u64 {
+        self.directories().changes.load(Acquire)
+    }
+
+    pub fn directory_generation(&self, inode: u64) -> u32 {
+        self.generation(inode).load(Acquire)
+    }
+
+    /// Directory `inode` was changed: after the change, before its caller
+    /// learns of it.
+    pub fn directory_changed(&self, inode: u64) {
+        // In this order: who reads the new generation sees the count move.
+        self.directories().changes.fetch_add(1, Release);
+        self.generation(inode).fetch_add(1, Release);
     }
 
     pub fn creations(&self, device: i32, inode: u64) -> &Creations {

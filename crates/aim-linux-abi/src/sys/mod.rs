@@ -33,7 +33,7 @@ macro_rules! user_write {
 mod addrconf;
 mod arena;
 mod ashmem;
-mod attrs;
+pub(crate) mod attrs;
 mod binder;
 mod bpf;
 mod cgroup;

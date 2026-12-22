@@ -14,7 +14,8 @@ pub use inode_lock::{InodeLock, ProcessLock};
 pub(crate) mod table;
 use table::Directory;
 pub use table::{
-    Creations, InodeState, KernelMappings, LeaseLock, MemfdLock, Notifications, kernel_mappings,
+    Creations, InodeState, KernelMappings, LeaseLock, MemfdLock, Notifications, directory_changed,
+    kernel_mappings,
 };
 
 pub fn retire(runtime: &Path) -> io::Result<()> {

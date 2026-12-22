@@ -567,6 +567,38 @@ Guest CPU of a privileged caller, two alternating boots each (#3419):
 | utimensat | 7.7 µs | 14.3 µs |
 | futimens | 4.4 µs | 10.2 µs |
 
+## Directories a walk passes
+
+A path walk remembers the data directories it passes, as Linux's dentries do,
+instead of an lstat for each. The inode table shared by the guest's processes
+holds a generation per directory (4,096 slots by inode number, where a
+collision costs a lookup). Removing or renaming a directory, or changing its
+owner, mode or encryption policy, moves it, whether the guest or guest-init
+does so. The recorded owner, mode and policy stay valid with it too, where an
+entry made in the directory used to void them. The last component is always
+looked up, and nothing is remembered while a key is absent.
+
+A host program that removes or renames a guest directory by itself moves no
+generation. The walk may then still check that directory's permissions, but
+the operation uses the host path and misses it there.
+
+A chmod to the recorded mode no longer stores the attribute again.
+
+Guest CPU of a privileged caller five to eight directories deep, two
+alternating boots each:
+
+| Operation | Before | After |
+|---|---:|---:|
+| create, close and unlink | 110.0 µs | 84.0 µs |
+| mkdir and rmdir | 91.0 µs | 63.8 µs |
+| rename in one directory | 49.0 µs | 36.2 µs |
+| link and unlink | 204.7 µs | 189.1 µs |
+| symlink and unlink | 75.7 µs | 50.6 µs |
+| utimensat | 14.4 µs | 12.9 µs |
+
+Eight alternating pairs of fresh boots completed in 1665 (1640–1757) vs
+1621 ms (1577–1950) at the median.
+
 ## Kernel directory search
 
 The sysfs root, its `fs` directory and the SELinux mount skip regular

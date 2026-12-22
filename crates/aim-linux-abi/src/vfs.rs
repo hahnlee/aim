@@ -3497,6 +3497,12 @@ fn resolve_inner(
         return Err(errno::ENOENT);
     }
     let locking = crate::sys::fscrypt::locking()?;
+    // A locked directory's names are not its entries'.
+    let device = if locking {
+        None
+    } else {
+        crate::sys::fscrypt::data_device()?
+    };
     fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
         path.split(|&b| b == b'/').filter(|part| !part.is_empty())
     }
@@ -3626,7 +3632,14 @@ fn resolve_inner(
         {
             before(directory.as_ref());
         }
-        let (target, stat) = link_target(&host, area);
+        let (target, stat) = match (device, &directory) {
+            (Some(device), Some(directory)) if !is_last && area == Area::Writable => {
+                crate::sys::attrs::walked_directory(&host, directory, device, || {
+                    link_target(&host, area)
+                })
+            }
+            _ => link_target(&host, area),
+        };
         let Some(target) = target else {
             if is_last {
                 if area == Area::Writable
