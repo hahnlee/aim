@@ -40,6 +40,7 @@ a control mapping per request. Private expedited [memory barriers](boot-status/p
 can synchronize with peers waiting in kevent on host-only buffers.
 Proc maps and smaps write headers into the [report buffer](boot-status/performance.md#mapping-reports).
 The VM walk [steps over kernel tables](boot-status/files.md#kernel-tables-in-the-vm-walk).
+Mapping a BPF object [does not count its table](boot-status/files.md#sharing-of-mapped-bpf-objects).
 Open synthetic files [keep their mapping](boot-status/files.md#synthetic-file-reads) across reads.
 
 Native reboot re-execs guest-init with the same PID. Its namespace
