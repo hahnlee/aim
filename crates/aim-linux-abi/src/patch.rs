@@ -75,6 +75,14 @@ pub mod vm {
             count: *mut u32,
             object_name: *mut libc::mach_port_t,
         ) -> i32;
+        pub fn mach_vm_region_recurse(
+            task: libc::mach_port_t,
+            address: *mut u64,
+            size: *mut u64,
+            nesting_depth: *mut u32,
+            info: *mut i32,
+            count: *mut u32,
+        ) -> i32;
     }
     pub const VM_FLAGS_FIXED: i32 = 0;
     pub const VM_FLAGS_ANYWHERE: i32 = 1;
