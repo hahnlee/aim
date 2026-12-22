@@ -3702,9 +3702,12 @@ pub(crate) fn test_view() -> (std::sync::MutexGuard<'static, ()>, &'static Path)
         // SAFETY: registering a function of this process for its exit.
         unsafe { libc::atexit(remove_test_view) };
         let (root, data) = (dir.join("root"), dir.join("data"));
-        for d in [&root, &data, &dir.join("run/data_mirror")] {
+        let metadata = dir.join("metadata");
+        for d in [&root, &data, &metadata, &dir.join("run/data_mirror")] {
             std::fs::create_dir_all(d).unwrap();
         }
+        // Named as the verity locator below names its directory.
+        let metadata = std::fs::canonicalize(metadata).unwrap();
         let map = dir.join("run/path-map");
         let d = data.display();
         std::fs::write(
@@ -3715,8 +3718,10 @@ pub(crate) fn test_view() -> (std::sync::MutexGuard<'static, ()>, &'static Path)
                  rw\t/data_mirror\t{}\n\
                  rw\t/data_mirror/data_ce/null\t{d}/user\n\
                  rw\t/data_mirror/data_ce/null/0\t{d}/data\n\
-                 rw\t/data_mirror/data_de/null\t{d}/user_de\n",
-                dir.join("run/data_mirror").display()
+                 rw\t/data_mirror/data_de/null\t{d}/user_de\n\
+                 rw\t/metadata\t{}\n",
+                dir.join("run/data_mirror").display(),
+                metadata.display()
             ),
         )
         .unwrap();

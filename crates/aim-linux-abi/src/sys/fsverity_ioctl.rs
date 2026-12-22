@@ -190,14 +190,19 @@ fn query(description: &Description, request: u64, arg: u64) -> Result<i64, Errno
     }
 }
 pub(super) fn ioctl(pin: &Pinned, request: u64, arg: u64) -> Option<i64> {
+    if !matches!(request, ENABLE | MEASURE | READ_METADATA) {
+        return None;
+    }
+    match super::regular_file::fd_sibling(pin.descriptor().as_raw_fd()) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Some(-(errno::EOPNOTSUPP as i64)),
+        Err(error) => return Some(-(error as i64)),
+    }
     if request == ENABLE {
         if !matches!(pin.kind(), Some(Kind::Regular(_) | Kind::Dir(_))) {
             return None;
         }
         return Some(enable(pin, arg).unwrap_or_else(|error| -(error as i64)));
-    }
-    if !matches!(request, MEASURE | READ_METADATA) {
-        return None;
     }
     let Some(Kind::Regular(description)) = pin.kind() else {
         return Some(-(errno::ENOTTY as i64));

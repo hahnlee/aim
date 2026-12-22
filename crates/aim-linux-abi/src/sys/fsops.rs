@@ -565,6 +565,18 @@ pub fn linkat(a: [u64; 6]) -> i64 {
         (None, Some(old)) => in_bpffs(&old.guest) != in_bpffs(&new.guest),
         (None, None) => unreachable!(),
     };
+    // So are /metadata and /cache. A missing old name stays ENOENT.
+    let old_host = match (fd, &old) {
+        (Some(fd), _) => crate::xrt::fd_path(fd),
+        (None, Some(old)) if attrs::absent(&old.host) => None,
+        (None, Some(old)) => Some(host_path(old).to_path_buf()),
+        (None, None) => unreachable!(),
+    };
+    let crosses = crosses
+        || match old_host.map_or(Ok(false), |old| crosses_data(&old, host_path(&new))) {
+            Ok(crosses) => crosses,
+            Err(error) => return -(error as i64),
+        };
     if crosses {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: host path, local buffer.
@@ -600,6 +612,16 @@ pub fn linkat(a: [u64; 6]) -> i64 {
 const RENAME_NOREPLACE: u64 = 1;
 const RENAME_EXCHANGE: u64 = 2;
 const RENAME_WHITEOUT: u64 = 4;
+
+fn host_path(resolved: &Resolved) -> &std::path::Path {
+    std::path::Path::new(std::ffi::OsStr::from_bytes(resolved.host.as_bytes()))
+}
+
+/// Whether `old` and `new` are on different guest filesystems of the host's
+/// data volume.
+fn crosses_data(old: &std::path::Path, new: &std::path::Path) -> Result<bool, crate::errno::Errno> {
+    Ok(super::regular_file::sibling(old)? != super::regular_file::sibling(new)?)
+}
 
 /// Whether guest path `guest` is in a bpffs mount.
 fn in_bpffs(guest: &str) -> bool {
@@ -646,6 +668,11 @@ pub fn renameat2(a: [u64; 6]) -> i64 {
     if in_bpffs(&old.guest) != in_bpffs(&new.guest) {
         return -EXDEV;
     }
+    match crosses_data(host_path(&old), host_path(&new)) {
+        Ok(false) => {}
+        Ok(true) => return -EXDEV,
+        Err(error) => return -(error as i64),
+    }
     match (vfs::fuse_route(&old.guest), vfs::fuse_route(&new.guest)) {
         (Some(old), Some(new)) => {
             return super::fuse_client::rename(&old, &new, flags as u32)
@@ -655,15 +682,13 @@ pub fn renameat2(a: [u64; 6]) -> i64 {
         (Some(_), None) | (None, Some(_)) => return -EXDEV,
         _ => {}
     }
-    let path =
-        |r: &Resolved| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(r.host.as_bytes()));
     if vfs::cgroup(&old.guest).is_some() || vfs::cgroup(&new.guest).is_some() {
         // kernfs_iop_rename takes no flags.
         if flags != 0 {
             return -(EINVAL as i64);
         }
         if let Some(result) =
-            super::cgroup::rename(&old.guest, &path(&old), &new.guest, &path(&new))
+            super::cgroup::rename(&old.guest, host_path(&old), &new.guest, host_path(&new))
         {
             return result;
         }

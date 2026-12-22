@@ -101,6 +101,9 @@ access mode and reuses the first validated map. Ashmem and dma-buf
 descriptors use anonymous shared memory with private metadata outside
 the guest mapping range. DATA retains encryption policy and volume secrets.
 
+As in the original fstab, only /data has fs-verity and file encryption.
+[/metadata and /cache](boot-status/files.md#volumes-beside-data) are
+separate filesystems on the same host volume.
 DATA file offsets, fs-verity admission and enable operations use separate
 keys in the shared lease table. Concurrent enable attempts return EBUSY.
 The native fs-verity owner issues anonymous pipes for writers and writer

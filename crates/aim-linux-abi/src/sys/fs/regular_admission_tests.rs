@@ -1,5 +1,6 @@
 use super::*;
 use std::{
+    ffi::CStr,
     fs,
     os::fd::{AsFd, AsRawFd},
     sync::Arc,
@@ -111,4 +112,60 @@ fn mapping_keeps_the_private_pin_after_guest_close_and_replacement() {
     drop(data);
     assert!(!fdtab::is_hidden(private));
     fs::remove_file(path).unwrap();
+}
+
+/// The fstab gives `fsverity` and `fileencryption` to /data alone, and /metadata is a filesystem
+/// of its own.
+#[test]
+fn metadata_has_no_verity_or_encryption_and_is_not_the_data_filesystem() {
+    use super::super::fsops::{linkat, renameat};
+    let (_guard, root) = vfs::test_view();
+    fdtab::install_storage_registrar().unwrap();
+    let c = |path: &str| std::ffi::CString::new(path).unwrap();
+    let at = vfs::LINUX_AT_FDCWD as u64;
+    let [data, metadata, moved, absent] = [
+        "/data/volume-file",
+        "/metadata/volume-file",
+        "/metadata/volume-moved",
+        "/data/volume-absent",
+    ]
+    .map(c);
+    for (name, verity) in [(&data, true), (&metadata, false)] {
+        let fd = openat([at, name.as_ptr() as u64, O_CREAT | 2, 0o600, 0, 0]);
+        assert!(fd >= 0, "{name:?}: {fd}");
+        assert_eq!(write([fd as u64, name.as_ptr() as u64, 5, 0, 0, 0]), 5);
+        let regular = matches!(fdtab::get(fd as i32), Some(Kind::Regular(_)));
+        assert_eq!(regular, verity, "{name:?}");
+        if !verity {
+            let pin = fdtab::pin_guest(fd as i32).unwrap();
+            // FS_IOC_ENABLE_VERITY, FS_IOC_MEASURE_VERITY
+            for request in [0x4080_6685, 0xc004_6686] {
+                assert_eq!(
+                    super::super::fsverity_ioctl::ioctl(&pin, request, 0),
+                    Some(-(errno::EOPNOTSUPP as i64))
+                );
+            }
+            // FS_IOC_SET_ENCRYPTION_POLICY
+            assert_eq!(
+                super::super::fscrypt::ioctl(fd as i32, 0x800c_6613, 0),
+                Some(-(errno::EOPNOTSUPP as i64))
+            );
+        }
+        assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    }
+    let rename =
+        |old: &CStr, new: &CStr| renameat([at, old.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0]);
+    let link =
+        |old: &CStr, new: &CStr| linkat([at, old.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0]);
+    for change in [&rename as &dyn Fn(&CStr, &CStr) -> i64, &link] {
+        assert_eq!(change(&data, &moved), -18);
+        assert_eq!(change(&metadata, &absent), -18);
+    }
+    assert_eq!(link(&absent, &moved), -(ENOENT as i64));
+    assert_eq!(link(&data, &metadata), -(errno::EEXIST as i64));
+    assert_eq!(link(&metadata, &moved), 0);
+    assert_eq!(rename(&moved, &metadata), 0);
+    fs::remove_file(root.join("data/volume-file")).unwrap();
+    fs::remove_file(root.join("metadata/volume-file")).unwrap();
+    let _ = fs::remove_file(root.join("metadata/volume-moved"));
 }

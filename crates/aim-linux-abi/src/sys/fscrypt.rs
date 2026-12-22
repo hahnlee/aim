@@ -666,9 +666,13 @@ pub(super) fn removed(inode: Option<u64>) -> Result<(), Errno> {
 /// Whether the host path `host`, of a guest path in `area`, is off the data
 /// filesystem, so that it has no policy. Kernfs holds synthetic nodes and
 /// recorded values. A read-only bind can still name data, so image paths
-/// qualify only under a root on a separate filesystem.
+/// qualify only under a root on a separate filesystem. /metadata and /cache
+/// are the guest's own filesystems, which the fstab gives no encryption.
 pub(crate) fn off_data(host: &std::path::Path, area: crate::vfs::Area) -> Result<bool, Errno> {
     if area == crate::vfs::Area::Kernfs {
+        return Ok(true);
+    }
+    if super::regular_file::sibling(host)?.is_some() {
         return Ok(true);
     }
     static IMAGE_DEVICE: OnceLock<Option<u64>> = OnceLock::new();
@@ -835,6 +839,11 @@ fn ioctl_as(fd: i32, request: u64, arg: u64, id: &Identity) -> Option<i64> {
         Ok(None) => return None,
         Err(error) => return Some(-(error as i64)),
     };
+    match super::regular_file::fd_sibling(fd) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Some(-(errno::EOPNOTSUPP as i64)),
+        Err(error) => return Some(-(error as i64)),
+    }
     let result = match request {
         SET_POLICY => set_policy(owner, fd, arg, id),
         GET_POLICY => existing(fd).and_then(|context| {

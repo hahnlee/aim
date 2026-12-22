@@ -146,6 +146,11 @@ pairs of stopped clones reduced median preload from 270 to 240 ms
 (faster in all six) and boot completion from 2.618 to 2.577 s (four
 faster). The full boot delta includes variation outside preload.
 
+In one set of diagnostic restarts (2026-12-22) the three idmap2 runs took
+about 36 of the 158–165 ms preload: 8.0 ms in fork and 28 ms waiting. Each
+child spent about 2.2 ms before exec, 2 ms in exec and 6–8 ms in the
+linker and idmap2 itself.
+
 ### ART region release
 
 In six alternating pairs against e4af06903, batching adjacent free
