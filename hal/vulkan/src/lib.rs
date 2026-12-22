@@ -116,7 +116,7 @@ static DEVICE: Device = Device(HwVulkanDevice {
 });
 
 /// `hw_module_methods_t::open` for `HWVULKAN_DEVICE_0` ("vk0"). Fails with
-/// `-ENODEV` when the host has no MoltenVK.
+/// `-ENODEV` when the host has no MoltenVK or cannot use it in this process.
 unsafe extern "C" fn open(
     _module: *const HwModule,
     id: *const c_char,
