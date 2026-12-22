@@ -419,7 +419,7 @@ every init launch delayed Zygote by 0.25–0.35 s on a warm boot (2026-11-11).
 
 After system aconfig setup, [mainline flag initialization](https://github.com/hahnlee/aim/issues/529)
 now runs alongside [SDK derivation](https://github.com/hahnlee/aim/issues/3231)
-and `init_user0`, followed by classpath generation before the flag wait.
+and `init_user0`.
 A separate path trace showed mainline flag storage
 under `/metadata/aconfig` and vold preparing user storage under `/data`.
 The mainline socket service still starts after the flag writer exits.
@@ -432,6 +432,14 @@ The individual operations took slightly longer (75 to 80 ms for flags
 and 44 to 46 ms for vdc). Zygote started at 829 vs 871 ms. Median boot
 fell from 2.301 to 2.283 s, with four pairs faster. Guest-init
 CPU through 3.45 s fell from 1396 to 1368 ms, excluding child processes.
+
+Classpath generation and `art_boot` start right after APEX configuration,
+and odsign as soon as both exit, beside the flag writers, media setup and
+`init_user0` instead of after them. In eight alternating pairs of fresh boots
+odsign started at 322 instead of 402 ms and init had its key at 491 instead of
+540 ms, though it took longer to make beside that work. Zygote started at 497
+instead of 547 ms, and boot completed in 1539 (1514–1788) instead of 1594 ms
+(1546–1690) at the median.
 
 Guest-init's kqueue watcher flags SIGCHLD before waking the boot loop.
 The loop checks restart deadlines on every step, but scans child PIDs

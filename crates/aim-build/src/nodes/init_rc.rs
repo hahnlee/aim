@@ -25,7 +25,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 13,
+        recipe: 14,
         action: Action::InitRc,
         boot: true,
     }
@@ -145,12 +145,11 @@ fn generate(original: &str) -> Result<String, String> {
         // in bpffs. They need the APEX service override, not user DE data.
         .replacen(APEX, &format!("{APEX}    start bpfloader\n"), 1)
         .replacen(block, "", 1)
-        .replacen(RESTORED, &format!("{RESTORED}\n{block}"), 1)
         // snapshotde publishes apexd.status=ready on this 64-bit image.
         // Join at the original Conscrypt self-test trigger.
         .replacen(
-            "    start odsign\n",
-            "    start odsign\n    start boringssl_self_test_apex64\n",
+            RESTORED,
+            &format!("{RESTORED}\n{block}    start boringssl_self_test_apex64\n"),
             1,
         )
         .replacen(
@@ -201,7 +200,6 @@ mod tests {
             "    load_exports /data/system/environ/classpath\n",
             "    wait_for_prop init.svc.art_boot stopped\n",
             "    start odsign\n",
-            "    start boringssl_self_test_apex64\n",
             "    wait_for_prop init.svc.system_aconfigd_mainline_init stopped\n",
             "    start system_aconfigd_socket_service\n",
             "    start mainline_aconfigd_init\n",
@@ -214,6 +212,7 @@ mod tests {
             "    wait_for_prop init.svc.derive_sdk stopped\n",
             RESTORED,
             SNAPSHOT,
+            "    start boringssl_self_test_apex64\n",
             "    wait_for_prop odsign.key.done 1\n",
             "on load-bpf-programs\n",
             WAIT,
