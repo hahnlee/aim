@@ -984,20 +984,25 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         // through blocking IPC, but skip host type discovery under lifecycle.
         kind = get(fd);
         if !matches!(kind, Some(Kind::Binder(_) | Kind::Regular(_))) {
-            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(fd, &mut stat) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let ty = stat.st_mode & libc::S_IFMT;
-            let is_socket = ty == libc::S_IFSOCK;
-            if kind.is_none() && (is_socket || ty == libc::S_IFDIR) {
+            // Only a descriptor the table does not know needs its host type.
+            let is_socket = if kind.is_none() {
+                let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(fd, &mut stat) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let ty = stat.st_mode & libc::S_IFMT;
+                let is_socket = ty == libc::S_IFSOCK;
                 if is_socket {
                     super::net::adopt(fd);
-                } else {
+                    kind = get(fd);
+                } else if ty == libc::S_IFDIR {
                     super::dir::adopt_directory(fd).map_err(std::io::Error::from_raw_os_error)?;
+                    kind = get(fd);
                 }
-                kind = get(fd);
-            }
+                is_socket
+            } else {
+                matches!(kind, Some(Kind::Sock(_)))
+            };
             fuse = super::fuse_client::get(fd);
             // The private duplicate shares this socket's FUSE marker.
             let marker = if is_socket && fuse.is_none() {

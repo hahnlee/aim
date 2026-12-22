@@ -473,9 +473,9 @@ impl Description {
         if self.flags & 3 == 3 || write && self.flags & 3 == 0 || !write && self.flags & 3 == 1 {
             return Err(errno::EBADF);
         }
-        if Identity::from_fd(fd).map_err(io)? != self.identity {
-            return Err(errno::EBADF);
-        }
+        // The caller's pin holds this description and its descriptor
+        // together: neither is replaced before the transfer returns.
+        debug_assert_eq!(Identity::from_fd(fd).ok(), Some(self.identity));
         // No admission, as a Linux read or write takes no lock against an
         // open or an enable: an enable excludes writers, so this file's
         // bytes are the same on either side of one, and verity once
