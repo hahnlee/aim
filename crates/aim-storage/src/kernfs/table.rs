@@ -864,8 +864,9 @@ impl InodeState {
     /// Directory `inode` was changed: after the change, before its caller
     /// learns of it.
     pub fn directory_changed(&self, inode: u64) {
-        self.generation(inode).fetch_add(1, Release);
+        // In this order: who reads the new generation sees the count move.
         self.directories().changes.fetch_add(1, Release);
+        self.generation(inode).fetch_add(1, Release);
     }
 
     pub fn creations(&self, device: i32, inode: u64) -> &Creations {

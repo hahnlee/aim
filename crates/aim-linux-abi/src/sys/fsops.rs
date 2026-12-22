@@ -3758,6 +3758,144 @@ mod unlink_permission_tests {
         assert_eq!(rename("own/f", "sticky/new", 0), 0);
         std::fs::remove_dir_all(&host).unwrap();
     }
+    /// What a walk remembers of a directory goes with each change of it.
+    #[test]
+    fn walks_see_directories_replaced_moved_and_changed() {
+        use std::ffi::CString;
+        let (_guard, view) = crate::vfs::test_view();
+        let base = format!("/data/walks-{}", std::process::id());
+        let host = view.join("data").join(base.trim_start_matches("/data/"));
+        let root = super::super::cred::Identity {
+            cap_eff: !0,
+            ..Default::default()
+        };
+        let user = super::super::cred::Identity {
+            uid: [3000; 4],
+            gid: [3000; 4],
+            cap_eff: 0,
+            ..Default::default()
+        };
+        let c = |name: &str| CString::new(format!("{base}/{name}")).unwrap();
+        let cwd = crate::vfs::LINUX_AT_FDCWD as u64;
+        let mkdir = |name: &str| {
+            let path = c(name);
+            assert_eq!(
+                mkdirat_as([cwd, path.as_ptr() as u64, 0o755, 0, 0, 0], &root),
+                0
+            );
+        };
+        let chmod = |name: &str, mode| {
+            let path = c(name);
+            assert_eq!(
+                fchmodat_as([cwd, path.as_ptr() as u64, mode, 0, 0, 0], &root),
+                0
+            );
+        };
+        let rename = |old: &str, new: &str, flags| {
+            let (old, new) = (c(old), c(new));
+            let args = [cwd, old.as_ptr() as u64, cwd, new.as_ptr() as u64, flags, 0];
+            assert_eq!(renameat2_as(args, &root), 0);
+        };
+        // Whether the user can make a name in a/b/c, which walks a and a/b.
+        let make = || {
+            let path = c("a/b/c/new");
+            let made = mkdirat_as([cwd, path.as_ptr() as u64, 0o700, 0, 0, 0], &user);
+            if made == 0 {
+                let args = [cwd, path.as_ptr() as u64, 0x200, 0, 0, 0];
+                assert_eq!(unlinkat_as(args, &root), 0);
+            }
+            made
+        };
+        let eacces = -(crate::errno::EACCES as i64);
+        mkdir("");
+        for name in ["a", "a/b", "a/b/c", "shut", "shut/b", "shut/b/c"] {
+            mkdir(name);
+        }
+        chmod("a/b/c", 0o777);
+        chmod("shut/b/c", 0o777);
+        chmod("shut", 0o700);
+        assert_eq!((make(), make()), (0, 0));
+        // Its mode, by the guest and by a host process.
+        chmod("a", 0o700);
+        assert_eq!(make(), eacces);
+        chmod("a", 0o711);
+        assert_eq!(make(), 0);
+        let host_chmod = |mode| {
+            aim_storage::guest_inode::change(
+                &host.join("a/b"),
+                aim_storage::guest_inode::GuestInode {
+                    mode: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        host_chmod(0o700);
+        assert_eq!(make(), eacces);
+        host_chmod(0o755);
+        assert_eq!(make(), 0);
+        // Its owner.
+        chmod("a/b", 0o700);
+        assert_eq!(make(), eacces);
+        let path = c("a/b");
+        assert_eq!(
+            fchownat_as([cwd, path.as_ptr() as u64, 3000, 3000, 0, 0], &root),
+            0
+        );
+        assert_eq!(make(), 0);
+        // Another directory at its name.
+        rename("a", "shut", RENAME_EXCHANGE);
+        assert_eq!(make(), eacces);
+        rename("shut", "a", RENAME_EXCHANGE);
+        assert_eq!(make(), 0);
+        rename("a", "moved", 0);
+        assert_eq!(make(), -(ENOENT as i64));
+        rename("shut", "a", 0);
+        assert_eq!(make(), eacces);
+        chmod("a", 0o755);
+        assert_eq!(make(), 0);
+        // Removed and made again, or a link instead.
+        std::fs::remove_dir(host.join("a/b/c")).unwrap();
+        let path = c("a/b");
+        assert_eq!(
+            unlinkat_as([cwd, path.as_ptr() as u64, 0x200, 0, 0, 0], &root),
+            0
+        );
+        assert_eq!(make(), -(ENOENT as i64));
+        let (target, link) = (c("moved/b"), c("a/b"));
+        assert_eq!(
+            symlinkat_as(
+                [target.as_ptr() as u64, cwd, link.as_ptr() as u64, 0, 0, 0],
+                &root
+            ),
+            0
+        );
+        assert_eq!(make(), 0);
+        chmod("moved", 0o700);
+        assert_eq!(make(), eacces);
+        std::fs::remove_dir_all(&host).unwrap();
+    }
+    /// A chmod to the mode a file has still moves its ctime.
+    #[test]
+    fn chmod_to_the_same_mode_moves_the_ctime() {
+        use std::ffi::CString;
+        let (_guard, _view) = crate::vfs::test_view();
+        let path = CString::new(format!("/data/same-mode-{}", std::process::id())).unwrap();
+        let cwd = crate::vfs::LINUX_AT_FDCWD as u64;
+        assert_eq!(mkdirat([cwd, path.as_ptr() as u64, 0o700, 0, 0, 0]), 0);
+        let stat = || super::super::fs::stat_at(cwd as i32, path.to_bytes(), 0).unwrap();
+        let time = |st: &libc::stat| (st.st_ctime, st.st_ctime_nsec);
+        let mut last = stat();
+        for mode in [0o2771, 0o2771, 0o2771] {
+            assert_eq!(fchmodat([cwd, path.as_ptr() as u64, mode, 0, 0, 0]), 0);
+            let new = stat();
+            assert_eq!(new.st_mode as u64 & 0o7777, mode);
+            assert!(time(&new) > time(&last));
+            last = new;
+        }
+        let args = [cwd, path.as_ptr() as u64, 0x200, 0, 0, 0];
+        assert_eq!(unlinkat(args), 0);
+    }
     #[test]
     fn sticky_directory_requires_owner_or_fowner_capability() {
         let mut parent: libc::stat = unsafe { std::mem::zeroed() };

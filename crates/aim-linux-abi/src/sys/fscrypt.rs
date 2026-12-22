@@ -1149,6 +1149,9 @@ mod tests {
         assert_eq!(nonce(&plain), Err(errno(errno::ENODATA)));
 
         // generic/395: set, get back, set again; a different policy is EEXIST.
+        // An entry made and removed before leaves no directory without one.
+        mkdir("v1/before");
+        std::fs::remove_dir(host.join("v1/before")).unwrap();
         assert_eq!(set(&v1_dir, &policy, &root()), 0);
         assert_eq!(set(&v1_dir, &policy, &identity(0, 0)), 0);
         assert_eq!(

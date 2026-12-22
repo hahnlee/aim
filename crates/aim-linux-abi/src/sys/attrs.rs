@@ -1855,6 +1855,7 @@ mod tests {
                         let original = Some(a);
                         let k = Known {
                             ctime: (i as i64, 0),
+                            generation: None,
                             guest: None,
                             original,
                         };
