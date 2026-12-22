@@ -187,9 +187,8 @@ branch reach before creating writable and executable views of a stub island.
 
 [DATA reads](boot-status/performance.md#data-writes) with one buffer use
 Darwin read or pread after offset and verity checks. Writes check the
-writer lease before charging space and check the verity proof once after
-revalidating the pinned inode. Other metadata
-mutations retain their own proof checks. Truncation still removes file
+writer lease before charging space; while it is held the file has no
+verity, so reads and writes through a writable description look no proof up. Truncation still removes file
 capabilities but skips mode publication when no set-ID bits are present.
 
 [Kernel controls](boot-status/files.md#kernel-file-lookups), cgroup

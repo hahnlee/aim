@@ -450,11 +450,28 @@ no clear improvement. The median paired difference was +5 ms.
 
 ## DATA writes
 
-The regular-file owner probe wrote 1 MiB in 8 KiB chunks in 16 alternating
-pairs. Checking the proof once during transfer reduced median elapsed time
-from 654 to 576 µs. The 512-byte read phase was more variable (4.25 vs
-4.38 ms). The probe also verified offsets, writer exclusion during enable,
-and an I/O error for a corrupt proof.
+A writable description holds a writer lease, which is granted only for a
+file without verity and which an enable cannot pass. Its reads and writes
+therefore look no proof up. A write asks whether the lease's issuer still
+holds its end of the lease's pipe with an empty `write`, which takes 0.17 µs
+and wakes no reader; Darwin's `poll` of the same descriptor takes 4–5 µs, and
+10 µs with four threads polling.
+
+Guest CPU per call on a DATA file, best of nine batches in each of two
+boots per side, alternating (2026-12-22):
+
+| Call | Before | After |
+| --- | ---: | ---: |
+| `write`, 100 bytes | 4.90 µs | 1.32 µs |
+| `write`, 4 KiB | 4.96 µs | 1.38 µs |
+| `pwrite`, 4 KiB | 4.77 µs | 1.43 µs |
+| `pread`, 4 KiB, `O_RDWR` | 1.21 µs | 0.61 µs |
+| `read`, 4 KiB, `O_RDWR` | 1.78 µs | 0.94 µs |
+| `pread`, 4 KiB, `O_RDONLY` | 1.21 µs | 1.23 µs |
+
+The guest's system time until 7 s after boot completion was a median 20.2 s
+instead of 21.5 s in five boots per side; the ranges overlap (17.7–21.1
+against 20.5–22.7).
 
 Truncation skips mode publication on files without set-ID bits.
 Across 12 alternating pairs, CPU for 1,000 unprivileged size changes

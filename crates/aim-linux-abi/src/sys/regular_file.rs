@@ -154,8 +154,8 @@ impl Description {
         admission.writer_lease().map(Some).map_err(core)
     }
 
-    // Reject invalid modes and expired leases before reserving space.
-    // transfer checks the proof once, after revalidating the pinned inode.
+    // Reject invalid modes and expired leases before reserving space. A live
+    // lease also means that the file has no verity.
     pub(super) fn check_writer(&self) -> Result<(), Errno> {
         if !matches!(self.flags & 3, 1 | 2) {
             return Err(errno::EBADF);
@@ -165,14 +165,6 @@ impl Description {
             .ok_or(errno::EBADF)?
             .check_live()
             .map_err(io)
-    }
-
-    pub fn check_write(&self) -> Result<(), Errno> {
-        self.check_writer()?;
-        if self.store.lookup(self.identity).map_err(core)?.is_some() {
-            return Err(errno::EPERM);
-        }
-        Ok(())
     }
 }
 /// The filesystem beside /data that holds `host`: /metadata or /cache. They
@@ -487,8 +479,12 @@ impl Description {
         // No admission, as a Linux read or write takes no lock against an
         // open or an enable: an enable excludes writers, so this file's
         // bytes are the same on either side of one, and verity once
-        // enabled stays.
-        let enabled = self.store.lookup(self.identity).map_err(core)?;
+        // enabled stays. While this description holds a writer lease, which
+        // is only granted without verity, there is none to look up.
+        let enabled = match self.writer {
+            Some(_) => None,
+            None => self.store.lookup(self.identity).map_err(core)?,
+        };
         if write && enabled.is_some() {
             return Err(errno::EPERM);
         }

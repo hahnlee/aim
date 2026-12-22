@@ -4,6 +4,9 @@ use super::*;
 use crate::{inode_lease::Identity, pipe_identity};
 use Operation::{AdoptWriter, Denial, Exclusive, Writer};
 
+/// sys/fcntl.h.
+const F_SETNOSIGPIPE: i32 = 73;
+
 struct Claim {
     reader: PrivateFd,
     kind: Operation,
@@ -103,6 +106,11 @@ impl Registry {
             return Err(error(libc::EBUSY));
         }
         let (reader, writer) = crate::private_fd::pipe()?;
+        // `WriterLease::check_live` writes to the pipe. The flag belongs to
+        // the open description, so every holder's copy has it.
+        if unsafe { libc::fcntl(writer.as_raw_fd(), F_SETNOSIGPIPE, 1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         let fd = reader.as_raw_fd();
         let event = libc::kevent {
             ident: fd as _,
