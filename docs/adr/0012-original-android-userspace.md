@@ -86,8 +86,11 @@ programs, and implement only what lies below it.
      `org.apache.http.legacy` and six `speed` apps); the `oat` node
      uses each original header except for the services.jar filter
      (`speed` for full AOT coverage). It writes an
-     overlay manifest `image/overlay.toml` includes. The `verify` ones stay:
-     their vdex is used as it is. The runtime still differs from the
+     overlay manifest `image/overlay.toml` includes. The 28 `verify` apps
+     that ship a profile in their APK are compiled with it
+     (`speed-profile`), as a device vendor may preopt them, instead of
+     waiting for background dexopt; the APKs are unchanged. The other
+     `verify` ones stay: their vdex is used as it is. The runtime still differs from the
      original's in one respect: without userfaultfd it uses the copying
      collector with read barriers instead of CMC, so ART also opens no
      original odex (#442). The derived product's `product/etc/build.prop`

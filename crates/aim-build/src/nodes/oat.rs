@@ -11,6 +11,11 @@
 //! (`<jar>.prof` for `speed-profile`) and its app image where the original
 //! ships one. `verify` oat files stay: their vdex is still used.
 //!
+//! An app that ships a profile in its APK ([`oat_profile`]) is compiled
+//! with it (`speed-profile`, with an app image), as a device does in the
+//! background once the app has run. In the image its code is translated
+//! once and shared, which that under /data is not.
+//!
 //! Compile the edited services.jar with speed. Its profile still guides
 //! layout. Round-trip it through profman's text form to replace the
 //! original dex checksums with those of the edited jar.
@@ -33,7 +38,7 @@
 //! includes beside the app, so that the node needs neither as an input.
 
 use super::boot_image::{Dex2oat, boot_image_location, oat_dex_locations, oat_key};
-use super::device_services;
+use super::{device_services, oat_profile};
 use crate::graph::{Action, Ctx, Dep, Node};
 use crate::log::Log;
 use aim_android_image::assemble::force_remove;
@@ -76,7 +81,7 @@ pub fn node() -> Node {
         inputs: Vec::new(),
         outputs: vec![out()],
         tools: Vec::new(),
-        recipe: 5,
+        recipe: 6,
         action: Action::Oat,
         boot: true,
     }
@@ -94,6 +99,8 @@ struct Job {
     app_image: bool,
     /// One of the device's apps, whose files go to its own manifest.
     app: bool,
+    /// The profile the APK ships, for an original without code.
+    profile: Option<Vec<u8>>,
 }
 
 impl Job {
@@ -124,17 +131,27 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
     let mut jobs = Vec::new();
     for odex in odexes {
         let host = image.join(&odex[1..]);
-        let filter = oat_key(&host, "compiler-filter")?;
+        let mut filter = oat_key(&host, "compiler-filter")?;
         let original = strip_checksums(&oat_key(&host, "classpath")?);
         let context = with_device_services(&original);
-        if filter == "verify" && context == original {
-            continue;
+        let dex = oat_dex_locations(&host)?.swap_remove(0);
+        let mut profile = None;
+        if filter == "verify" {
+            if dex.ends_with(".apk") {
+                profile = oat_profile::embedded(&image.join(&dex[1..]))?;
+            }
+            if profile.is_some() {
+                filter = "speed-profile".into();
+            } else if context == original {
+                continue;
+            }
         }
         jobs.push(Job {
-            dex: oat_dex_locations(&host)?.swap_remove(0),
+            dex,
             context,
             bcp: oat_key(&host, "bootclasspath")?,
-            app_image: host.with_extension("art").is_file(),
+            app_image: profile.is_some() || host.with_extension("art").is_file(),
+            profile,
             filter,
             odex,
             app: false,
@@ -160,6 +177,7 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
         bcp: bcp.clone(),
         app_image: false,
         app: false,
+        profile: None,
     });
     // The device's APKs.
     for app in &device_services::APPS {
@@ -172,6 +190,7 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
             bcp: bcp.clone(),
             app_image: false,
             app: true,
+            profile: None,
         });
     }
 
@@ -267,6 +286,12 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
             let guest = format!("{dir}/{}.{extension}", job.stem());
             let produced = staged.join("root").join(&guest[1..]);
             match (image.join(&guest[1..]).is_file(), produced.is_file()) {
+                (true, true) if job.profile.is_some() => write!(
+                    entries,
+                    "\n[[replace]]\npath = \"{guest}\"\nsource = \"{}\"\nreason = \"compiled ahead (speed-profile) with the profile the app ships, which the original leaves to background dexopt\"\n",
+                    relative(&out.join("root").join(&guest[1..])),
+                )
+                .unwrap(),
                 (true, true) => write!(
                     entries,
                     "\n[[replace]]\npath = \"{guest}\"\nsource = \"{}\"\nreason = \"compiled again ({}) for the ART exception's runtime and boot image, whose checksums the original's code names\"\n",
@@ -275,6 +300,12 @@ pub fn run(ctx: &Ctx, log: &mut Log) -> Result<(), String> {
                 )
                 .unwrap(),
                 (true, false) => return Err(format!("dex2oat wrote no {guest}")),
+                (false, true) if job.profile.is_some() => write!(
+                    entries,
+                    "\n[[add]]\npath = \"{guest}\"\nsource = \"{}\"\nreason = \"the app image of the code compiled with the app's own profile\"\n",
+                    relative(&out.join("root").join(&guest[1..])),
+                )
+                .unwrap(),
                 (false, true) if !image.join(&job.dex[1..]).exists() => write!(
                     entries,
                     "\n[[add]]\npath = \"{guest}\"\nsource = \"{}\"\nreason = \"the device's own code compiled ({})\"\n",
@@ -332,7 +363,10 @@ fn compile(
         format!("--oat-file=/data/out/{stem}.odex"),
         format!("--oat-location={}", job.odex),
     ];
-    if job.filter == "speed-profile" {
+    if let Some(profile) = &job.profile {
+        fs::write(dir.join(format!("data/prof/{stem}.prof")), profile)
+            .map_err(|e| e.to_string())?;
+    } else if job.filter == "speed-profile" {
         let apk = if original {
             format!("/data/original{}", job.dex)
         } else {
@@ -357,6 +391,8 @@ fn compile(
                 format!("--reference-profile-file=/data/prof/{stem}.prof"),
             ],
         )?;
+    }
+    if job.filter == "speed-profile" {
         args.push(format!("--profile-file=/data/prof/{stem}.prof"));
     }
     if job.app_image {
