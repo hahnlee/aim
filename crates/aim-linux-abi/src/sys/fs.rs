@@ -2181,7 +2181,9 @@ pub(super) fn stat_resolved_parent(r: &vfs::Resolved) -> Result<libc::stat, errn
     resolved_parent(r).map(|(_, stat)| stat)
 }
 
-fn resolved_parent(r: &vfs::Resolved) -> Result<(Option<CString>, libc::stat), errno::Errno> {
+pub(super) fn resolved_parent(
+    r: &vfs::Resolved,
+) -> Result<(Option<CString>, libc::stat), errno::Errno> {
     let parent = |path: &[u8]| -> Result<Vec<u8>, errno::Errno> {
         match path.iter().rposition(|&byte| byte == b'/') {
             Some(0) => Ok(b"/".to_vec()),

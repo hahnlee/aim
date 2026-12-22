@@ -23,29 +23,28 @@ const EOPNOTSUPP: i64 = 95;
 const ENODATA: i64 = 61;
 const EFBIG: i64 = 27;
 
-fn resolve_w(dirfd: u64, path: u64, follow: bool) -> Result<Resolved, i64> {
-    // SAFETY: guest path pointer.
-    let owned = guest_cstr(path).map_err(|error| -(error as i64))?;
-    resolve_w_bytes(dirfd, &owned, follow)
-}
-/// [`resolve_w`] of a name to be created (`vfs::resolve_new`).
-fn resolve_new(dirfd: u64, path: u64) -> Result<Resolved, i64> {
+/// A name to be created (`filename_create`): an existing one is EEXIST even
+/// on a read-only mount.
+fn resolve_new(dirfd: u64, path: u64, id: &super::cred::Identity) -> Result<Resolved, i64> {
     // SAFETY: guest path pointer.
     let p = guest_cstr(path).map_err(|error| -(error as i64))?;
-    if !p.starts_with(b"/") && super::fdtab::is_hidden(dirfd as i32) {
-        return Err(-(crate::errno::EBADF as i64));
+    let r = resolve_target(dirfd, &p, id)?;
+    match check_writable(&r) {
+        Err(_) if super::fs::stat_resolved(&r, false).is_ok() => {
+            Err(-(crate::errno::EEXIST as i64))
+        }
+        writable => writable.map(|()| r),
     }
-    let r = vfs::resolve_new(dirfd as i32, &p).map_err(|e| -(e as i64))?;
-    check_writable(&r)?;
-    Ok(r)
 }
-fn resolve_w_bytes(dirfd: u64, p: &[u8], follow: bool) -> Result<Resolved, i64> {
+/// A name to be created or replaced (`vfs::resolve_checked_new`).
+fn resolve_target(dirfd: u64, p: &[u8], id: &super::cred::Identity) -> Result<Resolved, i64> {
     if !p.starts_with(b"/") && super::fdtab::is_hidden(dirfd as i32) {
         return Err(-(crate::errno::EBADF as i64));
     }
-    let r = vfs::resolve(dirfd as i32, p, follow).map_err(|e| -(e as i64))?;
-    check_writable(&r)?;
-    Ok(r)
+    vfs::resolve_checked_new(dirfd as i32, p, false, |directory, known| {
+        attrs::search(directory, id, attrs::FS, known)
+    })
+    .map_err(|e| -(e as i64))
 }
 
 /// The directory `r` is in. The walk already followed its symlinks: reuse
@@ -66,22 +65,45 @@ fn walked_parent(r: &Resolved) -> Option<Resolved> {
         unlocked: false,
     })
 }
-fn mkdir_parent(r: &Resolved) -> Option<(std::ffi::CString, libc::stat)> {
+/// The directory `r` is in, by a walk where the one to `r` does not give it.
+fn parent_of(r: &Resolved) -> Result<Resolved, i64> {
+    if let Some(parent) = walked_parent(r) {
+        return Ok(parent);
+    }
+    let parent = std::path::Path::new(&r.guest).parent().unwrap();
+    vfs::resolve(
+        vfs::LINUX_AT_FDCWD,
+        parent.as_os_str().as_encoded_bytes(),
+        true,
+    )
+    .map_err(|error| -i64::from(error))
+}
+/// `may_create`: an existing `r` is EEXIST, else making it takes write and
+/// search permission on its directory. Gives that directory, for
+/// [`attrs::created_with`].
+fn may_create(
+    r: &Resolved,
+    id: &super::cred::Identity,
+) -> Result<Option<(std::ffi::CString, libc::stat)>, i64> {
     if !attrs::recording() {
-        return None;
+        return Ok(None);
     }
-    let parent = walked_parent(r)?;
-    let host = Host::Path(&parent.host);
-    let mut stat = attrs::host_stat(host).ok()?;
-    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return None;
+    let (host, directory) = super::fs::resolved_parent(r).map_err(|error| -i64::from(error))?;
+    if !directory_permits(&directory, 3, id) {
+        return Err(-(if super::fs::stat_resolved(r, false).is_ok() {
+            crate::errno::EEXIST
+        } else {
+            crate::errno::EACCES
+        } as i64));
     }
-    attrs::apply(host, || parent.guest.clone(), &mut stat);
-    Some((parent.host, stat))
+    Ok(host.map(|host| (host, directory)))
 }
 
 pub fn mkdirat(a: [u64; 6]) -> i64 {
-    match resolve_new(a[0], a[1]) {
+    mkdirat_as(a, &super::cred::current())
+}
+fn mkdirat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
+    match resolve_new(a[0], a[1], id) {
         Ok(r) => {
             if let Some(result) = devpts_make(&r) {
                 return result;
@@ -91,6 +113,10 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
                     .map(|_| 0)
                     .unwrap_or_else(|error| -(error as i64));
             }
+            let parent = match may_create(&r, id) {
+                Ok(parent) => parent,
+                Err(error) => return error,
+            };
             if let Err(error) = super::tracefs::prepare_mkdir(&r.guest) {
                 return -(error as i64);
             }
@@ -107,7 +133,6 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
                 let host = Host::Path(&r.host);
                 // The host's group and other bits (its umask applied), the
                 // owner bits and S_ISVTX the guest asked for.
-                let parent = mkdir_parent(&r);
                 if let Err(error) = attrs::created_with(
                     host,
                     || r.guest.clone(),
@@ -133,8 +158,11 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
 }
 
 pub fn mknodat(a: [u64; 6]) -> i64 {
+    mknodat_as(a, &super::cred::current())
+}
+fn mknodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     let mode = a[2] as u32;
-    let r = match resolve_new(a[0], a[1]) {
+    let r = match resolve_new(a[0], a[1], id) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -146,13 +174,17 @@ pub fn mknodat(a: [u64; 6]) -> i64 {
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64));
     }
+    let parent = match may_create(&r, id) {
+        Ok(parent) => parent,
+        Err(error) => return error,
+    };
     let res = mknod_host(&r, mode);
     if res == 0 {
         let host = Host::Path(&r.host);
         if let Err(error) = attrs::created_with(
             host,
             || r.guest.clone(),
-            None,
+            parent.as_ref().map(|(path, stat)| (path.as_c_str(), stat)),
             |made| Some(super::fs::created_mode(made, mode)),
         ) {
             return -(error as i64);
@@ -256,23 +288,17 @@ fn sticky_permits(parent: &libc::stat, target: &libc::stat, id: &super::cred::Id
         || id.uid[3] == target.st_uid
         || id.cap_eff & (1 << 3) != 0
 }
-fn unlink_permissions(
-    parent: &Resolved,
-    target: &Result<libc::stat, i64>,
+/// `may_delete`'s permissions: removing `target` from `directory`.
+fn may_delete(
+    directory: &libc::stat,
+    target: &libc::stat,
     id: &super::cred::Identity,
 ) -> Result<(), i64> {
-    if !attrs::recording() {
-        return Ok(());
-    }
-    let directory = super::fs::stat_resolved(parent, true)?;
-    let target = target.as_ref().map_err(|error| *error)?;
-    if !directory_permits(&directory, 3, id) {
+    if !directory_permits(directory, 3, id) {
         return Err(-crate::errno::EACCES as i64);
     }
-    if directory.st_mode as u32 & libc::S_ISVTX as u32 != 0 {
-        if !sticky_permits(&directory, target, id) {
-            return Err(-EPERM);
-        }
+    if !sticky_permits(directory, target, id) {
+        return Err(-EPERM);
     }
     Ok(())
 }
@@ -335,19 +361,9 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
             if let Some(result) = devpts_remove(&r, a[2] & AT_REMOVEDIR != 0) {
                 return result;
             }
-            let parent = match walked_parent(&r) {
-                Some(parent) => parent,
-                None => {
-                    let parent = std::path::Path::new(&r.guest).parent().unwrap();
-                    match vfs::resolve(
-                        crate::vfs::LINUX_AT_FDCWD,
-                        parent.as_os_str().as_encoded_bytes(),
-                        true,
-                    ) {
-                        Ok(parent) => parent,
-                        Err(error) => return -i64::from(error),
-                    }
-                }
+            let parent = match parent_of(&r) {
+                Ok(parent) => parent,
+                Err(error) => return error,
             };
             if let Err(error) = check_writable(&parent) {
                 return error;
@@ -360,13 +376,16 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
                     Err(error) => error,
                 };
             }
-            if let Err(error) = unlink_permissions(&parent, &target, id) {
-                return error;
-            }
             let target = match target {
                 Ok(target) => target,
                 Err(error) => return error,
             };
+            if attrs::recording()
+                && let Err(error) = super::fs::stat_resolved(&parent, true)
+                    .and_then(|directory| may_delete(&directory, &target, id))
+            {
+                return error;
+            }
             let directory = target.st_mode & libc::S_IFMT == libc::S_IFDIR;
             if a[2] & AT_REMOVEDIR != 0 && !directory {
                 return -crate::errno::ENOTDIR as i64;
@@ -421,6 +440,9 @@ fn unlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
 }
 
 pub fn symlinkat(a: [u64; 6]) -> i64 {
+    symlinkat_as(a, &super::cred::current())
+}
+fn symlinkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     // SAFETY: guest string; the target is stored verbatim (guest-relative).
     let owned_target = match guest_cstr(a[0]) {
         Ok(bytes) => bytes,
@@ -430,7 +452,7 @@ pub fn symlinkat(a: [u64; 6]) -> i64 {
     let Ok(t) = std::ffi::CString::new(target) else {
         return -(EINVAL as i64);
     };
-    match resolve_new(a[1], a[2]) {
+    match resolve_new(a[1], a[2], id) {
         Ok(r) => {
             if let Some(result) = devpts_make(&r) {
                 return result;
@@ -440,12 +462,21 @@ pub fn symlinkat(a: [u64; 6]) -> i64 {
                     .map(|_| 0)
                     .unwrap_or_else(|error| -(error as i64));
             }
+            let parent = match may_create(&r, id) {
+                Ok(parent) => parent,
+                Err(error) => return error,
+            };
             // SAFETY: host path.
             let res = errno::check(super::inotify::direct::create(&r.host, false, || unsafe {
                 libc::symlink(t.as_ptr(), r.host.as_ptr())
             }) as i64);
             if res == 0 {
-                if let Err(error) = attrs::created(Host::Path(&r.host), || r.guest.clone(), None) {
+                if let Err(error) = attrs::created_with(
+                    Host::Path(&r.host),
+                    || r.guest.clone(),
+                    parent.as_ref().map(|(path, stat)| (path.as_c_str(), stat)),
+                    |_| None,
+                ) {
                     return -(error as i64);
                 }
             }
@@ -484,6 +515,9 @@ fn may_linkat(old: &Resolved, id: &super::cred::Identity) -> Result<(), i64> {
 }
 
 pub fn linkat(a: [u64; 6]) -> i64 {
+    linkat_as(a, &super::cred::current())
+}
+fn linkat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     let flags = a[4];
     if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
         return -(EINVAL as i64);
@@ -495,17 +529,16 @@ pub fn linkat(a: [u64; 6]) -> i64 {
     if flags & AT_EMPTY_PATH != 0 && old_path.is_empty() && super::fdtab::is_hidden(a[0] as i32) {
         return -(crate::errno::EBADF as i64);
     }
-    // SAFETY: guest path pointer.
     let empty = flags & AT_EMPTY_PATH != 0 && old_path.is_empty();
     let old = if empty {
         None
     } else {
-        match resolve_w_bytes(a[0], &old_path, flags & AT_SYMLINK_FOLLOW != 0) {
+        match resolve_metadata(a[0] as i32, &old_path, flags & AT_SYMLINK_FOLLOW != 0, id) {
             Ok(r) => Some(r),
             Err(e) => return e,
         }
     };
-    let new = match resolve_new(a[2], a[3]) {
+    let new = match resolve_new(a[2], a[3], id) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -572,6 +605,9 @@ pub fn linkat(a: [u64; 6]) -> i64 {
     }
     match (fd, old) {
         (Some(fd), _) => {
+            if let Err(error) = may_create(&new, id) {
+                return error;
+            }
             if let Err(error) = super::fscrypt::link(Host::Fd(fd), &new.host) {
                 return -(error as i64);
             }
@@ -579,7 +615,7 @@ pub fn linkat(a: [u64; 6]) -> i64 {
         }
         // SAFETY: host paths.
         (None, Some(old)) => {
-            if let Err(error) = may_linkat(&old, &super::cred::current()) {
+            if let Err(error) = may_linkat(&old, id).and_then(|()| may_create(&new, id)) {
                 return error;
             }
             if let Err(error) = super::fscrypt::link(Host::Path(&old.host), &new.host) {
@@ -624,7 +660,61 @@ fn fd_in_bpffs(fd: i32) -> bool {
     vfs::guest_path_of_host(host).is_some_and(|guest| in_bpffs(&guest))
 }
 
+/// `vfs_rename`'s checks: `old` leaves its directory and `new` is made in,
+/// or replaced or exchanged from, its own. A directory that changes parents
+/// has its `..` written.
+fn may_rename(
+    old: &Resolved,
+    new: &Resolved,
+    flags: u64,
+    id: &super::cred::Identity,
+) -> Result<(), i64> {
+    if !attrs::recording() {
+        return Ok(());
+    }
+    let source = super::fs::stat_resolved(old, false)?;
+    let target = match super::fs::stat_resolved(new, false) {
+        Ok(_) if flags & RENAME_NOREPLACE != 0 => return Err(-(crate::errno::EEXIST as i64)),
+        Ok(target) => Some(target),
+        Err(error) if error == -(ENOENT as i64) && flags & RENAME_EXCHANGE == 0 => None,
+        Err(error) => return Err(error),
+    };
+    if target.is_some_and(|target| (target.st_dev, target.st_ino) == (source.st_dev, source.st_ino))
+    {
+        return Ok(());
+    }
+    let (from, to) = (parent_of(old)?, parent_of(new)?);
+    let moved = from.guest != to.guest;
+    let from = super::fs::stat_resolved(&from, true)?;
+    let to = if moved {
+        super::fs::stat_resolved(&to, true)?
+    } else {
+        from
+    };
+    may_delete(&from, &source, id)?;
+    match &target {
+        Some(target) => may_delete(&to, target, id)?,
+        None if !directory_permits(&to, 3, id) => return Err(-(crate::errno::EACCES as i64)),
+        None => {}
+    }
+    let keeps_parent = |stat: &libc::stat| {
+        !moved || stat.st_mode & libc::S_IFMT != libc::S_IFDIR || directory_permits(stat, 2, id)
+    };
+    if !keeps_parent(&source)
+        || flags & RENAME_EXCHANGE != 0 && !target.as_ref().is_none_or(keeps_parent)
+    {
+        return Err(-(crate::errno::EACCES as i64));
+    }
+    if vfs::is_mountpoint(&old.guest) || vfs::is_mountpoint(&new.guest) {
+        return Err(-(crate::errno::EBUSY as i64));
+    }
+    Ok(())
+}
+
 pub fn renameat2(a: [u64; 6]) -> i64 {
+    renameat2_as(a, &super::cred::current())
+}
+fn renameat2_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
     let flags = a[4];
     if flags & RENAME_WHITEOUT != 0 {
         return -EOPNOTSUPP;
@@ -634,13 +724,27 @@ pub fn renameat2(a: [u64; 6]) -> i64 {
     {
         return -(EINVAL as i64);
     }
-    let old = match resolve_w(a[0], a[1], false) {
-        Ok(r) => r,
-        Err(e) => return e,
+    let resolved = || {
+        let old_path = guest_cstr(a[1]).map_err(|error| -(error as i64))?;
+        let new_path = guest_cstr(a[3]).map_err(|error| -(error as i64))?;
+        let old = resolve_metadata(a[0] as i32, &old_path, false, id)?;
+        let new = resolve_target(a[2], &new_path, id)?;
+        check_writable(&new)?;
+        // Neither is `/`, `.` or `..`.
+        for path in [&old_path, &new_path] {
+            let mut names = path.split(|&byte| byte == b'/').rev();
+            if matches!(
+                names.find(|name| !name.is_empty()),
+                None | Some(b"." | b"..")
+            ) {
+                return Err(-(crate::errno::EBUSY as i64));
+            }
+        }
+        Ok((old, new))
     };
-    let new = match resolve_new(a[2], a[3]) {
-        Ok(r) => r,
-        Err(e) => return e,
+    let (old, new) = match resolved() {
+        Ok(paths) => paths,
+        Err(error) => return error,
     };
     // devpts is its own mount and has no rename.
     match (devpts_entry(&old).is_some(), devpts_entry(&new).is_some()) {
@@ -665,6 +769,9 @@ pub fn renameat2(a: [u64; 6]) -> i64 {
         }
         (Some(_), None) | (None, Some(_)) => return -EXDEV,
         _ => {}
+    }
+    if let Err(error) = may_rename(&old, &new, flags, id) {
+        return error;
     }
     if vfs::cgroup(&old.guest).is_some() || vfs::cgroup(&new.guest).is_some() {
         // kernfs_iop_rename takes no flags.
@@ -1847,6 +1954,24 @@ pub fn flock(a: [u64; 6]) -> i64 {
 const UTIME_NOW: i64 = (1 << 30) - 1;
 const UTIME_OMIT: i64 = (1 << 30) - 2;
 
+/// `vfs_utimes` for the inode of `stat`: its owner sets any time, a writer
+/// only both to now.
+fn may_set_times(
+    stat: &libc::stat,
+    times: &[libc::timespec; 2],
+    id: &super::cred::Identity,
+) -> Result<(), i64> {
+    if id.uid[attrs::FS] == stat.st_uid || id.cap_eff & (1 << 3) != 0 {
+        Ok(())
+    } else if !times.iter().all(|time| time.tv_nsec == libc::UTIME_NOW) {
+        Err(-EPERM)
+    } else if attrs::permits(stat, 2, id, attrs::FS) {
+        Ok(())
+    } else {
+        Err(-(crate::errno::EACCES as i64))
+    }
+}
+
 pub fn utimensat(a: [u64; 6]) -> i64 {
     let (dirfd, path, times, flags) = (a[0] as i32, a[1], a[2], a[3]);
     let mut ts = [libc::timespec {
@@ -1866,6 +1991,10 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
                 },
             };
         }
+    }
+    // Not even the path is checked.
+    if ts.iter().all(|time| time.tv_nsec == libc::UTIME_OMIT) {
+        return 0;
     }
     let copied_path = if path == 0 {
         None
@@ -1898,26 +2027,12 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
         // A virtual control has no independently settable host timestamps.
         // Never pass the parent directory to futimens.
         if super::fdtab::path_reference(dirfd).is_some_and(|r| r.is_control()) {
-            return if ts.iter().all(|t| t.tv_nsec == libc::UTIME_OMIT) {
-                0
-            } else {
-                -(crate::errno::EOPNOTSUPP as i64)
-            };
+            return -(crate::errno::EOPNOTSUPP as i64);
         }
         if let Some(reference) = super::fdtab::character_reference(dirfd) {
             return character_mutation(dirfd, &reference, |host, stat| {
-                if ts.iter().all(|time| time.tv_nsec == libc::UTIME_OMIT) {
-                    return 0;
-                }
-                let id = super::cred::current();
-                let owner = id.uid[3] == stat.st_uid || id.cap_eff & (1 << 3) != 0;
-                if !owner {
-                    if !ts.iter().all(|time| time.tv_nsec == libc::UTIME_NOW) {
-                        return -EPERM;
-                    }
-                    if !attrs::permits(stat, 2, &id, attrs::FS) {
-                        return -(crate::errno::EACCES as i64);
-                    }
+                if let Err(error) = may_set_times(stat, &ts, &super::cred::current()) {
+                    return error;
                 }
                 let Host::Path(path) = host else {
                     unreachable!()
@@ -1937,13 +2052,22 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
                 .map(|_| 0)
                 .unwrap_or_else(|error| -(error as i64));
         }
+        if attrs::recording()
+            && let Err(error) =
+                metadata_stat(Host::Fd(dirfd), &fd_guest(dirfd).unwrap_or_default(), true)
+                    .and_then(|stat| may_set_times(&stat, &ts, &super::cred::current()))
+        {
+            return error;
+        }
         // SAFETY: futimens with local timespecs.
         return errno::check(unsafe { libc::futimens(dirfd, ts.as_ptr()) } as i64);
     }
-    let r = match resolve_w_bytes(
-        dirfd as u64,
+    let id = super::cred::current();
+    let r = match resolve_metadata(
+        dirfd,
         copied_path.as_ref().unwrap(),
         flags & AT_SYMLINK_NOFOLLOW == 0,
+        &id,
     ) {
         Ok(r) => r,
         Err(e) => return e,
@@ -1952,6 +2076,12 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
         return super::fuse_client::times(&route, None, None, &ts)
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64));
+    }
+    if attrs::recording()
+        && let Err(error) = super::fs::stat_resolved(&r, flags & AT_SYMLINK_NOFOLLOW == 0)
+            .and_then(|stat| may_set_times(&stat, &ts, &id))
+    {
+        return error;
     }
     let hflags = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         libc::AT_SYMLINK_NOFOLLOW
@@ -3508,6 +3638,115 @@ mod unlink_permission_tests {
         assert_eq!(unlinkat_as(args, &id), -EPERM);
         id.cap_eff = 1 << 3;
         assert_eq!(unlinkat_as(args, &id), 0);
+        std::fs::remove_dir_all(&host).unwrap();
+    }
+    #[test]
+    fn creation_and_rename_check_the_directories_they_change() {
+        use std::ffi::CString;
+        let (_guard, view) = crate::vfs::test_view();
+        let base = format!("/data/create-dac-{}", std::process::id());
+        let host = view.join("data").join(base.trim_start_matches("/data/"));
+        let make = |suffix: &str, uid, mode| {
+            std::fs::create_dir_all(host.join(suffix)).unwrap();
+            let path = CString::new(host.join(suffix).as_os_str().as_encoded_bytes()).unwrap();
+            super::super::attrs::record(
+                super::super::attrs::Host::Path(&path),
+                || format!("{base}/{suffix}"),
+                super::super::attrs::Attr {
+                    uid: Some(uid),
+                    gid: Some(uid),
+                    mode: Some(mode),
+                },
+            );
+        };
+        make("root", 0, 0o755);
+        make("shut", 0, 0o700);
+        make("shut/open", 0, 0o777);
+        make("sticky", 0, 0o1777);
+        make("own", 3000, 0o700);
+        make("own/theirs", 0, 0o755);
+        make("own/sub", 3000, 0o700);
+        for file in ["root/f", "shut/open/f", "sticky/f", "own/f"] {
+            std::fs::write(host.join(file), b"").unwrap();
+        }
+        let mut id = super::super::cred::Identity::default();
+        id.uid = [3000; 4];
+        id.gid = [3000; 4];
+        id.cap_eff = 0;
+        let c = |name: &str| CString::new(format!("{base}/{name}")).unwrap();
+        let cwd = crate::vfs::LINUX_AT_FDCWD as u64;
+        let mkdir = |name: &str| mkdirat_as([cwd, c(name).as_ptr() as u64, 0o700, 0, 0, 0], &id);
+        let mkfifo = |name: &str| {
+            let mode = libc::S_IFIFO as u64 | 0o600;
+            mknodat_as([cwd, c(name).as_ptr() as u64, mode, 0, 0, 0], &id)
+        };
+        let symlink = |name: &str| {
+            symlinkat_as(
+                [
+                    c("x").as_ptr() as u64,
+                    cwd,
+                    c(name).as_ptr() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+                &id,
+            )
+        };
+        let link = |old: &str, new: &str| {
+            let (old, new) = (c(old), c(new));
+            linkat_as(
+                [cwd, old.as_ptr() as u64, cwd, new.as_ptr() as u64, 0, 0],
+                &id,
+            )
+        };
+        let rename = |old: &str, new: &str, flags| {
+            let (old, new) = (c(old), c(new));
+            renameat2_as(
+                [cwd, old.as_ptr() as u64, cwd, new.as_ptr() as u64, flags, 0],
+                &id,
+            )
+        };
+        let (eacces, eexist) = (
+            -(crate::errno::EACCES as i64),
+            -(crate::errno::EEXIST as i64),
+        );
+        for directory in ["root", "shut/open"] {
+            let new = format!("{directory}/new");
+            assert_eq!(mkdir(&new), eacces, "{directory}");
+            assert_eq!(mkfifo(&new), eacces, "{directory}");
+            assert_eq!(symlink(&new), eacces, "{directory}");
+            assert_eq!(link("own/f", &new), eacces, "{directory}");
+            assert_eq!(rename("own/f", &new, 0), eacces, "{directory}");
+            assert_eq!(
+                rename(&format!("{directory}/f"), "own/new", 0),
+                eacces,
+                "{directory}"
+            );
+        }
+        // An existing name is EEXIST before its directory's permissions.
+        assert_eq!(mkdir("root/f"), eexist);
+        assert_eq!(symlink("root/f"), eexist);
+        assert_eq!(link("own/f", "root/f"), eexist);
+        assert_eq!(rename("own/f", "root/f", RENAME_NOREPLACE), eexist);
+        assert_eq!(rename("own/f", "root/f", 0), eacces);
+        // Another's entry in a sticky directory neither leaves nor is replaced.
+        assert_eq!(rename("sticky/f", "sticky/g", 0), -EPERM);
+        assert_eq!(rename("own/f", "sticky/f", 0), -EPERM);
+        // A directory keeps its parent unless it can be written.
+        assert_eq!(rename("own/theirs", "own/sub/theirs", 0), eacces);
+        assert_eq!(rename("own/theirs", "own/renamed", 0), 0);
+        assert_eq!(rename("own/f", "own/sub", RENAME_EXCHANGE), 0);
+        assert_eq!(rename("own/f", "own/sub", RENAME_EXCHANGE), 0);
+        for name in ["own/sub/.", "own/sub/.."] {
+            assert_eq!(rename(name, "own/new", 0), -(crate::errno::EBUSY as i64));
+        }
+        assert_eq!(rename("own/missing", "root/new", 0), -(ENOENT as i64));
+        assert_eq!(mkdir("own/made"), 0);
+        assert_eq!(mkfifo("own/fifo"), 0);
+        assert_eq!(symlink("sticky/link"), 0);
+        assert_eq!(link("own/f", "own/link"), 0);
+        assert_eq!(rename("own/f", "sticky/new", 0), 0);
         std::fs::remove_dir_all(&host).unwrap();
     }
     #[test]

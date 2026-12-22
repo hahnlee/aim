@@ -3260,11 +3260,6 @@ fn link_target(host: &Path, area: Area) -> ImageNode {
 pub fn resolve(dirfd: i32, path: &[u8], follow_last: bool) -> Result<Resolved, Errno> {
     resolve_inner(dirfd, path, follow_last, false, false, None, |_, _| Ok(()))
 }
-/// [`resolve`] of a path whose last component is to be created: in a
-/// locked directory (fscrypt) that is ENOKEY, unless it names an entry.
-pub fn resolve_new(dirfd: i32, path: &[u8]) -> Result<Resolved, Errno> {
-    resolve_inner(dirfd, path, false, false, true, None, |_, _| Ok(()))
-}
 /// Resolve from the actual cwd/dirfd and check each searched directory, including
 /// directories visited before a symlink or dot-dot changes the resolved path.
 /// `check` gets the directory's path by its host names, as [`lookup`] maps
@@ -3310,8 +3305,8 @@ pub(crate) fn resolve_for_open(
     Ok((resolved, stat))
 }
 
-/// [`resolve_checked`] of a path whose last component may be created, as
-/// [`resolve_new`].
+/// [`resolve_checked`] of a path whose last component may be created: in a
+/// locked directory (fscrypt) that is ENOKEY, unless it names an entry.
 pub fn resolve_checked_new(
     dirfd: i32,
     path: &[u8],
