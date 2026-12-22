@@ -129,7 +129,8 @@ aim-f2fs = { path = "crates/aim-f2fs" }
 aim-emulated-storage = { path = "crates/aim-emulated-storage" }
 libc = "0.2"
 log = "0.4"
-sha2 = "0.10"
+# sha2 0.10 gates its ARM64 hardware backend behind asm.
+sha2 = { version = "0.10", features = ["asm"] }
 static_assertions = "1"
 
 # The host crates: incremental, so a branch switch recompiles only what
