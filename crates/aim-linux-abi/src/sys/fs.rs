@@ -3056,12 +3056,24 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             }
         } as i64);
     }
-    let pin = match fdtab::pin_guest(original) {
+    use std::os::fd::AsRawFd;
+    // A regular file's nonblocking lock needs neither a duplicate that
+    // outlives a close nor the file's fasync.
+    let nonblocking = matches!(cmd, F_GETLK | F_SETLK | F_OFD_GETLK | F_OFD_SETLK);
+    let pin = match if nonblocking {
+        fdtab::pin_guest_io(original)
+    } else {
+        fdtab::pin_guest(original)
+    } {
         Ok(pin) => pin,
         Err(error) => return -(error as i64),
     };
-    use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();
+    if nonblocking
+        && (matches!(pin.kind(), Some(Kind::Regular(_))) || pin.regular_access().is_some())
+    {
+        return lock(fd, cmd, arg);
+    }
     if let Some(Kind::Path(path)) = fdtab::get(fd) {
         if cmd == F_GETFL {
             return path.flags as i64;

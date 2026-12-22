@@ -502,6 +502,24 @@ CPU for 2,000 complete `/proc/self/fd` listings fell from 55.38 to
 22.12 ms. The same processes took 66.07 and 66.16 ms for 30,000
 dup/close pairs. Each guest ran four batches.
 
+## Requests on known descriptors
+
+The guest's fd table already says what most descriptors are. A FUSE marker
+is asked of a descriptor (`getsockopt`) only when the table has no entry or
+a socket for it, and a nonblocking record lock on a regular file borrows the
+descriptor instead of duplicating it and does not stat it for its fasync.
+Guest medians, both builds in alternating boots:
+
+| Request | Before | After |
+|---|---:|---:|
+| `F_OFD_SETLK` | 0.99 µs | 0.31 µs |
+| `BINDER_VERSION` | 2.39 µs | 1.75 µs |
+| eventfd write | 1.11 µs | 0.89 µs |
+| eventfd write and read | 2.38 µs | 2.17 µs |
+| socket write and read | 3.55 µs | 3.58 µs |
+
+Boot time and guest CPU after boot show no clear change.
+
 ## Cgroup members
 
 Reading `cgroup.procs`, `tasks` or `cgroup.events` of a group other than the
