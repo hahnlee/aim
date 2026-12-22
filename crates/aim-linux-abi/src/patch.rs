@@ -364,6 +364,43 @@ pub(crate) fn fork_restore(r: &mut crate::sys::fork_state::Reader) {
     }
 }
 
+/// The size from which an address space reservation gets an island. A large
+/// library is mapped into one: its code has no free space of its own in
+/// reach, and what lies below fills up as first-fit placement packs
+/// mappings together.
+pub const RESERVATION: u64 = 64 << 20;
+
+/// Where to place a reservation of `len` bytes, found from `hint`, so that an
+/// island lies just before it.
+pub fn reserve_beside_island(hint: u64, len: u64) -> u64 {
+    // SAFETY: a fresh reservation, removed at once.
+    let probe = |len: u64| unsafe {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
+        let p = libc::mmap(hint as *mut _, len as usize, libc::PROT_NONE, flags, -1, 0);
+        (p != libc::MAP_FAILED).then(|| {
+            libc::munmap(p, len as usize);
+            p as u64
+        })
+    };
+    let mut islands = ISLANDS.lock().unwrap_or_else(|e| e.into_inner());
+    // The island of a reservation that was here before serves this one.
+    let Some(at) = probe(len) else { return hint };
+    if islands
+        .iter()
+        .any(|isl| isl.rx + ISLAND_SIZE == at && isl.used < ISLAND_SIZE / 2)
+    {
+        return at;
+    }
+    let Some(at) = probe(ISLAND_SIZE + len) else {
+        return hint;
+    };
+    let Some(isl) = new_island(at, at) else {
+        return hint;
+    };
+    islands.push(isl);
+    at + ISLAND_SIZE
+}
+
 /// Reserve `bytes` of stub space reachable from `site`; `[lo, hi)` is the
 /// region being patched and guides where a new island goes.
 fn alloc_stub(islands: &mut Vec<Island>, site: u64, lo: u64, hi: u64, bytes: u64) -> Option<usize> {
@@ -629,5 +666,30 @@ pub unsafe fn handle_brk(uc: *mut libc::ucontext_t) -> bool {
         }
         ss.pc += 4;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_follows_an_island_and_reuses_it() {
+        // Away from the other tests' first-fit mappings.
+        let hint = 0x480_0000_0000;
+        let len = 2 * RESERVATION;
+        let at = reserve_beside_island(hint, len);
+        let count = || {
+            let islands = ISLANDS.lock().unwrap();
+            islands
+                .iter()
+                .filter(|isl| isl.rx >= hint && isl.rx < at + len)
+                .map(|isl| isl.rx + ISLAND_SIZE)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(count(), [at]);
+        assert!(in_range(at - ISLAND_SIZE, at + len - 3 * ISLAND_SIZE));
+        assert_eq!(reserve_beside_island(hint, len), at);
+        assert_eq!(count(), [at]);
     }
 }

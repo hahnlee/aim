@@ -292,6 +292,23 @@ Darwin may place an anonymous mapping far from its hint. The patcher checks
 the address before creating an alias and tries the low end of the branch
 window if the hints near the image fail. Unreachable sites still trap.
 
+First-fit placement packs mappings together, so nothing may be free beside
+a large library. An address space reservation of 64 MiB or more without a
+hint therefore gets an island just before it. The library WebView uses has
+136 MiB of code inside such a reservation, made by zygote. In a boot, 6,641
+of its 9,241 sites trapped, or all of them, and now 274 do, past the
+branch's reach. Three boots each, alternating, three cold starts of Messages
+per boot (its first screen is a WebView page), medians, CPU five seconds
+after the start:
+
+| | Before | After |
+| --- | ---: | ---: |
+| Start | 383 ms | 170 ms |
+| CPU, Messages | 2.14 s | 0.78 s |
+| CPU, WebView renderer | 5.50 s | 0.86 s |
+
+Boot time and memory are unchanged.
+
 In 12 alternating pairs from a stopped DATA clone, median CPU used by
 `webview_zygote` by ten seconds after boot fell from 137 to 61 ms,
 and retired instructions from 1.46 to 0.59 billion. The footprint stayed

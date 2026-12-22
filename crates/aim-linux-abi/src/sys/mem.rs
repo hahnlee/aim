@@ -605,6 +605,9 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     if flags & MAP_NORESERVE != 0 {
         hflags |= libc::MAP_NORESERVE;
     }
+    if addr == arena::LO && placed && anon && prot == 0 && len >= patch::RESERVATION {
+        addr = patch::reserve_beside_island(addr, len);
+    }
     let exec = prot & PROT_EXEC != 0;
     let writable = prot & PROT_WRITE != 0;
     // Fresh RWX memory: `jit` makes it so below.
