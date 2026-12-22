@@ -694,17 +694,23 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   Init relabels `/data/media` and waits for the original casefold
   request during flag initialization. The earlier data mirrors do not
   bind that directory. Only then does vold prepare user 0 under
-  `/data` (#529, #3231). After vold returns, `derive_classpath` writes
+  `/data` (#529, #3231). Init waits for mainline initialization before
+  starting its socket service and for SDK derivation before
+  recursive restorecon and DE readiness.
+  On-device signing runs beside all of this. Right after APEX
+  configuration `derive_classpath` writes
   to the already labeled `/data/system/environ` while the pinned
   `art_boot` reads `persist.device_config.runtime_native_boot.useartservice`
   and updates `dalvik.vm.useartservice`. Persistent properties are loaded
-  before APEX activation. Init waits for mainline initialization before
-  starting its socket service and for SDK and classpath generation before
-  recursive restorecon and DE readiness. It loads the classpath and waits
-  for `art_boot` to stop before starting odsign. AIM uses
+  before APEX activation. Init loads the classpath and waits
+  for `art_boot` to stop before starting odsign, which reads nothing the
+  flag writers, SDK derivation, media setup or vold produce; its
+  directories and keystore's are made before APEX activation. Init still
+  waits for its key before raising keystore's boot level. The recursive
+  restorecon the original runs before odsign does nothing in AIM. AIM uses
   flattened APEXes and has no DE rollback snapshot to restore. Once
   snapshotde publishes APEX readiness, init starts the arm64 Conscrypt
-  self-test alongside odsign as a disabled oneshot with its original
+  self-test as a disabled oneshot with its original
   `reboot_on_failure`. The original APEX-ready trigger waits for the
   test to stop. The earlier system self-test stays synchronous. Init
   starts the original BPF loader once KeyMint has received module info

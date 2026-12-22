@@ -25,7 +25,7 @@ pub fn node() -> Node {
         ],
         outputs: vec![aim_paths::out().join("init-rc/init.rc")],
         tools: Vec::new(),
-        recipe: 12,
+        recipe: 14,
         action: Action::InitRc,
         boot: true,
     }
@@ -69,22 +69,41 @@ fn generate(original: &str) -> Result<String, String> {
     // Mainline flags live in /metadata/aconfig, SDK versions in the
     // flattened APEXes and user storage under /data. Join the flag
     // writer before its socket service, and all three before restorecon.
-    // Classpath generation reads immutable jars and build properties. Its
-    // output directory is already labeled. Keep load_exports after DE readiness.
+    // On-device signing takes the classpaths, generated from immutable jars
+    // and build properties, and the dalvik.vm properties the pinned art_boot
+    // copies from persistent ones loaded before APEX activation. Its own and
+    // keystore's directories exist by then. It shares nothing with the flag
+    // writers, SDK derivation, media or user 0, so it runs beside them, and
+    // the wait for its key stays where it was.
+    let start = original
+        .find("    # Define and export *CLASSPATH variables")
+        .ok_or("missing classpath export")?;
+    let end = original
+        .find("    # Wait for odsign to be done with the key.")
+        .ok_or("missing odsign key wait")?;
+    let signing = &original[start..end];
     Ok(original
+        .replacen(signing, "", 1)
         .replacen(media, "", 1)
         .replacen(mirrors, "", 1)
         .replacen(
             "    exec_start system_aconfigd_mainline_init\n",
             &[
                 "    start system_aconfigd_mainline_init\n",
+                "    start derive_classpath\n",
+                "    start art_boot\n",
                 mirrors,
+                signing,
                 "    wait_for_prop init.svc.system_aconfigd_mainline_init stopped\n",
             ]
             .concat(),
             1,
         )
-        .replacen("    exec_start derive_classpath\n", "", 1)
+        .replacen(
+            "    exec_start derive_classpath\n",
+            "    wait_for_prop init.svc.derive_classpath stopped\n",
+            1,
+        )
         .replacen(
             "    exec - system system -- /system/bin/vdc checkpoint markBootAttempt\n",
             "    aim_vold markBootAttempt\n",
@@ -107,8 +126,6 @@ fn generate(original: &str) -> Result<String, String> {
                 "    start derive_sdk\n",
                 media,
                 "    init_user0\n",
-                "    start art_boot\n",
-                "    exec_start derive_classpath\n",
                 "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
             ]
             .concat(),
@@ -119,8 +136,6 @@ fn generate(original: &str) -> Result<String, String> {
             "    wait_for_prop init.svc.derive_sdk stopped\n",
             1,
         )
-        // The pinned art_boot sets dalvik.vm.useartservice from a persistent
-        // property already loaded before APEX activation. It needs no classpath.
         .replacen(
             "    exec_start art_boot\n",
             "    wait_for_prop init.svc.art_boot stopped\n",
@@ -130,12 +145,11 @@ fn generate(original: &str) -> Result<String, String> {
         // in bpffs. They need the APEX service override, not user DE data.
         .replacen(APEX, &format!("{APEX}    start bpfloader\n"), 1)
         .replacen(block, "", 1)
-        .replacen(RESTORED, &format!("{RESTORED}\n{block}"), 1)
         // snapshotde publishes apexd.status=ready on this 64-bit image.
         // Join at the original Conscrypt self-test trigger.
         .replacen(
-            "    start odsign\n",
-            "    start odsign\n    start boringssl_self_test_apex64\n",
+            RESTORED,
+            &format!("{RESTORED}\n{block}    start boringssl_self_test_apex64\n"),
             1,
         )
         .replacen(
@@ -159,7 +173,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
     let output = aim_paths::out().join("init-rc/init.rc");
     fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(output, generate(&original)?).map_err(|e| e.to_string())?;
-    log.line("init: overlap mainline flags and SDK derivation with media setup, user storage and classpath generation, ART flags with classpath generation, BPF loading with post-APEX setup, Conscrypt self-test with odsign");
+    log.line("init: overlap mainline flags and SDK derivation with media setup and user storage, all of them with classpath generation, ART flags and odsign, BPF loading with post-APEX setup, Conscrypt self-test with odsign");
     Ok(())
 }
 
@@ -177,9 +191,15 @@ mod tests {
             APEX,
             "    start bpfloader\n",
             "    start system_aconfigd_mainline_init\n",
+            "    start derive_classpath\n",
+            "    start art_boot\n",
             "    mount tmpfs tmpfs /data_mirror ",
             "    mount none /data/user /data_mirror/data_ce/null bind rec\n",
             "    mount none /data/misc/profiles/ref /data_mirror/ref_profiles bind rec\n",
+            "    wait_for_prop init.svc.derive_classpath stopped\n",
+            "    load_exports /data/system/environ/classpath\n",
+            "    wait_for_prop init.svc.art_boot stopped\n",
+            "    start odsign\n",
             "    wait_for_prop init.svc.system_aconfigd_mainline_init stopped\n",
             "    start system_aconfigd_socket_service\n",
             "    start mainline_aconfigd_init\n",
@@ -187,16 +207,11 @@ mod tests {
             "    restorecon /data/media\n",
             "    exec - media_rw media_rw -- /system/bin/chattr +F /data/media\n",
             "    init_user0\n",
-            "    start art_boot\n",
-            "    exec_start derive_classpath\n",
             "    wait_for_prop init.svc.mainline_aconfigd_init stopped\n",
             "    start mainline_aconfigd_socket_service\n",
             "    wait_for_prop init.svc.derive_sdk stopped\n",
             RESTORED,
             SNAPSHOT,
-            "    load_exports /data/system/environ/classpath\n",
-            "    wait_for_prop init.svc.art_boot stopped\n",
-            "    start odsign\n",
             "    start boringssl_self_test_apex64\n",
             "    wait_for_prop odsign.key.done 1\n",
             "on load-bpf-programs\n",
@@ -230,12 +245,8 @@ mod tests {
             calls,
             ["markBootAttempt", "prepareCheckpoint", "earlyBootEnded"]
         );
-        assert_eq!(
-            generated
-                .matches("    exec_start derive_classpath\n")
-                .count(),
-            1
-        );
+        assert!(!generated.contains("exec_start derive_classpath"));
+        assert_eq!(generated.matches("    start odsign\n").count(), 1);
         assert_eq!(generated.matches("chattr +F /data/media").count(), 1);
         assert_eq!(generated.matches(SNAPSHOT).count(), 1);
         assert_eq!(generated.matches("    start bpfloader\n").count(), 1);
