@@ -39,6 +39,7 @@ retain live address ranges across unmap, replacement, remap and fork.
 a control mapping per request. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
 can synchronize with peers waiting in kevent on host-only buffers.
 Proc maps and smaps write headers into the [report buffer](boot-status/performance.md#mapping-reports).
+The VM walk [steps over kernel tables](boot-status/files.md#kernel-tables-in-the-vm-walk).
 Open synthetic files [keep their mapping](boot-status/files.md#synthetic-file-reads) across reads.
 
 Native reboot re-execs guest-init with the same PID. Its namespace
