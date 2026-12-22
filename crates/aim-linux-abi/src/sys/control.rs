@@ -15,7 +15,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{
             AtomicI32, AtomicI64, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
@@ -177,6 +177,36 @@ impl Drop for Mapping {
     }
 }
 
+// SAFETY: the mapping belongs to no thread. Processes sharing the open
+// description change its header only through atomics.
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
+/// An open synthetic file. It keeps the mapping of its shared object, which
+/// a small read would otherwise map and unmap whole.
+pub struct Snapshot {
+    pub(super) name: Box<str>,
+    map: OnceLock<Mapping>,
+}
+impl Snapshot {
+    /// One received or restored by descriptor: mapped at its first use.
+    pub(super) fn named(name: &str) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.into(),
+            map: OnceLock::new(),
+        })
+    }
+
+    /// The mapping of `fd`, a descriptor of this file.
+    fn mapping(&self, fd: i32) -> Result<&Mapping, Errno> {
+        if let Some(map) = self.map.get() {
+            return Ok(map);
+        }
+        let map = Mapping::snapshot(fd)?;
+        Ok(self.map.get_or_init(|| map))
+    }
+}
+
 fn tag(fd: i32) -> Option<(u64, PathBuf)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0
@@ -210,7 +240,7 @@ pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
     if flags & super::fs::O_PATH != 0 {
         return fdtab::PathDescription::open_control(host, flags);
     }
-    create(host, flags, None, None, MAGIC)
+    create(host, flags, None, None, MAGIC).map(|(fd, _)| fd)
 }
 
 pub(super) fn snapshot(guest: &str, data: &[u8], flags: u64) -> i64 {
@@ -218,8 +248,12 @@ pub(super) fn snapshot(guest: &str, data: &[u8], flags: u64) -> i64 {
 }
 
 pub(super) fn transaction(guest: &str, data: &[u8], flags: u64, owner: Option<Knob>) -> i64 {
-    let fd = user_try!(create(Path::new(guest), flags, Some(data), owner, SNAPSHOT));
-    fdtab::insert(fd, Kind::Snapshot(guest.into()));
+    let (fd, map) = user_try!(create(Path::new(guest), flags, Some(data), owner, SNAPSHOT));
+    let open = Snapshot {
+        name: guest.into(),
+        map: map.into(),
+    };
+    fdtab::insert(fd, Kind::Snapshot(Arc::new(open)));
     fd as i64
 }
 
@@ -229,7 +263,7 @@ fn create(
     data: Option<&[u8]>,
     owner: Option<Knob>,
     magic: u64,
-) -> Result<i32, Errno> {
+) -> Result<(i32, Mapping), Errno> {
     use std::os::fd::{AsRawFd, IntoRawFd};
     let size = data.map_or(0, |bytes| bytes.len());
     let mut writer = super::fork_state::Writer::default();
@@ -269,11 +303,11 @@ fn create(
     if unsafe { libc::fcntl(fd, libc::F_SETFD, cloexec) } < 0 {
         return Err(errno::last());
     }
-    Ok(owned.into_raw_fd())
+    Ok((owned.into_raw_fd(), map))
 }
 
 pub(super) fn proc_mem(flags: u64, identity: &[u8; 36]) -> Result<i32, Errno> {
-    create(Path::new(""), flags, Some(identity), None, PROC_MEM)
+    create(Path::new(""), flags, Some(identity), None, PROC_MEM).map(|(fd, _)| fd)
 }
 
 pub(super) fn proc_identity(fd: i32) -> Result<[u8; 36], Errno> {
@@ -453,8 +487,8 @@ pub(super) fn snapshot_stat(fd: i32) -> Result<libc::stat, Errno> {
     Ok(st)
 }
 
-pub(super) fn snapshot_write(fd: i32, iov: &[libc::iovec]) -> i64 {
-    let map = user_try!(Mapping::snapshot(fd));
+pub(super) fn snapshot_write(open: &Snapshot, fd: i32, iov: &[libc::iovec]) -> i64 {
+    let map = user_try!(open.mapping(fd));
     let h = map.header();
     if !permits(h.flags.load(Relaxed), true) || h.owner_len == 0 {
         return -(errno::EBADF as i64);
@@ -478,8 +512,13 @@ pub(super) fn snapshot_write(fd: i32, iov: &[libc::iovec]) -> i64 {
     req.len() as i64
 }
 
-pub(super) fn snapshot_read(fd: i32, iov: &[libc::iovec], pos: Option<u64>) -> i64 {
-    let map = user_try!(Mapping::snapshot(fd));
+pub(super) fn snapshot_read(
+    open: &Snapshot,
+    fd: i32,
+    iov: &[libc::iovec],
+    pos: Option<u64>,
+) -> i64 {
+    let map = user_try!(open.mapping(fd));
     let h = map.header();
     if !permits(h.flags.load(Relaxed), false) {
         return -(errno::EBADF as i64);
@@ -530,7 +569,7 @@ pub(super) fn adopt(fd: i32) {
             .to_str()
             .filter(|p| p.starts_with("/proc/") || p.starts_with("/sys/"))
         {
-            fdtab::insert(fd, Kind::Snapshot(name.into()));
+            fdtab::insert(fd, Kind::Snapshot(Snapshot::named(name)));
         }
         return;
     }
@@ -550,5 +589,47 @@ pub(super) fn adopt(fd: i32) {
             Kind::Control(Arc::new(host))
         };
         fdtab::insert(fd, kind);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_reads_share_one_mapping_and_the_position() {
+        let (_guard, _root) = crate::vfs::test_view();
+        let data: Vec<u8> = (0..3 * PAGE + 100).map(|i| i as u8).collect();
+        let fd = super::super::shared_files::opened(snapshot("/proc/self/smaps", &data, 0)) as i32;
+        assert!(fd >= 0, "{fd}");
+        let Some(Kind::Snapshot(open)) = fdtab::get(fd) else {
+            panic!("not a snapshot");
+        };
+        let mapped = open.mapping(fd).unwrap().0;
+        // A process that received the descriptor maps it itself.
+        let received = Snapshot::named(&open.name);
+        let mut out = Vec::new();
+        loop {
+            let mut part = [0u8; 1000];
+            let iov = [libc::iovec {
+                iov_base: part.as_mut_ptr().cast(),
+                iov_len: part.len(),
+            }];
+            let from = if out.len() % 2000 == 0 {
+                &open
+            } else {
+                &received
+            };
+            let n = snapshot_read(from, fd, &iov, None);
+            assert!(n >= 0, "{n}");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&part[..n as usize]);
+        }
+        assert!(out == data);
+        assert_eq!(open.mapping(fd).unwrap().0, mapped);
+        assert_ne!(received.mapping(fd).unwrap().0, mapped);
+        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
     }
 }

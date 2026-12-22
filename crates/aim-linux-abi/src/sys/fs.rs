@@ -1233,7 +1233,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         }
         Kind::TracePipe(_) if iov.iter().all(|v| v.iov_len == 0) => Some(0),
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
-        Kind::Snapshot(_) => Some(super::control::snapshot_read(fd, iov, None)),
+        Kind::Snapshot(open) => Some(super::control::snapshot_read(&open, fd, iov, None)),
         Kind::TracePipe(_) | Kind::Random => None,
         Kind::Ashmem => Some(super::ashmem::read(fd, iov, None)),
         Kind::Memory(_) => {
@@ -1304,7 +1304,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         | Kind::Binder(_)
         | Kind::Bpf(_) => Some(-(EINVAL as i64)),
         Kind::TracePipe(_) => Some(-(EBADF as i64)),
-        Kind::Snapshot(_) => Some(super::control::snapshot_write(fd, iov)),
+        Kind::Snapshot(open) => Some(super::control::snapshot_write(&open, fd, iov)),
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, true)),
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
@@ -1361,8 +1361,11 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         }
         Kind::Dir(_) if !write => Some(-EISDIR),
         Kind::Binder(_) => Some(-(EINVAL as i64)),
-        Kind::Snapshot(_) if write => Some(super::control::snapshot_write(fd, &one(buf, len))),
-        Kind::Snapshot(_) => Some(super::control::snapshot_read(
+        Kind::Snapshot(open) if write => {
+            Some(super::control::snapshot_write(&open, fd, &one(buf, len)))
+        }
+        Kind::Snapshot(open) => Some(super::control::snapshot_read(
+            &open,
             fd,
             &one(buf, len),
             Some(pos as u64),
@@ -2458,7 +2461,8 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
     if let Some(file) = super::fuse_client::get(a[0] as i32) {
         return put_fuse_statfs(&file.route, a[1]);
     }
-    if let Some(Kind::Snapshot(name)) = pin.kind() {
+    if let Some(Kind::Snapshot(open)) = pin.kind() {
+        let name = &open.name;
         let stat = LinuxStatfs {
             f_type: super::selinuxfs::statfs_magic(name).unwrap_or(if name.starts_with("/sys/") {
                 0x62656572

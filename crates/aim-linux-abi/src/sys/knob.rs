@@ -270,8 +270,8 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&original, &copy));
         assert!(!Arc::ptr_eq(&original, &sysctl));
-        assert_eq!(&*original, "/sys/fs/selinux/access");
-        assert_eq!(&*sysctl, "/proc/sys/vm/memfd_noexec");
+        assert_eq!(&*original.name, "/sys/fs/selinux/access");
+        assert_eq!(&*sysctl.name, "/proc/sys/vm/memfd_noexec");
         // SAFETY: querying flags of our live descriptors.
         assert_ne!(
             unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
@@ -288,15 +288,18 @@ mod tests {
         };
         let mut reply = [0u8; 64];
         for _ in 0..2 {
-            assert_eq!(control::snapshot_write(alias, &[iov]), req.len() as i64);
+            assert_eq!(
+                control::snapshot_write(&copy, alias, &[iov]),
+                req.len() as i64
+            );
             let output = libc::iovec {
                 iov_base: reply.as_mut_ptr().cast(),
                 iov_len: reply.len(),
             };
-            let n = control::snapshot_read(fd, &[output], None);
+            let n = control::snapshot_read(&original, fd, &[output], None);
             assert!(n >= 0);
             assert_eq!(&reply[..n as usize], b"ffffffff ffffffff 0 ffffffff 0 0");
-            assert_eq!(control::snapshot_read(alias, &[output], None), 0);
+            assert_eq!(control::snapshot_read(&copy, alias, &[output], None), 0);
         }
         // The deserialized owner must consult the writer, not saved credentials.
         let mut id = super::super::cred::current();
@@ -304,6 +307,7 @@ mod tests {
         super::super::cred::init(id, None);
         assert_eq!(
             control::snapshot_write(
+                &sysctl,
                 noexec,
                 &[libc::iovec {
                     iov_base: b"0".as_ptr().cast_mut().cast(),
@@ -314,6 +318,7 @@ mod tests {
         );
         assert_eq!(
             control::snapshot_write(
+                &sysctl,
                 noexec,
                 &[libc::iovec {
                     iov_base: b"junk".as_ptr().cast_mut().cast(),
