@@ -200,7 +200,7 @@ fn real_regular_owner_costs_preserve_bytes_offsets_and_verity_admission() {
     ));
     drop(begin);
     drop(readonly);
-    let write_check = measure(|| description.check_write().unwrap());
+    let write_check = measure(|| description.check_writer().unwrap());
     let start = Instant::now();
     for bytes in expected.chunks(8192) {
         assert_eq!(

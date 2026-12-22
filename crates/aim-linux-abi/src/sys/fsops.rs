@@ -1652,7 +1652,7 @@ fn mutation_admission(
     let Some(super::fdtab::Kind::Regular(description)) = pinned.kind() else {
         return Ok(None);
     };
-    description.check_write()?;
+    description.check_writer()?;
     description.mutation_lease(pinned.descriptor())
 }
 
