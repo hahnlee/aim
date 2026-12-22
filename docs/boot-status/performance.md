@@ -520,6 +520,27 @@ Guest medians, both builds in alternating boots:
 
 Boot time and guest CPU after boot show no clear change.
 
+## Read destinations
+
+A read that consumes what it copies (an eventfd, pipe or socket, or a file
+at its current offset across pages) first checks that its destination is
+writable. Up to four pages are checked by an exclusive store of the value a
+word on each already has, contained as the kernel's own copy; a larger range
+or a fault walks the Mach regions, which decides the error. Guest CPU per
+operation, four alternating boots, the ranges of all rows but the last two
+apart:
+
+| Operation | Before | After |
+|---|---:|---:|
+| eventfd write and read | 2.38 µs | 1.98 µs |
+| pipe write and read, 4 KiB | 5.25 µs | 4.83 µs |
+| socket write and `read` | 3.55 µs | 3.16 µs |
+| seek and read 8 KiB across two pages | 1.59 µs | 1.19 µs |
+| the same, read-only file | 2.24 µs | 1.81 µs |
+| seek and read 32 KiB | 1.81 µs | 1.42 µs |
+| seek and read 8 KiB in one page | 1.18 µs | 1.19 µs |
+| seek and read 128 KiB (walks) | 3.99 µs | 4.00 µs |
+
 ## Cgroup members
 
 Reading `cgroup.procs`, `tasks` or `cgroup.events` of a group other than the

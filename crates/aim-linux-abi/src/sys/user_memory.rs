@@ -389,19 +389,30 @@ fn prepare(address: u64, length: usize, access: Access) -> Result<u64, Errno> {
     Ok(end)
 }
 
-/// One fault-contained load per page, as the kernel's copy from it makes:
+/// One fault-contained access per page, as the kernel's copy makes:
 /// protection is per page, so the word holding the first byte of each
-/// page's part stands for all of it. Nothing is written.
-fn probe(address: u64, end: u64) -> Result<(), Errno> {
+/// page's part stands for all of it.
+fn each_page(
+    address: u64,
+    end: u64,
+    access: impl Fn(UserWord) -> Result<(), Errno>,
+) -> Result<(), Errno> {
     let mut at = address;
     while at < end {
-        UserWord(at & !3)
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .map(drop)?;
+        access(UserWord(at & !3))?;
         at = (at & !(PAGE - 1)) + PAGE;
     }
     Ok(())
 }
+
+/// [`each_page`] is mapped. Nothing is written.
+fn probe(address: u64, end: u64) -> Result<(), Errno> {
+    use std::sync::atomic::Ordering::Relaxed;
+    each_page(address, end, |word| word.load(Relaxed).map(drop))
+}
+
+/// Pages a write preparation may commit ahead of the transfer into them.
+const REWRITTEN_PAGES: u64 = 4;
 
 /// Prepare a readable user range before acquiring descriptor/I/O locks.
 pub(super) fn prepare_read(address: u64, length: usize) -> Result<(), Errno> {
@@ -414,6 +425,17 @@ pub(super) fn prepare_read(address: u64, length: usize) -> Result<(), Errno> {
 pub(super) fn prepare_write(address: u64, length: usize) -> Result<(), Errno> {
     let address = user_addr(address);
     let end = prepare(address, length, Access::Write)?;
+    // Storing the value a word has proves its page writable without a call
+    // into the kernel. A larger range, and any failure, is the walk's.
+    use std::sync::atomic::Ordering::Relaxed;
+    if end.div_ceil(PAGE) - address / PAGE <= REWRITTEN_PAGES
+        && each_page(address, end, |word| {
+            word.fetch_update(Relaxed, Relaxed, Some).map(drop)
+        })
+        .is_ok()
+    {
+        return Ok(());
+    }
     let mut at = address;
     while at < end {
         let (start, stop, protection, _) = crate::patch::vm::region(at).ok_or(errno::EFAULT)?;
