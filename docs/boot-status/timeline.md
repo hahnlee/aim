@@ -234,6 +234,15 @@ Rebuilding both sides with the same host/linux-run command gave 300 vs
 3.45 s rose from 1500 to 1565 ms and from 1483 to 1540 ms respectively.
 This excludes child processes and includes work after boot completion.
 
+#### Thread ID allocation
+
+A process claims a free thread ID slot in the shared table with one
+compare-and-swap. Only taking over a dead owner's slot holds the file
+lock. In alternating guest runs a pthread create and join took 90 vs
+141 µs (62 vs 83 µs CPU), and 46 vs 87 µs per thread with four
+threads creating at once. Six alternating fresh boots took 1517 vs
+1528 ms, no measurable change.
+
 [Thread inheritance](../cgroups.md) reuses mappings of the base membership.
 In a standalone release probe alternating across four stopped hierarchy
 files, 2,000 locked lookups for the same unlisted creator took 17.08 vs

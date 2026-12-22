@@ -8,9 +8,9 @@
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, OnceLock,
@@ -23,6 +23,8 @@ pub(in crate::sys) const PID_MAX: i32 = 1 << 22;
 const FIRST: i32 = 100000;
 const RECORD: u64 = 24;
 const HEADER: u64 = 8;
+/// In a record's pid while that process fills it in: no owner yet, and not free.
+const CLAIMED: u64 = 1 << 63;
 
 #[repr(C)]
 struct Record {
@@ -37,7 +39,7 @@ impl Record {
         let microseconds = self.microseconds.load(SeqCst);
         ProcessIdentity {
             host_pid: if self.pid.load(SeqCst) == pid {
-                pid as i32
+                i32::try_from(pid).unwrap_or(0)
             } else {
                 0
             },
@@ -45,33 +47,50 @@ impl Record {
             start_microseconds: microseconds,
         }
     }
-    fn set(&self, owner: ProcessIdentity) {
+    /// Gives the record to `owner` if its pid still is `from`.
+    fn claim(&self, from: u64, owner: ProcessIdentity) -> bool {
+        let pid = owner.host_pid as u64;
+        if self
+            .pid
+            .compare_exchange(from, CLAIMED | pid, SeqCst, SeqCst)
+            .is_err()
+        {
+            return false;
+        }
         // Publish the owner last. A reader racing release or allocation may
         // observe no owner; it must never pair a new PID with old start times.
-        self.pid.store(0, SeqCst);
         self.seconds.store(owner.start_seconds, SeqCst);
         self.microseconds.store(owner.start_microseconds, SeqCst);
-        self.pid.store(owner.host_pid as u64, SeqCst);
+        self.pid.store(pid, SeqCst);
+        true
+    }
+    /// The pid to claim the record from: 0 if it is free, its owner's if
+    /// that is dead. None while a live process has it.
+    fn available(&self) -> io::Result<Option<u64>> {
+        let pid = self.pid.load(SeqCst);
+        let taken = if pid & CLAIMED != 0 {
+            match ProcessIdentity::metadata_strict((pid & !CLAIMED) as i32) {
+                Ok(info) => info.pbi_status != libc::SZOMB,
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => false,
+                Err(e) => return Err(e),
+            }
+        } else {
+            let owner = self.get();
+            // Another allocation or release got in between.
+            owner.host_pid as u64 != pid || alive(owner)?
+        };
+        Ok((!taken).then_some(pid))
     }
 }
 const _: () = assert!(std::mem::size_of::<Record>() as u64 == RECORD);
 const SIZE: usize = (HEADER + (PID_MAX - FIRST) as u64 * RECORD) as usize;
 
-struct Mapping {
+struct Table {
+    dir: PathBuf,
     addr: usize,
     inode: (u64, u64),
 }
-// SAFETY: shared records contain only atomics; the mapping lives with its owner.
-unsafe impl Send for Mapping {}
-unsafe impl Sync for Mapping {}
-impl Mapping {
-    fn record(&self, tid: i32) -> &Record {
-        // SAFETY: all callers check FIRST <= tid < PID_MAX; the file has SIZE
-        // bytes and the record is naturally aligned in its shared mapping.
-        unsafe { &*((self.addr + offset(tid) as usize) as *const Record) }
-    }
-}
-impl Drop for Mapping {
+impl Drop for Table {
     fn drop(&mut self) {
         unsafe { libc::munmap(self.addr as *mut _, SIZE) };
     }
@@ -82,7 +101,7 @@ impl Drop for Mapping {
 static OWN: OnceLock<Namespace> = OnceLock::new();
 
 enum Namespace {
-    Shared(PathBuf, Arc<Mapping>),
+    Shared(Arc<Table>),
     Process(Mutex<Local>),
 }
 
@@ -110,60 +129,22 @@ impl Local {
     }
 }
 
-struct Table(PrivateFile, Arc<Mapping>);
 impl Table {
-    fn open(dir: &Path, write: bool) -> io::Result<Self> {
-        let existing = match OWN.get() {
-            Some(Namespace::Shared(root, mapping)) if root == dir => Some(mapping),
-            _ => None,
-        };
-        Self::lock(dir, write, existing)
-    }
-
-    fn lock(dir: &Path, write: bool, existing: Option<&Arc<Mapping>>) -> io::Result<Self> {
-        let file = PrivateFile::allocate(|| {
-            OpenOptions::new()
-                .read(true)
-                .write(write)
-                .create(write && existing.is_none())
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-                .open(dir.join("task-ids"))
-        })?;
-        let op = if write { libc::LOCK_EX } else { libc::LOCK_SH };
-        // Each operation opens its own description: flock also serializes
-        // different pthreads, and closes release it even after process death.
-        while unsafe { libc::flock(file.as_raw_fd(), op) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                return Err(error);
-            }
-        }
-        // Only the mapping is reusable. Each lock still needs its own open
-        // description, and it must protect the inode used by owner lookups.
-        use std::os::unix::fs::MetadataExt;
-        let stat = file.metadata()?;
-        let inode = (stat.dev(), stat.ino());
-        let size = SIZE as u64;
-        let len = stat.len();
-        if let Some(mapping) = existing {
-            if len != size || inode != mapping.inode {
-                return Err(io::Error::from_raw_os_error(libc::EIO));
-            }
-            return Ok(Self(file, mapping.clone()));
-        }
-        if len == 0 && write {
-            if unsafe { libc::ftruncate(file.as_raw_fd(), size as i64) } != 0 {
+    /// Maps the table in `dir`, made if it is missing.
+    fn open(dir: &Path) -> io::Result<Self> {
+        let (file, inode, len) = lock(dir, true)?;
+        if len == 0 {
+            if unsafe { libc::ftruncate(file.as_raw_fd(), SIZE as i64) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-        } else if len != size {
+        } else if len != SIZE as u64 {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        let protection = libc::PROT_READ | if write { libc::PROT_WRITE } else { 0 };
         let mapped = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 SIZE,
-                protection,
+                libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 file.as_raw_fd(),
                 0,
@@ -172,42 +153,85 @@ impl Table {
         if mapped == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self(
-            file,
-            Arc::new(Mapping {
-                addr: mapped as usize,
-                inode,
-            }),
-        ))
+        Ok(Self {
+            dir: dir.to_owned(),
+            addr: mapped as usize,
+            inode,
+        })
     }
 
-    fn read(&self, tid: i32) -> ProcessIdentity {
-        self.1.record(tid).get()
+    fn cursor(&self) -> &AtomicU64 {
+        // SAFETY: the mapping starts with the aligned cursor.
+        unsafe { &*(self.addr as *const AtomicU64) }
     }
 
-    fn write(&self, tid: i32, owner: ProcessIdentity) {
-        self.1.record(tid).set(owner);
+    fn record(&self, tid: i32) -> &Record {
+        // SAFETY: all callers check FIRST <= tid < PID_MAX; the file has SIZE
+        // bytes and the record is naturally aligned in its shared mapping.
+        unsafe { &*((self.addr + offset(tid) as usize) as *const Record) }
     }
 
-    fn allocate(&mut self, owner: ProcessIdentity, end: i32) -> io::Result<i32> {
-        self.0.seek(SeekFrom::Start(0))?;
-        let mut cursor = [0; 8];
-        self.0.read_exact(&mut cursor)?;
-        let mut tid = i64::from_le_bytes(cursor).clamp(FIRST as i64, (end - 1) as i64) as i32;
+    /// Takes the first available ID from the cursor on. A free record needs
+    /// no lock. A dead owner's changes only under the table's lock: two
+    /// allocators could else judge the same owner, and the later one take
+    /// the record from a new owner with that PID.
+    fn allocate(&self, owner: ProcessIdentity, end: i32) -> io::Result<i32> {
+        let cursor = self.cursor().load(SeqCst);
+        let mut tid = cursor.clamp(FIRST as u64, (end - 1) as u64) as i32;
         for _ in FIRST..end {
-            let previous = self.read(tid);
-            if !alive(previous)? {
-                self.0.seek(SeekFrom::Start(0))?;
-                let next = if tid + 1 == end { FIRST } else { tid + 1 };
-                self.0.write_all(&(next as i64).to_le_bytes())?;
-                self.write(tid, owner);
+            let next = if tid + 1 == end { FIRST } else { tid + 1 };
+            if self.take(tid, owner)? {
+                // Another allocator that moved the cursor went at least as far.
+                let _ = self
+                    .cursor()
+                    .compare_exchange(cursor, next as u64, SeqCst, SeqCst);
                 return Ok(tid);
             }
-            tid = if tid + 1 == end { FIRST } else { tid + 1 };
+            tid = next;
         }
         // clone(2): the namespace's available task IDs have been exhausted.
         Err(io::Error::from_raw_os_error(libc::EAGAIN))
     }
+
+    fn take(&self, tid: i32, owner: ProcessIdentity) -> io::Result<bool> {
+        let record = self.record(tid);
+        if record.claim(0, owner) {
+            return Ok(true);
+        }
+        if record.available()?.is_none() {
+            return Ok(false);
+        }
+        let (_file, inode, len) = lock(&self.dir, false)?;
+        // The lock must protect the mapped inode.
+        if len != SIZE as u64 || inode != self.inode {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(record
+            .available()?
+            .is_some_and(|from| record.claim(from, owner)))
+    }
+}
+
+/// The locked table file of `dir`, its inode and its size.
+fn lock(dir: &Path, create: bool) -> io::Result<(PrivateFile, (u64, u64), u64)> {
+    let file = PrivateFile::allocate(|| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(dir.join("task-ids"))
+    })?;
+    // Each operation opens its own description: flock also serializes
+    // different pthreads, and closes release it even after process death.
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
+    let stat = file.metadata()?;
+    Ok((file, (stat.dev(), stat.ino()), stat.len()))
 }
 
 fn offset(tid: i32) -> u64 {
@@ -229,12 +253,12 @@ fn alive(owner: ProcessIdentity) -> io::Result<bool> {
 
 pub(in crate::sys) struct Reservation {
     pub tid: i32,
-    dir: Option<PathBuf>,
+    table: Option<Arc<Table>>,
     owner: ProcessIdentity,
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let Some(dir) = &self.dir else {
+        let Some(table) = &self.table else {
             if let Some(Namespace::Process(local)) = OWN.get() {
                 local.lock().unwrap().used.remove(&self.tid);
             }
@@ -244,21 +268,10 @@ impl Drop for Reservation {
         if self.owner.host_pid != std::process::id() as i32 {
             return;
         }
-        let release = || -> io::Result<()> {
-            let table = Table::open(dir, true)?;
-            if table.read(self.tid) == self.owner {
-                table.write(
-                    self.tid,
-                    ProcessIdentity {
-                        host_pid: 0,
-                        ..self.owner
-                    },
-                );
-            }
-            Ok(())
-        };
-        if let Err(error) = release() {
-            crate::diag!("release task id {}: {error}", self.tid);
+        // Nobody else changes a live owner's record.
+        let record = table.record(self.tid);
+        if record.get() == self.owner {
+            record.pid.store(0, SeqCst);
         }
     }
 }
@@ -267,14 +280,11 @@ pub(in crate::sys) fn allocate() -> Result<Reservation, crate::errno::Errno> {
     let allocate = || -> io::Result<Reservation> {
         initialize()?;
         let owner = ProcessIdentity::running_strict(unsafe { libc::getpid() })?;
-        let (tid, dir) = match OWN.get().unwrap() {
-            Namespace::Shared(dir, _) => (
-                Table::open(dir, true)?.allocate(owner, PID_MAX)?,
-                Some(dir.clone()),
-            ),
+        let (tid, table) = match OWN.get().unwrap() {
+            Namespace::Shared(table) => (table.allocate(owner, PID_MAX)?, Some(table.clone())),
             Namespace::Process(local) => (local.lock().unwrap().allocate(PID_MAX)?, None),
         };
-        Ok(Reservation { tid, dir, owner })
+        Ok(Reservation { tid, table, owner })
     };
     allocate().map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))
 }
@@ -282,11 +292,7 @@ pub(in crate::sys) fn allocate() -> Result<Reservation, crate::errno::Errno> {
 pub(crate) fn initialize() -> io::Result<()> {
     if OWN.get().is_none() {
         let namespace = match super::super::cred::by_pid_dir() {
-            Some(dir) => {
-                let Table(file, mapping) = Table::open(dir, true)?;
-                drop(file);
-                Namespace::Shared(dir.clone(), mapping)
-            }
+            Some(dir) => Namespace::Shared(Arc::new(Table::open(dir)?)),
             None => Namespace::Process(Mutex::new(Local::new())),
         };
         // Concurrent initializers select the same namespace, fixed for life.
@@ -302,8 +308,8 @@ pub(in crate::sys) fn owner(tid: i32) -> Option<i32> {
     if tid >= PID_MAX {
         return None;
     }
-    let mapping = match OWN.get()? {
-        Namespace::Shared(_, mapping) => mapping,
+    let table = match OWN.get()? {
+        Namespace::Shared(table) => table,
         Namespace::Process(local) => {
             return local
                 .lock()
@@ -313,7 +319,7 @@ pub(in crate::sys) fn owner(tid: i32) -> Option<i32> {
                 .then(|| unsafe { libc::getpid() });
         }
     };
-    let owner = mapping.record(tid).get();
+    let owner = table.record(tid).get();
     // As for pidns::contains, an exited or reused process no longer names a
     // task of this namespace. No filesystem operation is needed for lookup.
     owner.is_live().then_some(owner.host_pid)
@@ -323,7 +329,7 @@ pub(in crate::sys) fn owner(tid: i32) -> Option<i32> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -350,13 +356,10 @@ mod tests {
     }
     fn reserve(dir: &Path, end: i32) -> Reservation {
         let owner = me();
-        let tid = Table::open(dir, true)
-            .unwrap()
-            .allocate(owner, end)
-            .unwrap();
+        let table = Table::open(dir).unwrap();
         Reservation {
-            tid,
-            dir: Some(dir.to_owned()),
+            tid: table.allocate(owner, end).unwrap(),
+            table: Some(Arc::new(table)),
             owner,
         }
     }
@@ -426,7 +429,7 @@ mod tests {
         let second = reserve(&dir.0, FIRST + 2);
         assert_eq!((first.tid, second.tid), (FIRST, FIRST + 1));
         assert_eq!(
-            Table::open(&dir.0, true)
+            Table::open(&dir.0)
                 .unwrap()
                 .allocate(me(), FIRST + 2)
                 .unwrap_err()
@@ -436,7 +439,7 @@ mod tests {
         drop(first);
         let reused = reserve(&dir.0, FIRST + 2);
         assert_eq!(reused.tid, FIRST);
-        assert_eq!(Table::open(&dir.0, false).unwrap().read(reused.tid), me());
+        assert_eq!(Table::open(&dir.0).unwrap().record(reused.tid).get(), me());
         drop((second, reused));
     }
 
@@ -445,10 +448,8 @@ mod tests {
         let dir = Dir::new();
         let mut previous = me();
         previous.start_seconds -= 1;
-        {
-            let table = Table::open(&dir.0, true).unwrap();
-            table.write(FIRST, previous);
-        }
+        let table = Table::open(&dir.0).unwrap();
+        assert!(table.record(FIRST).claim(0, previous));
         let current = reserve(&dir.0, FIRST + 1);
         assert_eq!(current.tid, FIRST);
         for tid in [FIRST, PID_MAX - 1] {
@@ -464,39 +465,69 @@ mod tests {
     #[test]
     fn last_id_wraps_and_existing_mapping_observes_publication_and_release() {
         let dir = Dir::new();
-        let Table(file, mapping) = Table::open(&dir.0, true).unwrap();
-        drop(file);
-        let tid = {
-            let mut table = Table::open(&dir.0, true).unwrap();
-            table.0.seek(SeekFrom::Start(0)).unwrap();
-            table
-                .0
-                .write_all(&((PID_MAX - 1) as i64).to_le_bytes())
-                .unwrap();
-            table.allocate(me(), PID_MAX).unwrap()
-        };
-        let last = Reservation {
-            tid,
-            dir: Some(dir.0.clone()),
-            owner: me(),
-        };
+        let table = Table::open(&dir.0).unwrap();
+        table.cursor().store((PID_MAX - 1) as u64, SeqCst);
+        let last = reserve(&dir.0, PID_MAX);
         assert_eq!(last.tid, PID_MAX - 1);
-        assert_eq!(mapping.record(last.tid).get(), me());
+        assert_eq!(table.record(last.tid).get(), me());
         let next = reserve(&dir.0, PID_MAX);
         assert_eq!(next.tid, FIRST);
         drop(last);
-        assert_eq!(mapping.record(PID_MAX - 1).get().host_pid, 0);
+        assert_eq!(table.record(PID_MAX - 1).get().host_pid, 0);
         drop(next);
     }
 
     #[test]
-    fn reuse_requires_the_same_locked_inode() {
+    fn an_unfinished_claim_is_reclaimed_only_after_its_process() {
         let dir = Dir::new();
-        let Table(file, mapping) = Table::open(&dir.0, true).unwrap();
-        drop(file);
-        let table = Table::lock(&dir.0, true, Some(&mapping)).unwrap();
-        assert!(Arc::ptr_eq(&table.1, &mapping));
-        drop(table);
+        let table = Table::open(&dir.0).unwrap();
+        let record = table.record(FIRST);
+        let mut child = Child(
+            Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        record.pid.store(CLAIMED | child.0.id() as u64, SeqCst);
+        assert_eq!(record.get().host_pid, 0);
+        assert!(!table.take(FIRST, me()).unwrap());
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(table.take(FIRST, me()).unwrap());
+        assert_eq!(record.get(), me());
+    }
+
+    #[test]
+    fn threads_take_and_release_distinct_ids() {
+        let dir = Dir::new();
+        let table = Arc::new(Table::open(&dir.0).unwrap());
+        let owned: Vec<_> = (0..256).map(|_| AtomicU32::new(0)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..2000 {
+                        let held = Reservation {
+                            tid: table.allocate(me(), FIRST + 256).unwrap(),
+                            table: Some(table.clone()),
+                            owner: me(),
+                        };
+                        let count = &owned[(held.tid - FIRST) as usize];
+                        assert_eq!(count.fetch_add(1, SeqCst), 0);
+                        assert_eq!(count.fetch_sub(1, SeqCst), 1);
+                    }
+                });
+            }
+        });
+        assert!((FIRST..FIRST + 256).all(|tid| table.record(tid).get().host_pid == 0));
+    }
+
+    #[test]
+    fn reclaim_requires_the_same_locked_inode() {
+        let dir = Dir::new();
+        let table = Table::open(&dir.0).unwrap();
+        let mut dead = me();
+        dead.start_seconds -= 1;
+        assert!(table.record(FIRST).claim(0, dead));
         let path = dir.0.join("task-ids");
         std::fs::rename(&path, dir.0.join("old")).unwrap();
         std::fs::File::create(path)
@@ -504,24 +535,22 @@ mod tests {
             .set_len(SIZE as u64)
             .unwrap();
         assert_eq!(
-            Table::lock(&dir.0, true, Some(&mapping))
-                .err()
-                .unwrap()
-                .raw_os_error(),
+            table.take(FIRST, me()).unwrap_err().raw_os_error(),
             Some(libc::EIO)
         );
+        assert!(table.take(FIRST + 1, me()).unwrap());
     }
 
     #[test]
     fn storage_failures_are_returned() {
         let dir = Dir::new();
         assert_eq!(
-            Table::open(&dir.0, false).err().unwrap().kind(),
+            Table::open(&dir.0.join("none")).err().unwrap().kind(),
             io::ErrorKind::NotFound
         );
         std::fs::write(dir.0.join("task-ids"), b"bad").unwrap();
         assert_eq!(
-            Table::open(&dir.0, true).err().unwrap().raw_os_error(),
+            Table::open(&dir.0).err().unwrap().raw_os_error(),
             Some(libc::EIO)
         );
     }
@@ -555,8 +584,7 @@ mod tests {
     fn task_ids_are_shared_across_processes_and_reclaim_dead_owners() {
         let dir = Dir::new();
         let mut children = Vec::new();
-        // Start all allocators before reading: their independent file
-        // descriptions must serialize allocation of the same namespace.
+        // Start all allocators before reading, so that they compete.
         for _ in 0..4 {
             let mut child = Child(
                 Command::new(std::env::current_exe().unwrap())
@@ -583,7 +611,7 @@ mod tests {
                 assert!(reader.read_line(&mut line).unwrap() > 0);
                 if let Ok(tid) = line.trim().parse::<i32>() {
                     assert!(ids.insert(tid));
-                    let owner = Table::open(&dir.0, false).unwrap().read(tid);
+                    let owner = Table::open(&dir.0).unwrap().record(tid).get();
                     assert_eq!(owner.host_pid, child.0.id() as i32);
                     count += 1;
                 }
@@ -591,7 +619,7 @@ mod tests {
         }
         assert_eq!(ids.len(), 32);
         assert_eq!(
-            Table::open(&dir.0, true)
+            Table::open(&dir.0)
                 .unwrap()
                 .allocate(me(), FIRST + 32)
                 .unwrap_err()
