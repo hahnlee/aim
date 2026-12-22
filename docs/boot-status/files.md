@@ -569,12 +569,12 @@ Guest CPU of a privileged caller, two alternating boots each (#3419):
 
 ## Directories a walk passes
 
-A path walk remembers the data directories it passes, as Linux's dentries do,
-instead of an lstat for each. The inode table shared by the guest's processes
-holds a generation per directory (4,096 slots by inode number, where a
-collision costs a lookup). Removing or renaming a directory, or changing its
-owner, mode or encryption policy, moves it, whether the guest or guest-init
-does so. The recorded owner, mode and policy stay valid with it too, where an
+A path walk remembers the directories of the data filesystem and `/dev` it
+passes, as Linux's dentries do, instead of an lstat for each. The inode table
+shared by the guest's processes holds a generation per directory (4,096 slots
+by inode number, where a collision costs a lookup). Removing or renaming a
+directory, or changing its owner, mode or encryption policy, moves it, whether
+the guest or guest-init does so. The recorded owner, mode and policy stay valid with it too, where an
 entry made in the directory used to void them. The last component is always
 looked up, and nothing is remembered while a key is absent.
 
@@ -583,6 +583,16 @@ generation. The walk may then still check that directory's permissions, but
 the operation uses the host path and misses it there.
 
 A chmod to the recorded mode no longer stores the attribute again.
+
+The same table holds the owner and mode last read of an inode (16,384 slots by
+device and inode number, valid while its ctime or generation is), so a process
+started by an exec does not read again what another process read. A process
+that dies while it fills a slot loses that slot for the runtime's lifetime.
+bionic checks access to each of the 353 property files in every process an exec
+starts: the first pass takes 755 µs instead of 1615 µs and the whole exec 6.9
+instead of 8.1 ms (medians of four alternating boots). Fresh boots completed in
+1552 (1503–1598) vs 1573 ms (1484–1672) at the median of twelve pairs; restarts
+did not change (1335 vs 1337 ms, eight pairs).
 
 Guest CPU of a privileged caller five to eight directories deep, two
 alternating boots each:

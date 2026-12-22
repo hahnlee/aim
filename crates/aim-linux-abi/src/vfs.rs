@@ -1714,6 +1714,20 @@ pub fn runtime_dir() -> Option<&'static Path> {
     VFS.get()?.runtime.as_deref()
 }
 
+/// The host directory of the guest's `/dev`, which only the guest and
+/// guest-init change, and its device.
+pub(crate) fn dev_root() -> Option<(&'static [u8], i32)> {
+    use std::os::unix::fs::MetadataExt;
+    static ROOT: OnceLock<Option<(PathBuf, i32)>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = runtime_dir()?.join("dev");
+        let device = std::fs::metadata(&dir).ok()?.dev() as i32;
+        Some((dir, device))
+    })
+    .as_ref()
+    .map(|(dir, device)| (dir.as_os_str().as_bytes(), *device))
+}
+
 /// One-way publication by guest-init. A process started before mount_all
 /// must not cache missing storage owners or expose the host mount point.
 pub(crate) fn data_pending() -> bool {
@@ -3632,13 +3646,29 @@ fn resolve_inner(
         {
             before(directory.as_ref());
         }
-        let (target, stat) = match (device, &directory) {
-            (Some(device), Some(directory)) if !is_last && area == Area::Writable => {
-                crate::sys::attrs::walked_directory(&host, directory, device, || {
+        let parent = directory.map(|directory| (directory.st_dev, directory.st_ino));
+        let on = match (parent, device) {
+            _ if is_last || area != Area::Writable => None,
+            (Some(parent), Some(device)) if parent.0 == device => Some((parent, device)),
+            _ => dev_root()
+                .and_then(|(root, device)| {
+                    let rest = host.as_os_str().as_bytes().strip_prefix(root)?;
+                    match rest.first() {
+                        // The root of the mount: its host path is the mount's.
+                        None => Some(((device, 0), device)),
+                        Some(b'/') => parent.zip(Some(device)),
+                        Some(_) => None,
+                    }
+                })
+                .or(parent.zip(device)),
+        };
+        let (target, stat) = match on {
+            Some((parent, device)) => {
+                crate::sys::attrs::walked_directory(&host, parent, device, || {
                     link_target(&host, area)
                 })
             }
-            _ => link_target(&host, area),
+            None => link_target(&host, area),
         };
         let Some(target) = target else {
             if is_last {
@@ -3711,7 +3741,13 @@ pub(crate) fn test_view() -> (std::sync::MutexGuard<'static, ()>, &'static Path)
         unsafe { libc::atexit(remove_test_view) };
         let (root, data) = (dir.join("root"), dir.join("data"));
         let metadata = dir.join("metadata");
-        for d in [&root, &data, &metadata, &dir.join("run/data_mirror")] {
+        for d in [
+            &root,
+            &data,
+            &metadata,
+            &dir.join("run/data_mirror"),
+            &dir.join("run/dev"),
+        ] {
             std::fs::create_dir_all(d).unwrap();
         }
         // Named as the verity locator below names its directory.
@@ -3727,9 +3763,11 @@ pub(crate) fn test_view() -> (std::sync::MutexGuard<'static, ()>, &'static Path)
                  rw\t/data_mirror/data_ce/null\t{d}/user\n\
                  rw\t/data_mirror/data_ce/null/0\t{d}/data\n\
                  rw\t/data_mirror/data_de/null\t{d}/user_de\n\
-                 rw\t/metadata\t{}\n",
+                 rw\t/metadata\t{}\n\
+                 rw\t/dev\t{}\n",
                 dir.join("run/data_mirror").display(),
-                metadata.display()
+                metadata.display(),
+                dir.join("run/dev").display()
             ),
         )
         .unwrap();

@@ -3761,10 +3761,14 @@ mod unlink_permission_tests {
     /// What a walk remembers of a directory goes with each change of it.
     #[test]
     fn walks_see_directories_replaced_moved_and_changed() {
-        use std::ffi::CString;
         let (_guard, view) = crate::vfs::test_view();
-        let base = format!("/data/walks-{}", std::process::id());
-        let host = view.join("data").join(base.trim_start_matches("/data/"));
+        let name = format!("walks-{}", std::process::id());
+        for (guest, host) in [("/data", "data"), ("/dev", "run/dev")] {
+            check_walks(&format!("{guest}/{name}"), &view.join(host).join(&name));
+        }
+    }
+    fn check_walks(base: &str, host: &std::path::Path) {
+        use std::ffi::CString;
         let root = super::super::cred::Identity {
             cap_eff: !0,
             ..Default::default()
@@ -3873,7 +3877,7 @@ mod unlink_permission_tests {
         assert_eq!(make(), 0);
         chmod("moved", 0o700);
         assert_eq!(make(), eacces);
-        std::fs::remove_dir_all(&host).unwrap();
+        std::fs::remove_dir_all(host).unwrap();
     }
     /// A chmod to the mode a file has still moves its ctime.
     #[test]
