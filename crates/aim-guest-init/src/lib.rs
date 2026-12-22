@@ -31,6 +31,7 @@ pub mod fsops;
 pub mod futex;
 mod gpu;
 pub mod guest_inode;
+pub mod heap;
 pub mod identity;
 pub mod launch;
 pub mod mac;

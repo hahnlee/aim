@@ -49,7 +49,10 @@ The original userspace reads the image's own build.props. The device's
 `/vendor/build.prop` (`image/overlay.toml`) drops what claims the
 emulator's hardware: `ro.kernel.qemu`, the ranchu power, gralloc and UWB
 device names and `ro.soc.*`, which aim-guest-init sets from the Mac
-(`crates/aim-guest-init/src/soc.rs`); the board is `aim`. The product
+(`crates/aim-guest-init/src/soc.rs`); the board is `aim`. It also leaves
+out `dalvik.vm.heap*`, the emulator's for a 2 GB phone: aim-guest-init
+sets them for the Mac's memory (`crates/aim-guest-init/src/heap.rs`,
+[measurements](../boot-status/performance.md#app-heap-limits)). The product
 identity of every partition is still the emulator build's (#2024).
 
 A derived build's incremental is `aim.<derived sha256>` (#575), from the
