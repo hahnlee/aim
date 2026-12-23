@@ -924,11 +924,35 @@ locking process, asked through guest-init. That took 1.9 s off the 19.2 s of
 kernel time, 32 of 156 processes, and the share to 39.6 % (medians of four
 alternating boots each).
 
-No single owner is left. One uncontended thread creates and closes an
-empty file on APFS in 45 µs and records an attribute in about 15 µs more,
-and `setpriority` (7.5 µs, 0.5 s) is XNU's own scheduling calls. Under
-25 %, the aim of #446, would take 9 s of kernel time at the same 27 s of
-user time, about half of today's.
+No single owner is left. Time Profiler with kernel stacks (`xctrace record
+--recording-options`, `recordKernelStacks`) over the 14 s from the start of
+a boot puts 21.9 of the guest's and guest-init's 64.9 s of CPU in the
+kernel:
+
+| Kernel time | Seconds |
+| --- | ---: |
+| Binder's Mach messages, half in guest-init | 3.2 |
+| Writes of regular files, by apps in pieces of about 500 bytes | 1.7 |
+| Page faults: 1.1 M, 1 µs each at the median | 1.7 |
+| Interrupts and preemption of guest code | 1.6 |
+| Opens | 1.5 |
+| Reads, most of them apps hashing whole packages 8 or 16 KB at a time | 1.2 |
+| `lstat`, most of it the answer to a stat, access or open | 1.2 |
+| Process and task information | 0.7 |
+| Everything else, no call above 0.5 s | 9.1 |
+
+1.9 s of the opens, stats, renames and attribute calls is macOS evaluating
+its platform sandbox policy, which applies to every process and costs about
+the same on any volume and path. The small calls around these are cheap:
+7.9 M host calls are made in all, but an `fcntl` takes 0.02 µs, an `fstat`
+or `getsockopt` 0.13 µs and an `lstat` 0.4 µs. `MADV_WILLNEED` maps the
+resident pages of a file at once, for 0.25-0.35 µs a page where a fault takes
+0.33-0.47 µs, and copies a fork child's pages ahead of any use.
+A cgroup write asks once for each process with an entry whether it lives,
+where it asked for each of their threads three times.
+
+Under 25 %, the aim of #446, would take 8.6 s of kernel time at the same
+26 s of user time, half of today's.
 
 On a settled boot of a reused data image, main (80965c99) against the
 fixes of #446, measured 7 minutes after `sys.boot_completed`, then over
