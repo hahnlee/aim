@@ -596,6 +596,12 @@ mod tests {
 
     #[test]
     fn control_pages_live_as_long_as_an_fd() {
+        // Alone in a process: another test may reuse the closed fd.
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::ashmem::tests::control_pages_live_as_long_as_an_fd",
+        ) {
+            return;
+        }
         let fd = region();
         assert_eq!(ioctl(fd, SET_SIZE, PAGE), Some(0));
         let open = Arc::downgrade(&open_of(fd));

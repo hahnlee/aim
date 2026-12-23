@@ -2773,6 +2773,12 @@ mod tests {
 
     #[test]
     fn willneed_reads_the_mapped_file_past_a_hole() {
+        // Alone in a process: another test may map into the hole.
+        if super::super::fdtab::isolated_kernel_test(
+            "sys::mem::tests::willneed_reads_the_mapped_file_past_a_hole",
+        ) {
+            return;
+        }
         let path = std::env::temp_dir().join(format!("aim-willneed-{}", std::process::id()));
         std::fs::write(&path, vec![7u8; 4 * PAGE as usize]).unwrap();
         let file = std::fs::File::open(&path).unwrap();
