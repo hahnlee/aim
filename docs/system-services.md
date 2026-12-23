@@ -177,27 +177,9 @@ are then verified as ART opens them (the build tools' `dexdump -c`, ART's
 redirects eight calls of SystemServer and UserManagerService in the
 pinned services.jar to a fixture class and compares dexdump's
 disassembly of every dex before and after: only the redirected calls
-differ. The first entry attaches the synchronous package-policy
-bridge at PMS `main`, after original PlatformCompat registration and before
-original scanning (#834). The wrapper calls original PMS after successful
-attachment. Attachment failure stops bootstrap. services.jar's class loader context does not hold
+differ. services.jar's class loader context does not hold
 aim-services.jar, so the `oat` node compiles a redirected call against an
-unresolved method; what that costs the caller's class is measured with
-the first entry (#757).
-
-**In shadow first.** A large service is compared with the original on
-every real call before it serves any (docs/m4-packagemanager.md, slice
-A). guest-init `--binder-shadow package,package_native
---binder-shadow-log FILE` has the driver copy each transaction to those
-nodes and its reply, without waiting and without changing either (a
-full queue drops the copy and counts it), and follow the binders the
-original hands out in its replies (a `ParceledListSlice`'s retriever).
-The service host answers each call again from the service's model
-(`aim_services::shadow::ShadowModel`), decodes both replies with the
-generated parcel code, compares them, binders and fds by what they stand
-for, and writes a JSON line per call; `tools/binder-shadow-report.py`
-counts per method the calls matched, differed and not modelled, and
-lists the differences with both replies.
+unresolved method. No call is redirected now.
 
 ## Mirrored state
 
@@ -433,10 +415,7 @@ until PermissionController is native (docs/notifications.md, "The
 permission"; #550). The Mac's preferred languages reach the device the
 same way: the host calls `IBridge.updateLocales`, which runs the
 platform's `LocalePicker.updateLocales` ([mac-settings.md](mac-settings.md),
-"The language list"; #344). The native PackageManager's model is fed the
-original's state through it as well (`IBridge.getPackageFeed`;
-[m4-packagemanager.md](m4-packagemanager.md), slice A), and told of
-its install sessions (`IBridge.watchPackageWrites`, slice B).
+"The language list"; #344).
 
 **Maintenance and CTS.** Each method is one internal call; the internal
 APIs it names are checked per image. It runs in system_server, so it

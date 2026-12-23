@@ -2,31 +2,9 @@
 
 Status: accepted 2026-09-29 (migration tracked in #153); amended by ADR 0014: a service may also be served in the app process, its binder interface kept for compatibility.
 
-SystemServer keeps Android's original PackageManagerService. The experimental
-replacement entry points, standalone App Host and image switch have been removed.
-The original PMS policy bridge remains active on full boots.
-
-The vendor bridge also exposes a UID1000-only read-only role hash diagnostic
-(#1306). It invokes the pinned original RoleServicePlatformHelperImpl with
-the actual system Context and live local owners; original service code is
-unchanged. Appended vendor AIDL methods and generated codes provide this
-capability on both controlled read-only f742 image variants, built from the
-same 6bd vendor cohort. Compilation and original-image linkage pass. The
-native host source exposes it through a UID1000-only Binder dump to a regular output
-file; four host guard tests pass. A fresh controlled Native consumer on the
-f89 image/runtime d9993a24 obtains two equal original helper digests matching
-stored primary/reserve hashes with unchanged owner files around that actual
-UID1000/capabilities0 call (#1328). This is same-observation binding; full
-consumer parity, the other fresh Native template and matched Original binding
-remain unverified.
-
-The native package effects bridge calls the retained original new-user monitor
-only when a real normal or instant first-install cohort exists (#1345), matching
-pinned BroadcastHelper. The original monitor assumes a nonempty cohort; calling
-it for an update caused ArrayIndexOutOfBoundsException, surfaced by JavaBinder
-as UNKNOWN_TRANSACTION. The owning bridge changes; the original helper and APKs
-stay unchanged. Actual signed update acceptance requires the rebuilt matched
-vendor/image cohort.
+SystemServer keeps Android's original PackageManagerService. Its experimental
+native replacement (M4) was retired in #3289 and its code, bridge and design
+document were deleted after it: nothing reached them any more.
 
 ## Context
 
@@ -401,27 +379,13 @@ The migration's state and conformance results are in
 
 ### M4: PackageManager, the design (2026-10-02)
 
-- PackageManager's largest surface is not binder: inside system_server,
-  `PackageManagerInternal` (134 abstract methods in the original DEX) is used by 111 files in 54
-  subsystems, with `Computer` snapshots and `PackageManagerLocal` (ART
-  Service, the permission state); SystemServer calls
-  `PackageManagerService.main` in bootstrap and uses the result at eleven
-  call sites, and PMS's injector builds UserManagerService and the
-  permission front ends. Apps used 55 of `IPackageManager`'s 224 methods
-  in a measured boot, idle, starts and installs, ten of them for 92 % of
-  the calls.
-- While ActivityManager, WindowManager and the permission front ends are
-  original, a native owner serves them through a facade in
-  system_server, a replica of its state kept by a version counter in
-  shared memory; it needs a symbolic redirect of SystemServer's call
-  sites, the edit #668 asks for `power`.
-- M4 lands in three slices: A, the read model in shadow (compared with
-  the original on every real call by a driver option, serving nothing);
-  B, the write model in shadow (installs and changes computed without
-  side effects and compared); C, the switch, on a branch, with the
-  facade. The access state moves after C (#616). The design, the CTS
-  modules (22 of 52 host-side, #701) and the decisions (#702) are in
-  [m4-packagemanager.md](../m4-packagemanager.md).
+- Withdrawn: the original PackageManagerService stays (#3289). A read model
+  in shadow, a write model and a replica for system_server's callers were
+  built and never replaced it. PackageManager's largest surface is not
+  binder: inside system_server, `PackageManagerInternal` (134 abstract
+  methods) is used by 111 files in 54 subsystems, with `Computer` snapshots
+  and `PackageManagerLocal`, so a native owner has to serve every one of
+  them through a replica of its state.
 
 Android owns sync startup, account lookups and user lifecycle delivery.
 The derived image keeps the original SyncManager and ContentService.
@@ -437,11 +401,7 @@ The derived image keeps the original SyncManager and ContentService.
   checked as the `nop` edit is (each site found as often as listed, the
   target a public static method of that signature) and verified as ART
   opens it, recorded on the `replace` of services.jar in
-  `image/overlay.toml`. The first entry redirects PMS
-  `main` to the device's package bootstrap entry. It synchronously attaches
-  the original policy bridge after PlatformCompat registration and before
-  calling original PMS `main` (#834). Attachment failure aborts bootstrap;
-  missing policy ownership is not replaced with a default. See
+  `image/overlay.toml`. No call is redirected now. See
   [system-services.md](../system-services.md), "Redirected call sites".
 
 ### CTS-derived conformance (2026-10-16)

@@ -1,6 +1,6 @@
 # File locking, runtime behavior and Binder transport
 
-[Boot status](../boot-status.md) · [PackageManager evidence](packages.md)
+[Boot status](../boot-status.md)
 
 Concurrent close mediation drains nonblocking record-lock operations instead
 of cancelling them with EINTR, and preserves sleeping F_SETLKW operations and

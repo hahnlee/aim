@@ -488,25 +488,15 @@ pub fn run_isolated_template(ctx: &Ctx, config: &IsolatedTemplate) -> Result<(),
         &inputs.join(EMPTY_TEMPLATE),
     )?;
     from.detach()?;
-    let constructor_provenance = match aim_storage::constructor_capture::read(
-        &work.join("constructor-capture"),
-    )? {
-        Some(capture) => {
-            serde_json::json!({"kind":"native-immutable-constructor","epoch":capture.epoch,"controller_version":capture.controller_version})
-        }
-        None => {
-            serde_json::json!({"kind":"original-legacy-early-file-capture","immutable_constructor_provenance":false})
-        }
-    };
     fs::write(
         output.join("provenance.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "inputs": provenance, "sku": sku, "template": name, "constructor_capture": constructor_provenance,
+            "inputs": provenance, "sku": sku, "template": name,
         }))
         .map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    // Preserve the boot log and constructor captures as gate evidence.
+    // Preserve the boot log as gate evidence.
     Ok(())
 }
 
@@ -550,20 +540,8 @@ fn publish(
     Ok(())
 }
 
-fn copy_constructor_settings(from: &Path, settings: &Path, paths: &[&Path]) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let data = settings.join("data");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&data)
-        .map_err(|error| format!("{}: {error}", data.display()))?;
-    copy::copy_paths(from, &data, paths)?;
-    Ok(())
-}
-
 /// Boots the derived image on the new data directory `dir` to
-/// `sys.boot_completed`, taking the native owner's immutable constructor
-/// output (or the original's explicitly labelled legacy early-file capture)
+/// `sys.boot_completed`, taking the package settings as first written
 /// and the permission module's state, then stopping the owned boot.
 fn first_boot(
     ctx: &Ctx,
@@ -604,20 +582,6 @@ fn first_boot_owned(
         serde_json::to_vec_pretty(&admission.receipt()).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    let image = isolated.map_or_else(aim_paths::derived_image, |config| config.image.clone());
-    let activation =
-        image.join(aim_android_image::system_server::NATIVE_SERVICES.trim_start_matches('/'));
-    let native_package = match fs::read_to_string(&activation) {
-        Ok(config) => aim_android_image::system_server::parse_native_services(&config)?
-            .iter()
-            .any(|service| service.name == "package"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(format!("{}: {error}", activation.display())),
-    };
-    let capture_output = work.join("constructor-capture");
-    if capture_output.exists() {
-        return Err("constructor capture output already exists".into());
-    }
     let output = fs::File::create(work.join("guest-init.log")).map_err(|e| e.to_string())?;
     owner.socket_dir = Some(DisplaySocketDir::new()?);
     let display_dir = owner.socket_dir.as_ref().unwrap();
@@ -650,13 +614,6 @@ fn first_boot_owned(
         }
         None => boot::guest_init(ctx, dir, &display_dir.0.join("display")),
     };
-    if native_package {
-        command
-            .arg("--package-constructor-capture")
-            .arg(&capture_output);
-    } else {
-        log.line("original template uses legacy early-file capture; immutable constructor provenance unavailable");
-    }
     let init = command
         .arg("--quiet")
         .stdout(output.try_clone().map_err(|e| e.to_string())?)
@@ -700,42 +657,15 @@ fn first_boot_owned(
         .flat_map(|(file, reserve)| [Some(*file), *reserve])
         .flatten()
         .collect();
-    let mut constructor_controller_version = None;
     let (mut written, mut granted, mut completed, mut asked) = (None, None, None, start);
     while written.is_none() || granted.is_none() || completed.is_none() {
         check_boot(session, start, boot_patience, written, granted, completed)?;
-        if written.is_none() && native_package {
-            if let Some(capture) = aim_storage::constructor_capture::read(&capture_output)? {
-                let paths: Vec<_> = aim_storage::constructor_capture::FILES
-                    .iter()
-                    .map(Path::new)
-                    .collect();
-                copy_constructor_settings(&capture.directory, settings, &paths)?;
-                constructor_controller_version = Some(capture.controller_version);
-                log.line(&format!(
-                    "immutable package constructor epoch {} controller {}",
-                    capture.epoch, capture.controller_version
-                ));
-                written = Some(start.elapsed());
-            }
-        }
-        if written.is_none()
-            && !native_package
-            && take(dir, settings, &settings_files, &WRITING, Duration::ZERO)?
-        {
+        if written.is_none() && take(dir, settings, &settings_files, &WRITING, Duration::ZERO)? {
             written = Some(start.elapsed());
         }
         if written.is_some()
             && granted.is_none()
-            && take_permissions_after_boot(
-                dir,
-                permissions,
-                settings,
-                constructor_controller_version,
-                native_package,
-                completed,
-                QUIET,
-            )?
+            && take_permissions_after_boot(dir, permissions, completed, QUIET)?
         {
             granted = Some(start.elapsed());
         }
@@ -933,72 +863,13 @@ fn snapshot(
 fn take_permissions_after_boot(
     dir: &Path,
     permissions: &Path,
-    settings: &Path,
-    controller_version: Option<i64>,
-    native_package: bool,
     completed: Option<Duration>,
     quiet: Duration,
 ) -> Result<bool, String> {
     if completed.is_none() {
         return Ok(false);
     }
-    if native_package && !permission_completion(dir, settings, controller_version)? {
-        return Ok(false);
-    }
-    if !take(dir, permissions, &PERMISSIONS, &[], quiet)? {
-        return Ok(false);
-    }
-    Ok(!native_package || permission_completion(permissions, settings, controller_version)?)
-}
-
-/// Completion fields are written by the original role/permission owners,
-/// independently of file existence or a quiet interval (#1219).
-fn permission_completion(
-    dir: &Path,
-    settings: &Path,
-    expected_controller_version: Option<i64>,
-) -> Result<bool, String> {
-    let Some(files) = snapshot(dir, &PERMISSIONS, &[])? else {
-        return Ok(false);
-    };
-    let packages =
-        aim_android_xml::read(&fs::read(settings.join(PACKAGES)).map_err(|e| e.to_string())?)?;
-    let version = packages
-        .children()
-        .find(|e| e.name == "version" && e.attr("volumeUuid").is_none())
-        .ok_or("constructor settings lack internal volume version")?;
-    let partition = version
-        .string("fingerprint")
-        .ok_or("constructor settings lack partition fingerprint")?;
-    let build = version
-        .string("buildFingerprint")
-        .ok_or("constructor settings lack build fingerprint")?;
-    let runtime = aim_android_xml::read(&files[4].bytes)?;
-    let roles = aim_android_xml::read(&files[6].bytes)?;
-    let access = aim_android_xml::read(&files[2].bytes)?;
-    fn grant(e: &aim_android_xml::Element) -> Option<String> {
-        if e.name == "default-permission-grant" {
-            return e.string("fingerprint").map(|s| s.into_owned());
-        }
-        e.children().find_map(grant)
-    }
-    let fingerprint = runtime.string("fingerprint");
-    let controller_version = fingerprint
-        .as_deref()
-        .and_then(|value| value.strip_prefix(&format!("{partition}?pc_version=")))
-        .and_then(|value| value.parse::<u64>().ok());
-    Ok(runtime.name == "runtime-permissions"
-        && runtime.int("version")?.is_some_and(|v| v >= 0)
-        && controller_version.is_some_and(|version| {
-            expected_controller_version
-                .is_some_and(|expected| u64::try_from(expected).ok() == Some(version))
-        })
-        && roles.name == "roles"
-        && roles.int("version")?.is_some_and(|v| v >= 0)
-        && roles
-            .string("packagesHash")
-            .is_some_and(|hash| !hash.is_empty())
-        && grant(&access).as_deref() == Some(build.as_ref()))
+    take(dir, permissions, &PERMISSIONS, &[], quiet)
 }
 
 /// The build boot's volume at `volume` and the settings taken from it hold
@@ -1166,22 +1037,12 @@ mod completion_tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, value).unwrap();
         }
-        fn permissions(&self, complete: bool) {
+        fn permissions(&self) {
             for file in PERMISSIONS {
                 let value = if file.contains("roles.xml") {
-                    if complete {
-                        "<roles version='1' packagesHash='actual-hash'><role name='android.app.role.HOME'/></roles>"
-                    } else {
-                        "<roles version='-1'/>"
-                    }
+                    "<roles version='1' packagesHash='actual-hash'/>"
                 } else if file.contains("runtime-permissions.xml") {
-                    if complete {
-                        "<runtime-permissions version='0' fingerprint='partition?pc_version=42'/>"
-                    } else {
-                        "<runtime-permissions version='0'/>"
-                    }
-                } else if file.contains("misc_de/") && complete {
-                    "<access><default-permission-grant fingerprint='build'/></access>"
+                    "<runtime-permissions version='0'/>"
                 } else {
                     "<access/>"
                 };
@@ -1198,24 +1059,9 @@ mod completion_tests {
     fn permission_capture_does_not_freeze_completed_files_before_boot() {
         let source = Fixture::new();
         let captured = Fixture::new();
-        let settings = Fixture::new();
-        settings.write(
-            PACKAGES,
-            "<packages><version fingerprint='partition' buildFingerprint='build'/></packages>",
-        );
-        source.permissions(true);
-        assert!(permission_completion(&source.0, &settings.0, Some(42)).unwrap());
+        source.permissions();
         assert!(
-            !take_permissions_after_boot(
-                &source.0,
-                &captured.0,
-                &settings.0,
-                Some(42),
-                true,
-                None,
-                Duration::ZERO
-            )
-            .unwrap()
+            !take_permissions_after_boot(&source.0, &captured.0, None, Duration::ZERO).unwrap()
         );
         assert!(!captured.0.join(PERMISSIONS[6]).exists());
         // The original role owner changes its completed state before boot ends.
@@ -1226,9 +1072,6 @@ mod completion_tests {
             take_permissions_after_boot(
                 &source.0,
                 &captured.0,
-                &settings.0,
-                Some(42),
-                true,
                 Some(Duration::from_secs(1)),
                 Duration::ZERO
             )
@@ -1240,90 +1083,6 @@ mod completion_tests {
                 fs::read(source.0.join(file)).unwrap()
             );
         }
-        assert!(permission_completion(&captured.0, &settings.0, Some(42)).unwrap());
-    }
-
-    #[test]
-    fn stable_partial_initialization_is_not_completion() {
-        let source = Fixture::new();
-        let captured = Fixture::new();
-        captured.write(
-            PACKAGES,
-            "<packages><version fingerprint='partition' buildFingerprint='build'/></packages>",
-        );
-        source.permissions(false);
-        assert!(snapshot(&source.0, &PERMISSIONS, &[]).unwrap().is_some());
-        assert!(!permission_completion(&source.0, &captured.0, Some(42)).unwrap());
-        source.permissions(true);
-        assert!(permission_completion(&source.0, &captured.0, Some(42)).unwrap());
-        assert!(!permission_completion(&source.0, &captured.0, Some(43)).unwrap());
-        for file in [PERMISSIONS[2], PERMISSIONS[3]] {
-            let tree = aim_android_xml::read(&fs::read(source.0.join(file)).unwrap()).unwrap();
-            fs::write(
-                source.0.join(file),
-                aim_android_xml::abx::write(&tree).unwrap(),
-            )
-            .unwrap();
-        }
-        assert!(permission_completion(&source.0, &captured.0, Some(42)).unwrap());
-        source.write(&format!("{}.backup", PERMISSIONS[2]), "previous");
-        assert!(!permission_completion(&source.0, &captured.0, Some(42)).unwrap());
-        fs::remove_file(source.0.join(format!("{}.backup", PERMISSIONS[2]))).unwrap();
-        for file in [PERMISSIONS[4], PERMISSIONS[5]] {
-            source.write(
-                file,
-                "<runtime-permissions version='0' fingerprint='other?pc_version=42'/>",
-            );
-        }
-        assert!(!permission_completion(&source.0, &captured.0, Some(42)).unwrap());
-    }
-    #[test]
-    fn native_constructor_copy_creates_root_and_preserves_nested_settings() {
-        use aim_storage::guest_inode::{self, GuestInode};
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let source = Fixture::new();
-        let settings = Fixture::new();
-        let paths: Vec<_> = aim_storage::constructor_capture::FILES
-            .iter()
-            .map(Path::new)
-            .collect();
-        let inode = GuestInode {
-            uid: Some(1000),
-            gid: Some(1000),
-            mode: Some(0o640),
-        };
-        for (i, path) in paths.iter().enumerate() {
-            source.write(
-                path.to_str().unwrap(),
-                &format!("immutable constructor file {i}"),
-            );
-            guest_inode::record(&source.0.join(path), inode).unwrap();
-        }
-        assert!(copy::copy_paths(&source.0, &settings.0.join("data"), &paths).is_err());
-        copy_constructor_settings(&source.0, &settings.0, &paths).unwrap();
-        assert_eq!(
-            fs::metadata(settings.0.join("data"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        for path in paths {
-            let from = source.0.join(path);
-            let to = settings.0.join("data").join(path);
-            assert_eq!(fs::read(&from).unwrap(), fs::read(&to).unwrap());
-            assert_eq!(guest_inode::read(&to).unwrap(), Some(inode));
-            let before = fs::metadata(&from).unwrap();
-            let after = fs::metadata(&to).unwrap();
-            assert_eq!(before.permissions().mode(), after.permissions().mode());
-            assert_eq!((before.uid(), before.gid()), (after.uid(), after.gid()));
-            assert_eq!(
-                (before.mtime(), before.mtime_nsec()),
-                (after.mtime(), after.mtime_nsec())
-            );
-        }
-        assert!(copy_constructor_settings(&source.0, &settings.0, &[]).is_err());
     }
 
     #[test]

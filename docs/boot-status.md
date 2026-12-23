@@ -421,7 +421,7 @@ describe which Android components run unchanged.
 | Boot stages | [Early services and Java](boot-status/early-boot.md) · [Boot completion and app checks](boot-status/acceptance.md) |
 | Performance | [Boot timeline](boot-status/timeline.md) · [Files and memory](boot-status/files.md) · [Logging](boot-status/logging.md) · [CPU, memory and first boot](boot-status/performance.md) |
 | Runtime | [ART, signals, descriptors and storage](boot-status/runtime.md) · [Guest startup and shutdown](boot-status/running.md#how-to-reproduce) |
-| System services | [Native services](boot-status/services.md) · [PackageManager evidence by topic](boot-status/packages.md) |
+| System services | [Native services](boot-status/services.md) · [PackageManager](boot-status/package-bootstrap.md) · [File locking and Binder transport](boot-status/package-runtime.md) |
 | Desktop | [Windows and tasks](windows.md) · [Pointer, scrolling and shortcuts](boot-status/input.md) |
 | Device | [Network, memory pressure, Mac settings and disk images](boot-status/device.md) |
 

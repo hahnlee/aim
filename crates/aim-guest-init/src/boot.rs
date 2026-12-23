@@ -33,7 +33,7 @@ use crate::launch::{
 };
 use crate::mount::DataMount;
 use crate::paths::{Layout, Sweep};
-use crate::props::{AreaReader, Properties, heap_properties, mapped_properties, share_areas};
+use crate::props::{Properties, heap_properties, mapped_properties, share_areas};
 use crate::propsvc::{PropertyEvent, PropertySockets, SetRequest};
 use crate::supervisor::{DEFAULT_PATH, Planner};
 
@@ -142,11 +142,6 @@ pub struct BootOptions {
     /// The calls whose whole data the trace keeps, by interface and code:
     /// each in `<binder_trace>.data/<at>-<sender>-<code>.bin`.
     pub binder_capture: Vec<(String, u32)>,
-    /// Run mode: compare these original services with their native models
-    /// and log each call to the file (`aim_services::shadow`).
-    pub binder_shadow: Option<(Vec<String>, PathBuf)>,
-    /// Build mode: claim a new host directory for the native constructor snapshot.
-    pub package_constructor_capture: Option<PathBuf>,
     /// `androidboot.*` bootconfig entries (without the prefix).
     pub androidboot: Vec<(String, String)>,
     /// Run mode: stop everything after this long.
@@ -184,8 +179,6 @@ impl BootOptions {
             trace: false,
             binder_trace: None,
             binder_capture: Vec::new(),
-            binder_shadow: None,
-            package_constructor_capture: None,
             // The device: init.rc imports init.aim.rc and vold reads
             // fstab.aim (image/overlay.toml).
             androidboot: vec![("hardware".to_string(), "aim".to_string())],
@@ -399,16 +392,10 @@ fn wait_for_display(socket: &Path) -> Result<(), String> {
 /// servicemanager once it is ready.
 fn start_native_services(
     image: &ImageRoot,
-    data: &std::path::Path,
-    properties: &std::path::Path,
     server: &Arc<Server>,
     guest_pid: i32,
-    constructor_capture: Option<&std::path::Path>,
 ) -> Result<Option<Arc<NativeServices>>, String> {
     let Ok(list) = image.read(NATIVE_SERVICES) else {
-        if constructor_capture.is_some() {
-            return Err("original package constructor capture capability unavailable".into());
-        }
         return Ok(None);
     };
     let names: Vec<String> = parse_native_services(&String::from_utf8_lossy(&list))
@@ -416,22 +403,8 @@ fn start_native_services(
         .into_iter()
         .map(|s| s.name)
         .collect();
-    if constructor_capture.is_some() && !names.iter().any(|name| name == "package") {
-        return Err("constructor capture requires native package owner; original constructor capture unavailable".into());
-    }
     let services = NativeServices::new_for_namespace(server.driver(), &names, guest_pid)
         .map_err(|e| format!("native services: {e}"))?;
-    if names.iter().any(|name| name == "package") {
-        if let Some(path) = constructor_capture {
-            services.configure_package_constructor_capture(path)?;
-        }
-        services
-            .configure_package_image(image.root(), data, &[])
-            .map_err(|error| format!("native package image: {error}"))?;
-        services
-            .configure_package_property_area(properties)
-            .map_err(|error| format!("native package properties: {error}"))?;
-    }
     Ok(Some(Arc::new(services)))
 }
 
@@ -655,15 +628,6 @@ pub fn watch_namespace(
         return Err(std::io::Error::other("did not start"));
     }
     Ok(())
-}
-
-/// A property lookup of the in-process services, whose contract has no
-/// error: an unreadable area is reported and reads as unset.
-fn lookup_property(areas: &AreaReader, dir: &std::path::Path, name: &str) -> Option<String> {
-    areas.get(name).unwrap_or_else(|error| {
-        eprintln!("guest-init: reading {name}: {}: {error}", dir.display());
-        None
-    })
 }
 
 fn default_linux_run() -> PathBuf {
@@ -1108,30 +1072,7 @@ impl Boot {
             if let Some(file) = &options.binder_trace {
                 trace_binder(server, file, &options.binder_capture)?;
             }
-            native_services = start_native_services(
-                &image,
-                &layout.data.join("data"),
-                &layout.properties_dir(),
-                server,
-                native_pid,
-                options.package_constructor_capture.as_deref(),
-            )?;
-            if let Some((names, log)) = &options.binder_shadow {
-                let properties_dir = layout.properties_dir();
-                let areas = AreaReader::new(&properties_dir);
-                let files = map.clone();
-                native_services
-                    .as_ref()
-                    .ok_or("--binder-shadow: the image has no native services")?
-                    .shadow(
-                        server.driver(),
-                        names,
-                        log,
-                        image.root(),
-                        Box::new(move |name| lookup_property(&areas, &properties_dir, name)),
-                        Box::new(move |guest: &str| files.readable_by_others(guest)),
-                    )?;
-            }
+            native_services = start_native_services(&image, server, native_pid)?;
             // Android's notifications on the Mac, from the original
             // NotificationManagerService once it is published.
             if let Some(display) = &options.display {

@@ -9,5 +9,6 @@
 # makes another number, or `to` is not a public static method of that
 # signature.
 #
+# None is redirected now.
+#
 # caller (class.method)   call (class.method)   to (class.method)   calls   reason
-com.android.server.SystemServer.startBootstrapServices com.android.server.pm.PackageManagerService.main dev.aim.server.PackageBootstrapBridge.startPackageManager 1 Attach the synchronous M4 package-policy bridge after PlatformCompat and before original PMS scanning; original PMS remains until C acceptance gates (#834, #798).

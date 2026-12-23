@@ -26,26 +26,17 @@ pub mod media;
 mod mirror;
 mod nonces;
 pub mod notifications;
-pub mod package;
 mod pasteboard;
-
+mod persistable;
 mod service_host;
 mod settings;
-pub mod shadow;
 mod shell;
 pub mod statusbar;
 mod system;
-pub use system::System;
-pub use system::package_lifecycle as system_package_lifecycle;
-pub use system::package_runtime::BootFacts as PackageBootFacts;
-pub mod system_package_installer_init;
-pub mod system_package_lifecycle_init;
-pub mod system_package_persistence_init;
-pub mod system_package_users_init;
-pub use system::package_boot_inputs as system_package_boot_inputs;
 pub mod thermal;
 pub mod tzdata;
 pub mod uimode;
+mod uri;
 pub mod vibrator;
 pub mod volume;
 
@@ -64,18 +55,6 @@ const SERVICE_HOST: &str = "aim.service_host";
 /// system_server's SELinux context, which servicemanager checks the
 /// registration of these names against.
 const SYSTEM_SERVER_CONTEXT: &str = "u:r:system_server:s0";
-/// fsync(2) as the guest's own fsync runs it (aim-linux-abi `fsops::fsync`).
-/// `File::sync_all` is F_FULLFSYNC on Darwin, a device cache flush the
-/// original's AtomicFile writes never pay.
-pub(crate) fn fsync(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: plain fsync of an open descriptor.
-    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
 
 /// `SystemServer.sMaxBinderThreads`.
 const SYSTEM_SERVER_BINDER_THREADS: u32 = 31;
@@ -84,75 +63,15 @@ const SYSTEM_SERVER_BINDER_THREADS: u32 = 31;
 pub struct NativeServices {
     system: Arc<system::System>,
     services: Vec<(String, Binder)>,
-    package_runtime: std::sync::Mutex<Option<Arc<system::package_runtime::Runtime>>>,
-    package_constructing: std::sync::atomic::AtomicBool,
-    shutdown: std::sync::Mutex<Shutdown>,
-}
-
-struct Shutdown {
-    phase: ShutdownPhase,
-    package: bool,
-    runtime: bool,
-    errors: Vec<String>,
+    shutdown: std::sync::Mutex<ShutdownPhase>,
 }
 
 enum ShutdownPhase {
     Open,
-    Closing,
     Closed(Result<(), String>),
 }
 
-impl Shutdown {
-    fn open() -> Self {
-        Self {
-            phase: ShutdownPhase::Open,
-            package: false,
-            runtime: false,
-            errors: Vec::new(),
-        }
-    }
-}
-
 impl NativeServices {
-    pub fn configure_package_constructor_capture(
-        &self,
-        path: &std::path::Path,
-    ) -> Result<(), String> {
-        self.system.configure_package_constructor_capture(path)
-    }
-
-    pub fn configure_package_image(
-        &self,
-        image: &std::path::Path,
-        data: &std::path::Path,
-        original_roots: &[std::path::PathBuf],
-    ) -> Result<(), String> {
-        self.system
-            .configure_native_package_image(image, data, original_roots)
-            .map_err(|error| error.message)
-    }
-    pub fn configure_package_boot(
-        &self,
-        policy: system::package_boot_inputs::Cli,
-        resources: package::parse::resources::Config,
-        persistence: system_package_persistence_init::Inputs,
-        facts: system::package_runtime::BootFacts,
-    ) -> Result<(), String> {
-        self.system
-            .configure_native_package_boot_policy(policy, resources)
-            .map_err(|error| error.message)?;
-        self.system
-            .configure_native_package_persistence(persistence)
-            .map_err(|error| error.message)?;
-        self.system
-            .configure_native_package_runtime_facts(facts)
-            .map_err(|error| error.message)
-    }
-    pub fn configure_package_property_area(&self, path: &std::path::Path) -> Result<(), String> {
-        self.system
-            .configure_native_package_property_area(path)
-            .map_err(|error| error.message)
-    }
     /// Creates the services named `names` (the binder names of
     /// `image/native-services`) as nodes of a new binder process.
     pub fn new(driver: &Arc<Driver>, names: &[String]) -> Result<Self, String> {
@@ -234,12 +153,6 @@ impl NativeServices {
                     "thermalservice",
                     thermal::ThermalManagerService::new(process.clone(), system.clone()),
                 )],
-                // Package endpoints are published only by the completed C boot
-                // session. The explicit image name enables its configuration.
-                "package" => {
-                    system.request_native_package_manager();
-                    Vec::new()
-                }
                 other => return Err(format!("no native implementation of `{other}`")),
             };
             for (name, service) in published {
@@ -251,25 +164,8 @@ impl NativeServices {
         Ok(Self {
             system,
             services,
-            package_runtime: std::sync::Mutex::new(None),
-            package_constructing: std::sync::atomic::AtomicBool::new(false),
-            shutdown: std::sync::Mutex::new(Shutdown::open()),
+            shutdown: std::sync::Mutex::new(ShutdownPhase::Open),
         })
-    }
-
-    /// Compares the original services `names` with their native models
-    /// ([`shadow`]), logging each call to `log`; `image` is the guest's
-    /// root, `props` reads its properties and `files` its files.
-    pub fn shadow(
-        &self,
-        driver: &Arc<Driver>,
-        names: &[String],
-        log: &std::path::Path,
-        image: &std::path::Path,
-        props: package::system_config::Properties,
-        files: package::write::Files,
-    ) -> Result<(), String> {
-        shadow::start(driver, &self.system, names, log, image, props, files)
     }
 
     /// Registers every service with servicemanager, which must be ready
@@ -283,114 +179,25 @@ impl NativeServices {
         Ok(())
     }
 
-    pub fn initialize_package_runtime(
-        &self,
-        bridge: &Arc<package::bootstrap::Bridge>,
-        inputs: system::package_runtime::Inputs,
-    ) -> Result<(Binder, Binder), String> {
-        if self
-            .package_constructing
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return Err("native package construction already running".into());
-        }
-        struct Construction<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for Construction<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let _construction = Construction(&self.package_constructing);
-        if self.package_runtime.lock().unwrap().is_some() {
-            return Err("native package runtime already initialized".into());
-        }
-        let runtime = self
-            .system
-            .initialize_native_package_runtime(bridge, inputs)
-            .map_err(|error| format!("native package runtime: {}", error.message))?;
-        let mut slot = self.package_runtime.lock().unwrap();
-        if slot.is_some() {
-            return Err("native package runtime initialized concurrently".into());
-        }
-        let runtime = Arc::new(runtime);
-        *slot = Some(runtime.clone());
-        drop(slot);
-        let endpoints = match self
-            .system
-            .publish_native_package_services(bridge, &runtime)
-        {
-            Ok(endpoints) => endpoints,
-            Err(error) => {
-                if let Err(cleanup) = self.system.detach_package_bootstrap(bridge) {
-                    eprintln!("native package publication cleanup: {}", cleanup.message);
-                }
-                let retained = self.package_runtime.lock().unwrap().take();
-                drop(retained);
-                drop(runtime);
-                return Err(format!("native package publication: {}", error.message));
-            }
-        };
-        Ok(endpoints)
-    }
-
     /// Retire boot-scoped service resources before the data volume detaches,
     /// even when another holder still retains this facade.
     pub fn shutdown(&self) -> Result<(), String> {
-        let mut shutdown = self.shutdown.lock().unwrap();
-        if let ShutdownPhase::Closed(result) = &shutdown.phase {
+        let mut phase = self.shutdown.lock().unwrap();
+        if let ShutdownPhase::Closed(result) = &*phase {
             return result.clone();
         }
-        shutdown.phase = ShutdownPhase::Closing;
-        if !shutdown.package {
-            if let Ok(bridge) = self.system.package_bootstrap() {
-                if let Err(error) = self.system.close_package_boot_session(&bridge) {
-                    shutdown.errors.push(format!(
-                        "native package session shutdown cleanup: {}",
-                        error.message
-                    ));
-                }
-                if let Err(error) = self.system.detach_package_bootstrap(&bridge) {
-                    shutdown.errors.push(format!(
-                        "native package shutdown cleanup: {}",
-                        error.message
-                    ));
-                }
-            }
-            shutdown.package = true;
-        }
-        if !shutdown.runtime {
-            self.package_runtime.lock().unwrap().take();
-            shutdown.runtime = true;
-        }
-        if let Err(error) = self.system.process().shutdown() {
-            if error.raw_os_error() == Some(libc::EDEADLK) {
-                shutdown.phase = ShutdownPhase::Open;
-                let current = format!("native Binder shutdown: {error}");
-                return Err(shutdown
-                    .errors
-                    .iter()
-                    .cloned()
-                    .chain(std::iter::once(current))
-                    .collect::<Vec<_>>()
-                    .join("; "));
-            }
-            shutdown
-                .errors
-                .push(format!("native Binder shutdown: {error}"));
-        }
-        let result = if shutdown.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(shutdown.errors.join("; "))
+        let result = self.system.process().shutdown();
+        // Called from one of its own threads: another may still close it.
+        *phase = match &result {
+            Err(error) if error.raw_os_error() == Some(libc::EDEADLK) => ShutdownPhase::Open,
+            result => ShutdownPhase::Closed(
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| format!("native Binder shutdown: {error}")),
+            ),
         };
-        shutdown.phase = ShutdownPhase::Closed(result.clone());
-        result
+        result.map_err(|error| format!("native Binder shutdown: {error}"))
     }
 }
 
@@ -400,19 +207,6 @@ impl Drop for NativeServices {
             eprintln!("{error}");
         }
     }
-}
-
-#[cfg(test)]
-fn test_process(euid: u32) -> Arc<LocalProcess> {
-    LocalProcess::open(
-        &aim_binder_driver::Driver::new(),
-        aim_binder_driver::Device::Binder,
-        aim_binder_driver::Credentials {
-            pid: std::process::id() as i32,
-            euid,
-            security_context: None,
-        },
-    )
 }
 
 #[cfg(test)]
@@ -459,10 +253,10 @@ mod service_tests {
         assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
         services.shutdown().unwrap();
         assert_eq!(Arc::strong_count(&retained), 2);
-        let shutdown = retained.shutdown.lock().unwrap();
-        assert!(shutdown.package && shutdown.runtime);
-        assert!(matches!(&shutdown.phase, ShutdownPhase::Closed(Ok(()))));
-        drop(shutdown);
+        assert!(matches!(
+            &*retained.shutdown.lock().unwrap(),
+            ShutdownPhase::Closed(Ok(()))
+        ));
         // The file is closed with its last owner. Its descriptor number may
         // already be reused by another test thread, so it proves nothing.
         assert!(weak.upgrade().is_none());

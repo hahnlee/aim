@@ -214,7 +214,7 @@ SIZE=18629012254
 "android-cts/testcases/CtsWindowManagerDeviceActivity/CtsPropertyIgnoreOrientationRequestOverrideOptOutApp.apk|53d7aa64e1ad50eb12be77f87cc0c4d1b75d61ec03497e04fe2bd42bbf7b0a17"
 "android-cts/testcases/CtsWindowManagerDeviceActivity/CtsWindowManagerExternalApp.apk|c76186fa9c825efc13292054fc0ceb8f86f975b977fae39c760b9cc06b1914c0"
 "android-cts/testcases/CtsWindowManagerDeviceActivity/CtsWindowManagerJetpackSecondUidApp.apk|7925e82fc66b2f0bd71fa34bc306106de3e28a89b166ab067e56b8486b6029cd"
-# PackageManager (M4, docs/m4-packagemanager.md): the device-side modules and
+# PackageManager (tools/cts-pm-modules.json): the device-side modules and
 # the files their configs install or push (one entry per file name).
 "android-cts/testcases/CtsPackageManagerTestCases/CtsContentDeclaringLibrary.apk|e8638e4292d30e208368e5c181e64a553ab4d2cf4e25312fcc84e77b77f9cec4"
 "android-cts/testcases/CtsPackageManagerTestCases/CtsContentDeclaringSdkLibrary.apk|e143b87522f37059def0d97d712d7956c4b6c771cf86e18f5a53451c89486c6f"

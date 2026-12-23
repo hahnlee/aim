@@ -1173,26 +1173,6 @@ pub(crate) fn walk_bundle(
     Ok(())
 }
 
-/// The entries of a `Bundle`: each key, and where its entry starts and
-/// ends.
-pub(crate) fn bundle_entries(r: &mut Reader<'_>) -> Result<Vec<(String, usize, usize)>> {
-    let mut entries = Vec::new();
-    let length = r.read_i32()?;
-    if length <= 0 {
-        return Ok(entries);
-    }
-    if !matches!(r.read_i32()?, BUNDLE_MAGIC | BUNDLE_MAGIC_NATIVE) {
-        return Err(BAD_VALUE);
-    }
-    for _ in 0..r.read_i32()?.max(0) {
-        let start = r.position();
-        let key = r.read_string16()?.unwrap_or_default();
-        skip_value(r)?;
-        entries.push((key, start, r.position()));
-    }
-    Ok(entries)
-}
-
 /// `writeParcelable`'s class name, then the parcelable, if it is a
 /// `Bitmap` or an `Icon`.
 pub(crate) fn parcelable_image(r: &mut Reader<'_>, files: &dyn Files) -> Result<Option<Icon>> {

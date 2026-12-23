@@ -181,11 +181,9 @@ It moves state but no traffic: apps still call the Java front ends.
 1. **Now: nothing replaced.** The native services keep reading
    permissions by the nonce and app-op modes by their watchers (done), and
    report what they note as the original does (#615).
-2. **With M4 (PackageManager): the access state**, through the seam
-   above, sharing the package feed with PackageManager's own replacement.
-   Before M4 it would build that feed once for PackageManager's Java and
-   again for its native form.
-3. **With M4/M5 (ActivityManager): the front ends.** `permissionmgr`,
+2. **The access state**, through the seam above. PackageManager stays
+   original (#3289), so its package feed comes from the original.
+3. **With ActivityManager: the front ends.** `permissionmgr`,
    `permission_checker` and `appops` native once their internal callers
    are native too: ActivityManager's direct calls, `AppOpsPolicy`,
    `AccessCheckDelegate`, PermissionPolicyService's sync. Then
@@ -235,25 +233,12 @@ native owner reads and writes the same ones in the same formats:
   `runtime-permissions.xml`, `packages.xml`'s permissions) are read only
   to migrate when `access.abx` is missing, so a native owner writes
   `access.abx` for every user it knows, or the original migrates stale
-  state after a switch back. `aim_services::package::permissions` reads
-  both `access.abx` and `runtime-permissions.xml` as their owners do
-  (binary XML in `crates/aim-android-xml`).
+  state after a switch back.
 - **AppOps' own files**, with the front end (step 3):
   `/data/system/appops_accesses.xml` (recent accesses, text XML),
   `/data/system/appops/history` (the historical registry) and
   `/data/system/appops/discrete` (discrete ops; the sqlite registries'
   flags are off in this image).
-
-For the M4 C single-member shared UID conversion, the app ID stays the
-same: the existing per-app-ID grants, flags and UID AppOps modes remain
-owned by AccessCheckingService. Native package persistence leaves its
-`access.abx` untouched. A disposable original-PMS reboot after a native
-conversion (2026-10-02) preserves a READ_CONTACTS grant with USER_SET, a
-READ_CALENDAR denial with USER_SET/USER_FIXED and RUN_IN_BACKGROUND ignore;
-the original permissionmgr/AppOps queries and the decoded target app ID
-state agree. This checks user 0's default-device state. The live package
-feed and permission-owner notifications at the native switch remain under
-#702; conversion must not report the retained app ID as removed.
 
 ## PermissionController
 
