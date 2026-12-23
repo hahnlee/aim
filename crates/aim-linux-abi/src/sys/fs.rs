@@ -1062,7 +1062,7 @@ fn read_once(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> i64 {
     })
 }
 fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
-    let pin = match fdtab::pin_guest_io(fd) {
+    let pin = match fdtab::pin_guest_write(fd) {
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
     };
@@ -1480,7 +1480,8 @@ fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno>
     if !write && matches!(pin.kind(), Some(Kind::Dir(_))) {
         return Err(EISDIR as errno::Errno);
     }
-    if matches!(pin.kind(), Some(Kind::Event(_))) {
+    // Always open for both.
+    if matches!(pin.kind(), Some(Kind::Event(_) | Kind::Sock(_))) {
         return Ok(());
     }
     if let Some(Kind::ProcMem(open)) = pin.kind() {

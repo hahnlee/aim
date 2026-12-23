@@ -191,7 +191,7 @@ impl Sock {
     }
 
     /// An AF_UNIX datagram socket.
-    fn unix_datagram(&self) -> bool {
+    pub(super) fn unix_datagram(&self) -> bool {
         self.ty == SockType::Dgram && matches!(self.family, Family::Unix)
     }
 
