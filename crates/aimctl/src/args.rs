@@ -29,7 +29,9 @@ pub const USAGE: &str = "usage: aimctl [--data DIR] COMMAND
   --binder-trace FILE    native Binder diagnostic trace for start/run
   --android-logd         use Android logd instead of the image default
   --private-logd         force native logging on a full guest
-  --adb-port PORT        named TCP adb port for start/run (nonzero u16)";
+  --adb-port PORT        named TCP adb port for start/run (nonzero u16)
+  --locale TAG           the guest's language, such as en-US, instead of the
+                        Mac's (start/run)";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DisplayOptions {
@@ -190,6 +192,15 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
                     return Err(usage_error("duplicate --binder-trace".into()));
                 }
                 inputs.binder_trace = Some(value(&mut it, "--binder-trace")?);
+            }
+            "--locale" if matches!(name, "start" | "run") => {
+                let tag = it
+                    .next()
+                    .ok_or_else(|| usage_error("--locale needs a value".into()))?;
+                if !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return Err(usage_error(format!("--locale {tag}: not a language tag")));
+                }
+                inputs.locale = Some(tag.clone());
             }
             "--video-stream" if matches!(name, "start" | "run") => video_stream = true,
             "--windows" if matches!(name, "start" | "run") => windows = true,

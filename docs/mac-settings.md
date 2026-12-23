@@ -61,6 +61,10 @@ host applies the list through the system_server bridge
   system_server restarted), and on a notification whose re-read list
   differs from the last one seen. A notification that leaves the list as
   it was (another region setting) changes nothing.
+- **A chosen language** (#709). `guest-init --locale TAG` (`aimctl start
+  --locale`) puts TAG in place of the Mac's list, in the property and
+  through the bridge, for that run; the next one without it follows the
+  Mac again.
 - **Changes made inside Android** (Settings' language page, an app with
   `CHANGE_CONFIGURATION`) hold until the Mac's list changes or the
   device boots, as the appearance does (the user's decision on #344).

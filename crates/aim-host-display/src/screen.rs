@@ -161,7 +161,7 @@ fn covers(rects: &[CGRect], area: CGRect) -> bool {
 }
 
 /// Why the Mac shows no windows now, if it does not: its main display is
-/// asleep, or its screen is locked.
+/// asleep, its screen is locked, or another user has its console.
 pub fn hidden() -> Option<&'static str> {
     // SAFETY: plain queries; the session dictionary and key are released.
     unsafe {
@@ -172,13 +172,20 @@ pub fn hidden() -> Option<&'static str> {
         if session.is_null() {
             return Some("no window server session");
         }
-        let key =
-            CFStringCreateWithCString(std::ptr::null(), c"CGSSessionScreenIsLocked".as_ptr(), UTF8);
-        let v = CFDictionaryGetValue(session, key);
-        let locked = !v.is_null() && CFBooleanGetValue(v);
-        CFRelease(key);
+        let flag = |name: &std::ffi::CStr| {
+            let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
+            let v = CFDictionaryGetValue(session, key);
+            CFRelease(key);
+            (!v.is_null()).then(|| CFBooleanGetValue(v))
+        };
+        // kCGSessionOnConsoleKey's value.
+        let on_console = flag(c"kCGSSessionOnConsoleKey");
+        let locked = flag(c"CGSSessionScreenIsLocked");
         CFRelease(session);
-        locked.then_some("the Mac's screen is locked")
+        if on_console == Some(false) {
+            return Some("another user has the Mac's console");
+        }
+        (locked == Some(true)).then_some("the Mac's screen is locked")
     }
 }
 

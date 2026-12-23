@@ -355,9 +355,12 @@ pub fn detach(device: &str, patience: Duration) -> Result<(), String> {
 
 /// Normal detach sharing the caller's absolute cleanup deadline.
 pub fn detach_until(device: &str, deadline: Instant) -> Result<(), String> {
+    let mut last = String::new();
     loop {
         if Instant::now() >= deadline {
-            return Err(format!("normal detach {device}: cleanup deadline reached"));
+            return Err(format!(
+                "normal detach {device}: cleanup deadline reached{last}"
+            ));
         }
         match run_until(Command::new("diskutil").args(["eject", device]), deadline) {
             Ok(_) => return Ok(()),
@@ -367,6 +370,8 @@ pub fn detach_until(device: &str, deadline: Instant) -> Result<(), String> {
                 {
                     return Err(format!("refusing to force detach {device}: {error}"));
                 }
+                // It names the process that refused, when macOS knows it.
+                last = format!(", last refusal: {error}");
                 std::thread::sleep(
                     Duration::from_millis(500)
                         .min(deadline.saturating_duration_since(Instant::now())),

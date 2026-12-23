@@ -201,8 +201,9 @@ impl BootOptions {
 pub struct CommandReport {
     pub executed: ExecutedCommand,
     pub effects: Vec<Effect>,
-    /// When it ran, since the boot started.
+    /// When it began and ended, since the boot started.
     pub at: Duration,
+    pub end: Duration,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1571,6 +1572,7 @@ impl Boot {
             executed,
             effects,
             at,
+            end: self.elapsed(),
         });
     }
 

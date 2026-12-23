@@ -249,6 +249,9 @@ fn guest_init_args(
             format!("aim.adb.port={port}").into(),
         ]);
     }
+    if let Some(locale) = &selected.locale {
+        args.extend(["--locale".into(), locale.into()]);
+    }
     if selected.private_logd != Some(false) {
         let flag = if selected.private_logd == Some(true) {
             "--private-logd"
@@ -995,6 +998,7 @@ mod tests {
             binder_trace: Some("/trace.tsv".into()),
             private_logd: None,
             adb_port: Some(5637),
+            locale: Some("en-US".into()),
         };
         let args = guest_init_args(&files, &selected).unwrap();
         let args = strings(&args);

@@ -4,8 +4,9 @@
 # and aapt2 and the Mac's adb, connected to the guest's adbd on the Mac's
 # loopback (`--androidboot aim.adb.port=PORT`).
 #
-# Usage: tools/cts-tradefed.sh [--linux-run PATH] DATA PORT [cts-tradefed run option]...
+# Usage: tools/cts-tradefed.sh [--linux-run PATH] [--runtime DIR] DATA PORT [cts-tradefed run option]...
 #   DATA  the boot's data directory (guest-init's --data)
+#   DIR   its guest-init's --runtime, when it was given one
 #   PORT  its adbd's port; this run's adb server listens on PORT + 1
 # e.g. tools/cts-tradefed.sh target/aim/boot/data 5611 -m CtsPackageSettingHostTestCases
 set -euo pipefail
@@ -51,14 +52,17 @@ while [[ "${1:-}" == --* ]]; do
       shift 2 ;;
     --linux-run)
       [[ $# -ge 2 && -x "$2" ]] || { echo '--linux-run requires an executable path' >&2; exit 2; }
-      shell_args=(--linux-run "$2"); shift 2 ;;
+      shell_args+=(--linux-run "$2"); shift 2 ;;
+    --runtime)
+      [[ $# -ge 2 && -d "$2" ]] || { echo '--runtime requires a directory' >&2; exit 2; }
+      shell_args+=(--runtime "$2"); shift 2 ;;
     --cts-host-toolsdir)
       [[ $# -ge 2 && -d "$2" && -z "$host_tools" ]] || { echo '--cts-host-toolsdir requires one directory' >&2; exit 2; }
       host_tools="$2"; shift 2 ;;
     *) echo "unknown wrapper option: $1" >&2; exit 2 ;;
   esac
 done
-[[ $# -ge 2 ]] || { sed -n '7,10p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { sed -n '7,11p' "$0" >&2; exit 2; }
 data="$1"
 port="$2"
 shift 2

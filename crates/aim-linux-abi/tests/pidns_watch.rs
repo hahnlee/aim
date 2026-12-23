@@ -74,6 +74,33 @@ fn a_killed_init_takes_its_namespace_along() {
     assert_eq!(std::fs::read(&log).unwrap(), b"");
 }
 
+/// An init that exits by itself removes the shared table's name, which must
+/// not hide the members from the watcher.
+#[test]
+fn an_exited_init_takes_its_namespace_along() {
+    let mut member = sleeper();
+    let mut init = sleeper();
+    let identity = ProcessIdentity::running(init.0.id() as i32).unwrap();
+    let dir = Dir(std::env::temp_dir().join(format!("aim-pidns-exit-{}", init.0.id())));
+    let table = dir.0.join("identity/by-pid");
+    std::fs::create_dir_all(&table).unwrap();
+    aim_storage::process_identity::publish(&table, member.0.id() as i32, "member").unwrap();
+    aim_guest_init::boot::watch_namespace(
+        Path::new(env!("CARGO_BIN_EXE_linux-run")),
+        &table,
+        identity,
+        &dir.0.join("pidns-watch.log"),
+    )
+    .unwrap();
+    aim_storage::kernfs::retire(&dir.0).unwrap();
+    init.0.kill().unwrap();
+    init.0.wait().unwrap();
+    wait_until("member outlived its init", || {
+        member.0.try_wait().unwrap().is_some()
+    });
+    assert_eq!(member.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+}
+
 #[test]
 fn native_reboot_releases_watcher_before_replacement_init_exits() {
     use std::io::Write;

@@ -631,7 +631,22 @@ fn clock_offset(clock: i32) -> i64 {
         CLOCK_BOOTTIME => Base::Boottime,
         _ => return 0,
     };
-    base.now() as i64 - Base::Monotonic.now() as i64
+    // A preemption between the two reads would move the offset by its
+    // length: take the closest pair.
+    let sample = || {
+        let before = Base::Monotonic.now() as i64;
+        let now = base.now() as i64;
+        let gap = Base::Monotonic.now() as i64 - before;
+        (gap, now - before - gap / 2)
+    };
+    let mut best = sample();
+    for _ in 0..8 {
+        if best.0 < 500 {
+            break;
+        }
+        best = best.min(sample());
+    }
+    best.1
 }
 
 fn evdev_of(fd: i32) -> Option<Arc<Evdev>> {

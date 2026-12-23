@@ -158,6 +158,12 @@ fn lookup_record(dir: &Path, pid: i32, exited: bool) -> io::Result<Option<String
     Ok(Some(String::from_utf8(text).map_err(|_| invalid())?))
 }
 /// Watchers retain a directory descriptor even when its path is replaced.
+/// Keep the records of table `directory` readable in this process after
+/// their maker exits, which removes their name.
+pub fn hold(directory: &File) -> io::Result<()> {
+    let id = crate::inode_lease::Identity::from_fd(directory.as_fd())?;
+    Records::new(id, Kind::Credentials, true).map(drop)
+}
 pub fn entries(directory: &File) -> io::Result<Vec<ProcessIdentity>> {
     let id = crate::inode_lease::Identity::from_fd(directory.as_fd())?;
     let mut table: Table = match Records::new(id, Kind::Credentials, false) {

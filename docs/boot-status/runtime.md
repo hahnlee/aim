@@ -212,8 +212,8 @@ no guest boot was run (2026-10-28).
 Descriptor creation now initializes CLOEXEC even when clear, including kqueue
 backends; Linux F_GETFD reports only the descriptor's current CLOEXEC bit, never
 Darwin's CLOFORK (#2646). Host creator/round-trip and exec-close selection checks
-pass (2026-11-02). Actual epoll inheritance across exec remains #2571;
-signalfd4's creator round trip passes too (#2668). No guest boot was run.
+pass (2026-11-02). Epoll, inotify and pidfd queues are carried across a host
+exec (#3170). signalfd4's creator round trip passes too (#2668). No guest boot was run.
 
 Fork child descriptor reconstruction propagates epoll, inotify and pidfd
 kqueue creation and installation failures to the restore owner before guest
@@ -222,14 +222,8 @@ registrations. Focused host checks cover descriptor exhaustion at reserved
 placeholder slots and failed duplication; no guest boot was run (2026-10-28).
 
 Inherited descriptor publication now names the PID, program, fd, failed stage,
-errno, host descriptor flags, mode and available path (#2571). Fresh app-host
-boots reproduce a CLOEXEC epoll inherited by an `idmap2` subprocess: the exec
-receipt retains it, but Darwin closes its confined kqueue before publication.
-The system process survives that child failure and the Accessibility run
-(109 pass / 4 assumption skips). A threaded exec probe also fails with CLOEXEC
-explicitly cleared. Kqueue-backed exec state preservation remains #2571;
-the change supplies diagnostics, not that broader fix. Publication and actual
-exec-close receipt host checks pass (2026-11-02).
+errno, host descriptor flags, mode and available path (#2571). Publication and
+actual exec-close receipt host checks pass (2026-11-02).
 
 Ptrace keeps exited threads' TID reservations and queued statuses until their
 tracer reaps them or exits; process teardown waits for status delivery rather

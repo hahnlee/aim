@@ -264,7 +264,7 @@ def persisted_owner_receipt(campaign, row, directory):
     base = Path(bundle['directory'])
     selected = [value for name in ('java', 'adb', 'aapt2')
                 for value in ['--cts-' + name, tools[name]['path']]]
-    shell = ['--linux-run', campaign['linux_run']]
+    shell = ['--linux-run', campaign['linux_run'], *runtime_arguments(campaign)]
     if campaign.get('cts_host_tools') and module == cts_host_tools.MODULE:
         shell += ['--cts-host-toolsdir', campaign['cts_host_tools']['directory']]
     wrapper = [str(base / 'tools/cts-tradefed.sh'), *selected,
@@ -286,6 +286,10 @@ def persisted_owner_receipt(campaign, row, directory):
     return receipt
 
 
+def runtime_arguments(campaign):
+    return ['--runtime', campaign['guest_runtime']] if campaign.get('guest_runtime') else []
+
+
 def campaign_provenance(args):
     receipt = args.image / '.overlay-receipt'
     if not receipt.is_file():
@@ -302,6 +306,11 @@ def campaign_provenance(args):
             raise ValueError('--linux-run requires an executable path')
         provenance.update(linux_run=str(executable), linux_run_sha256=digest(executable),
                           runtime_files_sha256=runtime_pins(executable))
+    if getattr(args, 'runtime', None) is not None:
+        runtime = args.runtime.resolve(strict=True)
+        if not (runtime / 'path-map').is_file():
+            raise ValueError(f'--runtime is not a running guest\'s runtime directory: {runtime}')
+        provenance['guest_runtime'] = str(runtime)
     if getattr(args, 'cts_host_toolsdir', None) is not None:
         if any('module-dir-path' in value for value in args.cts_args):
             raise ValueError('conflicting module-dir-path selection')
@@ -335,7 +344,7 @@ def resume_state(args, provenance):
     state = json.loads((args.output / 'campaign.json').read_text())
     if state.get('wrapper_bundle', {}).get('directory'):
         cts_runtime_bundle.validate(state['wrapper_bundle']['directory'])
-    for key in ('linux_run', 'linux_run_sha256', 'cts_host_tools', 'wrapper_bundle'):
+    for key in ('linux_run', 'linux_run_sha256', 'guest_runtime', 'cts_host_tools', 'wrapper_bundle'):
         if state.get(key) != provenance.get(key):
             raise ValueError(f'resume provenance differs: {key}')
     for key, value in provenance.items():
@@ -419,6 +428,7 @@ def run(args):
         stem += f'-attempt{attempt}'
         log = args.output / (stem + '.log')
         shell_args = ['--linux-run', provenance['linux_run']] if args.linux_run is not None else []
+        shell_args += runtime_arguments(provenance)
         if args.host_tool_selection and module == cts_host_tools.MODULE:
             shell_args += ['--cts-host-toolsdir', args.host_tool_selection['directory']]
         revalidate_execution(provenance)
@@ -585,6 +595,7 @@ def main():
     runner.add_argument('--label', choices=['original', 'native'], required=True); runner.add_argument('--image', type=Path, required=True)
     runner.add_argument('--output', type=Path, required=True); runner.add_argument('--timeout', type=int, default=10800)
     runner.add_argument('--linux-run', type=Path, required=True, help='explicit immutable runtime executable for guest shell authorization')
+    runner.add_argument('--runtime', type=Path, help="the guest's guest-init --runtime; default: DATA.run")
     runner.add_argument('--cts-host-toolsdir', type=Path, required=True, help='verified Darwin dependency for the staged-install host module')
     runner.add_argument('--cts-java', type=Path, required=True)
     runner.add_argument('--cts-adb', type=Path, required=True)

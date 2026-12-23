@@ -364,6 +364,7 @@ mod tests {
                 binder_trace: None,
                 private_logd: None,
                 adb_port: None,
+                locale: None,
             },
         };
         state.write(&files.state()).unwrap();

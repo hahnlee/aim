@@ -1065,6 +1065,9 @@ mod committed_effect_tests {
     }
     #[test]
     fn reserved_commit_failure_traverses_real_store_and_pipeline() {
+        let Some(image) = aim_paths::input(aim_paths::derived_image(), "derived-image") else {
+            return;
+        };
         use std::os::unix::fs::MetadataExt;
         let root = Directory(aim_paths::scratch_dir("aim-install-commit-fault"));
         let data = root.0.join("data");
@@ -1187,11 +1190,7 @@ mod committed_effect_tests {
         let apks = Arc::new(Apks {
             signing_overrides: None,
             files: Box::new(|_| panic!("already-prepared postcommit fixture does not parse APKs")),
-            platform: crate::package::parse::Platform::load(
-                &aim_paths::derived_image(),
-                Default::default(),
-            )
-            .unwrap(),
+            platform: crate::package::parse::Platform::load(&image, Default::default()).unwrap(),
         });
         // Reuse one native Owner across distinct real Store generations: historical diagnostics must not poison success.
         let config = environment::Config {

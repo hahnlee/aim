@@ -99,9 +99,28 @@ fn call(pid: i32, req: &[u8]) -> Result<(i64, Vec<u8>), i64> {
     call_with_fds(pid, req, &[])
 }
 
+/// Whether the process at the other end of the idle connection `fd` ended.
+fn hung_up(fd: i32) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one local entry; a zero timeout does not wait.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    ready > 0
+}
+
 fn call_with_fds(pid: i32, req: &[u8], pass: &[i32]) -> Result<(i64, Vec<u8>), i64> {
     use std::os::fd::BorrowedFd;
     let mut conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+    // A new process of a reaped one's pid has a new socket.
+    if let Some(&fd) = conns.get(&pid)
+        && hung_up(fd)
+    {
+        conns.remove(&pid);
+        agent::close(fd);
+    }
     let fd = match conns.get(&pid) {
         Some(&fd) => fd,
         None => {
@@ -123,7 +142,7 @@ fn call_with_fds(pid: i32, req: &[u8], pass: &[i32]) -> Result<(i64, Vec<u8>), i
         None
     };
     let Some(b) = got else {
-        // The process is gone (a new one of its pid has a new socket).
+        // The process is gone.
         conns.remove(&pid);
         agent::close(fd);
         return Err(-(ESRCH as i64));

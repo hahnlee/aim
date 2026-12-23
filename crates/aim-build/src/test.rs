@@ -24,7 +24,16 @@ struct TestBinary {
     dir: PathBuf,
 }
 
+/// The host crates' tests, and those of the daemons' libraries that run on
+/// the host.
 fn compile(ctx: &Ctx) -> Result<Vec<TestBinary>, String> {
+    let mut binaries = compile_selected(ctx, &[])?;
+    binaries.extend(compile_selected(ctx, &["-p", "vold", "--lib"])?);
+    binaries.sort_by(|a, b| (&a.package, &a.target).cmp(&(&b.package, &b.target)));
+    Ok(binaries)
+}
+
+fn compile_selected(ctx: &Ctx, selection: &[&str]) -> Result<Vec<TestBinary>, String> {
     let mut cmd = cargo::cargo();
     cmd.current_dir(aim_paths::root()).args([
         "test",
@@ -33,6 +42,7 @@ fn compile(ctx: &Ctx) -> Result<Vec<TestBinary>, String> {
         "--no-run",
         "--message-format=json-render-diagnostics",
     ]);
+    cmd.args(selection);
     if !ctx.verbose {
         cmd.arg("--quiet");
     }
@@ -74,7 +84,6 @@ fn compile(ctx: &Ctx) -> Result<Vec<TestBinary>, String> {
                 .into(),
         });
     }
-    binaries.sort_by(|a, b| (&a.package, &a.target).cmp(&(&b.package, &b.target)));
     Ok(binaries)
 }
 
