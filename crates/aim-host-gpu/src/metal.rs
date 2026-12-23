@@ -171,7 +171,7 @@ fn import(a: &mut ImportBuffer, fd: Option<BorrowedFd<'_>>) -> i64 {
         let length = a.length as usize;
         let (address, deallocator) = if let Some(fd) = fd {
             // SAFETY: a new shared view of the validated file range.
-            let addr = aim_binder_host::memfd::map_graphics(fd, length, true).ok()?;
+            let addr = aim_binder_host::memfd::map_shared(fd, length, true).ok()?;
             (addr, &raw const UNMAP)
         } else {
             (a.address as Id, std::ptr::null())

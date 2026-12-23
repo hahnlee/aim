@@ -8,6 +8,7 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::os::fd::BorrowedFd;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::{Arc, Condvar, Mutex};
@@ -546,32 +547,16 @@ fn new_unit(shared: &Shared, args: &Open, device_channels: u32) -> Option<Unit> 
     (configured && unsafe { ca::AudioUnitInitialize(u) } == 0).then_some(unit)
 }
 
-/// Map the guest's ring file. The guest's fd is a host fd (the syscall
-/// layer's descriptors are the process's own).
+/// Map the guest's ring memfd.
 fn map(fd: i32, length: u64) -> Result<(*mut u8, usize), i32> {
     let length = usize::try_from(length).map_err(|_| EINVAL)?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat and mmap of a descriptor the caller names.
-    unsafe {
-        if length < RING_DATA_OFFSET
-            || libc::fstat(fd, &mut st) != 0
-            || (st.st_size as u64) < length as u64
-        {
-            return Err(EINVAL);
-        }
-        let base = libc::mmap(
-            std::ptr::null_mut(),
-            length,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd,
-            0,
-        );
-        if base == libc::MAP_FAILED {
-            return Err(EINVAL);
-        }
-        Ok((base.cast(), length))
+    if length < RING_DATA_OFFSET || fd < 0 {
+        return Err(EINVAL);
     }
+    // SAFETY: the descriptor the caller names, for the length of the call.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let base = aim_binder_host::memfd::map_shared(fd, length, true)?;
+    Ok((base.cast(), length))
 }
 
 fn unmap(base: *mut u8, length: usize) {

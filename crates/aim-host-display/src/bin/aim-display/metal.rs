@@ -508,7 +508,7 @@ impl Renderer {
             return Err(format!("layout {i:?}"));
         }
         // SAFETY: a shared read-only mapping of the buffer's memfd.
-        let map = aim_binder_host::memfd::map_graphics(fd.as_fd(), length, false)
+        let map = aim_binder_host::memfd::map_shared(fd.as_fd(), length, false)
             .map_err(|e| format!("buffer import: errno {e}"))?;
         let _pool = Pool::new();
         let buffer = send!(self.device, c"newBufferWithBytesNoCopy:length:options:deallocator:" => Id,
