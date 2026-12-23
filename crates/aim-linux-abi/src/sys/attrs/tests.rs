@@ -502,7 +502,10 @@ fn a_store_is_remembered_until_the_inode_changes() {
         let stored = change(Some(7), Some(0o640));
         assert_eq!(known(), Some((Some(stored), None)));
         assert_eq!(guest_attr(host), Some(stored));
-        // Another process's store changes the ctime.
+        // A write moves the ctime, but not the attributes.
+        std::os::unix::fs::FileExt::write_at(&file, b"x", 0).unwrap();
+        assert_eq!(known(), Some((Some(stored), None)));
+        // Another process's store changes the generation.
         aim_storage::guest_inode::change(
             &path,
             aim_storage::guest_inode::GuestInode {
@@ -639,11 +642,8 @@ fn a_fork_child_keeps_what_was_read_and_sees_later_changes() {
     // SAFETY: host path, local buffer.
     assert_eq!(unsafe { libc::lstat(h.as_ptr(), &mut st) }, 0);
     assert_eq!(cached_inode(&st), Some((Some(a), None)));
-    let mut stale = st;
-    stale.st_ctime_nsec ^= 1;
-    assert_eq!(cached_inode(&stale), None);
     // ...until the inode changes, from any process: a chmod updates
-    // the attribute and the ctime.
+    // the attribute, the ctime and the generation.
     record(
         Host::Path(&h),
         String::new,
@@ -652,6 +652,7 @@ fn a_fork_child_keeps_what_was_read_and_sees_later_changes() {
             ..Attr::default()
         },
     );
+    fork_restore(&mut Reader::new(&blob));
     assert_eq!(
         lookup(Host::Path(&h), String::new),
         Attr {
@@ -717,6 +718,12 @@ fn read_only_files_keep_inode_owners_and_table_fallback() {
     let host = Host::Path(&name);
     assert!(!lacks_owner_attrs(&name));
     std::fs::write(&path, b"data").unwrap();
+    // Written below without the writers' announcement.
+    let set = |host, name: &CStr, value: &[u8]| {
+        let set = super::set(host, name, value);
+        attributes_changed(&host_stat(host).unwrap());
+        set
+    };
     assert!(set(host, c"dev.aim.unrelated", b"x").unwrap());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     let owner = |uid| Attr {

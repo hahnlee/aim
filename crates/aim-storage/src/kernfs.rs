@@ -16,7 +16,7 @@ pub(crate) mod table;
 use table::Directory;
 pub use table::{
     Creations, InodeState, KernelMappings, LeaseLock, MemfdLock, Notifications, directory_changed,
-    kernel_mappings,
+    file_changed, kernel_mappings,
 };
 
 pub fn retire(runtime: &Path) -> io::Result<()> {

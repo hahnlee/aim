@@ -36,7 +36,7 @@ mod search;
 pub use cache::lookup;
 pub(crate) use cache::walked_directory;
 #[cfg(test)]
-use cache::{INODES, Known, lacks_owner_attrs};
+use cache::{INODES, Known, attributes_changed, lacks_owner_attrs};
 pub use cache::{apply, recording};
 use cache::{cached_inode, remember};
 pub(super) use cache::{directory_changed, directory_generation, fork_restore, fork_save};
@@ -173,7 +173,7 @@ fn set_guest(host: Host, stat: &libc::stat, a: Attr) -> Result<bool, crate::errn
     let new = a.over(known.unwrap_or_default());
     // A chmod to the recorded mode: the host's own moved the ctime.
     if a.uid.is_none() && a.gid.is_none() && known == Some(new) && matches!(host, Host::Fd(_)) {
-        let generation = directory_generation(stat);
+        let generation = cache::generation(stat);
         remember(&host_stat(host)?, generation, known, None);
         return Ok(true);
     }
@@ -189,10 +189,8 @@ fn store_guest(host: Host, stat: &libc::stat, a: Attr) -> Result<bool, crate::er
     }
     // The inode lock keeps other writers out: this one's generation is the
     // attribute's.
-    if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-        directory_changed(stat.st_ino);
-    }
-    let generation = directory_generation(stat);
+    cache::attributes_changed(stat);
+    let generation = cache::generation(stat);
     // A path can name another inode by now.
     if let Ok(stored) = host_stat(host)
         && (stored.st_dev, stored.st_ino) == (stat.st_dev, stat.st_ino)

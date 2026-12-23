@@ -42,6 +42,7 @@ struct Table {
     lease_locks: [super::inode_lock::Bucket; 256],
     creations: [Creations; CREATION_SLOTS],
     directories: Directories,
+    files: [AtomicU32; FILE_SLOTS],
     remembered: [Remembered; REMEMBERED_SLOTS],
     journal: Journal,
     entries: [Entry; SLOTS],
@@ -692,6 +693,10 @@ struct Directories {
     generations: [AtomicU32; DIRECTORY_SLOTS],
 }
 
+/// Changes of a regular file a process may remember: its guest owner and
+/// mode, and fs-verity.
+const FILE_SLOTS: usize = 1 << 16;
+
 const REMEMBERED_SLOTS: usize = 16384;
 
 /// What a process last read of an inode, for the others to use. `sequence`
@@ -710,6 +715,13 @@ struct Remembered {
 pub fn directory_changed(inode: u64) {
     for map in MAPS.lock().unwrap().iter() {
         InodeState(map.region.clone()).directory_changed(inode);
+    }
+}
+
+/// [`InodeState::file_changed`] for a host process, as [`directory_changed`].
+pub fn file_changed(inode: u64) {
+    for map in MAPS.lock().unwrap().iter() {
+        InodeState(map.region.clone()).file_changed(inode);
     }
 }
 
@@ -866,6 +878,21 @@ impl InodeState {
         // In this order: who reads the new generation sees the count move.
         self.directories().changes.fetch_add(1, Release);
         self.generation(inode).fetch_add(1, Release);
+    }
+
+    fn file(&self, inode: u64) -> &AtomicU32 {
+        // SAFETY: as for epoch. Collisions only cost a lookup.
+        unsafe { &(*(self.0.0 as *const Table)).files[inode as usize % FILE_SLOTS] }
+    }
+
+    pub fn file_generation(&self, inode: u64) -> u32 {
+        self.file(inode).load(Acquire)
+    }
+
+    /// Regular file `inode` was changed: after the change, before its caller
+    /// learns of it.
+    pub fn file_changed(&self, inode: u64) {
+        self.file(inode).fetch_add(1, Release);
     }
 
     fn remembered_slot(&self, device: i32, inode: u64) -> &Remembered {
