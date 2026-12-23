@@ -15,4 +15,5 @@ path = "src/main.rs"
 [dependencies]
 crc32fast = "1.5"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
-sha2.workspace = true
+# sha2 0.10 gates its ARM64 hardware backend behind asm.
+sha2 = { workspace = true, features = ["asm"] }
