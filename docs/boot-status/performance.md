@@ -689,6 +689,38 @@ estimated boot completion and −1.2 ms in the following 900 ms. The
 estimate adds the boot trace timestamp to guest-init process start.
 The samples do not establish a CPU regression.
 
+## Read-ahead advice
+
+Zygote's main thread calls `MADV_WILLNEED` 1,294 times during a boot and
+SystemServer's 1,480 times, nearly always for 128 KiB.
+Linux starts the reads and returns. Darwin's `MADV_WILLNEED` returns when
+the pages are in memory, so on a host that had not cached the image those
+threads waited for the disk. The runtime returns at once for a resident
+range, asks Darwin for the read of a file with `F_RDADVISE`, which does not
+wait, and leaves `MADV_WILLNEED` for memory without a named file.
+
+Against ee96d0ae7 on macOS 27.0, first boots with the host's cached pages of
+the image dropped (`msync(MS_INVALIDATE)`) and 4 GiB of other data read past
+the cache before each:
+
+| | before | after |
+| --- | ---: | ---: |
+| Boot completed, four alternating pairs, median | 1,727 ms | 1,688 ms |
+| Range | 1,717–1,772 ms | 1,681–1,726 ms |
+
+Without the 4 GiB read, the drive's own cache can answer. Two instrumented
+boots of that kind spent 128 ms and 409 ms in these calls on the two threads
+before the change, and two spent 91 ms after it. Restarts with the image
+cached took 1,273 and 1,281 ms (six pairs, overlapping).
+
+A clone of the image is not a cold image: the translation index does not know
+its files, so every executable mapping scans its ELF file again.
+
+All memory calls together (`mmap`, `munmap`, `mprotect`, `madvise`, `mremap`,
+`brk`) take 41–46 ms of zygote's main thread and 20–22 ms of SystemServer's
+in a restart with the image cached. No kind of call takes more than 7 ms of
+either, and most of that is Darwin's own mapping work.
+
 ## Discarding private pages
 
 In a diagnostic boot, Darwin reported 28,591 of 29,517 private

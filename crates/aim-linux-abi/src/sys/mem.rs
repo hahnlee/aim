@@ -20,6 +20,7 @@
 //!   recomputed in memory, as the translator does for cached files.
 
 use std::cell::RefCell;
+use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 
 use crate::context::GuestContext;
@@ -28,6 +29,7 @@ use crate::patch;
 use crate::xlate::fips;
 use crate::xrt::{self, ExecSource};
 
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 
 use super::{arena, copies, vm_account, vmmap, window};
@@ -194,7 +196,7 @@ fn store_hash(addr: u64, original: &fips::Hash, new: &fips::Hash) -> bool {
     let Some((lo, hi, prot, _)) = patch::vm::region(addr) else {
         return false;
     };
-    if lo > addr || hi < addr + 32 || prot & libc::PROT_READ == 0 || file_backed(addr) {
+    if lo > addr || hi < addr + 32 || prot & libc::PROT_READ == 0 || region_file(addr).is_some() {
         return false;
     }
     // SAFETY: readable, inside one region.
@@ -930,18 +932,19 @@ fn unrewritten_file(addr: u64) -> bool {
     })
 }
 
-/// Whether the region at `addr` is backed by a file.
-fn file_backed(addr: u64) -> bool {
-    let mut buf = [0u8; 16];
+/// Host path of the file behind the region at `addr`, if any.
+fn region_file(addr: u64) -> Option<CString> {
+    let mut buf = [0u8; libc::PATH_MAX as usize];
     // SAFETY: proc_regionfilename writes at most buf.len() bytes.
-    unsafe {
+    let n = unsafe {
         libc::proc_regionfilename(
             libc::getpid(),
             addr,
             buf.as_mut_ptr().cast(),
             buf.len() as u32,
-        ) > 0
-    }
+        )
+    };
+    (n > 0).then(|| CStr::from_bytes_until_nul(&buf).ok().map(CStr::to_owned))?
 }
 
 /// mprotect with PROT_EXEC: code becoming executable is rewritten first.
@@ -1525,6 +1528,70 @@ fn refill_copy(lo: u64, n: u64, prot: i32) -> Result<(), i64> {
     Ok(())
 }
 
+/// `madvise_willneed`: start reading what the range maps and return.
+/// Darwin's MADV_WILLNEED waits for the disk; its F_RDADVISE does not.
+fn read_ahead(addr: u64, len: u64) -> i64 {
+    let end = addr + len;
+    if resident(addr, end) {
+        return 0;
+    }
+    let mut mapped = 0;
+    for (r, backed) in vmmap::outlines(addr, end) {
+        let n = r.end - r.start;
+        // As Linux, a hole does not stop the advice for what follows it.
+        mapped += n;
+        // A fork child's copy reports offset 0 (`copies`).
+        let offset = copies::offset(r.start).unwrap_or(r.offset);
+        let advised = backed
+            && region_file(r.start).is_some_and(|file| advise_file(&file, offset, n).is_ok());
+        if !advised {
+            // Not a file, or one without a name.
+            // SAFETY: advisory access to a mapped guest range.
+            unsafe { libc::madvise(r.start as *mut _, n as usize, libc::MADV_WILLNEED) };
+        }
+    }
+    if mapped == len { 0 } else { -(ENOMEM as i64) }
+}
+
+/// Whether every page of the range is in memory.
+fn resident(lo: u64, hi: u64) -> bool {
+    const PAGES: usize = 256;
+    let mut state = [0u8; PAGES];
+    (lo..hi).step_by(PAGES * PAGE as usize).all(|at| {
+        let n = (hi - at).min(PAGES as u64 * PAGE);
+        let state = &mut state[..(n / PAGE) as usize];
+        // SAFETY: one byte for each page of the range.
+        let asked = unsafe { libc::mincore(at as *const _, n as usize, state.as_mut_ptr().cast()) };
+        asked == 0 && state.iter().all(|page| page & 1 != 0)
+    })
+}
+
+/// Start reading `len` bytes of the file at `host`.
+fn advise_file(host: &CStr, offset: u64, len: u64) -> std::io::Result<()> {
+    let file = aim_storage::private_fd::PrivateFd::allocate(|| {
+        let fd = unsafe { libc::open(host.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: just opened.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    })?;
+    let mut done = 0;
+    while done < len {
+        let count = (len - done).min(1 << 30);
+        let advice = libc::radvisory {
+            ra_offset: (offset + done) as i64,
+            ra_count: count as i32,
+        };
+        // SAFETY: fd is live and Darwin copies the range during fcntl.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        done += count;
+    }
+    Ok(())
+}
+
 pub fn madvise(mut a: [u64; 6]) -> i64 {
     a[0] = untagged_addr(a[0]);
     let Some(len) = a[1].checked_add(PAGE - 1).map(|n| n & !(PAGE - 1)) else {
@@ -1544,13 +1611,7 @@ pub fn madvise(mut a: [u64; 6]) -> i64 {
         return -(EINVAL as i64);
     }
     match advice {
-        MADV_WILLNEED => {
-            // Linux madvise(2): request read-ahead and report unmapped ranges.
-            // SAFETY: advisory access to the validated guest range.
-            errno::check(
-                unsafe { libc::madvise(addr as *mut _, len as usize, libc::MADV_WILLNEED) } as i64,
-            )
-        }
+        MADV_WILLNEED => read_ahead(addr, len),
         MADV_DONTNEED | MADV_REMOVE => {
             let ranges = super::verity_pager::covered(addr, len);
             if ranges.is_empty() {
@@ -2656,5 +2717,41 @@ mod tests {
             libc::munmap(ptr, PAGE as usize);
         }
         assert_eq!(madvise([0, PAGE, MADV_WILLNEED, 0, 0, 0]), -(ENOMEM as i64));
+    }
+
+    #[test]
+    fn willneed_reads_the_mapped_file_past_a_hole() {
+        let path = std::env::temp_dir().join(format!("aim-willneed-{}", std::process::id()));
+        std::fs::write(&path, vec![7u8; 4 * PAGE as usize]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let len = 3 * PAGE;
+        // SAFETY: a mapping of the file from its second page.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                PAGE as i64,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let at = ptr as u64;
+        // SAFETY: drops the host's cached pages, then opens a hole.
+        unsafe {
+            assert_eq!(libc::msync(ptr, len as usize, libc::MS_INVALIDATE), 0);
+            assert!(!resident(at, at + PAGE));
+            assert_eq!(libc::munmap((at + PAGE) as *mut _, PAGE as usize), 0);
+        }
+        assert_eq!(madvise([at, len, MADV_WILLNEED, 0, 0, 0]), -(ENOMEM as i64));
+        let start = std::time::Instant::now();
+        while !(resident(at, at + PAGE) && resident(at + 2 * PAGE, at + len)) {
+            assert!(start.elapsed().as_secs() < 5, "the file was not read");
+            std::thread::yield_now();
+        }
+        // SAFETY: the mapping above.
+        unsafe { libc::munmap(ptr, len as usize) };
+        std::fs::remove_file(&path).unwrap();
     }
 }
