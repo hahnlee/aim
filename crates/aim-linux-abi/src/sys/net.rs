@@ -1015,6 +1015,7 @@ fn new_host_socket(domain: i32, ty: i32) -> Result<i32, i64> {
 /// Linux's default buffers (net.core.[rw]mem_default); Darwin's AF_UNIX
 /// defaults (2 KiB datagrams, 8 KiB streams) are too small for logd.
 const BUFFER: i32 = 212_992;
+use aim_storage::datagram_auth::RECEIVE_ROOM;
 
 /// Give a host datagram socket Linux's default buffers.
 pub(super) fn size_buffers(fd: i32) {
@@ -1025,6 +1026,9 @@ pub(super) fn size_buffers(fd: i32) {
 fn setup_unix(fd: i32, ty: SockType) {
     if ty != SockType::Stream {
         size_buffers(fd);
+        if ty == SockType::Dgram {
+            set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, BUFFER + RECEIVE_ROOM);
+        }
         mark(fd, ty);
     }
 }
@@ -2623,8 +2627,9 @@ fn send(
     {
         return refused(s);
     }
-    // One larger than a receiver's default buffer may never find room.
-    let waits = unix_dgram.is_some() && FRAME + iov_len(iov) <= BUFFER as usize;
+    // One past RECEIVE_ROOM, which only SO_SNDBUFFORCE allows, may never
+    // find room.
+    let waits = unix_dgram.is_some() && FRAME + iov_len(iov) <= RECEIVE_ROOM as usize;
     let transmit = || {
         let once = || transmit(input, iov, name, ctrl, flags);
         if waits {
@@ -3967,8 +3972,9 @@ const CAP_NET_ADMIN: u32 = 12;
 /// (CAP_NET_ADMIN), then doubled for the kernel's bookkeeping, at least the
 /// minimum, which is what getsockopt reports. The host buffer holds that
 /// size and Darwin reports what it holds; a forced size past Darwin's limit
-/// holds, and reports, that limit.
-fn set_buffer(fd: i32, opt: u64, v: i32) -> i64 {
+/// holds, and reports, that limit. An AF_UNIX datagram socket's receive
+/// buffer holds [`RECEIVE_ROOM`] more, which getsockopt takes off.
+fn set_buffer(fd: i32, unix_datagram: bool, opt: u64, v: i32) -> i64 {
     let force = matches!(opt, L_SO_SNDBUFFORCE | L_SO_RCVBUFFORCE);
     if force && !super::cred::capable(CAP_NET_ADMIN) {
         return -(errno::EPERM as i64);
@@ -3987,6 +3993,11 @@ fn set_buffer(fd: i32, opt: u64, v: i32) -> i64 {
         (libc::SO_RCVBUF, SOCK_MIN_RCVBUF)
     };
     let size = (requested.min(i32::MAX / 2) * 2).max(min);
+    let size = if unix_datagram && !send {
+        size.saturating_add(RECEIVE_ROOM)
+    } else {
+        size
+    };
     // SAFETY: an int option on the host socket.
     let set = |n: i32| unsafe {
         libc::setsockopt(fd, libc::SOL_SOCKET, host, (&n as *const i32).cast(), 4)
@@ -4084,7 +4095,8 @@ pub fn setsockopt(a: [u64; 6]) -> i64 {
             return -(EINVAL as i64);
         };
         let v = user_try!(v);
-        return set_buffer(fd, opt, v);
+        let unix_datagram = any_sock(&input).is_some_and(|s| s.unix_datagram());
+        return set_buffer(fd, unix_datagram, opt, v);
     }
     if let Some((l, o)) = int_option(level, opt) {
         let Some(v) = int() else {
@@ -4712,6 +4724,16 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
     if let Some((l, o)) = int_option(level, opt) {
         let Some(v) = get_int(fd, l, o) else {
             return -(errno::last() as i64);
+        };
+        let v = match opt {
+            L_SO_RCVBUF
+                if level == 1
+                    && v >= RECEIVE_ROOM
+                    && any_sock(&input).is_some_and(|s| s.unix_datagram()) =>
+            {
+                v - RECEIVE_ROOM
+            }
+            _ => v,
         };
         return put_opt(&v.to_le_bytes(), val, len);
     }

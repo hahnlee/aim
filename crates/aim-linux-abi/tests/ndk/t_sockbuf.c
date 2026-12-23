@@ -43,6 +43,33 @@ static void doubled_and_capped(void) {
   close(u);
 }
 
+// An AF_UNIX datagram is charged to its sender: the receiver's SO_RCVBUF is
+// kept and reported, and limits nothing.
+static void unix_datagram_receiver(void) {
+  static char data[420000], got[420000];
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(get(sv[0], SO_RCVBUF) == 212992 && get(sv[0], SO_SNDBUF) == 212992);
+  CHECK(set(sv[1], SO_SNDBUF, 1 << 24) == 0);
+  int sizes[] = {-1, 0, 65536, 212992}, reported[] = {425984, 2304, 131072, 425984};
+  for (int i = 0; i < 4; i++) {
+    CHECK(set(sv[0], SO_RCVBUF, sizes[i]) == 0);
+    CHECK(get(sv[0], SO_RCVBUF) == reported[i]);
+    data[sizeof data - 1] = i + 1;
+    CHECK(send(sv[1], data, sizeof data, 0) == sizeof data);
+    CHECK(recv(sv[0], got, sizeof got, 0) == sizeof got && got[sizeof got - 1] == i + 1);
+  }
+  CHECK(set(sv[0], SO_RCVBUF, 0) == 0);
+  pid_t pid = fork();
+  if (pid == 0) _exit(get(sv[0], SO_RCVBUF) == 2304 ? 0 : 1);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && status == 0);
+  CHECK(set(sv[0], SO_RCVBUFFORCE, 1 << 20) == 0);
+  CHECK(get(sv[0], SO_RCVBUF) == 2 << 20);
+  close(sv[0]);
+  close(sv[1]);
+}
+
 static void forced(void) {
   int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   CHECK(s >= 0);
@@ -67,6 +94,7 @@ static void forced(void) {
 
 int main(void) {
   RUN(doubled_and_capped);
+  RUN(unix_datagram_receiver);
   RUN(forced);
   DONE();
 }
