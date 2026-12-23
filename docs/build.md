@@ -16,6 +16,7 @@ cargo aim bench [--runs N]       # boot and measure, docs/perf-baseline.md
 cargo aim clean [NODE...]        # forget nodes and remove their outputs
 cargo aim storage [DATA...]      # what the disk images occupy, docs/storage.md
 cargo aim fmt [--check]          # rustfmt over the repository's own crates
+cargo aim lint                   # no source file over 1,000 lines, and fmt --check
 ```
 
 What the build made runs as a resident guest, with its apps managed, by
