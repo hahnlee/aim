@@ -302,6 +302,17 @@ pub(crate) fn initialize() -> io::Result<()> {
 }
 
 pub(in crate::sys) fn owner(tid: i32) -> Option<i32> {
+    // As for pidns::contains, an exited or reused process no longer names a
+    // task of this namespace. No filesystem operation is needed for lookup.
+    held_by(tid, ProcessIdentity::is_live)
+}
+
+/// [`owner`], which may have exited since: for callers that check.
+pub(in crate::sys) fn holder(tid: i32) -> Option<i32> {
+    held_by(tid, |owner| owner.host_pid != 0)
+}
+
+fn held_by(tid: i32, accept: impl FnOnce(ProcessIdentity) -> bool) -> Option<i32> {
     if tid < FIRST {
         return Some(tid);
     }
@@ -320,9 +331,7 @@ pub(in crate::sys) fn owner(tid: i32) -> Option<i32> {
         }
     };
     let owner = table.record(tid).get();
-    // As for pidns::contains, an exited or reused process no longer names a
-    // task of this namespace. No filesystem operation is needed for lookup.
-    owner.is_live().then_some(owner.host_pid)
+    accept(owner).then_some(owner.host_pid)
 }
 
 #[cfg(test)]
@@ -402,8 +411,10 @@ mod tests {
         let reservation = allocate().unwrap();
         let tid = reservation.tid;
         assert_eq!(owner(tid), Some(std::process::id() as i32));
+        assert_eq!(holder(tid), owner(tid));
         drop(reservation);
         assert_eq!(owner(tid), None);
+        assert_eq!(holder(tid), None);
         assert!(super::super::super::cred::by_pid_dir().is_none());
     }
 

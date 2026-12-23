@@ -136,12 +136,20 @@ fn start_of(pid: i32) -> Option<Start> {
 
 /// Drops entries of tasks that exited.
 fn prune(m: &mut Membership) {
+    let mut known = HashMap::new();
+    let mut live = |pid, start| {
+        *known
+            .entry((pid, start))
+            .or_insert_with(|| live(pid, start))
+    };
     m.processes.retain(|(pid, start, _)| live(*pid, *start));
     // One task snapshot per process incarnation, confined to this transaction.
     // Avoid rereading the whole remote thread record for every tid under the lock.
     let mut tasks: HashMap<(i32, Start), HashSet<i32>> = HashMap::new();
     m.threads.retain(|(tid, start, _)| {
-        let owner = super::thread::owner(*tid);
+        let Some(owner) = super::pidns::tids::holder(*tid) else {
+            return false;
+        };
         tasks
             .entry((owner, *start))
             .or_insert_with(|| {
@@ -432,8 +440,10 @@ fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
             }
         }
         if procs {
-            m.threads
-                .retain(|(t, ..)| !hosts.contains(&super::thread::owner(*t)));
+            // Of live processes: the transaction dropped the others.
+            m.threads.retain(|(t, ..)| {
+                super::pidns::tids::holder(*t).is_none_or(|owner| !hosts.contains(&owner))
+            });
             m.processes.retain(|(p, ..)| !hosts.contains(p));
             if group != "/" {
                 for (pid, start) in &starts {
