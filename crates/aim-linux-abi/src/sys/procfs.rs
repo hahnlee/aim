@@ -2345,12 +2345,33 @@ enum StatUse {
     PrivilegedSearch,
 }
 
+/// Whether `guest` is `/proc/<pid>` of this process, by number or link, or
+/// its `fd` or `task`.
+fn own_directory(guest: &str) -> bool {
+    let Some(rest) = guest.strip_prefix("/proc/") else {
+        return false;
+    };
+    let (process, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    match process {
+        "self" => matches!(tail, "" | "fd" | "task"),
+        "thread-self" => matches!(tail, "" | "fd"),
+        process => matches!(tail, "" | "fd" | "task") && process.parse() == Ok(pid()),
+    }
+}
+
 /// For directory search only. Uniform execute bits need no peer credentials.
 pub(super) fn search_stat(
     guest: &str,
     known: Option<&libc::stat>,
     privileged: bool,
 ) -> Option<Result<libc::stat, Errno>> {
+    // A process may always search its own directories: 0555, but for `fd`,
+    // which `proc_fd_permission` allows it.
+    if own_directory(guest) && kernfs_path(guest).is_some() {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_mode = libc::S_IFDIR | 0o555;
+        return Some(Ok(st));
+    }
     stat_known(
         guest,
         true,
