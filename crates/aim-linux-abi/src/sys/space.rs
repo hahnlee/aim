@@ -36,6 +36,12 @@ const MAX_BUDGET: u64 = 16 << 20;
 /// (a lost update only brings the next look closer or later by one write).
 pub static BUDGET: AtomicU64 = AtomicU64::new(0);
 
+/// A forked child is a new process: the copy of its parent's budget is not
+/// its own to spend.
+pub fn reset_child() {
+    BUDGET.store(0, Ordering::Relaxed);
+}
+
 /// A volume behind a writable path map entry.
 struct Volume {
     fsid: [i32; 2],
