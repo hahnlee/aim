@@ -1,4 +1,4 @@
-# Bluetooth (ADR 0012, P5)
+# Bluetooth (ADR 0012)
 
 The original Android Bluetooth stack (the `com.android.bt` APEX: the
 Bluetooth app and `libbluetooth_jni.so`, gd and the Rust stack) runs

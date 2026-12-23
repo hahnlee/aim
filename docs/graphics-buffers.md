@@ -1,4 +1,4 @@
-# Graphics buffers (ADR 0012, phase P4)
+# Graphics buffers (ADR 0012)
 
 Graphics buffers are what the original libui, libgui, SurfaceFlinger, HWUI
 and the media stack pass between processes as `buffer_handle_t`. The derived
@@ -130,7 +130,7 @@ All `BufferUsage` bits are accepted except:
 - GPU usage (`GPU_TEXTURE`, `GPU_RENDER_TARGET`, `COMPOSER_*`) with a layer
   count above 1, or on a format with no Metal format above; the YUV
   formats take `GPU_TEXTURE` alone (the Vulkan driver samples them; the
-  GLES driver cannot yet, #316).
+  GLES driver cannot).
 
 CPU usage never changes the layout: every buffer is always CPU mappable,
 because software rendering, HWUI's fallback and screenshots lock buffers

@@ -1,9 +1,9 @@
-//! The real [`CommandExecutor`]: init's builtins as aimd performs
+//! The real [`CommandExecutor`]: init's builtins as guest-init performs
 //! them. Service commands go to the [`Supervisor`], filesystem commands to
 //! [`FsOps`], and everything the Darwin host has no counterpart for is a
 //! logged [`Effect::NoOp`] with its reason.
 //!
-//! Roles aimd plays itself instead of starting the original daemon:
+//! Roles guest-init plays itself instead of starting the original daemon:
 //!
 //! - `ueventd`: no device nodes are created; `ro.cold_boot_done` is set
 //!   before the boot starts.
@@ -70,7 +70,7 @@ pub enum Outgoing {
     ExecFinished,
 }
 
-/// Services whose role aimd plays.
+/// Services whose role guest-init plays.
 pub const ROLE_SERVICES: &[&str] = &["ueventd", "apexd-bootstrap", "apexd-snapshotde"];
 
 /// Linux resource limits Darwin has no counterpart for.
@@ -264,7 +264,7 @@ impl GuestExecutor {
         }
     }
 
-    /// The role aimd plays for `name`, if any.
+    /// The role guest-init plays for `name`, if any.
     fn play_role(&mut self, name: &str) -> Option<Effect> {
         match name {
             "ueventd" => Some(Effect::NoOp(

@@ -809,12 +809,7 @@ and the 29 oat files with code (system_server's class path,
 node (docs/art-exception-patches.md, "Other oat files"); the image's
 dexoptanalyzer finds them usable, the originals not. The `verify` odex files
 left (111; "Apps with a profile" below) are still rejected ("Read barrier state mismatch": no CMC without
-userfaultfd, #442) and their vdex used. On four fresh-data smoke boots at
-load 4-17 rising to 40-60 (two before, two after), `sys.boot_completed`
-came at 50-51 s either way and `boot_progress_enable_screen` at 36.5-40.7 s
-before, 36.8-37.3 s after; a cold Settings start took 10.5 s and 33.5 s
-before, 45 s and 19.3 s after, dominated by ANRs of com.android.phone and
-GMS in all four (gone since; see "First boot").
+userfaultfd, #442) and their vdex used.
 
 ## First boot (2026-09-30, #241, #375)
 

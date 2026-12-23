@@ -377,7 +377,7 @@ The `angle` node checks that `_build/angle-source` is the pin of
 `upstream/angle-args.gn` and the lock's macOS SDK, linked into
 `out/AimRelease/sdk` (running `gn gen` only when it differs) and runs
 `ninja libEGL libGLESv2` there, a no-op when nothing changed. A missing
-checkout is fetched (git at the pin, `scripts/bootstrap.py`, depot_tools'
+checkout is fetched (git at the pin, ANGLE's own `scripts/bootstrap.py`, depot_tools'
 `gclient sync`); an existing one is never changed, since other checkouts may
 share it. Its build stays in the checkout's own `out/` for the same reason:
 a second ANGLE build per worktree would cost gigabytes.
@@ -459,11 +459,3 @@ target directory), but then set `CARGO_TARGET_DIR` to its real path: tests
 put guest directories under cargo's `CARGO_TARGET_TMPDIR` and hand them to
 linux-run, whose path maps do not match a host path that goes through a
 link (fd-relative calls such as `mkdirat` then fail with `EROFS`).
-
-## Scripts it replaced
-
-`tools/build-vendor-hals.sh`, `build-daemons.sh`, `build-art-android.sh`,
-`build-art-boot-image.sh` and `build-android16-xsdc.sh` are the `aidl-gen`,
-`hal/*`, `daemon/*`, `art`, `boot-image` and `xsdc` nodes. The Python
-helpers (`tools/lib/*.py`, `tools/art-android/*.py`) are still run by those
-nodes.

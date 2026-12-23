@@ -6,7 +6,7 @@
 //! guest's syscall layer to it:
 //!
 //! - [`server`]: the daemon side, embeddable in any host process
-//!   (`aim-binderd` runs it alone; aimd is meant to host it);
+//!   (`aim-binderd` runs it alone; guest-init hosts it);
 //! - [`client`]: what the syscall layer calls for `open`, `ioctl`, `mmap`
 //!   and poll registration on a binder fd;
 //! - [`wire`] and [`mach`]: the messages and the Mach primitives under them;

@@ -1,4 +1,4 @@
-# The window shell: task organizer and transition player (#463, step 8)
+# The window shell: task organizer and transition player (#463)
 
 In window mode ([windows.md](windows.md)) without the Android shell
 ([m1-shell.md](m1-shell.md)), nothing registers WMShell's two roles: the

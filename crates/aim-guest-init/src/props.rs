@@ -123,7 +123,7 @@ unsafe impl AreaMemory for AreaBacking {
 pub type Properties = PropertyService<AreaBacking>;
 
 /// Wakes readers of the mapped areas: the area name and offset bionic
-/// reports become an address in aimd's own shared mapping of the
+/// reports become an address in guest-init's own shared mapping of the
 /// same file, woken with the SHARED flavour.
 pub struct SharedAreaWaker<F: SharedFutex = UlockShared> {
     bases: HashMap<String, usize>,

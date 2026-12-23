@@ -1,4 +1,4 @@
-# Binder driver (ADR 0012, phase P1)
+# Binder driver (ADR 0012)
 
 The original arm64 `libbinder` talks to `/dev/binder`, `/dev/hwbinder` and
 `/dev/vndbinder`. It uses ioctls and a read-only mmap'ed receive buffer.

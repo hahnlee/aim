@@ -12,9 +12,9 @@ answered below it, at the syscall layer, the binder driver or a HAL. ADR
 their binder interface: each replacement serves the pinned AIDL with
 generated transaction codes.
 
-Surveying apps in the app host (2026-10-18, #1621-#1630) showed what that
-costs where macOS is the real owner. A window, its configuration and its
-display are a Mac window, its size and its screen. Yet in the app host
+Running apps with native window services (2026-10-18, #1621-#1630) showed
+what that costs where macOS is the real owner. A window, its configuration
+and its display are a Mac window, its size and its screen. Yet behind binder
 they travel as Android's window and display services, through
 `IWindowSession`, `IWindowManager` and `IDisplayManager` and their
 Configuration and DisplayInfo parcels, to be translated back to the Mac
@@ -74,4 +74,5 @@ CTS stays the conformance bar of each.
 - The first stack's failure (ADR 0012, "Context") came from unversioned,
   reflective, all-at-once replacement. This decision allows replacement
   only per subsystem, at the pinned API, listed, and CTS-gated.
-- AGENTS.md's first principle changes with this ADR.
+- No class is replaced yet: the services behind windows, configuration and
+  display are the originals in SystemServer (ADR 0013, "Order").

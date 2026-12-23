@@ -386,7 +386,4 @@ sockets. What it takes, below the original stack:
 ## Open
 
 - #267 IPv6 on `eth0`: verify on a Mac with IPv6 (`dumpsys connectivity`
-  with an IPv6 address, default route and DNS on eth0, `ping6`);
-- #260 Chrome's renderer: "V8 process OOM (Failed to reserve virtual
-  memory for CodeRange)";
-- #224 traffic statistics.
+  with an IPv6 address, default route and DNS on eth0, `ping6`).

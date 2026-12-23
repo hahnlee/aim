@@ -1,4 +1,4 @@
-//! The lightweight shell's status bar (`docs/m1-shell.md`, ADR 0013 M1): a
+//! The lightweight shell's status bar (`docs/m1-shell.md`, ADR 0013): a
 //! native `IStatusBar` of the system uid, registered with the original
 //! StatusBarManagerService (`IStatusBarService.registerStatusBar`) in
 //! place of SystemUI's, which it replaces: it is started only where

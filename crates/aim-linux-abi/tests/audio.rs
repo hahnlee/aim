@@ -1,4 +1,4 @@
-//! Audio on the derived image (ADR 0012 phase P5, docs/audio.md): guest-init
+//! Audio on the derived image (ADR 0012, docs/audio.md): guest-init
 //! boots servicemanager, hwservicemanager, system_suspend, our audio HAL and
 //! the original audioserver, all under linux-run.
 //!

@@ -1,25 +1,19 @@
 # ADR 0012: Original Android userspace on a Linux syscall layer
 
-Status: accepted (target architecture; migration tracked in #153). ADR 0013 moves the system services to native implementations; this ADR still governs the app process and every original not yet replaced. ADR 0014 allows framework classes in the app process to be replaced by natively backed ones (the Wine-like long-term direction).
+Status: accepted. ADR 0013 moves system services to native
+implementations. This ADR still governs the app process and every original
+not yet replaced. ADR 0014 allows framework classes in the app process to be
+replaced by natively backed ones.
 
 ## Context
 
-The runtime reached Android apps by rebuilding and reimplementing Android for
-Darwin:
-
-- ART, libandroid_runtime, HWUI and libbinder are rebuilt as Mach-O and
-  patched (for example 184 ART patches and 33 frameworks-base patches).
-- The bionic ABI is reimplemented as about 36,000 lines of facades (39 crates).
-- System services are hand-written Binder endpoints that mimic AOSP owners,
-  some reading AIDL transaction codes through reflection.
-- Platform libraries such as `libc.so`, `libEGL.so` and `libmediandk.so` are
-  resolved by name inside the native loader. No real file backs them.
-
-Every Android release has to be re-fitted to these patches and
-reimplementations. Booting the original ActivityManagerService inside the
-current bootstrap (#148) showed the cost of mixing the two: the owners assume
-the original SystemServer order, the original internal interfaces
-(`LocalServices`) and the original natives.
+The first runtime reached Android apps by rebuilding and reimplementing
+Android for Darwin: patched Mach-O builds of ART, HWUI and libbinder,
+facades for the bionic ABI, hand-written Binder endpoints that mimicked AOSP
+owners through reflection, and platform libraries resolved by name inside
+the loader. Every Android release had to be re-fitted to those patches, and
+the original services could not run on top of them. It was deleted on
+2026-09-28 (git history keeps it).
 
 There is no VM: Android runs as ordinary processes on the Darwin kernel.
 
@@ -30,8 +24,8 @@ programs, and implement only what lies below it.
 
 1. **Guest world, all arm64 ELF.**
    - The pinned image with the exceptions below, including `linker64`, bionic, ART
-     (libart and the image's own boot image), framework and services,
-     SurfaceFlinger, inputflinger, audioserver, servicemanager, logd, and apps.
+     (rebuilt, below), framework and services,
+     SurfaceFlinger, inputflinger, audioserver, servicemanager and apps.
    - They are loaded by the original Android dynamic linker, with the image's
      linker configuration. The runtime has no by-name special cases.
 2. **Boundary 1: Linux syscalls.** Linux syscalls are a stable, documented
@@ -49,8 +43,7 @@ programs, and implement only what lies below it.
      `libbinder_ndk`) is started from `/vendor/bin/hw` like any vendor HAL. It
      calls a host-side implementation (Rust) over host-call, which uses
      CoreAudio, Metal, AppKit and IOKit.
-   - The composer is not an exception (decided in P4): it is a guest HAL
-     like the others. Its host module talks to a display server process,
+   - The composer is a guest HAL like the others. Its host module talks to a display server process,
      `aim-display`, which owns the macOS window, because AppKit needs a
      main thread and `linux-run` gives that to the guest
      ([composer.md](../composer.md)).
@@ -142,7 +135,7 @@ programs, and implement only what lies below it.
      not declared, so the original services take their no-HAL paths.
    - A command lists what the derived image adds to, replaces in or removes
      from the original, each with its reason.
-6. **init.** aimd plays init, driven only by the original inputs:
+6. **init.** guest-init plays init, driven only by the original inputs:
    - it runs the `.rc` services with their sockets, users and restarts;
    - it writes the property areas in bionic's format and serves `setprop` on
      the original socket protocol;
@@ -150,7 +143,7 @@ programs, and implement only what lies below it.
    - SELinux is permissive.
 
    The original init may replace it later.
-7. **Cross-process kernel state.** aimd holds it, as wineserver does:
+7. **Cross-process kernel state.** guest-init holds it, as wineserver does:
    the binder driver core, the process table and uids.
 
 8. **Ahead-of-time translation cache (after Rosetta 2).** Darwin owns x18
@@ -195,49 +188,29 @@ libraries. The goal is running Android apps with the least code of our own.
 
 ## Consequences
 
-- The old stack is retired once the new runtime matches today's app coverage
-  (Calculator, Chromium, games):
-  - the bionic facades;
-  - the rebuilt and patched ART and framework natives;
-  - the hand-written system service endpoints and their reflection;
-  - the framework-compat class replacements;
-  - the hand-written services.jar natives;
-  - the loader's by-name providers.
-
-  Until then, the current runtime stays the default. There is no feature
-  flag; the new runtime is built alongside it.
 - Upgrading Android becomes mostly a new image pin. What must track Linux is
   the syscall layer; what must track the vendor interfaces is the HALs.
-- Risks to settle first (phase P0):
-  - Does Darwin preserve x18? Android builds its platform with
-    shadow-call-stack, which uses it.
-  - bionic TLS (`TPIDR_EL0`) coexisting with Darwin's (`TPIDRRO_EL0`).
-  - `clone`-created threads and signal delivery with Linux contexts.
-  - The cost of a redirected syscall.
+- The design of each part is in its guide: [binder](../binder-driver.md),
+  [host-call](../host-call.md), [ART](../art-exception-patches.md),
+  [fork](../fork.md), [composer](../composer.md) and
+  [init](../guest-init-contract.md). [Boot status](../boot-status.md) has
+  the measurements.
 
-## P0 findings (2026-09-27)
+## Platform probes
+
+What Darwin does with the state Linux programs rely on, measured before the
+syscall layer was written, and how the layer answers it.
 
 - **x18:** Darwin zeroes x18 on every syscall, yield and signal, and on about
-  1% of preemptions. A scan of the full image (2,133 arm64 ELF files, with
-  `tools/android-image-extract scan-x18`) finds no shadow-call-stack code on
-  our path:
-  - linker64 and bionic;
-  - libart, libc++, libandroid_runtime, libbinder, libhwui, libgui and
-    libandroid_servers;
-  - servicemanager, surfaceflinger and app_process64;
-  - the boot OAT and services.odex.
-
-  The few x18 instructions there (bionic's SCS bookkeeping and
-  register-context save/restore) never rely on its value persisting.
-
-  Three binaries are built with SCS: the Bluetooth JNI, the NFC JNI and
-  ot-daemon. They stay off because that hardware is not declared. If ever
-  needed, their SCS push/pop can be turned into no-ops at load time, since
-  those functions also keep the return address in their stack frame.
-
-  A few Google app libraries use x18 as an ordinary register, which is an
-  app-compatibility risk the current runtime already has. The guest must not
-  advertise SME, so libc's SME helper never holds a value in x18.
+  1% of preemptions. `tools/android-image-extract scan-x18` finds no
+  shadow-call-stack code in the linker, bionic, ART, the framework's native
+  libraries or the boot image. The few x18 instructions there (bionic's SCS
+  bookkeeping and register-context save/restore) never rely on its value
+  persisting. The binaries built with SCS (the Bluetooth JNI among them) run
+  because the translation keeps their shadow stack in memory (decision 8).
+  A few app libraries use x18 as an ordinary register, which is an
+  app-compatibility risk. The guest does not advertise SME, so libc's SME
+  helper never holds a value in x18.
 - **Executables linked below 4 GiB:** a non-relocatable `ET_EXEC` lives at
   its link address, and linux-run's `__PAGEZERO` covers 0 to 4 GiB (arm64
   macOS kills an executable with a smaller one at exec), so one linked there
@@ -255,276 +228,25 @@ libraries. The goal is running Android apps with the least code of our own.
   plus SIGTRAP path covers sites out of range. With the translation cache,
   simple calls (getpid, read, write and similar) take a lean path of about
   3 ns. Calls that run host code keep the full save, at about 21 ns.
-- **First run:** the original `linker64` runs on the syscall layer
-  (`crates/aim-linux-abi`, `linux-run`). It loads the image's libraries
-  through the original linker configuration and runs the original
-  `linkerconfig` binary through libc initialization and `main`.
-
-### Platform probes (`experiments/p0/`, removed; see git history)
-
-- **clone:** feasible. A Darwin pthread with a small host stack resumes the
+- **clone:** a Darwin pthread with a small host stack resumes the
   guest frame; SETTLS, PARENT_SETTID and CHILD_CLEARTID work. The time until
   the child runs is 12 µs at p50, against 13 µs for `pthread_create`. The
-  layer must defer bionic's stack-teardown `munmap`.
-- **futex:** feasible with an in-process waiter table for private futexes,
+  layer defers bionic's stack-teardown `munmap`.
+- **futex:** an in-process waiter table for private futexes,
   covering bitsets, requeue and exact counts, with kqueue timeouts that have
   no leeway. `os_sync` SHARED is for MAP_SHARED memory. The flavour follows
-  the mapping, not FUTEX_PRIVATE_FLAG. PI futexes are open.
-- **Signals:** feasible. Linux frames are built for guest handlers, and
+  the mapping, not FUTEX_PRIVATE_FLAG.
+- **Signals:** Linux frames are built for guest handlers, and
   faults are classified through the VM map to give exact SIGSEGV/SIGBUS codes
   and addresses. `rt_sigreturn` goes through a trap. A fault round trip costs
-  5.3 µs. A signal queue for `sigwait` is open.
-- **JIT dual mapping:** feasible. A named memory entry is mapped RW and RX
+  5.3 µs.
+- **JIT dual mapping:** a named memory entry is mapped RW and RX
   under the hardened runtime with `allow-unsigned-executable-memory`. `mrs
-  ctr_el0` traps and must be emulated; the guest must not see HWCAP_CPUID.
+  ctr_el0` traps and is emulated; the guest must not see HWCAP_CPUID.
 - **Syscall cost:** a lean integer-only path costs about 3–4 ns. The full
   save is only for clone, signals and sigreturn.
 - **16 KiB pages:** match a Linux 16K kernel. Large reservations are cheap.
   Nothing maps below 4 GiB, hence the ART exception above.
-
-## P1 binder driver (2026-09-27)
-
-Details in [binder-driver.md](../binder-driver.md).
-
-- **A rewrite, not the old crates.** The old binder crates drop remote
-  reference counts. They never deliver scatter-gather payloads or fd arrays,
-  and they do not route nested calls. `crates/aim-binder-driver`
-  implements the kernel driver from the UAPI and `binder.c`. It is a library
-  shaped like the file operations.
-- **All binder state in aimd.** Per-process state (threads, work
-  queues, the receive allocator) is written by other processes'
-  transactions, so it stays with the global state in the daemon rather than
-  in the guests.
-- **Transport: Mach messages.** One `mach_msg(SEND|RCV)` per ioctl on the
-  thread's reply port. Parked reads are completed by the waker. Fds travel
-  as fileports. Receive buffers are memory entries that the daemon writes
-  once.
-- **Measured (M2 Pro, `experiments/p1/01-binder-transport`, removed; see git history):**
-  - client → daemon → server → daemon → client over Mach: 6.5 µs p50;
-  - the same path over Unix sockets: 10.3 µs p50;
-  - the core in-process: 9.2 µs p50.
-- **Freezing.** `BINDER_FREEZE` fails with `EINVAL`.
-- **Reached (2026-09-27).**
-  - The original `servicemanager` becomes the context manager under
-    `linux-run`, and the original `service list`, `service check` and
-    `cmd -l` get their answers from separate processes. It also receives the
-    death notice when a registered service dies.
-  - The host is the library `crates/aim-binder-host`, run by
-    `aim-binderd` until aimd embeds it.
-  - A guest binder fd is one end of a socket pair: readiness is a byte on
-    it, and release is end-of-file, which also covers process death.
-  - Each guest binder thread has one daemon thread; parked reads are still
-    to do.
-  - Measured: 26–30 µs p50 per small call, timed in the guest with the
-    image's `libbinder_ndk`.
-
-## Host-call ABI (2026-09-27)
-
-Details in [host-call.md](../host-call.md).
-
-- **A reserved syscall number.** A host call is `svc #0` with
-  x8 = `0x4843_0000`, x0 = module, x1 = function, x2/x3 = argument block and
-  length. The translator already redirects every `svc #0`, so nothing
-  changes in the translation ABI. A real Linux kernel answers `ENOSYS`.
-- **AAPCS64 call semantics.** Caller-saved registers may be clobbered. The
-  entry keeps x19/x20, switches to the host stack and calls the Rust
-  dispatcher as a C function: 4.6 ns per call against 19.6 ns for a full
-  syscall.
-- **Versioning.** Module ids are fixed like syscall numbers, function 0
-  returns a module's version, and argument blocks are `#[repr(C)]` with an
-  exact-size check. Guest pointers are host pointers, valid only during the
-  call.
-- **Modules.** Host modules are Rust crates linked into the syscall layer.
-  The guest side is the `no_std` crate `aim-hostcall`.
-- **Vendor HAL pipeline.** HALs are built from AOSP's `libbinder_rs` (vendor
-  variant, pinned sources) and Rust generated by the SDK `aidl` from each
-  interface's frozen API, which is checked against its `.hash`. As in
-  Soong's `rust_aidl`, an interface compiles against the frozen APIs of its
-  imports and its crate re-exports theirs, so every interface P4 and P5
-  need builds (power, composer3, allocator, audio.core, sensors,
-  bluetooth). They link the image's own `libbinder_ndk.so`. The first HAL,
-  health V4 over the Mac's battery (IOKit), replaces the emulator's health
-  HAL in the overlay.
-- **Reached (2026-09-27).** guest-init hosts the binder driver and starts
-  services with `linux-run --binder`. The health HAL registers
-  `IHealth/default` with the original servicemanager, and the original
-  `service list` and `service call` reach it.
-
-## P2 ART (2026-09-28)
-
-Details in [art-exception-patches.md](../art-exception-patches.md); the test
-is `crates/aim-linux-abi/tests/art.rs`.
-
-- **Java runs.** The image's own `dalvikvm64`, linker64, bionic, linker
-  configuration and ART APEX libraries run a hello-world dex on the ART
-  exception: libart, libartbase, libdexfile, libprofile and libopenjdkjvm
-  rebuilt with `patches/art-android/`, replaced in the derived image. The
-  fixture allocates through GC, starts a thread, takes an implicit null check
-  (SIGSEGV to ART's fault handler, a `NullPointerException` caught in Java)
-  and runs a hot loop, and its result is checked.
-  - **Without a boot image** (`ClassLinker::InitWithoutImage`, the ART
-    module's jars plus core-icu4j), interpreted and with the JIT.
-  - **The JIT** uses its dual-mapped code cache over a memfd: the executable
-    view lies in the heap reference window, the writable one outside it; the
-    fixture's `work` is compiled and run.
-  - **With the boot image** regenerated by the rebuilt `dex2oat64` on the
-    syscall layer (the `boot-image` node of `cargo aim`: the full boot class path
-    plus the adservices extension, about 3 s, deterministic), found at its
-    default location in `/system/framework`.
-- **The heap reference window (#161)** is a reservation in the syscall
-  layer; its contract is in art-exception-patches.md.
-- **Start-up to exit** of the fixture, best of two, while other builds were
-  loading the machine:
-
-  | | load-time rewriting | translation cache |
-  | --- | --- | --- |
-  | no boot image, interpreter | 0.40 s | 0.80 s |
-  | no boot image, JIT | 0.34 s | 0.73 s |
-  | boot image, interpreter | 0.48 s | 0.89 s |
-  | boot image, JIT | 0.41 s | 0.81 s |
-
-  With the boot image, about 80 ms go to the process and library start,
-  140 ms to loading the 15 image components (validating their oat files
-  included) and 155 ms to nativeloader preloading the public libraries.
-  Hello world does not profit from the boot image, since it touches few
-  classes.
-- **Fixed on the way.**
-  - ART build: Soong's `-ftrivial-auto-var-init=zero` (ART depends on it),
-    BoringSSL linked statically into dex2oat64 (#163).
-  - Series: the boot image extension's relocation diff (`0003`).
-  - Syscall layer: userfaultfd answers `ENOSYS` without a warning (ART then
-    keeps its copying collector); `setpriority`/`getpriority` accept this
-    process's thread ids, as Linux does, instead of failing with `ESRCH`.
-- **Open.**
-  - The translation cache makes ART start-up twice as slow as load-time
-    rewriting, for the libraries alone as well as with the boot image's oat
-    files.
-  - No tombstones: crash_dump64 could not `ptrace` (ENOSYS) or read another
-    process's `/proc/<pid>/fd`, and tombstoned could not make its file with
-    `O_TMPFILE` (closed in #557 and #642: see "A process's agent" below).
-  - `/sys/kernel/tracing/trace_marker` does not exist (libcutils trace).
-
-## P3 SystemServer (2026-09-28)
-
-Details in [Java world](../boot-status/early-boot.md#java-world-p3-2026-09-28).
-
-- **The original zygote and system_server run.** zygote preloads 18,367
-  classes in 0.31 s and forks system_server; system_server runs its
-  bootstrap, core and other services (197 binder services, 245 packages,
-  first-boot dexopt through artd), and ActivityManager starts SystemUI and
-  other apps through zygote. `sys.boot_completed` is not reached yet: on
-  the last runs a wedged host coreaudiod kept the audio HAL from
-  registering, and system_server's watchdog fired in AudioService (#217).
-- **Replaced daemons are Rust** (`daemons/`, over the image's
-  libbinder_ndk): vold (IVold enough for StorageManagerService: user
-  storage, the emulated volume as symlink views, no FUSE yet, #221), netd
-  (INetd V17 bookkeeping, fwmarkd and DnsResolver, loopback only, #223) and
-  apexd (IApexService from the pre-flattened `/apex`). lmkd is not started
-  (#222). The replacement vold delegates per-user storage subdirectories to
-  original vold_prepare_subdirs, as pinned FsCrypt.cpp does, and propagates its
-  failure (#948); this retains original SDK CE/DE root modes, owners and labels.
-- **eBPF scope:** `bpf()` maps live in shared memory and pin into bpffs;
-  BTF and programs load. Attached cgroup socket-create and bind programs run through
-  a bounded interpreter in the socket layer, including their allow/EPERM
-  result (#2268). The image's programs read permission and blocked-port maps;
-  neither writes maps. Bind uses the socket's creation cgroup and the raw
-  network-order port. The socket layer also does what
-  netd's cgroup skb stats programs do for each send and receive
-  (`sys/net/traffic.rs`), and fills the per-interface maps as netd's xt_bpf
-  programs do, with guest device names registered for their readers (#1720).
-- **Kernel features added to the contract:** per-process mount namespaces
-  as path-map entries, cgroup v2 and bpffs as path-map areas, xattrs with
-  SELinux labels (from the original inodes and `genfscon`), and threads with
-  their own file table (as processes).
-- **Fork on Darwin.** Standard Android boots use Darwin `fork()` when
-  guest peers and host workers can pause safely. A separate GPU daemon
-  owns Metal and access to XPC shader compilation (#233). Direct Metal
-  and other [ineligible states](../fork.md#android-zygote-study) still
-  spawn a fresh `linux-run` with the layer's state and a copy-on-write
-  snapshot of guest memory in a fixed range above host allocations.
-- **Measured:** system_server reaches `startOtherServices` 8 s after its
-  fork and ActivityManager's ready phase at 15 s; system_server's RSS is
-  about 220 MB, and 52 guest processes about 730 MB together.
-- **`sys.boot_completed` (second part).** A first boot reaches it 25.3 s
-  after guest-init starts (zygote 5.8 s, ActivityManager ready 23.3 s),
-  with 277 binder services and 74 guest processes (about 2.8 GB RSS,
-  shared pages counted per process; system_server 369 MB). Settings
-  resumes after `am start -W` (warm, 243 ms). What it took:
-  - the audio HAL registers before touching CoreAudio, which runs in a
-    child process with timeouts and a null sink (#217, audio.md);
-  - an lmkd: ActivityManager waits for lmkd's socket under its lock on
-    every process event, so without one the boot stalled into ANRs and the
-    watchdog. Ours (`daemons/lmkd`) answers the protocol; it kills on the
-    Mac's memory pressure since #277;
-  - `/proc/config.gz` for libvintf's kernel configuration;
-  - a fault on the heap window's first page is a null-check fault (#236);
-  - vold's storage views exist from `initUser0`.
-- **Open after P3:** app windows render black because zygote children
-  cannot reach Metal's shader compiler service (#233); app data isolation
-  leaves apps without their CE directory (#234); the host's security agent
-  kills the boot's `linux-run` (#232).
-
-## P4 composer (2026-09-28)
-
-Details in [composer.md](../composer.md).
-
-- **The original SurfaceFlinger composes into a macOS window.** Our
-  composer3 V4 HAL serves one display (id 0), the window.
-  `guest-init --run` starts servicemanager, hwservicemanager, the allocator,
-  the composer and SurfaceFlinger. SurfaceFlinger's RenderEngine (Skia on
-  GLES) runs on ANGLE and reaches its main loop, and it starts the original
-  bootanimation. That animation plays in the window at 60 fps
-  (`screencapture -l`) in the runs where it survives its first second. It
-  is often SIGKILLed early by an unidentified sender (composer.md, "Boot").
-- **The window is in a separate host process.** `aim-display` owns the
-  NSWindow, a `CAMetalLayer` and a `CVDisplayLink`, on the AppKit main
-  thread. The host module `display` (id 3) in the composer's `linux-run`
-  sends it each client target's memfd once, then 56-byte present records.
-  The server maps the memfd, and a present is one render pass from a
-  no-copy linear texture into the drawable.
-- **Vsync comes from the display, not a timer.** It is taken from the
-  display link's timing model (`inOutputTime` minus whole periods):
-  intervals have an SD of 0.4 µs, against about 1 ms for the callback
-  times. Records go to an fd the HAL reads, since host code never calls the
-  guest.
-- **Client composition only.** A present returns a present fence that
-  signals at the vsync that shows the frame, and SurfaceFlinger predicts
-  vsync from it, enabling hardware vsync only to resync (composer.md).
-- **External textures are emulated in the GLES driver.** ANGLE's Metal
-  backend lacks `GL_OES_EGL_image_external`, which RenderEngine requires.
-  The driver maps external targets onto 2D textures on hidden texture
-  units.
-- **Measured (M2 Pro, 1080×1920 at 60 Hz).** A present costs 0.6–0.7 ms
-  from request to GPU done, of which 0.13–0.16 ms is GPU time. The
-  RenderEngine shader cache takes 12.7 s cold and 0.43 s with ANGLE's cache
-  warm.
-
-## P3–P5 acceptance (2026-09-28)
-
-Details in [P3–P5 acceptance](../boot-status/acceptance.md#p3p5-acceptance-2026-09-28-third-part). On the
-spawned fork, a first boot reaches `sys.boot_completed` in 50 s; Settings
-resumes after `am start -W` and draws in the macOS window (#233 fixed by
-the spawned fork); acore, the launcher and GMS no longer crash-loop (#234);
-a tap injected through aim-display's touchscreen opens a Settings
-sub-page; an AAudio stream at -90 dBFS reaches CoreAudio through
-AudioFlinger and our HAL; sensorservice, thermalservice, battery,
-bluetooth_manager (ON) and location (gps) show our HALs. It took
-selinuxfs `policyvers` for libvintf, Linux-sized datagram buffers for
-logd, SSP in the Bluetooth controller's features, context-free
-`eglClientWaitSync` and a fix to the fork child's hidden fds. Open: boot
-and frame times (#239).
-
-## Phases
-
-| Phase | Target | Status |
-| --- | --- | --- |
-| P0 | Load-time `svc` redirection; the original `linker64` runs an original `/system/bin` program; x18, TLS, clone, signals and syscall cost measured | reached |
-| P1 | The original servicemanager with the binder driver; transaction latency measured | reached |
-| P2 | The ART exception (rebuilt libart, regenerated boot image) runs Java | reached |
-| P3 | The original SystemServer boots (`sys.boot_completed`) with no HALs declared | reached 2026-09-28 (with the HALs declared; 25 s first boot, 50 s with the spawned fork, #239) |
-| P4 | allocator/mapper and composer HALs plus ANGLE/MoltenVK: SurfaceFlinger in a macOS window, one app draws | reached 2026-09-28: Settings draws in the window and takes injected taps |
-| P5 | Input, audio, power/health, sensors and camera HALs | input, audio, health, thermal, sensors, Bluetooth and GNSS verified at app level 2026-09-28; camera verified through cameraserver with an NDK Camera2 client 2026-09-28 (test pattern: camera access not yet granted, lid closed; the Camera2 app's preview stays black) |
-| P6 | Parity with the current runtime; switch and delete the old stack | old stack deleted 2026-09-28 (git history keeps it); app parity (Calculator, Chromium, games) open |
 
 ## Appendix: what we implement, and where
 
@@ -616,8 +338,7 @@ VideoToolbox (a performance exception; the original software codecs also
 work). Power stays the original vendor APEX's example HAL: macOS offers
 nothing unprivileged for it to drive ([vendor-hals.md](../vendor-hals.md)).
 
-- **KeyMint and Gatekeeper:** the AOSP software implementations first, with
-  Keychain or the Secure Enclave later.
+- **KeyMint and Gatekeeper:** the AOSP software implementations.
 - **DRM:** the AOSP ClearKey HAL.
 - **Bluetooth is required.** Its HAL (`IBluetoothHci` V1) is a virtual
   LE-only HCI controller over CoreBluetooth, in the host-call module
@@ -669,63 +390,13 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   Other attachment modes remain unsupported. This keeps policy in the
   loaded program, below unmodified userspace, instead of recognizing its
   name or duplicating Android permission policy. The original tethering
-  APEX NetBpfLoad overrides init's `bpfloader` service, loads and pins its
-  networking programs, then chains through the remaining loaders before
-  `bpf.progs_loaded=1`. The derived image replaces the pinned system
-  `init.rc`. Three explicit `aim_vold` commands replace system-UID vdc
-  checkpoint and early-boot invocations. The `installkey` and `init_user0`
-  builtins issue their root calls directly. Init calls the original vold
-  over Binder as PID 1, waits for its reply while servicing properties,
-  and preserves recovery on encryption failure. The original vdc remains
-  available for other callers and simulated or filtered boots.
-  The derived `otapreopt.rc` uses a nonempty `ro.boot.slot_suffix`
-  trigger for the original A/B artifact mover. The generated init.rc uses
-  the same condition for the A/B update verifier, matching the early
-  return in Android 16's `update_verifier_main.cpp`. Init always waits
-  for odsign verification before the conditional verifier and starts
-  statsd and Zygote after it.
-  AIM has no boot slots. Cache relabeling remains unconditional.
-  After APEX configuration, init sets up the DATA mirrors while the
-  original system aconfigd mainline oneshot checks the flag configuration.
-  It uses no mirrors. Init waits for its exit before starting the system
-  socket service or the mainline writer. Once the binds are complete,
-  the original mainline aconfigd initializes flags in `/metadata/aconfig`
-  while `derive_sdk` reads extension versions from immutable APEXes.
-  Init relabels `/data/media` and waits for the original casefold
-  request during flag initialization. The earlier data mirrors do not
-  bind that directory. Only then does vold prepare user 0 under
-  `/data` (#529, #3231). Init waits for mainline initialization before
-  starting its socket service and for SDK derivation before
-  recursive restorecon and DE readiness.
-  On-device signing runs beside all of this. Right after APEX
-  configuration `derive_classpath` writes
-  to the already labeled `/data/system/environ` while the pinned
-  `art_boot` reads `persist.device_config.runtime_native_boot.useartservice`
-  and updates `dalvik.vm.useartservice`. Persistent properties are loaded
-  before APEX activation. Init loads the classpath and waits
-  for `art_boot` to stop before starting odsign, which reads nothing the
-  flag writers, SDK derivation, media setup or vold produce; its
-  directories and keystore's are made before APEX activation. Init still
-  waits for its key before raising keystore's boot level. The recursive
-  restorecon the original runs before odsign does nothing in AIM. AIM uses
-  flattened APEXes and has no DE rollback snapshot to restore. Once
-  snapshotde publishes APEX readiness, init starts the arm64 Conscrypt
-  self-test as a disabled oneshot with its original
-  `reboot_on_failure`. The original APEX-ready trigger waits for the
-  test to stop. The earlier system self-test stays synchronous. Init
-  starts the original BPF loader once KeyMint has received module info
-  and full APEX configuration has installed the override. The pinned
-  loaders read system and APEX objects and publish to bpffs independently
-  of user DE storage. The original load trigger waits for BPF publication
-  and service exit before netd and slot verification. The APEX service retains
-  `reboot_on_failure`. Replacement netd
+  APEX's NetBpfLoad loads and pins the programs ([boot flow](../boot-flow.md#what-the-image-changes-in-inits-order)). Replacement netd
   attaches the pinned socket-create and bind4/bind6 programs to the cgroup2 root.
   Bind returns EPERM on denial, before address validation or host binding;
   raw sockets keep their protocol-specific bind path. Socket cgroup ancestry
   survives task migration, fork state and receipt-based descriptor adoption.
   Decoded bind programs are cached by immutable file identity while map
-  lookups remain live. Host tests execute the image's real programs; no
-  guest boot was rerun for bind enforcement. Procfs
+  lookups remain live. Procfs
   preserves the path-map kernel mounts' source/type for its discovery
   (#2268). The
   per-uid counters of netd's `cgroupskb/*/stats` and interface counters of
@@ -791,8 +462,7 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   Linux's; dirty pages go to the private ones first; Swap is the
   compressor's pages; Referenced comes from `mincore`. LazyFree, KSM, THP
   and hugetlb are 0, and VmFlags has only what protections, sharing, the
-  stack and mlock tell. Names set with `PR_SET_VMA_ANON_NAME` are not
-  kept (#1581).
+  stack and mlock tell.
 - **Answered "unsupported" (Android falls back):** cgroup v1 controllers
   other than `blkio`, `cpu` and `cpuset`, the other namespaces, SELinux enforcement (permissive), userfaultfd (ART
   uses its copying collector) and BINDER_FREEZE.
@@ -817,7 +487,7 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   The handler performs the store itself (the plain A64 stores: single and
   pair, general and SIMD&FP registers, every addressing mode, and
   store-release) and moves the thread past it, one signal per store.
-- Code a JIT writes into memory that is already RWX is not scanned (#271).
+- Code a JIT writes into memory that is already RWX is not scanned.
   V8 pre-commits its whole code range RWX and writes code into it
   afterwards, so no `mprotect` or `mmap` marks the moment it becomes code.
   Darwin gives no way to find what was written: once a thread is switched
@@ -845,4 +515,3 @@ rewriting: it keeps the thread in x19 and makes no raw syscalls.
   ported with attribution.
 - **Validation:** the Linux Test Project (LTP) arm64 syscall tests,
   run under `linux-run`, measure the layer's fidelity.
-

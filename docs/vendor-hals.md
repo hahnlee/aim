@@ -1,4 +1,4 @@
-# Small vendor HALs: power, sensors and GNSS (ADR 0012, P5)
+# Small vendor HALs: power, sensors and GNSS (ADR 0012)
 
 These HALs report what a Mac can tell Android about its power,
 surroundings and position. Each of ours is a Rust AIDL service under `hal/`

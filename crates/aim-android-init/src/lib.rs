@@ -1,6 +1,6 @@
 //! Android 16 init, as a typed model driven only by the original inputs.
 //!
-//! ADR 0012 item 6: aimd plays Android init. This crate reads the
+//! ADR 0012 item 6: guest-init plays Android init. This crate reads the
 //! pinned image's own inputs and reproduces init's formats and semantics
 //! (system/core/init, bionic `libc/system_properties` and
 //! `libpropertyinfoserializer` at `android-16.0.0_r1`) without executing

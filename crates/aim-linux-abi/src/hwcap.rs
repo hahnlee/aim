@@ -4,7 +4,7 @@
 //! XNU does not.
 //!
 //! SME and SME2 are never set: bionic's SME helpers would hold state in
-//! x18, which Darwin clobbers (ADR 0012, P0 findings).
+//! x18, which Darwin clobbers (ADR 0012, "Platform probes").
 
 use std::ffi::CString;
 

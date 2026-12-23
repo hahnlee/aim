@@ -1,4 +1,4 @@
-# GLES driver (ADR 0012, phase P4)
+# GLES driver (ADR 0012)
 
 The derived image's GPU driver is `/vendor/lib64/egl/libGLES_aim.so`, a
 guest ELF library that the original `/system/lib64/libEGL.so` loads like any

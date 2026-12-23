@@ -99,9 +99,7 @@ independent of B; one key for DE and CE, so CE locking stays B's.
 ## Decisions
 
 1. **Is FBE worth it?** The gain measured in #2761 is package construction
-   (0.44-0.98 s). CE data is still prepared at user 0's unlock, which is on
-   the path to app admission, so admission gains less; slice 4 measures it.
-   The other gains are fidelity: CTS `EncryptionTest` and the policy test,
+   (0.44-0.98 s). The other gains are fidelity: CTS `EncryptionTest` and the policy test,
    `DevicePolicyManager.getStorageEncryptionStatus` = ACTIVE_PER_USER, and
    Direct Boot behaving as on every device since Android 10. Decided: yes.
 2. **What protects CE.** Android's LockSettingsService owns the synthetic
@@ -110,15 +108,11 @@ independent of B; one key for DE and CE, so CE locking stays B's.
    only for now; D stays optional.
 4. **Existing data directories.** An unencrypted non-empty directory cannot
    get a policy (`ENOTEMPTY`), and `encryption=Require` then fails the boot
-   as it does on Linux. Existing data directories and userdata templates
-   must be recreated: a breaking migration, done on a branch with the
-   templates regenerated. Decided: recreate, on a branch.
+   as it does on Linux. Decided: recreate existing data directories and userdata templates.
 
-## Recommended path and slices
+## Implementation
 
-B, with D left to decision 3. Each slice is independently correct and
-under the ~900-line review budget except the first, split in two. Slice 3
-turns FBE on and depends on slice 4's CE protection: it lands after it.
+B, with D left to decision 3. All four slices are in.
 
 1. **fscrypt ABI** (`aim-linux-abi`, a keyring/policy owner in guest-init):
    (a) keyring ioctls, set/get policy, nonce, flags and statx, inheritance
@@ -135,7 +129,7 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
    with a secret by AES-GCM under the secret's hash, and a new user's CE
    key is stored only when `setCeStorageProtection` gives its secret.
    Until something calls it, user 0's CE key is never stored, so each FBE
-   boot would generate a different one (see Risks). The
+   boot would generate a different one. The
    device has no adoptable storage, so no volume keys, and no inline
    encryption hardware, so hardware-wrapped keys are refused.
 3. **guest-init and the image**: `fileencryption=aes-256-xts:aes-256-cts:v2`
@@ -195,8 +189,7 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
   They give what they make the policy Linux would through the fscrypt
   owner's `aim_storage::fscrypt::adopt` (#2901): `guest_inode::record`,
   which every such writer calls on the inodes it makes, adopts, and the few
-  writers that record no guest owner (the instant app store, the native
-  writer's lease, compressed and moved package stages) call it directly;
+  writers that record no guest owner call it directly;
   a host copy takes its directory's policy (`inherit`), not its source's.
   guest-init's builtins give a policy when they create, so their chown and
   chmod records (`guest_inode::change`) do not adopt. An inode written past
@@ -217,13 +210,12 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
   between the build that stored the mark and it; otherwise it stays
   until `policy_less` reports it. Only a data directory first encrypted
   by a build before #2906 pays the walk unasked (#2906):
-  0.29-0.59 s for the 4,486 inodes of a fresh app host data directory just
+  0.29-0.59 s for the 4,486 inodes of a fresh data directory just
   attached (its metadata not yet cached), too much for every boot. A
   writer that bypasses both after that is a bug `policy_less` finds, not
   a state the mount repairs: it found the package parser's cache
   (`/data/system/package_cache`, 494 inodes) and the move claims'
-  directory, which now adopt. The disposable boot test in
-  `aim-services/tests/device_lock.rs` checks for missing policies.
+  directory, which now adopt.
 - The hot path: inheritance costs an xattr write per inode created under
   `/data`, and a host-side adoption an xattr read and an `lstat` per
   directory it climbs, up to the first with a policy or the data volume's
@@ -231,17 +223,7 @@ turns FBE on and depends on slice 4's CE protection: it lands after it.
   and the previous boot's `/data/per_boot` is gone), an xattr read per
   directory they walk on the data filesystem (any but the read-only
   image root's tree on its own volume), up to the first encrypted one
-  whose key is present: everything below it has its policy. Slice 1 measures
-  `startup_bench` and a boot before and after.
-- A partial FBE (properties before slices 1-3) is worse than none: the
-  properties flip only in slice 3, after the ABI and vold are in.
-- CE data depends on the keychain item. vold stores a new user's CE key
-  only when LockSettings calls `setCeStorageProtection` (slice 4 does), and
-  opens it only with the item's secret: a data directory moved to another
-  Mac user or Mac, or whose item was deleted, keeps its CE data locked
-  (the unlock fails), as a device whose synthetic password is lost does.
-  Deleting the user's own data directory by hand leaves its item in the
-  keychain; a throwaway one's keychain file goes with it.
+  whose key is present: everything below it has its policy.
 - `secdiscard` cannot securely erase on a `/data` backed by APFS: its F2FS
   and block-discard ioctls do not exist there, so it falls back to
   overwriting, which a copy-on-write filesystem and SSD remapping do not

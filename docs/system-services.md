@@ -3,7 +3,7 @@
 See [ADR 0013](adr/0013-native-system-services.md) for the migration policy.
 For a new service, start with [replacement steps](#how-a-service-is-replaced),
 [mirrored state](#mirrored-state) and [conformance](#conformance).
-For existing implementations, see [clipboard](#the-clipboard-m1-pilot),
+For existing implementations, see [clipboard](#the-clipboard),
 [vibrator](#the-vibrator), [location](#the-location-service),
 [thermal](#the-thermal-service) and [UI mode](#the-uimode-service).
 
@@ -11,11 +11,11 @@ For existing implementations, see [clipboard](#the-clipboard-m1-pilot),
 
 | Service | Implementation | Conformance (CTS 16_r1) | Since |
 | --- | --- | --- | --- |
-| `clipboard` (IClipboard) | native, `crates/aim-services`, backed by `NSPasteboard` | 36 of 36 tests pass, as the original; app checks pass | M1, 2026-09-29 |
-| `vibrator_manager` (IVibratorManagerService), `external_vibrator_service` | native, `crates/aim-services`: the original without a vibrator, as on a Mac | CtsVibratorTestCases: 268 of 301 pass, 33 skip (no vibrator), each test as the original | M2, 2026-09-30 |
-| `location` (ILocationManager) | native, `crates/aim-services`: gps from CoreLocation, network, fused and the geocoder bound from Google Play services through the bridge | CtsLocation{Fine,Coarse,None,Gnss,Privileged}TestCases: each test as the original (234 pass, 10 skip, 3 fail and 2 hang in GNSS tests without a fix) | M2, 2026-09-30 |
-| `thermalservice` (IThermalService) | native, `crates/aim-services`: the Mac's thermal state as the `SKIN` status, its CPU and battery temperatures | CtsThermalTestCases and CtsOsTestCases `PowerManager_ThermalTest`: each test as the original (12 pass, 2 skip without a headroom) | M2, 2026-10-01 |
-| `uimode` (IUiModeManager) | native, `crates/aim-services`: night mode follows the Mac's appearance, managed by the system | CtsAppTestCases `UiModeManagerTest`: each test as the original (49 pass, 7 skip without visible background users) | M2, 2026-10-01 |
+| `clipboard` (IClipboard) | native, `crates/aim-services`, backed by `NSPasteboard` | 36 of 36 tests pass, as the original; app checks pass | 2026-09-29 |
+| `vibrator_manager` (IVibratorManagerService), `external_vibrator_service` | native, `crates/aim-services`: the original without a vibrator, as on a Mac | CtsVibratorTestCases: 268 of 301 pass, 33 skip (no vibrator), each test as the original | 2026-09-30 |
+| `location` (ILocationManager) | native, `crates/aim-services`: gps from CoreLocation, network, fused and the geocoder bound from Google Play services through the bridge | CtsLocation{Fine,Coarse,None,Gnss,Privileged}TestCases: each test as the original (234 pass, 10 skip, 3 fail and 2 hang in GNSS tests without a fix) | 2026-09-30 |
+| `thermalservice` (IThermalService) | native, `crates/aim-services`: the Mac's thermal state as the `SKIN` status, its CPU and battery temperatures | CtsThermalTestCases and CtsOsTestCases `PowerManager_ThermalTest`: each test as the original (12 pass, 2 skip without a headroom) | 2026-10-01 |
+| `uimode` (IUiModeManager) | native, `crates/aim-services`: night mode follows the Mac's appearance, managed by the system | CtsAppTestCases `UiModeManagerTest`: each test as the original (49 pass, 7 skip without visible background users) | 2026-10-01 |
 | every other service | the original, in SystemServer or its daemon | | |
 
 ## CTS checks that require Android shell UI
@@ -461,16 +461,8 @@ same boot passed the five clipboard classes (36 of 36) and
 CtsVibratorTestCases (268 pass, 33 skip, as recorded), and started
 Settings cold in 231 ms.
 
-**The core milestones.** Each method is the binder form of an owner
-still in system_server and goes when its owner moves native (URI grants,
-window focus, ActivityManager's provider access check). A native
-ActivityManager knows the service host without a bridge, and the shared
-memory is its own. With SystemServer gone, the bridge is gone.
-
-**Order.** Done: the build of the jar and the overlay, shared with #470
-(#520), the permission nonce (#497), the enabled-profile nonce (#460)
-and clipboard URI grants (#429). Next: focus, content capture, autofill
-and virtual devices (#430).
+**Not bridged yet:** focus, content capture, autofill and virtual devices
+(#430).
 
 ## Inventory: what apps use
 
@@ -528,9 +520,6 @@ What stands out:
   `getDeviceOwnerComponent` 246 times each during its start.
 - Settings reads package and app-op state heavily (83 `package`, 27
   `appops` calls); every app reads the settings provider.
-- servicemanager is slow: `isDeclared` 95-117 ms, `updatableViaApex`
-  110 ms, `checkService2` 4 ms at p50 (#435; why: "Where a cold start's
-  binder time goes").
 - Calculator reads the clipboard at start (`addPrimaryClipChangedListener`,
   `getPrimaryClip`), Chrome registers a listener.
 
@@ -552,71 +541,11 @@ ADR 0013's target: p50 < 20 us, p99 < 200 us per call.
 A binder hop itself costs 6.5 us (docs/binder-driver.md); what the
 table shows is the servers' work, under load, and system_server's Java.
 
-### Where a cold start's binder time goes
-
-Measured 2026-09-30 on a settled boot (the second boot of a data
-directory, 5 min after `sys.boot_completed`, each app started once
-before, host load about 3.6, guest at nice 0; M2 Pro, 16 GB). TotalTime
-of `am start -W -S`: Chrome 756 ms, Settings 754 ms, Calculator 1,134 ms.
-
-| Span of a synchronous call (all 796 of the three starts) | p50 | p99 |
-| --- | --- | --- |
-| Wake of a free server thread | 8 us | 332 us |
-| The server's work | 583 us | 24.5 ms |
-| Of that, the serving thread's own binder calls | 0 | 6.1 ms |
-| Return to the sender | 7 us | 132 us |
-
-These spans are the driver's (`tools/binder-trace-report.py`), measured
-before reads parked in the daemon (#451). Since then a parked read takes
-its work as soon as the work is queued, so the delivery and the return
-hold no guest thread's wake: the target thread's wake through the daemon
-counts as the server's work, and the sender's comes after the return.
-
-- **The transport is not the cost.** No call waited for a busy server
-  (every server had a free thread); wake and return are 7-9 us. What is
-  slow is the servers' work, and it is rarely nested binder calls: of the
-  20 slowest calls (12-53 ms) only the settings provider's `call` spends
-  most of its time in calls of its own. Trivial Java methods take
-  milliseconds: `IUserManager.getUserPropertiesCopy` 12.7 ms,
-  `getProfileParent` 12.5 ms, `INotificationManager.getNotificationChannels`
-  47 ms, `IActivityManager.setProcessStateSummary` up to 24 ms.
-- **The servers ran in the kernel** (fixed, #444). Fork children mapped
-  the shared libraries' code through memory entries mapped executable,
-  and Darwin takes a page faulted through such a mapping from every
-  other mapping of it, so every app forked from zygote made all other
-  guest processes refault libc's, libc++'s and libbase's hot code (a
-  `free(malloc(64))` loop: 0.16-0.72 faults per iteration while an app
-  started; guest processes 95 % system time). With the code mapped
-  without execute and made executable after (docs/fork.md), the same
-  loop takes no fault during a start, and a cold start of Settings,
-  Calculator and Chrome went from 1.0, 1.45 and 1.1 s to 0.23, 0.31 and
-  0.29-0.34 s (2026-09-30, settled boot, host load 2-3). Seven minutes
-  after boot the guest has used 78 s of CPU (42 s user), where it used
-  1,565 s (60 s user). The system time left, 30 % at idle and 46 % over
-  the boot, is syscalls and first-touch faults, not refaults (#446).
-- **servicemanager** (#435) answers `isDeclared`, `getService2` and
-  `updatableViaApex` for the graphics allocator in 20-53 ms each during a
-  start: 163 ms of Calculator's 318 ms of synchronous binder time. Its
-  work is libvintf walking the manifests (malloc/free of many small
-  strings), 120 us back to back and 1.1-1.7 ms after 300 ms of idle,
-  without faults (a native Darwin program's burst of that size is as slow
-  after such an idle: the core's clock). Under the fault storm it took
-  0.3-1 s right after boot, when com.android.phone restarts after each
-  startup ANR (#241) and asks for the radio HALs every 0.4 s. Not VINTF
-  re-reads (the cache holds), file access or the driver. Its "no idle
-  thread" was the trace counting only threads waiting in a read; an
-  epoll looper's idle poll-mode thread now counts as free.
-- system_server: 99.9 % of its threads' samples wait in the kernel
-  (kevent, ulock, mach_msg). In three of four runs a CLOSE transition's
-  task snapshot hung in SurfaceFlinger (RenderEngine waiting on a fence)
-  and the watchdog killed system_server (#436); once in two boots with
-  #444 fixed.
-
 ## Shrinking SystemServer
 
 What SystemServer starts, what each start and each running service
-costs, and which services can stop (ADR 0013 decision 5.3, and the
-"original not started" step of every replacement). The measurements
+costs, and which services can stop (the "original not started" step of every
+replacement). The measurements
 below are from before any of it was turned off; what is off since is
 under "A1".
 
@@ -634,72 +563,6 @@ the second boot, and again 2 minutes later, with the binder trace of
 those 2 minutes; then Settings and Chrome started cold
 (`am start -W -S`: 596 and 460 ms) with the trace of each.
 
-### Boot timeline
-
-| Phase | First boot | Second boot |
-| --- | --- | --- |
-| Zygote starts (`boot_progress_start`) | 4.5 s | 7.1 s |
-| Preload | 4.9-6.4 s | 7.5-8.7 s |
-| `system_run` | 6.8 s | 9.2 s |
-| `pms_ready` | 12.0 s | 10.2 s |
-| `startOtherServices` | 12.3-15.8 s | 10.4-11.1 s |
-| `ams_ready` | 15.5 s | 11.0 s |
-| Home and SystemUI started | 15.8 s | 11.1 s |
-| `enable_screen` (the launcher drew) | 16.2 s | 11.5 s |
-| SurfaceFlinger's boot finished (keyguard and wallpaper drawn) | 16.5 s | 11.8 s |
-| `sys.boot_completed` | 16.6 s | 11.8 s |
-
-Both boots start the same services before zygote in the same order; why
-zygote came 2.6 s later in the second (the binder trace, host load, the
-existing data image) was not established.
-
-**Where system_server's time goes** (second boot, `system_run` to
-`ams_ready`, 1.8 s): SystemServer's init and system config 0.3 s,
-PackageManagerService 643 ms, OverlayManagerService 194 ms, system
-providers 73 ms, network stats 84 ms, Wi-Fi 42 ms, fonts 35 ms,
-ActivityManager 32 ms, connectivity 29 ms, notification 22 ms; every
-other service takes 0-3 ms to start and its boot phases as little (1,111
-sections under 5 ms, 262 ms in all). The first boot adds the package
-scan (PackageManagerService 4.9 s) and dexopt (`UpdatePackagesIfNeeded`,
-2.3 s).
-
-**What `sys.boot_completed` waits on.** SystemServer starts home and
-SystemUI together (11.12 s). ActivityManager enables the screen when
-home goes idle: the launcher's process started at 11.2 s, resumed at
-11.37 s and drew at 11.455 s, and `enable_screen` followed at 11.458 s
-(the keyguard service was not connected yet). WindowManager then waits
-for SystemUI's windows, the keyguard (notification shade) and the image
-wallpaper, before it tells SurfaceFlinger the boot finished (11.774 s);
-ActivityManager's `finishBooting` runs boot phase 1000 (13 ms) and sets
-`sys.boot_completed` (11.79 s). No boot animation is waited for. The
-shell holds boot completion for 0.67 s after home is started: 0.34 s for
-the launcher, 0.32 s for the keyguard and wallpaper.
-
-### Steady state
-
-- **Idle.** Over 2 idle minutes all 114 guest processes used 2.24 s of
-  CPU. system_server used 0.24 s; it has 208 threads and 304 MB of RSS
-  (shared pages counted) and received 418 binder transactions, nearly
-  all from GMS (`activity` 135, `power` 52, `package` 46, `alarm` 17,
-  `connectivity` 16), 59 ms of work. The largest idle consumer is
-  Bluetooth: its HAL sends the Bluetooth app about 11 HCI events a
-  second (1,342), a third of the guest's idle CPU (#514).
-- **From boot to idle** (3 minutes): system_server 8.1 s of CPU,
-  SystemUI 1.5 s, the launcher 2.5 s, GMS 6.3 s, all processes 60 s.
-- **Cold starts.** system_server received 886 transactions during
-  Settings' start and 536 during Chrome's; its work was 252 and 84 ms
-  (`am`'s own shell command excluded). Settings: `location` 129,
-  `package` 110, `permissionmgr` 110, `activity` 80, `device_policy`
-  61, `appops` 53, the settings provider 25, `safety_center` 23, `user`
-  22. Chrome: `activity` 123, `package` 72, `connectivity` 42,
-  `activity_task` 17, `content` 16, the rest under 10 each.
-- **Per service** inside system_server, threads and CPU cannot be told
-  apart yet: another process's `/proc/<pid>/task` lists only its main
-  thread (#379), zygote's children have an empty `comm` to other
-  processes (#238), and the host threads are unnamed. What the tables
-  below give per service is its start time and the binder calls it
-  received.
-
 ### Classification
 
 Every service SystemServer starts on this image, in four classes:
@@ -709,9 +572,8 @@ Every service SystemServer starts on this image, in four classes:
   the permissions XML, a `config_` resource (a vendor overlay) or a
   build property. **A2**: every device of this kind starts it; only an
   edit of SystemServer (the `image/native-services` edit) stops it.
-- **B**: the Mac owns what it does: a native replacement (M2), or the
-  shell (M1).
-- **C**: the core (M4-M6).
+- **B**: the Mac owns what it does: a native replacement, or the shell.
+- **C**: the core, which stays original (ADR 0013).
 - **D**: needed as it is for now.
 
 Start times are the service's start plus its boot phases, first / second
@@ -745,8 +607,6 @@ shell's overlay (its service name empty).
 Wi-Fi stays declared: presenting the Mac's network as Wi-Fi (#265)
 needs the features. USB stays: without the `usb` service GMS persistent
 crash-loops (#336), so `android.hardware.usb.host` is declared.
-The gesture launcher and wallpaper effects need a framework-res
-overlay, which the image build cannot make yet (#526).
 
 Persistent or boot-started system apps without hardware (not
 SystemServer services; a device without the hardware does not ship
@@ -789,10 +649,10 @@ the second's, Wi-Fi most of it.
 | `locale` (LocaleManagerService) | 2 / 1 | 0 / 1 / 1 | The Mac's languages (#282) |
 | `sensor_privacy` | 3 / 8 | 0 | Camera and microphone privacy (TCC, #291) |
 | `media_session`, `media_router`, `media_projection`, `media_communication` | 10 / 7 | 0 | Now Playing, AirPlay, ScreenCaptureKit |
-| `thermalservice`, `hardware_properties` | 3 / 2 | 0 / 0 / 2 | Thermal state (`thermalservice` native since M2) |
+| `thermalservice`, `hardware_properties` | 3 / 2 | 0 / 0 / 2 | Thermal state (`thermalservice` is native) |
 | `biometric`, `auth` | 7 / 4 | 0 | Touch ID; no biometric HAL today |
 | `print`, `midi` | 1 / 2 | 0 | macOS printing, Core MIDI |
-| Shell (M1): `statusbar`, `wallpaper` (off by `config_enableWallpaperService`), `appwidget` (feature `android.software.app_widgets`), `dreams`, `search_ui`, `smartspace`, `app_prediction` (the launcher's; off by their `config_` services) | 8 / 8 | 0 / 15 / 0 | The Mac's desktop, Dock and menu bar |
+| Shell: `statusbar`, `wallpaper` (off by `config_enableWallpaperService`), `appwidget` (feature `android.software.app_widgets`), `dreams`, `search_ui`, `smartspace`, `app_prediction` (the launcher's; off by their `config_` services) | 8 / 8 | 0 / 15 / 0 | The Mac's desktop, Dock and menu bar |
 
 **C**: `package` (PackageManagerService with the installer, domain
 verification, dexopt and `overlay`), `activity` and `activity_task`
@@ -832,35 +692,6 @@ DynamicInstrumentation, StatsCompanion, StatsPullAtom, StatsBootstrapAtom,
 IncidentCompanion, Profiling, CrashRecovery, Rollback, RemoteProvisioning,
 MediaResourceMonitor, MediaMetrics, DiskStats, Runtime, GraphicsStats.
 
-### What stopping them would save
-
-- **A**, ranked: Wi-Fi (45-133 ms, the `wificond` daemon and Wi-Fi's
-  threads), the four hardware-less system apps and `com.android.phone`
-  (five processes, 0.56 s of CPU after boot), TradeInMode (7 ms), sound
-  trigger (4 ms), then 1-2 ms each. With all of A off,
-  `sys.boot_completed` would come about 0.07 s earlier on a second boot
-  (11.8 to 11.7 s) and 0.15 s on a first: within noise. No A service
-  received a binder call at idle or during the cold starts, apart from
-  Wi-Fi's 3 and USB's 3 (Settings).
-- **B**, ranked by boot cost: network 125-180 ms, notification 19-22 ms,
-  audio 13-22 ms, power and battery 15-18 ms, location 12-17 ms (and 129
-  calls in Settings' start), display 9 ms, input method 6-18 ms,
-  media 7-10 ms, time 8-9 ms. By steady-state traffic: `power` (52 calls per idle 2
-  minutes), `alarm` (17), `connectivity` (16 idle, 42 in Chrome's
-  start), `location` (Settings).
-- **M1**: without SystemUI and the launcher gating it, boot completion
-  would follow home's start directly: about 11.15 s instead of 11.8 s on
-  the second boot (-0.65 s), and SystemUI (86 threads, 1.5 s of CPU to
-  idle), the launcher (50 threads, 2.5 s) and the wallpaper would not
-  run.
-- **Larger than all of these**: the time before zygote (4.5-7.1 s:
-  guest-init, early init, the native services), zygote's preload
-  (1.3-1.5 s) and PackageManagerService (0.64 s on a second boot). The
-  services SystemServer starts cost about 0.7 s of a second boot's
-  11.8 s, and at idle system_server uses 0.2 % of a core; stopping A
-  saves little time: its value is fewer threads and binder surfaces,
-  and a smaller original to replace.
-
 ## Internal dependencies of leaf candidates
 
 From the sources at `android-16.0.0_r1` (`services/core`):
@@ -882,7 +713,7 @@ From the sources at `android-16.0.0_r1` (`services/core`):
   uses it through the public Vibrator API (PowerManager's Notifier,
   ActivityManager, notification's VibratorHelper, AudioService,
   PhoneWindowManager, biometrics), which a native binder serves as well.
-  A leaf; the device declares no vibrator. Native since M2 ("The
+  A leaf; the device declares no vibrator. Native ("The
   vibrator").
 - **notification** (`NotificationManagerService`). Consults twelve local
   interfaces (UsageStats, PermissionPolicy, JobScheduler, ActivityManager,
@@ -895,7 +726,7 @@ From the sources at `android-16.0.0_r1` (`services/core`):
   Its notifications reach the Mac without replacing it: a native listener
   registered with the original ([notifications.md](notifications.md)).
 
-## The clipboard (M1 pilot)
+## The clipboard
 
 `crates/aim-services/src/clipboard.rs` follows `ClipboardService.java` at
 the tag: a primary clip per user and device, set by any app and read only
@@ -1177,7 +1008,7 @@ HAL used through host-call:
 `ThermalManagerService` publishes no local interface; system_server's
 display services reach it through its binder. It needs nothing from the
 bridge. Not here: the statsd atoms and the `thermal_changed` event log
-entry (#617).
+entry (#572).
 
 **Cost** (2026-10-01, the second boot of a data directory each, load
 about 8.5, a binder trace; the driver's latency of each synchronous call

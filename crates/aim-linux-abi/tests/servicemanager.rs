@@ -1,6 +1,6 @@
 //! The original servicemanager of the pinned image, as the context manager
 //! of the daemon-hosted binder driver, serving original clients in other
-//! processes (ADR 0012 phase P1; #167, #168). Skipped when the extracted
+//! processes (ADR 0012; #167, #168). Skipped when the extracted
 //! image is absent.
 //!
 //! The test plays the minimum of init: property areas and the property

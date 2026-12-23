@@ -1,4 +1,4 @@
-# Audio HAL (ADR 0012, P5)
+# Audio HAL (ADR 0012)
 
 The original audioserver (AudioFlinger and AudioPolicyService) plays and
 records through our vendor audio HAL, which plays and records through

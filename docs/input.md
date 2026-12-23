@@ -1,4 +1,4 @@
-# Input (ADR 0012, phase P5)
+# Input (ADR 0012)
 
 Input is not a HAL. The display server's window (`aim-display`,
 [composer.md](composer.md)) turns its AppKit events into Linux **evdev**

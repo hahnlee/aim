@@ -172,6 +172,28 @@ SystemServer. Neither property timestamps the fork itself. Init continues
 through firmware, early-boot and boot actions while Android starts
 SurfaceFlinger, installd and other services. Later app forks reuse Zygote.
 
+### What the image changes in init's order
+
+The derived `init.rc`, `otapreopt.rc` and their neighbours differ from the
+original (`image/overlay.toml` gives each reason) so that independent work
+runs side by side:
+
+- `aim_vold`, `installkey` and `init_user0` call the original vold over
+  Binder as PID 1 instead of starting `vdc`; an encryption failure still
+  enters recovery.
+- After APEX configuration the system aconfigd oneshot checks the flag
+  configuration. The mainline oneshot follows it, beside `derive_sdk`. vold
+  prepares user 0 only after `/data/media` is relabeled and casefolded
+  (#529, #3231).
+- `derive_classpath`, `art_boot` and then odsign run beside all of this:
+  odsign reads nothing the flag writers, SDK derivation, media setup or vold
+  produce. Its key still precedes keystore's boot level.
+- The BPF loader starts once KeyMint has the module info and the APEX
+  override is installed. netd waits for its programs and its exit.
+- The Conscrypt self-test is a oneshot beside the rest; the APEX-ready
+  trigger waits for it, and `reboot_on_failure` is kept.
+- The A/B mover and verifier run only with a boot slot, which AIM has not.
+
 ## S · Framework and user startup
 
 The original Java SystemServer owns the framework sequence and

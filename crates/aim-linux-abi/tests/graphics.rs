@@ -1,4 +1,4 @@
-//! Graphics buffers and GLES on the derived image (ADR 0012 phase P4,
+//! Graphics buffers and GLES on the derived image (ADR 0012,
 //! docs/graphics-buffers.md, docs/gles-driver.md): an NDK program allocates
 //! an AHardwareBuffer through the original libui (our allocator HAL over
 //! binder, our mapper in-process), creates an EGL context through the

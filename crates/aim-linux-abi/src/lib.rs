@@ -1,5 +1,5 @@
 //! In-process Linux arm64 syscall layer for running original Android ELF
-//! programs on Darwin (ADR 0012, phase P0).
+//! programs on Darwin (ADR 0012).
 //!
 //! - [`loader`] maps a program (and its PT_INTERP) as Linux `binfmt_elf` does.
 //! - [`xlate`] translates an original ELF file ahead of time (a pure

@@ -1274,7 +1274,7 @@ impl Boot {
     }
 
     /// The credentials of a property service peer: the identity of the
-    /// service aimd started with that pid, else root (the host user
+    /// service guest-init started with that pid, else root (the host user
     /// owns the whole guest).
     fn peer_credentials(&self, request: &SetRequest) -> (Ucred, String) {
         let pid = request.peer_pid.max(0) as u32;

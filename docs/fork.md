@@ -660,7 +660,7 @@ releases the table lock before sleeping. `clone_watches` checks a child's
 registrations, the parent's one-shot delivery and rearm, changes to the
 inotify mask, and consumption of IN_MODIFY and IN_IGNORED across processes.
 
-[#595](https://github.com/hahnlee/aim/issues/595) remains open. A new
+Known limits: a new
 edge on the same filter during peer delivery may coalesce with the old
 one. Directory events can coalesce differently between queues. An agent
 failure after admission of an occupied slot can still interrupt replacement
@@ -718,7 +718,7 @@ entries above spends about 3.7 ms walking them (one `proc_pidinfo` each),
 protecting them; `fork` in that parent went from 15-18 to 10-14.5 ms
 (2026-11-11, load 9-13). The walk now runs while the child starts, which
 took that `fork` from 8.6-9.0 to 6.8-7.2 ms (load ~16). A zygote fork in
-an app-host boot (about 7,000 entries, 4,900 of them untouched) took
+a boot of the retired App Host image (about 7,000 entries, 4,900 of them untouched) took
 29-36 ms with the start, the walk and the child's one allocation per
 untouched entry in sequence, and takes 20-28 ms now (2026-11-11, six
 boots each, load 11-16): the walk 5.5-6.3 ms and the memory entries

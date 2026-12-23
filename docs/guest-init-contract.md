@@ -1,6 +1,6 @@
 # Guest init ↔ syscall layer contract
 
-This is what `crates/aim-guest-init` (aimd's init role, ADR 0012
+This is what `crates/aim-guest-init` (Android's init as a host process, ADR 0012
 item 6) provides to each service process, and what `crates/aim-linux-abi`
 (`linux-run`) must do with it. guest-init owns everything init owns: the
 property areas and property service, service processes, their descriptors and
