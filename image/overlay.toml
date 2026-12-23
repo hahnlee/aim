@@ -654,9 +654,9 @@ source = "image/system_ext/etc/permissions/privapp-permissions-aim-wallpaper.xml
 reason = "READ_WALLPAPER_INTERNAL for the static wallpaper, a privileged app, as SystemUI has it"
 
 [[add]]
-path = "/system_ext/overlay/aim-lightweight-shell-overlay.apk"
+path = "/product/overlay/aim-lightweight-shell-overlay.apk"
 source = "target/aim/device-services/lightweight-shell-overlay.apk"
-reason = "static overlay of framework-res: the device's own static wallpaper, no wait for it at boot, and none of the services only the shell uses; in /system_ext, whose overlays take precedence over /product's"
+reason = "static overlay of framework-res: the device's own static wallpaper, no wait for it at boot, and none of the services only the shell uses; in /product with the highest priority there, since the zygote runs idmap2 once for each partition with a static overlay of framework-res"
 
 [[add]]
 path = "/system_ext/bin/aim-windows"

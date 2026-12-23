@@ -689,6 +689,30 @@ estimated boot completion and −1.2 ms in the following 900 ms. The
 estimate adds the boot trace timestamp to guest-init process start.
 The samples do not establish a CPU regression.
 
+## Main-thread waits
+
+Three restarts at 6e02b2279 with every syscall of the main threads timed
+by the clock and by the thread's own CPU time. The difference is the wait.
+
+| Wait | ms |
+| --- | ---: |
+| Zygote, in class preload: three idmap2 runs, fork to exit | 37–38 |
+| SystemServer to AMS ready, about 420 ms: Binder, 1,245 ioctls | 71–82 |
+| — servicemanager, 192 `addService` at about 110 µs | 21 |
+| — idmap2d, 61 `verifyIdmap` at about 240 µs | 15 |
+| — installd, one `createAppDataBatched` | 11 |
+| SystemServer to AMS ready: futexes, none over 6 ms | 27–30 |
+| AMS ready to screen enabled: futexes | 9–26 |
+
+The rest is CPU time. The Binder waits are many short round trips, none
+for a service that is late.
+
+`OverlayConfig` runs idmap2 once for each partition with a static overlay of
+framework-res. The lightweight shell's overlay was alone in `/system_ext`; in
+`/product` it is mapped with the others. Class preload went from 155 to
+143 ms (medians of seven first boots each). That is within the spread of
+boot completion (1,494 and 1,498 ms).
+
 ## Read-ahead advice
 
 Zygote's main thread calls `MADV_WILLNEED` 1,294 times during a boot and
