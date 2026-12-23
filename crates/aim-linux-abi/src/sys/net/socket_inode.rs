@@ -220,6 +220,11 @@ mod tests {
     }
     #[test]
     fn actual_udp_resolver_probe_chown_permissions_and_shared_inode_transfers() {
+        if fdtab::isolated_kernel_test(
+            "sys::net::socket_inode::tests::actual_udp_resolver_probe_chown_permissions_and_shared_inode_transfers",
+        ) {
+            return;
+        }
         let (_guard, _root) = vfs::test_view();
         let fd = super::super::socket([2, 2 | 0x80000, 17, 0, 0, 0]);
         assert!(fd >= 0, "UDP allocation {fd}");
