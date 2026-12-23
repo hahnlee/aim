@@ -1,12 +1,7 @@
 package dev.aim.server;
 
-import dev.aim.server.IForegroundServicePolicy;
-import dev.aim.server.IPackageDiagnosticInputs;
 import dev.aim.server.ILocationBridge;
 import dev.aim.server.ILocationHost;
-import dev.aim.server.IPackageFeed;
-import dev.aim.server.IPackageFeedHost;
-import dev.aim.server.IPackageWritesHost;
 import dev.aim.server.IUiModeBridge;
 import dev.aim.server.IUiModeHost;
 
@@ -47,31 +42,6 @@ interface IBridge {
      * languages, as Settings' language page sets a choice.
      */
     void updateLocales(String languageTags);
-
-    /**
-     * The package feed (IPackageFeed) to `host`, the native PackageManager's
-     * model: a snapshot of the original's state now, then the changes.
-     */
-    IPackageFeed getPackageFeed(IPackageFeedHost host);
-
-    /**
-     * Tells `host`, the native PackageManager's write model, of the
-     * original's install sessions from now on (IPackageWritesHost).
-     */
-    void watchPackageWrites(IPackageWritesHost host);
-
-    /** PlatformCompat's install-time native shared-library policy. */
-    boolean areNativeLibraryDependenciesEnforced(String packageName, int targetSdk);
-
-    /** The selected image's PackageBackwardCompatibility build policy. */
-    boolean isTestBaseOnBootclasspath();
-
-    /** Original permission owner's supplementary GIDs for a complete UID. */
-    int[] getPermissionGidsForUid(int uid);
-
-    IPackageDiagnosticInputs getPackageDiagnosticInputs();
-
-    IForegroundServicePolicy getForegroundServicePolicy();
 
     /** UriGrantsManagerInternal, for native services such as the clipboard. */
     IBinder newUriPermissionOwner(String name);

@@ -1025,7 +1025,7 @@ fn clip_content_uris(
 /// its authority (`user@authority`), and that user. None for another
 /// scheme.
 fn content_uri(uri: &str, default_user: i32) -> Option<(String, i32)> {
-    use crate::package::uri::{Uri, encode, parse_int};
+    use crate::uri::{Uri, encode, parse_int};
     let parsed = Uri::parse(uri);
     if parsed.scheme() != Some("content") {
         return None;

@@ -105,9 +105,7 @@ display's metrics (`ParsingPackageUtils` makes `new Resources(assets,
 mDisplayMetrics, null)`). So `<meta-data android:value="@string/...">` is
 cached as the string of the locale the parse ran in: PrebuiltBugle,
 PrebuiltGmsCore, WellbeingPrebuilt and Velvet hold Korean strings in a
-cache made in `ko-KR`, and the package parser's oracle
-(`aim-package-parse --locale en-US`) finds their `metaData` different in
-`en-US`. Neither the cache's name nor `isCacheFileUpToDate` looks at the
+cache made in `ko-KR`, and their `metaData` differs in `en-US`. Neither the cache's name nor `isCacheFileUpToDate` looks at the
 configuration, and the original never re-resolves an entry: a phone
 keeps its first boot's values when its user changes the language (an
 AOSP quirk), and its first boot runs in the factory locale

@@ -33,7 +33,7 @@ use aim_service_aidl::{
     com_android_internal_app_iappopsservice as appops,
 };
 
-use crate::{package::restrictions::persistable::Bundle, system::System};
+use crate::{persistable, system::System};
 
 const VIBRATE: &str = "android.permission.VIBRATE";
 const VIBRATE_ALWAYS_ON: &str = "android.permission.VIBRATE_ALWAYS_ON";
@@ -694,8 +694,7 @@ fn vibration_effect(r: &mut Reader<'_>) -> ParcelResult<CombinedVibration> {
             result.haptic &= repeat < 0 && duration <= 1000;
         }
         VENDOR_EFFECT => {
-            let data = Bundle::read_from(r)?;
-            let nonempty = !data.entries.is_empty();
+            let nonempty = persistable::read(r)?;
             r.read_i32()?;
             r.read_f32()?;
             r.read_f32()?;
@@ -827,15 +826,16 @@ mod tests {
         let mut p = Parcel::new();
         p.write_i32(MONO);
         p.write_i32(VENDOR_EFFECT);
-        let data = crate::package::restrictions::persistable::Bundle {
-            entries: vec![(
-                Some("effect".into()),
-                crate::package::restrictions::persistable::Value::Int(7),
-            )],
-        }
-        .parcel()
-        .unwrap();
-        p.write_raw(data.data(), &[]);
+        let length_at = p.position();
+        p.write_i32(-1);
+        p.write_i32(crate::bundle::MAGIC);
+        let start = p.position();
+        p.write_i32(1);
+        p.write_string16(Some("effect"));
+        p.write_i32(1); // VAL_INTEGER
+        p.write_i32(7);
+        p.set_i32_at(length_at, (p.position() - start) as i32);
+        p.write_bool(false);
         p.write_i32(2); // strength
         p.write_f32(1.0);
         p.write_f32(1.0);

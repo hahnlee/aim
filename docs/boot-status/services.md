@@ -1,6 +1,6 @@
 # Native services and the SystemServer bridge
 
-[Boot status](../boot-status.md) · [PackageManager evidence](packages.md)
+[Boot status](../boot-status.md) · [PackageManager](package-bootstrap.md)
 
 ## Native system services (2026-09-29, ADR 0013)
 

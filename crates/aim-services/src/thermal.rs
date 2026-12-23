@@ -36,6 +36,7 @@ use aim_service_aidl::{
     android_os_ithermalstatuslistener as status_listener,
 };
 
+use crate::bundle::java_hash;
 use crate::shell::{SHELL_COMMAND_TRANSACTION, ShellCommand};
 use crate::system::System;
 
@@ -188,12 +189,6 @@ fn temperatures(t: Thermal) -> Vec<Temperature> {
         }
     }
     list
-}
-
-/// `String.hashCode`, which orders an `ArrayMap`'s keys.
-fn java_hash(s: &str) -> i32 {
-    s.encode_utf16()
-        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
 }
 
 /// A registered listener (`RemoteCallbackList`), with its type filter.

@@ -17,7 +17,7 @@
 "android-cts/tools/test-utils-script|0b5277b2ebbeb4a25fc2ad42016592c039151343efd32a70781de50080d15167"
 "android-cts/tools/tradefed.jar|d1ea44a7cd0a811bdb4340e11eb6cdb24bd3176d1e603d1cece2e79b05ffa882"
 "android-cts/tools/version.txt|0d31f9770245402db6434c6492c2123933deabc62ab835c14a6d06f1f878708d"
-# PackageManager, slice A's host-side modules (docs/m4-packagemanager.md, "CTS").
+# PackageManager's host-side modules (tools/cts-pm-modules.json).
 "android-cts/testcases/CtsPackageManagerParsingHostTestCases/CtsPackageManagerParsingHostTestCases.config|2bfa543e93541cd3e47304fa53b9a93f1225ecaba7411bf6c564dafcf8c19193"
 "android-cts/testcases/CtsPackageManagerParsingHostTestCases/CtsPackageManagerParsingHostTestCases.jar|a9008d0ff85c3fd1f45607539ac5bf74976ca36a82a1b9d10e7541fd58198d2b"
 "android-cts/testcases/CtsPackageManagerPreferredActivityHostTestCases/CtsPackageManagerPreferredActivityApp.apk|41129af4fa6de90c1d2c56cc0608e7ced9fb9acf0e11963576c6e763b947e5f4"

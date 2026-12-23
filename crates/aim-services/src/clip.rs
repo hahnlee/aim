@@ -78,30 +78,6 @@ impl Raw {
         p.write_raw_files(&self.bytes, &self.objects, &self.files);
     }
 
-    /// The bytes with `start..end` replaced by `with`, its objects and
-    /// files after them moved along (none is between).
-    pub(crate) fn splice(&self, start: usize, end: usize, with: &[u8]) -> Raw {
-        let shift = |at: u64| {
-            if at as usize >= end {
-                at + with.len() as u64 - (end - start) as u64
-            } else {
-                at
-            }
-        };
-        let mut bytes = self.bytes[..start].to_vec();
-        bytes.extend_from_slice(with);
-        bytes.extend_from_slice(&self.bytes[end..]);
-        Raw {
-            bytes,
-            objects: self.objects.iter().map(|&at| shift(at)).collect(),
-            files: self
-                .files
-                .iter()
-                .map(|(at, f)| (shift(*at), f.clone()))
-                .collect(),
-        }
-    }
-
     /// The bytes with `start..end` replaced by those of `with` and its
     /// binder objects (it has no fds); the objects and files of the range
     /// dropped, those after it moved along.
@@ -137,56 +113,11 @@ impl Raw {
         }
     }
 
-    /// The bytes of `start..end`, with their objects and files.
-    pub(crate) fn slice(&self, start: usize, end: usize) -> Raw {
-        let (s, e) = (start as u64, end as u64);
-        Raw {
-            bytes: self.bytes[start..end].to_vec(),
-            objects: self
-                .objects
-                .iter()
-                .filter(|&&at| at >= s && at < e)
-                .map(|at| at - s)
-                .collect(),
-            files: self
-                .files
-                .iter()
-                .filter(|(at, _)| *at >= s && *at < e)
-                .map(|(at, f)| (at - s, f.clone()))
-                .collect(),
-        }
-    }
-
-    /// `parts` one after another.
-    pub(crate) fn concat(parts: &[Raw]) -> Raw {
-        let mut raw = Raw::default();
-        for part in parts {
-            let base = raw.bytes.len() as u64;
-            raw.bytes.extend_from_slice(&part.bytes);
-            raw.objects.extend(part.objects.iter().map(|at| base + at));
-            raw.files
-                .extend(part.files.iter().map(|(at, f)| (base + at, f.clone())));
-        }
-        raw
-    }
-
     /// The bytes and binder objects, as a parcel to read.
     pub(crate) fn parcel(&self) -> Parcel {
         let mut p = Parcel::new();
         p.write_raw_files(&self.bytes, &self.objects, &[]);
         p
-    }
-
-    /// Overwrites the int at `at`.
-    pub(crate) fn set_i32(&mut self, at: usize, value: i32) {
-        self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    /// Whether it carries an fd object (`Parcel.hasFileDescriptors`).
-    pub(crate) fn has_fds(&self) -> bool {
-        self.objects
-            .iter()
-            .any(|&at| self.object(at).kind == BINDER_TYPE_FD)
     }
 
     fn object(&self, at: u64) -> FlatBinderObject {
@@ -643,7 +574,7 @@ pub(crate) fn text_links(r: &mut Reader<'_>) -> Result<()> {
 
 /// `ContentProvider.maybeAddUserId` for a related profile's clip.
 fn maybe_add_user_id(uri: &str, user: i32) -> String {
-    use crate::package::uri::Uri;
+    use crate::uri::Uri;
     let parsed = Uri::parse(uri);
     if user == -2
         || parsed.scheme() != Some("content")

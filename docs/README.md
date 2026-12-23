@@ -6,7 +6,7 @@
 | Run Android | [Boot and check Settings](boot-status.md) · [aimctl](aimctl.md) · [App windows](windows.md) |
 | Diagnose a boot | [Logs and tracing](boot-status/running.md) · [First boot](first-boot.md) · [Repeat boot measurements](perf-baseline.md) · [Results by subsystem](boot-status.md#detailed-results) |
 | Change the runtime | [Architecture](../ARCHITECTURE.md) · [Init](guest-init-contract.md) · [Fork](fork.md) · [Binder](binder-driver.md) · [ART](art-exception-patches.md) · [bionic](build.md#arm64-bionic) |
-| Work on services | [Migration and conformance](system-services.md) · [PackageManager](boot-status/packages.md) · [CTS](cts.md) |
+| Work on services | [Migration and conformance](system-services.md) · [PackageManager](boot-status/package-bootstrap.md) · [CTS](cts.md) |
 | Connect macOS devices | [Host calls](host-call.md) · [Vendor HALs](vendor-hals.md) · [Privacy](host-privacy.md) · [Mac settings](mac-settings.md) |
 | Trace a frame | [GLES](gles-driver.md) · [Buffers](graphics-buffers.md) · [Composer](composer.md) · [Input](input.md) · [Renderer study](../tools/gpu-study/README.md) |
 
