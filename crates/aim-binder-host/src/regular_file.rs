@@ -58,11 +58,8 @@ pub fn validate(
     {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    // The lease daemon issues anonymous pipe writers. Standalone inode
-    // owners use regular lock files. Neither is the backing file.
-    if let Some(writer) = writer
-        && aim_storage::pipe_identity::key(writer.as_raw_fd())?.is_none()
-    {
+    // A writer lease is a description of a regular lock file.
+    if let Some(writer) = writer {
         identity(writer)?;
     }
     Ok(())

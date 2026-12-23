@@ -305,7 +305,7 @@ fn attach_reply_rejects_another_actual_process_as_controller() {
     message.reply.send(response).unwrap();
     assert_eq!(
         pending
-            .wait_authenticated(Duration::from_secs(1), expected)
+            .wait_authenticated(Duration::from_secs(1), &expected.into())
             .unwrap_err()
             .raw_os_error(),
         Some(libc::EPERM)

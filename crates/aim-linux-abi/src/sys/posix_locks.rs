@@ -31,7 +31,7 @@ pub struct LinuxFlock {
 pub struct Client {
     control: posix_control::Client,
     pub owner: Owner,
-    controller: ProcessIdentity,
+    controller: posix_control::Peer,
     tickets: Mutex<HashMap<([u8; 36], i32), u64>>,
     next: AtomicU64,
     /// The holder has files this client never registered (registered before
@@ -50,7 +50,7 @@ impl Client {
         Ok(Arc::new(Self {
             control,
             owner,
-            controller,
+            controller: controller.into(),
             tickets: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             inherited: false,
@@ -59,7 +59,7 @@ impl Client {
     fn call(&self, frame: Frame, proof: Option<BorrowedFd<'_>>) -> Result<Frame, Errno> {
         let pending = self.control.begin(frame, proof).map_err(io)?;
         loop {
-            match pending.wait_authenticated(Duration::from_millis(25), self.controller) {
+            match pending.wait_authenticated(Duration::from_millis(25), &self.controller) {
                 Ok(reply) => return Self::reply(reply),
                 Err(error)
                     if matches!(
@@ -73,7 +73,7 @@ impl Client {
                     {
                         CLOSE_INTERRUPTED.fetch_add(1, Ordering::Relaxed);
                     }
-                    if !self.controller.is_live() {
+                    if !self.controller.process().is_live() {
                         return Err(errno::ESRCH);
                     }
                 }
@@ -195,7 +195,7 @@ impl Client {
         drop(tickets);
         let mut cancelled = false;
         let reply = loop {
-            match pending.wait_authenticated(Duration::from_millis(25), self.controller) {
+            match pending.wait_authenticated(Duration::from_millis(25), &self.controller) {
                 Ok(reply) => break Self::reply(reply)?,
                 Err(error)
                     if matches!(
@@ -203,7 +203,7 @@ impl Client {
                         Some(libc::ETIMEDOUT) | Some(libc::EINTR)
                     ) =>
                 {
-                    if !self.controller.is_live() {
+                    if !self.controller.process().is_live() {
                         return Err(errno::ESRCH);
                     }
                     if cmd == 7 && range.kind != 2 && interrupted() && !cancelled {
@@ -251,7 +251,8 @@ pub fn install(client: Arc<Client>) -> Result<(), Errno> {
 }
 pub fn current() -> Result<Arc<Client>, Errno> {
     let client = CURRENT.lock().unwrap().clone().ok_or(37)?;
-    if ProcessIdentity::running(unsafe { libc::getpid() }).map_err(io)? != client.owner.process {
+    // A pid is this process's own while it runs.
+    if unsafe { libc::getpid() } != client.owner.process.host_pid {
         return Err(errno::ESRCH);
     }
     Ok(client)
@@ -298,7 +299,7 @@ pub(super) fn check_fork_namespace() -> Result<(), Errno> {
             errno::ENOENT | errno::ESRCH => errno::ENOMEM,
             error => error,
         })?;
-    if init.process != current()?.controller {
+    if init.process != current()?.controller.process() {
         return Err(errno::ENOMEM);
     }
     Ok(())
@@ -363,7 +364,7 @@ fn attach(
     let prepared = while_pending();
     let reply = Client::reply(
         pending
-            .wait_authenticated(Duration::from_secs(5), config.process)
+            .wait_authenticated(Duration::from_secs(5), &config.process.into())
             .map_err(|error| owner_io("authenticated-reply", error))?,
     )
     .map_err(|error| failure("broker-reply", error))?;
@@ -936,7 +937,7 @@ mod interrupted_close_tests {
             let response = native
                 .begin(request.frame, None)
                 .unwrap()
-                .wait_authenticated(Duration::from_secs(2), actual)
+                .wait_authenticated(Duration::from_secs(2), &actual.into())
                 .unwrap();
             assert_eq!(response.errno, 0);
             request.reply.send(response).unwrap();

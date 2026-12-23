@@ -2,12 +2,13 @@
 //! Admission is always acquired before the writer lock. Only final descriptor
 //! close releases a lease: explicitly unlocking would revoke surviving aliases.
 //!
-//! Runtime claims use owner-issued pipes. Standalone stores use one carrier file per device. Bit 62 separates denials from writers;
-//! the low 62 bits select the inode. Darwin owns the locks across dup, fork and SCM_RIGHTS.
+//! A lease is a byte lock of an open file description on one of a device's
+//! [`SHARDS`] carrier files. Bit 62 separates denials from writers; the low
+//! 62 bits select the inode. Darwin owns the locks across dup, fork and
+//! SCM_RIGHTS, and drops them with the last alias, a crashed holder's too.
 //! Only transferable writers carry their slot in the file position.
 //! A hash collision shares exclusion for two identities (2^-62 per pair).
 use crate::private_fd::PrivateFd;
-use crate::verity_control::{Operation, OwnerConfig};
 use std::{
     fs, io,
     os::{
@@ -96,7 +97,6 @@ pub struct Inode(Arc<Inner>);
 struct LeaseDirectory {
     /// As the caller names it.
     given: PathBuf,
-    owner: OnceLock<OwnerConfig>,
     state: OnceLock<crate::kernfs::InodeState>,
     /// Canonical.
     path: PathBuf,
@@ -175,7 +175,6 @@ fn lease_directory(given: &Path) -> io::Result<Arc<LeaseDirectory>> {
     }
     let directory = Arc::new(LeaseDirectory {
         given: given.to_path_buf(),
-        owner: OnceLock::new(),
         state: OnceLock::new(),
         path,
         descriptor,
@@ -189,6 +188,9 @@ fn lease_directory(given: &Path) -> io::Result<Arc<LeaseDirectory>> {
 const F_OFD_SETLK: i32 = 90;
 const F_OFD_GETLK: i32 = 92;
 const DENIAL: i64 = 1 << 62;
+/// Darwin searches a file's locks one by one, so a device's leases are
+/// spread over this many files, by the top bits of their slots.
+const SHARDS: u32 = 64;
 
 // Admission serializes all new claims. A competing last close can only
 // remove a conflict, so the probe needs no temporary exclusive lock.
@@ -254,10 +256,13 @@ impl Inode {
     pub fn directory(&self) -> &Path {
         &self.0.directory.path
     }
+    fn lock_name(&self) -> String {
+        let shard = self.slot() >> (62 - SHARDS.ilog2());
+        format!("{:x}.{shard:x}.writers", self.identity().dev)
+    }
     /// Lock ranges are absolute, independent of file position.
     fn lock_file(&self, access: i32) -> io::Result<PrivateFd> {
-        let identity = self.identity();
-        let name = std::ffi::CString::new(format!("{:x}.writers", identity.dev)).unwrap();
+        let name = std::ffi::CString::new(self.lock_name()).unwrap();
         let fd = PrivateFd::allocate(|| {
             // Opens racing an O_CREAT of the same new name can fail with
             // ENOENT on Darwin: only one creates it, the others open it.
@@ -293,39 +298,7 @@ impl Inode {
         }
         Ok(fd)
     }
-    fn owner(&self) -> io::Result<Option<&OwnerConfig>> {
-        let cache = &self.0.directory.owner;
-        if let Some(owner) = cache.get() {
-            return Ok(Some(owner));
-        }
-        let Some(runtime) = self.directory().parent() else {
-            return Ok(None);
-        };
-        let path = runtime.join("verity-control-owner");
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        let owner = OwnerConfig::read(&path)?;
-        Ok(Some(cache.get_or_init(|| owner)))
-    }
     fn shared_claim(&self, denial: bool) -> io::Result<PrivateFd> {
-        if let Some(owner) = self.owner()? {
-            return owner
-                .lease(
-                    self.identity(),
-                    if denial {
-                        Operation::Denial
-                    } else {
-                        Operation::Writer
-                    },
-                    None,
-                )?
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EPROTO));
-        }
         let descriptor = self.lock_file(libc::O_RDONLY)?;
         let slot = if denial {
             self.slot() | DENIAL
@@ -387,13 +360,6 @@ impl Inode {
     }
     pub fn adopt_private_writer(&self, carrier: PrivateFd) -> io::Result<WriterLease> {
         let admission = self.admission()?;
-        if let Some(owner) = self.owner()? {
-            owner.lease(self.identity(), Operation::AdoptWriter, Some(&carrier))?;
-            return Ok(WriterLease {
-                inode: self.clone(),
-                descriptor: carrier,
-            });
-        }
         let expected = self.lock_file(libc::O_RDONLY)?;
         if Identity::from_fd(carrier.as_fd())? != Identity::from_fd(expected.as_fd())?
             || unsafe { libc::lseek(carrier.as_raw_fd(), 0, libc::SEEK_CUR) } != self.slot()
@@ -444,15 +410,6 @@ impl Admission {
             .try_enable(self.identity().dev as i32, self.inode.slot() as u64)
     }
     pub fn exclusive(&self) -> io::Result<ExclusiveLease> {
-        if let Some(owner) = self.inode.owner()? {
-            let descriptor = owner
-                .lease(self.identity(), Operation::Exclusive, None)?
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::EPROTO))?;
-            return Ok(ExclusiveLease {
-                inode: self.inode.clone(),
-                descriptor,
-            });
-        }
         let descriptor = self.inode.lock_file(libc::O_WRONLY)?;
         range(
             descriptor.as_fd(),
@@ -467,22 +424,6 @@ impl Admission {
     }
 }
 impl WriterLease {
-    /// Whether the issuer still holds its end of the lease's pipe. An empty
-    /// write fails with EPIPE once it does not, and wakes no reader. It costs
-    /// 0.2 µs, where Darwin's poll of one pipe costs 5 µs.
-    pub fn check_live(&self) -> io::Result<()> {
-        if self.inode.0.directory.owner.get().is_some()
-            // SAFETY: an empty write reads no memory.
-            && unsafe { libc::write(self.descriptor.as_raw_fd(), std::ptr::null(), 0) } < 0
-        {
-            let error = io::Error::last_os_error();
-            return Err(match error.raw_os_error() {
-                Some(libc::EPIPE) => io::Error::from_raw_os_error(libc::EIO),
-                _ => error,
-            });
-        }
-        Ok(())
-    }
     pub fn identity(&self) -> Identity {
         self.inode.identity()
     }

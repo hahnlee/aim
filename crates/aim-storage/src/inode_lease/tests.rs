@@ -138,76 +138,6 @@ fn busy<T>(result: io::Result<T>) {
     assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::EBUSY));
 }
 #[test]
-fn owner_tracks_aliases_authenticates_imports_and_fails_closed() {
-    const MARKER: &str = "INODE_OWNER_ALIASES_FIXTURE_EXECUTED";
-    if isolated_fork_fixture(
-        "inode_lease::tests::owner_tracks_aliases_authenticates_imports_and_fails_closed",
-        MARKER,
-    ) {
-        return;
-    }
-    let f = Fixture::new();
-    let store = Arc::new(
-        crate::fsverity::Store::new(&f.path.join("proof"), &f.path.join("locks")).unwrap(),
-    );
-    let server = crate::verity_control::RunningServer::start_private_with_store(
-        std::time::Duration::from_secs(2),
-        store,
-    )
-    .unwrap();
-    let locator = f.path.join("verity-control-owner");
-    OwnerConfig {
-        endpoint: server.endpoint().to_owned(),
-        process: server.process,
-    }
-    .write(&locator)
-    .unwrap();
-    let inode = &f.inode;
-    let other = File::create(f.path.join("other")).unwrap();
-    let other = Inode::open(inode.directory(), other.as_fd()).unwrap();
-    let writer = inode.admission().unwrap().writer().unwrap();
-    writer.check_live().unwrap();
-    const F_GETNOSIGPIPE: i32 = 74;
-    assert_eq!(
-        unsafe { libc::fcntl(writer.descriptor().as_raw_fd(), F_GETNOSIGPIPE) },
-        1
-    );
-    assert!(
-        other
-            .adopt_private_writer(writer.try_clone().unwrap().into_private_fd())
-            .is_err()
-    );
-    let alias = inode
-        .adopt_private_writer(writer.try_clone().unwrap().into_private_fd())
-        .unwrap();
-    drop(writer);
-    busy(inode.admission().unwrap().deny_writers());
-    drop(alias);
-    let denial = inode.admission().unwrap().deny_writers().unwrap();
-    assert!(
-        inode
-            .adopt_private_writer(duplicate(denial.descriptor()).unwrap())
-            .is_err()
-    );
-    busy(inode.admission().unwrap().writer());
-    drop(denial);
-    let writer = inode.admission().unwrap().writer().unwrap();
-    fs::remove_file(locator).unwrap();
-    drop(server);
-    assert_eq!(
-        writer.check_live().unwrap_err().raw_os_error(),
-        Some(libc::EIO)
-    );
-    assert!(inode.admission().unwrap().writer().is_err());
-    assert!(!fs::read_dir(inode.directory()).unwrap().any(|e| {
-        e.unwrap()
-            .path()
-            .extension()
-            .is_some_and(|s| s == "writers")
-    }));
-    println!("{MARKER}");
-}
-#[test]
 fn actual_identity_round_trip_rejects_invalid_fields_and_aliases_keep_lock() {
     const MARKER: &str = "INODE_ALIAS_FINAL_CLOSE_FIXTURE_EXECUTED";
     if isolated_fork_fixture(
@@ -740,8 +670,9 @@ fn inodes_of_a_device_lock_their_own_slots() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect::<Vec<_>>();
     names.sort();
-    let dev = fixture.inode.identity().dev;
-    let expected = ["writers"].map(|kind| format!("{dev:x}.{kind}"));
+    let mut expected = vec![fixture.inode.lock_name(), other.lock_name()];
+    expected.sort();
+    expected.dedup();
     assert_eq!(names, expected);
 }
 #[test]
@@ -756,10 +687,7 @@ fn canonical_directory_and_lock_nodes_reject_symlink_redirection() {
             .raw_os_error(),
         Some(libc::ELOOP)
     );
-    let target = fixture
-        .inode
-        .directory()
-        .join(format!("{:x}.writers", fixture.inode.identity().dev));
+    let target = fixture.inode.directory().join(fixture.inode.lock_name());
     std::os::unix::fs::symlink(fixture.path.join("source"), &target).unwrap();
     assert!(fixture.inode.admission().unwrap().writer().is_err());
 }

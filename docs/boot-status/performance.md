@@ -466,10 +466,10 @@ no clear improvement. The median paired difference was +5 ms.
 
 A writable description holds a writer lease, which is granted only for a
 file without verity and which an enable cannot pass. Its reads and writes
-therefore look no proof up. A write asks whether the lease's issuer still
-holds its end of the lease's pipe with an empty `write`, which takes 0.17 µs
-and wakes no reader; Darwin's `poll` of the same descriptor takes 4–5 µs, and
-10 µs with four threads polling.
+therefore look no proof up. The lease is a shared open-file-description lock
+on a byte for the inode in one of 64 lock files, so taking one costs 5.5 µs
+with the open and close of the lock file, with none or 4,000 others held (one
+lock file for all took 47 µs at 4,000), and asks no other process.
 
 Guest CPU per call on a DATA file, best of nine batches in each of two
 boots per side, alternating (2026-12-22):
@@ -911,6 +911,11 @@ its own cost and counts exited processes (16.7 s in all):
 | read | 846,000 | 1.4 s | 1.7 µs |
 | futex | 727,000 | 0.8 s | 1.2 µs |
 | fcntl | 127,000 | 0.7 s | 5.8 µs |
+
+Writer leases taken as locks instead of from the storage daemon, and the
+lock controller's identity checked once instead of at each reply, lowered the
+kernel's share from 39.4 to 38.1 % (medians of three alternating boots each,
+12 s after boot completion).
 
 No single owner is left. One uncontended thread creates and closes an
 empty file on APFS in 45 µs and records an attribute in about 15 µs more,

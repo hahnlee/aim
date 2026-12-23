@@ -6,8 +6,6 @@ use std::{
     os::unix::net::UnixStream,
     time::Duration,
 };
-mod leases;
-
 mod channel;
 mod coordinator;
 mod fork;
@@ -49,10 +47,6 @@ pub enum Operation {
     ForkIdentity = 19,
     UnmapBegin = 20,
     UnmapIdentity = 21,
-    Writer = 22,
-    Denial = 23,
-    Exclusive = 24,
-    AdoptWriter = 25,
 }
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,7 +54,6 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// Native listener authenticates the endpoint before accepting a registration.
 pub struct Server {
-    leases: Mutex<leases::Registry>,
     store: Mutex<Option<Arc<crate::fsverity::Store>>>,
     admission_listener: std::os::unix::net::UnixListener,
     listener: std::os::unix::net::UnixListener,
@@ -85,7 +78,6 @@ impl Server {
         std::fs::set_permissions(&admission_path, std::fs::Permissions::from_mode(0o600))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         Ok(Self {
-            leases: Mutex::new(leases::Registry::new()?),
             store: Mutex::new(None),
             admission_listener,
             listener,
@@ -401,12 +393,6 @@ impl Server {
     }
     pub fn admission_request(&self, mut channel: Channel) -> io::Result<()> {
         let (frame, proof) = channel.receive()?;
-        if matches!(
-            frame.operation,
-            Operation::Writer | Operation::Denial | Operation::Exclusive | Operation::AdoptWriter
-        ) {
-            return self.lease_request(channel, frame, proof);
-        }
         if proof.is_some() {
             return Err(error(libc::EPROTO));
         }
