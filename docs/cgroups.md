@@ -35,15 +35,14 @@ Returning to unrestricted groups clears the cgroup policy;
 the thread's own Linux scheduling remains. Spawned fork children derive
 host policy from their inherited memberships. A new pthread inherits
 its creator's published cgroup constraints along with its memberships.
-Each hierarchy stores membership in the shared kernfs table. Thread births read the creator under a shared
-lock. Explicit overrides, including the root group, recheck the creator
-under an exclusive lock and publish the complete snapshot atomically.
-A recycled TID replaces its previous record. Migrations take the same
-lock and roll back host policy if publication fails. The controller
-parent directory carries the policy lock.
-Births hold the shared policy lock through publication. Full policy
-refreshes and migrations take it exclusively so a snapshot cannot
-overwrite an inheritance in progress (#2389). The thread table lock
+Each hierarchy stores membership in the shared kernfs table, where a read
+or an update is one step under the table's lock. A recycled TID replaces
+its previous record. Migrations and full policy refreshes exclude each other
+with a lock on the controller parent directory, roll back host policy if
+publication fails, and keep a shared count odd while they run. Births and
+exits take no lock: they check the count before and after, and do their
+change again under the shared policy lock when a migration was in progress
+or began meanwhile, so that neither overwrites the other (#2389). The thread table lock
 serializes Darwin task suppression decisions across simultaneous births.
 
 Non-default disk policies require explicit Darwin thread scheduling: XNU

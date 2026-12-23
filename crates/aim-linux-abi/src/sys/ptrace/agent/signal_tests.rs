@@ -184,11 +184,10 @@ fn scheduling_setup_survives_signal_storm() {
     .unwrap();
     setup(&root);
     let _storm = Storm::start();
-    let state = root.join("cpu");
 
     // Control: prove the storm interrupts a contended, unwrapped flock.
-    let held = hold(&state);
-    let reader = std::fs::File::open(&state).unwrap();
+    let held = hold(&root);
+    let reader = std::fs::File::open(&root).unwrap();
     assert_eq!(
         unsafe { libc::flock(reader.as_raw_fd(), libc::LOCK_SH) },
         -1
@@ -196,13 +195,11 @@ fn scheduling_setup_survives_signal_storm() {
     assert_eq!(crate::errno::last(), crate::errno::EINTR);
     drop(held);
 
-    contended(&state, || cgroup::refresh_own().unwrap());
-    contended(&root.join("blkio"), || cgroup::refresh_own().unwrap());
+    contended(&root, || cgroup::refresh_own().unwrap());
     for (nice, policy) in [(0, 0), (10, 0), (-10, 0), (0, 1), (19, 0), (0, 0)] {
         process::apply_host_sched(nice, policy).unwrap();
     }
 
-    // Transactions use both the policy lock and the membership lock.
     let group = root.join("cpu/group");
     std::fs::create_dir(&group).unwrap();
     aim_storage::cgroup_v1::populate(
@@ -226,14 +223,12 @@ fn scheduling_setup_survives_signal_storm() {
         iov_base: value.as_ptr().cast_mut().cast(),
         iov_len: value.len(),
     }];
-    for path in [root.clone(), state.clone()] {
-        contended(&path, || {
-            assert_eq!(
-                cgroup::write(file.as_raw_fd(), &open, &iov, Some(0)),
-                value.len() as i64
-            )
-        });
-    }
+    contended(&root, || {
+        assert_eq!(
+            cgroup::write(file.as_raw_fd(), &open, &iov, Some(0)),
+            value.len() as i64
+        )
+    });
 
     // Backpressure interrupts writes too; framing must retain partial progress.
     let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -259,7 +254,7 @@ fn scheduling_setup_survives_signal_storm() {
         }
     }
     let pid = target.0.id() as i32;
-    contended(&state, || {
+    contended(&root, || {
         assert_eq!(super::super::remote_sched(pid, pid, 119, 2, 1), 0)
     });
     for _ in 0..100 {
@@ -290,6 +285,9 @@ fn scheduling_setup_survives_signal_storm() {
         crate::errno::retry_host(|| unsafe { libc::flock(-1, libc::LOCK_SH) }),
         Err(crate::errno::EBADF)
     );
-    std::fs::rename(&state, root.join("removed-cpu")).unwrap();
-    assert!(cgroup::refresh_own().is_err());
+    let removed = root.with_extension("removed");
+    std::fs::rename(&root, &removed).unwrap();
+    let refreshed = cgroup::refresh_own();
+    std::fs::rename(&removed, &root).unwrap();
+    assert!(refreshed.is_err());
 }

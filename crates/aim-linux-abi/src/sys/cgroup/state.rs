@@ -1,135 +1,141 @@
-//! Membership and its lock belong to the hierarchy directory. The
-//! controller parent serializes policy changes across hierarchies.
+//! Membership lives in the shared kernfs table, where each update is one
+//! step. Task moves change several hierarchies and host policy together:
+//! they exclude each other with a lock on the controllers' parent, and count
+//! themselves for the births and exits that run beside them.
 use super::*;
+use cgroup_v1::Hierarchy;
 use std::fs::File as HostFile;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{Ordering::SeqCst, fence};
 
-pub(super) fn lock_file(path: &Path, operation: i32) -> Result<HostFile, Errno> {
-    let flag = match operation {
-        libc::LOCK_SH => libc::O_SHLOCK,
-        libc::LOCK_EX => libc::O_EXLOCK,
-        _ => return Err(EINVAL),
-    };
-    crate::errno::retry_io(|| HostFile::options().read(true).custom_flags(flag).open(path))
-        .map_err(io_error)
+/// The hierarchy at `root`. Its directory stays for the runtime's lifetime,
+/// so it is resolved once.
+fn hierarchy(root: &Path) -> Result<Arc<Hierarchy>, Errno> {
+    static OPENED: Mutex<Vec<(PathBuf, Arc<Hierarchy>)>> = Mutex::new(Vec::new());
+    let mut opened = OPENED.lock().unwrap();
+    if let Some((_, hierarchy)) = opened.iter().find(|(path, _)| path == root) {
+        return Ok(hierarchy.clone());
+    }
+    let hierarchy = crate::errno::retry_io(|| Hierarchy::open(root)).map_err(io_error)?;
+    let hierarchy = Arc::new(hierarchy);
+    opened.push((root.to_path_buf(), hierarchy.clone()));
+    Ok(hierarchy)
 }
 
-pub(super) fn policy_lock(root: &Path, operation: i32) -> Result<HostFile, Errno> {
-    let lock_root = vfs::cgroup_v1_hierarchies()
-        .first()
-        .map(|(_, p)| p.clone())
-        .unwrap_or_else(|| root.to_path_buf());
-    lock_policy_at(&lock_root, operation)
+/// The hierarchy whose parent directory carries the policy lock of `root`'s.
+fn policy_root(root: &Path) -> PathBuf {
+    vfs::cgroup_v1_hierarchies()
+        .into_iter()
+        .next()
+        .map_or_else(|| root.to_path_buf(), |(_, first)| first)
 }
 
-fn lock_policy_at(root: &Path, operation: i32) -> Result<HostFile, Errno> {
-    lock_file(root.parent().ok_or(EINVAL)?, operation)
+fn lock_policy(first: &Path, flag: i32) -> Result<HostFile, Errno> {
+    let parent = first.parent().ok_or(EINVAL)?;
+    crate::errno::retry_io(|| {
+        HostFile::options()
+            .read(true)
+            .custom_flags(flag)
+            .open(parent)
+    })
+    .map_err(io_error)
 }
 
-pub(super) fn text(file: &HostFile) -> Result<String, Errno> {
-    crate::errno::retry_io(|| cgroup_v1::membership(file)).map_err(io_error)
+/// The policy lock held for a task move, which keeps the count odd.
+pub(super) struct Migration {
+    hierarchy: Arc<Hierarchy>,
+    _lock: HostFile,
 }
 
-pub(super) fn replace(file: &HostFile, bytes: &[u8]) -> Result<(), Errno> {
-    crate::errno::retry_io(|| cgroup_v1::set_membership(file, bytes)).map_err(io_error)
+impl Migration {
+    pub(super) fn begin(root: &Path) -> Result<Self, Errno> {
+        let first = policy_root(root);
+        let lock = lock_policy(&first, libc::O_EXLOCK)?;
+        let hierarchy = hierarchy(&first)?;
+        // One that died in a move left the count odd.
+        hierarchy.migrations().fetch_or(1, SeqCst);
+        fence(SeqCst);
+        Ok(Self {
+            hierarchy,
+            _lock: lock,
+        })
+    }
+}
+
+impl Drop for Migration {
+    fn drop(&mut self) {
+        self.hierarchy.migrations().fetch_add(1, SeqCst);
+    }
+}
+
+/// Runs `op`, a birth's or an exit's change, against no task move: again
+/// under the lock if one was in progress or began meanwhile, which may have
+/// read the membership before the change and written it after. The task is
+/// already in, or out of, the thread table, where a later move finds it.
+pub(super) fn beside_moves(root: &Path, op: impl Fn() -> Result<(), Errno>) -> Result<(), Errno> {
+    let first = policy_root(root);
+    let hierarchy = hierarchy(&first)?;
+    fence(SeqCst);
+    let before = hierarchy.migrations().load(SeqCst);
+    if before.is_multiple_of(2) {
+        op()?;
+        fence(SeqCst);
+        if hierarchy.migrations().load(SeqCst) == before {
+            return Ok(());
+        }
+    }
+    let _lock = lock_policy(&first, libc::O_SHLOCK)?;
+    op()
+}
+
+pub(super) fn update(root: &Path, op: impl FnOnce(&str) -> Option<String>) -> Result<(), Errno> {
+    hierarchy(root)?.update(op).map_err(io_error)
+}
+
+pub(super) fn text(root: &Path) -> Result<String, Errno> {
+    hierarchy(root)?.membership().map_err(io_error)
 }
 
 pub(super) fn read(root: &Path) -> Result<Membership, Errno> {
-    let file = lock_file(root, libc::LOCK_SH)?;
-    Ok(Membership::parse(&text(&file)?))
+    Ok(Membership::parse(&text(root)?))
 }
 
 /// The thread has left the task table but still owns its TID. No live
 /// task changes groups, so there is no host policy to recompute.
 pub(super) fn remove_thread(root: &Path, tid: i32) -> Result<(), Errno> {
-    let snapshot = crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
-    if !Membership::has_thread(&snapshot, tid) {
+    let _own = super::super::fork::spawn::own_fds();
+    if !Membership::has_thread(&text(root)?, tid) {
         return Ok(());
     }
-    let _own = super::super::fork::spawn::own_fds();
-    let _policy = policy_lock(root, libc::LOCK_SH)?;
-    let file = lock_file(root, libc::LOCK_EX)?;
-    // A migration or another birth may have replaced the snapshot.
-    let mut members = Membership::parse(&text(&file)?);
-    let before = members.threads.len();
-    members.threads.retain(|(id, ..)| *id != tid);
-    if members.threads.len() != before {
-        replace(&file, members.text().as_bytes())?;
-    }
-    Ok(())
+    beside_moves(root, || {
+        update(root, |text| {
+            let mut members = Membership::parse(text);
+            members.threads.retain(|(id, ..)| *id != tid);
+            Some(members.text())
+        })
+    })
 }
 
 /// No pruning, guest-wide enumeration or host policy update: only this new
-/// task's membership changes. Hold the shared policy lock until both the
-/// membership and its derived scheduling attributes have been inherited.
-pub(super) fn inherit(
-    roots: &[(Option<Controller>, PathBuf)],
-    creator: i32,
-    tid: i32,
-) -> Result<Option<HostFile>, Errno> {
-    let Some((_, first)) = roots.first() else {
-        return Ok(None);
-    };
-    let start = own_start().ok_or(ESRCH)?;
-    // hierarchies() puts the shared policy lock's v1 root first, or
-    // the sole v2 root when no v1 controller is mounted.
-    let policy = lock_policy_at(first, libc::LOCK_SH)?;
-    // A creator often publishes an override in the same hierarchy for
-    // every child. Predict only the lock, never the membership: even after
-    // migration or a mount change we read the current generation.
-    thread_local! {
-        static LAST_WRITE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    }
-    let previous = LAST_WRITE.get();
-    let mut written = None;
-    for (index, (_, root)) in roots.iter().enumerate() {
-        if inherit_one(root, creator, tid, start, previous == Some(index))? {
-            written = Some(index);
-        }
-    }
-    LAST_WRITE.set(written);
-    Ok(Some(policy))
-}
-
-fn inherit_one(
-    root: &Path,
-    creator: i32,
-    tid: i32,
-    start: Start,
-    likely_write: bool,
-) -> Result<bool, Errno> {
-    // A stale prediction must not make an implicit birth require an extra fd.
-    let base = match likely_write.then(|| lock_file(root, libc::LOCK_EX)) {
-        Some(Ok(file)) => file,
-        _ => {
-            // The policy lock excludes migrations. Other births cannot
-            // change this creator's group.
-            let snapshot =
-                crate::errno::retry_io(|| cgroup_v1::membership_at(root)).map_err(io_error)?;
-            if !Membership::needs_inheritance(&snapshot, creator, start, tid) {
-                return Ok(false);
-            }
-            lock_file(root, libc::LOCK_EX)?
-        }
-    };
-    let mut before = text(&base)?;
-    let group = Membership::thread_group(&before, creator, start);
-    let explicit = group.is_some();
-    if Membership::has_thread(&before, tid) {
+/// task's membership changes.
+pub(super) fn inherit(root: &Path, creator: i32, tid: i32, start: Start) -> Result<(), Errno> {
+    update(root, |text| {
+        let group = Membership::thread_group(text, creator, start);
+        let child = group.map(|group| Membership {
+            processes: Vec::new(),
+            threads: vec![(tid, start, group.to_owned())],
+        });
         // Even an implicit process group must replace a stale TID override.
-        let mut m = Membership::parse(&before);
-        m.threads.retain(|(id, ..)| *id != tid);
-        if let Some(group) = group {
-            m.threads.push((tid, start, group.to_owned()));
-        }
-        replace(&base, m.text().as_bytes())?;
-    } else if let Some(group) = group {
-        let mut child = Membership::default();
-        child.threads.push((tid, start, group.to_owned()));
-        before.push_str(&child.text());
-        replace(&base, before.as_bytes())?;
-    }
-    Ok(explicit)
+        let base = if Membership::has_thread(text, tid) {
+            let mut members = Membership::parse(text);
+            members.threads.retain(|(id, ..)| *id != tid);
+            Some(members.text())
+        } else {
+            child.is_some().then(|| text.to_owned())
+        };
+        let child = child.map_or_else(String::new, |child| child.text());
+        base.map(|base| base + &child)
+    })
 }
 
 #[cfg(test)]
@@ -143,10 +149,11 @@ mod tests {
             Self(p.join("cpu"))
         }
         fn inherit(&self, creator: i32, tid: i32) {
-            inherit(&[(None, self.0.clone())], creator, tid).unwrap();
+            let start = own_start().unwrap();
+            beside_moves(&self.0, || inherit(&self.0, creator, tid, start)).unwrap();
         }
-        fn base(&self) -> HostFile {
-            lock_file(&self.0, libc::LOCK_EX).unwrap()
+        fn replace(&self, members: &Membership) {
+            update(&self.0, |_| Some(members.text())).unwrap();
         }
     }
     impl Drop for Root {
@@ -166,67 +173,47 @@ mod tests {
     #[test]
     fn lookup_tracks_rewrites_growth_and_pid_reuse() {
         let root = Root::new("mapped");
-        let file = root.base();
         let start = own_start().unwrap();
-        for group in ["/a", "/a", "/b", "/longer", "/"] {
-            replace(&file, entry(10, group).text().as_bytes()).unwrap();
-            assert_eq!(
-                Membership::thread_group(&cgroup_v1::membership_at(&root.0).unwrap(), 10, start),
-                Some(group)
-            );
-            assert_eq!(
-                Membership::thread_group(&text(&file).unwrap(), 10, start),
-                Some(group)
-            );
+        let group = |start| {
+            let text = text(&root.0).unwrap();
+            Membership::thread_group(&text, 10, start).map(str::to_owned)
+        };
+        for name in ["/a", "/a", "/b", "/longer", "/"] {
+            root.replace(&entry(10, name));
+            assert_eq!(group(start).as_deref(), Some(name));
         }
-        assert_eq!(
-            Membership::thread_group(&text(&file).unwrap(), 10, (start.0 + 1, start.1)),
-            None
-        );
-        replace(&file, b"").unwrap();
-        assert_eq!(
-            Membership::thread_group(&text(&file).unwrap(), 10, start),
-            None
-        );
+        assert_eq!(group((start.0 + 1, start.1)), None);
+        root.replace(&Membership::default());
+        assert_eq!(group(start), None);
     }
     #[test]
     fn birth_inherits_distinct_groups_across_hierarchies() {
         let a = Root::new("first");
         let b = Root::new("second");
-        replace(&a.base(), entry(10, "/a").text().as_bytes()).unwrap();
-        replace(&b.base(), entry(10, "/b").text().as_bytes()).unwrap();
-        inherit(
-            &[(Some(Controller::Cpu), a.0.clone()), (None, b.0.clone())],
-            10,
-            20,
-        )
-        .unwrap();
+        a.replace(&entry(10, "/a"));
+        b.replace(&entry(10, "/b"));
+        a.inherit(10, 20);
+        b.inherit(10, 20);
         assert_eq!(group(&read(&a.0).unwrap(), 20), "/a");
         assert_eq!(group(&read(&b.0).unwrap(), 20), "/b");
-        assert!(!a.0.with_extension("policy-lock").exists());
-        assert!(!b.0.with_extension("policy-lock").exists());
     }
     #[test]
     fn inherited_membership_is_independent_across_migrations() {
         let r = Root::new("inherit");
-        replace(&r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.replace(&entry(10, "/a"));
         r.inherit(10, 20);
         r.inherit(20, 30);
         // A move sees every birth. Moving only the creator leaves its children.
-        let base = r.base();
-        let before = text(&base).unwrap();
-        let mut m = Membership::parse(&before);
-
+        let mut m = read(&r.0).unwrap();
         m.threads.iter_mut().find(|(t, ..)| *t == 10).unwrap().2 = "/b".into();
-        replace(&base, m.text().as_bytes()).unwrap();
-        drop(base);
+        r.replace(&m);
         r.inherit(10, 40);
         let m = read(&r.0).unwrap();
         assert_eq!(group(&m, 20), "/a");
         assert_eq!(group(&m, 30), "/a");
         assert_eq!(group(&m, 40), "/b");
         // An explicit root override must survive, too.
-        replace(&r.base(), entry(10, "/").text().as_bytes()).unwrap();
+        r.replace(&entry(10, "/"));
         r.inherit(10, 50);
         assert_eq!(group(&read(&r.0).unwrap(), 50), "/");
     }
@@ -238,7 +225,7 @@ mod tests {
             .push((10, own_start().unwrap(), "/process".into()));
         m.threads.push((20, (1, 1), "/old".into()));
         m.threads.push((20, own_start().unwrap(), "/new".into()));
-        replace(&r.base(), m.text().as_bytes()).unwrap();
+        r.replace(&m);
         std::thread::scope(|scope| {
             scope.spawn(|| remove_thread(&r.0, 20).unwrap());
             scope.spawn(|| r.inherit(10, 30));
@@ -254,7 +241,7 @@ mod tests {
     #[test]
     fn concurrent_births_and_reads_do_not_lose_records() {
         let r = Root::new("parallel");
-        replace(&r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.replace(&entry(10, "/a"));
         std::thread::scope(|s| {
             for worker in 0..8 {
                 let r = &r;
@@ -272,18 +259,17 @@ mod tests {
     #[test]
     fn births_racing_migration_remain_independently_attached() {
         let r = Root::new("migrate");
-        replace(&r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.replace(&entry(10, "/a"));
         std::thread::scope(|s| {
             s.spawn(|| {
                 for i in 0..64 {
-                    let _policy = policy_lock(&r.0, libc::LOCK_EX).unwrap();
-                    let base = r.base();
-                    let before = text(&base).unwrap();
-                    let mut m = Membership::parse(&before);
-
+                    let _migration = Migration::begin(&r.0).unwrap();
+                    let mut m = read(&r.0).unwrap();
                     m.threads.iter_mut().find(|(t, ..)| *t == 10).unwrap().2 =
                         if i % 2 == 0 { "/b" } else { "/a" }.into();
-                    replace(&base, m.text().as_bytes()).unwrap();
+                    // A birth meanwhile is written over, and done again.
+                    std::thread::yield_now();
+                    r.replace(&m);
                 }
             });
             for worker in 0..8 {
@@ -304,11 +290,32 @@ mod tests {
     }
 
     #[test]
+    fn a_birth_waits_for_a_move_and_ignores_a_dead_ones_count() {
+        let r = Root::new("odd");
+        r.replace(&entry(10, "/a"));
+        let migration = Migration::begin(&r.0).unwrap();
+        std::thread::scope(|s| {
+            let birth = s.spawn(|| r.inherit(10, 20));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!birth.is_finished());
+            r.replace(&entry(10, "/b"));
+            drop(migration);
+        });
+        assert_eq!(group(&read(&r.0).unwrap(), 20), "/b");
+        let count = hierarchy(&r.0).unwrap();
+        count.migrations().fetch_or(1, SeqCst);
+        r.inherit(10, 30);
+        assert_eq!(group(&read(&r.0).unwrap(), 30), "/b");
+        drop(Migration::begin(&r.0).unwrap());
+        assert!(count.migrations().load(SeqCst).is_multiple_of(2));
+    }
+
+    #[test]
     fn reused_tid_replaces_the_old_incarnation() {
         let r = Root::new("reuse");
         let mut m = entry(10, "/a");
         m.threads.push((20, (1, 1), "/old".into()));
-        replace(&r.base(), m.text().as_bytes()).unwrap();
+        r.replace(&m);
         r.inherit(10, 20);
         let m = read(&r.0).unwrap();
         assert_eq!(m.threads.len(), 2);
@@ -323,7 +330,7 @@ mod tests {
         m.processes.push((me(), own_start().unwrap(), "/a".into()));
         let mut stale = m.clone();
         stale.threads.push((20, (1, 1), "/old".into()));
-        replace(&r.base(), stale.text().as_bytes()).unwrap();
+        r.replace(&stale);
         r.inherit(me(), 20);
         assert_eq!(read(&r.0).unwrap(), m);
     }
@@ -331,12 +338,12 @@ mod tests {
     #[test]
     fn repeated_births_follow_the_current_override() {
         let r = Root::new("override-change");
-        replace(&r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.replace(&entry(10, "/a"));
         r.inherit(10, 20);
-        replace(&r.base(), entry(10, "/b").text().as_bytes()).unwrap();
+        r.replace(&entry(10, "/b"));
         r.inherit(10, 21);
         assert_eq!(group(&read(&r.0).unwrap(), 21), "/b");
-        replace(&r.base(), entry(22, "/old").text().as_bytes()).unwrap();
+        r.replace(&entry(22, "/old"));
         r.inherit(10, 22);
         assert_eq!(read(&r.0).unwrap(), Membership::default());
     }
@@ -346,18 +353,18 @@ mod tests {
         let r = Root::new("implicit");
         let mut m = Membership::default();
         m.processes.push((me(), own_start().unwrap(), "/a".into()));
-        replace(&r.base(), m.text().as_bytes()).unwrap();
+        r.replace(&m);
         r.inherit(me(), 20);
-        assert_eq!(text(&r.base()).unwrap(), m.text());
+        assert_eq!(text(&r.0).unwrap(), m.text());
         assert_eq!(read(&r.0).unwrap(), m);
     }
 
     #[test]
     fn inherited_records_are_visible_to_native_init_without_consolidation() {
         let r = Root::new("native");
-        replace(&r.base(), entry(10, "/a").text().as_bytes()).unwrap();
+        r.replace(&entry(10, "/a"));
         r.inherit(10, 20);
-        let raw = text(&r.base()).unwrap();
+        let raw = text(&r.0).unwrap();
         assert_eq!(group(&Membership::parse(&raw), 20), "/a");
         assert!(!r.0.with_extension("tasks.d").exists());
     }

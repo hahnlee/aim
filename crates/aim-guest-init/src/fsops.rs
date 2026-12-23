@@ -408,8 +408,8 @@ impl FsOps {
         let file = cgroup_v1::file(controller, dir == root, &name)
             .ok_or_else(|| failed(cgroup_v1::EACCES))?;
         if self.apply {
-            let populated = fs::File::open(root)
-                .and_then(|dir| cgroup_v1::membership(&dir))
+            let populated = cgroup_v1::Hierarchy::open(root)
+                .and_then(|hierarchy| hierarchy.membership())
                 .map(|text| {
                     cgroup_v1::Membership::parse(&text).names(&cgroup_v1::group_path(dir, root))
                 })
@@ -438,8 +438,8 @@ impl FsOps {
             }));
         }
         let group = cgroup_v1::group_path(&resolved.host, root);
-        let tasks = fs::File::open(root)
-            .and_then(|dir| cgroup_v1::membership(&dir))
+        let tasks = cgroup_v1::Hierarchy::open(root)
+            .and_then(|hierarchy| hierarchy.membership())
             .map(|text| cgroup_v1::Membership::parse(&text).names(&group))
             .unwrap_or(false);
         if resolved.host == root || tasks || !cgroup_v1::children(&resolved.host).is_empty() {

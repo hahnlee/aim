@@ -173,19 +173,10 @@ pub(crate) fn group_in(root: &Path, tid: i32) -> String {
     group_of(&snapshot(root), tid)
 }
 
-/// The membership of the hierarchy at `root`, read under a shared lock.
+/// The membership of the hierarchy at `root`.
 fn snapshot(root: &Path) -> Membership {
     let _own = super::fork::spawn::own_fds();
-    read_state(root)
-}
-
-/// [`snapshot`] by a caller that keeps forks out already.
-fn read_state(root: &Path) -> Membership {
-    checked_state(root).unwrap_or_default()
-}
-
-fn checked_state(root: &Path) -> Result<Membership, Errno> {
-    state::read(root)
+    state::read(root).unwrap_or_default()
 }
 
 /// Runs `f` on the membership of the hierarchy at `root` under its lock,
@@ -196,9 +187,8 @@ fn transact<R>(
     f: impl FnOnce(&mut Membership) -> Result<R, Errno>,
 ) -> Result<R, Errno> {
     let _own = super::fork::spawn::own_fds();
-    let _policy = state::policy_lock(root, libc::LOCK_EX)?;
-    let file = state::lock_file(root, libc::LOCK_EX)?;
-    let text = state::text(&file)?;
+    let _migration = state::Migration::begin(root)?;
+    let text = state::text(root)?;
     let mut m = Membership::parse(&text);
     prune(&mut m);
     let old = m.clone();
@@ -212,7 +202,7 @@ fn transact<R>(
             Ok::<_, Errno>(())
         };
         apply(&old, &m)?;
-        if let Err(error) = state::replace(&file, new.as_bytes()) {
+        if let Err(error) = state::update(root, |_| Some(new)) {
             apply(&m, &old)?;
             return Err(error);
         }
@@ -691,14 +681,22 @@ pub fn proc_cgroup(_pid: i32, tid: i32) -> String {
 pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
     let _own = super::fork::spawn::own_fds();
     let roots = hierarchies();
-    let _policy = state::inherit(&roots, creator, tid)?;
-    if roots.iter().any(|(controller, _)| controller.is_some()) {
-        // Writers publish the creator's constraints under the exclusive
-        // policy lock. The child belongs to exactly the same groups.
-        let parent = super::thread::find(creator).ok_or(ESRCH)?;
-        host::refresh(&[(tid, host::Policy::of(&parent))])?;
-    }
-    Ok(())
+    let Some((_, first)) = roots.first() else {
+        return Ok(());
+    };
+    let start = own_start().ok_or(ESRCH)?;
+    state::beside_moves(first, || {
+        for (_, root) in &roots {
+            state::inherit(root, creator, tid, start)?;
+        }
+        if roots.iter().any(|(controller, _)| controller.is_some()) {
+            // Writers publish the creator's constraints during a move. The
+            // child belongs to exactly the same groups.
+            let parent = super::thread::find(creator).ok_or(ESRCH)?;
+            host::refresh(&[(tid, host::Policy::of(&parent))])?;
+        }
+        Ok(())
+    })
 }
 
 /// Thread `tid` exited: its tid may be given to a new thread of this
@@ -732,7 +730,7 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
     let tid = super::thread::gettid() as i32;
     let groups: Vec<(Option<Controller>, String)> = hierarchies()
         .into_iter()
-        .map(|(c, root)| (c, group_of(&read_state(&root), tid)))
+        .map(|(c, root)| (c, group_of(&state::read(&root).unwrap_or_default(), tid)))
         .filter(|(_, g)| g != "/")
         .collect();
     w.seq(groups.into_iter(), |w, (c, g)| {
@@ -775,8 +773,8 @@ pub fn refresh_own() -> Result<(), Errno> {
     let _own = super::fork::spawn::own_fds();
     // A full refresh must not publish a snapshot taken partway through
     // another thread's inheritance across hierarchies.
-    let _policy = state::policy_lock(&root, libc::LOCK_EX)?;
-    let state = checked_state(&root)?;
+    let _migration = state::Migration::begin(&root)?;
+    let state = state::read(&root)?;
     host::refresh(&host::policies(&root, &state, me())?)
 }
 
