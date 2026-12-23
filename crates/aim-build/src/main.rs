@@ -13,6 +13,7 @@ mod fetch;
 mod fmt;
 mod graph;
 mod hash;
+mod lint;
 mod lockfile;
 mod log;
 mod n2db;
@@ -61,6 +62,8 @@ commands:
                          no image or dependency build
   fmt [--check]          rustfmt over the repository's own crates (not the
                          fetched or generated ones)
+  lint                   the source checks: no file over 1,000 lines (build,
+                         test, boot and bench refuse one too), and fmt --check
   status [NODE...]       which nodes are stale, and why
   storage [DATA...]      what the system, derived and data images occupy on the
                          host, and what a data image could give back (docs/storage.md)
@@ -351,6 +354,9 @@ mod hold_tests {
 fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let args = parse(args)?;
     let options = Options { jobs: args.jobs };
+    if matches!(args.command.as_str(), "build" | "test" | "boot" | "bench") {
+        lint::lengths(&aim_paths::root())?;
+    }
     match args.command.as_str() {
         "check-service-java" => {
             if args.names.len() != 2 {
@@ -510,6 +516,10 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
             bench::run(&ctx, &options)
         }
         "fmt" => fmt::run(args.check),
+        "lint" => {
+            lint::lengths(&aim_paths::root())?;
+            fmt::run(true)
+        }
         "storage" => {
             storage::run(&args.names)?;
             Ok(ExitCode::SUCCESS)
