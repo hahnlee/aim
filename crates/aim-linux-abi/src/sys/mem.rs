@@ -550,6 +550,10 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
         }
         return r;
     }
+    let ashmem = match super::fdtab::get(fd) {
+        Some(super::fdtab::Kind::Ashmem(open)) if flags & MAP_ANONYMOUS == 0 => Some(open),
+        _ => None,
+    };
     // The pinned backing file is the same for both device checks and
     // the private mapping decision. Query it once per mmap.
     let file = if flags & MAP_ANONYMOUS == 0 && fd >= 0 {
@@ -557,14 +561,15 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
             Ok(st) => st,
             Err(error) => return -(error as i64),
         };
-        if let Err(e) = super::ashmem::describe(fd, &mut st) {
-            return e;
-        }
-        super::dma_heap::describe(fd, &mut st);
-        if let Some(e) = super::ashmem::before_mmap(fd, &st, len, prot, off)
-            .or_else(|| super::dma_heap::before_mmap(&st, len, off))
-        {
-            return e;
+        if let Some(open) = &ashmem {
+            if let Err(e) = super::ashmem::before_mmap(open, fd, &mut st, len, prot, off) {
+                return e;
+            }
+        } else {
+            super::dma_heap::describe(fd, &mut st);
+            if let Some(e) = super::dma_heap::before_mmap(&st, len, off) {
+                return e;
+            }
         }
         Some(st)
     } else {
@@ -775,8 +780,10 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
     }
     super::fuse_cache::forget(base, len);
     if let Some(st) = &file
-        && let Some(name) =
-            super::ashmem::mapping_name(fd, st).or_else(|| super::dma_heap::link_name(fd, st))
+        && let Some(name) = match &ashmem {
+            Some(open) => open.region(fd).ok().and_then(super::ashmem::mapping_name),
+            None => super::dma_heap::link_name(fd, st),
+        }
     {
         copies::note_file(
             base,

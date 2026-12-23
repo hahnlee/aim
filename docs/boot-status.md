@@ -35,8 +35,8 @@ directly from the mapped index or link target.
 [Executable module diagnostics](boot-status/performance.md#executable-module-lifetimes)
 retain live address ranges across unmap, replacement, remap and fork.
 
-[Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) reuse
-a control mapping per request. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
+[Ashmem ioctls](boot-status/performance.md#ashmem-control-mapping) use
+the control mapping of the open description. Private expedited [memory barriers](boot-status/performance.md#private-memory-barriers)
 can synchronize with peers waiting in kevent on host-only buffers.
 Proc maps and smaps write headers into the [report buffer](boot-status/performance.md#mapping-reports).
 The VM walk [steps over kernel tables](boot-status/files.md#kernel-tables-in-the-vm-walk).

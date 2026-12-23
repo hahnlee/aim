@@ -170,17 +170,16 @@ pub(super) fn fd_link(fd: i32) -> Option<String> {
     if let Some(n) = fdtab::anon_name(fd) {
         return Some(n);
     }
+    if let Some(fdtab::Kind::Ashmem(_)) = fdtab::get(fd) {
+        return Some("/dev/ashmem".into());
+    }
     // A synthesized /proc or /sys directory: its host fd is the root.
     if let Some(p) = super::dir::synthesized_path(fd) {
         return Some(p);
     }
     // The translation lookup and the special inode checks share one fstat.
     let (key, mut st) = crate::cache::FileStat::of_fd(fd).ok()?;
-    super::ashmem::describe(fd, &mut st).ok()?;
     super::dma_heap::describe(fd, &mut st);
-    if let Some(n) = super::ashmem::link_name(&st) {
-        return Some(n);
-    }
     if let Some(n) = super::dma_heap::link_name(fd, &st) {
         return Some(n);
     }
