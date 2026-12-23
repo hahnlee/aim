@@ -1576,6 +1576,11 @@ fn advise_file(host: &CStr, offset: u64, len: u64) -> std::io::Result<()> {
         // SAFETY: just opened.
         Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
     })?;
+    advise(file.as_raw_fd(), offset, len)
+}
+
+/// Start reading `len` bytes of the regular file `fd`.
+pub(super) fn advise(fd: i32, offset: u64, len: u64) -> std::io::Result<()> {
     let mut done = 0;
     while done < len {
         let count = (len - done).min(1 << 30);
@@ -1584,7 +1589,7 @@ fn advise_file(host: &CStr, offset: u64, len: u64) -> std::io::Result<()> {
             ra_count: count as i32,
         };
         // SAFETY: fd is live and Darwin copies the range during fcntl.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice) } < 0 {
+        if unsafe { libc::fcntl(fd, libc::F_RDADVISE, &advice) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
         done += count;
@@ -2717,6 +2722,53 @@ mod tests {
             libc::munmap(ptr, PAGE as usize);
         }
         assert_eq!(madvise([0, PAGE, MADV_WILLNEED, 0, 0, 0]), -(ENOMEM as i64));
+    }
+
+    #[test]
+    fn readahead_and_fadvise_read_the_file() {
+        use super::super::{fdtab, fs, fsops};
+        let (_guard, root) = crate::vfs::test_view();
+        let path = root.join("readahead");
+        std::fs::write(&path, vec![7u8; 2 * PAGE as usize]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let len = 2 * PAGE;
+        // SAFETY: a mapping of the file.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len as usize,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let at = ptr as u64;
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+        fdtab::publish_guest(fd).unwrap();
+        let advise: [&dyn Fn() -> i64; 2] = [
+            &|| fsops::readahead([fd as u64, 0, len, 0, 0, 0]),
+            // A length of 0 is up to the end of the file.
+            &|| fsops::fadvise64([fd as u64, 0, 0, 3, 0, 0]),
+        ];
+        for advise in advise {
+            // SAFETY: drops the host's cached pages.
+            assert_eq!(
+                unsafe { libc::msync(ptr, len as usize, libc::MS_INVALIDATE) },
+                0
+            );
+            assert!(!resident(at, at + len));
+            assert_eq!(advise(), 0);
+            let start = std::time::Instant::now();
+            while !resident(at, at + len) {
+                assert!(start.elapsed().as_secs() < 5, "the file was not read");
+                std::thread::yield_now();
+            }
+        }
+        // SAFETY: the mapping above.
+        unsafe { libc::munmap(ptr, len as usize) };
+        assert_eq!(fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
     }
 
     #[test]
