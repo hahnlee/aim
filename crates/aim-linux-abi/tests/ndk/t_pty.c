@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
@@ -292,6 +293,46 @@ static void raw_read_timer(void) {
   memset(&timer, 0, sizeof(timer));
   CHECK(setitimer(ITIMER_REAL, &timer, NULL) == 0);
   CHECK(close(slave) == 0 && close(master) == 0);
+}
+
+static void* drain_master(void* arg) {
+  static char seen[20000];
+  int master = *(int*)arg;
+  size_t at = 0;
+  while (at < sizeof(seen)) {
+    ssize_t n = read(master, seen + at, sizeof(seen) - at);
+    if (n <= 0) break;
+    at += (size_t)n;
+  }
+  for (size_t i = 0; i < at; i++)
+    if (seen[i] != (char)(i % 251)) return NULL;
+  return (void*)at;
+}
+
+// tty_io.c, iterate_tty_write: a blocking write returns once all of it is
+// written; a non-blocking one with what there was room for.
+static void whole_write(void) {
+  char name[64];
+  int master = open_master(name, sizeof(name));
+  int slave = open(name, O_RDWR | O_NOCTTY);
+  CHECK(master >= 0 && slave >= 0);
+  struct termios mode;
+  CHECK(tcgetattr(slave, &mode) == 0);
+  cfmakeraw(&mode);
+  CHECK(tcsetattr(slave, TCSANOW, &mode) == 0);
+  static char bytes[20000];
+  for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (char)(i % 251);
+  pthread_t reader;
+  CHECK(pthread_create(&reader, NULL, drain_master, &master) == 0);
+  CHECK(write(slave, bytes, sizeof(bytes)) == sizeof(bytes));
+  void* seen = NULL;
+  CHECK(pthread_join(reader, &seen) == 0 && (size_t)seen == sizeof(bytes));
+  CHECK(fcntl(slave, F_SETFL, O_NONBLOCK) == 0);
+  ssize_t n = write(slave, bytes, sizeof(bytes));
+  CHECK(n > 0 && n < (ssize_t)sizeof(bytes));
+  CHECK(write(slave, bytes, sizeof(bytes)) == -1 && errno == EAGAIN);
+  close(slave);
+  close(master);
 }
 
 static const char* executable;
@@ -703,6 +744,7 @@ int main(int argc, char** argv) {
   RUN(unread_output_exit);
   RUN(opaque_exec_description);
   RUN(raw_read_timer);
+  RUN(whole_write);
   RUN(background_job_control);
   DONE();
 }
