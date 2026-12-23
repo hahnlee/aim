@@ -917,6 +917,13 @@ lock controller's identity checked once instead of at each reply, lowered the
 kernel's share from 39.4 to 38.1 % (medians of three alternating boots each,
 12 s after boot completion).
 
+These shares leave out the native processes. With guest-init and the holders
+counted, the kernel's was 41.3 %. A process's own record locks are now in
+the shared inode table, where they were with a holder process for each
+locking process, asked through guest-init. That took 1.9 s off the 19.2 s of
+kernel time, 32 of 156 processes, and the share to 39.6 % (medians of four
+alternating boots each).
+
 No single owner is left. One uncontended thread creates and closes an
 empty file on APFS in 45 µs and records an attribute in about 15 µs more,
 and `setpriority` (7.5 µs, 0.5 s) is XNU's own scheduling calls. Under

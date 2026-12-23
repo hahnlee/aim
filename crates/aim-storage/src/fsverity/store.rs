@@ -544,10 +544,13 @@ impl EnableGuard {
         if tree::stat(&source)?.st_size as u64 != prepared.descriptor.data_size() {
             return Err(Error::Linux(EIO));
         }
-        self.store
+        let metadata = self
+            .store
             .publish_with_sync(self.identity(), &prepared, |directory| {
                 PrivateFile::allocate(|| File::open(directory))?.sync_all()
-            })
+            })?;
+        self.inode.changed()?;
+        Ok(metadata)
     }
 }
 

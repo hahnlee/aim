@@ -152,7 +152,7 @@ def save(path, value):
     temp.replace(path)
 
 
-RUNTIME_FILES = ('linux-run', 'guest-init', 'aim-display', 'aim-binderd', 'aim-lock-holder', 'aim-pty-holder')
+RUNTIME_FILES = ('linux-run', 'guest-init', 'aim-display', 'aim-binderd', 'aim-pty-holder')
 
 
 def runtime_pins(executable):

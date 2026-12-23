@@ -4,7 +4,7 @@ use crate::{
     vfs,
 };
 use aim_storage::{
-    fsverity::{Error, InspectedFile, Store},
+    fsverity::{Error, InspectedFile, Metadata, Store},
     inode_lease::{Identity, Inode, WriterLease},
     private_fd::{PrivateFd, PrivateFile},
 };
@@ -16,7 +16,10 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 fn io(error: std::io::Error) -> Errno {
     errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
@@ -107,6 +110,8 @@ pub struct Description {
     pub writer: Option<WriterLease>,
     pub store: Arc<Store>,
     inode: Inode,
+    /// The file's generation, plus one, at which it had no verity.
+    plain: AtomicU64,
 }
 impl Description {
     #[cfg(test)]
@@ -135,6 +140,7 @@ impl Description {
             writer,
             store,
             inode,
+            plain: AtomicU64::new(0),
         }))
     }
     /// Writable opens already hold a writer lease until final close. A
@@ -353,6 +359,7 @@ pub fn restore(fd: i32, flags: u64, writer_fd: Option<i32>) -> Result<Arc<Descri
         writer,
         store: configuration.store.clone(),
         inode,
+        plain: AtomicU64::new(0),
     }))
 }
 pub fn import(
@@ -412,6 +419,7 @@ pub fn import(
         writer,
         store: configuration.store.clone(),
         inode,
+        plain: AtomicU64::new(0),
     }))
 }
 
@@ -469,6 +477,19 @@ impl Description {
             Err(error) => -(error as i64),
         }
     }
+    /// The file's verity. An enable moves its generation before the caller
+    /// learns of it, so that a file without is looked up once for each.
+    fn verity(&self) -> Result<Option<Metadata>, Errno> {
+        let generation = u64::from(self.inode.generation().map_err(io)?) + 1;
+        if self.plain.load(Relaxed) == generation {
+            return Ok(None);
+        }
+        let metadata = self.store.lookup(self.identity).map_err(core)?;
+        if metadata.is_none() {
+            self.plain.store(generation, Relaxed);
+        }
+        Ok(metadata)
+    }
     /// The transfer, with the offset lock held for a current-position one.
     fn transfer(
         &self,
@@ -493,7 +514,7 @@ impl Description {
         // is only granted without verity, there is none to look up.
         let enabled = match self.writer {
             Some(_) => None,
-            None => self.store.lookup(self.identity).map_err(core)?,
+            None => self.verity()?,
         };
         if write && enabled.is_some() {
             return Err(errno::EPERM);

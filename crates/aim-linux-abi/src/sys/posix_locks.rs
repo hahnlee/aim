@@ -1,22 +1,25 @@
-//! Guest process POSIX locks live in a native holder, never on private pins.
+//! Record locks (`fcntl`): a process's own are in the table its runtime's
+//! processes share, an open file description's with the host.
 use crate::errno::{self, Errno};
 use aim_storage::{
     inode_lease::Identity,
+    kernfs::record_lock::{self, InodeLocks, Range},
     posix_control::{self, Frame, Operation, Owner},
     process_namespace::ProcessIdentity,
 };
 use std::{
-    collections::HashMap,
-    os::fd::{AsRawFd, BorrowedFd},
+    io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 fn io(error: std::io::Error) -> Errno {
     errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
 }
+/// Linux arm64 `struct flock`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LinuxFlock {
@@ -28,217 +31,223 @@ pub struct LinuxFlock {
     pub pid: i32,
     pub pad2: i32,
 }
-pub struct Client {
-    control: posix_control::Client,
-    pub owner: Owner,
-    controller: posix_control::Peer,
-    tickets: Mutex<HashMap<([u8; 36], i32), u64>>,
-    next: AtomicU64,
-    /// The holder has files this client never registered (registered before
-    /// an exec), which may hold locks: every close must ask it.
-    inherited: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Get,
+    Set,
+    Wait,
 }
-impl Client {
-    pub fn new(
-        control: posix_control::Client,
-        owner: Owner,
-        controller: ProcessIdentity,
-    ) -> Result<Arc<Self>, Errno> {
-        if !owner.process.is_live() || owner.guest_pid <= 0 || !controller.is_live() {
-            return Err(errno::ESRCH);
+
+// Darwin's open-file-description locks (sys/fcntl.h, private).
+const DARWIN_F_OFD_SETLK: i32 = 90;
+const DARWIN_F_OFD_GETLK: i32 = 92;
+
+/// The host's lock call of `range` on `fd`'s description: the lock found.
+fn host_lock(fd: BorrowedFd<'_>, command: i32, range: Range) -> io::Result<Range> {
+    let mut lock = libc::flock {
+        l_start: range.start,
+        l_len: range.len,
+        l_pid: 0,
+        l_type: match range.kind {
+            record_lock::READ => libc::F_RDLCK,
+            record_lock::WRITE => libc::F_WRLCK,
+            _ => libc::F_UNLCK,
+        },
+        l_whence: libc::SEEK_SET as i16,
+    };
+    // SAFETY: fcntl with a local struct flock.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), command, &mut lock) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Range {
+        kind: match lock.l_type {
+            libc::F_RDLCK => record_lock::READ,
+            libc::F_WRLCK => record_lock::WRITE,
+            _ => record_lock::UNLOCK,
+        },
+        start: lock.l_start,
+        len: lock.l_len,
+    })
+}
+/// The lock in the way of `range` that a description other than `fd`'s has.
+fn held_by_another(fd: BorrowedFd<'_>, range: Range) -> io::Result<Option<Range>> {
+    let found = host_lock(fd, DARWIN_F_OFD_GETLK, range)?;
+    Ok((found.kind != record_lock::UNLOCK).then_some(found))
+}
+/// The lock in the way of `range` that any description of `fd`'s inode has,
+/// `fd`'s own too, which a new description finds.
+fn held_by_any(fd: BorrowedFd<'_>, inode: Identity, range: Range) -> io::Result<Option<Range>> {
+    if let Some(found) = held_by_another(fd, range)? {
+        return Ok(Some(found));
+    }
+    let path = std::ffi::CString::new(format!("/.vol/{}/{}", inode.dev, inode.ino)).unwrap();
+    let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let new = aim_storage::private_fd::PrivateFd::allocate(|| {
+        // SAFETY: a host path; the descriptor is new.
+        match unsafe { libc::open(path.as_ptr(), flags) } {
+            fd if fd < 0 => Err(io::Error::last_os_error()),
+            fd => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
         }
-        Ok(Arc::new(Self {
-            control,
-            owner,
-            controller: controller.into(),
-            tickets: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(1),
-            inherited: false,
-        }))
+    });
+    match new {
+        Ok(new) => held_by_another(new.as_fd(), range),
+        // An inode without a name left.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    fn call(&self, frame: Frame, proof: Option<BorrowedFd<'_>>) -> Result<Frame, Errno> {
-        let pending = self.control.begin(frame, proof).map_err(io)?;
-        loop {
-            match pending.wait_authenticated(Duration::from_millis(25), &self.controller) {
-                Ok(reply) => return Self::reply(reply),
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::ETIMEDOUT) | Some(libc::EINTR)
-                    ) =>
-                {
-                    #[cfg(test)]
-                    if frame.operation == Operation::Close
-                        && error.raw_os_error() == Some(libc::EINTR)
-                    {
-                        CLOSE_INTERRUPTED.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if !self.controller.process().is_live() {
-                        return Err(errno::ESRCH);
-                    }
-                }
-                Err(error) => return Err(io(error)),
-            }
-        }
+}
+
+/// What `input` asks of `fd`: the range, and the inode it is in.
+fn request(
+    fd: BorrowedFd<'_>,
+    command: Command,
+    input: &LinuxFlock,
+) -> Result<(Identity, Range), Errno> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } < 0 {
+        return Err(errno::last());
     }
-    fn request(&self) -> Result<u64, Errno> {
-        self.next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| 75)
-    }
-    fn reply(reply: Frame) -> Result<Frame, Errno> {
-        if reply.errno != 0 {
-            return Err(errno::from_darwin(reply.errno));
-        }
-        Ok(reply)
-    }
-    fn ticket(
-        &self,
-        tickets: &mut HashMap<([u8; 36], i32), u64>,
-        fd: BorrowedFd<'_>,
-        key: Identity,
-        access: i32,
-    ) -> Result<u64, Errno> {
-        if let Some(ticket) = tickets.get(&(key.to_bytes(), access)) {
-            return Ok(*ticket);
-        }
-        let mut frame = Frame::new(Operation::Register, self.request()?);
-        frame.key = key.to_bytes();
-        frame.access = access;
-        let reply = self.call(frame, Some(fd))?;
-        tickets.insert((frame.key, access), reply.ticket);
-        Ok(reply.ticket)
-    }
-    pub fn close_inode(&self, key: Identity) -> Result<(), Errno> {
-        let mut tickets = self.tickets.lock().unwrap();
-        // As Linux's locks_remove_posix: a process that never locked the
-        // inode holds nothing to release.
-        let key_bytes = key.to_bytes();
-        if !self.inherited && !tickets.keys().any(|(identity, _)| *identity == key_bytes) {
-            return Ok(());
-        }
-        let mut frame = Frame::new(Operation::Close, self.request()?);
-        frame.key = key.to_bytes();
-        self.call(frame, None)?;
-        tickets.retain(|(identity, _), _| *identity != frame.key);
-        Ok(())
-    }
-    #[cfg(test)]
-    fn inheriting(mut self: Arc<Self>) -> Arc<Self> {
-        Arc::get_mut(&mut self).unwrap().inherited = true;
-        self
-    }
-    pub fn capability(&self) -> Result<posix_control::SendRight, Errno> {
-        self.control.capability().map_err(io)
-    }
-    pub fn lock(
-        &self,
-        fd: BorrowedFd<'_>,
-        cmd: u64,
-        input: LinuxFlock,
-        interrupted: impl Fn() -> bool,
-    ) -> Result<LinuxFlock, Errno> {
-        if !matches!(cmd, 5 | 6 | 7) {
-            return Err(errno::EINVAL);
-        }
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd.as_raw_fd(), &mut stat) } < 0 {
+    let position = if input.whence == 1 {
+        let position = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_CUR) };
+        if position < 0 {
             return Err(errno::last());
         }
-        let position = if input.whence == 1 {
-            let position = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_CUR) };
-            if position < 0 {
-                return Err(errno::last());
-            }
-            position
-        } else {
-            0
-        };
-        let range = posix_control::normalize(
-            input.kind,
-            input.whence,
-            input.start,
-            input.len,
-            position,
-            stat.st_size,
-        )
-        .map_err(io)?;
+        position
+    } else {
+        0
+    };
+    let range = record_lock::normalize(
+        input.kind,
+        input.whence,
+        input.start,
+        input.len,
+        position,
+        stat.st_size,
+    )
+    .map_err(io)?;
+    if command != Command::Get && range.kind != record_lock::UNLOCK {
         let access = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
         if access < 0 {
             return Err(errno::last());
         }
         let access = access & libc::O_ACCMODE;
-        if cmd != 5
-            && (range.kind == 0 && access == libc::O_WRONLY
-                || range.kind == 1 && access == libc::O_RDONLY)
+        if range.kind == record_lock::READ && access == libc::O_WRONLY
+            || range.kind == record_lock::WRITE && access == libc::O_RDONLY
         {
             return Err(errno::EBADF);
         }
-        let key = Identity::from_stat(&stat);
-        // A close must not retire this ticket between lookup and dispatch. Do
-        // not hold admission while waiting: another thread may unlock or close.
-        let mut tickets = self.tickets.lock().unwrap();
-        let ticket = self.ticket(&mut tickets, fd, key, access)?;
-        let mut frame = Frame::new(
-            match cmd {
-                5 => Operation::Get,
-                7 if range.kind != 2 => Operation::Wait,
-                _ => Operation::Set,
-            },
-            self.request()?,
-        );
-        frame.ticket = ticket;
-        frame.range = range;
-        let pending = self.control.begin(frame, None).map_err(io)?;
-        drop(tickets);
-        let mut cancelled = false;
-        let reply = loop {
-            match pending.wait_authenticated(Duration::from_millis(25), &self.controller) {
-                Ok(reply) => break Self::reply(reply)?,
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::ETIMEDOUT) | Some(libc::EINTR)
-                    ) =>
-                {
-                    if !self.controller.process().is_live() {
-                        return Err(errno::ESRCH);
-                    }
-                    if cmd == 7 && range.kind != 2 && interrupted() && !cancelled {
-                        let mut cancel = Frame::new(Operation::Cancel, self.request()?);
-                        cancel.ticket = frame.request;
-                        // Completion can win the race with cancellation. Its
-                        // original reply remains authoritative in that case.
-                        match self.call(cancel, None) {
-                            Ok(_) | Err(errno::ENOENT) => {}
-                            Err(error) => return Err(error),
-                        }
-                        cancelled = true;
-                    }
-                }
-                Err(error) => return Err(io(error)),
-            }
+    }
+    Ok((Identity::from_stat(&stat), range))
+}
+fn locks(inode: Identity) -> Result<InodeLocks<'static>, Errno> {
+    Ok(super::attrs::inode_state()?.record_locks_of(inode.dev as i32, inode.ino))
+}
+/// `input` with the lock found in its way, as F_GETLK answers.
+fn found(input: LinuxFlock, held: Option<record_lock::Held>) -> LinuxFlock {
+    let Some(held) = held else {
+        return LinuxFlock {
+            kind: record_lock::UNLOCK,
+            ..input
         };
-        let mut output = input;
-        if cmd == 5 {
-            output.kind = reply.range.kind;
-            if output.kind != 2 {
-                output.whence = 0;
-                output.start = reply.range.start;
-                output.len = reply.range.len;
-                if reply.guest_pid < 0 {
-                    return Err(71);
-                }
-                output.pid = reply.guest_pid;
-            }
-        }
-        Ok(output)
+    };
+    LinuxFlock {
+        kind: held.range.kind,
+        whence: 0,
+        start: held.range.start,
+        len: held.range.len,
+        pid: held.guest_pid.unwrap_or(-1),
+        ..input
     }
 }
-#[cfg(test)]
-static CLOSE_INTERRUPTED: AtomicU64 = AtomicU64::new(0);
+
+pub struct Client {
+    pub owner: Owner,
+    controller: ProcessIdentity,
+    /// Whether the process may hold locks, for a close to look.
+    locked: AtomicBool,
+}
+impl Client {
+    pub fn new(owner: Owner, controller: ProcessIdentity) -> Result<Arc<Self>, Errno> {
+        if !owner.process.is_live() || owner.guest_pid <= 0 || !controller.is_live() {
+            return Err(errno::ESRCH);
+        }
+        Ok(Arc::new(Self {
+            owner,
+            controller,
+            // Locks survive an exec.
+            locked: AtomicBool::new(super::attrs::inode_state()?.holds_record_lock(owner)),
+        }))
+    }
+    pub(super) fn holds_locks(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+    pub fn close_inode(&self, key: Identity) -> Result<(), Errno> {
+        locks(key)?.remove(self.owner).map_err(io)
+    }
+    pub fn lock(
+        &self,
+        fd: BorrowedFd<'_>,
+        command: Command,
+        input: LinuxFlock,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<LinuxFlock, Errno> {
+        let (inode, range) = request(fd, command, &input)?;
+        let locks = locks(inode)?;
+        let host = || held_by_any(fd, inode, range);
+        if command == Command::Get {
+            if range.kind == record_lock::UNLOCK {
+                return Err(errno::EINVAL);
+            }
+            let held = locks.test(Some(self.owner), range, host).map_err(io)?;
+            return Ok(found(input, held));
+        }
+        if range.kind != record_lock::UNLOCK {
+            self.locked.store(true, Ordering::Release);
+        }
+        let wait: Option<&dyn Fn() -> bool> = match command {
+            Command::Wait => Some(&interrupted),
+            _ => None,
+        };
+        locks.set(self.owner, range, host, wait).map_err(io)?;
+        Ok(input)
+    }
+}
+/// The F_OFD commands.
+fn lock_description(
+    fd: BorrowedFd<'_>,
+    command: Command,
+    input: LinuxFlock,
+    interrupted: impl Fn() -> bool,
+) -> Result<LinuxFlock, Errno> {
+    if input.pid != 0 {
+        return Err(errno::EINVAL);
+    }
+    let (inode, range) = request(fd, command, &input)?;
+    let locks = locks(inode)?;
+    if command == Command::Get {
+        let held = locks.test(None, range, || Ok(None)).map_err(io)?;
+        let held = match held {
+            None => held_by_another(fd, range)
+                .map_err(io)?
+                .map(record_lock::Held::by_description),
+            held => held,
+        };
+        return Ok(found(input, held));
+    }
+    let host = || match host_lock(fd, DARWIN_F_OFD_SETLK, range) {
+        Ok(_) => Ok(true),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    };
+    let wait: Option<&dyn Fn() -> bool> = match command {
+        Command::Wait => Some(&interrupted),
+        _ => None,
+    };
+    locks.set_description(range, host, wait).map_err(io)?;
+    Ok(input)
+}
 static CURRENT: Mutex<Option<Arc<Client>>> = Mutex::new(None);
 /// Root configures an authenticated controller-produced owner at process start.
 pub fn install(client: Arc<Client>) -> Result<(), Errno> {
@@ -261,23 +270,17 @@ pub fn current() -> Result<Arc<Client>, Errno> {
 pub fn reset_fork() {
     *CURRENT.lock().unwrap() = None;
 }
-pub fn dispatch(fd: BorrowedFd<'_>, cmd: u64, arg: u64) -> i64 {
-    let input = user_read!(arg, LinuxFlock);
-    let result = current().and_then(|owner| {
-        owner.lock(fd, cmd, input, || {
-            super::thread::current().is_some_and(super::signal::interrupted)
-        })
-    });
-    match result {
-        Ok(output) => {
-            if cmd == 5 {
-                {
-                    user_write!(arg, LinuxFlock, output);
-                }
-            }
-            0
-        }
-        Err(error) => -(error as i64),
+pub fn dispatch(
+    fd: BorrowedFd<'_>,
+    command: Command,
+    description: bool,
+    input: LinuxFlock,
+) -> Result<LinuxFlock, Errno> {
+    let interrupted = || super::thread::current().is_some_and(super::signal::interrupted);
+    if description {
+        lock_description(fd, command, input, interrupted)
+    } else {
+        current()?.lock(fd, command, input, interrupted)
     }
 }
 
@@ -299,7 +302,7 @@ pub(super) fn check_fork_namespace() -> Result<(), Errno> {
             errno::ENOENT | errno::ESRCH => errno::ENOMEM,
             error => error,
         })?;
-    if init.process != current()?.controller.process() {
+    if init.process != current()?.controller {
         return Err(errno::ENOMEM);
     }
     Ok(())
@@ -357,22 +360,20 @@ fn attach(
         .map_err(|error| owner_io("actor-birth", error))?;
     let control = posix_control::Client::lookup(&config.endpoint)
         .map_err(|error| owner_io("endpoint-lookup", error))?;
-    let frame = Frame::new(operation, 1);
     let pending = control
-        .begin(frame, None)
+        .begin(Frame::new(operation, 1))
         .map_err(|error| owner_io("attach-send", error))?;
     let prepared = while_pending();
-    let reply = Client::reply(
-        pending
-            .wait_authenticated(Duration::from_secs(5), &config.process.into())
-            .map_err(|error| owner_io("authenticated-reply", error))?,
-    )
-    .map_err(|error| failure("broker-reply", error))?;
+    let reply = pending
+        .wait_authenticated(Duration::from_secs(5), config.process)
+        .map_err(|error| owner_io("authenticated-reply", error))?;
+    if reply.errno != 0 {
+        return Err(failure("broker-reply", errno::from_darwin(reply.errno)));
+    }
     if reply.guest_pid <= 0 {
         return Err(failure("reply-guest-pid", errno::ESRCH));
     }
-    let mut client = Client::new(
-        control,
+    let client = Client::new(
         Owner {
             process,
             guest_pid: reply.guest_pid,
@@ -380,9 +381,6 @@ fn attach(
         config.process,
     )
     .map_err(|error| failure("client-owner-live", error))?;
-    Arc::get_mut(&mut client).unwrap().inherited = reply.ticket != 0;
-    // Attach consumed request1 in the same native owner incarnation.
-    client.next.store(2, Ordering::Relaxed);
     prepared?;
     install(client).map_err(|error| failure("install-owner", error))
 }
@@ -470,15 +468,12 @@ mod lifecycle_tests {
             let output=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","sys::posix_locks::lifecycle_tests::authenticated_bootstrap_and_fork_reset_require_actual_owner_evidence","--skip",MARKER,"--nocapture"]).output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{stderr}");
-            // A child without its inputs recorded its own skip.
-            if stderr.lines().any(|line| line.starts_with("skipped: ")) {
-                return;
-            }
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains("POSIX_BOOTSTRAP_OWNER_EXECUTED")
             );
             return;
         }
+        let (_view, _) = crate::vfs::test_view();
         let actual = ProcessIdentity::running(unsafe { libc::getpid() }).unwrap();
         // A directory an earlier run of the same pid left (one killed before
         // its guard ran) is another run's; take the next name, as #1917's
@@ -504,19 +499,11 @@ mod lifecycle_tests {
         let table = root.join("by-pid");
         std::fs::create_dir(&table).unwrap();
         super::super::cred::init(super::super::cred::Identity::default(), Some(table.clone()));
-        let Some(executable) = aim_paths::input(
-            aim_paths::host_bin("aim-lock-holder"),
-            "host/aim-lock-holder",
-        ) else {
-            return;
-        };
-        let controller =
-            aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
-                endpoint: format!("com.aim.posix-bootstrap.{}", actual.host_pid),
-                holder: executable,
-                startup_timeout: Duration::from_secs(5),
-            })
-            .unwrap();
+        let controller = aim_storage::posix_broker::Controller::start(format!(
+            "com.aim.posix-bootstrap.{}",
+            actual.host_pid
+        ))
+        .unwrap();
         let locator = root.join("posix-control-owner");
         controller.owner_config().unwrap().write(&locator).unwrap();
         let diagnostics = Diagnostics::new(&root.join("admission-diagnostics"));
@@ -612,17 +599,17 @@ mod lifecycle_tests {
         };
         current()
             .unwrap()
-            .lock(file.as_fd(), 6, lock, || false)
+            .lock(file.as_fd(), Command::Set, lock, || false)
             .unwrap();
         assert_eq!(
             current()
                 .unwrap()
-                .lock(file.as_fd(), 5, lock, || false)
+                .lock(file.as_fd(), Command::Get, lock, || false)
                 .unwrap()
                 .kind,
             2
         );
-        // The holder has a real file lock while a pipe's EOF reader closes its
+        // The process has a record lock while a pipe's EOF reader closes its
         // guest descriptor. A successful host close must not fail postclose.
         for flags in [0, 0o2000000] {
             let mut pipe = [-1i32; 2];
@@ -644,7 +631,7 @@ mod lifecycle_tests {
                         0,
                         0,
                     ]);
-                    assert!(count >= 0, "active-holder pipe read {count}");
+                    assert!(count >= 0, "lock-owner pipe read {count}");
                     if count == 0 {
                         break;
                     }
@@ -658,7 +645,7 @@ mod lifecycle_tests {
                 assert_eq!(
                     closed,
                     0,
-                    "active-holder EOF close fd={reader} before={before} after={after} visible={}",
+                    "lock-owner EOF close fd={reader} before={before} after={after} visible={}",
                     super::super::fdtab::visible(reader)
                 );
                 assert_eq!(after, -1);
@@ -680,7 +667,7 @@ mod lifecycle_tests {
             assert_eq!(
                 super::super::fs::close([pipe[1] as u64, 0, 0, 0, 0, 0]),
                 0,
-                "active-holder pipe writer close"
+                "lock-owner pipe writer close"
             );
             assert_eq!(worker.join().unwrap(), bytes);
         }
@@ -716,7 +703,6 @@ mod lifecycle_tests {
         ));
         let process = ProcessIdentity::running(other.0.as_ref().unwrap().id() as i32).unwrap();
         let wrong = Client::new(
-            posix_control::Client::lookup(&controller.owner_config().unwrap().endpoint).unwrap(),
             Owner {
                 process,
                 guest_pid: process.host_pid,
@@ -726,25 +712,6 @@ mod lifecycle_tests {
         .unwrap();
         assert_eq!(install(wrong), Err(errno::EPERM));
         assert_eq!(current().unwrap().owner.process, actual);
-        let wrong_reply = Client::new(
-            posix_control::Client::lookup(&controller.owner_config().unwrap().endpoint).unwrap(),
-            Owner {
-                process: actual,
-                guest_pid: 1,
-            },
-            process,
-        )
-        .unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&file_path)
-            .unwrap();
-        assert_eq!(
-            wrong_reply.lock(file.as_fd(), 5, lock, || false).err(),
-            Some(errno::EPERM)
-        );
-        drop(file);
         let mut child = other.0.take().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
@@ -752,15 +719,7 @@ mod lifecycle_tests {
             process,
             guest_pid: process.host_pid,
         };
-        assert!(
-            Client::new(
-                posix_control::Client::lookup(&controller.owner_config().unwrap().endpoint)
-                    .unwrap(),
-                stale,
-                actual
-            )
-            .is_err()
-        );
+        assert!(Client::new(stale, actual).is_err());
         set_fork_locator(Some(locator));
         assert_eq!(check_fork_namespace(), Ok(()));
         registration.remove(&table).unwrap();
@@ -775,201 +734,115 @@ mod lifecycle_tests {
 }
 
 #[cfg(test)]
-mod interrupted_close_tests {
+mod record_tests {
     use super::*;
-    use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
-    #[test]
-    fn close_reply_preserves_real_noninterrupted_error() {
-        if super::super::fdtab::isolated_kernel_test(
-            "sys::posix_locks::interrupted_close_tests::close_reply_preserves_real_noninterrupted_error",
-        ) {
-            return;
+    fn flock(kind: i16, start: i64, len: i64) -> LinuxFlock {
+        LinuxFlock {
+            kind,
+            whence: 0,
+            pad: 0,
+            start,
+            len,
+            pid: 0,
+            pad2: 0,
         }
-        let actual = ProcessIdentity::running(unsafe { libc::getpid() }).unwrap();
-        let name = format!("dev.aim.close-error.{}", actual.host_pid);
-        let endpoint = posix_control::Endpoint::register(&name).unwrap();
-        let client = Client::new(
-            posix_control::Client::lookup(&name).unwrap(),
-            Owner {
-                process: actual,
-                guest_pid: actual.host_pid,
-            },
-            actual,
-        )
-        .unwrap();
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let identity = Identity::from_fd(file.as_fd()).unwrap();
-        // A client that never locked the inode asks nothing at close.
-        assert_eq!(client.close_inode(identity), Ok(()));
-        assert!(
-            matches!(endpoint.receive(Duration::from_millis(25)),Err(error)if error.raw_os_error()==Some(libc::ETIMEDOUT))
-        );
-        let client = client.inheriting();
-        let server = std::thread::spawn(move || {
-            let request = endpoint.receive(Duration::from_secs(2)).unwrap();
-            assert_eq!(request.actor, actual);
-            assert_eq!(request.frame.operation, Operation::Close);
-            let mut response = request.frame;
-            response.errno = libc::EIO;
-            request.reply.send(response).unwrap();
-        });
-        let before = CLOSE_INTERRUPTED.load(Ordering::Relaxed);
-        assert_eq!(client.close_inode(identity), Err(errno::EIO));
-        server.join().unwrap();
-        assert_eq!(CLOSE_INTERRUPTED.load(Ordering::Relaxed), before);
     }
-    extern "C" fn unrelated_signal(_: i32) {}
     #[test]
-    fn interrupted_close_wait_preserves_one_request_and_reused_descriptor() {
+    fn process_and_description_locks_conflict_as_on_linux() {
         if super::super::fdtab::isolated_kernel_test(
-            "sys::posix_locks::interrupted_close_tests::interrupted_close_wait_preserves_one_request_and_reused_descriptor",
+            "sys::posix_locks::record_tests::process_and_description_locks_conflict_as_on_linux",
         ) {
             return;
         }
         let (_view, directory) = crate::vfs::test_view();
-        let actual = ProcessIdentity::running(unsafe { libc::getpid() }).unwrap();
-        let Some(holder) = aim_paths::input(
-            aim_paths::host_bin("aim-lock-holder"),
-            "host/aim-lock-holder",
-        ) else {
-            return;
+        let client = |pid: i32, guest_pid| {
+            let process = ProcessIdentity::running(pid).unwrap();
+            Client::new(Owner { process, guest_pid }, process).unwrap()
         };
-        let endpoint = format!("dev.aim.interrupted-close.{}", actual.host_pid);
-        let controller =
-            aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
-                endpoint: endpoint.clone(),
-                holder,
-                startup_timeout: Duration::from_secs(5),
-            })
-            .unwrap();
-        let owner = Owner {
-            process: actual,
-            guest_pid: actual.host_pid,
-        };
-        controller.register_guest(owner).unwrap();
-        let native = posix_control::Client::lookup(&endpoint).unwrap();
-        let locker = Client::new(native.try_clone().unwrap(), owner, actual).unwrap();
-        let path = directory.join("original-lock");
-        std::fs::write(&path, b"original").unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let lock = LinuxFlock {
-            kind: 1,
-            whence: 0,
-            pad: 0,
-            start: 0,
-            len: 1,
-            pid: 0,
-            pad2: 0,
-        };
-        locker.lock(file.as_fd(), 6, lock, || false).unwrap();
-        let mut held = libc::flock {
-            l_start: 0,
-            l_len: 1,
-            l_pid: 0,
-            l_type: libc::F_WRLCK as i16,
-            l_whence: libc::SEEK_SET as i16,
-        };
-        assert_eq!(
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut held) },
-            0
-        );
-        assert_eq!(held.l_type, libc::F_WRLCK as i16);
-        assert!(held.l_pid > 0 && held.l_pid != actual.host_pid);
-
-        let original = file.into_raw_fd();
-        super::super::fdtab::publish_guest(original).unwrap();
-        let replacement = std::fs::File::open("/dev/null").unwrap();
-        let replacement_fd = replacement.as_raw_fd();
-        let relay_name = format!("dev.aim.close-relay.{}", actual.host_pid);
-        let relay = posix_control::Endpoint::register(&relay_name).unwrap();
-        let close_client = Client::new(
-            posix_control::Client::lookup(&relay_name).unwrap(),
-            owner,
-            actual,
-        )
-        .unwrap()
-        .inheriting();
-        install(close_client).unwrap();
-        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = unrelated_signal as *const () as usize;
-        unsafe {
-            libc::sigemptyset(&mut action.sa_mask);
-            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut previous), 0);
-        }
-        struct Handler(libc::sigaction);
-        impl Drop for Handler {
-            fn drop(&mut self) {
-                unsafe {
-                    libc::sigaction(libc::SIGUSR2, &self.0, std::ptr::null_mut());
-                }
-            }
-        }
-        let _handler = Handler(previous);
-        let waiting = unsafe { libc::pthread_self() } as usize;
-        let before = CLOSE_INTERRUPTED.load(Ordering::Relaxed);
-        let relay_thread = std::thread::spawn(move || {
-            let request = relay.receive(Duration::from_secs(2)).unwrap();
-            assert_eq!(request.actor, actual);
-            assert_eq!(request.frame.operation, Operation::Close);
-            // The authentic RPC is held while a real unrelated host signal interrupts
-            // the waiting guest syscall; then exactly one request reaches the broker.
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while CLOSE_INTERRUPTED.load(Ordering::Relaxed) == before {
-                assert!(std::time::Instant::now() < deadline);
-                unsafe {
-                    assert_eq!(
-                        libc::pthread_kill(waiting as libc::pthread_t, libc::SIGUSR2),
-                        0
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            {
-                let _guard = super::super::fdtab::lifecycle();
-                assert_eq!(unsafe { libc::dup2(replacement_fd, original) }, original);
-                super::super::fdtab::publish_guest(original).unwrap();
-            }
-            let response = native
-                .begin(request.frame, None)
+        let one = client(std::process::id() as i32, 101);
+        let two = client(unsafe { libc::getppid() }, 102);
+        let path = directory.join("record-locks");
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
                 .unwrap()
-                .wait_authenticated(Duration::from_secs(2), &actual.into())
-                .unwrap();
-            assert_eq!(response.errno, 0);
-            request.reply.send(response).unwrap();
-            assert!(
-                matches!(relay.receive(Duration::from_millis(25)),Err(error)if error.raw_os_error()==Some(libc::ETIMEDOUT))
-            );
-        });
-        assert_eq!(super::super::fs::close([original as u64, 0, 0, 0, 0, 0]), 0);
-        relay_thread.join().unwrap();
-        assert!(CLOSE_INTERRUPTED.load(Ordering::Relaxed) > before);
-        assert!(super::super::fdtab::visible(original));
-        assert!(unsafe { libc::fcntl(original, libc::F_GETFD) } >= 0);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        let mut query = libc::flock {
-            l_start: 0,
-            l_len: 1,
-            l_pid: 0,
-            l_type: libc::F_WRLCK as i16,
-            l_whence: libc::SEEK_SET as i16,
         };
+        let (file, other) = (open(), open());
+        let never = || false;
+        let (read, write) = (flock(0, 0, 8), flock(1, 0, 8));
+        let errno = |result: Result<LinuxFlock, Errno>| result.err();
+        let set =
+            |client: &Client, lock| errno(client.lock(file.as_fd(), Command::Set, lock, never));
+        let set_description =
+            |lock| errno(lock_description(other.as_fd(), Command::Set, lock, never));
+
+        assert!(!one.holds_locks());
+        assert_eq!(set(&one, write), None);
+        assert!(one.holds_locks());
+        assert_eq!(set(&two, read), Some(errno::EAGAIN));
+        assert_eq!(set(&two, flock(1, 8, 8)), None);
+        assert_eq!(set_description(read), Some(errno::EAGAIN));
+        for found in [
+            two.lock(file.as_fd(), Command::Get, read, never),
+            lock_description(other.as_fd(), Command::Get, read, never),
+        ] {
+            let found = found.unwrap();
+            assert_eq!(
+                (found.kind, found.whence, found.start, found.len, found.pid),
+                (1, 0, 0, 8, 101)
+            );
+        }
+        // A signal ends the wait for it.
         assert_eq!(
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut query) },
-            0
+            errno(two.lock(file.as_fd(), Command::Wait, write, || true)),
+            Some(errno::EINTR)
         );
-        assert_eq!(query.l_type, libc::F_UNLCK as i16);
-        reset_fork();
-        super::super::fdtab::close_owned_guest(original, false).unwrap();
-        drop(replacement);
-        drop(controller);
+        assert_eq!(
+            errno(lock_description(
+                other.as_fd(),
+                Command::Wait,
+                write,
+                || true
+            )),
+            Some(errno::EINTR)
+        );
+
+        // A close of any of its descriptors drops the process's locks only.
+        let inode = Identity::from_fd(file.as_fd()).unwrap();
+        one.close_inode(inode).unwrap();
+        assert_eq!(set_description(write), None);
+        assert_eq!(set(&one, read), Some(errno::EAGAIN));
+        // Not even those of the process that owns the description.
+        assert_eq!(
+            errno(one.lock(other.as_fd(), Command::Set, read, never)),
+            Some(errno::EAGAIN)
+        );
+        let found = one.lock(file.as_fd(), Command::Get, read, never).unwrap();
+        assert_eq!(
+            (found.kind, found.start, found.len, found.pid),
+            (1, 0, 8, -1)
+        );
+        assert_eq!(set_description(flock(2, 0, 0)), None);
+        assert_eq!(set(&one, read), None);
+        assert_eq!(set(&two, read), None);
+        assert_eq!(set_description(read), None);
+        assert_eq!(set(&one, write), Some(errno::EAGAIN));
+
+        assert_eq!(
+            errno(one.lock(file.as_fd(), Command::Get, flock(2, 0, 0), never)),
+            Some(errno::EINVAL)
+        );
+        let named = LinuxFlock { pid: 1, ..read };
+        assert_eq!(set_description(named), Some(errno::EINVAL));
+        let reader = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            errno(one.lock(reader.as_fd(), Command::Set, write, never)),
+            Some(errno::EBADF)
+        );
+        one.close_inode(inode).unwrap();
+        two.close_inode(inode).unwrap();
     }
 }

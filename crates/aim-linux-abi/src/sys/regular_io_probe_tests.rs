@@ -96,29 +96,18 @@ fn real_regular_owner_costs_preserve_bytes_offsets_and_verity_admission() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    let Some(holder) = aim_paths::input(
-        aim_paths::host_bin("aim-lock-holder"),
-        "host/aim-lock-holder",
-    ) else {
-        return;
-    };
     let (_view, root) = vfs::test_view();
     fdtab::install_storage_registrar().unwrap();
     let process = ProcessIdentity::running(std::process::id() as i32).unwrap();
-    let controller = posix_broker::Controller::start(posix_broker::Config {
-        endpoint: format!("dev.aim.regular-cost.{}", process.host_pid),
-        holder,
-        startup_timeout: Duration::from_secs(3),
-    })
-    .unwrap();
+    let controller =
+        posix_broker::Controller::start(format!("dev.aim.regular-cost.{}", process.host_pid))
+            .unwrap();
     let owner = posix_control::Owner {
         process,
         guest_pid: 1,
     };
     controller.register_guest(owner).unwrap();
-    let control =
-        posix_control::Client::lookup(&controller.owner_config().unwrap().endpoint).unwrap();
-    posix_locks::install(posix_locks::Client::new(control, owner, process).unwrap()).unwrap();
+    posix_locks::install(posix_locks::Client::new(owner, process).unwrap()).unwrap();
     assert!(attrs::recording());
     let name = "/data/regular-owner-cost-input";
     let path = vfs::lookup(name).0;

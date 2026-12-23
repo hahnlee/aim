@@ -567,9 +567,6 @@ impl Boot {
             self.executor
                 .supervisor
                 .kill_all(self.executor.launcher.as_mut());
-            // The controller owns its holder children. Retire them before
-            // HostLauncher reaps the guest children and retires their
-            // corresponding owner records.
             if let Some(controller) = self.posix_control.take()
                 && let Err(error) = controller.shutdown()
             {

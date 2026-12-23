@@ -1,7 +1,7 @@
-//! Native controller for process-owned POSIX locks (#1189).
+//! Native controller of guest process admission (#1189).
 //! Only native process admission registers owners; Mach request payloads cannot.
 use crate::{
-    posix_control::{Client, Endpoint, Frame, Operation, Owner, Request},
+    posix_control::{Endpoint, Frame, Operation, Owner, Request},
     process_namespace::ProcessIdentity,
 };
 use std::{
@@ -9,13 +9,12 @@ use std::{
     io,
     os::fd::{AsRawFd, FromRawFd},
     path::PathBuf,
-    process::{Child, Command},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 mod controller;
@@ -124,7 +123,6 @@ fn read_regular(table: &std::path::Path, actor: ProcessIdentity) -> io::Result<S
 fn key(p: ProcessIdentity) -> Key {
     (p.host_pid, p.start_seconds, p.start_microseconds)
 }
-static NEXT: AtomicU64 = AtomicU64::new(1);
 fn admission_diagnostic(arguments: std::fmt::Arguments<'_>) {
     use std::io::Write;
     // Diagnostics must not replace the original owner error if stderr is closed.
@@ -137,46 +135,6 @@ fn admission_failure(stage: &str, actor: ProcessIdentity, failure: io::Error) ->
         failure.raw_os_error()
     ));
     failure
-}
-fn spawn_failure(
-    config: &Config,
-    actor: ProcessIdentity,
-    controller: ProcessIdentity,
-    failure: io::Error,
-) -> io::Error {
-    // Snapshot only: closed stdio is legal and these numbers are not ownership proofs.
-    // The holder installs null stdin after exec and inherits stdout/stderr. Never reopen or retry here.
-    for fd in 0..3 {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        let flags_errno = if flags < 0 {
-            io::Error::last_os_error().raw_os_error()
-        } else {
-            None
-        };
-        let access = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        let access_errno = if access < 0 {
-            io::Error::last_os_error().raw_os_error()
-        } else {
-            None
-        };
-        admission_diagnostic(format_args!(
-            "[posix-owner] stage=holder-command-spawn-stdio controller={controller:?} actor={:?} fd={fd} getfd={flags} getfd_errno={flags_errno:?} getfl={access} getfl_errno={access_errno:?} stdin=inherit stdout=inherit stderr=inherit",
-            actor
-        ));
-    }
-    admission_diagnostic(format_args!(
-        "[posix-owner] stage=holder-command-spawn-context controller={controller:?} actor={:?} executable={}",
-        actor,
-        config.holder.display()
-    ));
-    admission_failure("holder-command-spawn", actor, failure)
-}
-
-#[derive(Clone)]
-pub struct Config {
-    pub endpoint: String,
-    pub holder: PathBuf,
-    pub startup_timeout: Duration,
 }
 #[derive(Clone, Debug)]
 pub struct OwnerConfig {
@@ -257,317 +215,6 @@ impl OwnerConfig {
             process,
         })
     }
-}
-/// A guest process's lock owner. Its holder process starts with the first
-/// request that needs it: most processes never take a POSIX lock, and on
-/// Linux a process that holds none costs the kernel nothing.
-struct Holder {
-    owner: Owner,
-    config: Config,
-    controller: ProcessIdentity,
-    native: Mutex<Option<Arc<Native>>>,
-    registered: AtomicBool,
-    requests: Mutex<BTreeMap<u64, (Operation, u64)>>,
-    next_request: AtomicU64,
-    dispatch: Mutex<()>,
-    rebinding: AtomicBool,
-}
-struct Native {
-    process: ProcessIdentity,
-    client: Client,
-    child: Mutex<Option<Child>>,
-}
-impl Native {
-    fn spawn(
-        config: &Config,
-        actor: ProcessIdentity,
-        controller: ProcessIdentity,
-    ) -> io::Result<Self> {
-        let name = format!(
-            "com.aim.posix-holder.{}.{}.{}",
-            controller.host_pid,
-            controller.start_microseconds,
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let endpoint = Endpoint::register(&name)?;
-        let mut child = Command::new(&config.holder)
-            .args([
-                "--service-name",
-                &name,
-                "--controller-pid",
-                &controller.host_pid.to_string(),
-                "--controller-seconds",
-                &controller.start_seconds.to_string(),
-                "--controller-microseconds",
-                &controller.start_microseconds.to_string(),
-            ])
-            .spawn()
-            .map_err(|failure| spawn_failure(config, actor, controller, failure))?;
-        let result = (|| {
-            let process = ProcessIdentity::running(child.id() as i32)
-                .map_err(|failure| admission_failure("holder-running-pid", actor, failure))?;
-            let deadline = Instant::now() + config.startup_timeout;
-            let client = loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(admission_failure(
-                        "holder-ready-timeout",
-                        actor,
-                        error(libc::ETIMEDOUT),
-                    ));
-                }
-                // A ready message wakes us immediately. Bound the wait to notice early exit.
-                match endpoint.accept_holder(process, left.min(Duration::from_millis(25))) {
-                    Ok(client) => break client,
-                    Err(failure)
-                        if matches!(
-                            failure.raw_os_error(),
-                            Some(libc::ETIMEDOUT) | Some(libc::EINTR)
-                        ) =>
-                    {
-                        if child.try_wait()?.is_some() {
-                            return Err(admission_failure(
-                                "holder-exited-before-ready",
-                                actor,
-                                error(libc::ECHILD),
-                            ));
-                        }
-                    }
-                    Err(failure) => {
-                        return Err(admission_failure("holder-ready", actor, failure));
-                    }
-                }
-            };
-            if !actor.is_live() {
-                return Err(admission_failure(
-                    "holder-actor-live",
-                    actor,
-                    error(libc::ESRCH),
-                ));
-            }
-            Ok((process, client))
-        })();
-        match result {
-            Ok((process, client)) => Ok(Self {
-                process,
-                client,
-                child: Mutex::new(Some(child)),
-            }),
-            Err(failure) => {
-                if child
-                    .try_wait()
-                    .map_err(|failure| admission_failure("holder-try-wait", actor, failure))?
-                    .is_none()
-                {
-                    child.kill().map_err(|failure| {
-                        admission_failure("holder-failed-start-cleanup-kill", actor, failure)
-                    })?;
-                }
-                child.wait().map_err(|failure| {
-                    admission_failure("holder-failed-start-cleanup-wait", actor, failure)
-                })?;
-                Err(failure)
-            }
-        }
-    }
-}
-impl Holder {
-    fn new(config: &Config, owner: Owner, controller: ProcessIdentity) -> Arc<Self> {
-        Arc::new(Self {
-            owner,
-            config: config.clone(),
-            controller,
-            native: Mutex::new(None),
-            registered: AtomicBool::new(false),
-            requests: Mutex::new(BTreeMap::new()),
-            next_request: AtomicU64::new(1),
-            dispatch: Mutex::new(()),
-            rebinding: AtomicBool::new(false),
-        })
-    }
-    /// The holder process, started now if it has not been.
-    fn native(&self, state: &State) -> io::Result<Arc<Native>> {
-        let mut native = self.native.lock().unwrap();
-        if let Some(native) = native.as_ref() {
-            return Ok(native.clone());
-        }
-        let ready = state.take_spare();
-        if !self.owner.process.is_live() {
-            return Err(error(libc::ESRCH));
-        }
-        let started = Arc::new(match ready {
-            Some(n) if n.process.is_live() => n,
-            _ => Native::spawn(&self.config, self.owner.process, self.controller)?,
-        });
-        *native = Some(started.clone());
-        Ok(started)
-    }
-    fn started(&self) -> Option<Arc<Native>> {
-        self.native.lock().unwrap().clone()
-    }
-    /// Live unless its holder process has died.
-    fn alive(&self) -> bool {
-        self.started().is_none_or(|native| native.process.is_live())
-    }
-    fn remap(&self, mut frame: Frame) -> io::Result<Frame> {
-        if self.rebinding.load(Ordering::Acquire) {
-            return Err(error(libc::EAGAIN));
-        }
-        let mut requests = self.requests.lock().unwrap();
-        if requests.contains_key(&frame.request) {
-            return Err(error(libc::EALREADY));
-        }
-        let native = self
-            .next_request
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(1)
-            })
-            .map_err(|_| error(libc::EOVERFLOW))?;
-        if frame.operation == Operation::Cancel {
-            let (operation, waiting) = requests
-                .get(&frame.ticket)
-                .ok_or_else(|| error(libc::ENOENT))?;
-            if *operation != Operation::Wait {
-                return Err(error(libc::EINVAL));
-            }
-            frame.ticket = *waiting;
-        }
-        requests.insert(frame.request, (frame.operation, native));
-        frame.request = native;
-        frame.host_pid = 0;
-        frame.guest_pid = 0;
-        Ok(frame)
-    }
-    fn finished(&self, original: u64, native: u64) {
-        let mut requests = self.requests.lock().unwrap();
-        if requests
-            .get(&original)
-            .is_some_and(|(_, request)| *request == native)
-        {
-            requests.remove(&original);
-        }
-    }
-    fn rebind(&self) -> io::Result<()> {
-        let waits = {
-            let _dispatch = self.dispatch.lock().unwrap();
-            if self.rebinding.swap(true, Ordering::AcqRel) {
-                return Err(admission_failure(
-                    "rebind-busy",
-                    self.owner.process,
-                    error(libc::EBUSY),
-                ));
-            }
-            self.requests
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|(operation, _)| *operation == Operation::Wait)
-                .map(|(_, request)| *request)
-                .collect::<Vec<_>>()
-        };
-        let result = (|| {
-            let holder = match self.started() {
-                Some(holder) => holder,
-                None => {
-                    self.requests.lock().unwrap().clear();
-                    return Ok(());
-                }
-            };
-            for waiting in waits {
-                let native = self
-                    .next_request
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                        next.checked_add(1)
-                    })
-                    .map_err(|_| {
-                        admission_failure(
-                            "rebind-request-overflow",
-                            self.owner.process,
-                            error(libc::EOVERFLOW),
-                        )
-                    })?;
-                let mut cancel = Frame::new(Operation::Cancel, native);
-                cancel.ticket = waiting;
-                let response = holder.client.call_right(cancel, None).map_err(|failure| {
-                    admission_failure("rebind-cancel-call", self.owner.process, failure)
-                })?;
-                if response.errno != 0 {
-                    return Err(admission_failure(
-                        "rebind-cancel-reply",
-                        self.owner.process,
-                        error(response.errno),
-                    ));
-                }
-            }
-            self.requests.lock().unwrap().clear();
-            Ok(())
-        })();
-        self.rebinding.store(false, Ordering::Release);
-        result
-    }
-    fn stop(&self) -> io::Result<()> {
-        let Some(native) = self.started() else {
-            return Ok(());
-        };
-        native.stop()
-    }
-}
-impl Native {
-    fn stop(&self) -> io::Result<()> {
-        let mut child = self.child.lock().unwrap();
-        let Some(mut owned) = child.take() else {
-            return Ok(());
-        };
-        let result = (|| {
-            if let Some(status) = owned.try_wait()? {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(error(libc::ECHILD))
-                };
-            }
-            let reply = self
-                .client
-                .call_right(Frame::new(Operation::Exit, u64::MAX), None)?;
-            if reply.errno != 0 {
-                return Err(error(reply.errno));
-            }
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                if let Some(status) = owned.try_wait()? {
-                    return if status.success() {
-                        Ok(())
-                    } else {
-                        Err(error(libc::ECHILD))
-                    };
-                }
-                if Instant::now() >= deadline {
-                    return Err(error(libc::ETIMEDOUT));
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-        })();
-        if result.is_err() && owned.try_wait()?.is_none() {
-            owned.kill()?;
-            owned.wait()?;
-        }
-        result
-    }
-}
-impl Drop for Native {
-    fn drop(&mut self) {
-        if let Err(failure) = self.stop() {
-            eprintln!("POSIX holder cleanup: {failure}");
-        }
-    }
-}
-struct Forwarded {
-    frame: Frame,
-    native_request: u64,
-    actor: ProcessIdentity,
-    reply: crate::posix_control::Reply,
-    holder: Arc<Holder>,
-    pending: crate::posix_control::Pending,
 }
 #[derive(Clone)]
 struct Namespace {
@@ -650,9 +297,6 @@ impl Exits {
         }
     }
 }
-
-#[cfg(test)]
-mod diagnostics_tests;
 
 #[cfg(test)]
 mod standalone_tests;

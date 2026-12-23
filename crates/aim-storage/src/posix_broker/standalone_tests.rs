@@ -1,6 +1,9 @@
 use super::*;
 use crate::process_namespace::register_mount_namespace;
-use std::os::unix::fs::PermissionsExt;
+use std::{
+    os::unix::fs::PermissionsExt,
+    process::{Child, Command},
+};
 
 struct Fixture(PathBuf, Child);
 impl Drop for Fixture {
@@ -27,29 +30,11 @@ fn standalone_fork_admission(child_namespace: &str) {
     let fixture = Fixture(table.clone(), child);
     register_mount_namespace(&table, root, "parent").unwrap();
     register_mount_namespace(&table, actor, "parent").unwrap();
-    let controller = Controller {
-        config: Config {
-            endpoint: "unused-admission".into(),
-            holder: PathBuf::new(),
-            startup_timeout: Duration::from_secs(1),
-        },
-        process: root,
-        state: Arc::new(State {
-            config: Config {
-                endpoint: "unused-admission".into(),
-                holder: PathBuf::new(),
-                startup_timeout: Duration::from_secs(1),
-            },
-            controller: root,
-            spare: Mutex::new(None),
-            namespace: Mutex::new(None),
-            owners: Mutex::new(BTreeMap::new()),
-            exits: Exits::new().unwrap(),
-            failures: Mutex::new(Vec::new()),
-        }),
-        stop: Arc::new(AtomicBool::new(false)),
-        thread: Mutex::new(None),
-    };
+    let controller = Controller::start(format!(
+        "com.aim.posix-admit.{child_namespace}.{}",
+        root.host_pid
+    ))
+    .unwrap();
     controller.bind_standalone(&table, root).unwrap();
     assert_eq!(
         controller
@@ -69,8 +54,7 @@ fn standalone_fork_admission(child_namespace: &str) {
         Some(libc::EPERM)
     );
     let initial = controller.state.admit_fork(root).unwrap();
-    assert_eq!(initial.owner.guest_pid, root.host_pid);
-    assert!(initial.started().is_none());
+    assert_eq!(initial.guest_pid, root.host_pid);
     let foreign = ProcessIdentity::running(unsafe { libc::getppid() }).unwrap();
     register_mount_namespace(&table, foreign, "parent").unwrap();
     assert_eq!(
@@ -138,14 +122,12 @@ fn standalone_fork_admission(child_namespace: &str) {
     register_mount_namespace(&table, actor, child_namespace).unwrap();
     let admitted = controller.state.admit_fork(actor).unwrap();
     assert_eq!(
-        admitted.owner,
+        admitted,
         Owner {
             process: actor,
             guest_pid: actor.host_pid
         }
     );
-    assert!(!Arc::ptr_eq(&initial, &admitted));
-    assert!(admitted.started().is_none());
     assert!(!table.join("namespace-init").exists());
     let locator = table.join("posix-control-owner");
     controller.owner_config().unwrap().write(&locator).unwrap();

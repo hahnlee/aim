@@ -42,7 +42,9 @@ struct Table {
     lease_locks: [super::inode_lock::Bucket; 256],
     creations: [Creations; CREATION_SLOTS],
     directories: Directories,
+    files: [AtomicU32; FILE_SLOTS],
     remembered: [Remembered; REMEMBERED_SLOTS],
+    record_locks: super::record_lock::RecordLocks,
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
@@ -692,6 +694,10 @@ struct Directories {
     generations: [AtomicU32; DIRECTORY_SLOTS],
 }
 
+/// Changes of a regular file a process may remember: its guest owner and
+/// mode, and fs-verity.
+const FILE_SLOTS: usize = 1 << 16;
+
 const REMEMBERED_SLOTS: usize = 16384;
 
 /// What a process last read of an inode, for the others to use. `sequence`
@@ -710,6 +716,13 @@ struct Remembered {
 pub fn directory_changed(inode: u64) {
     for map in MAPS.lock().unwrap().iter() {
         InodeState(map.region.clone()).directory_changed(inode);
+    }
+}
+
+/// [`InodeState::file_changed`] for a host process, as [`directory_changed`].
+pub fn file_changed(inode: u64) {
+    for map in MAPS.lock().unwrap().iter() {
+        InodeState(map.region.clone()).file_changed(inode);
     }
 }
 
@@ -805,6 +818,20 @@ impl InodeState {
         bucket.lock(device, inode)
     }
 
+    fn record_locks(&self) -> &super::record_lock::RecordLocks {
+        // SAFETY: as for lease_bucket.
+        unsafe { &(*(self.0.0 as *const Table)).record_locks }
+    }
+
+    pub fn record_locks_of(&self, device: i32, inode: u64) -> super::record_lock::InodeLocks<'_> {
+        self.record_locks().inode(device, inode)
+    }
+
+    /// Whether `owner` holds a record lock on any inode.
+    pub fn holds_record_lock(&self, owner: crate::posix_control::Owner) -> bool {
+        self.record_locks().any(owner)
+    }
+
     // The low 62 bits are the inode digest. Reserve the top two for
     // independent offset, admission and enable locks on the same inode.
     fn lease_bucket(&self, key: u64) -> &super::inode_lock::Bucket {
@@ -866,6 +893,21 @@ impl InodeState {
         // In this order: who reads the new generation sees the count move.
         self.directories().changes.fetch_add(1, Release);
         self.generation(inode).fetch_add(1, Release);
+    }
+
+    fn file(&self, inode: u64) -> &AtomicU32 {
+        // SAFETY: as for epoch. Collisions only cost a lookup.
+        unsafe { &(*(self.0.0 as *const Table)).files[inode as usize % FILE_SLOTS] }
+    }
+
+    pub fn file_generation(&self, inode: u64) -> u32 {
+        self.file(inode).load(Acquire)
+    }
+
+    /// Regular file `inode` was changed: after the change, before its caller
+    /// learns of it.
+    pub fn file_changed(&self, inode: u64) {
+        self.file(inode).fetch_add(1, Release);
     }
 
     fn remembered_slot(&self, device: i32, inode: u64) -> &Remembered {

@@ -642,32 +642,21 @@ mod tests {
             }
         }
     }
-    fn probe(file: &File) -> bool {
-        let lock = libc::flock {
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-            l_type: libc::F_WRLCK,
-            l_whence: libc::SEEK_SET as i16,
+    /// Whether no process holds a lock on `file`, in a guest at `root`.
+    fn probe(root: &std::path::Path, file: &File) -> bool {
+        use aim_storage::kernfs::{InodeState, record_lock};
+        let stat = file.metadata().unwrap();
+        let whole = record_lock::Range {
+            kind: record_lock::WRITE,
+            start: 0,
+            len: 0,
         };
-        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &lock) };
-        if result < 0 {
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::EAGAIN)
-            );
-            false
-        } else {
-            let unlock = libc::flock {
-                l_type: libc::F_UNLCK,
-                ..lock
-            };
-            assert_eq!(
-                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &unlock) },
-                0
-            );
-            true
-        }
+        InodeState::open(&root.join("run"))
+            .unwrap()
+            .record_locks_of(stat.dev() as i32, stat.ino())
+            .test(None, whole, || Ok(None))
+            .unwrap()
+            .is_none()
     }
     #[test]
     fn large_nofile_limit_keeps_empty_receipt_header_sized() {
@@ -728,19 +717,11 @@ mod tests {
             }
         }
         let _registered = Registered(&registration, &table);
-        let Some(holder) = aim_paths::input(
-            aim_paths::host_bin("aim-lock-holder"),
-            "host/aim-lock-holder",
-        ) else {
-            return;
-        };
-        let controller =
-            aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
-                endpoint: format!("com.aim.exec-close.{}", actual.host_pid),
-                holder,
-                startup_timeout: Duration::from_secs(5),
-            })
-            .unwrap();
+        let controller = aim_storage::posix_broker::Controller::start(format!(
+            "com.aim.exec-close.{}",
+            actual.host_pid
+        ))
+        .unwrap();
         controller.bind_namespace(&table, &registration).unwrap();
         controller
             .owner_config()
@@ -790,7 +771,7 @@ mod tests {
             .open(root.join("data/receipt-lock"))
             .unwrap();
         assert!(
-            !probe(&file),
+            !probe(&root, &file),
             "failed exec must preserve the actual native lock"
         );
         writeln!(child.0.stdin.as_mut().unwrap(), "exec").unwrap();
@@ -811,7 +792,7 @@ mod tests {
             "wake descriptor must report EOF"
         );
         assert!(
-            probe(&file),
+            probe(&root, &file),
             "all close owner effects must finish before the first exec descriptor exposes EOF"
         );
         marker(&mut reader, "SUCCESS_EXEC_OK");

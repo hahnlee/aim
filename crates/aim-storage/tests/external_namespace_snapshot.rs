@@ -1,6 +1,6 @@
 use aim_storage::{
     mount_namespace::Namespace,
-    posix_broker::{Config, Controller, read_credentials},
+    posix_broker::{Controller, read_credentials},
     posix_control::{Client, Frame, Operation},
     process_namespace::{
         InitNamespaceEntry, InitRegistration, ProcessIdentity, mount_namespace_of,
@@ -66,7 +66,12 @@ fn snapshot_actor() {
     let endpoint = input.next().unwrap().unwrap();
     let response = Client::lookup(&endpoint)
         .unwrap()
-        .call(Frame::new(Operation::ExternalAttach, 1), None)
+        .begin(Frame::new(Operation::ExternalAttach, 1))
+        .unwrap()
+        .wait_authenticated(
+            Duration::from_secs(5),
+            ProcessIdentity::running(std::os::unix::process::parent_id() as i32).unwrap(),
+        )
         .unwrap();
     println!("SNAPSHOT_ATTACH {}", response.errno);
     std::io::stdout().flush().unwrap();
@@ -107,12 +112,7 @@ fn authenticated_snapshot_survives_init_namespace_switch() {
         "dev.aim.snapshot-test.{}.{}",
         init.host_pid, init.start_microseconds
     );
-    let controller = Controller::start(Config {
-        endpoint: endpoint.clone(),
-        holder: PathBuf::from(env!("CARGO_BIN_EXE_aim-lock-holder")),
-        startup_timeout: Duration::from_secs(3),
-    })
-    .unwrap();
+    let controller = Controller::start(endpoint.clone()).unwrap();
     controller.bind_namespace(&table, &registration).unwrap();
     let mut actor = Actor::new();
     let identity = actor.identity();

@@ -174,12 +174,9 @@ impl NativeNamespace {
         let table = namespace.directory.join("by-pid");
         let init = process_namespace::InitRegistration::register(&table, process, name).unwrap();
         process_namespace::register_mount_namespace(&table, process, name).unwrap();
-        let controller = posix_broker::Controller::start(posix_broker::Config {
-            endpoint: format!("dev.aim.process.{name}.{}", process.host_pid),
-            holder: aim_paths::host_bin("aim-lock-holder"),
-            startup_timeout: Duration::from_secs(5),
-        })
-        .unwrap();
+        let controller =
+            posix_broker::Controller::start(format!("dev.aim.process.{name}.{}", process.host_pid))
+                .unwrap();
         controller.bind_namespace(&table, &init).unwrap();
         controller
             .register_guest(Owner {

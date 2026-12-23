@@ -92,10 +92,9 @@ pub struct Cohort {
     bindings: BTreeMap<PathBuf, Stamp>,
     userdata_bindings: BTreeMap<PathBuf, Stamp>,
 }
-const BINARIES: [&str; 6] = [
+const BINARIES: [&str; 5] = [
     "linux-run",
     "guest-init",
-    "aim-lock-holder",
     "aim-pty-holder",
     "aim-binderd",
     "aim-display",

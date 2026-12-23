@@ -185,6 +185,8 @@ pub fn change(path: &Path, a: GuestInode) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.is_dir() {
         crate::kernfs::directory_changed(meta.ino());
+    } else if meta.is_file() {
+        crate::kernfs::file_changed(meta.ino());
     }
     Ok(())
 }

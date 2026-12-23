@@ -3,8 +3,9 @@
 use super::*;
 
 /// An inode's attributes as last read, valid while its ctime is (every
-/// attribute change updates it, in any process), or a data directory's
-/// while its generation is, as each entry made in it moves its ctime.
+/// attribute change updates it, in any process), or on the data filesystem
+/// while its generation is, as each entry made in a directory and each
+/// write to a file moves the ctime.
 pub(super) struct Known {
     pub(super) ctime: (i64, i64),
     pub(super) generation: Option<u32>,
@@ -15,7 +16,7 @@ pub(super) struct Known {
 impl Known {
     fn holds(&self, st: &libc::stat) -> bool {
         self.ctime == (st.st_ctime, st.st_ctime_nsec)
-            || self.generation.is_some() && self.generation == directory_generation(st)
+            || self.generation.is_some() && self.generation == generation(st)
     }
 
     /// For [`InodeState::remember`]: per attribute its ids in a word and 16
@@ -147,6 +148,30 @@ pub(in crate::sys) fn directory_generation(st: &libc::stat) -> Option<u32> {
     Some(inode_state().ok()?.directory_generation(st.st_ino))
 }
 
+/// The generation of `st`'s owner and mode, if one is counted.
+pub(super) fn generation(st: &libc::stat) -> Option<u32> {
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return directory_generation(st);
+    }
+    if crate::sys::fscrypt::data_device() != Ok(Some(st.st_dev)) {
+        return None;
+    }
+    Some(inode_state().ok()?.file_generation(st.st_ino))
+}
+
+/// The guest owner or mode of `st`'s inode changed.
+pub(super) fn attributes_changed(st: &libc::stat) {
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFDIR => directory_changed(st.st_ino),
+        libc::S_IFREG => {
+            if let Ok(state) = inode_state() {
+                state.file_changed(st.st_ino);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The guest renamed or removed directory `inode`, or changed its owner,
 /// mode or encryption policy.
 pub(in crate::sys) fn directory_changed(inode: u64) {
@@ -242,7 +267,7 @@ fn inode_attrs(host: Host, st: &libc::stat) -> (Option<Attr>, Option<Attr>) {
     if let Some(attrs) = cached_inode(st) {
         return attrs;
     }
-    let generation = directory_generation(st);
+    let generation = generation(st);
     let (guest, original) = if vfs::on_read_only_root(st.st_dev) {
         (
             None,

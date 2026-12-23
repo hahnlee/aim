@@ -346,6 +346,14 @@ impl Inode {
         let state = crate::kernfs::InodeState::open(root)?;
         Ok(directory.state.get_or_init(|| state))
     }
+    /// How often the file's fs-verity, among others, changed.
+    pub fn generation(&self) -> io::Result<u32> {
+        Ok(self.state()?.file_generation(self.identity().ino))
+    }
+    pub(crate) fn changed(&self) -> io::Result<()> {
+        self.state()?.file_changed(self.identity().ino);
+        Ok(())
+    }
     pub fn prepare_offsets(&self) -> io::Result<()> {
         self.state().map(|_| ())
     }

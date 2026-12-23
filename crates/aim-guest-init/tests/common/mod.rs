@@ -164,14 +164,6 @@ exec /bin/sleep 20
     )
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    // guest-init runs the POSIX lock holder beside linux-run.
-    let holder = aim_paths::host_bin("aim-lock-holder");
-    assert!(
-        holder.is_file(),
-        "missing {}: run `cargo aim build host/aim-lock-holder`",
-        holder.display()
-    );
-    std::os::unix::fs::symlink(holder, root.join("aim-lock-holder")).unwrap();
     path
 }
 

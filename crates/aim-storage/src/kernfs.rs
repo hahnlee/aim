@@ -10,13 +10,14 @@ use std::{
 };
 
 mod inode_lock;
+pub mod record_lock;
 pub use inode_lock::{InodeLock, ProcessLock};
 pub mod open;
 pub(crate) mod table;
 use table::Directory;
 pub use table::{
     Creations, InodeState, KernelMappings, LeaseLock, MemfdLock, Notifications, directory_changed,
-    kernel_mappings,
+    file_changed, kernel_mappings,
 };
 
 pub fn retire(runtime: &Path) -> io::Result<()> {
