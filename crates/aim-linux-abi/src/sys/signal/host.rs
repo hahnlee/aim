@@ -215,6 +215,9 @@ unsafe fn host_signal(hsig: i32, si: &libc::siginfo_t, uc: *mut libc::c_void) ->
         if context::region(m.pc) != context::Region::Other || ctx.in_host != 0 {
             return host_fault;
         }
+        if hsig == libc::SIGILL && crate::patch::emulate_ctr_read(m) {
+            return None;
+        }
         return guest_fault(ctx, hsig, si.si_code, si.si_addr as u64, m);
     }
     let sig = from_host(hsig);

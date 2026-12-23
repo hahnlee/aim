@@ -114,7 +114,7 @@ mod selinuxfs;
 mod shared_files;
 mod shared_object;
 mod sharedfile;
-mod sigframe;
+pub(crate) mod sigframe;
 mod signal;
 mod signalfd;
 mod smaps;
