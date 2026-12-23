@@ -385,40 +385,26 @@ impl Description {
             let mut at = 0;
             while at < part.iov_len {
                 let length = (part.iov_len - at).min(4096);
-                let mut bytes = if write {
-                    super::user_memory::read_exact(part.iov_base as u64 + at as u64, length)?
-                } else {
-                    vec![0; length]
-                };
+                let bytes =
+                    super::user_memory::read_exact(part.iov_base as u64 + at as u64, length)?;
                 let result = loop {
-                    let result = if write {
-                        self.write(&bytes)
-                    } else {
-                        self.read(&mut bytes)
-                    };
-                    match result {
+                    match self.write(&bytes) {
                         Err(errno::EAGAIN) if self.flags() & super::fs::O_NONBLOCK == 0 => {
-                            if let Err(error) = self.wait(write) {
+                            if let Err(error) = self.wait(true) {
                                 break Err(error);
                             }
                         }
                         other => break other,
                     }
                 };
-                let count = match result {
-                    Ok(count) => count,
+                // As `n_tty_write`, a short count is no end: a blocking write
+                // waits for room for the rest.
+                match result {
+                    Ok(count) => {
+                        total += count;
+                        at += count;
+                    }
                     Err(error) => return if total > 0 { Ok(total) } else { Err(error) },
-                };
-                if !write {
-                    super::user_memory::write_exact(
-                        part.iov_base as u64 + at as u64,
-                        &bytes[..count],
-                    )?;
-                }
-                total += count;
-                at += count;
-                if count < length || !write {
-                    return Ok(total);
                 }
             }
         }
