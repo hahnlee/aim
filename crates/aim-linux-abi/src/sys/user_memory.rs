@@ -436,15 +436,39 @@ pub(super) fn prepare_write(address: u64, length: usize) -> Result<(), Errno> {
     {
         return Ok(());
     }
-    let mut at = address;
-    while at < end {
-        let (start, stop, protection, _) = crate::patch::vm::region(at).ok_or(errno::EFAULT)?;
-        if start > at || stop <= at || protection & libc::PROT_WRITE == 0 {
-            return Err(errno::EFAULT);
-        }
-        at = stop.min(end);
+    if writable_end(address, end) < end {
+        return Err(errno::EFAULT);
     }
     Ok(())
+}
+
+/// Where the writable memory from `address` on stops, at most `end`.
+fn writable_end(address: u64, end: u64) -> u64 {
+    let mut at = address;
+    while at < end {
+        match crate::patch::vm::region(at) {
+            Some((start, stop, protection, _))
+                if start <= at && stop > at && protection & libc::PROT_WRITE != 0 =>
+            {
+                at = stop.min(end)
+            }
+            _ => break,
+        }
+    }
+    at
+}
+
+/// How many bytes of a range that [`prepare_write`] refused are writable
+/// from its start, prepared.
+pub(super) fn writable(address: u64, length: usize) -> Result<usize, Errno> {
+    let address = user_addr(address);
+    if address == 0 {
+        return Ok(0);
+    }
+    let end = range(address, length)?;
+    let length = (writable_end(address, end) - address) as usize;
+    prepare(address, length, Access::Write)?;
+    Ok(length)
 }
 
 /// [`prepare_write`] for a regular file's transfer into the range. Its

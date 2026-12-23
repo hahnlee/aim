@@ -907,6 +907,10 @@ impl Pinned {
     pub fn socket_allowed(&self) -> bool {
         self.socket_allowed
     }
+    /// [`pin_guest_write`]'s borrow of an AF_UNIX datagram socket.
+    pub(super) fn borrows_socket(&self) -> bool {
+        self.socket_allowed && self.borrowed.is_some()
+    }
     pub fn regular_access(&self) -> Option<i32> {
         self.regular_access
     }
@@ -1147,7 +1151,7 @@ pub(super) fn ashmem(fd: i32) -> Option<std::io::Result<Arc<super::ashmem::Open>
 
 /// Pin `fd` for one write: an AF_UNIX datagram socket's fd is borrowed too.
 /// Darwin's send on one never waits, for a full receiver fails it with
-/// ENOBUFS.
+/// ENOBUFS; the wait for room takes a [`pin_guest`] pin.
 pub fn pin_guest_write(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     if let Some(borrow) = try_borrow(fd) {
         require_guest_visible(fd)?;
@@ -2600,9 +2604,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_read_into_a_partly_read_only_buffer_keeps_the_offset() {
+    fn a_read_into_a_partly_read_only_buffer_moves_the_offset_by_what_it_copied() {
         if isolated_kernel_test(
-            "sys::fdtab::tests::a_read_into_a_partly_read_only_buffer_keeps_the_offset",
+            "sys::fdtab::tests::a_read_into_a_partly_read_only_buffer_moves_the_offset_by_what_it_copied",
         ) {
             return;
         }
@@ -2628,23 +2632,21 @@ mod tests {
         assert_ne!(buffer, libc::MAP_FAILED);
         let second = unsafe { buffer.byte_add(page) };
         assert_eq!(unsafe { libc::mprotect(second, page, libc::PROT_READ) }, 0);
-        // Darwin advances the offset by the pages a faulting copy filled.
+        // Darwin advances the offset by the pages a faulting copy filled and
+        // reports EFAULT; Linux returns their bytes.
         let across = buffer as u64;
         let read = |at: u64, length: u64| super::super::fs::read([fd as u64, at, length, 0, 0, 0]);
-        assert_eq!(
-            read(across, page as u64 + 4096),
-            -(crate::errno::EFAULT as i64)
-        );
-        assert_eq!(super::super::fs::lseek([fd as u64, 0, 1, 0, 0, 0]), 0);
+        let offset =
+            |to: u64, whence: u64| super::super::fs::lseek([fd as u64, to, whence, 0, 0, 0]);
+        assert_eq!(read(across, page as u64 + 4096), page as i64);
+        assert_eq!(offset(0, 1), page as i64);
+        assert_eq!(offset(0, 0), 0);
         // Within one page a fault copies nothing; a positioned read moves
         // no offset.
         assert_eq!(read(second as u64, 4), -(crate::errno::EFAULT as i64));
         let pread = super::super::fs::pread64([fd as u64, across, page as u64 + 4096, 0, 0, 0]);
-        assert!(
-            pread == -(crate::errno::EFAULT as i64) || pread == page as i64,
-            "{pread}"
-        );
-        assert_eq!(super::super::fs::lseek([fd as u64, 0, 1, 0, 0, 0]), 0);
+        assert_eq!(pread, page as i64);
+        assert_eq!(offset(0, 1), 0);
         assert_eq!(read(buffer as u64, 8), 8);
         assert_eq!(
             unsafe { std::slice::from_raw_parts(buffer as *const u8, 8) },

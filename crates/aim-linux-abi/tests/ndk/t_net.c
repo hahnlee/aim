@@ -5,12 +5,15 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "check.h"
@@ -279,6 +282,66 @@ static void dgram_rights_and_credentials(void) {
   close(sv[1]);
 }
 
+static void on_alarm(int sig) { (void)sig; }
+
+static int fill(int fd) {
+  char data[4096] = {0};
+  int n = 0;
+  while (n < 4096 && send(fd, data, sizeof data, MSG_DONTWAIT) == sizeof data) n++;
+  return n;
+}
+
+// A send to a full receiver waits for room, or fails with EAGAIN.
+static void dgram_full_receiver(void) {
+  int sv[2];
+  char data[4096] = {0};
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0);
+  int n = fill(sv[0]);
+  CHECK(n > 0 && n < 4096 && errno == EAGAIN);
+  CHECK(fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0);
+  CHECK(send(sv[0], data, sizeof data, 0) == -1 && errno == EAGAIN);
+  CHECK(write(sv[0], data, sizeof data) == -1 && errno == EAGAIN);
+  CHECK(fcntl(sv[0], F_SETFL, 0) == 0);
+  struct timeval timeout = {.tv_usec = 30000};
+  CHECK(setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == 0);
+  CHECK(send(sv[0], data, sizeof data, 0) == -1 && errno == EAGAIN);
+  CHECK(write(sv[0], data, sizeof data) == -1 && errno == EAGAIN);
+  timeout.tv_usec = 0;
+  CHECK(setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == 0);
+  struct sigaction sa = {.sa_handler = on_alarm};
+  CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
+  struct itimerval timer = {.it_value = {.tv_usec = 20000}};
+  CHECK(setitimer(ITIMER_REAL, &timer, NULL) == 0);
+  CHECK(write(sv[0], data, sizeof data) == -1 && errno == EINTR);
+  // Room made by the receiver ends each wait, and nothing is lost.
+  pid_t child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    for (int i = 0; i < n + 2; i++) {
+      if (i < 2) usleep(20000);
+      if (recv(sv[1], data, sizeof data, 0) != sizeof data) _exit(1);
+    }
+    _exit(recv(sv[1], data, sizeof data, MSG_DONTWAIT) == -1 && errno == EAGAIN ? 0 : 2);
+  }
+  CHECK(write(sv[0], data, sizeof data) == sizeof data);
+  CHECK(send(sv[0], data, sizeof data, 0) == sizeof data);
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && status == 0);
+  // The receiver's close ends the wait too.
+  CHECK(fill(sv[0]) == n);
+  child = fork();
+  CHECK(child >= 0);
+  if (!child) {
+    close(sv[0]);
+    usleep(20000);
+    _exit(0);
+  }
+  close(sv[1]);
+  CHECK(write(sv[0], data, sizeof data) == -1 && errno == ECONNREFUSED);
+  CHECK(waitpid(child, &status, 0) == child && status == 0);
+  close(sv[0]);
+}
+
 static void scm_rights(void) {
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -514,6 +577,7 @@ int main(int argc, char** argv) {
   RUN(abstract_names);
   RUN(dgram_credentials);
   RUN(dgram_rights_and_credentials);
+  RUN(dgram_full_receiver);
   RUN(scm_rights);
   RUN(stream_passcred_and_shutdown);
   RUN(options);

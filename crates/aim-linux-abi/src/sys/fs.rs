@@ -978,13 +978,14 @@ fn special_read(fd: i32, iov: &[libc::iovec], scalar: bool) -> Option<i64> {
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
     };
-    if let Err(error) = prepare_iov(&pin, iov, false, false) {
-        return Some(-(error as i64));
-    }
+    let iov = match prepare_read_iov(&pin, iov, false) {
+        Ok(iov) => iov,
+        Err(error) => return Some(-(error as i64)),
+    };
     if iov.is_empty() {
         return Some(0);
     }
-    read_pinned(pin, iov, scalar)
+    read_pinned(pin, &iov, scalar)
 }
 
 fn read_pinned(pin: fdtab::Pinned, iov: &[libc::iovec], _scalar: bool) -> Option<i64> {
@@ -1072,6 +1073,19 @@ fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
     if iov.is_empty() {
         return Some(0);
     }
+    if pin.borrows_socket() {
+        let result = net::write_pinned(&pin, iov);
+        if result != Some(-(errno::EAGAIN as i64)) || fdtab::nonblocking(fd) {
+            return result;
+        }
+        // The receiver is full: wait for room without the borrow, which a
+        // closer of the fd would wait for.
+        drop(pin);
+        return match fdtab::pin_guest(fd) {
+            Ok(pin) => special_write_kernel(&pin, iov),
+            Err(error) => Some(-(error as i64)),
+        };
+    }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
@@ -1126,76 +1140,82 @@ fn special_pio(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> Option<i
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
     };
-    if let Err(error) = prepare_iov(&pin, &one(buf, len), write, true) {
-        return Some(-(error as i64));
+    let buffer = one(buf, len);
+    let result = if write {
+        prepare_iov(&pin, &buffer, true, true).map(|()| len)
+    } else {
+        prepare_read_iov(&pin, &buffer, true).map(|iov| iov[0].iov_len)
     }
+    .map_err(|error| -(error as i64))
+    .and_then(|len| match pio_pinned(&pin, buf, len, pos, write) {
+        // Its preparation left a mapped page's protection to the host.
+        FAULT if !write => writable_iov(&pin, &buffer)
+            .map(|iov| pio_pinned(&pin, buf, iov[0].iov_len, pos, false))
+            .map_err(|error| -(error as i64)),
+        result => Ok(result),
+    });
+    Some(result.unwrap_or_else(|error| error))
+}
+
+const FAULT: i64 = -(errno::EFAULT as i64);
+
+fn pio_pinned(pin: &fdtab::Pinned, buf: u64, len: usize, pos: i64, write: bool) -> i64 {
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
     if let Some(Kind::Regular(description)) = pin.kind() {
         if write {
             if let Err(error) = description.check_writer() {
-                return Some(-(error as i64));
+                return -(error as i64);
             }
         }
         let len = if write {
             match space::charge(actual, len as u64) {
                 Ok(len) => len as usize,
-                Err(error) => return Some(error),
+                Err(error) => return error,
             }
         } else {
             len
         };
         if write && appends(actual) {
-            return Some(attrs::written(
-                actual,
-                description.append(pin.descriptor(), &one(buf, len)),
-            ));
+            return attrs::written(actual, description.append(pin.descriptor(), &one(buf, len)));
         }
         let result = description.rw(pin.descriptor(), &one(buf, len), Some(pos), write);
-        return Some(if write {
+        return if write {
             attrs::written(actual, result)
         } else {
             result
-        });
+        };
     }
     if let Some(Kind::ProcMem(open)) = pin.kind() {
-        return Some(super::proc_mem::rw(
-            actual,
-            *open,
-            &one(buf, len),
-            Some(pos as u64),
-            write,
-        ));
+        return super::proc_mem::rw(actual, *open, &one(buf, len), Some(pos as u64), write);
     }
     let pos = match write.then(|| append_end(actual)).flatten() {
         Some(Ok(end)) => end,
-        Some(Err(error)) => return Some(error),
+        Some(Err(error)) => return error,
         None => pos,
     };
-    Some(
-        special_pio_kernel(actual, buf, len, pos, write).unwrap_or_else(|| {
-            let len = if write {
-                match space::charge(actual, len as u64) {
-                    Ok(len) => len as usize,
-                    Err(error) => return error,
-                }
-            } else {
-                len
-            };
-            let result = errno::check(unsafe {
-                if write {
-                    libc::pwrite(actual, buf as *const _, len, pos)
-                } else {
-                    libc::pread(actual, buf as *mut _, len, pos)
-                }
-            } as i64);
-            if write {
-                attrs::written(actual, result)
-            } else {
-                result
+    special_pio_kernel(actual, buf, len, pos, write).unwrap_or_else(|| {
+        let len = if write {
+            match space::charge(actual, len as u64) {
+                Ok(len) => len as usize,
+                Err(error) => return error,
             }
-        }),
-    )
+        } else {
+            len
+        };
+        let result = errno::check(unsafe {
+            if write {
+                libc::pwrite(actual, buf as *const _, len, pos)
+            } else {
+                libc::pread(actual, buf as *mut _, len, pos)
+            }
+        } as i64);
+        if write {
+            attrs::written(actual, result)
+        } else {
+            result
+        }
+    })
 }
 
 fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> {
@@ -1512,6 +1532,112 @@ fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), errno::Errno>
     Ok(())
 }
 
+/// Whether guest `fd` is open for reading, or for writing when `write`.
+pub(super) fn check_access(fd: i32, write: bool) -> Result<(), errno::Errno> {
+    check_io_access(&fdtab::pin_guest_io(fd)?, write)
+}
+
+/// `generic_file_rw_checks`, before anything is copied: two regular files,
+/// the input open for reading and the output for writing, not appending.
+pub(super) fn check_copy_range(fin: i32, fout: i32) -> Result<(), i64> {
+    let kind = |fd| stat_fd(fd).map(|st| st.st_mode & libc::S_IFMT);
+    let kinds = [kind(fin)?, kind(fout)?];
+    if kinds.contains(&libc::S_IFDIR) {
+        return Err(-EISDIR);
+    }
+    if kinds != [libc::S_IFREG; 2] {
+        return Err(-(EINVAL as i64));
+    }
+    check_access(fin, false)
+        .and_then(|()| check_access(fout, true))
+        .map_err(|error| -(error as i64))?;
+    let pin = fdtab::pin_guest_io(fout).map_err(|error| -(error as i64))?;
+    use std::os::fd::AsRawFd;
+    if appends(pin.descriptor().as_raw_fd()) {
+        return Err(-(EBADF as i64));
+    }
+    Ok(())
+}
+
+/// [`prepare_iov`] for a read: the vectors it is to fill, which end where
+/// guest memory stops being writable. Linux's copies fault there and the
+/// read returns the bytes before it, or EFAULT when there are none.
+fn prepare_read_iov<'a>(
+    pin: &fdtab::Pinned,
+    iov: &'a [libc::iovec],
+    positioned: bool,
+) -> Result<Cow<'a, [libc::iovec]>, errno::Errno> {
+    match prepare_iov(pin, iov, false, positioned) {
+        Ok(()) => Ok(Cow::Borrowed(iov)),
+        Err(errno::EFAULT) => writable_iov(pin, iov),
+        Err(error) => Err(error),
+    }
+}
+
+fn writable_iov<'a>(
+    pin: &fdtab::Pinned,
+    iov: &'a [libc::iovec],
+) -> Result<Cow<'a, [libc::iovec]>, errno::Errno> {
+    use std::os::fd::AsRawFd;
+    let fd = pin.descriptor().as_raw_fd();
+    let stream = match pin.kind() {
+        // These copy whole records out themselves, or in the host's
+        // receive: one that fits is read, one that does not is EFAULT.
+        Some(
+            Kind::Event(_)
+            | Kind::Timer(_)
+            | Kind::Signal(_)
+            | Kind::Inotify(_)
+            | Kind::Evdev(_)
+            | Kind::Kmsg(_),
+        ) => return Ok(Cow::Borrowed(iov)),
+        // A fault inside a frame would lose the ones after it.
+        Some(Kind::Sock(s)) if s.framed() => return Err(errno::EFAULT),
+        Some(Kind::Sock(s)) if !s.stream() => return Ok(Cow::Borrowed(iov)),
+        Some(Kind::Sock(_)) => true,
+        kind if super::poll::pipe(fd, kind).is_some() => true,
+        Some(
+            Kind::Regular(_)
+            | Kind::Memory(_)
+            | Kind::Ashmem(_)
+            | Kind::Random
+            | Kind::Control(_)
+            | Kind::Snapshot(_)
+            | Kind::Cgroup(_)
+            | Kind::Pty(_)
+            | Kind::ProxyFile,
+        ) => false,
+        None if !super::fuse_device::is_device(fd) => false,
+        _ => return Err(errno::EFAULT),
+    };
+    let mut writable = Vec::new();
+    let mut total = 0;
+    for vector in iov {
+        let length = super::user_memory::writable(vector.iov_base as u64, vector.iov_len)?;
+        total += length;
+        writable.push(libc::iovec {
+            iov_base: vector.iov_base,
+            iov_len: length,
+        });
+        if length < vector.iov_len {
+            break;
+        }
+    }
+    // A pipe or stream socket copies buffer by buffer, and one that only
+    // partly fits is EFAULT and stays queued. A buffer is at most a page.
+    let mut queued = 0i32;
+    if total == 0
+        || stream
+            && total < super::mem::PAGE as usize
+            // SAFETY: FIONREAD into an int of ours.
+            && unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) } == 0
+            && queued as usize > total
+    {
+        return Err(errno::EFAULT);
+    }
+    Ok(Cow::Owned(writable))
+}
+
 /// `positioned`: the transfer is at a given offset, not the file's.
 fn prepare_iov(
     pin: &fdtab::Pinned,
@@ -1645,9 +1771,16 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
         Err(error) => return error,
     };
     let vectors = vectors.as_slice();
-    if let Err(error) = prepare_iov(&pin, vectors, write, pos >= 0) {
-        return -(error as i64);
-    }
+    let prepared = if write {
+        prepare_iov(&pin, vectors, true, pos >= 0).map(|()| Cow::Borrowed(vectors))
+    } else {
+        prepare_read_iov(&pin, vectors, pos >= 0)
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return -(error as i64),
+    };
+    let vectors = &*prepared;
     if let Err(error) = rw_flags(flags) {
         return -(error as i64);
     }
@@ -1754,12 +1887,16 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
         } else {
             Cow::Borrowed(vectors)
         };
-        return description.rw(
-            pin.descriptor(),
-            &vectors,
-            (pos != -1).then_some(pos),
-            write,
-        );
+        let position = (pos != -1).then_some(pos);
+        let rw = |vectors: &[_]| description.rw(pin.descriptor(), vectors, position, write);
+        return match rw(&vectors) {
+            // As `special_pio`.
+            FAULT if !write && pos != -1 => match writable_iov(pin, &vectors) {
+                Ok(vectors) => rw(&vectors),
+                Err(error) => -(error as i64),
+            },
+            result => result,
+        };
     }
     use std::os::fd::AsRawFd;
     let actual = pin.descriptor().as_raw_fd();
@@ -1792,22 +1929,25 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
     }
     let mut total = 0i64;
     for vector in vectors {
-        let result = special_pio_kernel(
-            actual,
-            vector.iov_base as u64,
-            vector.iov_len,
-            pos + total,
-            write,
-        )
-        .unwrap_or_else(|| {
-            errno::check(unsafe {
-                if write {
-                    libc::pwrite(actual, vector.iov_base, vector.iov_len, pos + total)
-                } else {
-                    libc::pread(actual, vector.iov_base, vector.iov_len, pos + total)
-                }
-            } as i64)
-        });
+        let transfer = |length: usize| {
+            special_pio_kernel(actual, vector.iov_base as u64, length, pos + total, write)
+                .unwrap_or_else(|| {
+                    errno::check(unsafe {
+                        if write {
+                            libc::pwrite(actual, vector.iov_base, length, pos + total)
+                        } else {
+                            libc::pread(actual, vector.iov_base, length, pos + total)
+                        }
+                    } as i64)
+                })
+        };
+        let result = match transfer(vector.iov_len) {
+            FAULT if !write => match writable_iov(pin, std::slice::from_ref(vector)) {
+                Ok(vector) => transfer(vector[0].iov_len),
+                Err(error) => -(error as i64),
+            },
+            result => result,
+        };
         if result < 0 {
             return if total > 0 { total } else { result };
         }

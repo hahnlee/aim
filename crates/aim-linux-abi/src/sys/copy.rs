@@ -7,53 +7,89 @@ use crate::errno::{self, EAGAIN, EINVAL};
 
 const CHUNK: usize = 64 << 10;
 
+/// The position an offset pointer gives; None: the file's own.
+fn offset(at: u64) -> Result<Option<i64>, i64> {
+    Ok(if at == 0 {
+        None
+    } else {
+        Some(user_read!(at, i64))
+    })
+}
+
 /// Copy up to `len` bytes from `fin` to `fout`, in one read when `once`. An
 /// offset pointer, when given, is used and advanced instead of the file
-/// position.
+/// position. Nothing is read before `fout` is known to be writable.
 fn copy(fin: i32, off_in: u64, fout: i32, off_out: u64, len: usize, once: bool) -> i64 {
+    for (fd, write) in [(fin, false), (fout, true)] {
+        if let Err(error) = fs::check_access(fd, write) {
+            return -(error as i64);
+        }
+    }
+    let (mut from, mut to) = match (offset(off_in), offset(off_out)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(error), _) | (_, Err(error)) => return error,
+    };
+    let moved = transfer(fin, &mut from, fout, &mut to, len, once);
+    if moved > 0 {
+        for (at, position) in [(off_in, from), (off_out, to)] {
+            if let Some(position) = position {
+                user_write!(at, i64, position);
+            }
+        }
+    }
+    moved
+}
+
+fn transfer(
+    fin: i32,
+    from: &mut Option<i64>,
+    fout: i32,
+    to: &mut Option<i64>,
+    len: usize,
+    once: bool,
+) -> i64 {
     let mut buf = vec![0u8; CHUNK.min(len.max(1))];
     let mut done = 0usize;
     while done < len {
         let want = buf.len().min(len - done);
         let p = buf.as_mut_ptr() as u64;
-        let n = if off_in != 0 {
-            // SAFETY: guest loff_t.
-            let o = user_read!(off_in, i64);
-            let n = fs::pread64([fin as u64, p, want as u64, o as u64, 0, 0]);
-            if n > 0 {
-                // SAFETY: guest loff_t.
-                user_write!(off_in, i64, o + n);
-            }
-            n
-        } else {
-            fs::read_for_copy(fin, &mut buf[..want])
+        let n = match *from {
+            Some(at) => fs::pread64([fin as u64, p, want as u64, at as u64, 0, 0]),
+            None => fs::read_for_copy(fin, &mut buf[..want]),
         };
         if n <= 0 {
             return if done > 0 { done as i64 } else { n };
         }
-        let mut w = 0usize;
-        while w < n as usize {
-            let q = p + w as u64;
-            let left = (n as usize - w) as u64;
-            let m = if off_out != 0 {
-                // SAFETY: guest loff_t.
-                let o = user_read!(off_out, i64);
-                let m = fs::pwrite64([fout as u64, q, left, o as u64, 0, 0]);
-                if m > 0 {
-                    // SAFETY: guest loff_t.
-                    user_write!(off_out, i64, o + m);
-                }
-                m
-            } else {
-                fs::write([fout as u64, q, left, 0, 0, 0])
+        let mut w = 0i64;
+        let mut stopped = None;
+        while w < n {
+            let (q, left) = (p + w as u64, (n - w) as u64);
+            let m = match *to {
+                Some(at) => fs::pwrite64([fout as u64, q, left, at as u64, 0, 0]),
+                None => fs::write([fout as u64, q, left, 0, 0, 0]),
             };
             if m <= 0 {
-                let total = done + w;
-                return if total > 0 { total as i64 } else { m };
+                stopped = Some(m);
+                break;
             }
-            w += m as usize;
+            if let Some(at) = to {
+                *at += m;
+            }
+            w += m;
         }
-        done += n as usize;
+        done += w as usize;
+        match from {
+            Some(at) => *at += w,
+            // The file position goes back over what was not written; a pipe
+            // or a socket has none.
+            None if w < n => {
+                fs::lseek([fin as u64, (w - n) as u64, libc::SEEK_CUR as u64, 0, 0, 0]);
+            }
+            None => {}
+        }
+        if let Some(error) = stopped {
+            return if done > 0 { done as i64 } else { error };
+        }
         if once || (n as usize) < want {
             break;
         }
@@ -72,6 +108,9 @@ const SPLICE_F_NONBLOCK: u64 = 2;
 pub fn splice(a: [u64; 6]) -> i64 {
     let (fin, fout) = (a[0] as i32, a[2] as i32);
     let mut len = a[4] as usize;
+    if len == 0 {
+        return 0;
+    }
     if let Some(room) = pipe_room(fout, a[5] & SPLICE_F_NONBLOCK != 0) {
         match room {
             Ok(room) => len = len.min(room),
@@ -119,6 +158,9 @@ pub fn sendfile(a: [u64; 6]) -> i64 {
 pub fn copy_file_range(a: [u64; 6]) -> i64 {
     if a[5] != 0 {
         return -(EINVAL as i64);
+    }
+    if let Err(error) = fs::check_copy_range(a[0] as i32, a[2] as i32) {
+        return error;
     }
     copy(a[0] as i32, a[1], a[2] as i32, a[3], a[4] as usize, false)
 }
