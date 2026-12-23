@@ -585,6 +585,18 @@ A host program that removes or renames a guest directory by itself moves no
 generation. The walk may then still check that directory's permissions, but
 the operation uses the host path and misses it there.
 
+The image's directories and links are remembered per process. One restart
+looked up about 11,000 of them for the first time, 74 ms of elapsed time over
+all processes, but only 4 ms in zygote and 2 ms on the SystemServer main
+thread, so a cache shared by all processes could shorten a boot by no more than
+that. The costliest lookup was `/proc/self/fd/N`, which bionic's `realpath`
+reads: 7,600 of them took 132 ms, as an unprivileged process stat'ed the
+runtime directories behind its own `/proc` directories. A process now searches
+its own `/proc/<pid>`, `fd` and `task` without that, as Linux always lets it,
+and 7,300 took 62 ms (one diagnostic restart each). With the data directories
+remembered while a key is absent, restarts took 1280 vs 1288 ms at the median
+of eight alternating pairs, whose samples overlap.
+
 A chmod to the recorded mode no longer stores the attribute again.
 
 The same table holds the owner and mode last read of an inode (16,384 slots by

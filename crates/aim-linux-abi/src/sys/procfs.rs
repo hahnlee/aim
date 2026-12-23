@@ -2986,9 +2986,15 @@ mod tests {
                 super::stat(path, true).unwrap().unwrap().st_mode & 0o777,
                 0o700
             );
+            // No mode closes a process's own directories to it: Linux's
+            // `proc_setattr` refuses one, `proc_fd_permission` ignores it.
             assert_eq!(
                 attrs::search(path, &id, attrs::REAL, None),
-                Err(crate::errno::EACCES)
+                if path == "/proc" {
+                    Err(crate::errno::EACCES)
+                } else {
+                    Ok(())
+                }
             );
             assert_eq!(attrs::search(path, &id, attrs::FS, None), Ok(()));
         }
