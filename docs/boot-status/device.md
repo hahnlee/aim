@@ -75,10 +75,10 @@ next syscall. Original-bionic leader/worker tests check actual Darwin thread
 priorities, remote readback, foreign-UID rejection and exited TIDs (#1616;
 host tests only, no guest boot rerun, 2026-10-28).
 
-Cgroup scheduling setup retries interrupted membership/policy locks and host
+Cgroup scheduling setup retries interrupted policy locks and host
 metadata, CPU and I/O policy calls at their owners (#2363). Agent channels keep
 partial read/write progress and connection retries retain the original deadline.
-A boot-free signal-storm regression forces EINTR on a contended membership lock,
+A boot-free signal-storm regression forces EINTR on a contended policy lock,
 then covers startup refresh, controller writes and cross-process scheduler/nice/
 cgroup requests with signals on both peers: 20/20 runs with eight CPU workers.
 The original-bionic cgroup and two remote-priority tests also pass.
@@ -100,9 +100,9 @@ Measured on a loaded host (load average 90, other agents' boots running),
   level every 250 ms instead.
 
 ActivityManager's process groups constrain Darwin CPU/QoS and disk policy
-through the cgroup controllers, with freezer explicitly unavailable. Thread
-inheritance reads the shared hierarchy mapping and writes explicit overrides
-directly to the base under its lock (#2389). Host checks cover concurrent
+through the cgroup controllers, with freezer explicitly unavailable. A new
+thread copies its creator's record in the shared table without a file lock
+([membership](../cgroups.md)). Host checks cover concurrent
 births, reads, migrations, independent descendant membership and TID reuse.
 Dead-task pruning reads each process incarnation's thread record once within
 the exclusive transaction, instead of rereading it for every tid (#2485).

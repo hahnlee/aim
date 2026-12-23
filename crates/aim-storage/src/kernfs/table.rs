@@ -49,6 +49,7 @@ struct Table {
     records: [Arena; 10],
     keyring: crate::fscrypt::Keyring,
     mount_ids: AtomicU64,
+    migrations: AtomicU64,
     propagation: AtomicU64,
     pages_len: AtomicU64,
     pages: Pages,
@@ -335,7 +336,7 @@ fn mapping(key: [u8; 36], create: bool) -> io::Result<Arc<Region>> {
     Ok(region)
 }
 
-pub(super) struct Directory {
+pub(crate) struct Directory {
     region: Arc<Region>,
     key: [u8; 36],
 }
@@ -448,7 +449,11 @@ impl Directory {
 
     // A slash cannot appear in a control name. Publish the new bank only
     // after every chunk is ready, including when a writer dies mid-update.
-    pub(super) fn membership(&self, update: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    // `op` gets the current bytes and returns those to replace them with.
+    pub(crate) fn membership<R>(
+        &self,
+        op: impl FnOnce(Vec<u8>) -> io::Result<(R, Option<Vec<u8>>)>,
+    ) -> io::Result<R> {
         const CHUNK: usize = MAX - 20;
         let mut guard = self.lock()?;
         let header = OsStr::new("/members");
@@ -463,6 +468,18 @@ impl Directory {
             Ok(((old[0], len), None))
         })?;
         let chunk = |bank: u8, i: usize| format!("/members/{bank}/{i}");
+        let mut out = Vec::new();
+        for i in 0..len.div_ceil(CHUNK) {
+            self.access_locked(&mut guard, OsStr::new(&chunk(bank, i)), |old| {
+                let bytes = old.ok_or(io::ErrorKind::InvalidData)?;
+                if bytes.len() != 20 + CHUNK.min(len - out.len()) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                out.extend_from_slice(&bytes[20..]);
+                Ok(((), None))
+            })?;
+        }
+        let (result, update) = op(out)?;
         if let Some(data) = update {
             if data.len() > CHUNK * SLOTS {
                 return Err(io::ErrorKind::FileTooLarge.into());
@@ -479,20 +496,13 @@ impl Directory {
             bytes[0] = next;
             bytes[1..5].copy_from_slice(&(data.len() as u32).to_le_bytes());
             self.access_locked(&mut guard, header, |_| Ok(((), Some(bytes))))?;
-            return Ok(Vec::new());
         }
-        let mut out = Vec::new();
-        for i in 0..len.div_ceil(CHUNK) {
-            self.access_locked(&mut guard, OsStr::new(&chunk(bank, i)), |old| {
-                let bytes = old.ok_or(io::ErrorKind::InvalidData)?;
-                if bytes.len() != 20 + CHUNK.min(len - out.len()) {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                out.extend_from_slice(&bytes[20..]);
-                Ok(((), None))
-            })?;
-        }
-        Ok(out)
+        Ok(result)
+    }
+
+    /// Counts the hierarchies' task moves: odd during one.
+    pub(crate) fn migrations(&self) -> &AtomicU64 {
+        unsafe { &(*(self.region.0 as *const Table)).migrations }
     }
 
     pub(super) fn names(&self, remove: bool) -> io::Result<Vec<Vec<u8>>> {

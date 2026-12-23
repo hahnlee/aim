@@ -13,11 +13,12 @@
 //! commands) and the syscall layer (the guest's) both make groups and write
 //! control files through [`populate`] and [`write`]. Which group each task
 //! is in is boot-wide kernel state the syscall layer keeps next to the
-//! hierarchy ([`state_path`], [`Membership`]).
+//! hierarchy ([`Hierarchy`], [`Membership`]).
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 
 /// Linux errno values the control files answer with.
 pub const EPERM: i32 = 1;
@@ -799,21 +800,34 @@ pub fn group_path(dir: &Path, root: &Path) -> String {
     }
 }
 
-/// The hierarchy directory identifies one generation in the kernfs table.
-pub fn membership(root: &fs::File) -> io::Result<String> {
-    use std::os::fd::AsRawFd;
-    String::from_utf8(crate::kernfs::members(root.as_raw_fd(), None)?)
-        .map_err(|_| io::ErrorKind::InvalidData.into())
-}
+/// A hierarchy's record of its tasks' groups, in the kernfs table under
+/// the identity its directory has when opened.
+pub struct Hierarchy(crate::kernfs::table::Directory);
 
-pub fn membership_at(root: &Path) -> io::Result<String> {
-    String::from_utf8(crate::kernfs::members_at(root)?)
-        .map_err(|_| io::ErrorKind::InvalidData.into())
-}
+impl Hierarchy {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        crate::kernfs::directory(root).map(Self)
+    }
 
-pub fn set_membership(root: &fs::File, data: &[u8]) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-    crate::kernfs::members(root.as_raw_fd(), Some(data)).map(drop)
+    pub fn membership(&self) -> io::Result<String> {
+        self.0.membership(|bytes| Ok((Self::text(bytes)?, None)))
+    }
+
+    /// Replaces the membership with what `op` returns, as one step for
+    /// every reader and writer.
+    pub fn update(&self, op: impl FnOnce(&str) -> Option<String>) -> io::Result<()> {
+        self.0
+            .membership(|bytes| Ok(((), op(&Self::text(bytes)?).map(String::into_bytes))))
+    }
+
+    fn text(bytes: Vec<u8>) -> io::Result<String> {
+        String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+    }
+
+    /// The runtime's count of task moves, odd during one.
+    pub fn migrations(&self) -> &AtomicU64 {
+        self.0.migrations()
+    }
 }
 
 /// A process's start time, which tells it from a later one of the same pid.
@@ -867,12 +881,6 @@ impl Membership {
     /// Exit removes all valid records for this tid, even from an older birth.
     pub fn has_thread(text: &str, tid: i32) -> bool {
         Self::thread_entries(text, |id| id == tid).next().is_some()
-    }
-
-    /// A birth must copy an explicit group or remove a recycled TID.
-    pub fn needs_inheritance(text: &str, creator: i32, start: Start, tid: i32) -> bool {
-        Self::thread_entries(text, |id| id == creator || id == tid)
-            .any(|(id, saved, _)| id == tid || saved == start)
     }
 
     fn thread_entries(

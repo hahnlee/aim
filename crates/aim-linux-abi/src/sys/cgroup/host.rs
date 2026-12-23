@@ -115,7 +115,7 @@ pub(super) fn policies(root: &Path, m: &Membership, pid: i32) -> Result<Vec<(i32
             let state = if r == root {
                 m.clone()
             } else {
-                checked_state(&r)?
+                state::read(&r)?
             };
             Ok((c, r, state))
         })
