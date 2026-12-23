@@ -176,6 +176,24 @@ pub(super) fn sibling(host: &Path) -> Result<Option<&'static Path>, Errno> {
         siblings.find(|root| host.starts_with(root))
     }))
 }
+/// The device the guest sees of a file at `host` on host device `dev`: a
+/// [`sibling`] is mounted from a block device of its own.
+pub(super) fn guest_device(dev: i32, host: &[u8]) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(Some(configuration)) = configuration() else {
+        return dev;
+    };
+    if configuration.dev != dev {
+        return dev;
+    }
+    let below = |root: &PathBuf| {
+        let rest = host.strip_prefix(root.as_os_str().as_bytes());
+        rest.is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))
+    };
+    let at = configuration.siblings.iter().position(below);
+    // Past the minors Darwin gives volumes.
+    at.map_or(dev, |at| dev + ((at as i32 + 1) << 20))
+}
 /// [`sibling`] of an open file.
 pub(super) fn fd_sibling(fd: i32) -> Result<Option<&'static Path>, Errno> {
     crate::xrt::fd_path(fd).map_or(Ok(None), |host| sibling(&host))

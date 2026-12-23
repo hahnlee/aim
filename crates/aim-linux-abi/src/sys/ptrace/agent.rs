@@ -57,6 +57,7 @@ pub(super) const INOTIFY_ASYNC: u32 = 36;
 
 pub(super) const TIMER_SLACK: u32 = 37;
 pub(super) const MEMFD_REVALIDATE: u32 = 38;
+pub(super) const PRIVATE_FILE: u32 = 39;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -897,6 +898,7 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
         }
         VM => vm(r),
         MAPS => reply(0, |w| w.str(&procfs::maps())),
+        PRIVATE_FILE => reply(0, |w| w.bytes(&procfs::private_file(&r.str()))),
         SMAPS => reply(0, |w| w.str(&smaps::smaps(r.bool()))),
         CPU_TIMES => {
             if !crate::sys::pidns::contains(peer) {

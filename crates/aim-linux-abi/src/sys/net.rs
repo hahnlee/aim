@@ -178,6 +178,11 @@ pub struct Sock {
     /// at all: the next send without an address fails with ECONNREFUSED
     /// and disconnects it (`unix_dgram_sendmsg`).
     peer_gone: AtomicBool,
+    /// An AF_UNIX stream or seqpacket socket's host send buffer size, 0
+    /// once [`Sock::peer_reset`] was reported or for any other socket.
+    /// Darwin takes the bytes its peer has not read off the size, and
+    /// leaves them off when the peer closes.
+    send_space: std::sync::atomic::AtomicU32,
     /// Linux sockaddr of the local and peer names, when known.
     local: Mutex<Option<Vec<u8>>>,
     peer: Mutex<Option<Vec<u8>>>,
@@ -200,8 +205,32 @@ impl Sock {
         self.ty == SockType::Stream && matches!(self.family, Family::Inet(_))
     }
 
-    fn new(ty: SockType) -> Arc<Sock> {
-        Sock::of(ty, Family::Unix)
+    /// The AF_UNIX socket of host socket `fd`.
+    fn new(fd: i32, ty: SockType) -> Arc<Sock> {
+        let s = Sock::of(ty, Family::Unix);
+        s.note_send_space(fd);
+        s
+    }
+
+    fn note_send_space(&self, fd: i32) {
+        if self.ty != SockType::Dgram && matches!(self.family, Family::Unix) {
+            let size = get_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF).unwrap_or(0);
+            self.send_space.store(size as u32, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the peer closed with unread data, for which
+    /// `unix_release_sock` sets this end's `sk_err` to ECONNRESET. `take`
+    /// clears it, as `sock_error` does.
+    fn peer_reset(&self, fd: i32, take: bool) -> bool {
+        let size = self.send_space.load(Ordering::Relaxed);
+        let reset = size != 0
+            && get_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF)
+                .is_some_and(|now| (now as u32) < size);
+        if reset && take {
+            return self.send_space.swap(0, Ordering::Relaxed) != 0;
+        }
+        reset
     }
 
     fn of(ty: SockType, family: Family) -> Arc<Sock> {
@@ -223,6 +252,7 @@ impl Sock {
             shutdown: std::sync::atomic::AtomicU32::new(0),
             kept_error: std::sync::atomic::AtomicI32::new(0),
             peer_gone: AtomicBool::new(false),
+            send_space: std::sync::atomic::AtomicU32::new(0),
             local: Mutex::new(None),
             peer: Mutex::new(None),
         })
@@ -252,6 +282,7 @@ pub(super) fn save_sock(s: &Sock, w: &mut super::fork_state::Writer) {
     w.u32(s.shutdown.load(Ordering::Relaxed));
     w.i32(s.kept_error.load(Ordering::Relaxed));
     w.bool(s.peer_gone.load(Ordering::Relaxed));
+    w.u32(s.send_space.load(Ordering::Relaxed));
     w.opt(s.local.lock().unwrap().as_deref(), |w, a| w.bytes(a));
     w.opt(s.peer.lock().unwrap().as_deref(), |w, a| w.bytes(a));
     match &s.family {
@@ -310,6 +341,7 @@ pub(super) fn load_sock(r: &mut super::fork_state::Reader) -> Arc<Sock> {
     let shutdown = r.u32();
     let kept_error = r.i32();
     let peer_gone = r.bool();
+    let send_space = r.u32();
     let local = r.opt(|r| r.bytes());
     let peer = r.opt(|r| r.bytes());
     let family = match r.u32() {
@@ -349,6 +381,7 @@ pub(super) fn load_sock(r: &mut super::fork_state::Reader) -> Arc<Sock> {
     s.shutdown.store(shutdown, Ordering::Relaxed);
     s.kept_error.store(kept_error, Ordering::Relaxed);
     s.peer_gone.store(peer_gone, Ordering::Relaxed);
+    s.send_space.store(send_space, Ordering::Relaxed);
     *s.local.lock().unwrap() = local;
     *s.peer.lock().unwrap() = peer;
     s
@@ -572,7 +605,7 @@ pub fn adopt(fd: i32) {
         _ if host_ty == libc::SOCK_DGRAM => SockType::Dgram,
         _ => SockType::Stream,
     };
-    let s = Sock::new(ty);
+    let s = Sock::new(fd, ty);
     s.passcred.store(passcred, Ordering::Relaxed);
     *s.local.lock().unwrap() = local;
     fdtab::insert(fd, Kind::Sock(s));
@@ -1060,7 +1093,7 @@ pub fn socket(a: [u64; 6]) -> i64 {
                 Err(e) => return e,
             };
             setup_unix(fd, st);
-            fdtab::insert(fd, Kind::Sock(Sock::new(st)));
+            fdtab::insert(fd, Kind::Sock(Sock::new(fd, st)));
             fd
         }
         L_AF_INET | L_AF_INET6 => {
@@ -1131,7 +1164,7 @@ pub fn socket(a: [u64; 6]) -> i64 {
                 Ok(fd) => fd,
                 Err(e) => return e,
             };
-            fdtab::insert(fd, Kind::Sock(Sock::new(SockType::Dgram)));
+            fdtab::insert(fd, Kind::Sock(Sock::new(fd, SockType::Dgram)));
             fd
         }
         super::netlink::L_AF_NETLINK => {
@@ -1200,7 +1233,7 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
         set_int(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
         setup_unix(fd, st);
         fdtab::set_flags(fd, ty & L_SOCK_NONBLOCK != 0, ty & L_SOCK_CLOEXEC != 0);
-        fdtab::insert(fd, Kind::Sock(Sock::new(st)));
+        fdtab::insert(fd, Kind::Sock(Sock::new(fd, st)));
         if let Err(error) = socket_inode::allocated(fd) {
             for fd in fds {
                 fdtab::on_close(fd);
@@ -1740,8 +1773,8 @@ pub fn accept4(a: [u64; 6]) -> i64 {
     set_int(nfd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
     let peer = linux_addr_of_host(&sa, len);
     if let Some(l) = sock(&input) {
-        let s = Sock::new(l.ty);
         setup_unix(nfd, l.ty);
+        let s = Sock::new(nfd, l.ty);
         *s.local.lock().unwrap() = l.local.lock().unwrap().clone();
         s.passcred
             .store(l.passcred.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -2527,6 +2560,31 @@ fn stream_error(s: &Sock, fd: i32, r: i64, flags: u64) -> i64 {
     epipe(r, flags)
 }
 
+/// Whether a send on `s` finds it shut for sending (`SEND_SHUTDOWN`) where
+/// Darwin's shutdown failed and only the record tells ([`shutdown`]). A
+/// socket with nowhere to send to fails for that first.
+fn send_shut(s: &Sock, fd: i32, addressed: bool) -> bool {
+    const SEND_SHUTDOWN: u32 = 2;
+    if s.shutdown.load(Ordering::Relaxed) & SEND_SHUTDOWN == 0 {
+        return false;
+    }
+    let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+    let sa = (&raw mut sa).cast();
+    // SAFETY: getpeername into local storage.
+    addressed && !s.tcp() || unsafe { libc::getpeername(fd, sa, &mut len) } == 0
+}
+
+/// A send on `s` that failed with `r`: only a stream socket's EPIPE raises
+/// SIGPIPE (`sock_alloc_send_pskb`, of the others, does not).
+fn failed_send(s: Option<&Sock>, fd: i32, r: i64, flags: u64) -> i64 {
+    match s {
+        Some(s) if s.tcp() => stream_error(s, fd, r, flags),
+        Some(s) if !s.stream() => r,
+        _ => epipe(r, flags),
+    }
+}
+
 /// A send failed with EPIPE: Linux raises SIGPIPE unless MSG_NOSIGNAL.
 fn epipe(r: i64, flags: u64) -> i64 {
     if r == -32 && flags & L_MSG_NOSIGNAL == 0 {
@@ -2648,10 +2706,7 @@ fn send(
         match wait_connect(input.fd(), flags) {
             Ok(()) => r = transmit(),
             Err(error) => {
-                return match any_sock(input) {
-                    Some(s) => stream_error(&s, input.fd(), error, flags),
-                    None => epipe(error, flags),
-                };
+                return failed_send(any_sock(input).as_deref(), input.fd(), error, flags);
             }
         }
     }
@@ -2728,6 +2783,10 @@ fn transmit(
     flags: u64,
 ) -> i64 {
     let fd = input.fd();
+    let addressed = name.is_some_and(|n| n.0 != 0);
+    if let Some(s) = any_sock(input).filter(|s| send_shut(s, fd, addressed)) {
+        return failed_send(Some(&s), fd, -32, flags);
+    }
     if let Some(r) = send_other(&input, iov, name, flags) {
         return r;
     }
@@ -2801,10 +2860,12 @@ fn transmit(
         return -111;
     }
     if r < 0 {
-        return match any_sock(input).filter(|s| s.tcp()) {
-            Some(s) => stream_error(&s, fd, r, flags),
-            None => epipe(r, flags),
+        // Darwin's EINVAL from a datagram receiver shut for receiving.
+        let r = match r {
+            -22 if ty == Some(SockType::Dgram) && control.bytes.is_empty() => -32,
+            r => r,
         };
+        return failed_send(any_sock(input).as_deref(), fd, r, flags);
     }
     match ty {
         Some(SockType::SeqPacket) => {
@@ -2822,7 +2883,7 @@ fn transmit(
                     continue;
                 }
                 if n < 0 {
-                    return epipe(n, flags);
+                    return n;
                 }
                 remaining = advance(remaining, n as usize);
                 sent += n as usize;
@@ -3262,6 +3323,12 @@ fn recv(
     {
         return Err(-(kept as i64));
     }
+    if socket
+        .as_ref()
+        .is_some_and(|s| s.ty == SockType::SeqPacket && s.peer_reset(input.fd(), true))
+    {
+        return Err(-(errno::ECONNRESET as i64));
+    }
     let end = || Received {
         n: 0,
         flags: 0,
@@ -3322,6 +3389,14 @@ fn recv(
         }
         r => r,
     }?;
+    if r.n == 0
+        && iov_len(iov) != 0
+        && socket
+            .as_ref()
+            .is_some_and(|s| s.ty == SockType::Stream && s.peer_reset(input.fd(), true))
+    {
+        return Err(-(errno::ECONNRESET as i64));
+    }
     if flags & L_MSG_PEEK == 0
         && let Some(s) = socket
     {
@@ -3860,6 +3935,9 @@ pub(super) fn write_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i
     let s = any_sock(&input)?;
     if let Family::Inet(_) = &s.family {
         let write = || {
+            if send_shut(&s, fd, false) {
+                return -32;
+            }
             dhcp_to_router(fd, &s, iov, None).unwrap_or_else(|| {
                 // SAFETY: the guest's iovec buffers.
                 errno::check(unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as i32) } as i64)
@@ -4095,8 +4173,20 @@ pub fn setsockopt(a: [u64; 6]) -> i64 {
             return -(EINVAL as i64);
         };
         let v = user_try!(v);
-        let unix_datagram = any_sock(&input).is_some_and(|s| s.unix_datagram());
-        return set_buffer(fd, unix_datagram, opt, v);
+        let s = any_sock(&input);
+        let unix_datagram = s.as_ref().is_some_and(|s| s.unix_datagram());
+        let Some(s) = s.filter(|_| matches!(opt, L_SO_SNDBUF | L_SO_SNDBUFFORCE)) else {
+            return set_buffer(fd, unix_datagram, opt, v);
+        };
+        // Unknown while it changes; Darwin refuses a closed connection's.
+        let old = s.send_space.swap(0, Ordering::Relaxed);
+        let r = set_buffer(fd, unix_datagram, opt, v);
+        if r == 0 {
+            s.note_send_space(fd);
+        } else {
+            s.send_space.store(old, Ordering::Relaxed);
+        }
+        return r;
     }
     if let Some((l, o)) = int_option(level, opt) {
         let Some(v) = int() else {
@@ -4540,7 +4630,7 @@ pub(super) fn pending_error(fd: i32) -> Option<Pending> {
             return Some(Pending::PeerClosed(queued));
         }
     }
-    (host || kept).then_some(Pending::Error(queued))
+    (host || kept || s.peer_reset(fd, false)).then_some(Pending::Error(queued))
 }
 
 /// The directions shut on guest socket `fd` (its `soi_state`'s
@@ -4756,7 +4846,11 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
         (1, L_SO_ERROR) => {
             // An AF_UNIX datagram peer's close is no error.
             pending_error(fd);
-            let kept = any_sock(&input).map_or(0, |s| s.kept_error.swap(0, Ordering::Relaxed));
+            let kept =
+                any_sock(&input).map_or(0, |s| match s.kept_error.swap(0, Ordering::Relaxed) {
+                    0 if s.peer_reset(fd, true) => errno::ECONNRESET,
+                    kept => kept,
+                });
             let l = match kept {
                 0 => match get_int(fd, libc::SOL_SOCKET, libc::SO_ERROR).unwrap_or(0) {
                     0 => 0,

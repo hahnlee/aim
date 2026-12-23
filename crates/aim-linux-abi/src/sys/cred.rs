@@ -1147,21 +1147,11 @@ pub fn prlimit(nr: u64, a: [u64; 6]) -> i64 {
 /// (`ptrace`'s agent): limit `res` before `new` is set. Raising the hard
 /// limit takes the caller's CAP_SYS_RESOURCE, `may_raise`.
 pub fn own_rlimit(res: u32, new: Option<[u64; 2]>, may_raise: bool) -> Result<[u64; 2], i64> {
-    let res = res as usize;
-    if res >= RLIM_NLIMITS {
+    if res as usize >= RLIM_NLIMITS {
         return Err(-(EINVAL as i64));
     }
-    let current = match read(|id| id.rlimits[res]) {
-        Some(l) => [l.0, l.1],
-        None => {
-            let mut l = [0u64; 2];
-            let r = super::process::prlimit(261, [0, res as u64, 0, l.as_mut_ptr() as u64, 0, 0]);
-            if r < 0 {
-                return Err(r);
-            }
-            l
-        }
-    };
+    let current = read(|id| recorded_rlimit(id, res))?;
+    let res = res as usize;
     if let Some([soft, hard]) = new {
         if soft > hard {
             return Err(-(EINVAL as i64));
@@ -1178,6 +1168,24 @@ pub fn own_rlimit(res: u32, new: Option<[u64; 2]>, may_raise: bool) -> Result<[u
         }
     }
     Ok(current)
+}
+
+/// Limit `res` as `id` records it, else the host's.
+fn recorded_rlimit(id: &Identity, res: u32) -> Result<[u64; 2], i64> {
+    if let Some((soft, hard)) = id.rlimits[res as usize] {
+        return Ok([soft, hard]);
+    }
+    let mut l = [0u64; 2];
+    let r = super::process::prlimit(261, [0, res as u64, 0, l.as_mut_ptr() as u64, 0, 0]);
+    if r < 0 { Err(r) } else { Ok(l) }
+}
+
+/// Process `pid`'s limit `res`, for `/proc/<pid>/limits`.
+pub fn rlimit_of(pid: i32, res: u32) -> Result<[u64; 2], i64> {
+    if is_self(pid) {
+        return own_rlimit(res, None, false);
+    }
+    recorded_rlimit(&target(pid), res)
 }
 
 /// prlimit64 on another process of the namespace, with
@@ -1215,16 +1223,9 @@ fn prlimit_other(pid: i32, res: u64, new: u64, old: u64) -> i64 {
         };
     }
     if old != 0 {
-        let limit = match t.rlimits[res as usize] {
-            Some(l) => [l.0, l.1],
-            None => {
-                let mut l = [0u64; 2];
-                let r = super::process::prlimit(261, [0, res, 0, l.as_mut_ptr() as u64, 0, 0]);
-                if r < 0 {
-                    return r;
-                }
-                l
-            }
+        let limit = match recorded_rlimit(&t, res as u32) {
+            Ok(limit) => limit,
+            Err(e) => return e,
         };
         // SAFETY: guest struct rlimit64.
         user_write!(old, [u64; 2], limit);

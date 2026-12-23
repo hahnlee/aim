@@ -49,6 +49,8 @@ pub struct StackInfo {
     pub start_stack: u64,
     pub args: (u64, u64),
     pub env: (u64, u64),
+    /// The auxiliary vector, up to AT_NULL (`mm->saved_auxv`).
+    pub auxv: [[u64; 2]; 20],
 }
 
 /// The current program's; replaced when the process execs in place.
@@ -77,20 +79,27 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
             s.args.1,
             s.env.0,
             s.env.1,
-        ] {
+        ]
+        .into_iter()
+        .chain(s.auxv.into_iter().flatten())
+        {
             w.u64(v);
         }
     });
 }
 
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
-    if let Some(v) = r.opt(|r| [(); 7].map(|_| r.u64())) {
+    if let Some((v, auxv)) = r.opt(|r| {
+        let v = [(); 7].map(|_| r.u64());
+        (v, [(); 20].map(|_| [r.u64(), r.u64()]))
+    }) {
         note_stack(StackInfo {
             lo: v[0],
             hi: v[1],
             start_stack: v[2],
             args: (v[3], v[4]),
             env: (v[5], v[6]),
+            auxv,
         });
     }
 }
@@ -208,6 +217,25 @@ fn task_info(pid: i32) -> Option<libc::proc_taskallinfo> {
         )
     };
     (n == size).then_some(t)
+}
+
+/// Process `pid`'s user, system and runnable (running or waiting for a CPU)
+/// time in ns, all threads together. `proc_taskinfo` and rusage count in
+/// Mach time units.
+fn cpu_times(pid: i32) -> Option<[u64; 3]> {
+    // SAFETY: local buffers.
+    unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        if libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut info).cast()) != 0 {
+            return None;
+        }
+        let times = [
+            info.ri_user_time,
+            info.ri_system_time,
+            info.ri_runnable_time,
+        ];
+        Some(times.map(|t| aim_hostcall::clock::ticks_to_ns(t) as u64))
+    }
 }
 
 /// argv of a host process running `linux-run`, without its own options.
@@ -477,7 +505,10 @@ fn stat_line(p: i32, thread: Option<i32>) -> Option<String> {
             let name = thread_comm(p, tid).unwrap_or_else(|| comm(p));
             (tid, name, user, system, state)
         }
-        None => (p, comm(p), ti.pti_total_user, ti.pti_total_system, state),
+        None => {
+            let [user, system, _] = cpu_times(p)?;
+            (p, comm(p), user, system, state)
+        }
     };
     let id = super::pidns::guest_pid(id).ok()?;
     Some(format!(
@@ -1151,27 +1182,33 @@ pub(super) fn entries(names: &[(&str, u8)]) -> Vec<Entry> {
 
 const PID_ENTRIES: &[(&str, u8)] = &[
     ("attr", dir::DT_DIR),
+    ("auxv", dir::DT_REG),
     ("cgroup", dir::DT_REG),
     ("cmdline", dir::DT_REG),
     ("mem", dir::DT_REG),
     ("comm", dir::DT_REG),
+    ("cpuset", dir::DT_REG),
     ("cwd", dir::DT_LNK),
     ("environ", dir::DT_REG),
     ("exe", dir::DT_LNK),
     ("fd", dir::DT_DIR),
+    ("limits", dir::DT_REG),
     ("net", dir::DT_DIR),
     ("maps", dir::DT_REG),
     ("mountinfo", dir::DT_REG),
     ("mounts", dir::DT_REG),
     ("timerslack_ns", dir::DT_REG),
     ("oom_score_adj", dir::DT_REG),
+    ("personality", dir::DT_REG),
     ("root", dir::DT_LNK),
+    ("schedstat", dir::DT_REG),
     ("smaps", dir::DT_REG),
     ("smaps_rollup", dir::DT_REG),
     ("stat", dir::DT_REG),
     ("statm", dir::DT_REG),
     ("status", dir::DT_REG),
     ("task", dir::DT_DIR),
+    ("wchan", dir::DT_REG),
 ];
 
 /// The persistent areas of the guest-init contract (docs/guest-init-contract.md,
@@ -1270,7 +1307,7 @@ fn mountinfo(points: Vec<vfs::MountPoint>) -> String {
     points.into_iter().filter_map(|point|{
         let id=point.id;let parent=point.parent;let root=point.root.clone();
         let mut propagation=String::new();if point.shared!=0{propagation.push_str(&format!(" shared:{}",point.shared));}if point.master!=0{propagation.push_str(&format!(" master:{}",point.master));}
-        let device=std::fs::metadata(&point.host).map(|stat|stat.dev()).unwrap_or(0);
+        let device=std::fs::metadata(&point.host).map(|stat|super::regular_file::guest_device(stat.dev() as i32,point.host.as_os_str().as_encoded_bytes()) as u32 as u64).unwrap_or(0);
         mount_entry(point, &blocks).map(|(source,target,fstype,options)|{
             let rw=options.split(',').next().unwrap_or("rw");
             format!("{id} {parent} {}:{} {root} {target} {options}{propagation} - {fstype} {source} {rw}\n",(device>>24)&0xff,device&0xffffff)
@@ -1308,6 +1345,79 @@ fn comm_name(n: [u8; 16]) -> Option<String> {
 
 const NET_FILES: [&str; 6] = ["dev", "tcp", "tcp6", "udp", "udp6", "unix"];
 
+/// `/proc/<p>/schedstat`: time on a CPU, time waiting for one (ns) and
+/// times switched in. Darwin counts the wait of a process, not of each
+/// thread, so this is the main thread's file with the process's values.
+fn schedstat(p: i32) -> Option<String> {
+    let [user, system, runnable] = cpu_times(p)?;
+    let run = user + system;
+    let switches = task_info(p)?.ptinfo.pti_csw;
+    Some(format!(
+        "{run} {} {switches}\n",
+        runnable.saturating_sub(run)
+    ))
+}
+
+/// `/proc/<p>/limits` (`proc_pid_limits`).
+fn limits(p: i32) -> Option<String> {
+    const NAMES: [(&str, &str); 16] = [
+        ("Max cpu time", "seconds"),
+        ("Max file size", "bytes"),
+        ("Max data size", "bytes"),
+        ("Max stack size", "bytes"),
+        ("Max core file size", "bytes"),
+        ("Max resident set", "bytes"),
+        ("Max processes", "processes"),
+        ("Max open files", "files"),
+        ("Max locked memory", "bytes"),
+        ("Max address space", "bytes"),
+        ("Max file locks", "locks"),
+        ("Max pending signals", "signals"),
+        ("Max msgqueue size", "bytes"),
+        ("Max nice priority", ""),
+        ("Max realtime priority", ""),
+        ("Max realtime timeout", "us"),
+    ];
+    let mut out = format!(
+        "{:<25} {:<20} {:<20} {:<10}\n",
+        "Limit", "Soft Limit", "Hard Limit", "Units"
+    );
+    for (res, (name, unit)) in NAMES.into_iter().enumerate() {
+        let [soft, hard] = super::cred::rlimit_of(p, res as u32)
+            .ok()?
+            .map(|v| match v {
+                u64::MAX => "unlimited".to_owned(),
+                v => v.to_string(),
+            });
+        out.push_str(&format!("{name:<25} {soft:<20} {hard:<20} "));
+        if !unit.is_empty() {
+            out.push_str(&format!("{unit:<10}"));
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// The `/proc/<pid>` files only a process that may ptrace it reads, with
+/// mode 0400.
+const PRIVATE: [&str; 3] = ["auxv", "environ", "personality"];
+
+/// This process's file of [`PRIVATE`].
+pub(super) fn private_file(name: &str) -> Vec<u8> {
+    match name {
+        "auxv" => stack().map_or(Vec::new(), |s| {
+            s.auxv
+                .into_iter()
+                .flatten()
+                .flat_map(u64::to_le_bytes)
+                .collect()
+        }),
+        "environ" => stack().map_or(Vec::new(), |s| read_guest(s.env.0, s.env.1)),
+        "personality" => format!("{:08x}\n", super::pstate::personality_value()).into_bytes(),
+        _ => Vec::new(),
+    }
+}
+
 /// Nodes under `/proc/<p>/` (`rest` is the path after it); `thread` is the
 /// tid for `/proc/<p>/task/<tid>/` (and `/proc/<tid>/`).
 fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Node> {
@@ -1318,9 +1428,11 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
     Some(match rest {
         "" if !listed => Node::Dir(Vec::new()),
         "" => {
-            let e = PID_ENTRIES
-                .iter()
-                .filter(|(n, _)| thread.is_none() || *n != "task");
+            let e = PID_ENTRIES.iter().filter(|(n, _)| match *n {
+                "task" => thread.is_none(),
+                "schedstat" => thread.is_none_or(|t| t == p),
+                _ => true,
+            });
             Node::Dir(e.map(|(n, t)| Entry::new(1, *t, n.as_bytes())).collect())
         }
         "net" => Node::Dir(
@@ -1343,7 +1455,24 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
             let named = thread.and_then(|t| thread_comm(p, t));
             Node::File(format!("{}\n", named.unwrap_or_else(|| comm(p))).into_bytes())
         }
-        "environ" if me => Node::File(stack().map_or(Vec::new(), |s| read_guest(s.env.0, s.env.1))),
+        name if PRIVATE.contains(&name) => {
+            if me {
+                Node::File(private_file(name))
+            } else if !super::cred::may_ptrace(p, true) {
+                Node::Denied(Some(libc::S_IFREG as u32 | 0o400))
+            } else if !listed {
+                Node::File(Vec::new())
+            } else {
+                Node::File(super::ptrace::remote_private_file(p, name)?)
+            }
+        }
+        "cpuset" => Node::File(
+            format!("{}\n", super::cgroup::proc_cpuset(thread.unwrap_or(p))).into_bytes(),
+        ),
+        "limits" => Node::File(limits(p)?.into_bytes()),
+        "schedstat" if thread.is_none_or(|t| t == p) => Node::File(schedstat(p)?.into_bytes()),
+        // `proc_pid_wchan` of a task with no kernel stack to name.
+        "wchan" => Node::File(b"0".to_vec()),
         "stat" => Node::File(stat_line(p, thread)?.into_bytes()),
         "status" => Node::File(status(p, thread)?.into_bytes()),
         "statm" => Node::File(statm(p)?.into_bytes()),
@@ -1589,7 +1718,11 @@ fn sys_node(tail: &str) -> Option<Node> {
             ("net", dir::DT_DIR),
             ("vm", dir::DT_DIR),
         ])),
-        "fs" => Node::Dir(entries(&[("inotify", dir::DT_DIR)])),
+        "fs" => Node::Dir(entries(&[
+            ("inotify", dir::DT_DIR),
+            ("pipe-max-size", dir::DT_REG),
+        ])),
+        "fs/pipe-max-size" => Node::File(format!("{}\n", super::fs::PIPE_SIZE).into_bytes()),
         "fs/inotify" => Node::Dir(entries(&[("max_queued_events", dir::DT_REG)])),
         "fs/inotify/max_queued_events" => {
             Node::File(format!("{}\n", super::inotify::MAX_QUEUED_EVENTS).into_bytes())
@@ -2331,6 +2464,15 @@ fn stat_known(
         }
         Some(Node::Mem(_)) => {
             st.st_mode = libc::S_IFREG | 0o600;
+            st.st_nlink = 1;
+        }
+        Some(Node::File(_))
+            if proc_entry(&canon).is_some()
+                && PRIVATE
+                    .iter()
+                    .any(|name| canon.ends_with(&format!("/{name}"))) =>
+        {
+            st.st_mode = libc::S_IFREG | 0o400;
             st.st_nlink = 1;
         }
         Some(Node::File(_)) if canon == super::memfd::NOEXEC_SYSCTL => {

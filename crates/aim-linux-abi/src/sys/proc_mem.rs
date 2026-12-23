@@ -58,7 +58,7 @@ impl Open {
         bytes
     }
     pub(super) fn load(fd: i32) -> Result<Self, Errno> {
-        let bytes = super::control::proc_identity(fd)?;
+        let bytes = super::control::object_identity::<36>(fd, super::control::PROC_MEM)?;
         let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         Ok(Self {
             pid: word(0) as i32,
@@ -117,7 +117,7 @@ pub fn open(pid: i32, flags: u64) -> i64 {
             gid: peer.gid,
             epoch,
         };
-        let fd = super::control::proc_mem(flags, &open.encode())?;
+        let fd = super::control::identity_object(super::control::PROC_MEM, flags, &open.encode())?;
         fdtab::insert(fd, fdtab::Kind::ProcMem(open));
         Ok(fd as i64)
     })();

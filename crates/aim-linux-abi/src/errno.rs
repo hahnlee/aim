@@ -22,6 +22,7 @@ pub const EXDEV: Errno = 18;
 pub const EISDIR: Errno = 21;
 pub const EROFS: Errno = 30;
 pub const EOPNOTSUPP: Errno = 95;
+pub const ECONNRESET: Errno = 104;
 pub const ENODEV: Errno = 19;
 pub const ENOTDIR: Errno = 20;
 pub const EINVAL: Errno = 22;

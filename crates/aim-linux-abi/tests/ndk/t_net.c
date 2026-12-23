@@ -8,8 +8,10 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -405,6 +407,158 @@ static void scm_rights(void) {
   close(sv[1]);
 }
 
+static void send_fd(int sock, int fd) {
+  union {
+    struct cmsghdr h;
+    char b[CMSG_SPACE(sizeof(int))];
+  } ctl = {0};
+  struct iovec iov = {"F", 1};
+  struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof ctl};
+  struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  CHECK(sendmsg(sock, &m, 0) == 1);
+}
+
+static int receive_fd(int sock, int flags) {
+  union {
+    struct cmsghdr h;
+    char b[CMSG_SPACE(sizeof(int))];
+  } ctl;
+  char b;
+  struct iovec iov = {&b, 1};
+  struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof ctl};
+  if (recvmsg(sock, &m, flags) != 1 || !CMSG_FIRSTHDR(&m)) return -1;
+  int fd;
+  memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&m)), sizeof fd);
+  return fd;
+}
+
+// A pidfd passes over a socket and keeps referring to its process, in the
+// same process and in another.
+static void pidfd_rights(void) {
+  int sv[2], hold[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(hold) == 0);
+  pid_t child = fork();
+  if (child == 0) {
+    char b;
+    close(hold[1]);
+    read(hold[0], &b, 1);
+    _exit(7);
+  }
+  close(hold[0]);
+  int pidfd = syscall(SYS_pidfd_open, child, 0);
+  CHECK(pidfd >= 0);
+  send_fd(sv[0], pidfd);
+  int here = receive_fd(sv[1], MSG_CMSG_CLOEXEC);
+  CHECK(here >= 0 && fcntl(here, F_GETFD) == FD_CLOEXEC);
+  CHECK(syscall(SYS_pidfd_send_signal, here, 0, NULL, 0) == 0);
+  struct pollfd p = {here, POLLIN, 0};
+  CHECK(poll(&p, 1, 0) == 0);
+
+  pid_t other = fork();
+  if (other == 0) {
+    close(hold[1]);
+    close(pidfd);
+    close(here);
+    int fd = receive_fd(sv[1], 0);
+    if (fd < 0) _exit(1);
+    struct pollfd q = {fd, POLLIN, 0};
+    if (poll(&q, 1, 0) != 0) _exit(2);
+    if (syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) != 0) _exit(3);
+    if (write(sv[1], "r", 1) != 1) _exit(4);
+    if (poll(&q, 1, 5000) != 1 || !(q.revents & POLLIN)) _exit(5);
+    _exit(0);
+  }
+  send_fd(sv[0], pidfd);
+  char b;
+  CHECK(read(sv[0], &b, 1) == 1 && b == 'r');
+  close(hold[1]);
+  CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN));
+  siginfo_t info = {0};
+  CHECK(waitid(P_PIDFD, here, &info, WEXITED) == 0 && info.si_pid == child && info.si_status == 7);
+  int status = -1;
+  CHECK(waitpid(other, &status, 0) == other && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  // One whose process is gone still passes, and reports it.
+  send_fd(sv[0], pidfd);
+  int late = receive_fd(sv[1], 0);
+  p.fd = late;
+  CHECK(late >= 0 && poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+  CHECK(syscall(SYS_pidfd_send_signal, late, 0, NULL, 0) == -1 && errno == ESRCH);
+  close(late);
+  close(here);
+  close(pidfd);
+  close(sv[0]);
+  close(sv[1]);
+}
+
+// A peer that closes with unread data resets the connection: what it sent is
+// read first on a stream, then ECONNRESET once, then end of file
+// (unix_release_sock, unix_stream_read_generic, __skb_try_recv_datagram).
+static void close_with_unread_data(void) {
+  const int types[] = {SOCK_STREAM, SOCK_SEQPACKET};
+  char buf[4096] = {0};
+  for (int t = 0; t < 2; t++) {
+    // Small and large, by close, by exit of a process that holds the end.
+    for (int mode = 0; mode < 4; mode++) {
+      int sv[2];
+      CHECK(socketpair(AF_UNIX, types[t], 0, sv) == 0);
+      if (mode == 3) {
+        int size = 100000;
+        CHECK(setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
+      }
+      CHECK(write(sv[1], "back", 4) == 4);
+      CHECK(write(sv[0], buf, mode == 0 ? 32 : 3000) == (mode == 0 ? 32 : 3000));
+      if (mode == 2) {
+        pid_t child = fork();
+        if (child == 0) {
+          close(sv[0]);
+          for (;;) pause();
+        }
+        close(sv[1]);
+        int status;
+        CHECK(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child);
+      } else {
+        close(sv[1]);
+      }
+      int ep = epoll_create1(0);
+      struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT};
+      CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev) == 0);
+      CHECK(epoll_wait(ep, &ev, 1, 0) == 1 && (ev.events & EPOLLERR) && (ev.events & EPOLLHUP));
+      struct pollfd p = {sv[0], POLLIN, 0};
+      CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLERR) && (p.revents & POLLIN) && (p.revents & POLLHUP));
+      p = (struct pollfd){sv[0], 0, 0};
+      CHECK(poll(&p, 1, 0) == 1 && p.revents == (POLLERR | POLLHUP));
+      if (types[t] == SOCK_STREAM) CHECK(read(sv[0], buf, sizeof buf) == 4);
+      if (mode == 1) {
+        int error = 0;
+        socklen_t len = sizeof error;
+        CHECK(getsockopt(sv[0], SOL_SOCKET, SO_ERROR, &error, &len) == 0 && error == ECONNRESET);
+      } else {
+        CHECK(read(sv[0], buf, sizeof buf) == -1 && errno == ECONNRESET);
+      }
+      if (types[t] == SOCK_SEQPACKET) CHECK(read(sv[0], buf, sizeof buf) == 4);
+      CHECK(read(sv[0], buf, sizeof buf) == 0);
+      CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLHUP);
+      CHECK(send(sv[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+      close(ep);
+      close(sv[0]);
+    }
+    // One that read everything, or whose own data is unread here, does not.
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, types[t], 0, sv) == 0);
+    CHECK(write(sv[0], buf, 3000) == 3000 && read(sv[1], buf, sizeof buf) == 3000);
+    CHECK(write(sv[1], "back", 4) == 4);
+    close(sv[1]);
+    struct pollfd p = {sv[0], 0, 0};
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLHUP);
+    CHECK(read(sv[0], buf, sizeof buf) == 4 && read(sv[0], buf, sizeof buf) == 0);
+    close(sv[0]);
+  }
+}
+
 static void stream_passcred_and_shutdown(void) {
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -430,6 +584,68 @@ static void stream_passcred_and_shutdown(void) {
   close(sv[1]);
   CHECK(send(sv[0], "q", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
   close(sv[0]);
+}
+
+static volatile sig_atomic_t pipes;
+static void on_pipe(int sig) { (void)sig; pipes++; }
+
+// A shutdown recorded on a socket not connected yet fails later sends.
+// Only a stream socket's raise SIGPIPE.
+static void send_after_shutdown(void) {
+  void (*old)(int) = signal(SIGPIPE, on_pipe);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t al = sizeof a;
+  int r = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(bind(r, (struct sockaddr*)&a, sizeof a) == 0 && getsockname(r, (struct sockaddr*)&a, &al) == 0);
+  CHECK(shutdown(s, SHUT_WR) == -1 && errno == ENOTCONN);
+  CHECK(sendto(s, "x", 1, 0, (struct sockaddr*)&a, sizeof a) == -1 && errno == EPIPE);
+  CHECK(send(s, "x", 1, 0) == -1 && errno == EDESTADDRREQ);
+  CHECK(connect(s, (struct sockaddr*)&a, sizeof a) == 0);
+  CHECK(write(s, "x", 1) == -1 && errno == EPIPE);
+  close(s);
+  // Shut while connected.
+  s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(connect(s, (struct sockaddr*)&a, sizeof a) == 0 && shutdown(s, SHUT_WR) == 0);
+  CHECK(send(s, "x", 1, 0) == -1 && errno == EPIPE);
+  close(s);
+  close(r);
+
+  struct sockaddr_un u;
+  socklen_t ul = path_addr(&u, "shut");
+  r = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(bind(r, (struct sockaddr*)&u, ul) == 0 && shutdown(s, SHUT_WR) == 0);
+  CHECK(send(s, "x", 1, 0) == -1 && errno == ENOTCONN);
+  CHECK(sendto(s, "x", 1, 0, (struct sockaddr*)&u, ul) == -1 && errno == EPIPE);
+  close(s);
+  close(r);
+  int sv[2];
+  int types[] = {SOCK_DGRAM, SOCK_SEQPACKET};
+  for (int i = 0; i < 2; i++) {
+    CHECK(socketpair(AF_UNIX, types[i] | SOCK_CLOEXEC, 0, sv) == 0 && shutdown(sv[0], SHUT_WR) == 0);
+    CHECK(send(sv[0], "x", 1, 0) == -1 && errno == EPIPE);
+    close(sv[0]);
+    close(sv[1]);
+  }
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0 && shutdown(sv[0], SHUT_RD) == 0);
+  CHECK(send(sv[1], "x", 1, 0) == -1 && errno == EPIPE);
+  close(sv[0]);
+  close(sv[1]);
+  CHECK(pipes == 0);
+
+  // A TCP socket shut before it connects.
+  int l = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  a.sin_port = 0;
+  CHECK(bind(l, (struct sockaddr*)&a, sizeof a) == 0 && listen(l, 1) == 0);
+  CHECK(getsockname(l, (struct sockaddr*)&a, &al) == 0);
+  s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  CHECK(shutdown(s, SHUT_WR) == -1 && errno == ENOTCONN);
+  CHECK(connect(s, (struct sockaddr*)&a, sizeof a) == 0);
+  CHECK(send(s, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes == 0);
+  CHECK(write(s, "x", 1) == -1 && errno == EPIPE && pipes == 1);
+  close(s);
+  close(l);
+  signal(SIGPIPE, old);
 }
 
 static void options(void) {
@@ -579,7 +795,10 @@ int main(int argc, char** argv) {
   RUN(dgram_rights_and_credentials);
   RUN(dgram_full_receiver);
   RUN(scm_rights);
+  RUN(pidfd_rights);
+  RUN(close_with_unread_data);
   RUN(stream_passcred_and_shutdown);
+  RUN(send_after_shutdown);
   RUN(options);
   RUN(inet_loopback);
   RUN(inet_connect_again);

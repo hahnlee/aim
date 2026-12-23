@@ -782,7 +782,7 @@ pub fn build_stack(inp: &StackInputs) -> Result<u64, String> {
         id.gid[1] as u64,
     );
     let p = inp.program;
-    let auxv: Vec<(u64, u64)> = vec![
+    let auxv: [(u64, u64); 20] = [
         (AT_SYSINFO_EHDR, vdso),
         (AT_HWCAP, hwcap),
         (AT_PAGESZ, PAGE),
@@ -832,6 +832,7 @@ pub fn build_stack(inp: &StackInputs) -> Result<u64, String> {
         start_stack: start,
         args: span(&args, inp.argv),
         env: span(&envs, inp.envp),
+        auxv: auxv.map(|(k, v)| [k, v]),
     });
     Ok(start)
 }

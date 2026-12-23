@@ -199,6 +199,14 @@ pub(super) fn export_pinned(pin: Pinned) -> Result<ExportedFd, crate::errno::Err
             _pin: pin,
         });
     }
+    if let Some(Kind::PidFd(pidfd)) = pin.kind() {
+        let carrier = PathProof::new(pidfd.carrier(fd)?);
+        return Ok(ExportedFd {
+            fd: carrier.0.as_raw_fd(),
+            _proof: Some(carrier),
+            _pin: pin,
+        });
+    }
     let Some(Kind::Path(path)) = pin.kind() else {
         return Ok(ExportedFd {
             fd,
@@ -1608,6 +1616,14 @@ pub(super) fn adopt_untyped(fd: i32) {
     super::proc_mem::adopt(fd);
     if super::proc_mem::is_mem(fd) {
         return;
+    }
+    match super::wait::adopt(fd) {
+        Ok(false) => {}
+        Ok(true) => return,
+        Err(error) => {
+            crate::diag!("received pidfd {fd}: errno {error}");
+            return;
+        }
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } == 0

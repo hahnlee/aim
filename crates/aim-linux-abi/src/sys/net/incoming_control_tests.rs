@@ -173,7 +173,7 @@ fn incoming_control_socket_input_retains_original_description_after_close_reuse(
     let (original, original_peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let (replacement, replacement_peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let fd = original.into_raw_fd();
-    let state = Sock::new(SockType::Stream);
+    let state = Sock::of(SockType::Stream, Family::Unix);
     fdtab::insert(fd, Kind::Sock(state.clone()));
     fdtab::publish_guest(fd).unwrap();
     let input = SocketInput::capture(fd).unwrap();
@@ -183,7 +183,7 @@ fn incoming_control_socket_input_retains_original_description_after_close_reuse(
         fdtab::on_close(fd);
         assert_eq!(unsafe { libc::close(fd) }, 0);
         assert_eq!(unsafe { libc::dup2(replacement.as_raw_fd(), fd) }, fd);
-        fdtab::insert(fd, Kind::Sock(Sock::new(SockType::Dgram)));
+        fdtab::insert(fd, Kind::Sock(Sock::new(fd, SockType::Dgram)));
         fdtab::publish_guest(fd).unwrap();
     }
     assert!(Arc::ptr_eq(&any_sock(&input).unwrap(), &state));
@@ -236,7 +236,7 @@ fn incoming_control_fragmented_seqpacket_eof_closes_undeliverable_rights() {
     }
     let (sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
     let fd = receiver.as_raw_fd();
-    fdtab::insert(fd, Kind::Sock(Sock::new(SockType::SeqPacket)));
+    fdtab::insert(fd, Kind::Sock(Sock::new(fd, SockType::SeqPacket)));
     let (proof, observer) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut byte = [1u8];
     let mut iov = [libc::iovec {

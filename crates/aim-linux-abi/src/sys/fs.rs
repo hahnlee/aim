@@ -1773,6 +1773,39 @@ pub fn writev(a: [u64; 6]) -> i64 {
     errno::check(unsafe { libc::writev(a[0] as i32, v.as_ptr(), v.len() as i32) } as i64)
 }
 
+/// vmsplice(2) as a copy: into a pipe what it has room for, waiting only
+/// while it is full, or out of one, as readv. The pages are never shared.
+pub fn vmsplice(a: [u64; 6]) -> i64 {
+    let fd = a[0] as i32;
+    if a[3] & !0xf != 0 {
+        return -(EINVAL as i64);
+    }
+    let pin = match fdtab::pin_guest(fd) {
+        Ok(pin) => pin,
+        Err(error) => return -(error as i64),
+    };
+    use std::os::fd::AsRawFd;
+    let end = super::poll::pipe(pin.descriptor().as_raw_fd(), pin.kind());
+    let v = match super::user_memory::iovs(a[1], a[2]) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let total: u64 = v.iter().map(|v| v.iov_len as u64).sum();
+    match end {
+        None => -(EBADF as i64),
+        Some(_) if total == 0 => 0,
+        Some(super::poll::PipeEnd::Read) => special_read(fd, &v, false).unwrap_or(-(EBADF as i64)),
+        Some(_) => match super::copy::pipe_room(
+            pin.descriptor().as_raw_fd(),
+            a[3] & super::copy::SPLICE_F_NONBLOCK != 0,
+        ) {
+            Some(Err(error)) => error,
+            Some(Ok(room)) => special_write(fd, &cut(&v, room as u64)).unwrap_or(-(EBADF as i64)),
+            None => -(EBADF as i64),
+        },
+    }
+}
+
 /// `v` cut to what [`space::charge`] lets a write to `fd` put on its volume.
 fn charge_iov(fd: i32, v: &[libc::iovec]) -> Result<Cow<'_, [libc::iovec]>, i64> {
     let total = v
@@ -2202,6 +2235,20 @@ fn attrs_host(r: &vfs::Resolved) -> attrs::Host<'_> {
 }
 
 /// Host stat of an fd, with the guest's ownership view.
+/// [`stat_fd`] with the device the guest sees.
+fn stat_fd_guest(fd: i32) -> Result<libc::stat, i64> {
+    let mut st = stat_fd(fd)?;
+    // An open regular file of /data is known as one.
+    if !matches!(fdtab::get(fd), Some(Kind::Regular(_)))
+        && super::regular_file::verity_capable(st.st_dev).map_err(|error| -(error as i64))?
+        && let Some(host) = crate::xrt::fd_path(fd)
+    {
+        use std::os::unix::ffi::OsStrExt;
+        st.st_dev = super::regular_file::guest_device(st.st_dev, host.as_os_str().as_bytes());
+    }
+    Ok(st)
+}
+
 fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     let pin = fdtab::pin_guest_io(fd).map_err(|error| -(error as i64))?;
     use std::os::fd::AsRawFd;
@@ -2333,7 +2380,7 @@ fn stat_host_fd(fd: i32) -> Result<libc::stat, i64> {
 }
 
 pub fn fstat(a: [u64; 6]) -> i64 {
-    match stat_fd(a[0] as i32) {
+    match stat_fd_guest(a[0] as i32) {
         Ok(st) => put_stat(&st, a[1]),
         Err(e) => e,
     }
@@ -2352,7 +2399,7 @@ fn stat_at_as(
 ) -> Result<libc::stat, i64> {
     if path.is_empty() {
         return if flags & AT_EMPTY_PATH != 0 {
-            stat_fd(dirfd)
+            stat_fd_guest(dirfd)
         } else {
             Err(-(ENOENT as i64))
         };
@@ -2377,7 +2424,9 @@ fn stat_at_as(
         attrs::search(dir, id, attrs::FS, stat)
     })
     .map_err(|e| -(e as i64))?;
-    stat_resolved_known(&r, follow, known)
+    let mut st = stat_resolved_known(&r, follow, known)?;
+    st.st_dev = super::regular_file::guest_device(st.st_dev, r.host.as_bytes());
+    Ok(st)
 }
 
 /// stat of the directory a resolved path is in, with the guest's
@@ -3127,6 +3176,23 @@ const F_GETPIPE_SZ: u64 = 1032;
 const F_ADD_SEALS: u64 = 1033;
 const F_GET_SEALS: u64 = 1034;
 
+const CAP_SYS_RESOURCE: u32 = 24;
+/// What a Darwin pipe holds, `/proc/sys/fs/pipe-max-size`.
+pub(super) const PIPE_SIZE: i64 = 65536;
+
+/// What the pipe `fd` holds: a named FIFO, a pair of sockets to Darwin,
+/// holds less. None: no pipe.
+fn pipe_capacity(fd: i32) -> Option<i64> {
+    super::poll::pipe(fd, fdtab::get(fd).as_ref())?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat into a local.
+    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(if st.st_nlink == 0 && st.st_dev == 0 {
+        PIPE_SIZE
+    } else {
+        8192
+    })
+}
+
 // Darwin's open-file-description locks (sys/fcntl.h, private).
 const DARWIN_F_OFD_SETLK: i32 = 90;
 pub(super) const DARWIN_F_OFD_SETLKW: i32 = 91;
@@ -3412,16 +3478,14 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
             F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
                 lock(fd, cmd, arg)
             }
-            // Pipe capacity is fixed on Darwin; report the request as met.
-            F_SETPIPE_SZ | F_GETPIPE_SZ => {
-                if libc::fcntl(fd, libc::F_GETFD) < 0 {
-                    -(EBADF as i64)
-                } else if cmd == F_SETPIPE_SZ {
-                    (arg as i64).max(65536)
-                } else {
-                    65536
-                }
-            }
+            F_SETPIPE_SZ | F_GETPIPE_SZ => match pipe_capacity(fd) {
+                None => -(EBADF as i64),
+                Some(size) if cmd == F_GETPIPE_SZ || arg as u32 as i64 <= size => size,
+                Some(_) if arg as u32 > 1 << 31 => -(EINVAL as i64),
+                // Darwin's pipes do not grow: past the most there is.
+                Some(_) if super::cred::capable(CAP_SYS_RESOURCE) => -(errno::ENOMEM as i64),
+                Some(_) => -EPERM,
+            },
             F_ADD_SEALS => memfd::add_seals(fd, arg as u32),
             F_GET_SEALS => memfd::get_seals(fd),
             _ => {

@@ -14,11 +14,14 @@
 //! exit on, so a wait for the reap alone (an interest in no events, or the
 //! reap's edge for an edge-triggered one) is on the pidfd's [`ReapWatch`].
 //! Darwin does not pass kqueues to a forked child; [`after_fork_child`]
-//! recreates the pidfds there.
+//! recreates the pidfds there. Nor can one be sent to another process
+//! (`SCM_RIGHTS`, binder): what is sent is a carrier with the pidfd's
+//! process, which the receiver replaces with a pidfd of its own ([`adopt`]).
 
 use super::fdtab::{self, Kind};
 use aim_storage::process_namespace::ProcessIdentity;
 use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::errno::{self, EAGAIN, EBADF, EINVAL, ESRCH};
@@ -473,6 +476,25 @@ impl PidFd {
         new_pidfd_kqueue(self.pid, !self.reaped()).map_err(|error| -error as errno::Errno)
     }
 
+    /// What a transfer of pidfd `fd` sends in its place.
+    pub(super) fn carrier(&self, fd: i32) -> Result<OwnedFd, errno::Errno> {
+        // SAFETY: F_GETFL of the pidfd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(errno::last());
+        }
+        let mut bytes = [0; CARRIER];
+        bytes[..8].copy_from_slice(&self.id.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.process.start_seconds.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.process.start_microseconds.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.pid.to_le_bytes());
+        bytes[28] = (flags & libc::O_NONBLOCK != 0) as u8;
+        let raw =
+            super::control::identity_object(super::control::PIDFD, super::fs::O_CLOEXEC, &bytes)?;
+        // SAFETY: the new object's descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+
     /// Whether the process was reaped: no process has its pid and start.
     fn reaped(&self) -> bool {
         ProcessIdentity::running_strict(self.pid).map_or(true, |p| p != self.process)
@@ -510,6 +532,40 @@ impl PidFd {
             reap: Mutex::new(None),
         })
     }
+}
+
+/// The size of a pidfd's carrier.
+const CARRIER: usize = 32;
+
+/// Replaces a received pidfd's carrier `fd` with a pidfd; false when `fd`
+/// is something else.
+pub(super) fn adopt(fd: i32) -> Result<bool, errno::Errno> {
+    let Ok(bytes) = super::control::object_identity::<CARRIER>(fd, super::control::PIDFD) else {
+        return Ok(false);
+    };
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let pid = word(24) as u32 as i32;
+    let pidfd = Arc::new(PidFd {
+        id: word(0),
+        pid,
+        process: ProcessIdentity {
+            host_pid: pid,
+            start_seconds: word(8),
+            start_microseconds: word(16),
+        },
+        reap: Mutex::new(None),
+    });
+    // SAFETY: a fresh kqueue takes the carrier's number.
+    unsafe {
+        let descriptor = libc::fcntl(fd, libc::F_GETFD);
+        let queue = OwnedFd::from_raw_fd(pidfd.reopen()?);
+        if descriptor < 0 || libc::dup2(queue.as_raw_fd(), fd) < 0 {
+            return Err(errno::last());
+        }
+        fdtab::set_flags(fd, bytes[28] != 0, descriptor & libc::FD_CLOEXEC != 0);
+    }
+    fdtab::insert(fd, Kind::PidFd(pidfd));
+    Ok(true)
 }
 
 /// A hidden kqueue that polls readable once a pidfd's process is reaped,

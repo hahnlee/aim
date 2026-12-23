@@ -97,7 +97,7 @@ fn transfer(
     done as i64
 }
 
-const SPLICE_F_NONBLOCK: u64 = 2;
+pub(super) const SPLICE_F_NONBLOCK: u64 = 2;
 
 /// splice(2) moves what one pass gives, as Linux does: into a pipe at most
 /// the room it has (waiting only while it is full), out of a pipe or a
@@ -124,7 +124,7 @@ pub fn splice(a: [u64; 6]) -> i64 {
 /// reports a pipe's buffer as `st_blksize` and what it holds as
 /// `st_size`. While it is full: EAGAIN when `nonblock`, else the wait for
 /// room. None when `fd` is no pipe.
-fn pipe_room(fd: i32, nonblock: bool) -> Option<Result<usize, i64>> {
+pub(super) fn pipe_room(fd: i32, nonblock: bool) -> Option<Result<usize, i64>> {
     loop {
         // SAFETY: fstat and poll of a guest fd into locals.
         unsafe {

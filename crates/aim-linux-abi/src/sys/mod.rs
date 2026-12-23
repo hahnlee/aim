@@ -344,6 +344,7 @@ fn handle(ctx: &mut GuestContext, nr: u64, a: [u64; 6]) -> i64 {
         286 => fs::preadv(false, true, a),
         287 => fs::preadv(true, true, a),
         71 => copy::sendfile(a),
+        75 => fs::vmsplice(a),
         76 => copy::splice(a),
         78 => fs::readlinkat(a),
         79 => fs::newfstatat(a),
