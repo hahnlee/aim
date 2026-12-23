@@ -234,9 +234,9 @@ fn socket_path(fd: RawFd, peer: bool) -> Result<PathBuf, Errno> {
     Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 pub fn marker(fd: RawFd) -> Option<i32> {
-    // An fd table entry of another kind than a socket needs no getsockopt.
-    use super::fdtab::Kind;
-    if !matches!(super::fdtab::get(fd), None | Some(Kind::Sock(_))) {
+    // An fd with a table entry was classified: `net::adopt` records no
+    // marked socket.
+    if super::fdtab::get(fd).is_some() {
         return None;
     }
     let value = raw_marker(fd)?;

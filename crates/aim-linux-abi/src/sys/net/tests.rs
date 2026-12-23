@@ -51,6 +51,32 @@ fn a_unix_kept_error_comes_before_or_after_the_queue_by_type() {
     }
 }
 
+/// A write borrows an AF_UNIX datagram socket's fd, and duplicates that of
+/// a stream one, which can wait for its peer.
+#[test]
+fn a_write_borrows_only_a_datagram_socket() {
+    use super::*;
+    use std::os::fd::AsRawFd;
+    let _view = crate::vfs::test_view();
+    for (ty, borrowed) in [(2u64, true), (1, false)] {
+        let mut pair = [0i32; 2];
+        let made = socketpair([1, ty | 0o2000000, 0, pair.as_mut_ptr() as u64, 0, 0]);
+        assert_eq!(made, 0);
+        let pin = fdtab::pin_guest_write(pair[0]).unwrap();
+        assert_eq!(pin.descriptor().as_raw_fd() == pair[0], borrowed);
+        drop(pin);
+        let (fd, peer) = (pair[0] as u64, pair[1] as u64);
+        let written = super::super::fs::write([fd, b"line".as_ptr() as u64, 4, 0, 0, 0]);
+        assert_eq!(written, 4);
+        let mut buffer = [0u8; 8];
+        let received = recvfrom([peer, buffer.as_mut_ptr() as u64, 8, 0, 0, 0]);
+        assert_eq!(received, 4);
+        for fd in pair {
+            assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+}
+
 /// A raw socket's read() is `raw_recvmsg`'s, which returns a pending
 /// error before any datagram (`skb_recv_datagram`). Darwin opens raw
 /// sockets only for root, so the raw socket here is a UDP host socket

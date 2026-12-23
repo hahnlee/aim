@@ -12,8 +12,20 @@ and payload vectors together and check O_NONBLOCK only for receive-shut
 datagram sockets. The Linux credentials record fits in a 32-byte stack
 buffer and is copied directly to guest memory.
 
-A socket pin checks its original slot before scanning for other aliases
-and shares one FUSE marker lookup across device and file checks. Vectored
+A write to an AF_UNIX datagram socket borrows the guest's descriptor, as
+regular file I/O does: Darwin's send on one never waits
+([#3434](https://github.com/hahnlee/aim/issues/3434)), so a close waits only
+for the call. Other socket I/O pins a duplicate. A socket in the descriptor
+table is known to carry no FUSE marker and is not asked. In a guest benchmark
+(ABBA boots, against 64348efc6) `__android_log_write` took 1.84 vs 1.03 µs
+and a `writev` to a datagram socket pair 1.36 vs 0.60 µs of thread CPU.
+In restart profiles (three boots per build), log writes from the start of
+SystemServer to boot completion fell from 16 to 6 ms on its main thread, and
+`writev` in all guest processes from 104 to 61 ms per recorded boot. Median
+boot completion over eight alternating pairs was 1,505 vs 1,488 ms on first
+boot and 1,300 vs 1,288 ms on restart, with overlapping samples.
+
+A socket pin checks its original slot before scanning for other aliases. Vectored
 payloads are gathered directly into the owned buffer. Four alternating
 pairs of standalone AF_UNIX datagram tests (16 batches of 5,000 verified
 128-byte writev/read round trips per build and load) measured 3.77 to

@@ -1145,6 +1145,28 @@ pub(super) fn ashmem(fd: i32) -> Option<std::io::Result<Arc<super::ashmem::Open>
     Some(open.region(fd).map(|_| open.clone()))
 }
 
+/// Pin `fd` for one write: an AF_UNIX datagram socket's fd is borrowed too.
+/// Darwin's send on one never waits, for a full receiver fails it with
+/// ENOBUFS.
+pub fn pin_guest_write(fd: i32) -> Result<Pinned, crate::errno::Errno> {
+    if let Some(borrow) = try_borrow(fd) {
+        require_guest_visible(fd)?;
+        let kind = get(fd);
+        if matches!(&kind, Some(Kind::Sock(socket)) if socket.unix_datagram()) {
+            return Ok(Pinned {
+                source: fd,
+                descriptor: None,
+                kind,
+                socket_allowed: true,
+                fuse: None,
+                borrowed: Some(borrow),
+                regular_access: None,
+            });
+        }
+    }
+    pin_guest_io(fd)
+}
+
 /// Pin `fd` for one non-blocking I/O call (read, write, seek, stat). A regular
 /// file's fd is borrowed in place, without the duplicate and close a pin costs;
 /// a closer waits for the borrow (regular file I/O always finishes). Other fds,
