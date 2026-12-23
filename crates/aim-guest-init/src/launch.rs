@@ -604,6 +604,10 @@ fn open_file(spec: &FileSpec) -> Result<OwnedFd, String> {
         FileMode::Write => libc::O_WRONLY,
         FileMode::ReadWrite => libc::O_RDWR,
     };
+    // A kernel file has no host file to open.
+    if let Ok(fd) = aim_storage::kernfs::open::control(&spec.host, flags) {
+        return Ok(fd.into());
+    }
     let c_path = CString::new(spec.host.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     // SAFETY: open of a host path.
     let fd = unsafe { libc::open(c_path.as_ptr(), flags | libc::O_CLOEXEC) };

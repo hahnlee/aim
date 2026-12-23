@@ -193,12 +193,12 @@ impl Drop for Fixture {
             self.system.detach_package_bootstrap(&bridge).unwrap();
         }
         for original in &self.original {
-            self.driver.release(original.proc_handle());
+            original.shutdown().unwrap();
         }
         if let Some(context) = &self.context {
             context.shutdown().unwrap();
         }
-        self.driver.release(self.native.proc_handle());
+        self.native.shutdown().unwrap();
         std::fs::remove_dir_all(&self.root).unwrap();
     }
 }

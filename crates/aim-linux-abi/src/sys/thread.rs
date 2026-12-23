@@ -621,6 +621,7 @@ pub(super) mod fork_wait;
 
 pub(super) fn rebind_fork_child(ctx: &mut GuestContext) {
     let stacks = current().unwrap().stacks.lock().unwrap().take().unwrap();
+    stacks.install_altstack();
     with_table_mut(|table| {
         if table.len() > 1 {
             super::futex::discard_parent_waiters();

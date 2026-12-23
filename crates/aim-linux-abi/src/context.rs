@@ -299,8 +299,17 @@ impl HostStacks {
         cursor.is_multiple_of(8) && (self.scs()..=self.scs() + SCS_SIZE as u64).contains(&cursor)
     }
 
-    fn altstack(&self) -> u64 {
-        self.base + (SCS_GUARD * 2 + SCS_SIZE) as u64
+    /// Run the calling thread's host handlers on this alternate stack. A
+    /// Darwin fork child starts without its parent's.
+    pub(crate) fn install_altstack(&self) {
+        let ss = libc::stack_t {
+            ss_sp: (self.base + (SCS_GUARD * 2 + SCS_SIZE) as u64) as *mut _,
+            ss_size: ALTSTACK_SIZE,
+            ss_flags: 0,
+        };
+        // SAFETY: the stack lies in this value's mapping.
+        let r = unsafe { libc::sigaltstack(&ss, std::ptr::null_mut()) };
+        assert_eq!(r, 0, "sigaltstack: {}", std::io::Error::last_os_error());
     }
 }
 
@@ -319,12 +328,7 @@ pub unsafe fn bind(ctx: *mut GuestContext, tp: u64) -> HostStacks {
         slot_ptr(slot::TP).write(tp);
         slot_ptr(slot::ENTRY).write(linux_abi_syscall_entry as usize as u64);
         slot_ptr(slot::SCS).write(st.scs());
-        let ss = libc::stack_t {
-            ss_sp: st.altstack() as *mut _,
-            ss_size: ALTSTACK_SIZE,
-            ss_flags: 0,
-        };
-        libc::sigaltstack(&ss, std::ptr::null_mut());
+        st.install_altstack();
         // The slots must be what libpthread thinks they are.
         assert_eq!(
             libc::pthread_getspecific(slot::CTX_KEY as libc::pthread_key_t) as u64,

@@ -100,7 +100,8 @@ impl Bridge {
         })
     }
 
-    pub fn register_content_observer(&self, uri: &str, observer: Binder, user_id: i32) {
+    /// Whether system_server took `observer`.
+    pub fn register_content_observer(&self, uri: &str, observer: Binder, user_id: i32) -> bool {
         let args = iub::RegisterContentObserver {
             uri: Some(uri.into()),
             notify_for_descendants: false,
@@ -111,7 +112,8 @@ impl Bridge {
             iub::REGISTER_CONTENT_OBSERVER,
             |p| args.write(p),
             iub::read_register_content_observer_reply,
-        );
+        )
+        .is_some()
     }
 
     pub fn update_configuration(&self, ui_mode: i32) {

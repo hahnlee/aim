@@ -2127,7 +2127,16 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
         if !fdtab::visible(n) {
             return Some(-(ENOENT as i64));
         }
-        if fdtab::path_reference(n).is_some() || super::control::shared(fdtab::get(n).as_ref()) {
+        // An object's own fd is an anon inode, though it can name its pin.
+        let on_bpffs = || {
+            !super::bpf::is_object(n)
+                && fd_guest_path(n)
+                    .is_ok_and(|p| matches!(vfs::open_mount(&p), vfs::OpenMount::Bpf))
+        };
+        if fdtab::path_reference(n).is_some()
+            || super::control::shared(fdtab::get(n).as_ref())
+            || on_bpffs()
+        {
             let guest = match fd_guest_path(n) {
                 Ok(path) => path,
                 Err(e) => return Some(-(e as i64)),

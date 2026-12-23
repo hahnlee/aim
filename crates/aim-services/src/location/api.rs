@@ -1015,6 +1015,7 @@ impl LocationManagerService {
             )
             .unwrap_or(false);
         if !registered {
+            self.env.process.drop_callback(receiver);
             return None;
         }
         let env = self.env.clone();

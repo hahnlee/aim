@@ -82,7 +82,7 @@ impl ProxyProvider {
     pub fn bind(&self, strong: Arc<Strong>, package: String, extra_tags: Option<String>) {
         let mut s = self.state.lock().unwrap();
         s.generation += 1;
-        let node = self.process.add_service(Arc::new(Manager {
+        let node = self.process.add_callback(Arc::new(Manager {
             proxy: self.this.clone(),
             generation: s.generation,
         }));
@@ -95,7 +95,12 @@ impl ProxyProvider {
             manager: Some(node),
         }
         .write(&mut data);
-        let _ = strong.transact(provider::SET_LOCATION_PROVIDER_MANAGER, &data, true);
+        if strong
+            .transact(provider::SET_LOCATION_PROVIDER_MANAGER, &data, true)
+            .is_err()
+        {
+            self.process.drop_callback(node);
+        }
         if let Some(request) = s.request.clone().filter(|r| r != &ProviderRequest::empty()) {
             send_request(&strong, &request);
         }

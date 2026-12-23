@@ -9,7 +9,13 @@ use crate::{
     errno::{self, Errno},
     vfs,
 };
-use aim_storage::kernfs::{self, ProcessLock};
+use aim_storage::{
+    kernfs::{
+        self,
+        open::{self, CONTROL, Header, PAGE},
+    },
+    shm::View,
+};
 use std::{
     ffi::{CString, OsStr},
     os::unix::ffi::OsStrExt,
@@ -78,69 +84,31 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
 // descriptor releases it, including after fork, exec or SCM_RIGHTS.
 pub(super) const PROC_MEM: u64 = u64::from_le_bytes(*b"AIMmem01");
 pub(super) const PIDFD: u64 = u64::from_le_bytes(*b"AIMpfd01");
-const MAGIC: u64 = u64::from_le_bytes(*b"AIMctl01");
 const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc03");
-const PAGE: usize = 16384;
-const _: () = assert!(std::mem::size_of::<Header>() <= PAGE);
-#[repr(C)]
-struct Header {
-    magic: u64,
-    size: u64,
-    offset: AtomicI64,
-    flags: AtomicI32,
-    length: u32,
-    path: [u8; libc::PATH_MAX as usize],
-    owner_len: u32,
-    reply: AtomicU64,
-    reply_kind: AtomicI32,
-    position: ProcessLock,
-}
 
-impl Header {
-    // Each reply is a scalar or the fixed SELinux access decision. Publish
-    // the scalar atomically so an interrupted writer cannot strand readers.
-    fn reply(&self) -> Option<Vec<u8>> {
-        match self.reply_kind.load(Acquire) {
-            1 => Some(format!("{}\n", self.reply.load(Relaxed)).into_bytes()),
-            2 => Some(format!("{}\n", self.reply.load(Relaxed) as i64).into_bytes()),
-            3 => Some(super::selinuxfs::access_reply()),
-            _ => None,
-        }
-    }
-
-    // Page-sized snapshots keep their contents on a separate mappable page.
-    fn payload_start(&self) -> usize {
-        if self.size == PAGE as u64 && self.owner_len == 0 {
-            PAGE
-        } else {
-            std::mem::size_of::<Header>()
-        }
-    }
-    fn len(&self) -> i64 {
-        self.reply().map_or(self.size as i64, |v| v.len() as i64)
+// Each reply is a scalar or the fixed SELinux access decision. Publish
+// the scalar atomically so an interrupted writer cannot strand readers.
+fn reply(h: &Header) -> Option<Vec<u8>> {
+    match h.reply_kind.load(Acquire) {
+        1 => Some(format!("{}\n", h.reply.load(Relaxed)).into_bytes()),
+        2 => Some(format!("{}\n", h.reply.load(Relaxed) as i64).into_bytes()),
+        3 => Some(super::selinuxfs::access_reply()),
+        _ => None,
     }
 }
+fn len(h: &Header) -> i64 {
+    reply(h).map_or(h.size as i64, |v| v.len() as i64)
+}
 
-struct Mapping(*mut Header, usize);
+struct Mapping(View, usize);
 impl Mapping {
     fn map(fd: i32) -> Result<Self, Errno> {
         Self::extent(fd, PAGE)
     }
     fn extent(fd: i32, len: usize) -> Result<Self, Errno> {
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(errno::last());
-        }
-        Ok(Self(ptr.cast(), len))
+        View::map(fd, 0, len)
+            .map(|view| Self(view, len))
+            .map_err(error)
     }
     fn snapshot(fd: i32) -> Result<Self, Errno> {
         let stat = attrs::host_stat(attrs::Host::Fd(fd))?;
@@ -161,23 +129,15 @@ impl Mapping {
         // SAFETY: only the header is mutable. The extent includes its padding.
         unsafe {
             let start = self.header().payload_start();
-            std::slice::from_raw_parts(self.0.cast::<u8>().add(start), self.1 - start)
+            std::slice::from_raw_parts(self.0.ptr().add(start), self.1 - start)
         }
     }
 
     fn header(&self) -> &Header {
         // SAFETY: the mapping owns a full page until Drop.
-        unsafe { &*self.0 }
+        unsafe { &*self.0.ptr().cast() }
     }
 }
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        unsafe {
-            libc::munmap(self.0.cast(), self.1);
-        }
-    }
-}
-
 // SAFETY: the mapping belongs to no thread. Processes sharing the open
 // description change its header only through atomics.
 unsafe impl Send for Mapping {}
@@ -218,8 +178,8 @@ fn tag(fd: i32) -> Option<(u64, PathBuf)> {
     }
     let map = Mapping::map(fd).ok()?;
     let h = map.header();
-    if !matches!(h.magic, MAGIC | SNAPSHOT)
-        || h.size > (st.st_size as usize - std::mem::size_of::<Header>()) as u64
+    if !matches!(h.magic, CONTROL | SNAPSHOT)
+        || h.size > (st.st_size as usize - size_of::<Header>()) as u64
     {
         return None;
     }
@@ -241,7 +201,7 @@ pub(super) fn carrier(host: &Path, flags: u64) -> Result<i32, Errno> {
     if flags & super::fs::O_PATH != 0 {
         return fdtab::PathDescription::open_control(host, flags);
     }
-    create(host, flags, None, None, MAGIC).map(|(fd, _)| fd)
+    create(host, flags, None, None, CONTROL).map(|(fd, _)| fd)
 }
 
 pub(super) fn snapshot(guest: &str, data: &[u8], flags: u64) -> i64 {
@@ -266,45 +226,25 @@ fn create(
     magic: u64,
 ) -> Result<(i32, Mapping), Errno> {
     use std::os::fd::{AsRawFd, IntoRawFd};
-    let size = data.map_or(0, |bytes| bytes.len());
+    let data = data.unwrap_or_default();
     let mut writer = super::fork_state::Writer::default();
     if let Some(k) = owner {
         super::knob::save(&k, &mut writer);
     }
     let owner = writer.into_bytes();
-    let len = (std::mem::size_of::<Header>() + owner.len() + size).next_multiple_of(PAGE);
-    let bytes = host.as_os_str().as_bytes();
-    if bytes.len() >= libc::PATH_MAX as usize {
-        return Err(errno::from_darwin(libc::ENAMETOOLONG));
-    }
-    let owned = super::shared_object::create(len)?;
-    let fd = owned.as_raw_fd();
-    let map = Mapping::extent(fd, len)?;
-    // SAFETY: newly created zeroed memory, not yet published.
-    let h = unsafe { &mut *map.0 };
-    h.magic = magic;
-    h.size = size as u64;
-    h.owner_len = owner.len().try_into().map_err(|_| errno::E2BIG)?;
-    h.flags.store(super::fs::open_flags_to_host(flags), Relaxed);
-    h.length = bytes.len() as u32;
-    h.path[..bytes.len()].copy_from_slice(bytes);
-    if let Some(bytes) = data {
-        // The immutable payload follows the header in this private mapping.
-        unsafe {
-            let dest = map.0.cast::<u8>().add(h.payload_start());
-            std::ptr::copy_nonoverlapping(owner.as_ptr(), dest, owner.len());
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(owner.len()), size);
-        }
-    }
+    let host_flags = super::fs::open_flags_to_host(flags);
+    let (file, view) = open::create(magic, host, host_flags, &owner, data).map_err(error)?;
+    let len = (size_of::<Header>() + owner.len() + data.len()).next_multiple_of(PAGE);
+    let map = Mapping(view, len);
     let cloexec = if flags & super::fs::O_CLOEXEC != 0 {
         libc::FD_CLOEXEC
     } else {
         0
     };
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, cloexec) } < 0 {
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, cloexec) } < 0 {
         return Err(errno::last());
     }
-    Ok((owned.into_raw_fd(), map))
+    Ok((file.into_raw_fd(), map))
 }
 
 /// An object of kind `magic` that is only its identity: an open
@@ -385,7 +325,7 @@ pub(super) fn seek(fd: i32, path: Option<&Path>, offset: i64, whence: i32) -> i6
                 })
                 .map_or(-(errno::EINVAL as i64), |old| old + offset);
         }
-        (libc::SEEK_END, None) if map.header().magic == SNAPSHOT => map.header().len(),
+        (libc::SEEK_END, None) if map.header().magic == SNAPSHOT => len(map.header()),
         (libc::SEEK_END, Some(path)) => user_try!(stat(path)).st_size,
         _ => return -(errno::EINVAL as i64),
     };
@@ -472,12 +412,12 @@ pub(super) fn snapshot_stat(fd: i32) -> Result<libc::stat, Errno> {
     let map = Mapping::map(fd)?;
     let h = map.header();
     if h.magic != SNAPSHOT
-        || h.size > (st.st_size as usize).saturating_sub(std::mem::size_of::<Header>()) as u64
+        || h.size > (st.st_size as usize).saturating_sub(size_of::<Header>()) as u64
     {
         return Err(errno::EIO);
     }
     st.st_mode = libc::S_IFREG | if h.owner_len == 0 { 0o444 } else { 0o644 };
-    st.st_size = h.len();
+    st.st_size = len(h);
     st.st_nlink = 1;
     Ok(st)
 }
@@ -518,7 +458,7 @@ pub(super) fn snapshot_read(
     if !permits(h.flags.load(Relaxed), false) {
         return -(errno::EBADF as i64);
     }
-    let reply = h.reply();
+    let reply = reply(h);
     let data = reply
         .as_deref()
         .unwrap_or_else(|| &map.payload()[h.owner_len as usize..][..h.size as usize]);
@@ -600,7 +540,7 @@ mod tests {
         let Some(Kind::Snapshot(open)) = fdtab::get(fd) else {
             panic!("not a snapshot");
         };
-        let mapped = open.mapping(fd).unwrap().0;
+        let mapped = open.mapping(fd).unwrap().0.ptr();
         // A process that received the descriptor maps it itself.
         let received = Snapshot::named(&open.name);
         let mut out = Vec::new();
@@ -623,8 +563,8 @@ mod tests {
             out.extend_from_slice(&part[..n as usize]);
         }
         assert!(out == data);
-        assert_eq!(open.mapping(fd).unwrap().0, mapped);
-        assert_ne!(received.mapping(fd).unwrap().0, mapped);
+        assert_eq!(open.mapping(fd).unwrap().0.ptr(), mapped);
+        assert_ne!(received.mapping(fd).unwrap().0.ptr(), mapped);
         assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
     }
 }

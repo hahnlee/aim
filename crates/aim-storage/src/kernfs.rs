@@ -11,6 +11,7 @@ use std::{
 
 mod inode_lock;
 pub use inode_lock::{InodeLock, ProcessLock};
+pub mod open;
 pub(crate) mod table;
 use table::Directory;
 pub use table::{

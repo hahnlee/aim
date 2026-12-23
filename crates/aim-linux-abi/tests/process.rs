@@ -419,6 +419,11 @@ fn epoll_fds_survive_fork() {
 }
 
 #[test]
+fn a_forked_child_takes_signals_in_its_own_code() {
+    check("fork_signal_in_code");
+}
+
+#[test]
 fn fork_keeps_posix_timers_and_pending_signals_in_parent() {
     check("fork_posix_timer");
 }
