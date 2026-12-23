@@ -576,7 +576,10 @@ by inode number, where a collision costs a lookup). Removing or renaming a
 directory, or changing its owner, mode or encryption policy, moves it, whether
 the guest or guest-init does so. The recorded owner, mode and policy stay valid with it too, where an
 entry made in the directory used to void them. The last component is always
-looked up, and nothing is remembered while a key is absent.
+looked up. While a key is absent, as during a restart until the user is
+unlocked, data directories are remembered only below an encrypted directory
+whose key is present: nothing there can be locked, so only `/data` and the
+directory with the policy cost an lstat.
 
 A host program that removes or renames a guest directory by itself moves no
 generation. The walk may then still check that directory's permissions, but
