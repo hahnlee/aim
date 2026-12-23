@@ -287,6 +287,7 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         workers.0 = 0;
         drop(workers);
         crate::sys::fasync::reset_child();
+        crate::sys::space::reset_child();
         wait::discard_reap_watches(&queues);
         crate::sys::itimer::reset_child();
         timer.discard();
