@@ -95,7 +95,7 @@ impl Bridge {
     /// Registers the settings observers, each its own node.
     pub fn observe(&self, service: &Arc<LocationManagerService>) {
         for &(uri, setting) in OBSERVED {
-            let node = service.env.process.add_service(Arc::new(Observer {
+            let node = service.env.process.add_callback(Arc::new(Observer {
                 service: Arc::downgrade(service),
                 setting,
             }));
@@ -105,11 +105,14 @@ impl Bridge {
                 observer: Some(node),
                 user_id: USER_ALL,
             };
-            self.call(
+            let registered = self.call(
                 ilb::REGISTER_CONTENT_OBSERVER,
                 |p| args.write(p),
                 ilb::read_register_content_observer_reply,
             );
+            if registered.is_none() {
+                service.env.process.drop_callback(node);
+            }
         }
     }
 

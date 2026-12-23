@@ -574,11 +574,13 @@ impl UiModeManagerService {
             if setting == Setting::ForceInvert && !config.force_invert_color {
                 continue;
             }
-            let node = self.process.add_service(Arc::new(bridge::Observer {
+            let node = self.process.add_callback(Arc::new(bridge::Observer {
                 service: Arc::downgrade(&this),
                 setting,
             }));
-            bridge.register_content_observer(uri, node, user);
+            if !bridge.register_content_observer(uri, node, user) {
+                self.process.drop_callback(node);
+            }
         }
         self.with(|this, s, fx| {
             s.config = config;
@@ -606,11 +608,13 @@ impl UiModeManagerService {
     fn verify_setup_wizard_completed(&self, s: &mut State, bridge: &Bridge) {
         s.setup_complete = self.secure_int(USER_SETUP_COMPLETE, 0, USER_SYSTEM) == 1;
         if !s.setup_complete {
-            let node = self.process.add_service(Arc::new(bridge::Observer {
+            let node = self.process.add_callback(Arc::new(bridge::Observer {
                 service: self.this.clone(),
                 setting: Setting::SetupComplete,
             }));
-            bridge.register_content_observer(SETUP_COMPLETE_URI, node, USER_SYSTEM);
+            if !bridge.register_content_observer(SETUP_COMPLETE_URI, node, USER_SYSTEM) {
+                self.process.drop_callback(node);
+            }
         }
     }
 

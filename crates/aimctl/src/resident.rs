@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -71,7 +72,14 @@ fn check_free(files: &Files) -> Result<(), String> {
     Ok(())
 }
 
-fn inputs(selected: &crate::inputs::Inputs) -> Result<(), String> {
+fn inputs(files: &Files, selected: &crate::inputs::Inputs) -> Result<(), String> {
+    let socket = files.display();
+    if SocketAddr::from_pathname(&socket).is_err() {
+        return Err(format!(
+            "{}: the path is too long for a Unix socket; choose a shorter data directory",
+            socket.display()
+        ));
+    }
     if selected.private_logd == Some(true) {
         if !selected.program("aim-logd").is_file() {
             return Err("missing aim-logd in the selected host runtime".into());
@@ -100,7 +108,7 @@ pub fn start(
     selected: &crate::inputs::Inputs,
 ) -> Result<ExitCode, String> {
     check_free(files)?;
-    inputs(selected)?;
+    inputs(files, selected)?;
     fs::create_dir_all(files.dir()).map_err(|e| format!("{}: {e}", files.dir().display()))?;
     let log =
         fs::File::create(files.log()).map_err(|e| format!("{}: {e}", files.log().display()))?;
@@ -144,11 +152,10 @@ pub fn start(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    println!(
-        "started (pid {}), booting; `aimctl status` shows when it is ready",
+    crate::print(&format!(
+        "started (pid {}), booting; `aimctl status` shows when it is ready\n",
         child.id()
-    );
-    Ok(ExitCode::SUCCESS)
+    ))
 }
 
 /// The last `bytes` of the file at `path`.
@@ -334,7 +341,7 @@ pub fn run(
             files.data.display()
         ));
     }
-    inputs(&selected)?;
+    inputs(files, &selected)?;
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: the handler only stores to an atomic.
         unsafe {
@@ -552,8 +559,7 @@ pub fn stop(files: &Files) -> Result<ExitCode, String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("resident cleanup receipt: {error}")),
         }
-        println!("not running");
-        return Ok(ExitCode::SUCCESS);
+        return crate::print("not running\n");
     };
     let owner = ProcessIdentity::running(state.pid as i32)
         .map_err(|error| format!("resident birth: {error}"))?;
@@ -582,8 +588,7 @@ pub fn stop(files: &Files) -> Result<ExitCode, String> {
     }
     verify_data_detached(files)?;
     verify_registered_workers_ended(files, Instant::now())?;
-    println!("stopped");
-    Ok(ExitCode::SUCCESS)
+    crate::print("stopped\n")
 }
 
 fn verify_data_detached(files: &Files) -> Result<(), String> {
@@ -866,6 +871,14 @@ mod tests {
             args.windows(2)
                 .any(|pair| pair == ["--refresh-rate", "120"])
         );
+    }
+
+    #[test]
+    fn a_data_directory_too_long_for_its_socket_is_refused() {
+        let data = Path::new("/").join("d".repeat(100));
+        let files = Files::of(&data).unwrap();
+        let error = inputs(&files, &crate::inputs::Inputs::default()).unwrap_err();
+        assert!(error.contains("too long for a Unix socket"), "{error}");
     }
 
     #[test]

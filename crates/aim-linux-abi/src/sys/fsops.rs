@@ -1940,6 +1940,52 @@ pub fn sync() -> i64 {
     0
 }
 
+/// quotactl(2). Every filesystem here has its quotas turned off.
+pub fn quotactl(a: [u64; 6]) -> i64 {
+    let (cmd, kind) = (a[0] as u32 >> 8, a[0] as u32 & 0xff);
+    if kind > 2 {
+        return -(EINVAL as i64);
+    }
+    if a[1] == 0 {
+        let sync = cmd == QUOTA_SYNC;
+        return if sync { 0 } else { -(errno::ENODEV as i64) };
+    }
+    let special = match guest_cstr(a[1]) {
+        Ok(path) => path,
+        Err(error) => return -(error as i64),
+    };
+    match super::fs::stat_at(vfs::LINUX_AT_FDCWD, &special, 0) {
+        Ok(st) if st.st_mode & libc::S_IFMT != libc::S_IFBLK => -(errno::ENOTBLK as i64),
+        Ok(_) => quotas_off(cmd, kind, a[2] as u32, &super::cred::current()),
+        Err(error) => error,
+    }
+}
+
+const QUOTA_SYNC: u32 = 0x80_0001;
+fn quotas_off(cmd: u32, kind: u32, who: u32, id: &super::cred::Identity) -> i64 {
+    const ON: u32 = QUOTA_SYNC + 1;
+    const OFF: u32 = QUOTA_SYNC + 2;
+    const GET_FORMAT: u32 = QUOTA_SYNC + 3;
+    const GET_INFO: u32 = QUOTA_SYNC + 4;
+    const GET: u32 = QUOTA_SYNC + 6;
+    const GET_NEXT: u32 = QUOTA_SYNC + 8;
+    let open = match cmd {
+        QUOTA_SYNC | GET_FORMAT | GET_INFO => true,
+        GET if kind == 0 => id.uid[1] == who,
+        GET if kind == 1 => id.gid[1] == who || id.groups.contains(&who),
+        _ => false,
+    };
+    if !open && !id.capable(super::cred::CAP_SYS_ADMIN) {
+        return -EPERM;
+    }
+    match cmd {
+        QUOTA_SYNC | OFF => 0,
+        ON => -(EINVAL as i64),
+        GET_FORMAT..=GET_NEXT => -(errno::ESRCH as i64),
+        _ => -(EINVAL as i64),
+    }
+}
+
 /// sync_file_range: write-out of a range; a full fsync covers it.
 pub fn sync_file_range(a: [u64; 6]) -> i64 {
     let pinned = match super::fdtab::pin_guest(a[0] as i32) {
@@ -3744,6 +3790,38 @@ mod unlink_permission_tests {
         assert_eq!(unlinkat_as(args, &id), 0);
         std::fs::remove_dir_all(&host).unwrap();
     }
+    #[test]
+    fn quotactl_answers_for_filesystems_without_quotas() {
+        use super::quotas_off;
+        let _guard = crate::vfs::test_view();
+        let call = |cmd: u64, kind: u64, special: Option<&std::ffi::CStr>| {
+            let special = special.map_or(0, |s| s.as_ptr() as u64);
+            quotactl([(0x80_0000 | cmd) << 8 | kind, special, 0, 0, 0, 0])
+        };
+        let (sync, get) = (1, 7);
+        assert_eq!(call(sync, 0, None), 0);
+        assert_eq!(call(get, 0, None), -(errno::ENODEV as i64));
+        assert_eq!(call(get, 3, None), -(EINVAL as i64));
+        assert_eq!(call(get, 0, Some(c"/data/no-device")), -(ENOENT as i64));
+        assert_eq!(call(get, 0, Some(c"/data")), -(errno::ENOTBLK as i64));
+
+        let user = super::super::cred::Identity {
+            uid: [10001; 4],
+            cap_eff: 0,
+            ..super::super::cred::current()
+        };
+        let root = super::super::cred::Identity {
+            cap_eff: u64::MAX,
+            ..user.clone()
+        };
+        let (get, set) = (0x80_0007, 0x80_0008);
+        assert_eq!(quotas_off(get, 0, 10001, &user), -(errno::ESRCH as i64));
+        assert_eq!(quotas_off(get, 0, 10002, &user), -EPERM);
+        assert_eq!(quotas_off(get, 0, 10002, &root), -(errno::ESRCH as i64));
+        assert_eq!(quotas_off(set, 0, 10001, &user), -EPERM);
+        assert_eq!(quotas_off(0x80_0010, 0, 0, &root), -(EINVAL as i64));
+    }
+
     /// An open that skips the directory's lock must see the creation begin.
     #[test]
     fn mknod_creates_under_its_directorys_creation_lock() {

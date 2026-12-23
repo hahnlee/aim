@@ -155,7 +155,7 @@ done
   echo "program=$1"
   /usr/bin/env | /usr/bin/grep "^ANDROID_" | /usr/bin/sort
   for fd in 3 4 5 6 7 8; do
-    if [ -S /dev/fd/$fd ]; then echo "fd$fd=socket"; elif [ -e /dev/fd/$fd ]; then echo "fd$fd=open"; fi
+    if [ -S /dev/fd/$fd ]; then echo "fd$fd=socket"; elif (: <&$fd) 2>/dev/null; then echo "fd$fd=open"; fi
   done
 } > "$id.probe.tmp"
 /bin/mv "$id.probe.tmp" "$id.probe"
@@ -165,13 +165,12 @@ exec /bin/sleep 20
     .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     // guest-init runs the POSIX lock holder beside linux-run.
-    let holder = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("aim-lock-holder");
+    let holder = aim_paths::host_bin("aim-lock-holder");
+    assert!(
+        holder.is_file(),
+        "missing {}: run `cargo aim build host/aim-lock-holder`",
+        holder.display()
+    );
     std::os::unix::fs::symlink(holder, root.join("aim-lock-holder")).unwrap();
     path
 }

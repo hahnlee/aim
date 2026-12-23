@@ -1103,6 +1103,9 @@ mod tests {
         assert_eq!(open(c"/sys/fs/bpf/map", 0), -(errno::EIO as i64));
         let path = open(c"/sys/fs/bpf/map", O_PATH);
         assert!(path >= 0, "O_PATH: {path}");
+        // Its link reopens the pin by the same rules.
+        let link = std::ffi::CString::new(format!("/proc/self/fd/{path}")).unwrap();
+        assert_eq!(open(&link, 0), -(errno::EIO as i64));
         shut(path);
         // A pin neither leaves bpffs nor a file enters it.
         let link = super::super::fsops::linkat([

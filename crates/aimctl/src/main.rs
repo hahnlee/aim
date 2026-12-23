@@ -16,6 +16,7 @@ mod spawn;
 mod state;
 
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -50,8 +51,7 @@ pub fn program(name: &str) -> PathBuf {
 
 fn run(a: args::Args) -> Result<ExitCode, String> {
     if a.command == Cmd::Help {
-        println!("{}", args::USAGE);
-        return Ok(ExitCode::SUCCESS);
+        return print(&format!("{}\n", args::USAGE));
     }
     let data = match a.data {
         Some(d) => d,
@@ -118,8 +118,7 @@ fn status(files: &Files) -> Result<ExitCode, String> {
             Some(_) => "booting",
         },
     };
-    println!("state:   {state}");
-    println!("data:    {}", files.data.display());
+    let mut out = format!("state:   {state}\ndata:    {}\n", files.data.display());
     if let Some(s) = &resident {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -129,12 +128,12 @@ fn status(files: &Files) -> Result<ExitCode, String> {
             DisplayMode::Device => "device mode".to_owned(),
             DisplayMode::Headless(hz) => format!("headless, {hz} Hz"),
         };
-        println!("pid:     {} ({mode})", s.pid);
-        println!("uptime:  {}", duration(now.saturating_sub(s.started)));
+        out += &format!("pid:     {} ({mode})\n", s.pid);
+        out += &format!("uptime:  {}\n", duration(now.saturating_sub(s.started)));
         if let Some(pid) = s.guest {
             let u = guest::measure(files, pid);
-            println!(
-                "guest:   {} processes, CPU {:.0}%, memory {}",
+            out += &format!(
+                "guest:   {} processes, CPU {:.0}%, memory {}\n",
                 u.processes,
                 u.cpu,
                 bytes(u.rss_kib * 1024)
@@ -146,14 +145,23 @@ fn status(files: &Files) -> Result<ExitCode, String> {
         let used = u.used.map_or(String::new(), |b| {
             format!(", {} used by its files", bytes(b))
         });
-        println!(
-            "image:   {} ({} on disk{used})",
+        out += &format!(
+            "image:   {} ({} on disk{used})\n",
             aim_storage::data::image_of(&files.data).display(),
             bytes(u.allocated)
         );
     }
-    println!("log:     {}", files.log().display());
-    Ok(ExitCode::SUCCESS)
+    out += &format!("log:     {}\n", files.log().display());
+    print(&out)
+}
+
+/// Writes a command's output. A reader that closed early (`| head`) has
+/// what it wanted.
+pub fn print(text: &str) -> Result<ExitCode, String> {
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(format!("stdout: {e}")),
+        _ => Ok(ExitCode::SUCCESS),
+    }
 }
 
 /// The exit code of a guest program (a signal's is 128 + its number).
@@ -202,10 +210,10 @@ fn launcher_apps(files: &Files) -> Result<Vec<aim_apps::installed::Installed>, S
 fn apps(files: &Files) -> Result<ExitCode, String> {
     let apps = launcher_apps(files)?;
     let width = apps.iter().map(|i| i.app.package.len()).max().unwrap_or(0);
-    for i in &apps {
-        println!("{:width$}  {}", i.app.package, i.app.label);
-    }
-    Ok(ExitCode::SUCCESS)
+    let lines = apps
+        .iter()
+        .map(|i| format!("{:width$}  {}\n", i.app.package, i.app.label));
+    print(&lines.collect::<String>())
 }
 
 /// pm's verdict: its output, and whether it says "Success".
@@ -213,8 +221,7 @@ fn pm(guest: &Guest, argv: &[&str], patience: Duration) -> Result<ExitCode, Stri
     let (_, out) = guest.output(argv, patience)?;
     let out = out.trim();
     if out.lines().any(|l| l.trim() == "Success") {
-        println!("{out}");
-        Ok(ExitCode::SUCCESS)
+        print(&format!("{out}\n"))
     } else {
         Err(format!("{}: {out}", argv[..2].join(" ")))
     }

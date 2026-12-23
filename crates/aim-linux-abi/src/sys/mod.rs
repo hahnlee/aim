@@ -331,6 +331,7 @@ fn handle(ctx: &mut GuestContext, nr: u64, a: [u64; 6]) -> i64 {
         56 => fs::openat(a),
         57 => fs::close(a),
         59 => fs::pipe2(a),
+        60 => fsops::quotactl(a),
         61 => dir::getdents64(a),
         62 => fs::lseek(a),
         63 => fs::read(a),

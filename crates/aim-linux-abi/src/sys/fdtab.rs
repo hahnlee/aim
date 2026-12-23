@@ -2935,6 +2935,11 @@ mod publication_tests {
     }
     #[test]
     fn exec_writer_carriers_follow_guest_cloexec_and_restore_failure_flags() {
+        if isolated_kernel_test(
+            "sys::fdtab::publication_tests::exec_writer_carriers_follow_guest_cloexec_and_restore_failure_flags",
+        ) {
+            return;
+        }
         let (_view, root) = crate::vfs::test_view();
         install_storage_registrar().unwrap();
         let name = std::ffi::CString::new("/data/exec-writer-flags").unwrap();

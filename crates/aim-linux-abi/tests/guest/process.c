@@ -3326,6 +3326,28 @@ static void identity_file(void) {
   printf("ok identity_file\n");
 }
 
+static volatile sig_atomic_t ticks;
+static void on_tick(int sig) { (void)sig; ticks++; }
+
+// A forked process, and one forked by it, takes signals that interrupt its
+// own code, on its ordinary stack.
+static void fork_signal_in_code(void) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    pid_t inner = fork();
+    int st = 0;
+    if (inner > 0 && (waitpid(inner, &st, 0) != inner || st != 0)) _exit(1);
+    struct itimerval it = {.it_value = {.tv_usec = 1000}, .it_interval = {.tv_usec = 1000}};
+    if (signal(SIGALRM, on_tick) == SIG_ERR || setitimer(ITIMER_REAL, &it, NULL) != 0) _exit(2);
+    volatile uint64_t n = 0;
+    while (ticks < 50) n++;
+    _exit(0);
+  }
+  int st;
+  CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && st == 0, "status %#x", st);
+  printf("ok fork_signal_in_code\n");
+}
+
 // A pid namespace (run with --identity, so the process table is the
 // namespace): host process `host`, which leads its own process group, does
 // not exist for the guest, and signals to groups or to every process reach
@@ -4499,6 +4521,7 @@ int main(int argc, char** argv) {
       {"fork_timer", fork_timer},
       {"fork_signal_state", fork_signal_state},
       {"fork_posix_timer", fork_posix_timer},
+      {"fork_signal_in_code", fork_signal_in_code},
       {"fork_socket_poll", fork_socket_poll},
       {"fork_queue_poll", fork_queue_poll},
       {"fork_child_wait", fork_child_wait},

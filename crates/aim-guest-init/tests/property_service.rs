@@ -254,12 +254,9 @@ fn ctl_messages_start_and_stop_services_with_passed_socket_fds() {
     let identity = std::fs::read_to_string(&identity_file).unwrap();
     assert!(identity.contains("uid\t1036\n"), "{identity}");
     assert!(identity.contains("groups\t1000 1032 3009\n"), "{identity}");
-    let by_pid = boot
-        .layout
-        .identity_dir()
-        .join("by-pid")
-        .join(pid.to_string());
-    assert!(by_pid.exists());
+    let by_pid = boot.layout.identity_dir().join("by-pid");
+    let entry = aim_storage::process_identity::lookup(&by_pid, pid as i32).unwrap();
+    assert!(entry.is_some());
     // The sockets exist at the mapped /dev/socket with init's modes.
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     let logdw = std::fs::metadata(boot.layout.socket_dir().join("logdw")).unwrap();
