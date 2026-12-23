@@ -2249,7 +2249,7 @@ fn stat_fd_guest(fd: i32) -> Result<libc::stat, i64> {
     Ok(st)
 }
 
-fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
+pub(super) fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
     let pin = fdtab::pin_guest_io(fd).map_err(|error| -(error as i64))?;
     use std::os::fd::AsRawFd;
     let fd = pin.descriptor().as_raw_fd();

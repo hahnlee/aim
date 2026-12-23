@@ -22,6 +22,7 @@ const ENOTEMPTY: i64 = 39;
 const EOPNOTSUPP: i64 = 95;
 const ENODATA: i64 = 61;
 const EFBIG: i64 = 27;
+const ESPIPE: i64 = 29;
 
 /// A name to be created (`filename_create`): an existing one is EEXIST even
 /// on a read-only mount.
@@ -1947,6 +1948,95 @@ pub fn sync_file_range(a: [u64; 6]) -> i64 {
         return -(EINVAL as i64);
     }
     fsync_private(&pinned)
+}
+
+const POSIX_FADV_WILLNEED: i32 = 3;
+const POSIX_FADV_NOREUSE: i32 = 5;
+
+/// The file type `fd` has for page cache advice. A FUSE file's is known
+/// without asking its daemon.
+fn advised_type(pinned: &super::fdtab::Pinned, fd: i32) -> Result<libc::mode_t, i64> {
+    if let Some(file) = super::fuse_client::get(pinned.descriptor().as_raw_fd()) {
+        return Ok(if file.directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        });
+    }
+    super::fs::stat_fd(fd).map(|stat| stat.st_mode & libc::S_IFMT)
+}
+
+/// `generic_fadvise`'s POSIX_FADV_WILLNEED, which does not report what the
+/// read does. Only a file with a host file behind it has anything to read.
+fn will_need(pinned: &super::fdtab::Pinned, offset: i64, len: i64) {
+    let fd = pinned.descriptor().as_raw_fd();
+    if !matches!(pinned.kind(), None | Some(super::fdtab::Kind::Regular(_)))
+        || super::fuse_client::get(fd).is_some()
+    {
+        return;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: plain fstat.
+    if unsafe { libc::fstat(fd, &mut st) } < 0 || st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return;
+    }
+    // A length of 0 is up to the end of the file.
+    let end = match len {
+        0 => st.st_size,
+        len => offset.saturating_add(len).min(st.st_size),
+    };
+    if (0..end).contains(&offset) {
+        let _ = super::mem::advise(fd, offset as u64, (end - offset) as u64);
+    }
+}
+
+pub fn fadvise64(a: [u64; 6]) -> i64 {
+    let (fd, offset, len, advice) = (a[0] as i32, a[1] as i64, a[2] as i64, a[3] as i32);
+    let pinned = match super::fdtab::pin_guest_io(fd) {
+        Ok(pinned) => pinned,
+        Err(error) => return -(error as i64),
+    };
+    if super::fs::is_path_fd(pinned.descriptor().as_raw_fd()) {
+        return -(crate::errno::EBADF as i64);
+    }
+    // Darwin reports a kqueue, which epoll and a pidfd are, as a FIFO too.
+    if pinned.kind().is_none() {
+        match advised_type(&pinned, fd) {
+            Ok(libc::S_IFIFO) => return -ESPIPE,
+            Ok(_) => {}
+            Err(error) => return error,
+        }
+    }
+    if len < 0 || !(0..=POSIX_FADV_NOREUSE).contains(&advice) {
+        return -(EINVAL as i64);
+    }
+    if advice == POSIX_FADV_WILLNEED {
+        will_need(&pinned, offset, len);
+    }
+    0
+}
+
+pub fn readahead(a: [u64; 6]) -> i64 {
+    let (fd, offset, len) = (a[0] as i32, a[1] as i64, a[2] as i64);
+    let pinned = match super::fdtab::pin_guest_io(fd) {
+        Ok(pinned) => pinned,
+        Err(error) => return -(error as i64),
+    };
+    if super::fs::is_path_fd(pinned.descriptor().as_raw_fd()) {
+        return -(crate::errno::EBADF as i64);
+    }
+    match super::fs::check_access(fd, false) {
+        // A directory is open for reading, but is no regular file.
+        Ok(()) | Err(crate::errno::EISDIR) => {}
+        Err(error) => return -(error as i64),
+    }
+    match advised_type(&pinned, fd) {
+        Ok(libc::S_IFREG | libc::S_IFBLK) if len >= 0 => {}
+        Ok(_) => return -(EINVAL as i64),
+        Err(error) => return error,
+    }
+    will_need(&pinned, offset, len);
+    0
 }
 
 pub fn flock(a: [u64; 6]) -> i64 {

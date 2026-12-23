@@ -365,6 +365,53 @@ static void sizes_and_sync(void) {
   unlink(p("size"));
 }
 
+// posix_fadvise(2) and readahead(2): what they refuse, and that they take
+// every range and advice they define.
+static void read_ahead(void) {
+  int fd = make("ahead", "0123456789");
+  CHECK(fd >= 0);
+  for (int advice = POSIX_FADV_NORMAL; advice <= POSIX_FADV_NOREUSE; advice++) {
+    CHECK(posix_fadvise(fd, 0, 0, advice) == 0);
+  }
+  CHECK(posix_fadvise(fd, 4, INT64_MAX, POSIX_FADV_WILLNEED) == 0);
+  CHECK(posix_fadvise(fd, 100, 1, POSIX_FADV_WILLNEED) == 0);
+  CHECK(posix_fadvise(fd, 0, 0, 6) == EINVAL && posix_fadvise(fd, 0, 0, -1) == EINVAL);
+  CHECK(posix_fadvise(fd, 0, -1, POSIX_FADV_NORMAL) == EINVAL);
+  CHECK(readahead(fd, 0, 10) == 0 && readahead(fd, 100, 10) == 0 && readahead(fd, 0, 0) == 0);
+  CHECK(readahead(fd, 0, (size_t)-1) == -1 && errno == EINVAL);
+  CHECK(lseek(fd, 0, SEEK_CUR) == 10);
+  close(fd);
+  CHECK(posix_fadvise(fd, 0, 0, POSIX_FADV_NORMAL) == EBADF);
+  CHECK(readahead(fd, 0, 1) == -1 && errno == EBADF);
+
+  int path = open(p("ahead"), O_PATH);
+  CHECK(path >= 0 && posix_fadvise(path, 0, 0, POSIX_FADV_NORMAL) == EBADF);
+  CHECK(readahead(path, 0, 1) == -1 && errno == EBADF);
+  close(path);
+  int out = open(p("ahead"), O_WRONLY);
+  CHECK(out >= 0 && posix_fadvise(out, 0, 0, POSIX_FADV_WILLNEED) == 0);
+  CHECK(readahead(out, 0, 1) == -1 && errno == EBADF);
+  close(out);
+
+  int fds[2];
+  CHECK(pipe(fds) == 0);
+  CHECK(posix_fadvise(fds[0], 0, -1, 6) == ESPIPE);
+  CHECK(readahead(fds[0], 0, 1) == -1 && errno == EINVAL);
+  CHECK(readahead(fds[1], 0, 1) == -1 && errno == EBADF);
+  close(fds[0]);
+  close(fds[1]);
+  int other[] = {open(base, O_RDONLY | O_DIRECTORY), open("/dev/null", O_RDONLY),
+                 socket(AF_UNIX, SOCK_STREAM, 0), epoll_create1(0)};
+  for (int i = 0; i < 4; i++) {
+    CHECK(other[i] >= 0 && posix_fadvise(other[i], 0, 0, POSIX_FADV_WILLNEED) == 0);
+    CHECK(readahead(other[i], 0, 1) == -1 && errno == EINVAL);
+    close(other[i]);
+  }
+  int mem = syscall(SYS_memfd_create, "ahead", 0);
+  CHECK(mem >= 0 && posix_fadvise(mem, 0, 0, POSIX_FADV_WILLNEED) == 0 && readahead(mem, 0, 1) == 0);
+  close(mem);
+}
+
 static void copies(void) {
   int src = make("src", "copy me please");
   int dst = make("dst", NULL);
@@ -729,6 +776,7 @@ int main(int argc, char** argv) {
   RUN(rename2);
   RUN(truncate_setid);
   RUN(sizes_and_sync);
+  RUN(read_ahead);
   RUN(copies);
   RUN(splice_through_a_pipe);
   RUN(memfd_and_seals);

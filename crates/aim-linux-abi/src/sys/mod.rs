@@ -353,7 +353,8 @@ fn handle(ctx: &mut GuestContext, nr: u64, a: [u64; 6]) -> i64 {
         82 | 83 | 267 => fsops::fsync(a),
         84 => fsops::sync_file_range(a),
         88 => fsops::utimensat(a),
-        213 | 223 => 0, // readahead, fadvise64: advice only
+        213 => fsops::readahead(a),
+        223 => fsops::fadvise64(a),
         276 => fsops::renameat2(a),
         279 => memfd::memfd_create(a),
         285 => copy::copy_file_range(a),
