@@ -403,6 +403,9 @@ fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
         tids(process)
             .into_iter()
             .map(super::thread::owner)
+            // 0: the thread exited since, and is left out
+            // (cgroup_migrate_add_task).
+            .filter(|pid| *pid != 0)
             .collect()
     } else {
         [owner].into_iter().collect()

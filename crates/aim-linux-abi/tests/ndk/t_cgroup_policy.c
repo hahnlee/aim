@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/prctl.h>
@@ -78,6 +79,31 @@ static void step(const char* name, pid_t child) {
   char text[16];
   if (!fgets(text, sizeof text, stdin)) _exit(6);
   atomic_store_explicit(&released, epoch, memory_order_release);
+}
+
+static void* brief(void* arg) { return arg; }
+
+// A process moves whole while its threads come and go: an exiting thread
+// is left out (cgroup_migrate_add_task), and does not fail the move.
+static int move_churning(void) {
+  pid_t child = fork();
+  if (child < 0) return 0;
+  if (child == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    for (;;) {
+      pthread_t t[8];
+      for (int i = 0; i < 8; i++) {
+        if (pthread_create(&t[i], NULL, brief, NULL) != 0) _exit(11);
+      }
+      for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    }
+  }
+  for (int i = 0; i < 300; i++) {
+    move(i % 2 ? "/dev/cpuctl/cgroup.procs" : "/dev/cpuctl/value/cgroup.procs", child);
+  }
+  int status;
+  return kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child &&
+         WIFSIGNALED(status);
 }
 
 int main(void) {
@@ -170,6 +196,7 @@ int main(void) {
   for (int i = 0; i < 2; i++) {
     if (write(command[i][1], "q", 1) != 1 || pthread_join(threads[i], NULL) != 0) return 1;
   }
+  if (!move_churning()) return 1;
   puts("PASS");
   return 0;
 }
