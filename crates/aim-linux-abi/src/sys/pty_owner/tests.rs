@@ -37,8 +37,7 @@ fn exec_close_keeps_description_until_native_close_commit() {
         .unwrap();
     let runtime = std::fs::canonicalize(runtime).unwrap();
     let name = format!("dev.aim.pty-abi-exec-close.{}", std::process::id());
-    let owner =
-        aim_storage::pty_owner::transport::RunningServer::start(&name, &runtime).unwrap();
+    let owner = aim_storage::pty_owner::transport::RunningServer::start(&name, &runtime).unwrap();
     let client = Arc::new(Client::lookup(&name, owner.config.process).unwrap());
     let endpoint = client.allocate(2).unwrap();
     let master = Arc::new(Description { client, endpoint });
@@ -90,8 +89,7 @@ fn actual_typed_dispatch_preserves_output_flags_and_final_close() {
         .unwrap();
     let runtime = std::fs::canonicalize(runtime).unwrap();
     let name = format!("dev.aim.pty-abi.{}", std::process::id());
-    let owner =
-        aim_storage::pty_owner::transport::RunningServer::start(&name, &runtime).unwrap();
+    let owner = aim_storage::pty_owner::transport::RunningServer::start(&name, &runtime).unwrap();
     let client = Arc::new(Client::lookup(&name, owner.config.process).unwrap());
     let endpoint = client.allocate(2).unwrap();
     let master_description = Arc::new(Description { client, endpoint });
@@ -303,8 +301,7 @@ fn o_async_master_signals_input() {
         .unwrap();
     let runtime = std::fs::canonicalize(runtime).unwrap();
     let name = format!("dev.aim.pty-abi-async.{}", std::process::id());
-    let owner =
-        aim_storage::pty_owner::transport::RunningServer::start(&name, &runtime).unwrap();
+    let owner = aim_storage::pty_owner::transport::RunningServer::start(&name, &runtime).unwrap();
     let client = Arc::new(Client::lookup(&name, owner.config.process).unwrap());
     let endpoint = client.allocate(2).unwrap();
     let master_description = Arc::new(Description { client, endpoint });

@@ -1,6 +1,8 @@
 //! One public SCM descriptor, with the existing inode writer lease in native
 //! custody while the actual carrier endpoint remains queued or open (#226).
 use super::super::{binder, fdtab};
+#[cfg(test)]
+use super::message::LinuxMsghdr;
 use crate::errno::{self, Errno};
 use aim_storage::private_fd::PrivateFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

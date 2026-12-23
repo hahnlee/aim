@@ -140,9 +140,8 @@ fn owned_short_endpoints_support_long_runtime_and_cleanup_all_three_sockets() {
     assert!(root.as_os_str().as_bytes().len() > 104);
     std::fs::write(root.join("data"), vec![37; 4096]).unwrap();
     let data = std::fs::File::open(root.join("data")).unwrap();
-    let store = Arc::new(
-        crate::fsverity::Store::new(&root.join("proof"), &root.join("leases")).unwrap(),
-    );
+    let store =
+        Arc::new(crate::fsverity::Store::new(&root.join("proof"), &root.join("leases")).unwrap());
     let owner =
         RunningServer::start_private_with_store(Duration::from_secs(2), store.clone()).unwrap();
     let endpoint = owner.endpoint().to_path_buf();
@@ -207,8 +206,7 @@ fn owned_short_endpoints_support_long_runtime_and_cleanup_all_three_sockets() {
     assert!(store.lookup(identity).unwrap().is_some());
     owner.shutdown().unwrap();
     assert!(!directory.exists());
-    let second =
-        RunningServer::start_private_with_store(Duration::from_secs(2), store).unwrap();
+    let second = RunningServer::start_private_with_store(Duration::from_secs(2), store).unwrap();
     let second_directory = second.endpoint().parent().unwrap().to_path_buf();
     assert_ne!(directory, second_directory);
     drop(second);
@@ -345,15 +343,11 @@ fn remote_issuer_requires_actual_store_publication_receipt() {
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("data"), vec![37; 4096]).unwrap();
     let data = std::fs::File::open(root.join("data")).unwrap();
-    let store = Arc::new(
-        crate::fsverity::Store::new(&root.join("proof"), &root.join("runtime")).unwrap(),
-    );
-    let owner = RunningServer::start_with_store(
-        &root.join("ctl"),
-        Duration::from_secs(2),
-        store.clone(),
-    )
-    .unwrap();
+    let store =
+        Arc::new(crate::fsverity::Store::new(&root.join("proof"), &root.join("runtime")).unwrap());
+    let owner =
+        RunningServer::start_with_store(&root.join("ctl"), Duration::from_secs(2), store.clone())
+            .unwrap();
     let (client, _control) =
         Client::attach(&root.join("ctl"), owner.process, Duration::from_secs(2)).unwrap();
     let admission = store.lock_inode(&data).unwrap();

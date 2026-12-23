@@ -382,11 +382,9 @@ fn two_registered_pagers_commit_actual_durable_proof_before_late_admission() {
         .unwrap();
     let metadata = prepared.metadata_view().unwrap();
     let identity = Identity::from_fd(std::os::fd::AsFd::as_fd(&file)).unwrap();
-    let server = aim_storage::verity_control::Server::bind(
-        &root.join("control"),
-        Duration::from_secs(2),
-    )
-    .unwrap();
+    let server =
+        aim_storage::verity_control::Server::bind(&root.join("control"), Duration::from_secs(2))
+            .unwrap();
     struct Children(Vec<std::process::Child>);
     impl Drop for Children {
         fn drop(&mut self) {
@@ -607,8 +605,7 @@ fn remote_issuer_commits_two_actual_pagers() {
 
 #[test]
 fn remote_issuer_postpublication_live_peer_failure_retains_enabled_marker() {
-    let root =
-        std::env::temp_dir().join(format!("aim-control-postfailure-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("aim-control-postfailure-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     fs::write(root.join("data"), vec![37; 32768]).unwrap();
     let file = fs::File::open(root.join("data")).unwrap();
@@ -844,8 +841,7 @@ fn paused_worker_keeps_the_parent_registered() {
 
 #[test]
 fn native_instance_start_admission_disconnect_and_joined_shutdown() {
-    let root =
-        std::env::temp_dir().join(format!("aim-control-lifecycle-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("aim-control-lifecycle-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let endpoint = root.join("control");
     let server = aim_storage::verity_control::RunningServer::start(

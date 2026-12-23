@@ -126,16 +126,12 @@ fn boot_id_uses_the_authenticated_generation_record() {
     let runtime = crate::vfs::runtime_dir().unwrap();
     let table = runtime.join("identity/by-pid");
     std::fs::create_dir_all(&table).unwrap();
-    let owner = aim_storage::process_namespace::ProcessIdentity::running_strict(
-        std::process::id() as i32,
-    )
-    .unwrap();
-    let registration = aim_storage::process_namespace::InitRegistration::register(
-        &table,
-        owner,
-        "boot-id-test",
-    )
-    .unwrap();
+    let owner =
+        aim_storage::process_namespace::ProcessIdentity::running_strict(std::process::id() as i32)
+            .unwrap();
+    let registration =
+        aim_storage::process_namespace::InitRegistration::register(&table, owner, "boot-id-test")
+            .unwrap();
     let boot_id = aim_storage::boot_id::BootId::generate(owner).unwrap();
     boot_id.publish(runtime).unwrap();
     let expected = format!("{}\n", boot_id.uuid).into_bytes();
@@ -165,8 +161,7 @@ fn real_registered_process_mountinfo_uses_current_namespace_and_stable_clone_ids
     let table = runtime.join("identity/by-pid");
     std::fs::create_dir_all(&table).unwrap();
     let bootstrap_id = crate::vfs::mount_namespace_id().unwrap();
-    let bootstrap =
-        aim_storage::mount_namespace::Namespace::open(runtime, &bootstrap_id).unwrap();
+    let bootstrap = aim_storage::mount_namespace::Namespace::open(runtime, &bootstrap_id).unwrap();
     let default = bootstrap.clone_to("actual-default-render").unwrap();
     let process =
         aim_storage::process_namespace::ProcessIdentity::running(unsafe { libc::getpid() })
@@ -204,12 +199,8 @@ fn real_registered_process_mountinfo_uses_current_namespace_and_stable_clone_ids
         b"service\tactual-child\nuid\t0\ngid\t0\n",
     )
     .unwrap();
-    aim_storage::process_namespace::register_mount_namespace(
-        &table,
-        child_identity,
-        &bootstrap_id,
-    )
-    .unwrap();
+    aim_storage::process_namespace::register_mount_namespace(&table, child_identity, &bootstrap_id)
+        .unwrap();
     let read_root = |pid: i32| {
         let path = std::ffi::CString::new(format!("/proc/{pid}/mountinfo")).unwrap();
         let fd = super::super::fs::openat([
@@ -281,8 +272,7 @@ fn binds_of_a_block_area_show_its_filesystem() {
 fn mounts_symlink_opens_the_same_live_namespace_as_self_mounts() {
     let (_view, root) = crate::vfs::test_view();
     let read = |path: &str| {
-        let fd =
-            crate::sys::shared_files::opened(super::open(path, 0, libc::O_RDONLY).unwrap());
+        let fd = crate::sys::shared_files::opened(super::open(path, 0, libc::O_RDONLY).unwrap());
         assert!(fd >= 0, "{path}: errno {}", -fd);
         let mut bytes = vec![0u8; 65536];
         let length = crate::sys::fs::pread64([
@@ -465,15 +455,15 @@ fn guest_argv_skips_linux_run_options() {
 /// The host's gzip reads `/proc/config.gz` back verbatim.
 #[test]
 fn config_gz_is_gzip() {
-    let big: String = super::KERNEL_CONFIG.repeat(200);
-    for data in ["", super::KERNEL_CONFIG, big.as_str()] {
+    let big: String = super::system::KERNEL_CONFIG.repeat(200);
+    for data in ["", super::system::KERNEL_CONFIG, big.as_str()] {
         let mut child = Command::new("gzip")
             .arg("-dc")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let gz = super::gzip_stored(data.as_bytes());
+        let gz = super::system::gzip_stored(data.as_bytes());
         child.stdin.take().unwrap().write_all(&gz).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());

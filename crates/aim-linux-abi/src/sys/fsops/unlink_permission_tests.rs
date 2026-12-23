@@ -1,3 +1,5 @@
+use super::create::directory_permits;
+use super::links::{RENAME_EXCHANGE, RENAME_NOREPLACE};
 use super::*;
 #[test]
 fn unlink_and_rmdir_preserve_active_mount_backing_nodes() {

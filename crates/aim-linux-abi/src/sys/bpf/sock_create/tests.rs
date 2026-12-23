@@ -71,11 +71,9 @@ fn boot_mount_table_finds_cgroup_before_attaching_loader_pin() {
     }
     let (_view, dir) = vfs::test_view();
     let runtime = vfs::runtime_dir().unwrap();
-    let namespace = aim_storage::mount_namespace::Namespace::open(
-        runtime,
-        &vfs::mount_namespace_id().unwrap(),
-    )
-    .unwrap();
+    let namespace =
+        aim_storage::mount_namespace::Namespace::open(runtime, &vfs::mount_namespace_id().unwrap())
+            .unwrap();
     let cgroup = dir.join("data/boot-cgroup");
     let bpf_root = dir.join("data/boot-bpf");
     std::fs::create_dir_all(&cgroup).unwrap();
@@ -263,8 +261,8 @@ fn socket_create_attach_replace_detach_and_family_scope() {
 }
 
 fn image_sections(root: &Path) -> HashMap<String, Vec<u8>> {
-    let elf = std::fs::read(root.join("apex/com.android.tethering/etc/bpf/netd_shared/netd.o"))
-        .unwrap();
+    let elf =
+        std::fs::read(root.join("apex/com.android.tethering/etc/bpf/netd_shared/netd.o")).unwrap();
     let word = |at| u64::from_le_bytes(elf[at..at + 8].try_into().unwrap()) as usize;
     let half = |at| u16::from_le_bytes(elf[at..at + 2].try_into().unwrap()) as usize;
     let table = word(40);

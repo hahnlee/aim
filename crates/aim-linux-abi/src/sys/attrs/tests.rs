@@ -25,8 +25,7 @@ fn device_key_preserves_full_width_generation_identity() {
 
 #[test]
 fn latest_line_wins_field_by_field() {
-    let m =
-        parse("/dev/socket/logd\t1036\t1036\t666\n/dev/socket/logd\t-\t1000\t-\nbad line\n");
+    let m = parse("/dev/socket/logd\t1036\t1036\t666\n/dev/socket/logd\t-\t1000\t-\nbad line\n");
     assert_eq!(
         m["/dev/socket/logd"],
         Attr {
@@ -258,8 +257,7 @@ fn directory_search_uses_the_selected_credentials_and_still_checks_type() {
         },
     )
     .unwrap();
-    let host =
-        std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
+    let host = std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
     let mut stat = host_stat(Host::Path(&host)).unwrap();
     let mut id = super::super::cred::Identity {
         uid: [10101; 4],
@@ -311,8 +309,7 @@ fn cached_directory_search_observes_mode_table_changes() {
         .unwrap();
     };
     set_mode(0o711);
-    let host =
-        std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
+    let host = std::ffi::CString::new(vfs::lookup(guest).0.as_os_str().as_encoded_bytes()).unwrap();
     let stat = host_stat(Host::Path(&host)).unwrap();
     let check = || search(guest, &id, FS, Some(&stat));
     assert_eq!(check(), Ok(()));
@@ -360,8 +357,7 @@ fn a_creation_records_owner_and_mode_at_once() {
     let at = crate::vfs::LINUX_AT_FDCWD as u64;
     let guest = |name: &str| std::ffi::CString::new(format!("/data/{name}")).unwrap();
     let host = |name: &str| {
-        std::ffi::CString::new(root.join("data").join(name).as_os_str().as_encoded_bytes())
-            .unwrap()
+        std::ffi::CString::new(root.join("data").join(name).as_os_str().as_encoded_bytes()).unwrap()
     };
     let _ = std::fs::remove_dir_all(root.join("data/created-once"));
     let parent = guest("created-once");

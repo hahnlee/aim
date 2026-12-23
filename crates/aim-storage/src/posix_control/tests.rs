@@ -290,8 +290,7 @@ fn attach_reply_rejects_another_actual_process_as_controller() {
     let helper = Holder::new();
     let expected = ProcessIdentity::running(helper.pid).unwrap();
     let endpoint =
-        Endpoint::register(&format!("com.aim.posix-wrong-reply.{}", std::process::id()))
-            .unwrap();
+        Endpoint::register(&format!("com.aim.posix-wrong-reply.{}", std::process::id())).unwrap();
     let client =
         Client::lookup(&format!("com.aim.posix-wrong-reply.{}", std::process::id())).unwrap();
     let request = Frame::new(Operation::Attach, request());

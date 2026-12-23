@@ -33,8 +33,7 @@ pub(crate) fn isolated_fork_fixture(name: &str, marker: &str) -> bool {
         return false;
     }
     use std::{ffi::CString, io::Read, os::unix::ffi::OsStrExt};
-    let executable =
-        CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+    let executable = CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
     let arguments = [
         executable.clone(),
         CString::new("--exact").unwrap(),
@@ -84,19 +83,11 @@ pub(crate) fn isolated_fork_fixture(name: &str, marker: &str) -> bool {
             0
         );
         assert_eq!(
-            libc::posix_spawn_file_actions_adddup2(
-                &mut spawn.actions,
-                output[1].as_raw_fd(),
-                1
-            ),
+            libc::posix_spawn_file_actions_adddup2(&mut spawn.actions, output[1].as_raw_fd(), 1),
             0
         );
         assert_eq!(
-            libc::posix_spawn_file_actions_adddup2(
-                &mut spawn.actions,
-                output[1].as_raw_fd(),
-                2
-            ),
+            libc::posix_spawn_file_actions_adddup2(&mut spawn.actions, output[1].as_raw_fd(), 2),
             0
         );
         assert_eq!(
@@ -233,8 +224,7 @@ fn actual_identity_round_trip_rejects_invalid_fields_and_aliases_keep_lock() {
             .raw_os_error(),
         Some(libc::EINVAL)
     );
-    let socket =
-        unsafe { OwnedFd::from_raw_fd(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0)) };
+    let socket = unsafe { OwnedFd::from_raw_fd(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0)) };
     assert_eq!(
         Inode::open(fixture.inode.directory(), socket.as_fd())
             .err()
@@ -484,9 +474,8 @@ fn scm_carrier_keeps_actual_open_description_after_sender_close() {
         unsafe { libc::recvmsg(receiver.as_raw_fd(), &mut message, 0) },
         1
     );
-    let fd = unsafe {
-        (libc::CMSG_DATA(libc::CMSG_FIRSTHDR(&message)) as *const i32).read_unaligned()
-    };
+    let fd =
+        unsafe { (libc::CMSG_DATA(libc::CMSG_FIRSTHDR(&message)) as *const i32).read_unaligned() };
     let lease = fixture
         .inode
         .adopt_writer(unsafe { OwnedFd::from_raw_fd(fd) })

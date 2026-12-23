@@ -2,7 +2,6 @@
 //! observes the last actual kernel reference, including unconnected recipients.
 use crate::carrier::{receive_flags, send};
 use aim_storage::socket_inode::Receipt;
-use std::os::unix::ffi::OsStrExt;
 use std::{
     collections::HashMap,
     io,

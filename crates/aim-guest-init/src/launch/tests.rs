@@ -35,11 +35,9 @@ fn owned_mount_receipts_retire_on_exit_error_and_shutdown() {
         let mut launcher = HostLauncher::new(linux_run, layout);
         let pid = spawn(&["/usr/bin/true".into()], &[], &[], log.as_raw_fd(), true).unwrap();
         launcher.children.insert(pid);
-        let process =
-            aim_storage::process_namespace::ProcessIdentity::running(pid as i32).unwrap();
+        let process = aim_storage::process_namespace::ProcessIdentity::running(pid as i32).unwrap();
         launcher.mount_children.insert(pid, process);
-        aim_storage::process_namespace::register_mount_namespace(&table, process, "owned")
-            .unwrap();
+        aim_storage::process_namespace::register_mount_namespace(&table, process, "owned").unwrap();
 
         match mode {
             "reused" | "foreign" => super::mount_fixture::overwrite(
@@ -116,8 +114,7 @@ fn owned_mount_receipts_retire_on_exit_error_and_shutdown() {
 
 #[test]
 fn host_reap_all_waits_for_every_owned_child() {
-    let directory =
-        std::env::temp_dir().join(format!("aim-host-reap-all-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("aim-host-reap-all-{}", std::process::id()));
     fs::create_dir_all(directory.join("image")).unwrap();
     let layout = Layout::new(
         directory.join("image"),

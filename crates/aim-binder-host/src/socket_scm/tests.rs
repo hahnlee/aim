@@ -122,8 +122,7 @@ impl Channel {
         )))
         .unwrap();
         authenticate(stream.as_raw_fd(), service.endpoint()).unwrap();
-        let root =
-            aim_storage::socket_queue_root::SocketQueueRoot::new(stream.as_fd()).unwrap();
+        let root = aim_storage::socket_queue_root::SocketQueueRoot::new(stream.as_fd()).unwrap();
         Self {
             socket: stream.into(),
             _root: root,
@@ -333,8 +332,7 @@ pub(crate) fn isolated_exec_fixture(name: &str, marker: &str) -> bool {
         return false;
     }
     use std::{ffi::CString, os::fd::FromRawFd, os::unix::ffi::OsStrExt};
-    let executable =
-        CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+    let executable = CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
     let arguments = [
         executable.clone(),
         CString::new("--exact").unwrap(),
@@ -351,8 +349,7 @@ pub(crate) fn isolated_exec_fixture(name: &str, marker: &str) -> bool {
     let environment = [std::ptr::null_mut::<libc::c_char>()];
     let mut fds = [0; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    let (reader, writer) =
-        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (reader, writer) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     struct Spawn {
         attributes: libc::posix_spawnattr_t,
         actions: libc::posix_spawn_file_actions_t,
@@ -523,9 +520,9 @@ fn socket_scm_parallel_creators_preserve_exact_leases_and_original_backing_io() 
     for _ in 0..4 {
         let service = service.clone();
         workers.push(std::thread::spawn(move || {
-            let channel = UnixStream::connect(std::path::Path::new(
-                std::ffi::OsStr::from_bytes(&service.endpoint().path),
-            ))
+            let channel = UnixStream::connect(std::path::Path::new(std::ffi::OsStr::from_bytes(
+                &service.endpoint().path,
+            )))
             .unwrap();
             let root =
                 aim_storage::socket_queue_root::SocketQueueRoot::new(channel.as_fd()).unwrap();

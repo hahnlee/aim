@@ -1,4 +1,6 @@
 use super::super::cred::Identity;
+use super::open::O_CREAT;
+use super::open::{ESPIPE, O_APPEND};
 use super::*;
 use std::{fs, os::unix::ffi::OsStrExt};
 

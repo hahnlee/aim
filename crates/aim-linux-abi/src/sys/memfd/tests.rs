@@ -18,9 +18,7 @@ fn unmap(start: u64, len: u64) {
 
 #[test]
 fn fixed_data_alias_survives_original_unmap() {
-    if fdtab::isolated_kernel_test(
-        "sys::memfd::tests::fixed_data_alias_survives_original_unmap",
-    ) {
+    if fdtab::isolated_kernel_test("sys::memfd::tests::fixed_data_alias_survives_original_unmap") {
         return;
     }
     let _view = crate::vfs::test_view();
@@ -52,9 +50,7 @@ fn fixed_data_alias_survives_original_unmap() {
 
 #[test]
 fn fork_inherits_a_mapping_after_last_close() {
-    if fdtab::isolated_kernel_test(
-        "sys::memfd::tests::fork_inherits_a_mapping_after_last_close",
-    ) {
+    if fdtab::isolated_kernel_test("sys::memfd::tests::fork_inherits_a_mapping_after_last_close") {
         return;
     }
     let _view = crate::vfs::test_view();

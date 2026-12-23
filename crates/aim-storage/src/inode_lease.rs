@@ -9,8 +9,7 @@
 use crate::private_fd::PrivateFd;
 use crate::verity_control::{Operation, OwnerConfig};
 use std::{
-    fs::{self, File, OpenOptions},
-    io,
+    fs, io,
     os::{
         fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,

@@ -71,8 +71,7 @@ fn v1_hierarchies_mount_with_their_groups_and_control_files() {
 #[test]
 fn setup_cgroups_applies_configured_owner_to_mounted_root_before_children() {
     use std::os::unix::fs::MetadataExt;
-    let directory =
-        std::env::temp_dir().join(format!("aim-cgroup-setup-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("aim-cgroup-setup-{}", std::process::id()));
     std::fs::create_dir_all(directory.join("image")).unwrap();
     let layout = Layout::new(
         directory.join("image"),

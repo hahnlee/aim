@@ -1,3 +1,4 @@
+use super::protect::{MADV_DONTNEED, MADV_WILLNEED};
 use super::*;
 
 #[test]

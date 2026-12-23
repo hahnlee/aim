@@ -29,9 +29,7 @@ impl Service for Registry {
                 };
                 self.names.lock().unwrap().insert(name, process.strong(h));
             }
-            GET => {
-                reply.write_binder(self.names.lock().unwrap().get(&name).map(|s| s.binder()))
-            }
+            GET => reply.write_binder(self.names.lock().unwrap().get(&name).map(|s| s.binder())),
             _ => return Err(UNKNOWN_TRANSACTION),
         }
         Ok(reply)
@@ -149,8 +147,7 @@ fn shutdown_releases_service_files_and_does_not_close_reused_fd() {
 #[ignore = "run by the isolated FD ownership test"]
 fn shutdown_file_fixture() {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let path =
-        std::env::temp_dir().join(format!("aim-native-binder-file-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("aim-native-binder-file-{}", std::process::id()));
     std::fs::write(&path, b"native service data").unwrap();
     let file = Arc::new(std::fs::File::open(&path).unwrap());
     let fd = file.as_raw_fd();
@@ -208,8 +205,7 @@ impl Service for BlockingFileCall {
 
 #[test]
 fn shutdown_waits_for_inflight_calls_before_releasing_buffers_and_files() {
-    let path =
-        std::env::temp_dir().join(format!("aim-native-binder-call-{}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("aim-native-binder-call-{}", std::process::id()));
     std::fs::write(&path, b"inflight data").unwrap();
     let file = Arc::new(std::fs::File::open(&path).unwrap());
     let weak_file = Arc::downgrade(&file);
@@ -510,8 +506,7 @@ fn local_objects_preserve_identity_and_file_lifetimes() {
     }
     let driver = Driver::new();
     let process = open(&driver, 991, 1000);
-    let Binder::Local(ptr) = process.add_service(Arc::new(Echo(Arc::downgrade(&process))))
-    else {
+    let Binder::Local(ptr) = process.add_service(Arc::new(Echo(Arc::downgrade(&process)))) else {
         unreachable!()
     };
     let service = process.local_service(ptr).unwrap();

@@ -327,8 +327,7 @@ fn stop_leaves_a_foreign_member_of_the_same_group_alive() {
 
 #[test]
 fn registered_worker_can_exit_naturally_but_is_never_signalled() {
-    let root =
-        std::env::temp_dir().join(format!("aimctl-worker-{}-{}", std::process::id(), now()));
+    let root = std::env::temp_dir().join(format!("aimctl-worker-{}-{}", std::process::id(), now()));
     fs::create_dir(&root).unwrap();
     let files = Files::of(&root.join("data")).unwrap();
     fs::create_dir_all(files.by_pid()).unwrap();
@@ -339,9 +338,8 @@ fn registered_worker_can_exit_naturally_but_is_never_signalled() {
     let birth = ProcessIdentity::running(child.id() as i32).unwrap();
     aim_storage::process_namespace::register_mount_namespace(&files.by_pid(), birth, "test")
         .unwrap();
-    let err =
-        verify_registered_workers_ended(&files, Instant::now() + Duration::from_millis(25))
-            .unwrap_err();
+    let err = verify_registered_workers_ended(&files, Instant::now() + Duration::from_millis(25))
+        .unwrap_err();
     assert!(err.contains("registered worker still live"));
     assert!(child.try_wait().unwrap().is_none());
     let reaper = std::thread::spawn(move || {
@@ -349,8 +347,7 @@ fn registered_worker_can_exit_naturally_but_is_never_signalled() {
         drop(child.stdin.take());
         child.wait().unwrap()
     });
-    let result =
-        verify_registered_workers_ended(&files, Instant::now() + Duration::from_secs(3));
+    let result = verify_registered_workers_ended(&files, Instant::now() + Duration::from_secs(3));
     assert!(reaper.join().unwrap().success());
     result.unwrap();
     fs::remove_dir_all(root).unwrap();

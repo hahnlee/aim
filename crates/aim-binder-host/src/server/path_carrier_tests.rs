@@ -42,8 +42,7 @@ fn binder_socket_authority_retains_actual_backing_and_rejects_foreign_receipts()
     crate::socket_scm::authenticate(channel.as_raw_fd(), service.endpoint()).unwrap();
     let (backing, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let receipt = aim_storage::socket_inode::Receipt::mint(backing.as_raw_fd()).unwrap();
-    crate::socket_scm::request_create(channel.as_raw_fd(), backing.as_raw_fd(), receipt)
-        .unwrap();
+    crate::socket_scm::request_create(channel.as_raw_fd(), backing.as_raw_fd(), receipt).unwrap();
     let carrier = crate::socket_scm::tests::receive_ready(channel.as_raw_fd())
         .unwrap()
         .descriptor
@@ -170,8 +169,7 @@ fn actual_client_socket_scm_rpc_repeated_resolve_preserves_receipt_and_exact_eof
     let port = crate::socket_scm::status::rights()[0].0;
     let view = crate::socket_scm::status::View::map(port).unwrap();
     assert!(view.empty());
-    crate::socket_scm::request_create(channel.as_raw_fd(), backing.as_raw_fd(), receipt)
-        .unwrap();
+    crate::socket_scm::request_create(channel.as_raw_fd(), backing.as_raw_fd(), receipt).unwrap();
     let reply = crate::socket_scm::tests::receive_ready(channel.as_raw_fd()).unwrap();
     let carrier = reply.descriptor.unwrap();
     assert_eq!(reply.receipt, Some(receipt));
@@ -284,9 +282,7 @@ fn actual_client_regular_scm_control_rpc_preserves_identity_writer_and_drains_eo
     let data =
         unsafe { OwnedFd::from_raw_fd(mach::port_to_fd(resolved.backing.as_port()).unwrap()) };
     let lease = unsafe {
-        OwnedFd::from_raw_fd(
-            mach::port_to_fd(resolved.writer.as_ref().unwrap().as_port()).unwrap(),
-        )
+        OwnedFd::from_raw_fd(mach::port_to_fd(resolved.writer.as_ref().unwrap().as_port()).unwrap())
     };
     assert_eq!(
         crate::regular_file::identity(data.as_fd()).unwrap(),
@@ -550,9 +546,7 @@ fn regular_fileport_keeps_exact_writer_lock_until_final_reference_closes() {
     let stored = queued.downcast_ref::<FilePort>().unwrap();
     assert_eq!(stored.2.as_ref().unwrap().metadata, metadata);
     let received = unsafe {
-        OwnedFd::from_raw_fd(
-            mach::port_to_fd(stored.2.as_ref().unwrap().writer.unwrap()).unwrap(),
-        )
+        OwnedFd::from_raw_fd(mach::port_to_fd(stored.2.as_ref().unwrap().writer.unwrap()).unwrap())
     };
     let flags = unsafe { libc::fcntl(received.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0);

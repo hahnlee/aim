@@ -40,9 +40,7 @@ fn permission_capture_does_not_freeze_completed_files_before_boot() {
     let source = Fixture::new();
     let captured = Fixture::new();
     source.permissions();
-    assert!(
-        !take_permissions_after_boot(&source.0, &captured.0, None, Duration::ZERO).unwrap()
-    );
+    assert!(!take_permissions_after_boot(&source.0, &captured.0, None, Duration::ZERO).unwrap());
     assert!(!captured.0.join(PERMISSIONS[6]).exists());
     // The original role owner changes its completed state before boot ends.
     for file in [PERMISSIONS[6], PERMISSIONS[7]] {

@@ -42,8 +42,7 @@ impl Launcher for RecordingLauncher {
     }
 }
 #[test]
-fn nonbootstrap_apex_config_invokes_selected_full_namespace_after_bootstrap_and_reports_failure()
- {
+fn nonbootstrap_apex_config_invokes_selected_full_namespace_after_bootstrap_and_reports_failure() {
     let directory =
         std::env::temp_dir().join(format!("aim-apex-linkerconfig-{}", std::process::id()));
     std::fs::create_dir_all(directory.join("image")).unwrap();
@@ -62,8 +61,7 @@ fn nonbootstrap_apex_config_invokes_selected_full_namespace_after_bootstrap_and_
         for name in names {
             let package = view.join(name);
             std::fs::create_dir_all(&package).unwrap();
-            std::fs::write(package.join("apex_manifest.pb"), b"fixture inventory entry")
-                .unwrap();
+            std::fs::write(package.join("apex_manifest.pb"), b"fixture inventory entry").unwrap();
             if name == "com.android.runtime" {
                 std::fs::create_dir(package.join("bin")).unwrap();
                 std::fs::write(
@@ -168,8 +166,10 @@ fn nonbootstrap_apex_config_invokes_selected_full_namespace_after_bootstrap_and_
             .contains("linkerconfig exited with status 7")
     );
     assert_eq!(executor.launches.len(), 3);
-    assert!(!executor.current.iter().any(
-        |effect| matches!(effect,Effect::NoOp(reason)if reason.contains("APEXes are those"))
-    ));
+    assert!(
+        !executor.current.iter().any(
+            |effect| matches!(effect,Effect::NoOp(reason)if reason.contains("APEXes are those"))
+        )
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }

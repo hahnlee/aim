@@ -20,11 +20,11 @@ pub mod system;
 pub mod translation_cache;
 
 pub mod boot_id;
-pub mod shm;
 pub mod mount_namespace;
 pub mod process_identity;
 pub mod process_namespace;
 pub mod process_record;
+pub mod shm;
 
 pub mod datagram_auth;
 mod shared_table;
@@ -45,7 +45,6 @@ pub mod posix_control;
 pub mod posix_broker;
 
 pub mod socket_queue_root;
-
 
 pub mod pty_owner;
 

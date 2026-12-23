@@ -177,15 +177,13 @@ impl Server {
                         assert_eq!(&packet[40..], b"f\0");
                         let mut body = vec![0; 128];
                         body[..8].copy_from_slice(&5u64.to_le_bytes());
-                        body[8..16]
-                            .copy_from_slice(&current.load(Ordering::SeqCst).to_le_bytes());
+                        body[8..16].copy_from_slice(&current.load(Ordering::SeqCst).to_le_bytes());
                         respond(fd, &packet, 0, &body);
                     }
                     14 => {
                         let mut body = vec![0; 16];
-                        body[..8].copy_from_slice(
-                            &(71 + current.load(Ordering::SeqCst)).to_le_bytes(),
-                        );
+                        body[..8]
+                            .copy_from_slice(&(71 + current.load(Ordering::SeqCst)).to_le_bytes());
                         respond(fd, &packet, 0, &body);
                     }
                     3 => {
@@ -204,8 +202,7 @@ impl Server {
                     15 => {
                         let data = contents(word(&packet, 40).unwrap());
                         let offset = word(&packet, 48).unwrap() as usize;
-                        let size =
-                            u32::from_le_bytes(packet[56..60].try_into().unwrap()) as usize;
+                        let size = u32::from_le_bytes(packet[56..60].try_into().unwrap()) as usize;
                         let bytes = data.lock().unwrap();
                         respond(
                             fd,
@@ -435,11 +432,8 @@ fn actual_notifications_refresh_pages_and_last_forget_evicts_old_inode() {
         packet.extend(offset.to_le_bytes());
         packet.extend(len.to_le_bytes());
         assert_eq!(
-            super::super::fuse::write_device(
-                server.device.as_ref().unwrap().as_raw_fd(),
-                &packet
-            )
-            .unwrap(),
+            super::super::fuse::write_device(server.device.as_ref().unwrap().as_raw_fd(), &packet)
+                .unwrap(),
             40
         );
     };

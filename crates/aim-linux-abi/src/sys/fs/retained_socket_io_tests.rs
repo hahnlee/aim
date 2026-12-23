@@ -1,3 +1,4 @@
+use super::rw::{special_read_kernel, special_write_kernel};
 use super::*;
 use std::os::fd::AsRawFd;
 

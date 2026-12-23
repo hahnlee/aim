@@ -4,9 +4,8 @@ use std::os::fd::AsRawFd;
 
 #[test]
 fn restored_aliases_share_pending_readiness() {
-    if fdtab::isolated_kernel_test(
-        "sys::inotify::tests::restored_aliases_share_pending_readiness",
-    ) {
+    if fdtab::isolated_kernel_test("sys::inotify::tests::restored_aliases_share_pending_readiness")
+    {
         return;
     }
     fdtab::init();
@@ -88,9 +87,7 @@ fn a_full_queue_ends_in_one_overflow_event() {
 
 #[test]
 fn o_async_signals_the_owner_of_each_event() {
-    if fdtab::isolated_kernel_test(
-        "sys::inotify::tests::o_async_signals_the_owner_of_each_event",
-    ) {
+    if fdtab::isolated_kernel_test("sys::inotify::tests::o_async_signals_the_owner_of_each_event") {
         return;
     }
     use super::super::signal::take_process;

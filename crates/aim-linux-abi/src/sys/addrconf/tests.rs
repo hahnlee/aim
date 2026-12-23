@@ -1,3 +1,4 @@
+use super::interface_id::reserved_iid;
 use super::*;
 
 #[test]

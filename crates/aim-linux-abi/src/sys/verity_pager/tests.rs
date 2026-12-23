@@ -1,3 +1,4 @@
+use super::pages::private_page_copied;
 use super::*;
 use std::{
     fs::{self, File},

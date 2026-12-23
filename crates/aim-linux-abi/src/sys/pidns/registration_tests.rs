@@ -46,8 +46,7 @@ fn watcher_tears_down_only_its_namespace_after_sigkill() {
     });
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!retired.load(std::sync::atomic::Ordering::SeqCst));
-    aim_storage::process_identity::publish(&table, member.0.id() as i32, "uid\t1000\n")
-        .unwrap();
+    aim_storage::process_identity::publish(&table, member.0.id() as i32, "uid\t1000\n").unwrap();
     init.0.kill().unwrap();
     init.0.wait().unwrap();
     watcher.join().unwrap().unwrap();
@@ -250,8 +249,7 @@ fn child_mapping_probe() {
         0
     );
     let mut queue = [0u8; 128];
-    let info =
-        super::super::sigframe::Siginfo::from_sender(15, -1, unsafe { libc::getpid() }, 0);
+    let info = super::super::sigframe::Siginfo::from_sender(15, -1, unsafe { libc::getpid() }, 0);
     unsafe { info.write(queue.as_mut_ptr() as u64) }.unwrap();
     assert_eq!(
         super::super::signal::rt_sigqueueinfo([1, 15, queue.as_ptr() as u64, 0, 0, 0]),
@@ -312,18 +310,10 @@ fn registered_init_maps_actual_process_without_touching_host_pid_one() {
     let actual =
         aim_storage::process_namespace::ProcessIdentity::running(unsafe { libc::getpid() })
             .unwrap();
-    aim_storage::process_namespace::InitRegistration::register(
-        &root,
-        actual,
-        "actual-mount-owner",
-    )
-    .unwrap();
-    aim_storage::process_namespace::register_mount_namespace(
-        &root,
-        actual,
-        "actual-mount-owner",
-    )
-    .unwrap();
+    aim_storage::process_namespace::InitRegistration::register(&root, actual, "actual-mount-owner")
+        .unwrap();
+    aim_storage::process_namespace::register_mount_namespace(&root, actual, "actual-mount-owner")
+        .unwrap();
     let runtime = root
         .parent()
         .unwrap()
@@ -359,8 +349,7 @@ fn registered_init_maps_actual_process_without_touching_host_pid_one() {
         format!("{}\n{}\n", image.display(), map.display()),
     )
     .unwrap();
-    aim_storage::process_namespace::register_init_signals(&root, actual, 1u64 << (15 - 1))
-        .unwrap();
+    aim_storage::process_namespace::register_init_signals(&root, actual, 1u64 << (15 - 1)).unwrap();
     aim_storage::process_namespace::InitRegistration::read(&root)
         .unwrap()
         .activate_pid_mapping(&root)

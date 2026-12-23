@@ -56,8 +56,7 @@ fn native_spawn_file_action_failure_preserves_errno_and_stage() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("NATIVE_SPAWN_DIAGNOSTICS_EXECUTED")
+            String::from_utf8_lossy(&output.stdout).contains("NATIVE_SPAWN_DIAGNOSTICS_EXECUTED")
         );
         return;
     }
@@ -161,10 +160,9 @@ fn native_spawn_file_action_failure_preserves_errno_and_stage() {
     );
     // fd2 is our capture alias here, not an unowned inherited descriptor.
     assert_eq!(unsafe { libc::close(2) }, 0);
-    let closed = std::panic::catch_unwind(|| {
-        spawn_failure(&config, owner.process, actual, error(returned))
-    })
-    .unwrap();
+    let closed =
+        std::panic::catch_unwind(|| spawn_failure(&config, owner.process, actual, error(returned)))
+            .unwrap();
     assert_eq!(closed.raw_os_error(), Some(libc::EBADF));
     assert_eq!(closed.to_string(), message);
     drop(capture);

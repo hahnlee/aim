@@ -313,8 +313,7 @@ fn flush(sig: i32) {
 /// writer that filled the pipe hears every drain, not only the first.
 #[test]
 fn f_setsig_pipe_writer_hears_each_drain() {
-    if fdtab::isolated_kernel_test("sys::fasync::tests::f_setsig_pipe_writer_hears_each_drain")
-    {
+    if fdtab::isolated_kernel_test("sys::fasync::tests::f_setsig_pipe_writer_hears_each_drain") {
         return;
     }
     const WRITER: i32 = 46;

@@ -1,3 +1,4 @@
+use super::snapshot::{Received, Snapshot};
 use super::*;
 
 #[test]
@@ -194,14 +195,7 @@ fn shared_code_stays_mapped() {
         let rx = VM_PROT_READ | VM_PROT_EXECUTE;
         let (mut size, mut e) = (len, 0);
         assert_eq!(
-            mach_make_memory_entry_64(
-                task(),
-                &mut size,
-                code,
-                rx | MAP_MEM_VM_SHARE,
-                &mut e,
-                0
-            ),
+            mach_make_memory_entry_64(task(), &mut size, code, rx | MAP_MEM_VM_SHARE, &mut e, 0),
             0
         );
         let mut view = 0;

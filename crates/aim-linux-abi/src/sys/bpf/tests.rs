@@ -132,9 +132,8 @@ fn bpffs_holds_only_pins_and_gets_check_flags_and_access() {
     .unwrap();
     use super::super::fs::{O_CREAT, O_PATH, close, openat};
     let at = LINUX_AT_FDCWD as u64;
-    let open = |path: &std::ffi::CStr, flags: u64| {
-        openat([at, path.as_ptr() as u64, flags, 0o600, 0, 0])
-    };
+    let open =
+        |path: &std::ffi::CStr, flags: u64| openat([at, path.as_ptr() as u64, flags, 0o600, 0, 0]);
     let shut = |fd: i64| assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
     assert_eq!(
         open(c"/sys/fs/bpf/made", O_CREAT | 1),
@@ -794,9 +793,7 @@ fn mmap_maps_only_mappable_data() {
     assert_eq!(mem::mmap([0, 4 * page, 1, 1, rb, page]), -(EINVAL as i64));
     let mark = 0x5au8;
     // SAFETY: the first byte of the ring buffer's data.
-    unsafe {
-        ((backing(rb as i32).unwrap().address() + 2 * PAGE as u64) as *mut u8).write(mark)
-    };
+    unsafe { ((backing(rb as i32).unwrap().address() + 2 * PAGE as u64) as *mut u8).write(mark) };
     let producer = mem::mmap([0, 3 * page, 1, 1, rb, page]);
     assert!(producer > 0, "{producer}");
     // SAFETY: the data's two mappings.

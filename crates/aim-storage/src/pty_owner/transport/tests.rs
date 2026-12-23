@@ -76,8 +76,7 @@ fn mach_frame_preserves_unaligned_payload_and_rejects_nonzero_padding() {
         },
         0
     );
-    let bytes =
-        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 4800) };
+    let bytes = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 4800) };
     assert_eq!(get(bytes, 4), 72);
     bytes[70] = 1;
     assert_eq!(
@@ -252,9 +251,7 @@ fn session_child() {
     let (mut first, mut second) = (0, 0);
     assert_eq!(unsafe { libc::sigwait(&mask, &mut first) }, 0);
     assert_eq!(unsafe { libc::sigwait(&mask, &mut second) }, 0);
-    assert!(
-        [first, second].contains(&libc::SIGHUP) && [first, second].contains(&libc::SIGCONT)
-    );
+    assert!([first, second].contains(&libc::SIGHUP) && [first, second].contains(&libc::SIGCONT));
     assert_eq!(
         client.tty_session(&slave).unwrap_err().raw_os_error(),
         Some(libc::ENOTTY)
@@ -329,8 +326,7 @@ fn virtual_session_detach_preserves_unread_output() {
     }
     let mut child = Child(command.spawn().unwrap());
     let process = ProcessIdentity::running(child.0.id() as i32).unwrap();
-    crate::process_namespace::register_mount_namespace(&table, process, namespace.id())
-        .unwrap();
+    crate::process_namespace::register_mount_namespace(&table, process, namespace.id()).unwrap();
     fs::write(
         table.join(process.host_pid.to_string()),
         "uid\t2000\ncap_effective\t0x0\n",

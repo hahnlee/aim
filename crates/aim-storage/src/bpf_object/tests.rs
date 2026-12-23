@@ -129,9 +129,7 @@ fn a_mapped_file_claims_finds_and_looks_up_keys() {
         let mut bytes = whole.clone();
         let width = if offset == 64 { 8 } else { 4 };
         bytes[at + offset..at + offset + width].copy_from_slice(&value.to_ne_bytes()[..width]);
-        unsafe {
-            (backing.base as *mut u8).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
-        };
+        unsafe { (backing.base as *mut u8).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
         assert_eq!(
             Mapped::open(&path, &objects).err().map(|e| e.kind()),
             Some(io::ErrorKind::InvalidData),
@@ -198,8 +196,7 @@ fn a_mapped_map_keeps_its_parameters_and_frees_a_dead_holders_lock() {
         bytes[at + offset..at + offset + 4].copy_from_slice(&value.to_ne_bytes());
     }
     unsafe {
-        (backing.header_address() as *mut u8)
-            .copy_from_nonoverlapping(bytes[at..].as_ptr(), HEADER)
+        (backing.header_address() as *mut u8).copy_from_nonoverlapping(bytes[at..].as_ptr(), HEADER)
     };
     assert_eq!(
         map.params(),
@@ -223,9 +220,7 @@ fn a_mapped_map_keeps_its_parameters_and_frees_a_dead_holders_lock() {
     // program, and when its word names no process at all.
     let lock = at as u64 + std::mem::offset_of!(Header, lock) as u64;
     let hold = |word: u64| {
-        unsafe {
-            (*((backing.base + lock) as *const AtomicU64)).store(word, Ordering::Release)
-        };
+        unsafe { (*((backing.base + lock) as *const AtomicU64)).store(word, Ordering::Release) };
         assert_eq!(map.lookup(&9u32.to_ne_bytes()), None);
     };
     let mut child = std::process::Command::new("sleep")

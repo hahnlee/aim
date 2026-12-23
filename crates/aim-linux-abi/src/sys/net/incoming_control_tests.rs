@@ -1,3 +1,4 @@
+use super::control::control_to_guest;
 use super::*;
 use std::os::fd::AsRawFd;
 

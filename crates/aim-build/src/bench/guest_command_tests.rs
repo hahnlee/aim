@@ -76,9 +76,7 @@ fn actual_child_status_and_stderr_are_preserved() {
     )
     .unwrap_err();
     assert!(
-        error.contains("SIGKILL")
-            && error.contains("signal: 9")
-            && error.contains("before kill"),
+        error.contains("SIGKILL") && error.contains("signal: 9") && error.contains("before kill"),
         "{error}"
     );
     let error = run_guest_command(
@@ -117,8 +115,7 @@ fn inherited_writer_does_not_extend_capture_deadline() {
         Duration::from_millis(150)).unwrap_err();
     assert!(start.elapsed() < Duration::from_secs(2), "{error}");
     assert!(
-        error.contains("status exit status: 0")
-            && error.contains("output pipes eof=false/false"),
+        error.contains("status exit status: 0") && error.contains("output pipes eof=false/false"),
         "{error}"
     );
     let pid: i32 = error

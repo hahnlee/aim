@@ -72,14 +72,7 @@ fn a_waiting_overflowing_write_leaves_the_count_writable() {
     assert!(ep >= 0);
     let event = [libc::POLLOUT as u64, 7];
     assert_eq!(
-        super::super::epoll::epoll_ctl([
-            ep as u64,
-            1,
-            counter as u64,
-            event.as_ptr() as u64,
-            0,
-            0
-        ]),
+        super::super::epoll::epoll_ctl([ep as u64, 1, counter as u64, event.as_ptr() as u64, 0, 0]),
         0
     );
     let mut output = [0u64; 2];
@@ -112,8 +105,7 @@ fn lowest_free() -> i32 {
 #[test]
 fn a_waiting_write_takes_no_guest_fd() {
     // Other tests open and close fds concurrently.
-    if fdtab::isolated_kernel_test("sys::event::count_tests::a_waiting_write_takes_no_guest_fd")
-    {
+    if fdtab::isolated_kernel_test("sys::event::count_tests::a_waiting_write_takes_no_guest_fd") {
         return;
     }
     let _view = crate::vfs::test_view();
@@ -205,9 +197,8 @@ fn observe_publishes_existing_count_once() {
 
 #[test]
 fn concurrent_mappings_share_one_counter() {
-    if fdtab::isolated_kernel_test(
-        "sys::event::count_tests::concurrent_mappings_share_one_counter",
-    ) {
+    if fdtab::isolated_kernel_test("sys::event::count_tests::concurrent_mappings_share_one_counter")
+    {
         return;
     }
     let _view = crate::vfs::test_view();
@@ -224,8 +215,7 @@ fn concurrent_mappings_share_one_counter() {
         assert!(n >= 0);
         fdtab::hide(n)
     };
-    let other =
-        EventFd::map(dup(e.peer.load(Ordering::Relaxed)), false, dup(e.shared)).unwrap();
+    let other = EventFd::map(dup(e.peer.load(Ordering::Relaxed)), false, dup(e.shared)).unwrap();
     let writer = std::thread::spawn(move || {
         let one = 1u64;
         for _ in 0..1000 {

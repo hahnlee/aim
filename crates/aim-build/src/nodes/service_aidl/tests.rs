@@ -130,7 +130,10 @@ fn generic_parcelables_keep_the_whole_parcelable_wire_contract() {
 
 #[test]
 fn a_list_of_a_nested_type_is_generic_in_its_own_name() {
-    let iface = parse("package own; interface IAm { List<ActivityManager.RunningAppProcessInfo> processes(); }").unwrap();
+    let iface = parse(
+        "package own; interface IAm { List<ActivityManager.RunningAppProcessInfo> processes(); }",
+    )
+    .unwrap();
     let code = interface_code(&iface, &["*".into()], "test").unwrap();
     assert!(code.contains("write_processes_reply<RunningAppProcessInfo: WriteParcelable>"));
     assert!(code.contains("Option<Vec<Option<RunningAppProcessInfo>>>"));
@@ -154,9 +157,7 @@ fn raw_maps_and_file_descriptors_keep_the_java_backend_wire_form() {
 fn generates_the_method_name_lookup() {
     let code = method_name_code(&["android_os_ia".into(), "android_os_ib".into()]);
     assert!(
-        code.contains(
-            "pub fn method_name(descriptor: &str, code: u32) -> Option<&'static str> {"
-        )
+        code.contains("pub fn method_name(descriptor: &str, code: u32) -> Option<&'static str> {")
     );
     assert!(code.contains("        android_os_ia::DESCRIPTOR => android_os_ia::METHODS,\n"));
     assert!(code.contains("        android_os_ib::DESCRIPTOR => android_os_ib::METHODS,\n"));

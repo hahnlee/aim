@@ -86,10 +86,7 @@ fn a_boot_empties_the_keyring_and_drops_the_roots_that_are_gone() {
     // boot's /data/per_boot) is dropped, and with it the absent key.
     let generation = owner.region.keyring().generation();
     owner.removed(inode + 1).unwrap();
-    assert_eq!(
-        owner.region.keyring().generation(),
-        generation
-    );
+    assert_eq!(owner.region.keyring().generation(), generation);
     fs::remove_dir(&root).unwrap();
     owner.removed(inode).unwrap();
     assert!(owner.has_policies().unwrap());

@@ -222,8 +222,7 @@ fn canonical_guest_and_explicit_private_receipts_survive_actual_spawn() {
         fence,
         retired
     );
-    let executable =
-        CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+    let executable = CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
     let arguments = [
         executable.clone(),
         CString::new("--exact").unwrap(),
@@ -360,8 +359,7 @@ fn private_vfork_writer_keeps_parent_blocked_until_exec_or_exit() {
             spec.to_str().unwrap(),
             completion.display()
         );
-        let exe =
-            CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+        let exe = CString::new(std::env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
         let args = [
             exe.clone(),
             CString::new("--exact").unwrap(),

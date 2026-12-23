@@ -33,8 +33,7 @@ fn a_read_into_a_partly_read_only_buffer_moves_the_offset_by_what_it_copied() {
     // reports EFAULT; Linux returns their bytes.
     let across = buffer as u64;
     let read = |at: u64, length: u64| super::super::fs::read([fd as u64, at, length, 0, 0, 0]);
-    let offset =
-        |to: u64, whence: u64| super::super::fs::lseek([fd as u64, to, whence, 0, 0, 0]);
+    let offset = |to: u64, whence: u64| super::super::fs::lseek([fd as u64, to, whence, 0, 0, 0]);
     assert_eq!(read(across, page as u64 + 4096), page as i64);
     assert_eq!(offset(0, 1), page as i64);
     assert_eq!(offset(0, 0), 0);
@@ -181,8 +180,7 @@ fn a_fork_child_hides_only_inherited_fds() {
 fn socket_pin_checks_the_owner_after_source_reuse() {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
-    if isolated_kernel_test("sys::fdtab::tests::socket_pin_checks_the_owner_after_source_reuse")
-    {
+    if isolated_kernel_test("sys::fdtab::tests::socket_pin_checks_the_owner_after_source_reuse") {
         return;
     }
     let (source, replacement) = UnixStream::pair().unwrap();
