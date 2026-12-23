@@ -216,7 +216,10 @@ HAL (linux-run)                                   linux-run --audio-io
   only maps its ring; the unit (and with it the TCC request) is made on the
   stream's first `start`, on a thread of its own. audioserver opens the
   input at boot without starting it, so a boot makes no TCC request.
-- **The module still maps each ring**, for the null sink below.
+- **Both map the ring through the memfd server**
+  (`aim_binder_host::memfd::map_shared`): a guest memfd is an endpoint of
+  it, not a file the host could map. The module's own mapping is for the
+  null sink below.
 
 ## Without CoreAudio
 
