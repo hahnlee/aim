@@ -410,11 +410,9 @@ impl std::fmt::Display for ProviderRequest {
     }
 }
 
-/// `ProviderProperties.POWER_USAGE_*` and `ACCURACY_*`.
+/// `ProviderProperties.POWER_USAGE_*` and `ACCURACY_FINE`.
 pub const POWER_USAGE_LOW: i32 = 1;
 
 pub const POWER_USAGE_HIGH: i32 = 3;
 
 pub const ACCURACY_FINE: i32 = 1;
-
-pub const ACCURACY_COARSE: i32 = 2;

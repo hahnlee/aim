@@ -1,6 +1,6 @@
 //! Entries without events, which still report errors and hangups.
 
-use super::pidfd::{ctl, polled_for};
+use super::pidfd::polled_for;
 use super::*;
 
 /// ep_item_poll always reports EPOLLERR and EPOLLHUP: an interest with

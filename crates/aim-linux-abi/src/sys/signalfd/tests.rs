@@ -7,8 +7,6 @@ use crate::{
 
 mod waits;
 
-use waits::value;
-
 fn isolated(name: &str) -> bool {
     fdtab::isolated_kernel_test(&format!("sys::signalfd::tests::{name}"))
 }

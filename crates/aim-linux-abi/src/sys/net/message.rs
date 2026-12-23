@@ -19,7 +19,7 @@ pub(super) struct LinuxMsghdr {
     pub(super) _pad2: u32,
 }
 
-pub(super) const _: () = assert!(std::mem::size_of::<LinuxMsghdr>() == 56);
+const _: () = assert!(std::mem::size_of::<LinuxMsghdr>() == 56);
 
 fn sendmsg_one(input: &SocketInput, m: &LinuxMsghdr, flags: u64) -> i64 {
     let iov = match crate::sys::user_memory::iovs(m.iov, m.iovlen) {

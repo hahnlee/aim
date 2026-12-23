@@ -45,10 +45,10 @@ use nodes::{
 pub(super) use nodes::{entries, pids, private_file, tids};
 pub(crate) use process::CPU;
 pub use process::fd_guest_path;
+#[cfg(test)]
+use process::guest_argv;
 use process::{comm, now};
 pub(super) use process::{fd_guest_path_known, fd_link, host_thread_info, linux_cmdline, own_comm};
-#[cfg(test)]
-use process::{guest_argv, vm};
 
 /// What a synthesized path is.
 pub enum Node {

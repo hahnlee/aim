@@ -2,17 +2,9 @@
 
 use super::*;
 
-pub fn path_file_from_fd(fd: std::os::fd::BorrowedFd<'_>) -> Option<File> {
-    use std::os::fd::AsRawFd;
-    if registered_descriptor_class(fd.as_raw_fd()).ok() != Some(crate::path_file::CLASS) {
-        return None;
-    }
-    mach::fd_to_port(fd.as_raw_fd())
-        .map(|port| Arc::new(FilePort(port, crate::path_file::CLASS, None, None)) as File)
-}
-
 /// Capture the actual regular backing and writer descriptions together. They
 /// remain owned by the driver's File Arc through queued and delivered buffers.
+#[cfg(test)]
 pub fn regular_file_from_fd(
     backing: std::os::fd::BorrowedFd<'_>,
     writer: Option<std::os::fd::BorrowedFd<'_>>,

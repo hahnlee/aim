@@ -719,20 +719,6 @@ pub fn add_fuse_mount(
     )
 }
 
-pub fn fuse_route_for_session(session: &Path) -> Option<(String, FuseRoute)> {
-    let mounts = vfs().mounts.read();
-    mounts
-        .iter()
-        .filter(|mount| !hidden(&mounts, mount))
-        .find_map(|mount| {
-            mount
-                .fuse
-                .as_ref()
-                .filter(|route| route.session == session)
-                .map(|route| (mount.guest.clone(), route.clone()))
-        })
-}
-
 /// A bind aliases the same FUSE session and mount-relative node tree.
 pub fn bind_mount(
     source_guest: &str,

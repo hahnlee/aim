@@ -1,6 +1,5 @@
 //! Eventfd, timerfd and sync file readiness.
 
-use super::pidfd::ctl;
 use super::*;
 
 #[test]

@@ -55,9 +55,9 @@ use child::validate_transfers;
 pub use child::{child_main, reserve_fds};
 #[cfg(test)]
 use child::{confirm_ready, receive};
-use snapshot::{Header, save_regions, snapshot};
 #[cfg(test)]
-use snapshot::{entry, map_entry};
+use snapshot::map_entry;
+use snapshot::{Header, save_regions, snapshot};
 use transfer::serve;
 
 type Port = u32;

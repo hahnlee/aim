@@ -28,9 +28,9 @@ mod worker;
 #[cfg(test)]
 use retained::regular_file_from_fd;
 pub use retained::{RetainedFd, file_class, file_fd};
-use worker::Worker;
 #[cfg(test)]
-use worker::{Call, Gathered};
+use worker::Gathered;
+use worker::Worker;
 
 /// A fileport as the driver's opaque `File`.
 struct FilePort(

@@ -4,7 +4,7 @@ use std::path::Path;
 
 mod locked;
 
-use locked::{PLAIN, at, kind, list, open_at, plain_names, populate, readlink};
+use locked::{PLAIN, kind, list, open_at, plain_names, populate, readlink};
 
 const AT: u64 = crate::vfs::LINUX_AT_FDCWD as u64;
 const BASE: &str = "/data/fscrypt-tests";

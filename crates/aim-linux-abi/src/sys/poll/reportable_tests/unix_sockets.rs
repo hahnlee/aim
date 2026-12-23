@@ -1,6 +1,5 @@
 //! Unix sockets and their peers' closes.
 
-use super::eventless::shut;
 use super::pidfd::polled_for;
 use super::*;
 

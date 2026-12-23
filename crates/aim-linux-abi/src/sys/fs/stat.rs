@@ -27,7 +27,7 @@ struct LinuxStat {
     unused: [u32; 2],
 }
 
-pub(super) const _: () = assert!(std::mem::size_of::<LinuxStat>() == 128);
+const _: () = assert!(std::mem::size_of::<LinuxStat>() == 128);
 
 /// Darwin dev_t packs major in the top 8 bits; Linux's new encoding differs.
 fn linux_dev(d: i32) -> u64 {
@@ -382,7 +382,7 @@ struct Statx {
     spare: [u64; 13],
 }
 
-pub(super) const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+const _: () = assert!(std::mem::size_of::<Statx>() == 256);
 
 /// STATX_BASIC_STATS | STATX_BTIME.
 const STATX_ALL: u32 = 0x7ff | 0x800;
@@ -490,7 +490,7 @@ struct LinuxStatfs {
     f_spare: [u64; 4],
 }
 
-pub(super) const _: () = assert!(std::mem::size_of::<LinuxStatfs>() == 120);
+const _: () = assert!(std::mem::size_of::<LinuxStatfs>() == 120);
 
 /// The guest image is presented as ext4, the filesystem of Android's
 /// system partitions.
