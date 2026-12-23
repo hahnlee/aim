@@ -257,8 +257,9 @@ fn launch(ctx: &mut GuestContext, setup: &ChildSetup, prepared: Prepared) -> Res
         resume();
         return Err(EAGAIN);
     }
-    // pthread_join can return just before Darwin retires the Mach thread.
-    let deadline = std::time::Instant::now() + Duration::from_millis(5);
+    // pthread_join can return just before Darwin retires the Mach thread; on
+    // a loaded host it takes milliseconds. fork(2) must not fail for that.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
     while host_threads()
         != Some(1 + agents.0 + workers.0 + network.count() + peers.len() + park::worker_count())
     {
