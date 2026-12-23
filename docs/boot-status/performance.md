@@ -377,8 +377,8 @@ vs 1,435 ms (three lower).
 ## SystemServer main-thread ioctls
 
 In the [four syscall samples](files.md#file-opens), BINDER_WRITE_READ
-used 5.3–6.3 ms of CPU and 72–144 ms elapsed. ASHMEM_PIN used
-14.7–16.5 ms of CPU in 2,162–2,166 calls.
+used 5.3–6.3 ms of CPU and 72–144 ms elapsed. ASHMEM_PIN,
+called 2,162–2,166 times, is [now cheaper](#ashmem-control-mapping).
 
 Four separate headless Binder traces at 1eb895fef followed synchronous
 transactions from the SystemServer main thread through the end of trace
@@ -392,21 +392,35 @@ have different endpoints from the syscall samples and cannot be added.
 
 ### Ashmem control mapping
 
-Each ioctl retains the mapping from descriptor identification. Pin
-operations check ranges under the update lock and skip
-allocation for an already pinned region. In a temporary release
-test, 2,166 whole-region pins on a mapped 4 KiB read-only region took
-8.40 vs 4.18 ms of median thread CPU against 1eb895fef (16 alternating
-pairs after warmup, all lower). This measures the ioctl handler without
-the syscall entry path.
+The descriptor table holds a region's identity and its control pages,
+mapped by the first request that needs them and shared by the duplicates
+of the descriptor. A request runs under the descriptor's slot borrow
+instead of a duplicate, and `fstat`, `fd` links and the I/O paths identify
+a region without a host call. The pages stay mapped until the last
+descriptor in the process closes, so they show in `/proc/<pid>/maps`
+for that long. `fstat` no longer maps them.
 
-Across two serial headless runs with opposite build orders (32 boots,
-eight per build per mode), median time to boot completion rose from
-1.927 to 2.082 s on first boot and 1.575 to 1.622 s on restart. Both
-runs favored the baseline in both modes. On restart, median time to
-`sys.system_server.start_count` rose from 943 to 991 ms. The remaining
-interval was 626 vs 629 ms. The change is retained for its measured
-handler CPU reduction. The cause of the earlier delay is unresolved.
+Per call in a guest benchmark (ABBA boots, medians of three runs per boot,
+against 0745d1c4d):
+
+| | before | after |
+| --- | --- | --- |
+| first region of a process | 77 µs | 12 µs |
+| pin of a pinned region | 2.7 µs | 0.06 µs |
+| unpin and pin | 6.5 µs | 0.33 µs |
+| `ASHMEM_GET_SIZE` | 3.0 µs | 0.05 µs |
+| `fstat` | 2.9 µs | 0.64 µs |
+| map and unmap | 9.2 µs | 2.0 µs |
+| open, size, map, pin, unmap, close | 23 µs | 11 µs |
+
+Median time to boot completion over eight alternating pairs per mode was
+1,498 vs 1,484 ms on first boot and 1,310 vs 1,306 ms on restart: within
+the spread of the samples.
+
+In Time Profiler samples of restarts (two before, three after), from the
+start of SystemServer to boot completion, ashmem fell from 15 to 0.3 ms on
+its main thread and from 22 to 1.3 ms in the whole process. Its
+`/proc/<pid>/maps` grew by about 110 of 7,700 lines.
 
 ## Binder worker CPU
 
@@ -891,9 +905,8 @@ had one per guest binder thread.
 membarrier now interrupts only the guest threads that are running, as
 Linux does, instead of every thread of the task (host unit benchmark, 60
 parked and 2 spinning threads: 115 to 58 µs of kernel time per call,
-#503). ashmem PIN and UNPIN skip reading the region's attribute while
-the file's ctime shows nobody changed it (an UNPIN+PIN pair: 32-39 to
-19-21 µs, #504). The ashmem change was not measured in a boot.
+#503). ashmem PIN and UNPIN work on the region's shared
+[control pages](#ashmem-control-mapping) (#504).
 
 Executable memfd backing is reclaimed when this process has no descriptor
 (including syscall pins) or view left (#552, #2390). Successful VM mutations

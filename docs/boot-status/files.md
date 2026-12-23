@@ -171,7 +171,7 @@ of ten controls. Causality is unknown.
 A diagnostic boot recorded 255 `fstat` and 295 `openat` calls across
 the five original `vdc` processes. A plain regular fd borrowed for I/O
 already excludes typed and FUSE owners. Its stat skips their probes,
-still reads fresh Darwin metadata and handles ashmem and DMA markers.
+still reads fresh Darwin metadata and handles DMA markers.
 Socket metadata is looked up only for host sockets.
 
 In eight alternating standalone pairs, median guest CPU per 1,000
