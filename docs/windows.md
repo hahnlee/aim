@@ -150,7 +150,8 @@ drops the old connection's tasks. The mode:
   launches such a task with bounds of that orientation
   (`TaskLaunchParamsModifier`). An activity of a fixed manifest
   orientation that starts in a running task (or comes to its top when the
-  one above finishes) does not turn the window (#593).
+  one above finishes) turns the window too: the window shell reports the
+  top activity's orientation ([task-organizer.md](task-organizer.md)).
 - **System bars.** Apps in window mode see no status or navigation bar:
   the platform gives a floating (freeform) task's windows only caption and
   IME insets (`InsetsPolicy`), and while a freeform task is visible it
@@ -355,16 +356,3 @@ Settings.app/Contents/
 
 Windows on a screen other than the main one show nothing there (the
 display covers the main screen only).
-
-An activity start into a running task from anywhere but a shim (an app's
-own `FLAG_ACTIVITY_NEW_TASK` start, a notification's `PendingIntent`,
-`am start`) leaves its window where it is (#613; see Launch params). An activity of a fixed manifest orientation that comes to the top
-of a running task does not turn the window: a freeform task is never the
-display's orientation source, so `onTaskRequestedOrientationChanged` does
-not come, and the top activity's `ActivityInfo` is only in the
-`RunningTaskInfo` past its `Configuration`, with a whole `ApplicationInfo`
-in it. The native task organizer's `onTaskInfoChanged` gives it (#593,
-#463). The system_server window shell covered both by making window mode
-desktop windowing (a fullscreen display, freeform tasks: no persisted
-bounds to lay a task out from) and reporting the top activity's
-orientation to the bridge ([task-organizer.md](task-organizer.md)).

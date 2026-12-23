@@ -1,5 +1,5 @@
-//! The device's density (`ro.sf.lcd_density`, ADR 0008). Android lays out
-//! in dp, a pixel of a 160 dpi screen; macOS lays out in points, and a
+//! The device's density (`ro.sf.lcd_density`, docs/first-boot.md). Android
+//! lays out in dp, a pixel of a 160 dpi screen; macOS lays out in points, and a
 //! display draws `scale` backing pixels per point. The device's raster
 //! is the backing's, so it shows Android at 160 dpi per point of scale: a
 //! Retina display (2x) at 320 (xhdpi), a 1x display at 160 (mdpi). The

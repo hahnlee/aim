@@ -5,7 +5,7 @@
 //! [--timeout SECS] [--locale TAG] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR]
 //! [--image-logd PATH] [--android-logd | --private-logd PATH]`
 //!
-//! Development entry point for aimd's init role. With `--run`, the data
+//! Android's init as a host process. With `--run`, the data
 //! directory's persistent content lives in a case-sensitive disk image
 //! beside it (`<data>.asif`), created on first use (a copy of a template
 //! in the `userdata` node's output `--userdata DIR`, where there is one),

@@ -4,7 +4,7 @@ name = "aim-guest-init"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "aimd's init role: boots the original Android userspace of a derived image on the Linux syscall layer (ADR 0012 item 6)"
+description = "Android's init as a host process: boots the original Android userspace of a derived image on the Linux syscall layer (ADR 0012 item 6)"
 
 [lib]
 path = "src/lib.rs"

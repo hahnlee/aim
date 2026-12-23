@@ -1,4 +1,4 @@
-# The AOSP GSI as the derived image's base (feasibility, #153)
+# The original image, and the AOSP GSI as another base (#153)
 
 ADR 0012 builds the derived image from an original archive, today the pinned
 emulator image `arm64-v8a-playstore-ps16k-36_r07.zip` (GMS included,
@@ -224,7 +224,7 @@ Partition basics:
   backs. Also `/vendor/etc/{passwd,group,fs_config_*}` if vendor AIDs are
   used.
 - Device configuration now in the emulator's vendor:
-  - `audio_policy_configuration.xml` (with the audio HAL, P5),
+  - `audio_policy_configuration.xml` (with the audio HAL),
     `media_codecs*.xml` (software codecs) and `ueventd.rc` (unused by
     guest-init).
   - Framework RROs for device config: telephony off, display, and what the
@@ -237,10 +237,10 @@ HALs whose absence blocks or breaks system services:
 | `health` `IHealth/default` | BatteryService, charger props | removed; ours | ours (done) |
 | `graphics.allocator` + mapper | every buffer | removed; ours | ours (done) |
 | GLES driver `libGLES_aim.so` | libEGL | removed; ours | ours (done) |
-| `graphics.composer3` | SurfaceFlinger waits for `IComposer/default` | removed (P4) | ours (P4) |
+| `graphics.composer3` | SurfaceFlinger waits for `IComposer/default` | removed | ours (done) |
 | `security.keymint` + `secureclock` + `sharedsecret` | keystore2; LockSettings and synthetic passwords need keys, so user 0's CE storage stays locked without it | kept: software KeyMint | build AOSP's software KeyMint (`hardware/interfaces/security/keymint/aidl/default`); a Mac Keychain/SEP-backed one later |
 | `gatekeeper` | gatekeeperd, credential verification | kept: `com.android.hardware.gatekeeper.nonsecure` | build the AOSP nonsecure/software gatekeeper |
-| `audio.core` | audioserver/AudioPolicyManager | removed (P5) | ours (P5) |
+| `audio.core` | audioserver/AudioPolicyManager | removed | ours (done) |
 | `power` | optional (PowerManager tolerates absence) | kept: vendor APEX | AOSP example or ours |
 | `thermal` | optional | kept: vendor APEX | AOSP example or none |
 | `identity`, `authsecret`, `drm` (ClearKey), `cas`, `dumpstate`, `neuralnetworks` | optional | kept | build from AOSP only where a feature needs it |
@@ -280,26 +280,11 @@ Done in scratch; no shared tree was touched.
 
 A dry run of the whole boot parses 95 services.
 
-The run also showed one guest-init gap: `ImageRoot` resolves guest paths by
-joining them to the host root. An absolute in-image symlink therefore
-resolves on the host, so `/system_ext/etc/init` and `/product/etc/init` read
-as missing. On the pinned image these are real partitions. On the GSI,
-guest-init misses:
-
-- `/system_ext` and `/product` `.rc` files (`hwservicemanager.rc`,
-  `init.gsi.rc`);
-- `build.prop` files (`ro.product.product.*`,
-  `ro.control_privapp_permissions`);
-- `*_property_contexts`.
-
-`linux-run` resolves the same symlinks correctly: `ls /system_ext/etc/init`
-lists them.
-
 ## Recommendation
 
 Do not switch the pinned base now. Switch **before distribution**, to a
 self-built `aosp_arm64` system (AOSP `android-16.0.0_r2` or the then-current
-tag). Prepare the vendor side at P3.
+tag).
 
 - Switching now gains no redistribution right: Google's GSI zip is under the
   GSI license (see [License](#license)). It costs the emulator's software
@@ -308,8 +293,7 @@ tag). Prepare the vendor side at P3.
   build: the same ART, bionic, `services.jar` and 679 of 682 libraries, all
   16 KiB-aligned. The existing ART exception build carries over unchanged.
   The derived-image pipeline and the vendor HALs already work on the GSI.
-- At P3, as system_server comes up, make the `aim` vendor independent of
-  the emulator's:
+- Before the switch, make the `aim` vendor independent of the emulator's:
   - build the software KeyMint and gatekeeper from AOSP source as vendor
     additions;
   - write `init.aim.rc`, the vendor `build.prop`, contexts files and
@@ -325,13 +309,10 @@ tag). Prepare the vendor side at P3.
 Blockers and work items:
 
 1. Licensing: redistribution needs a self-built system image. Building
-   AOSP takes about 300 GB of disk and several CPU-hours, which this machine
-   cannot provide now (46 GB free).
-2. guest-init `ImageRoot` must resolve absolute symlinks inside the image
-   root (the GSI's `/system_ext` and `/product`).
-3. The `aim` vendor must supply KeyMint (with secure clock and shared
+   AOSP takes about 300 GB of disk and several CPU-hours.
+2. The `aim` vendor must supply KeyMint (with secure clock and shared
    secret) and gatekeeper, plus the partition basics above.
-4. The default profile was migrated to the pinned image (2026-09-26). A new
+3. The default profile was migrated to the pinned image (2026-09-26). A new
    base changes:
    - the platform certificate (dev-keys to release-keys; `framework-res.apk`
      is signed differently);
@@ -341,7 +322,7 @@ Blockers and work items:
 
    Switching needs a fresh profile or a tested migration on a disposable
    profile, never the real one.
-5. Overlay: remove the GSI's `com.android.virt` virtualization services;
+4. Overlay: remove the GSI's `com.android.virt` virtualization services;
    optionally the 32-bit userspace.
 
 ## Distribution option: an image of the GSI's open-source components

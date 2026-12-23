@@ -1,4 +1,4 @@
-//! Java on the syscall layer (ADR 0012 phase P2, docs/art-exception-patches.md):
+//! Java on the syscall layer (ADR 0012, docs/art-exception-patches.md):
 //! the image's original `dalvikvm64`, linker64, bionic and linker
 //! configuration run a hello-world dex on the ART exception (the rebuilt
 //! libart and friends and the regenerated boot image, which the derived

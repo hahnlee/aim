@@ -22,9 +22,8 @@ Mac's settings are only read.
   system_server, bionic and libcore start with the Mac's zone and
   language, whatever was persisted. The language is also set at
   `early-init`, so on data without a persisted one (a new data
-  directory) it holds from persistent property loading on, and the app
-  host's package scan, which reads it then, does not wait for the end of
-  `post-fs-data` (#3071).
+  directory) it holds from persistent property loading on, and what
+  reads it before the end of `post-fs-data` sees it (#3071).
 - **While Android runs.** A property trigger runs the original `cmd` as
   `system`. `AlarmManager.setTimeZone` persists the zone, broadcasts
   `ACTION_TIMEZONE_CHANGED`, and the time zone detector reads the device
@@ -35,7 +34,7 @@ Mac's settings are only read.
 - **Changes made inside Android** hold until the Mac's setting changes
   again or the device boots: a property trigger fires only on a new
   value. Whether an in-Android change should instead stick, or the Mac
-  should always win, is open (#281).
+  should always win, is open.
 - **The clock.** `CLOCK_REALTIME` is the Mac's; only the zone was wrong.
 
 ## The language list (#344)

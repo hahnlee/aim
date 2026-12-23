@@ -328,7 +328,7 @@ identities, keys and seeds.
 The standalone `template` command uses explicit existing image, immutable host
 runtime, display binary and empty-template inputs. It runs no build graph and
 requires a new output directory outside `target/aim` and every input.
-Its log, raw disposable boot data and constructor captures remain inside that
+Its log and raw disposable boot data remain inside that
 output; published templates elsewhere are untouched. Input hashes, including the
 image overlay receipt, are captured before boot and checked again before publish.
 
@@ -422,9 +422,8 @@ remain separate runtime gates.
 - **New data directories** select a template by image identity and SKU,
   falling back to `empty.asif` if none matches. For a first-boot benchmark,
   pass the template directory with `--userdata` and leave the data image
-  absent. Manually copying an [old template](https://github.com/hahnlee/aim/issues/3188)
-  as existing data triggered an SSAID migration crash in SettingsProvider
-  in four trials. That template lacked a completed first boot.
+  absent. Never copy a template by hand as existing data: one of another image
+  takes the upgrade path without a completed first boot (#3188).
 - **Existing data directories** never take a template: `DataImage::attach`
   clones only when there is no image. Users' data is not touched.
 - **When the image changes under existing data**, native init publishes
@@ -435,24 +434,6 @@ remain separate runtime gates.
   permission re-grants, code cache clearing and `PRE_BOOT_COMPLETED`.
   Identical derived content keeps its fingerprint. An existing-data upgrade
   boots in 15 s through that path (#2282).
-
-## Expected savings
-
-First boot to `sys.boot_completed`, from the check above (host load
-11-16):
-
-| Step | Saves |
-| --- | --- |
-| 4: the data image as a clone | 0.5 s (#563) |
-| 1: the device's APK compiled in the image | one of 24 dexopt packages |
-| 3: the template | the stubs (2.9 s), dexopt (2.0 s), most of the first-boot part of `write settings` (up to 0.15 s): about 5 s |
-
-With all of it, a first boot is a repeat boot plus the device's own work
-outside PMS (user 0, settings, keys, default grants), the system scan's
-parse (item 2) and the core app directories: about 5.5-6 s at these
-loads (10.9 s less the 5 s above, with the parse, the core directories
-and the rest of `ams_ready` to the first draw still first-boot work), against 5.4 s for the repeat boot. The last step to 5 s at low load is the repeat boot's own
-time (#529 and the pre-zygote work).
 
 ## Risks
 
@@ -469,8 +450,7 @@ time (#529 and the pre-zygote work).
 - **Per-device values.** Item 3's list; the structure check catches new
   ones.
 - **The build boots Android.** A boot failure fails the build, the build
-  takes about 30 s longer when the derived image changes, and the security
-  agent may flag the boot (#232), as any boot.
+  takes about 30 s longer when the derived image changes.
 - **The Mac's SKU** keys the template; another host fact that changes the
   features would have to key it too.
 - **Size.** 300 MB per template and SKU; clones share its blocks until
@@ -491,15 +471,3 @@ time (#529 and the pre-zygote work).
    their reserve copies. Never shipped: `ANDROID_ID`/SSAID, keystore, lock
    settings, the entropy seed, odsign, the factory reset time, accounts
    and app data.
-
-## Order
-
-1. The data image as a clone of an empty template (item 4, #563): no
-   Android content, and the mechanism the rest uses.
-2. The device's APK compiled by the `oat` node (item 1): image only.
-3. The `userdata` node shipping the parser cache alone (item 2), with the
-   structure check: proves the build boot, the copy with owners, labels
-   and mtimes, and the keys. The cache later proved to depend on the
-   locale (#722), so reuse now requires matching configuration.
-4. PMS's state (item 3), after the decision, with the parity check and
-   CTS against an original first boot.

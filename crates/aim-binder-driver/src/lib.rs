@@ -21,7 +21,7 @@
 //! Where it runs: the core is location-independent. Inside one address
 //! space it is used directly (the integration-test harness in
 //! `tests/support` runs several "processes" this way). Across host processes it is meant to live in
-//! aimd, with each guest's syscall layer forwarding ioctls; see
+//! guest-init, with each guest's syscall layer forwarding ioctls; see
 //! `docs/binder-driver.md` for the transport and buffer design.
 //!
 //! Freezing is not supported: `BINDER_FREEZE` and `BINDER_GET_FROZEN_INFO`

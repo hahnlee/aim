@@ -100,8 +100,7 @@ after preserving the first-boot measurements.
 Measured in device-mode boots with a disposable data directory (ops
 checks m4tf-1 to m4tf-5): adb connects and is authorized; `adb shell`,
 `exec-out`, pty shells, push and pull work; `adb reboot` boots again with
-the same guest-init pid and adbd back in 6 s. No module has produced
-results yet: an install crashed system_server once (#784), and after a
+the same guest-init pid and adbd back in 6 s. After a
 reboot a module waited on `/sdcard`, which the emulated volume does not
 provide without MediaProvider's FUSE (#221).
 

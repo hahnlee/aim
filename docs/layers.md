@@ -250,7 +250,7 @@ display frame, where Android shows it and hit-tests it, so the input
 mapping (window point → display pixel under it) stays right. It stops the
 bleed (Chrome's pixels in the Clock's window); the offset layers lie within
 no task and show in a system panel at Android's place until the shell
-places the leash at the task's bounds, which is the fix for #691.
+places the leash at the task's bounds.
 
 ## 6. Verification
 

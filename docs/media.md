@@ -1,7 +1,7 @@
 # Media on the Mac: Now Playing and screen capture consent
 
 Two things SystemUI does for media, done by the Mac while SystemUI still
-runs (M1 of ADR 0013, [m1-shell.md](m1-shell.md), section 3 and step 3):
+runs (ADR 0013, [m1-shell.md](m1-shell.md), section 3):
 the playing media session is the Mac's Now Playing, of the app that plays,
 and an app's request to capture the screen is answered by a Mac sheet on
 the app's window. The original MediaSessionService and

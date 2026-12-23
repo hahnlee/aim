@@ -22,7 +22,7 @@
 //!
 //! Not here: the statsd atoms (`THERMAL_STATUS_CALLED`,
 //! `THERMAL_HEADROOM_CALLED`, the `THERMAL_HEADROOM_THRESHOLDS` pull) and
-//! the `thermal_changed` event log entry (#617).
+//! the `thermal_changed` event log entry (#572).
 
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;

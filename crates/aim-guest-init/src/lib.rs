@@ -1,4 +1,4 @@
-//! aimd's init role (ADR 0012 item 6): boots the original Android
+//! Android's init as a host process (ADR 0012 item 6): boots the original Android
 //! userspace of a derived image on the Linux syscall layer.
 //!
 //! `aim-android-init` models init's inputs and its action engine; this

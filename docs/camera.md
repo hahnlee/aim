@@ -1,4 +1,4 @@
-# Camera (ADR 0012, P5)
+# Camera (ADR 0012)
 
 The derived image's camera HAL is `android.hardware.camera.provider`
 `ICameraProvider/internal/0` (AIDL V1, with camera.device, camera.common and

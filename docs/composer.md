@@ -1,4 +1,4 @@
-# Composer (ADR 0012, phase P4)
+# Composer (ADR 0012)
 
 The original SurfaceFlinger composes the guest's display, and a macOS window
 shows it. The derived image's vendor partition provides the composer HAL,
@@ -21,8 +21,7 @@ SurfaceFlinger ──binder──▶ composer HAL ──host-call──▶ modul
 
 ## Decision: a separate display server process
 
-ADR 0012 left open whether the composer becomes a host-native exception. It
-does not: the composer HAL is an ordinary guest service over the original
+The composer is no host-native exception to ADR 0012: the composer HAL is an ordinary guest service over the original
 libbinder_ndk, like the other HALs. Its host side is the module `display`,
 but the window lives in a separate host process, `aim-display`, not in
 the composer's `linux-run`:
@@ -34,10 +33,9 @@ the composer's `linux-run`:
 - **The window outlives the composer.** The composer (and with it
   SurfaceFlinger, `onrestart`) may restart; the window and its display link
   stay, as a panel stays when the HWC process dies.
-- **One AppKit owner.** Input (P5) arrives as AppKit events on this window
+- **One AppKit owner.** Input arrives as AppKit events on this window
   and becomes the syscall layer's evdev devices, read by inputflinger in
-  another process ([input.md](input.md)). The window's owner feeds them;
-  it is aimd's role once that daemon exists, as the binder host is.
+  another process ([input.md](input.md)). The window's owner feeds them.
 - **The cost is small.** A buffer crosses once, as its fd (`SCM_RIGHTS`);
   a present is one 56-byte record. Nothing is copied on the way.
 

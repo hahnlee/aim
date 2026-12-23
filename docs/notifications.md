@@ -3,10 +3,9 @@
 In window mode ([windows.md](windows.md)) Android's notifications are Mac
 notifications of the app that posted them: its shim's banner, its entry in
 Notification Center, its Dock badge. The original NotificationManagerService
-(NMS) keeps every notification, channel, permission and policy, and SystemUI
-keeps running; the bridge is one more of NMS's listeners, as SystemUI's is.
-No framework code changes (ADR 0012; M1 step 2 of
-[m1-shell.md](m1-shell.md)); the one APK added answers the permission
+(NMS) keeps every notification, channel, permission and policy; the bridge
+is one of its listeners, as SystemUI's would be
+([m1-shell.md](m1-shell.md)). No framework code changes (ADR 0012); the one APK added answers the permission
 request until PermissionController is native ("The permission").
 
 ```text
@@ -30,7 +29,7 @@ request until PermissionController is native ("The permission").
 | Routing in the display server, shim launches | `bin/aim-display/notifications.rs` |
 | `UNUserNotificationCenter` in a shim | `bin/aim-display/un.rs` |
 | An app's menu bar items: live notifications, indicators, system status icons | `bin/aim-display/status.rs` |
-| The indicators' sources: app ops, the next alarm clock | `crates/aim-services/src/notifications/indicators.rs`, `alarm.rs`; `java/device-services/AlarmIndicator` |
+| The indicators' sources: app ops, the next alarm clock | `crates/aim-services/src/notifications/indicators.rs`, `alarm.rs`; `java/device-services` (`AlarmIndicator`) |
 | The platform's shim, signed shims | `crates/aim-apps` (`app::system`, `shim::write`) |
 | POST_NOTIFICATIONS: the permission set as the Mac decides | `crates/aim-services/src/notifications/permission.rs`, `crates/aim-services/src/service_host.rs` |
 | The request's interceptor and activity | `java/device-services` (`NotificationPermissionInterceptor`), `java/notification-permission` |

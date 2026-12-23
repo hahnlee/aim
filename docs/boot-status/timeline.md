@@ -329,15 +329,6 @@ after screen enable.
 
 ## Boot timeline (2026-09-30)
 
-One disposable data directory, first and second boot, host load about 9
-on the M2 Pro (docs/system-services.md, "Shrinking SystemServer", has
-the SystemServer detail): `boot_progress_start` 4.5 and 7.1 s,
-`system_run` 6.8 and 9.2 s, `pms_ready` 12.0 and 10.2 s, `ams_ready`
-15.5 and 11.0 s, `enable_screen` 16.2 and 11.5 s, `sys.boot_completed`
-16.6 and 11.8 s. SystemServer's services take about 0.7 s of a second
-boot; the shell (the launcher's first draw, then SystemUI's keyguard
-and wallpaper) holds boot completion for 0.67 s after home starts.
-
 guest-init's report breaks the time before zygote down: each command
 carries the time it ran, and its `timeline:` lines give the preparation
 steps (runtime layout, property areas, scripts, binder host), the data
@@ -346,7 +337,7 @@ and every property a service sets, since guest-init started (also
 `ro.boottime.*`'s epoch). The data image attaches on a thread while the
 boot prepares its runtime directory, property areas, APEX list and init's
 scripts and starts early services. Six alternating disposable
-app-host boots (host load 17-45, 2026-11-11): the attach ends at
+boots of the retired App Host image (host load 17-45, 2026-11-11): the attach ends at
 0.31-0.52 s and the boot is prepared at 0.35-0.57 s, against 0.55-0.73 s
 when the preparation waited for the attach first; second boots reached
 `sys.boot_completed` 0.16-0.61 s sooner. aimctl starts guest-init beside
@@ -368,9 +359,8 @@ boots reached `sys.boot_completed` 0.16-0.48 s sooner (host load 5-10,
 post-fs-data's full APEX activation, as pinned init does. The native bootstrap
 and default mount owners select different APEX inventories; skipping the
 second helper left the default configuration at its one-byte placeholder in
-the failed `7f837348` boot (#1245, related to #1228). The owner regression now requires both
-helper invocations and propagates a failed second helper. A fresh boot has
-not yet verified the correction. A first boot
+the failed `7f837348` boot (#1245, related to #1228). The owner regression requires both
+helper invocations and propagates a failed second helper. A first boot
 clones the image from the template of the `userdata/template` node
 (docs/first-boot.md). Native init now uses `aim.<derived sha256>` as the
 build incremental and recomposes its build fingerprint (#575); identical

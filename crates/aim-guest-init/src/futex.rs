@@ -28,7 +28,7 @@ unsafe extern "C" {
     fn __ulock_wake(operation: u32, addr: *mut libc::c_void, wake_value: u64) -> i32;
 }
 
-/// The shared-memory futex operations aimd needs from the host.
+/// The shared-memory futex operations guest-init needs from the host.
 ///
 /// `word` must lie in a `MAP_SHARED` mapping; the wake reaches waiters that
 /// map the same object at any address, in any process.
@@ -70,7 +70,7 @@ pub enum WaitResult {
 
 /// A SHARED-flavour wait on `word` while it holds `expected`, as the
 /// syscall layer performs it for a guest `FUTEX_WAIT` on shared memory.
-/// `timeout_ns == 0` waits forever. Used by tests and by aimd's own
+/// `timeout_ns == 0` waits forever. Used by tests and by guest-init's own
 /// readers.
 pub fn wait_shared(word: &AtomicU32, expected: u32, timeout_ns: u64) -> WaitResult {
     if word.load(std::sync::atomic::Ordering::Acquire) != expected {

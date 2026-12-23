@@ -1,4 +1,4 @@
-//! The Bluetooth HAL on the derived image (ADR 0012 phase P5,
+//! The Bluetooth HAL on the derived image (ADR 0012,
 //! docs/bluetooth.md): the original servicemanager, our
 //! `IBluetoothHci/default` over the CoreBluetooth virtual controller, and a
 //! client that speaks HCI through the AIDL interface as the Android stack's
