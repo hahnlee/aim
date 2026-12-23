@@ -27,11 +27,8 @@ pub trait UserMemory {
     fn install_fileport(&mut self, fd: i32, port: Port) -> Result<(), Errno> {
         install(fd, port)
     }
-    fn installed_typed(&mut self, fd: i32, _class: u32) {
+    fn install_typed(&mut self, fd: i32, _class: u32) -> Result<(), Errno> {
         self.installed(fd);
-    }
-    fn install_typed(&mut self, fd: i32, class: u32) -> Result<(), Errno> {
-        self.installed_typed(fd, class);
         Ok(())
     }
     fn export_fd(&mut self, fd: i32) -> Result<i32, Errno> {

@@ -34,7 +34,6 @@ pub enum Kind {
     Regular(Arc<super::regular_file::Description>),
     /// A Linux O_PATH open description; flags do not grant read/write access.
     Path(Arc<PathDescription>),
-    ProxyFile,
     Event(Arc<event::EventFd>),
     Timer(Arc<event::TimerFd>),
     Signal(Arc<super::signalfd::SignalFd>),
@@ -1471,7 +1470,6 @@ pub fn adopt(fd: i32) {
         return;
     }
     match super::binder::file_class(fd) {
-        Ok(aim_binder_host::proxy_file::CLASS) => insert(fd, Kind::ProxyFile),
         Ok(aim_binder_host::path_file::CLASS) => {
             if let Err(error) = install_path(fd) {
                 on_close(fd);
@@ -1494,7 +1492,6 @@ pub(super) fn adopt_received(fd: i32) -> Result<(), i32> {
     }
     match super::binder::file_class(fd)? {
         0 => adopt_untyped(fd),
-        aim_binder_host::proxy_file::CLASS => insert(fd, Kind::ProxyFile),
         aim_binder_host::path_file::CLASS => install_path(fd)?,
         aim_binder_host::pty_file::CLASS => install_pty(fd)?,
         _ => return Err(71),
@@ -1511,7 +1508,7 @@ fn refresh_visible_capability_snapshot(
 ) -> Result<(), i32> {
     use std::os::fd::AsRawFd;
     for fd in fds {
-        // Proxy files are socket endpoints. Avoid duplicating regular
+        // A memfd arrives as a socket endpoint. Avoid duplicating regular
         // files just to rule them out. A socket still needs a stable pin
         // and endpoint comparison before publishing its capability.
         {
@@ -1533,7 +1530,6 @@ fn refresh_visible_capability_snapshot(
         };
         let raw = held.descriptor().as_raw_fd();
         let kind = match classify(raw)? {
-            aim_binder_host::proxy_file::CLASS => Kind::ProxyFile,
             0 if super::binder::connected() && matches!(held.kind(), Some(Kind::Sock(_))) => {
                 match memfd::native::resolve(raw) {
                     Ok(o) => Kind::Memory(o),
@@ -1549,7 +1545,7 @@ fn refresh_visible_capability_snapshot(
         if !visible(fd) {
             continue;
         }
-        if !aim_binder_host::proxy_file::same_endpoint(fd, held.descriptor().as_raw_fd())
+        if !aim_binder_host::carrier::same_endpoint(fd, held.descriptor().as_raw_fd())
             .map_err(|error| crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)))?
         {
             continue;
@@ -1559,53 +1555,6 @@ fn refresh_visible_capability_snapshot(
     }
     Ok(())
 }
-#[cfg(test)]
-fn refresh_capability_snapshot(
-    fds: Vec<i32>,
-    mut classify: impl FnMut(i32) -> Result<u32, i32>,
-) -> Result<(), i32> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let pin = |fd| -> Result<Option<OwnedFd>, i32> {
-        let held = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if held >= 0 {
-            return Ok(Some(unsafe { OwnedFd::from_raw_fd(held) }));
-        }
-        let error = std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
-        if error == libc::EBADF {
-            Ok(None)
-        } else {
-            Err(error)
-        }
-    };
-    for fd in fds {
-        let Some(held) = pin(fd)? else {
-            continue;
-        };
-        if classify(held.as_raw_fd())? != aim_binder_host::proxy_file::CLASS {
-            continue;
-        }
-        // Serialize publication with managed FD-table replacement, then pin the
-        // current slot again: classification of its earlier occupant grants no
-        // capability to a reused numeric descriptor.
-        let mut table = TABLE.write();
-        let Some(current) = pin(fd)? else {
-            continue;
-        };
-        if !aim_binder_host::proxy_file::same_endpoint(current.as_raw_fd(), held.as_raw_fd())
-            .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))?
-        {
-            continue;
-        }
-        let old = table.insert(fd, Kind::ProxyFile);
-        set_slow(fd, true);
-        drop(table);
-        drop(old);
-    }
-    Ok(())
-}
-
 pub(super) fn adopt_untyped(fd: i32) {
     if super::fuse_device::adopt(fd) {
         return;
@@ -1715,7 +1664,6 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::Control(_)
             | Kind::Random
             | Kind::Ashmem(_)
-            | Kind::ProxyFile
             | Kind::Kmsg(_)
             | Kind::Cgroup(_)
             | Kind::Binder(_) => {
@@ -2309,9 +2257,7 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Memory(o) => Arc::as_ptr(o).cast(),
             Kind::Bpf(o) => Arc::as_ptr(o).cast(),
             Kind::Ashmem(o) => Arc::as_ptr(o).cast(),
-            Kind::SyncFile | Kind::Random | Kind::ProxyFile | Kind::ProcMem(_) | Kind::Path(_) => {
-                std::ptr::null()
-            }
+            Kind::SyncFile | Kind::Random | Kind::ProcMem(_) | Kind::Path(_) => std::ptr::null(),
             Kind::Evdev(_) | Kind::Binder(_) => continue,
         };
         let (i, new) = match objects.iter().position(|&o| !p.is_null() && o == p) {
@@ -2397,7 +2343,6 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
                 w.u64(open.id);
             }
             Kind::Bpf(_) => w.u32(22),
-            Kind::ProxyFile => w.u32(9),
             Kind::ProcMem(_) => w.u32(16),
             Kind::Path(path) => {
                 w.u32(10);
@@ -2464,7 +2409,6 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
                     return (fd, None);
                 }
             },
-            9 => Kind::ProxyFile,
             18 => {
                 let shared = r.i32();
                 if !inherited_writers.contains(&shared) {
@@ -2843,7 +2787,7 @@ mod tests {
         publish_guest(socket).unwrap();
         let mut checked = 0;
         refresh_visible_capability_snapshot(vec![file, socket], |held| {
-            assert!(aim_binder_host::proxy_file::same_endpoint(held, socket).unwrap());
+            assert!(aim_binder_host::carrier::same_endpoint(held, socket).unwrap());
             checked += 1;
             Ok(0)
         })
@@ -2851,64 +2795,6 @@ mod tests {
         assert_eq!(checked, 1);
         close_owned_guest(socket, true).unwrap();
         close_owned_guest(file, true).unwrap();
-    }
-
-    #[test]
-    fn capability_refresh_pins_snapshot_and_rejects_fd_number_replacement() {
-        use std::os::fd::{AsRawFd, IntoRawFd};
-        let path =
-            std::env::temp_dir().join(format!("aim-capability-refresh-{}", std::process::id()));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
-        let (owner, capability, worker) = aim_binder_host::proxy_file::open(file).unwrap();
-        let slot = capability.into_raw_fd();
-        let replacement = std::fs::File::open("/dev/null").unwrap();
-        let (start, ready) = std::sync::mpsc::channel();
-        let (done, finished) = std::sync::mpsc::channel();
-        let replacing = std::thread::spawn(move || {
-            ready.recv().unwrap();
-            on_close(slot);
-            // dup2 closes/replaces atomically: another parallel test cannot take
-            // a temporarily vacant slot belonging to this test.
-            assert_eq!(unsafe { libc::dup2(replacement.as_raw_fd(), slot) }, slot);
-            done.send(()).unwrap();
-        });
-        refresh_capability_snapshot(vec![slot], |held| {
-            let class = aim_binder_host::proxy_file::registered_class_result(held)
-                .map_err(|e| e.raw_os_error().unwrap())
-                .unwrap();
-            assert_eq!(class, aim_binder_host::proxy_file::CLASS);
-            start.send(()).unwrap();
-            finished.recv().unwrap();
-            Ok(class)
-        })
-        .unwrap();
-        replacing.join().unwrap();
-        assert!(get(slot).is_none());
-        on_close(slot);
-        assert_eq!(unsafe { libc::close(slot) }, 0);
-        // Use an impossible descriptor as well: normal enumeration loss is
-        // skipped before registry RPC, not converted into a false registry result.
-        refresh_capability_snapshot(vec![i32::MAX], |_| {
-            panic!("closed snapshot entry classified")
-        })
-        .unwrap();
-        let held = std::fs::File::open("/dev/null").unwrap();
-        assert_eq!(
-            refresh_capability_snapshot(vec![held.as_raw_fd()], |_| Err(libc::EBADF)),
-            Err(libc::EBADF)
-        );
-        assert_eq!(
-            refresh_capability_snapshot(vec![held.as_raw_fd()], |_| Err(libc::EPROTO)),
-            Err(libc::EPROTO)
-        );
-        owner.revoke();
-        drop(worker);
-        std::fs::remove_file(path).unwrap();
     }
 }
 

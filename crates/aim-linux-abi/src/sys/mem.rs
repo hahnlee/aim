@@ -515,9 +515,6 @@ fn mmap_kernel(a: [u64; 6]) -> i64 {
         a[4] as i32,
         a[5],
     );
-    if flags & MAP_ANONYMOUS == 0 && super::proxy_file::is_proxy(fd) {
-        return -(crate::errno::ENODEV as i64);
-    }
     if len == 0 || off & (PAGE - 1) != 0 {
         return -(EINVAL as i64);
     }

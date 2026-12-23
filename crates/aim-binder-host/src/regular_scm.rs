@@ -1,8 +1,8 @@
 //! One-descriptor SCM carrier. Kernel peer lifetime includes queued SCM_RIGHTS;
 //! synchronous enable-time draining removes closed carriers before writer EX.
 use crate::{
+    carrier::socket_identity,
     mach,
-    proxy_file::socket_identity,
     wire::{RegularMetadata, Writer},
 };
 use std::{
@@ -314,13 +314,13 @@ mod tests {
         drop(writer);
         drop(backing);
         let (sender, receiver) = UnixStream::pair().unwrap();
-        crate::proxy_file::send(sender.as_raw_fd(), b"guest", carrier.as_raw_fd()).unwrap();
+        crate::carrier::send(sender.as_raw_fd(), b"guest", carrier.as_raw_fd()).unwrap();
         drop(carrier);
         drain(&metadata.identity).unwrap();
         busy(contender.as_raw_fd());
         let mut data = [0; 5];
         let (count, carrier) =
-            crate::proxy_file::receive_flags(receiver.as_raw_fd(), &mut data, 0).unwrap();
+            crate::carrier::receive_flags(receiver.as_raw_fd(), &mut data, 0).unwrap();
         assert_eq!(count, 5);
         assert_eq!(&data, b"guest");
         let carrier = carrier.unwrap();

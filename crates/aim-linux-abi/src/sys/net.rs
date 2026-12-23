@@ -1253,14 +1253,7 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
 pub fn hidden_socket(fd: i32) -> bool {
     matches!(
         fdtab::get(fd),
-        Some(
-            Kind::Event(_)
-                | Kind::Timer(_)
-                | Kind::Evdev(_)
-                | Kind::SyncFile
-                | Kind::Binder(_)
-                | Kind::ProxyFile
-        )
+        Some(Kind::Event(_) | Kind::Timer(_) | Kind::Evdev(_) | Kind::SyncFile | Kind::Binder(_))
     )
 }
 
@@ -2140,10 +2133,6 @@ fn adopt_received_descriptor(fd: i32) -> Result<(), errno::Errno> {
     match class {
         0 => {
             fdtab::adopt_untyped(fd);
-            Ok(())
-        }
-        aim_binder_host::proxy_file::CLASS => {
-            fdtab::insert(fd, Kind::ProxyFile);
             Ok(())
         }
         aim_binder_host::path_file::CLASS => fdtab::install_path(fd),
