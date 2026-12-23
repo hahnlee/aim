@@ -7,6 +7,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -153,6 +154,59 @@ static void self_modifying(void) {
   munmap(c, 3 * PG);
 }
 
+// CTR_EL0 is readable in code written after the mapping became executable,
+// with the value other code reads.
+static void cache_type(void) {
+  uint32_t* c = mmap(NULL, PG, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(c != MAP_FAILED);
+  static const uint32_t code[] = {
+      0xd53b0020,  // mrs x0, ctr_el0
+      0xd53b0029,  // mrs x9, ctr_el0
+      0xd53b003f,  // mrs xzr, ctr_el0
+      0xeb09001f,  // cmp x0, x9
+      0x9a9f0000,  // csel x0, x0, xzr, eq
+      0xd65f03c0,  // ret
+  };
+  memcpy(c, code, sizeof(code));
+  __builtin___clear_cache((char*)c, (char*)c + sizeof(code));
+  uint64_t ctr;
+  __asm__("mrs %0, ctr_el0" : "=r"(ctr));
+  CHECK(((uint64_t(*)(void))c)() == ctr);
+  munmap(c, PG);
+}
+
+// The floating-point control and status and the condition flags survive the
+// switches between writable and executable, and a store by the code itself.
+static void processor_state(void) {
+  uint32_t* c = mmap(NULL, 2 * PG, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(c != MAP_FAILED);
+  static const uint32_t code[] = {
+      0xf9000001,  // str x1, [x0]
+      0xd53b4401,  // mrs x1, fpcr
+      0xd53b4422,  // mrs x2, fpsr
+      0xd53b4203,  // mrs x3, nzcv
+      0xd65f03c0,  // ret
+  };
+  for (int i = 0; i < 100; i++) {
+    memcpy(c, code, sizeof(code));  // writable for this thread again
+    __builtin___clear_cache((char*)c, (char*)c + sizeof(code));
+    uint64_t fpcr = (uint64_t)(i & 7) << 22, fpsr = i & 0x1f, nzcv = (uint64_t)(i & 15) << 28;
+    register uint64_t x0 __asm__("x0") = (uint64_t)((char*)c + PG);
+    register uint64_t x1 __asm__("x1") = 0x1234 + i;
+    register uint64_t x2 __asm__("x2");
+    register uint64_t x3 __asm__("x3");
+    __asm__(
+        "msr fpcr, %[cr]\n msr fpsr, %[sr]\n msr nzcv, %[cc]\n"
+        "blr %[fn]\n msr fpcr, xzr\n"
+        : "+r"(x0), "+r"(x1), "=r"(x2), "=r"(x3)
+        : [cr] "r"(fpcr), [sr] "r"(fpsr), [cc] "r"(nzcv), [fn] "r"(c)
+        : "x30", "cc", "memory");
+    CHECK(x1 == fpcr && (x2 & 0x9f) == fpsr && x3 == nzcv);
+    CHECK(*(uint64_t*)((char*)c + PG) == 0x1234u + i);
+  }
+  munmap(c, 2 * PG);
+}
+
 static char* shared_code;
 static volatile int stop;
 
@@ -237,6 +291,8 @@ int main(void) {
   RUN(v8_code_range);
   RUN(rwx_mmap);
   RUN(self_modifying);
+  RUN(cache_type);
+  RUN(processor_state);
   RUN(threads);
   RUN(fork_child);
   RUN(memfd_views);

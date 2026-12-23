@@ -497,10 +497,11 @@ the remaining original daemons use, evdev, and memfd/ashmem.
   would cost as much as the region (V8's is 128 MiB) thousands of times a
   second, and would rewrite constant-pool words that look like the
   instructions. V8 and ART emit no instruction that needs rewriting; a JIT
-  that emits a raw `svc #0` or reads `tpidr_el0` or `ctr_el0` from code it
-  writes into RWX memory (some emulators, FFI trampolines, Wasm runtimes)
-  is, like one that allocates x18 below, an app-compatibility risk handled
-  case by case.
+  that emits a raw `svc #0` or reads `tpidr_el0` from code it writes into
+  RWX memory (some emulators, FFI trampolines, Wasm runtimes) is, like one
+  that allocates x18 below, an app-compatibility risk handled case by case.
+  A read of `ctr_el0` there traps on Darwin, and the SIGILL handler answers
+  it with the value rewritten code gets (#659).
 - A JIT that allocates x18 as a general register is an app-compatibility
   risk handled case by case.
 

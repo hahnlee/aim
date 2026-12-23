@@ -20,6 +20,7 @@ use std::sync::Mutex;
 
 use crate::a64::{self, Kind};
 use crate::context::GuestContext;
+use crate::sys::sigframe::DarwinMcontext;
 
 const ISLAND_SIZE: u64 = 256 << 10;
 const PAGE: u64 = 16384;
@@ -675,6 +676,26 @@ pub unsafe fn handle_brk(uc: *mut libc::ucontext_t) -> bool {
         ss.pc += 4;
         true
     }
+}
+
+/// Emulate a `mrs xN, ctr_el0` that was not rewritten, in code written into
+/// memory that was already executable (`sys::jit`). Darwin traps it, Linux
+/// never does. Returns false if the instruction at `m.pc` is another one.
+pub fn emulate_ctr_read(m: &mut DarwinMcontext) -> bool {
+    // SAFETY: the thread just fetched this instruction.
+    let insn = unsafe { (m.pc as *const u32).read() };
+    let Some((Kind::MrsCtr, rt)) = a64::classify(insn) else {
+        return false;
+    };
+    let value = a64::host_ctr_el0() as u64;
+    match rt {
+        0..=28 => m.x[rt as usize] = value,
+        29 => m.fp = value,
+        30 => m.lr = value,
+        _ => {}
+    }
+    m.pc += 4;
+    true
 }
 
 #[cfg(test)]
