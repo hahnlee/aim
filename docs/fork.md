@@ -219,7 +219,7 @@ inherited description through its carrier. Standalone holders publish the same l
 the guest. Duplicates share the restored description. The process test
 `native_fork_binder_pty` exercises both devices across repeated forks,
 including a worker forking while the leader waits for Binder work.
-It also checks that two children read the same proxy file at successive
+It also checks that two children read the same inherited file at successive
 offsets and that the parent observes both advances.
 
 The caller asks [guest peers](https://github.com/hahnlee/aim/issues/3131)

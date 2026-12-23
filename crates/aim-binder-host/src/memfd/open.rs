@@ -1,8 +1,8 @@
 //! A kernel endpoint identifies an open description, including while queued
 //! in SCM_RIGHTS. Descriptions share the data object but not their offsets.
 use crate::{
+    carrier::socket_identity,
     mach::{self, Received},
-    proxy_file::socket_identity,
     regular_scm::FilePort,
     server::ControlReply,
     wire,

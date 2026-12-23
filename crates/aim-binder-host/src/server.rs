@@ -60,16 +60,6 @@ pub fn file_from_fd(fd: std::os::fd::BorrowedFd<'_>) -> Option<File> {
     mach::fd_to_port(fd.as_raw_fd()).map(|port| Arc::new(FilePort(port, class, None, None)) as File)
 }
 
-/// Export a native proxy capability with an explicit versioned Binder class.
-pub fn proxy_file_from_fd(fd: std::os::fd::BorrowedFd<'_>) -> Option<File> {
-    use std::os::fd::AsRawFd;
-    if crate::proxy_file::registered_class(fd.as_raw_fd()) != crate::proxy_file::CLASS {
-        return None;
-    }
-    mach::fd_to_port(fd.as_raw_fd())
-        .map(|port| Arc::new(FilePort(port, crate::proxy_file::CLASS, None, None)) as File)
-}
-
 fn path_creation_errno(error: std::io::Error) -> Errno {
     match error.raw_os_error() {
         Some(libc::EPROTO) => wire::EPROTO,
@@ -210,10 +200,6 @@ pub(crate) fn socket_scm_darwin_errno(errno: i32) -> i32 {
     }
 }
 pub(crate) fn registered_descriptor_class(fd: i32) -> std::io::Result<u32> {
-    let proxy = crate::proxy_file::registered_class_result(fd)?;
-    if proxy != 0 {
-        return Ok(proxy);
-    }
     let path = crate::path_file::registered_class_result(fd)?;
     if path != 0 {
         return Ok(path);
@@ -787,7 +773,7 @@ impl Server {
     }
 
     fn inherit(&self, req: &Received) -> Result<ControlReply, Errno> {
-        use crate::proxy_file::socket_identity;
+        use crate::carrier::socket_identity;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         if req.ports.len() != 1 || !req.data.is_empty() {
             return Err(wire::EPROTO);
@@ -829,7 +815,7 @@ impl Server {
             .first()
             .and_then(|p| mach::port_to_fd(*p))
             .ok_or(errno::EBADF)?;
-        let socket_identity = crate::proxy_file::socket_identity(socket).map_err(|_| {
+        let socket_identity = crate::carrier::socket_identity(socket).map_err(|_| {
             // SAFETY: the new socket has not entered the registry yet.
             unsafe { libc::close(socket) };
             errno::EBADF

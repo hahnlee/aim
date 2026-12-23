@@ -1,6 +1,6 @@
 //! Explicit path-only descriptor transport. Classification uses registered
 //! kernel socket identities, never a vnode inode or Darwin O_EVTONLY alone.
-use crate::proxy_file::{receive_flags, send, socket_identity};
+use crate::carrier::{receive_flags, send, socket_identity};
 use std::{
     collections::HashMap,
     io,

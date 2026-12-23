@@ -20,13 +20,13 @@
 //! guest. Fds travel as fileports. See `docs/binder-driver.md`.
 
 pub mod appops;
+pub mod carrier;
 pub mod client;
 pub mod local;
 pub mod mach;
 pub mod memfd;
 pub mod parcel;
 pub mod path_file;
-pub mod proxy_file;
 pub mod pty_file;
 pub mod regular_file;
 pub mod regular_scm;

@@ -1927,9 +1927,6 @@ fn fsync_private(pinned: &super::fdtab::Pinned) -> i64 {
             .map(|_| 0)
             .unwrap_or_else(|error| -(error as i64));
     }
-    if super::proxy_file::is_proxy(fd) {
-        return super::proxy_file::sync(fd);
-    }
     // SAFETY: plain fsync.
     errno::check(unsafe { libc::fsync(fd) } as i64)
 }

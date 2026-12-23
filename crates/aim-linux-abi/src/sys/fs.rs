@@ -1252,7 +1252,6 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::ProcMem(open) => Some(super::proc_mem::rw(fd, open, iov, None, false)),
         Kind::Pty(description) => Some(description.rw(iov, false)),
         Kind::Path(_) => Some(-(EBADF as i64)),
-        Kind::ProxyFile => Some(super::proxy_file::rw(fd, iov, None, false)),
         Kind::Event(_) | Kind::Timer(_) => event::read(fd, buf, len),
         Kind::Signal(description) => Some(super::signalfd::read(fd, &description, iov)),
         Kind::Inotify(_) => inotify::read(fd, buf, len),
@@ -1322,7 +1321,6 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         Kind::ProcMem(open) => Some(super::proc_mem::rw(fd, open, iov, None, true)),
         Kind::Pty(description) => Some(description.rw(iov, true)),
         Kind::Path(_) => Some(-(EBADF as i64)),
-        Kind::ProxyFile => Some(super::proxy_file::rw(fd, iov, None, true)),
         Kind::Event(_) | Kind::Timer(_) => event::write(fd, buf, len),
         Kind::Signal(_) => Some(-(EINVAL as i64)),
         Kind::Sock(_) => net::write_pinned(pin, iov),
@@ -1387,7 +1385,6 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
             write,
         )),
         Kind::Path(_) => Some(-(EBADF as i64)),
-        Kind::ProxyFile => Some(super::proxy_file::rw(fd, &one(buf, len), Some(pos), write)),
         Kind::Memory(_) => {
             if write && memfd::write_sealed(fd) {
                 return Some(-EPERM);
@@ -1611,7 +1608,7 @@ fn prepare_write_iov<'a>(
     }
     use std::os::fd::AsRawFd;
     let stream = match pin.kind() {
-        Some(Kind::Regular(_) | Kind::Memory(_) | Kind::ProxyFile) => false,
+        Some(Kind::Regular(_) | Kind::Memory(_)) => false,
         Some(Kind::Sock(s)) if s.stream() => true,
         None => {
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1686,8 +1683,7 @@ fn writable_iov<'a>(
             | Kind::Control(_)
             | Kind::Snapshot(_)
             | Kind::Cgroup(_)
-            | Kind::Pty(_)
-            | Kind::ProxyFile,
+            | Kind::Pty(_),
         ) => false,
         None if !super::fuse_device::is_device(fd) => false,
         _ => return Err(errno::EFAULT),
@@ -2136,9 +2132,6 @@ fn lseek_kernel(a: [u64; 6]) -> i64 {
     if let Some(result) = super::fuse_client::seek(a[0] as i32, a[1] as i64, a[2] as u32) {
         return result;
     }
-    if super::proxy_file::is_proxy(a[0] as i32) {
-        return super::proxy_file::seek(a[0] as i32, a[1] as i64, a[2] as u32);
-    }
     if let Some(result) = super::dma_heap::seek(a[0] as i32, a[1] as i64, a[2] as i32) {
         return result;
     }
@@ -2312,14 +2305,6 @@ pub(super) fn stat_fd_kernel(fd: i32) -> Result<libc::stat, i64> {
             (file.flags as u64 & O_PATH == 0).then_some(file.fh),
         )
         .map_err(|error| -(error as i64));
-    }
-    if super::proxy_file::is_proxy(fd) {
-        let size = super::proxy_file::size(fd)?;
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        st.st_mode = libc::S_IFREG | 0o777;
-        st.st_size = size;
-        st.st_blksize = 4096;
-        return Ok(st);
     }
     // A synthesized /proc or /sys directory reports what its path does
     // (bionic's realpath compares the two).

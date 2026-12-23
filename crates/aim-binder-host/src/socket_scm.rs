@@ -1,6 +1,6 @@
 //! Socket receipts travel in one opaque pipe writer. The registry reader
 //! observes the last actual kernel reference, including unconnected recipients.
-use crate::proxy_file::{receive_flags, send};
+use crate::carrier::{receive_flags, send};
 use aim_storage::socket_inode::Receipt;
 use std::os::unix::ffi::OsStrExt;
 use std::{
@@ -308,7 +308,7 @@ impl Service {
                                     return;
                                 }
                                 let mut hello = [0; 16];
-                                match crate::proxy_file::receive_flags_phase(
+                                match crate::carrier::receive_flags_phase(
                                     server.as_raw_fd(),
                                     &mut hello,
                                     libc::MSG_DONTWAIT,
@@ -525,7 +525,7 @@ fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root:
     // Idle channels have no deadline. A frame or peer EOF wakes poll.
     while wait_queued(server.as_raw_fd(), REQUEST, None).is_ok() {
         let mut bytes = [0; REQUEST];
-        let received = match crate::proxy_file::receive_flags_phase(
+        let received = match crate::carrier::receive_flags_phase(
             server.as_raw_fd(),
             &mut bytes,
             libc::MSG_DONTWAIT,
@@ -790,7 +790,7 @@ fn decode_reply(
     let class = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     if !matches!(
         class,
-        0 | crate::proxy_file::CLASS | crate::path_file::CLASS | crate::regular_scm::CLASS | CLASS
+        0 | crate::path_file::CLASS | crate::regular_scm::CLASS | CLASS
     ) {
         return Err(error(libc::EPROTO));
     }

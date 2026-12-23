@@ -1120,11 +1120,10 @@ fn native_fork_binder_pty() {
         .initialize(&std::fs::read_to_string(&map).unwrap())
         .unwrap();
     std::fs::write(table.join("clock-change"), []).unwrap();
-    let path = dir.join("proxy-input");
+    let path = dir.join("input");
     std::fs::write(&path, b"ab").unwrap();
     for (case, forks) in [("fork_binder_pty", 3), ("fork_watchers", 2)] {
-        let (_owner, proxy, _worker) =
-            aim_binder_host::proxy_file::open(std::fs::File::open(&path).unwrap()).unwrap();
+        let input = std::fs::File::open(&path).unwrap();
         let out = linux_run(
             root,
             &[
@@ -1142,7 +1141,7 @@ fn native_fork_binder_pty() {
                 case,
             ],
             |cmd| {
-                cmd.stdin(Stdio::from(std::os::fd::OwnedFd::from(proxy)));
+                cmd.stdin(input);
             },
         );
         let log = String::from_utf8_lossy(&out.stderr);

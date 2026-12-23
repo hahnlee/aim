@@ -238,12 +238,6 @@ impl UserMemory for Guest {
     fn install_fileport(&mut self, fd: i32, port: aim_binder_host::mach::Port) -> Result<(), i32> {
         super::fdtab::install_fileport(fd, port)
     }
-    fn installed_typed(&mut self, fd: i32, class: u32) {
-        self.installed(fd);
-        if class == aim_binder_host::proxy_file::CLASS {
-            super::fdtab::insert(fd, Kind::ProxyFile);
-        }
-    }
     fn export_fd(&mut self, fd: i32) -> Result<i32, i32> {
         match super::fdtab::export_scm(fd)? {
             super::fdtab::ScmExport::Regular(regular) => {
@@ -316,7 +310,7 @@ impl UserMemory for Guest {
         } else if class == aim_binder_host::pty_file::CLASS {
             super::fdtab::install_pty(fd)?;
         } else {
-            self.installed_typed(fd, class);
+            self.installed(fd);
         }
         super::fdtab::publish_guest(fd)
     }
@@ -329,8 +323,6 @@ impl UserMemory for Guest {
             aim_binder_host::path_file::CLASS
         } else if matches!(super::fdtab::get(fd), Some(Kind::Pty(_))) {
             aim_binder_host::pty_file::CLASS
-        } else if super::proxy_file::is_proxy(fd) {
-            aim_binder_host::proxy_file::CLASS
         } else {
             0
         }

@@ -82,8 +82,7 @@ impl RegularMetadata {
 fn valid_class(class: u32) -> bool {
     matches!(
         class,
-        0 | crate::proxy_file::CLASS
-            | crate::path_file::CLASS
+        0 | crate::path_file::CLASS
             | crate::regular_file::CLASS
             | crate::socket_scm::CLASS
             | crate::pty_file::CLASS
@@ -634,7 +633,7 @@ mod tests {
     fn typed_capability_classes_are_versioned_and_unknown_classes_rejected() {
         let mut reply = IoctlReply {
             installs: vec![7],
-            file_classes: vec![crate::proxy_file::CLASS],
+            file_classes: vec![crate::path_file::CLASS],
             regular: vec![None],
             sockets: vec![None],
             ..Default::default()
