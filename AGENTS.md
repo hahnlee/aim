@@ -41,6 +41,9 @@ facts instead of appending a log.
   errors or app-specific branches.
 - Keep code minimal and match the surrounding style and comment density. No
   dead code, and no TODO without an issue.
+- No source file has more than 1,000 lines (generated files aside; a unit
+  test of `aim-build` checks it). Split by topic into child modules, not
+  into numbered parts, and well before the limit.
 - Treat Android pixels/density and macOS points/backing scale as separate
   coordinate systems; a 2x scanout must not be an upscale of a 1x raster.
 

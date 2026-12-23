@@ -1,5 +1,6 @@
 use super::*;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 
 #[test]
 fn mach_drain_defers_to_the_channel_during_a_transfer() {

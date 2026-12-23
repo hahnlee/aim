@@ -1,4 +1,5 @@
 use super::*;
+use std::fs::{File, OpenOptions};
 struct Fixture {
     path: PathBuf,
     file: File,

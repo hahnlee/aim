@@ -41,6 +41,7 @@ pub fn node() -> Result<Node, String> {
         // The generated codes are checked against the image's stubs.
         repo("image/original.lock"),
     ];
+    inputs.extend(files("crates/aim-build/src/nodes/service_aidl"));
     // Our own interfaces (`OWN_INTERFACES` of the lock).
     inputs.extend(files("java/device-services/aidl"));
     // The generators check each crate's manifest against its imports.
@@ -243,7 +244,7 @@ mod tests {
     #[test]
     fn rust_generators_are_keyed_inputs() {
         let n = node().unwrap();
-        for source in ["aidl.rs", "service_aidl.rs"] {
+        for source in ["aidl.rs", "service_aidl.rs", "service_aidl/parse.rs"] {
             assert!(
                 n.inputs
                     .contains(&repo(&format!("crates/aim-build/src/nodes/{source}")))

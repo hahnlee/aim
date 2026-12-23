@@ -1,3 +1,5 @@
+use super::retained::regular_file_from_fd;
+use super::worker::Gathered;
 use super::*;
 use std::{
     ffi::CString,

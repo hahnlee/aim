@@ -1,5 +1,5 @@
 //! Actual anonymous pipe identities from the Darwin kernel.
-use std::{io, mem, os::fd::AsRawFd};
+use std::{io, mem};
 pub type Key = (u64, u64);
 #[repr(C)]
 struct FileInfo {

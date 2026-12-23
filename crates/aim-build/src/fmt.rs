@@ -111,4 +111,48 @@ mod tests {
         });
         assert_eq!(own_packages(root, &metadata), ["own"]);
     }
+
+    /// AGENTS.md, "Principles": no source file is longer than this.
+    const MAX_LINES: usize = 1000;
+
+    #[test]
+    fn source_files_stay_short() {
+        let root = aim_paths::root();
+        let out = std::process::Command::new("git")
+            .args([
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let long: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .filter(|path| {
+                Path::new(path)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        ["rs", "c", "h", "cpp", "m", "S", "java", "aidl", "py", "sh"].contains(&e)
+                    })
+            })
+            // A tracked file may be deleted in the working tree.
+            .filter_map(|path| Some((path, std::fs::read_to_string(root.join(path)).ok()?)))
+            .filter(|(_, text)| {
+                !text
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("@generated"))
+            })
+            .map(|(path, text)| (path, text.lines().count()))
+            .filter(|(_, lines)| *lines > MAX_LINES)
+            .map(|(path, lines)| format!("{path}: {lines} lines"))
+            .collect();
+        assert!(long.is_empty(), "split by topic: {long:#?}");
+    }
 }
