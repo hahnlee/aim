@@ -1107,7 +1107,7 @@ fn bits(k: &libc::kevent, i: &Interest) -> u32 {
         if shut.hangup() {
             b |= EPOLLHUP;
         }
-        if k.fflags != 0 {
+        if k.fflags != 0 || socket_error(k.ident as i32) {
             b |= EPOLLERR;
         }
     } else if k.filter == libc::EVFILT_READ {
@@ -1145,16 +1145,21 @@ fn bits(k: &libc::kevent, i: &Interest) -> u32 {
         b |= i.events & (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND);
         if eof {
             b |= if k.fflags != 0 { EPOLLERR } else { EPOLLHUP };
-        } else if matches!(
-            super::net::pending_error(k.ident as i32),
-            Some(super::net::Pending::Error(_))
-        ) {
+        } else if socket_error(k.ident as i32) {
             // Nothing in the firing tells an error apart: filt_sowrite
             // reports it with the free space, as for plain writability.
             b |= EPOLLERR;
         }
     }
     b
+}
+
+/// Whether `fd` is a socket with a pending error.
+fn socket_error(fd: i32) -> bool {
+    matches!(
+        super::net::pending_error(fd),
+        Some(super::net::Pending::Error(_))
+    )
 }
 
 /// Whether `ep` (or an epoll it watches) watches a socket. Only the fds'

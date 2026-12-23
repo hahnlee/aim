@@ -414,7 +414,10 @@ mod creator_tests {
         let runtime = vfs::runtime_dir().unwrap();
         let receipt =
             aim_storage::socket_inode::allocated(runtime, socket.as_raw_fd(), 0, 0).unwrap();
-        fdtab::insert(socket.as_raw_fd(), Kind::Sock(Sock::new(SockType::Stream)));
+        fdtab::insert(
+            socket.as_raw_fd(),
+            Kind::Sock(Sock::new(socket.as_raw_fd(), SockType::Stream)),
+        );
         install(socket.as_raw_fd(), receipt).unwrap();
         fdtab::publish_guest(socket.as_raw_fd()).unwrap();
         let inherited = stat(socket.as_raw_fd()).unwrap().unwrap();

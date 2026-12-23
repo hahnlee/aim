@@ -123,6 +123,10 @@ the tombstone to `/data/tombstones/tombstone_NN` (an `O_TMPFILE` it names with
   `/proc/<pid or tid>` goes with its process or thread (#378).
   `/proc/<pid>` belongs to the process's effective ids and its `status`
   has its credentials and capabilities from the process table (#377).
+  Its `schedstat` gives the main thread's file the whole process's CPU time
+  and wait, the only wait Darwin counts; other threads have no such file.
+  `io`, `ns/` and the kernel's memory and interrupt files, whose values the
+  runtime does not have, do not exist (#3438).
   Signals from another guest process carry its namespace pid and guest
   real uid; a child stays in the table as a zombie until a parent in the
   namespace reaps it, so SIGCHLD and `waitid` report its uid (#383).

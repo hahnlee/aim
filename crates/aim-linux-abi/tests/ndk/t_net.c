@@ -8,6 +8,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -493,6 +494,71 @@ static void pidfd_rights(void) {
   close(sv[1]);
 }
 
+// A peer that closes with unread data resets the connection: what it sent is
+// read first on a stream, then ECONNRESET once, then end of file
+// (unix_release_sock, unix_stream_read_generic, __skb_try_recv_datagram).
+static void close_with_unread_data(void) {
+  const int types[] = {SOCK_STREAM, SOCK_SEQPACKET};
+  char buf[4096] = {0};
+  for (int t = 0; t < 2; t++) {
+    // Small and large, by close, by exit of a process that holds the end.
+    for (int mode = 0; mode < 4; mode++) {
+      int sv[2];
+      CHECK(socketpair(AF_UNIX, types[t], 0, sv) == 0);
+      if (mode == 3) {
+        int size = 100000;
+        CHECK(setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
+      }
+      CHECK(write(sv[1], "back", 4) == 4);
+      CHECK(write(sv[0], buf, mode == 0 ? 32 : 3000) == (mode == 0 ? 32 : 3000));
+      if (mode == 2) {
+        pid_t child = fork();
+        if (child == 0) {
+          close(sv[0]);
+          for (;;) pause();
+        }
+        close(sv[1]);
+        int status;
+        CHECK(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child);
+      } else {
+        close(sv[1]);
+      }
+      int ep = epoll_create1(0);
+      struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT};
+      CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, sv[0], &ev) == 0);
+      CHECK(epoll_wait(ep, &ev, 1, 0) == 1 && (ev.events & EPOLLERR) && (ev.events & EPOLLHUP));
+      struct pollfd p = {sv[0], POLLIN, 0};
+      CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLERR) && (p.revents & POLLIN) && (p.revents & POLLHUP));
+      p = (struct pollfd){sv[0], 0, 0};
+      CHECK(poll(&p, 1, 0) == 1 && p.revents == (POLLERR | POLLHUP));
+      if (types[t] == SOCK_STREAM) CHECK(read(sv[0], buf, sizeof buf) == 4);
+      if (mode == 1) {
+        int error = 0;
+        socklen_t len = sizeof error;
+        CHECK(getsockopt(sv[0], SOL_SOCKET, SO_ERROR, &error, &len) == 0 && error == ECONNRESET);
+      } else {
+        CHECK(read(sv[0], buf, sizeof buf) == -1 && errno == ECONNRESET);
+      }
+      if (types[t] == SOCK_SEQPACKET) CHECK(read(sv[0], buf, sizeof buf) == 4);
+      CHECK(read(sv[0], buf, sizeof buf) == 0);
+      CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLHUP);
+      CHECK(send(sv[0], "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+      close(ep);
+      close(sv[0]);
+    }
+    // One that read everything, or whose own data is unread here, does not.
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, types[t], 0, sv) == 0);
+    CHECK(write(sv[0], buf, 3000) == 3000 && read(sv[1], buf, sizeof buf) == 3000);
+    CHECK(write(sv[1], "back", 4) == 4);
+    close(sv[1]);
+    struct pollfd p = {sv[0], 0, 0};
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLHUP);
+    CHECK(read(sv[0], buf, sizeof buf) == 4 && read(sv[0], buf, sizeof buf) == 0);
+    close(sv[0]);
+  }
+}
+
 static void stream_passcred_and_shutdown(void) {
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -730,6 +796,7 @@ int main(int argc, char** argv) {
   RUN(dgram_full_receiver);
   RUN(scm_rights);
   RUN(pidfd_rights);
+  RUN(close_with_unread_data);
   RUN(stream_passcred_and_shutdown);
   RUN(send_after_shutdown);
   RUN(options);
