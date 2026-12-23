@@ -1479,75 +1479,32 @@ pub fn use_runtime(dir: PathBuf) {
 pub fn standalone_runtime() -> Option<&'static Path> {
     STANDALONE_RUNTIME.get().map(PathBuf::as_path)
 }
-/// Every process of a run holds a shared lock on its directory's `holders`
-/// for its lifetime; the kernel drops it however the process ends.
-fn hold_standalone_runtime(directory: &Path) -> Result<(), String> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(directory.join("holders"))
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_SH) } < 0 {
-        return Err(format!(
-            "{}: {}",
-            directory.display(),
-            std::io::Error::last_os_error()
-        ));
-    }
-    crate::sys::fdtab::hide(std::os::fd::IntoRawFd::into_raw_fd(file));
-    Ok(())
-}
-/// Remove the runtime directories of runs that have ended: nothing holds
-/// their `holders` lock any more.
+/// Remove the runtime directories of runs that have ended: their maker,
+/// named pid-seconds-microseconds, is gone, and with it, as the init of the
+/// run's pid namespace, every other process of the run.
 fn sweep_standalone_runtimes() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
     for entry in entries.flatten() {
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(STANDALONE_PREFIX)
-        {
-            continue;
-        }
-        let directory = entry.path();
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(directory.join("holders"))
-        else {
-            // Made before runs held their directory: stale once its maker,
-            // named pid-seconds-microseconds, is gone.
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let fields = name[STANDALONE_PREFIX.len()..]
-                .split('-')
-                .map(str::parse::<u64>)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap_or_default();
-            if let [pid, start_seconds, start_microseconds] = fields[..]
-                && !(aim_storage::process_namespace::ProcessIdentity {
-                    host_pid: pid as i32,
-                    start_seconds,
-                    start_microseconds,
-                })
-                .is_live()
-            {
-                let _ = std::fs::remove_dir_all(&directory);
-            }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(maker) = name.strip_prefix(STANDALONE_PREFIX) else {
             continue;
         };
-        if unsafe {
-            libc::flock(
-                std::os::fd::AsRawFd::as_raw_fd(&file),
-                libc::LOCK_EX | libc::LOCK_NB,
-            )
-        } == 0
+        let fields = maker
+            .split('-')
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_default();
+        if let [pid, start_seconds, start_microseconds] = fields[..]
+            && !(aim_storage::process_namespace::ProcessIdentity {
+                host_pid: pid as i32,
+                start_seconds,
+                start_microseconds,
+            })
+            .is_live()
         {
-            let _ = std::fs::remove_dir_all(&directory);
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -1592,7 +1549,6 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
                 directory
             }
         };
-        hold_standalone_runtime(&directory)?;
         runtime = Some(directory);
     }
     let read_only_stat = read_only_stat(&root);

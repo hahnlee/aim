@@ -389,6 +389,15 @@ fn host_exec_closes_kqueues_without_republishing_them() {
 }
 
 #[test]
+fn a_host_exec_keeps_its_runtime_directory_beside_starting_runs() {
+    std::thread::scope(|scope| {
+        for _ in 0..14 {
+            scope.spawn(|| (0..8).for_each(|_| check("kqueue_host_exec")));
+        }
+    });
+}
+
+#[test]
 fn kqueue_fds_keep_their_own_cloexec_across_fork() {
     check("kqueue_fd_cloexec_fork");
 }
