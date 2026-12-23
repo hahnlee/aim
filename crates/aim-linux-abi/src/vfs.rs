@@ -3511,12 +3511,7 @@ fn resolve_inner(
         return Err(errno::ENOENT);
     }
     let locking = crate::sys::fscrypt::locking()?;
-    // A locked directory's names are not its entries'.
-    let device = if locking {
-        None
-    } else {
-        crate::sys::fscrypt::data_device()?
-    };
+    let data_device = crate::sys::fscrypt::data_device()?;
     fn parts(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
         path.split(|&b| b == b'/').filter(|part| !part.is_empty())
     }
@@ -3646,6 +3641,15 @@ fn resolve_inner(
         {
             before(directory.as_ref());
         }
+        // Below an encrypted directory whose key is present nothing is locked
+        // ([`dir_lock`]). A directory whose lock the walk asks for is looked up
+        // each time: another may be at its path.
+        let unlocked = !locking
+            || done
+                .unlocked
+                .as_ref()
+                .is_some_and(|root| host.starts_with(root));
+        let device = data_device.filter(|_| unlocked);
         let parent = directory.map(|directory| (directory.st_dev, directory.st_ino));
         let on = match (parent, device) {
             _ if is_last || area != Area::Writable => None,
@@ -3683,15 +3687,8 @@ fn resolve_inner(
             continue;
         };
         let mut target = target;
-        // A symlink off the data filesystem or below an encrypted directory
-        // whose key is present is not locked ([`dir_lock`]).
-        if locking
-            && !done
-                .unlocked
-                .as_ref()
-                .is_some_and(|root| host.starts_with(root))
-            && !crate::sys::fscrypt::off_data(&host, area)?
-        {
+        // Nor is a symlink off the data filesystem locked.
+        if !unlocked && !crate::sys::fscrypt::off_data(&host, area)? {
             let mut buf = [0; 256];
             let link = host_name(&host, &mut buf).ok_or(errno::EINVAL)?;
             let bytes = match target {

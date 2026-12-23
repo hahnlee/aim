@@ -458,6 +458,33 @@ static void own_files(void) {
   CHECK(slurp("/proc/self/wchan", big, sizeof big) == 1 && big[0] == '0');
 }
 
+// A process without privilege searches its own directories, by every name.
+static void own_directories_unprivileged(void) {
+  pid_t child = fork();
+  if (child == 0) {
+    if (setresgid(10001, 10001, 10001) != 0 || setresuid(10001, 10001, 10001) != 0) _exit(1);
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd < 0) _exit(2);
+    const char* names[] = {"self", "thread-self", NULL};
+    for (int i = 0; i < 3; i++) {
+      char path[64], target[64];
+      if (names[i]) snprintf(path, sizeof path, "/proc/%s/fd/%d", names[i], fd);
+      else snprintf(path, sizeof path, "/proc/%d/fd/%d", getpid(), fd);
+      ssize_t n = readlink(path, target, sizeof target);
+      if (n != 9 || memcmp(target, "/dev/null", 9) != 0) _exit(3 + i);
+      // A file is no directory, and a missing entry is missing.
+      strcat(path, "/x");
+      if (access(path, F_OK) != -1 || errno != ENOTDIR) _exit(6 + i);
+    }
+    if (access("/proc/self/fd/9999", F_OK) != -1 || errno != ENOENT) _exit(9);
+    if (access("/proc/self/none/x", F_OK) != -1 || errno != ENOENT) _exit(10);
+    _exit(0);
+  }
+  int status = -1;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status));
+  CHECK(WEXITSTATUS(status) == 0);
+}
+
 static void proc_dirs(void) {
   DIR* d = opendir("/proc");
   CHECK(d != NULL);
@@ -686,6 +713,7 @@ int main(int argc, char** argv) {
   RUN(vm_totals);
   RUN(system_files);
   RUN(own_files);
+  RUN(own_directories_unprivileged);
   RUN(proc_dirs);
   RUN(mount_table);
   RUN(threads_and_names);

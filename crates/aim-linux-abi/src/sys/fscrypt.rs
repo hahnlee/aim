@@ -1514,6 +1514,50 @@ mod tests {
         std::fs::remove_dir_all(&host).unwrap();
     }
 
+    /// The directories walks remember hide neither the lock nor the return of
+    /// their key, nor a removal by no-key name.
+    #[test]
+    fn a_remembered_directory_locks_unlocks_and_goes() {
+        let (_guard, view) = crate::vfs::test_view();
+        let host = view.join("data/fscrypt-tests");
+        let _ = std::fs::remove_dir_all(&host);
+        std::fs::create_dir_all(&host).unwrap();
+        let raw = [0x5a; 64];
+        let identifier = populate(view, "shut", &raw);
+        let twice = |name: &str| {
+            let first = kind(name);
+            assert_eq!(kind(name), first, "{name}");
+            first
+        };
+        let absent = Err(errno(errno::ENOENT));
+        let unlink = |name: &str, flags: u64| {
+            at(name, |path| {
+                super::super::fsops::unlinkat([AT, path, flags, 0, 0, 0])
+            })
+        };
+        assert_eq!(twice("shut/sub/inner"), Ok(libc::S_IFREG as u32));
+        let dir = open(view, "shut");
+        assert_eq!(remove(&dir, identifier, false, &root()), Ok(0));
+        assert_eq!(twice("shut/sub/inner"), absent);
+        let names = list("shut");
+        let sub = names
+            .iter()
+            .find(|name| kind(&format!("shut/{name}")) == Ok(libc::S_IFDIR as u32))
+            .unwrap();
+        let sub = format!("shut/{sub}");
+        let inner = format!("{sub}/{}", list(&sub)[0]);
+        assert_eq!(twice(&inner), Ok(libc::S_IFREG as u32));
+        assert_eq!(unlink(&inner, 0), 0);
+        assert_eq!(unlink(&sub, 0x200), 0);
+        assert_eq!(twice(&inner), absent);
+        add(&dir, &raw, &root()).unwrap();
+        assert_eq!(twice("shut/sub/inner"), absent);
+        mkdir("shut/sub");
+        create("shut/sub/inner");
+        assert_eq!(twice("shut/sub/inner"), Ok(libc::S_IFREG as u32));
+        std::fs::remove_dir_all(&host).unwrap();
+    }
+
     #[test]
     fn a_locked_directory_lists_no_key_names_that_unlink() {
         let (_guard, view) = crate::vfs::test_view();
