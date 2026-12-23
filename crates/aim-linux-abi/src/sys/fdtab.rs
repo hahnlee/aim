@@ -61,7 +61,7 @@ pub enum Kind {
     Random,
     /// An ashmem region (`ashmem`): read and mapped through shared memory,
     /// never written (the driver has no write).
-    Ashmem,
+    Ashmem(Arc<super::ashmem::Open>),
     /// A binder device file; the daemon holds its state.
     Binder(aim_binder_host::client::BinderFile),
     /// `/dev/kmsg` or `/proc/kmsg` (`kmsg`).
@@ -1133,6 +1133,18 @@ pub(super) fn bpf_description(
     super::bpf::Description::from_fd(pin.descriptor().as_raw_fd()).ok_or(crate::errno::EBADF)
 }
 
+/// The ashmem region `fd` is open on, its control pages mapped under the
+/// slot borrow: a request on them needs the fd no more. None: not one, or
+/// being closed.
+pub(super) fn ashmem(fd: i32) -> Option<std::io::Result<Arc<super::ashmem::Open>>> {
+    let _borrow = try_borrow(fd)?;
+    require_guest_visible(fd).ok()?;
+    let Some(Kind::Ashmem(open)) = get(fd) else {
+        return None;
+    };
+    Some(open.region(fd).map(|_| open.clone()))
+}
+
 /// Pin `fd` for one non-blocking I/O call (read, write, seek, stat). A regular
 /// file's fd is borrowed in place, without the duplicate and close a pin costs;
 /// a closer waits for the borrow (regular file I/O always finishes). Other fds,
@@ -1659,7 +1671,7 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::ProcMem(_)
             | Kind::Control(_)
             | Kind::Random
-            | Kind::Ashmem
+            | Kind::Ashmem(_)
             | Kind::Bpf(_)
             | Kind::ProxyFile
             | Kind::Kmsg(_)
@@ -2254,12 +2266,10 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::TracePipe(a) => Arc::as_ptr(a) as *const (),
             Kind::Memory(o) => Arc::as_ptr(o).cast(),
             Kind::Bpf(o) => Arc::as_ptr(o).cast(),
-            Kind::SyncFile
-            | Kind::Random
-            | Kind::Ashmem
-            | Kind::ProxyFile
-            | Kind::ProcMem(_)
-            | Kind::Path(_) => std::ptr::null(),
+            Kind::Ashmem(o) => Arc::as_ptr(o).cast(),
+            Kind::SyncFile | Kind::Random | Kind::ProxyFile | Kind::ProcMem(_) | Kind::Path(_) => {
+                std::ptr::null()
+            }
             Kind::Evdev(_) | Kind::Binder(_) => continue,
         };
         let (i, new) = match objects.iter().position(|&o| !p.is_null() && o == p) {
@@ -2340,7 +2350,10 @@ pub(super) fn save_kinds(w: &mut super::fork_state::Writer, slots: &[i32]) {
             Kind::Memory(_) => w.u32(28),
             Kind::SyncFile => w.u32(7),
             Kind::Random => w.u32(8),
-            Kind::Ashmem => w.u32(13),
+            Kind::Ashmem(open) => {
+                w.u32(13);
+                w.u64(open.id);
+            }
             Kind::Bpf(_) => w.u32(22),
             Kind::ProxyFile => w.u32(9),
             Kind::ProcMem(_) => w.u32(16),
@@ -2401,7 +2414,7 @@ pub(super) fn restore_kinds(r: &mut super::fork_state::Reader) {
             5 => Kind::Dir(Arc::new(Mutex::new(super::dir::load(r)))),
             7 => Kind::SyncFile,
             8 => Kind::Random,
-            13 => Kind::Ashmem,
+            13 => Kind::Ashmem(super::ashmem::Open::new(r.u64())),
             22 => match super::bpf::Description::from_fd(fd) {
                 Some(open) => Kind::Bpf(open),
                 None => {

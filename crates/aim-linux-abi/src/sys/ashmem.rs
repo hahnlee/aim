@@ -1,10 +1,11 @@
 //! Anonymous ashmem regions. The trailing control pages never enter a
 //! guest mapping. A process lock serializes size, protection and pin changes.
 use crate::errno::{self, EINVAL, EPERM};
+use crate::vfs;
 use aim_ashmem::{Region, State};
+use std::io;
 use std::os::fd::IntoRawFd;
-use std::sync::OnceLock;
-const MARK: u32 = libc::UF_NODUMP | libc::UF_OPAQUE;
+use std::sync::{Arc, OnceLock};
 /// The device number fstat reports (misc major 10).
 const RDEV: i32 = (10 << 24) | 58;
 const PAGE: u64 = 16384;
@@ -27,6 +28,39 @@ const NOT_PURGED: i64 = 0;
 const IS_UNPINNED: i64 = 0;
 const IS_PINNED: i64 = 1;
 
+/// A region an fd is open on: its id, and its control pages once a request
+/// has mapped them. They stay mapped until the last fd is closed.
+pub struct Open {
+    pub(super) id: u64,
+    region: OnceLock<Region>,
+}
+
+impl Open {
+    pub(super) fn new(id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            region: OnceLock::new(),
+        })
+    }
+
+    fn from_fd(fd: i32) -> Option<Arc<Self>> {
+        let mut st = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        aim_ashmem::identity(fd, &st).map(Self::new)
+    }
+
+    /// The region, which `fd` is open on.
+    pub(super) fn region(&self, fd: i32) -> io::Result<&Region> {
+        if let Some(region) = self.region.get() {
+            return Ok(region);
+        }
+        let region = Region::open(fd)?;
+        Ok(self.region.get_or_init(|| region))
+    }
+}
+
 /// `/dev/ashmem`, or libcutils' `/dev/ashmem<boot_id>`.
 fn is_device(guest: &str) -> bool {
     guest
@@ -46,6 +80,10 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
         Err(e) => return Some(error(e)),
     };
     let fd = file.into_raw_fd();
+    let Some(region) = Open::from_fd(fd) else {
+        unsafe { libc::close(fd) };
+        return Some(-(errno::EIO as i64));
+    };
     Some(unsafe {
         super::fdtab::set_flags(fd, false, flags & O_CLOEXEC != 0);
         // Recorded once published: a region that never reached the guest
@@ -54,57 +92,22 @@ pub fn open(guest: &str, flags: u64) -> Option<i64> {
             libc::close(fd);
             return Some(-(error as i64));
         }
-        super::fdtab::insert(fd, super::fdtab::Kind::Ashmem);
+        super::fdtab::insert(fd, super::fdtab::Kind::Ashmem(region));
         fd as i64
     })
 }
 
-/// Whether a host stat describes an ashmem file.
-fn marked(st: &libc::stat) -> bool {
-    st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink == 0 && st.st_flags & MARK == MARK
-}
-
-fn error(e: std::io::Error) -> i64 {
+fn error(e: io::Error) -> i64 {
     -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64)
 }
-pub(super) fn describe(fd: i32, st: &mut libc::stat) -> Result<(), i64> {
-    if let Some(region) = Region::from_stat(fd, st) {
-        let (id, region) = region.map_err(error)?;
-        let state = region.state().map_err(error)?;
-        st.st_size = state.size as i64;
-        st.st_flags = MARK;
-        st.st_mode = libc::S_IFREG | 0o600;
-        st.st_ino = id;
-    }
-    Ok(())
-}
-fn stat_of(fd: i32) -> Option<libc::stat> {
-    let mut st = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return None;
-    }
-    describe(fd, &mut st).ok()?;
-    marked(&st).then_some(st)
-}
 
+/// The device of the guest's `/dev`, which has the node.
 fn node_dev() -> i32 {
-    static DEV: OnceLock<i32> = OnceLock::new();
-    *DEV.get_or_init(|| {
-        let dir = std::env::temp_dir().into_os_string().into_encoded_bytes();
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if let Ok(d) = std::ffi::CString::new(dir) {
-            // SAFETY: stat into a local buffer.
-            unsafe { libc::stat(d.as_ptr(), &mut st) };
-        }
-        st.st_dev
-    })
+    vfs::dev_root().map_or(0, |(_, device)| device)
 }
 
-/// fstat of an ashmem fd shows the device, as on Linux. False: not one.
-pub fn as_device(st: &mut libc::stat) -> bool {
-    if !marked(st) {
-        return false;
-    }
+/// fstat of an ashmem fd shows the device, as on Linux.
+pub fn as_device(st: &mut libc::stat) {
     st.st_dev = node_dev();
     st.st_mode = libc::S_IFCHR | 0o666;
     st.st_rdev = RDEV;
@@ -113,7 +116,6 @@ pub fn as_device(st: &mut libc::stat) -> bool {
     st.st_blocks = 0;
     st.st_uid = 0;
     st.st_gid = 0;
-    true
 }
 
 /// stat of the device node, which has no host file. None for other
@@ -123,30 +125,20 @@ pub fn stat(guest: &str) -> Option<libc::stat> {
         return None;
     }
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    st.st_mode = libc::S_IFREG;
-    st.st_flags = MARK;
     as_device(&mut st);
     Some(st)
-}
-
-/// Link text for `/proc/self/fd/N`.
-pub fn link_name(st: &libc::stat) -> Option<String> {
-    marked(st).then(|| "/dev/ashmem".to_string())
 }
 
 /// A region's fd that arrived (by fork, exec, binder or `SCM_RIGHTS`) as a
 /// plain fd.
 pub fn adopt(fd: i32) {
-    if stat_of(fd).is_some() {
-        super::fdtab::insert(fd, super::fdtab::Kind::Ashmem);
+    if let Some(open) = Open::from_fd(fd) {
+        super::fdtab::insert(fd, super::fdtab::Kind::Ashmem(open));
     }
 }
 
-pub(super) fn mapping_name(fd: i32, st: &libc::stat) -> Option<String> {
-    if !marked(st) {
-        return None;
-    }
-    let name = Region::open(fd).ok()?.state().ok()?.name;
+pub(super) fn mapping_name(region: &Region) -> Option<String> {
+    let name = region.state().ok()?.name;
     Some(if name.is_empty() {
         "/dev/ashmem (deleted)".into()
     } else {
@@ -157,11 +149,8 @@ fn access(region: &Region, f: impl FnOnce(&mut State) -> i64) -> i64 {
     region.access(|s, _| Ok(f(s))).unwrap_or_else(error)
 }
 
-fn update(fd: i32, f: impl FnOnce(&mut State) -> i64) -> i64 {
-    Region::open(fd).map_or_else(error, |r| access(&r, f))
-}
-pub(super) fn seek(fd: i32, offset: i64, whence: i32) -> i64 {
-    Region::open(fd)
+pub(super) fn seek(open: &Open, fd: i32, offset: i64, whence: i32) -> i64 {
+    open.region(fd)
         .and_then(|r| {
             r.access(|s, pos| {
                 let base = match whence {
@@ -182,11 +171,11 @@ pub(super) fn seek(fd: i32, offset: i64, whence: i32) -> i64 {
         })
         .unwrap_or_else(error)
 }
-pub(super) fn read(fd: i32, iov: &[libc::iovec], offset: Option<i64>) -> i64 {
+pub(super) fn read(open: &Open, fd: i32, iov: &[libc::iovec], offset: Option<i64>) -> i64 {
     if offset.is_some_and(|v| v < 0) {
         return -(EINVAL as i64);
     }
-    Region::open(fd)
+    open.region(fd)
         .and_then(|r| {
             r.access(|s, pos| {
                 let mut at = offset.map_or(*pos, |p| p as u64);
@@ -232,31 +221,41 @@ fn page_up(n: u64) -> u64 {
 }
 
 /// mmap of an ashmem fd: Linux's checks, and the region counts as mapped
-/// (its name and size are fixed from then on). None: not ashmem or fine.
-pub fn before_mmap(fd: i32, st: &libc::stat, len: u64, prot: u64, off: u64) -> Option<i64> {
-    if !marked(st) {
-        return None;
+/// (its name and size are fixed from then on). `st`, the fd's host stat,
+/// becomes the regular file of the region's size that the mapping is of.
+pub(super) fn before_mmap(
+    open: &Open,
+    fd: i32,
+    st: &mut libc::stat,
+    len: u64,
+    prot: u64,
+    off: u64,
+) -> Result<(), i64> {
+    let size = open
+        .region(fd)
+        .map(|region| {
+            access(region, |s| {
+                if s.size == 0 {
+                    return -(EINVAL as i64);
+                }
+                if prot as u32 & PROT_MASK & !s.prot != 0 {
+                    return -(EPERM as i64);
+                }
+                if off.checked_add(len).is_none_or(|end| end > page_up(s.size)) {
+                    return -(EINVAL as i64);
+                }
+                s.mapped = true;
+                s.size as i64
+            })
+        })
+        .unwrap_or_else(error);
+    if size < 0 {
+        return Err(size);
     }
-
-    let r = update(fd, |s| {
-        if s.size == 0 {
-            return -(EINVAL as i64);
-        }
-        if prot as u32 & PROT_MASK & !s.prot != 0 {
-            return -(EPERM as i64);
-        }
-        if off.checked_add(len).is_none_or(|end| end > page_up(s.size)) {
-            return -(EINVAL as i64);
-        }
-        s.mapped = true;
-
-        0
-    });
-    if r < 0 {
-        return Some(r);
-    }
-
-    None
+    st.st_size = size;
+    st.st_mode = libc::S_IFREG | 0o600;
+    st.st_ino = open.id;
+    Ok(())
 }
 
 /// Add `[a, b]` to disjoint sorted ranges, or remove it.
@@ -319,20 +318,17 @@ fn pin(region: &Region, req: u64, arg: u64) -> i64 {
     })
 }
 
-/// ioctl on an ashmem fd; None when `fd` is not one or `req` is not an
-/// ashmem request.
-pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
-    if (req >> 8) & 0xff != 0x77 {
+pub fn is_request(req: u64) -> bool {
+    (req >> 8) & 0xff == 0x77
+}
+
+/// ioctl on `fd` of the region; None when `req` is not an ashmem request.
+pub fn ioctl(open: &Open, fd: i32, req: u64, arg: u64) -> Option<i64> {
+    if !is_request(req) {
         return None;
     }
-    // Keep the control mapping used to identify the region for the
-    // whole request. Read size and pin ranges under the same lock.
-    let mut st = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return None;
-    }
-    let (id, region) = match Region::from_stat(fd, &st)? {
-        Ok(pair) => pair,
+    let region = match open.region(fd) {
+        Ok(region) => region,
         Err(e) => return Some(error(e)),
     };
     Some(match req {
@@ -340,7 +336,7 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             // SAFETY: guest buffer of up to ASHMEM_NAME_LEN bytes.
             let name = user_try!(crate::sys::user_memory::read_exact(arg, NAME_LEN));
             let len = name.iter().position(|&c| c == 0).unwrap_or(NAME_LEN - 1);
-            access(&region, |s| {
+            access(region, |s| {
                 if s.mapped {
                     return -(EINVAL as i64);
                 }
@@ -371,15 +367,15 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             }
             0
         }
-        SET_SIZE => access(&region, |s| {
+        SET_SIZE => access(region, |s| {
             if s.mapped {
                 return -(EINVAL as i64);
             }
             s.size = arg;
             0
         }),
-        GET_SIZE => access(&region, |s| s.size as i64),
-        SET_PROT_MASK => access(&region, |s| {
+        GET_SIZE => access(region, |s| s.size as i64),
+        SET_PROT_MASK => access(region, |s| {
             // Bits can only be removed.
             if arg as u32 & !s.prot != 0 || arg > PROT_MASK as u64 {
                 return -(EINVAL as i64);
@@ -387,13 +383,13 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
             s.prot = arg as u32;
             0
         }),
-        GET_PROT_MASK => access(&region, |s| s.prot as i64),
-        PIN | UNPIN | GET_PIN_STATUS => pin(&region, req, arg),
+        GET_PROT_MASK => access(region, |s| s.prot as i64),
+        PIN | UNPIN | GET_PIN_STATUS => pin(region, req, arg),
         // Nothing is ever purged, so there is nothing to purge.
         PURGE_ALL_CACHES => 0,
         GET_FILE_ID => {
             // SAFETY: guest unsigned long.
-            user_write!(arg, u64, id);
+            user_write!(arg, u64, open.id);
             0
         }
         _ => -(libc::ENOTTY as i64),
@@ -404,8 +400,32 @@ pub fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
 mod tests {
     use super::*;
 
+    fn open_of(fd: i32) -> Arc<Open> {
+        match super::super::fdtab::get(fd) {
+            Some(super::super::fdtab::Kind::Ashmem(open)) => open,
+            _ => panic!("{fd} is no region"),
+        }
+    }
+
     fn check_mmap(fd: i32, len: u64, prot: u64) -> Option<i64> {
-        before_mmap(fd, &stat_of(fd).unwrap(), len, prot, 0)
+        let mut st = unsafe { std::mem::zeroed() };
+        before_mmap(&open_of(fd), fd, &mut st, len, prot, 0).err()
+    }
+
+    fn ioctl(fd: i32, req: u64, arg: u64) -> Option<i64> {
+        Some(super::super::fs::ioctl([fd as u64, req, arg, 0, 0, 0]))
+    }
+
+    fn fstat(fd: i32) -> libc::stat {
+        super::super::fs::stat_fd_kernel(fd).unwrap()
+    }
+
+    /// A native owner's region as a guest gets it.
+    fn received(file: std::fs::File) -> i32 {
+        let fd = file.into_raw_fd();
+        super::super::fdtab::publish_typed_guest(fd).unwrap();
+        adopt(fd);
+        fd
     }
 
     fn region() -> i32 {
@@ -414,13 +434,10 @@ mod tests {
 
     #[test]
     fn native_immutable_region_obeys_guest_ashmem_contract() {
-        use std::os::fd::AsRawFd;
-
         let bytes = vec![0x73; 65536];
         let file = aim_ashmem::immutable_blob(&bytes).unwrap();
-        let fd = file.as_raw_fd();
-        let mut st = stat_of(fd).unwrap();
-        assert!(as_device(&mut st));
+        let fd = received(file);
+        let st = fstat(fd);
         assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFCHR);
         assert_eq!(st.st_rdev, RDEV);
         assert_eq!(ioctl(fd, GET_SIZE, 0), Some(bytes.len() as i64));
@@ -442,13 +459,10 @@ mod tests {
     /// mapping that sees the native owner's later writes, and `get`'s pin.
     #[test]
     fn native_read_only_region_shows_owner_writes() {
-        use std::os::fd::AsRawFd;
-
         let file = aim_ashmem::read_only_region(b"generations", 4096).unwrap();
 
-        let fd = file.as_raw_fd();
-        let mut st = stat_of(fd).unwrap();
-        assert!(as_device(&mut st));
+        let fd = received(file);
+        let st = fstat(fd);
         assert_eq!(ioctl(fd, GET_SIZE, 0), Some(4096));
         assert_eq!(check_mmap(fd, 4096, 3), Some(-(EPERM as i64)));
         assert_eq!(check_mmap(fd, 4096, 1), None);
@@ -510,8 +524,7 @@ mod tests {
         assert!(open("/dev/ashmem0123-abcd", 0).is_some());
         assert!(open("/dev/ashmemx", 0).is_none());
         let fd = region();
-        let mut st = stat_of(fd).unwrap();
-        assert!(as_device(&mut st));
+        let st = fstat(fd);
         assert_eq!(st.st_mode, libc::S_IFCHR | 0o666);
         let node = stat("/dev/ashmem").unwrap();
         assert_eq!(
@@ -562,16 +575,12 @@ mod tests {
         assert_eq!(check_mmap(fd, 2 * PAGE, 3), None);
         let all = [0u32, 0];
         assert_eq!(ioctl(fd, UNPIN, all.as_ptr() as u64), Some(0));
-        let alias = unsafe { libc::dup(fd) };
-        assert!(alias >= 0);
-        assert_eq!(
-            update(alias, |s| {
-                change_ranges(&mut s.unpinned, 0, 0, false);
-                0
-            }),
+        // Another process's: its own mapping of the control pages.
+        let other = Region::open(fd).unwrap();
+        access(&other, |s| {
+            change_ranges(&mut s.unpinned, 0, 0, false);
             0
-        );
-        unsafe { libc::close(alias) };
+        });
         let first = [0u32, PAGE as u32];
         assert_eq!(
             ioctl(fd, GET_PIN_STATUS, first.as_ptr() as u64),
@@ -583,5 +592,20 @@ mod tests {
         );
         // The guest's close, which drops the region's entry.
         assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn control_pages_live_as_long_as_an_fd() {
+        let fd = region();
+        assert_eq!(ioctl(fd, SET_SIZE, PAGE), Some(0));
+        let open = Arc::downgrade(&open_of(fd));
+        let dup = super::super::fs::dup([fd as u64, 0, 0, 0, 0, 0]);
+        assert!(dup >= 0, "{dup}");
+        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(ioctl(dup as i32, GET_SIZE, 0), Some(PAGE as i64));
+        assert!(open.upgrade().is_some());
+        assert_eq!(super::super::fs::close([dup as u64, 0, 0, 0, 0, 0]), 0);
+        assert!(open.upgrade().is_none());
+        assert_eq!(ioctl(dup as i32, GET_SIZE, 0), Some(-(errno::EBADF as i64)));
     }
 }

@@ -561,7 +561,7 @@ fn host_poll(
         if matches!(
             pin.as_ref().and_then(|p| p.kind()),
             Some(
-                super::fdtab::Kind::Ashmem
+                super::fdtab::Kind::Ashmem(_)
                     | super::fdtab::Kind::Memory(_)
                     | super::fdtab::Kind::ProcMem(_)
             )

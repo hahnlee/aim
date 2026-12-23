@@ -1249,7 +1249,7 @@ fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> 
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, false)),
         Kind::Snapshot(open) => Some(super::control::snapshot_read(&open, fd, iov, None)),
         Kind::TracePipe(_) | Kind::Random => None,
-        Kind::Ashmem => Some(super::ashmem::read(fd, iov, None)),
+        Kind::Ashmem(open) => Some(super::ashmem::read(&open, fd, iov, None)),
         Kind::Memory(_) => {
             let mut total = 0i64;
             for v in iov {
@@ -1322,7 +1322,7 @@ fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64>
         Kind::Control(p) => Some(super::control::io(fd, &p, iov, None, true)),
         Kind::Random => Some(super::random::write(iov)),
         // `ashmem_fops` has no write.
-        Kind::Ashmem => Some(-(EINVAL as i64)),
+        Kind::Ashmem(_) => Some(-(EINVAL as i64)),
         Kind::Memory(_) => {
             if memfd::write_sealed(fd) {
                 return Some(-EPERM);
@@ -1393,8 +1393,8 @@ fn special_pio_kernel(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> O
         )),
         Kind::Random if write => Some(super::random::write(&one(buf, len))),
         Kind::Random => None,
-        Kind::Ashmem if write => Some(-(EINVAL as i64)),
-        Kind::Ashmem => Some(super::ashmem::read(fd, &one(buf, len), Some(pos))),
+        Kind::Ashmem(_) if write => Some(-(EINVAL as i64)),
+        Kind::Ashmem(open) => Some(super::ashmem::read(&open, fd, &one(buf, len), Some(pos))),
         // devkmsg's reads and writes take no position.
         Kind::Kmsg(open) if write => Some(super::kmsg::write(&open, &one(buf, len))),
         Kind::Kmsg(open) => Some(super::kmsg::read(fd, &open, &one(buf, len))),
@@ -1827,8 +1827,9 @@ pub fn lseek(a: [u64; 6]) -> i64 {
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
-    if matches!(pin.kind(), Some(Kind::Ashmem)) {
-        return super::ashmem::seek(pin.descriptor().as_raw_fd(), a[1] as i64, a[2] as i32);
+    if let Some(Kind::Ashmem(open)) = pin.kind() {
+        let fd = pin.descriptor().as_raw_fd();
+        return super::ashmem::seek(open, fd, a[1] as i64, a[2] as i32);
     }
     if matches!(pin.kind(), Some(Kind::Snapshot(_))) {
         return super::control::seek(pin.descriptor().as_raw_fd(), None, a[1] as i64, a[2] as i32);
@@ -2013,7 +2014,7 @@ fn stat_fd(fd: i32) -> Result<libc::stat, i64> {
         return Ok(st);
     }
     // A borrowed plain regular file has no typed or FUSE owner. Its
-    // backing inode can still carry an ashmem or DMA heap marker.
+    // backing inode can still carry a DMA heap marker.
     if pin.regular_access().is_some() {
         return stat_host_fd(fd);
     }
@@ -2090,11 +2091,15 @@ fn stat_host_fd(fd: i32) -> Result<libc::stat, i64> {
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
         return Err(-(errno::last() as i64));
     }
-    super::ashmem::describe(fd, &mut st)?;
+    if let Some(Kind::Ashmem(open)) = fdtab::get(fd) {
+        st.st_ino = open.id;
+        super::ashmem::as_device(&mut st);
+        return Ok(st);
+    }
     if super::dma_heap::describe(fd, &mut st) && super::dma_heap::is_buffer(&st) {
         return Ok(st);
     }
-    if super::ashmem::as_device(&mut st) || super::dma_heap::as_device(&mut st) {
+    if super::dma_heap::as_device(&mut st) {
         return Ok(st);
     }
     if super::evdev::fstat(fd, &mut st).is_some() {
@@ -3260,6 +3265,12 @@ pub fn ioctl(a: [u64; 6]) -> i64 {
             Err(error) => -(error as i64),
         };
     }
+    if super::ashmem::is_request(a[1])
+        && let Some(Ok(open)) = fdtab::ashmem(fd)
+        && let Some(result) = super::ashmem::ioctl(&open, fd, a[1], a[2])
+    {
+        return result;
+    }
     match fdtab::pin_guest(fd) {
         Ok(pin) => ioctl_pinned(a, pin),
         Err(error) => -(error as i64),
@@ -3302,6 +3313,11 @@ fn ioctl_pinned(a: [u64; 6], owner: impl std::borrow::Borrow<fdtab::Pinned>) -> 
                 .unwrap_or_else(|error| -(error as i64));
         }
     }
+    if let Some(Kind::Ashmem(open)) = pin.kind()
+        && let Some(result) = super::ashmem::ioctl(open, fd, req, arg)
+    {
+        return result;
+    }
     if let Some(result) = super::fsverity_ioctl::ioctl(pin, req, arg) {
         return result;
     }
@@ -3340,9 +3356,6 @@ fn ioctl_pinned(a: [u64; 6], owner: impl std::borrow::Borrow<fdtab::Pinned>) -> 
             drop(owner);
             th.fork_wait.finish_wait(th);
         }
-        return r;
-    }
-    if let Some(r) = super::ashmem::ioctl(fd, req, arg) {
         return r;
     }
     if let Some(r) = super::dma_heap::ioctl(fd, req, arg) {

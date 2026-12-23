@@ -91,6 +91,10 @@ pub struct Region {
     view: shm::View,
     capacity: u64,
 }
+// SAFETY: the control pages are read and written under the header's lock,
+// which any process and thread may take.
+unsafe impl Send for Region {}
+unsafe impl Sync for Region {}
 fn invalid() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
@@ -100,17 +104,10 @@ impl Region {
         if unsafe { libc::fstat(fd, &mut st) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Self::from_stat(fd, &st)
-            .ok_or_else(invalid)?
-            .map(|(_, region)| region)
-    }
-    pub fn from_stat(fd: i32, st: &libc::stat) -> Option<io::Result<(u64, Self)>> {
-        if st.st_mode & libc::S_IFMT != 0 || st.st_size < META as i64 {
-            return None;
-        }
-        let id = shm::identity(fd, PREFIX)?;
+        identity(fd, &st).ok_or_else(invalid)?;
         let capacity = st.st_size as u64 - META;
-        Some(shm::View::map(fd, capacity, META as usize).map(|view| (id, Self { view, capacity })))
+        let view = shm::View::map(fd, capacity, META as usize)?;
+        Ok(Self { view, capacity })
     }
     fn header(&self) -> &Header {
         // The trailer is page aligned, zero-initialized, and outside guest mappings.
@@ -164,6 +161,13 @@ impl Region {
     pub fn state(&self) -> io::Result<State> {
         self.access(|s, _| Ok(s.clone()))
     }
+}
+/// The id of the region behind `fd`, whose host stat is `st`.
+pub fn identity(fd: i32, st: &libc::stat) -> Option<u64> {
+    if st.st_mode & libc::S_IFMT != 0 || st.st_size < META as i64 {
+        return None;
+    }
+    shm::identity(fd, PREFIX)
 }
 /// Darwin fixes the size at creation. Only pages touched after SET_SIZE
 /// consume physical memory. Linux pin ranges use 32-bit byte offsets.
