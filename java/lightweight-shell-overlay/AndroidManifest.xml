@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The lightweight shell's static overlay of framework-res
      (docs/m1-shell.md): the device without SystemUI, the launcher and the
-     wallpaper pickers. Preinstalled in /system_ext/overlay, whose overlays
-     take precedence over /product's (PixelConfigOverlayCommon). -->
+     wallpaper pickers. Preinstalled in /product/overlay with a priority
+     above its other overlays' (PixelConfigOverlayCommon): in a partition of
+     its own it would cost each boot one more run of idmap2. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.aim.overlay.lightweightshell">
     <application android:hasCode="false" />
     <overlay
         android:targetPackage="android"
         android:isStatic="true"
-        android:priority="1" />
+        android:priority="4" />
 </manifest>
