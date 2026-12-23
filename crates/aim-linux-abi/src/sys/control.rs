@@ -76,7 +76,8 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
 
 // The Darwin shared-memory object is the open description. Its last
 // descriptor releases it, including after fork, exec or SCM_RIGHTS.
-const PROC_MEM: u64 = u64::from_le_bytes(*b"AIMmem01");
+pub(super) const PROC_MEM: u64 = u64::from_le_bytes(*b"AIMmem01");
+pub(super) const PIDFD: u64 = u64::from_le_bytes(*b"AIMpfd01");
 const MAGIC: u64 = u64::from_le_bytes(*b"AIMctl01");
 const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc03");
 const PAGE: usize = 16384;
@@ -306,20 +307,22 @@ fn create(
     Ok((owned.into_raw_fd(), map))
 }
 
-pub(super) fn proc_mem(flags: u64, identity: &[u8; 36]) -> Result<i32, Errno> {
-    create(Path::new(""), flags, Some(identity), None, PROC_MEM).map(|(fd, _)| fd)
+/// An object of kind `magic` that is only its identity: an open
+/// `/proc/<pid>/mem`, or a pidfd in transfer.
+pub(super) fn identity_object(magic: u64, flags: u64, identity: &[u8]) -> Result<i32, Errno> {
+    create(Path::new(""), flags, Some(identity), None, magic).map(|(fd, _)| fd)
 }
 
-pub(super) fn proc_identity(fd: i32) -> Result<[u8; 36], Errno> {
+pub(super) fn object_identity<const N: usize>(fd: i32, magic: u64) -> Result<[u8; N], Errno> {
     let st = attrs::host_stat(attrs::Host::Fd(fd))?;
     if st.st_mode & libc::S_IFMT != 0 || st.st_size != PAGE as i64 {
         return Err(errno::EINVAL);
     }
     let map = Mapping::map(fd)?;
-    if map.header().magic != PROC_MEM || map.header().size != 36 {
+    if map.header().magic != magic || map.header().size != N as u64 {
         return Err(errno::EINVAL);
     }
-    Ok(map.payload()[..36].try_into().unwrap())
+    Ok(map.payload()[..N].try_into().unwrap())
 }
 
 /// Serialize seek and the entire remote transfer across open-description aliases.

@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -405,6 +406,93 @@ static void scm_rights(void) {
   close(sv[1]);
 }
 
+static void send_fd(int sock, int fd) {
+  union {
+    struct cmsghdr h;
+    char b[CMSG_SPACE(sizeof(int))];
+  } ctl = {0};
+  struct iovec iov = {"F", 1};
+  struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof ctl};
+  struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fd);
+  memcpy(CMSG_DATA(c), &fd, sizeof fd);
+  CHECK(sendmsg(sock, &m, 0) == 1);
+}
+
+static int receive_fd(int sock, int flags) {
+  union {
+    struct cmsghdr h;
+    char b[CMSG_SPACE(sizeof(int))];
+  } ctl;
+  char b;
+  struct iovec iov = {&b, 1};
+  struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = &ctl, .msg_controllen = sizeof ctl};
+  if (recvmsg(sock, &m, flags) != 1 || !CMSG_FIRSTHDR(&m)) return -1;
+  int fd;
+  memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&m)), sizeof fd);
+  return fd;
+}
+
+// A pidfd passes over a socket and keeps referring to its process, in the
+// same process and in another.
+static void pidfd_rights(void) {
+  int sv[2], hold[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(hold) == 0);
+  pid_t child = fork();
+  if (child == 0) {
+    char b;
+    close(hold[1]);
+    read(hold[0], &b, 1);
+    _exit(7);
+  }
+  close(hold[0]);
+  int pidfd = syscall(SYS_pidfd_open, child, 0);
+  CHECK(pidfd >= 0);
+  send_fd(sv[0], pidfd);
+  int here = receive_fd(sv[1], MSG_CMSG_CLOEXEC);
+  CHECK(here >= 0 && fcntl(here, F_GETFD) == FD_CLOEXEC);
+  CHECK(syscall(SYS_pidfd_send_signal, here, 0, NULL, 0) == 0);
+  struct pollfd p = {here, POLLIN, 0};
+  CHECK(poll(&p, 1, 0) == 0);
+
+  pid_t other = fork();
+  if (other == 0) {
+    close(hold[1]);
+    close(pidfd);
+    close(here);
+    int fd = receive_fd(sv[1], 0);
+    if (fd < 0) _exit(1);
+    struct pollfd q = {fd, POLLIN, 0};
+    if (poll(&q, 1, 0) != 0) _exit(2);
+    if (syscall(SYS_pidfd_send_signal, fd, 0, NULL, 0) != 0) _exit(3);
+    if (write(sv[1], "r", 1) != 1) _exit(4);
+    if (poll(&q, 1, 5000) != 1 || !(q.revents & POLLIN)) _exit(5);
+    _exit(0);
+  }
+  send_fd(sv[0], pidfd);
+  char b;
+  CHECK(read(sv[0], &b, 1) == 1 && b == 'r');
+  close(hold[1]);
+  CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN));
+  siginfo_t info = {0};
+  CHECK(waitid(P_PIDFD, here, &info, WEXITED) == 0 && info.si_pid == child && info.si_status == 7);
+  int status = -1;
+  CHECK(waitpid(other, &status, 0) == other && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  // One whose process is gone still passes, and reports it.
+  send_fd(sv[0], pidfd);
+  int late = receive_fd(sv[1], 0);
+  p.fd = late;
+  CHECK(late >= 0 && poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+  CHECK(syscall(SYS_pidfd_send_signal, late, 0, NULL, 0) == -1 && errno == ESRCH);
+  close(late);
+  close(here);
+  close(pidfd);
+  close(sv[0]);
+  close(sv[1]);
+}
+
 static void stream_passcred_and_shutdown(void) {
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -641,6 +729,7 @@ int main(int argc, char** argv) {
   RUN(dgram_rights_and_credentials);
   RUN(dgram_full_receiver);
   RUN(scm_rights);
+  RUN(pidfd_rights);
   RUN(stream_passcred_and_shutdown);
   RUN(send_after_shutdown);
   RUN(options);
