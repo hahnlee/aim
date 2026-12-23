@@ -53,10 +53,6 @@ impl Frame {
             19 => Operation::ForkIdentity,
             20 => Operation::UnmapBegin,
             21 => Operation::UnmapIdentity,
-            22 => Operation::Writer,
-            23 => Operation::Denial,
-            24 => Operation::Exclusive,
-            25 => Operation::AdoptWriter,
             _ => return Err(error(libc::EPROTO)),
         };
         Ok(Self {

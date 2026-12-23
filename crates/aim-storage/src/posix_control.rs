@@ -9,6 +9,8 @@ use std::{
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
+mod peer;
+pub use peer::Peer;
 fn error(code: i32) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
@@ -578,15 +580,9 @@ impl Client {
     }
 }
 impl Pending {
-    pub fn wait_authenticated(
-        &self,
-        timeout: Duration,
-        controller: ProcessIdentity,
-    ) -> io::Result<Frame> {
+    pub fn wait_authenticated(&self, timeout: Duration, controller: &Peer) -> io::Result<Frame> {
         let incoming = receive(self.reply.0, timeout)?;
-        if authenticate_actor(incoming.pid, incoming.pid_version)? != controller {
-            return Err(error(libc::EPERM));
-        }
+        controller.authenticate(&incoming)?;
         self.frame(incoming)
     }
     fn frame(&self, incoming: Incoming) -> io::Result<Frame> {
@@ -887,7 +883,7 @@ pub fn serve(name: &str, controller: ProcessIdentity) -> io::Result<()> {
     });
     let ready =
         Client::lookup(name)?.begin_right(Frame::new(Operation::Attach, 1), Some(&send_right))?;
-    let reply = ready.wait_authenticated(Duration::from_secs(5), controller)?;
+    let reply = ready.wait_authenticated(Duration::from_secs(5), &controller.into())?;
     if reply.errno != 0 {
         return Err(error(reply.errno));
     }

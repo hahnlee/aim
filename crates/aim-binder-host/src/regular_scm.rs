@@ -269,17 +269,14 @@ mod tests {
         }
     }
     #[test]
-    fn regular_writer_accepts_only_the_write_end_of_a_lease_pipe() {
+    fn regular_writer_accepts_only_a_regular_lock_file() {
         let fixture = Fixture::new();
-        let (reader, writer) = std::io::pipe().unwrap();
-        let port = port(writer.as_raw_fd()).unwrap();
-        let received = unsafe { OwnedFd::from_raw_fd(mach::port_to_fd(port.as_port()).unwrap()) };
+        let (_reader, pipe) = std::io::pipe().unwrap();
         let check = |fd| {
             crate::regular_file::validate(fixture.backing.as_fd(), Some(fd), &fixture.metadata)
         };
-        check(received.as_fd()).unwrap();
-        assert!(check(reader.as_fd()).is_err());
         check(fixture.writer.as_fd()).unwrap();
+        assert!(check(pipe.as_fd()).is_err());
         std::fs::remove_dir_all(fixture.path).unwrap();
     }
 

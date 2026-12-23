@@ -49,8 +49,8 @@ snapshot.
 **Files.** As in the original fstab, only `/data` has fs-verity and file
 encryption; [/metadata and /cache](boot-status/files.md#volumes-beside-data)
 are separate filesystems on the same host volume. Writers of regular files
-hold an anonymous pipe of the native fs-verity owner, which enable operations
-check; its close is the release. Path walks, opens and app data setup are in
+hold a file lock that keeps fs-verity from being enabled until their last
+close. Path walks, opens and app data setup are in
 [files](boot-status/files.md).
 
 **Memory.** Ashmem, dma-buf and memfd descriptors are anonymous shared memory

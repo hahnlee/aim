@@ -140,8 +140,7 @@ impl Description {
     /// Writable opens already hold a writer lease until final close. A
     /// read-only O_TRUNC needs a temporary lease on the same inode.
     pub(super) fn mutation_lease(&self, fd: BorrowedFd<'_>) -> Result<Option<WriterLease>, Errno> {
-        if let Some(writer) = &self.writer {
-            writer.check_live().map_err(io)?;
+        if self.writer.is_some() {
             if Identity::from_fd(fd).map_err(io)? != self.identity {
                 return Err(errno::EBADF);
             }
@@ -154,17 +153,10 @@ impl Description {
         admission.writer_lease().map(Some).map_err(core)
     }
 
-    // Reject invalid modes and expired leases before reserving space. A live
-    // lease also means that the file has no verity.
+    // Reject invalid modes before reserving space. The lease also means
+    // that the file has no verity.
     pub(super) fn check_writer(&self) -> Result<(), Errno> {
-        if !matches!(self.flags & 3, 1 | 2) {
-            return Err(errno::EBADF);
-        }
-        self.writer
-            .as_ref()
-            .ok_or(errno::EBADF)?
-            .check_live()
-            .map_err(io)
+        self.writer.as_ref().map(|_| ()).ok_or(errno::EBADF)
     }
 }
 /// The filesystem beside /data that holds `host`: /metadata or /cache. They
