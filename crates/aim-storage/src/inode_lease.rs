@@ -669,6 +669,13 @@ pub(crate) mod tests {
     }
     #[test]
     fn owner_tracks_aliases_authenticates_imports_and_fails_closed() {
+        const MARKER: &str = "INODE_OWNER_ALIASES_FIXTURE_EXECUTED";
+        if isolated_fork_fixture(
+            "inode_lease::tests::owner_tracks_aliases_authenticates_imports_and_fails_closed",
+            MARKER,
+        ) {
+            return;
+        }
         let f = Fixture::new();
         let store = Arc::new(
             crate::fsverity::Store::new(&f.path.join("proof"), &f.path.join("locks")).unwrap(),
@@ -728,6 +735,7 @@ pub(crate) mod tests {
                 .extension()
                 .is_some_and(|s| s == "writers")
         }));
+        println!("{MARKER}");
     }
     #[test]
     fn actual_identity_round_trip_rejects_invalid_fields_and_aliases_keep_lock() {
@@ -1012,6 +1020,13 @@ pub(crate) mod tests {
     }
     #[test]
     fn lease_access_matches_the_lock_type() {
+        const MARKER: &str = "INODE_LEASE_ACCESS_FIXTURE_EXECUTED";
+        if isolated_fork_fixture(
+            "inode_lease::tests::lease_access_matches_the_lock_type",
+            MARKER,
+        ) {
+            return;
+        }
         fn access(fd: &PrivateFd) -> i32 {
             let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
             assert!(flags >= 0);
@@ -1035,9 +1050,17 @@ pub(crate) mod tests {
             access(&admission.exclusive().unwrap().descriptor),
             libc::O_WRONLY
         );
+        println!("{MARKER}");
     }
     #[test]
     fn a_denial_cannot_be_adopted_as_its_own_writer() {
+        const MARKER: &str = "INODE_DENIAL_ADOPTION_FIXTURE_EXECUTED";
+        if isolated_fork_fixture(
+            "inode_lease::tests::a_denial_cannot_be_adopted_as_its_own_writer",
+            MARKER,
+        ) {
+            return;
+        }
         let fixture = Fixture::new();
         let inode = &fixture.inode;
         let denial = inode.admission().unwrap().deny_writers().unwrap();
@@ -1050,6 +1073,7 @@ pub(crate) mod tests {
         busy(inode.admission().unwrap().writer());
         drop(denial);
         assert!(inode.admission().unwrap().writer().is_ok());
+        println!("{MARKER}");
     }
 
     #[test]

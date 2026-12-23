@@ -200,6 +200,13 @@ mod tests {
     use super::*;
     #[test]
     fn reap_multiple_batches_preserves_live_siblings() {
+        const MARKER: &str = "LEASE_REAP_FIXTURE_EXECUTED";
+        if crate::inode_lease::tests::isolated_fork_fixture(
+            "verity_control::leases::tests::reap_multiple_batches_preserves_live_siblings",
+            MARKER,
+        ) {
+            return;
+        }
         let mut registry = Registry::new().unwrap();
         let identity = Identity {
             dev: 1,
@@ -257,5 +264,6 @@ mod tests {
         drop((live, other));
         registry.reap().unwrap();
         assert!(registry.claims.is_empty() && registry.readers.is_empty());
+        println!("{MARKER}");
     }
 }

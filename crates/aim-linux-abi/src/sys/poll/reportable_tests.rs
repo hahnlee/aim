@@ -1479,6 +1479,8 @@ fn a_listening_or_connected_tcp_socket_is_not_hung_up() {
     assert_eq!(polled(client, POLLIN | POLLOUT), (1, POLLOUT));
     assert_eq!(polled(client, ALL), (1, POLLOUT | POLLWRNORM));
     assert_eq!(selected(client), (1, false, true));
+    // The client is connected before its last ACK queues the connection.
+    assert_eq!(polled_for(fd, POLLIN, 2_000), (1, POLLIN));
     assert_eq!(polled(fd, ALL), (1, POLLIN | POLLRDNORM));
     assert_eq!(selected(fd), (1, true, false));
     assert_eq!(waited(both, 0), (1, 0x1));
