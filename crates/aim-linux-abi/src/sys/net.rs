@@ -2527,6 +2527,31 @@ fn stream_error(s: &Sock, fd: i32, r: i64, flags: u64) -> i64 {
     epipe(r, flags)
 }
 
+/// Whether a send on `s` finds it shut for sending (`SEND_SHUTDOWN`) where
+/// Darwin's shutdown failed and only the record tells ([`shutdown`]). A
+/// socket with nowhere to send to fails for that first.
+fn send_shut(s: &Sock, fd: i32, addressed: bool) -> bool {
+    const SEND_SHUTDOWN: u32 = 2;
+    if s.shutdown.load(Ordering::Relaxed) & SEND_SHUTDOWN == 0 {
+        return false;
+    }
+    let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+    let sa = (&raw mut sa).cast();
+    // SAFETY: getpeername into local storage.
+    addressed && !s.tcp() || unsafe { libc::getpeername(fd, sa, &mut len) } == 0
+}
+
+/// A send on `s` that failed with `r`: only a stream socket's EPIPE raises
+/// SIGPIPE (`sock_alloc_send_pskb`, of the others, does not).
+fn failed_send(s: Option<&Sock>, fd: i32, r: i64, flags: u64) -> i64 {
+    match s {
+        Some(s) if s.tcp() => stream_error(s, fd, r, flags),
+        Some(s) if !s.stream() => r,
+        _ => epipe(r, flags),
+    }
+}
+
 /// A send failed with EPIPE: Linux raises SIGPIPE unless MSG_NOSIGNAL.
 fn epipe(r: i64, flags: u64) -> i64 {
     if r == -32 && flags & L_MSG_NOSIGNAL == 0 {
@@ -2648,10 +2673,7 @@ fn send(
         match wait_connect(input.fd(), flags) {
             Ok(()) => r = transmit(),
             Err(error) => {
-                return match any_sock(input) {
-                    Some(s) => stream_error(&s, input.fd(), error, flags),
-                    None => epipe(error, flags),
-                };
+                return failed_send(any_sock(input).as_deref(), input.fd(), error, flags);
             }
         }
     }
@@ -2728,6 +2750,10 @@ fn transmit(
     flags: u64,
 ) -> i64 {
     let fd = input.fd();
+    let addressed = name.is_some_and(|n| n.0 != 0);
+    if let Some(s) = any_sock(input).filter(|s| send_shut(s, fd, addressed)) {
+        return failed_send(Some(&s), fd, -32, flags);
+    }
     if let Some(r) = send_other(&input, iov, name, flags) {
         return r;
     }
@@ -2801,10 +2827,12 @@ fn transmit(
         return -111;
     }
     if r < 0 {
-        return match any_sock(input).filter(|s| s.tcp()) {
-            Some(s) => stream_error(&s, fd, r, flags),
-            None => epipe(r, flags),
+        // Darwin's EINVAL from a datagram receiver shut for receiving.
+        let r = match r {
+            -22 if ty == Some(SockType::Dgram) && control.bytes.is_empty() => -32,
+            r => r,
         };
+        return failed_send(any_sock(input).as_deref(), fd, r, flags);
     }
     match ty {
         Some(SockType::SeqPacket) => {
@@ -2822,7 +2850,7 @@ fn transmit(
                     continue;
                 }
                 if n < 0 {
-                    return epipe(n, flags);
+                    return n;
                 }
                 remaining = advance(remaining, n as usize);
                 sent += n as usize;
@@ -3860,6 +3888,9 @@ pub(super) fn write_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i
     let s = any_sock(&input)?;
     if let Family::Inet(_) = &s.family {
         let write = || {
+            if send_shut(&s, fd, false) {
+                return -32;
+            }
             dhcp_to_router(fd, &s, iov, None).unwrap_or_else(|| {
                 // SAFETY: the guest's iovec buffers.
                 errno::check(unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as i32) } as i64)

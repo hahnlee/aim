@@ -153,6 +153,19 @@ fn metadata_has_no_verity_or_encryption_and_is_not_the_data_filesystem() {
         }
         assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
     }
+    // Each filesystem has a device of its own, by name and by descriptor.
+    let device = |name: &CStr| {
+        let stat = stat_at(vfs::LINUX_AT_FDCWD, name.to_bytes(), 0)
+            .unwrap()
+            .st_dev;
+        let fd = openat([at, name.as_ptr() as u64, 0, 0, 0, 0]);
+        assert_eq!(stat_fd_guest(fd as i32).unwrap().st_dev, stat, "{name:?}");
+        assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
+        stat
+    };
+    assert_ne!(device(&data), device(&metadata));
+    assert_eq!(device(&data), device(c"/data"));
+    assert_eq!(device(&metadata), device(c"/metadata"));
     let rename =
         |old: &CStr, new: &CStr| renameat([at, old.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0]);
     let link =

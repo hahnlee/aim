@@ -43,8 +43,33 @@ static void pipes_and_dup(void) {
   CHECK((fcntl(fds[0], F_GETFD) & FD_CLOEXEC) && (fcntl(fds[1], F_GETFL) & O_NONBLOCK));
   char c;
   CHECK(read(fds[0], &c, 1) == -1 && errno == EAGAIN);
-  CHECK(fcntl(fds[1], F_SETPIPE_SZ, 1 << 20) >= (1 << 20) || errno == EPERM);
-  CHECK(fcntl(fds[1], F_GETPIPE_SZ) > 0);
+  // The size a pipe reports is what it holds, and what it refuses it lacks.
+  int size = fcntl(fds[1], F_GETPIPE_SZ);
+  CHECK(size >= 4096 && fcntl(fds[0], F_SETPIPE_SZ, 4096) == size);
+  CHECK(fcntl(fds[1], F_SETPIPE_SZ, 1 << 30) == -1 && (errno == EPERM || errno == ENOMEM));
+  CHECK(fcntl(fds[1], F_GETPIPE_SZ) == size);
+  char page[4096] = {0};
+  int held = 0;
+  while (write(fds[1], page, sizeof page) == sizeof page) held += sizeof page;
+  CHECK(errno == EAGAIN && held == size);
+  while (read(fds[0], page, sizeof page) > 0) {}
+  int null = open("/dev/null", O_RDWR);
+  CHECK(fcntl(null, F_GETPIPE_SZ) == -1 && errno == EBADF);
+  struct iovec v[2] = {{"ab", 2}, {"cde", 3}};
+  CHECK(vmsplice(fds[1], v, 2, 0) == 5);
+  char out[4];
+  struct iovec w[2] = {{out, 1}, {out + 1, 3}};
+  CHECK(vmsplice(fds[0], w, 2, 0) == 4 && !memcmp(out, "abcd", 4));
+  CHECK(read(fds[0], &c, 1) == 1 && c == 'e');
+  CHECK(vmsplice(fds[1], v, 0, 0) == 0 && vmsplice(fds[1], v, 2, 0x10) == -1 && errno == EINVAL);
+  CHECK(vmsplice(null, v, 2, 0) == -1 && errno == EBADF);
+  close(null);
+  struct iovec big = {malloc(size + 1), size + 1};
+  CHECK(vmsplice(fds[1], &big, 1, SPLICE_F_GIFT) > 0);
+  while (vmsplice(fds[1], &big, 1, SPLICE_F_NONBLOCK) > 0) {}
+  CHECK(errno == EAGAIN);
+  free(big.iov_base);
+  while (read(fds[0], page, sizeof page) > 0) {}
   int d = dup3(fds[1], 100, O_CLOEXEC);
   CHECK(d == 100 && (fcntl(100, F_GETFD) & FD_CLOEXEC));
   CHECK(dup3(100, 100, 0) == -1 && errno == EINVAL);

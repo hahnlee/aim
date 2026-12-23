@@ -1270,7 +1270,7 @@ fn mountinfo(points: Vec<vfs::MountPoint>) -> String {
     points.into_iter().filter_map(|point|{
         let id=point.id;let parent=point.parent;let root=point.root.clone();
         let mut propagation=String::new();if point.shared!=0{propagation.push_str(&format!(" shared:{}",point.shared));}if point.master!=0{propagation.push_str(&format!(" master:{}",point.master));}
-        let device=std::fs::metadata(&point.host).map(|stat|stat.dev()).unwrap_or(0);
+        let device=std::fs::metadata(&point.host).map(|stat|super::regular_file::guest_device(stat.dev() as i32,point.host.as_os_str().as_encoded_bytes()) as u32 as u64).unwrap_or(0);
         mount_entry(point, &blocks).map(|(source,target,fstype,options)|{
             let rw=options.split(',').next().unwrap_or("rw");
             format!("{id} {parent} {}:{} {root} {target} {options}{propagation} - {fstype} {source} {rw}\n",(device>>24)&0xff,device&0xffffff)
@@ -1589,7 +1589,11 @@ fn sys_node(tail: &str) -> Option<Node> {
             ("net", dir::DT_DIR),
             ("vm", dir::DT_DIR),
         ])),
-        "fs" => Node::Dir(entries(&[("inotify", dir::DT_DIR)])),
+        "fs" => Node::Dir(entries(&[
+            ("inotify", dir::DT_DIR),
+            ("pipe-max-size", dir::DT_REG),
+        ])),
+        "fs/pipe-max-size" => Node::File(format!("{}\n", super::fs::PIPE_SIZE).into_bytes()),
         "fs/inotify" => Node::Dir(entries(&[("max_queued_events", dir::DT_REG)])),
         "fs/inotify/max_queued_events" => {
             Node::File(format!("{}\n", super::inotify::MAX_QUEUED_EVENTS).into_bytes())

@@ -432,6 +432,68 @@ static void stream_passcred_and_shutdown(void) {
   close(sv[0]);
 }
 
+static volatile sig_atomic_t pipes;
+static void on_pipe(int sig) { (void)sig; pipes++; }
+
+// A shutdown recorded on a socket not connected yet fails later sends.
+// Only a stream socket's raise SIGPIPE.
+static void send_after_shutdown(void) {
+  void (*old)(int) = signal(SIGPIPE, on_pipe);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t al = sizeof a;
+  int r = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(bind(r, (struct sockaddr*)&a, sizeof a) == 0 && getsockname(r, (struct sockaddr*)&a, &al) == 0);
+  CHECK(shutdown(s, SHUT_WR) == -1 && errno == ENOTCONN);
+  CHECK(sendto(s, "x", 1, 0, (struct sockaddr*)&a, sizeof a) == -1 && errno == EPIPE);
+  CHECK(send(s, "x", 1, 0) == -1 && errno == EDESTADDRREQ);
+  CHECK(connect(s, (struct sockaddr*)&a, sizeof a) == 0);
+  CHECK(write(s, "x", 1) == -1 && errno == EPIPE);
+  close(s);
+  // Shut while connected.
+  s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(connect(s, (struct sockaddr*)&a, sizeof a) == 0 && shutdown(s, SHUT_WR) == 0);
+  CHECK(send(s, "x", 1, 0) == -1 && errno == EPIPE);
+  close(s);
+  close(r);
+
+  struct sockaddr_un u;
+  socklen_t ul = path_addr(&u, "shut");
+  r = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  CHECK(bind(r, (struct sockaddr*)&u, ul) == 0 && shutdown(s, SHUT_WR) == 0);
+  CHECK(send(s, "x", 1, 0) == -1 && errno == ENOTCONN);
+  CHECK(sendto(s, "x", 1, 0, (struct sockaddr*)&u, ul) == -1 && errno == EPIPE);
+  close(s);
+  close(r);
+  int sv[2];
+  int types[] = {SOCK_DGRAM, SOCK_SEQPACKET};
+  for (int i = 0; i < 2; i++) {
+    CHECK(socketpair(AF_UNIX, types[i] | SOCK_CLOEXEC, 0, sv) == 0 && shutdown(sv[0], SHUT_WR) == 0);
+    CHECK(send(sv[0], "x", 1, 0) == -1 && errno == EPIPE);
+    close(sv[0]);
+    close(sv[1]);
+  }
+  CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0 && shutdown(sv[0], SHUT_RD) == 0);
+  CHECK(send(sv[1], "x", 1, 0) == -1 && errno == EPIPE);
+  close(sv[0]);
+  close(sv[1]);
+  CHECK(pipes == 0);
+
+  // A TCP socket shut before it connects.
+  int l = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  a.sin_port = 0;
+  CHECK(bind(l, (struct sockaddr*)&a, sizeof a) == 0 && listen(l, 1) == 0);
+  CHECK(getsockname(l, (struct sockaddr*)&a, &al) == 0);
+  s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  CHECK(shutdown(s, SHUT_WR) == -1 && errno == ENOTCONN);
+  CHECK(connect(s, (struct sockaddr*)&a, sizeof a) == 0);
+  CHECK(send(s, "x", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE && pipes == 0);
+  CHECK(write(s, "x", 1) == -1 && errno == EPIPE && pipes == 1);
+  close(s);
+  close(l);
+  signal(SIGPIPE, old);
+}
+
 static void options(void) {
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
   int sz = 65536;
@@ -580,6 +642,7 @@ int main(int argc, char** argv) {
   RUN(dgram_full_receiver);
   RUN(scm_rights);
   RUN(stream_passcred_and_shutdown);
+  RUN(send_after_shutdown);
   RUN(options);
   RUN(inet_loopback);
   RUN(inet_connect_again);
