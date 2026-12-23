@@ -30,8 +30,7 @@ Known problems:
 **Boot.** Guest-init runs the original rc scripts with a native action queue
 ([boot flow](boot-flow.md)). It attaches DATA, reads APEX metadata, discovers
 sensors and cameras and queries the display density in parallel, starts the
-GPU daemon after publishing properties, and prelaunches one POSIX lock
-holder. A first boot starts from a [template](first-boot.md) whose files it
+GPU daemon after publishing properties. A first boot starts from a [template](first-boot.md) whose files it
 moves in after user 0's storage exists. Native reboot re-execs guest-init
 with the same PID; its namespace watcher releases the old table on exec or
 exit. The image runs stock odsign with serial key setup and ART checking.

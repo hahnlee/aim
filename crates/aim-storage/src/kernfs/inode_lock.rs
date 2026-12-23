@@ -31,7 +31,7 @@ impl Drop for InodeLock<'_> {
     }
 }
 
-fn current() -> io::Result<u64> {
+pub(super) fn current() -> io::Result<u64> {
     static ID: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let cached = ID.load(Relaxed);
@@ -45,7 +45,7 @@ fn current() -> io::Result<u64> {
 
 // Only proven exit or replacement permits takeover. A failed inspection
 // (including a permission error) must never revoke a living owner's lock.
-fn gone(id: u64) -> io::Result<bool> {
+pub(super) fn gone(id: u64) -> io::Result<bool> {
     let pid = id as i32;
     let status = ProcessIdentity::metadata_strict(pid).and_then(|info| {
         if info.pbi_status == libc::SZOMB {
@@ -71,6 +71,37 @@ unsafe extern "C" {
         value2: u64,
     ) -> i32;
     fn __ulock_wake(op: u32, addr: *mut libc::c_void, value: u64) -> i32;
+}
+
+/// Waits while the shared `word` is `value` or until a signal; false after
+/// `timeout`.
+pub(super) fn wait_word(
+    word: &AtomicU32,
+    value: u32,
+    timeout: std::time::Duration,
+) -> io::Result<bool> {
+    // SAFETY: the word is mapped for the call.
+    let result = unsafe {
+        __ulock_wait2(
+            WAIT_SHARED | NO_ERRNO,
+            word.as_ptr().cast(),
+            value.into(),
+            timeout.as_nanos() as u64,
+            0,
+        )
+    };
+    if result < 0 && !matches!(-result, libc::EINTR | libc::EAGAIN | libc::ETIMEDOUT) {
+        return Err(io::Error::from_raw_os_error(-result));
+    }
+    Ok(result != -libc::ETIMEDOUT)
+}
+
+/// Wakes every [`wait_word`] on the shared `word`.
+pub(super) fn wake_word(word: &AtomicU32) {
+    // SAFETY: the word is mapped for the call.
+    unsafe {
+        __ulock_wake(WAIT_SHARED | NO_ERRNO | WAKE_ALL, word.as_ptr().cast(), 0);
+    }
 }
 
 /// Zero-initialized process ownership for shared kernel records.
@@ -139,19 +170,8 @@ impl ProcessLock {
                 continue;
             }
             // A release before the syscall changes the comparison word.
-            let result = unsafe {
-                __ulock_wait2(
-                    WAIT_SHARED | NO_ERRNO,
-                    waiting.as_ptr().cast(),
-                    1,
-                    1_000_000,
-                    0,
-                )
-            };
-            if result < 0 && !matches!(-result, libc::EINTR | libc::EAGAIN | libc::ETIMEDOUT) {
-                return Err(io::Error::from_raw_os_error(-result));
-            }
-            if result == -libc::ETIMEDOUT
+            let timeout = std::time::Duration::from_millis(1);
+            if !wait_word(waiting, 1, timeout)?
                 && holder != me
                 && self.0.load(Acquire) == holder
                 && gone(holder)?
@@ -164,13 +184,7 @@ impl ProcessLock {
         self.0.store(0, Release);
         if waiting.swap(0, std::sync::atomic::Ordering::SeqCst) != 0 {
             // A waiter that has not entered the kernel observes zero.
-            unsafe {
-                __ulock_wake(
-                    WAIT_SHARED | NO_ERRNO | WAKE_ALL,
-                    waiting.as_ptr().cast(),
-                    0,
-                );
-            }
+            wake_word(waiting);
         }
     }
 

@@ -177,99 +177,33 @@ fn pipe_capacity(fd: i32) -> Option<i64> {
     })
 }
 
-// Darwin's open-file-description locks (sys/fcntl.h, private).
-const DARWIN_F_OFD_SETLK: i32 = 90;
-
-pub(in crate::sys) const DARWIN_F_OFD_SETLKW: i32 = 91;
-
-const DARWIN_F_OFD_GETLK: i32 = 92;
-
-/// Linux arm64 `struct flock` { short type, whence; off_t start, len;
-/// pid_t pid; }.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct LinuxFlock {
-    l_type: i16,
-    l_whence: i16,
-    _pad: i32,
-    l_start: i64,
-    l_len: i64,
-    l_pid: i32,
-    _pad2: i32,
-}
-
 fn lock(fd: i32, cmd: u64, arg: u64) -> i64 {
-    if matches!(cmd, F_GETLK | F_SETLK | F_SETLKW) {
-        let mut bytes = match crate::sys::fsverity_ioctl::read::<32>(arg) {
-            Ok(bytes) => bytes,
-            Err(error) => return -(error as i64),
-        };
-        if cmd != F_GETLK
-            && i16::from_le_bytes(bytes[..2].try_into().unwrap()) != 2
-            && matches!(fdtab::get(fd),Some(Kind::Regular(description))if description.flags&3==3)
-        {
-            return -(EBADF as i64);
-        }
-        let result = crate::sys::posix_locks::dispatch(
-            unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
-            cmd,
-            bytes.as_mut_ptr() as u64,
-        );
-        if result == 0 && cmd == F_GETLK {
-            return crate::sys::fsverity_ioctl::write(arg, &bytes)
-                .map(|_| 0)
-                .unwrap_or_else(|error| -(error as i64));
-        }
-        return result;
-    }
-    // SAFETY: guest struct flock.
+    use crate::sys::posix_locks::{Command, LinuxFlock, dispatch};
+    let command = match cmd {
+        F_GETLK | F_OFD_GETLK => Command::Get,
+        F_SETLK | F_OFD_SETLK => Command::Set,
+        _ => Command::Wait,
+    };
+    let description = matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW);
     let bytes = match crate::sys::fsverity_ioctl::read::<32>(arg) {
         Ok(bytes) => bytes,
         Err(error) => return -(error as i64),
     };
-    let mut l = unsafe { (bytes.as_ptr() as *const LinuxFlock).read_unaligned() };
-    if cmd != F_OFD_GETLK
-        && l.l_type != 2
+    // SAFETY: guest struct flock.
+    let input = unsafe { (bytes.as_ptr() as *const LinuxFlock).read_unaligned() };
+    if command != Command::Get
+        && input.kind != 2
         && matches!(fdtab::get(fd),Some(Kind::Regular(description))if description.flags&3==3)
     {
         return -(EBADF as i64);
     }
-    let ty = match l.l_type {
-        0 => libc::F_RDLCK,
-        1 => libc::F_WRLCK,
-        2 => libc::F_UNLCK,
-        _ => return -(EINVAL as i64),
-    };
-    let mut h = libc::flock {
-        l_start: l.l_start,
-        l_len: l.l_len,
-        l_pid: 0,
-        l_type: ty,
-        l_whence: l.l_whence,
-    };
-    let hcmd = match cmd {
-        F_OFD_GETLK => DARWIN_F_OFD_GETLK,
-        F_OFD_SETLK => DARWIN_F_OFD_SETLK,
-        _ => DARWIN_F_OFD_SETLKW,
-    };
-    // SAFETY: fcntl with a local struct flock.
-    if unsafe { libc::fcntl(fd, hcmd, &mut h) } < 0 {
-        return -(errno::last() as i64);
+    // SAFETY: the caller's pin holds the descriptor.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    match dispatch(fd, command, description, input) {
+        Ok(output) if command == Command::Get => put_user_struct(&output, arg),
+        Ok(_) => 0,
+        Err(error) => -(error as i64),
     }
-    if cmd == F_OFD_GETLK {
-        l.l_type = match h.l_type as i32 {
-            t if t == libc::F_RDLCK as i32 => 0,
-            t if t == libc::F_WRLCK as i32 => 1,
-            _ => 2,
-        };
-        l.l_start = h.l_start;
-        l.l_len = h.l_len;
-        l.l_whence = h.l_whence;
-        l.l_pid = -1;
-        // SAFETY: guest struct flock.
-        return put_user_struct(&l, arg);
-    }
-    0
 }
 
 fn dup_from(fd: i32, min: i32, cloexec: bool) -> i64 {

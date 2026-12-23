@@ -223,14 +223,10 @@ impl Workspace {
                     } else {
                         Vec::new()
                     };
-                    if target.name == "guest-init" {
-                        deps.push(Dep::order_only("host/aim-lock-holder"));
-                    }
                     let mut inputs = self.declared_inputs(id);
                     if target.name == "linux-run" {
                         inputs.push(signing_file());
                         deps.push(Dep::order_only("host/aim-pty-holder"));
-                        deps.push(Dep::order_only("host/aim-lock-holder"));
                     }
                     nodes.push(Node {
                         name: format!("host/{}", target.name),

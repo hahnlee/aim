@@ -127,6 +127,8 @@ pub(in crate::sys) type CloseOwner = Option<(
 
 pub(in crate::sys) fn guest_close_owner(fd: i32) -> Result<CloseOwner, crate::errno::Errno> {
     let client = match crate::sys::posix_locks::current() {
+        // As Linux's locks_remove_posix: there is nothing to release.
+        Ok(client) if !client.holds_locks() => return Ok(None),
         Ok(client) => client,
         Err(37) => return Ok(None),
         Err(error) => return Err(error),

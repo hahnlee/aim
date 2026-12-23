@@ -502,7 +502,7 @@ fn lock_current_inode<T>(
 
 use aim_storage::kernfs::{Creations, InodeState};
 
-fn inode_state() -> Result<&'static InodeState, crate::errno::Errno> {
+pub(super) fn inode_state() -> Result<&'static InodeState, crate::errno::Errno> {
     static STATE: OnceLock<InodeState> = OnceLock::new();
     if let Some(state) = STATE.get() {
         return Ok(state);

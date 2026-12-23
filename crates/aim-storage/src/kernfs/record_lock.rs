@@ -529,25 +529,19 @@ impl InodeLocks<'_> {
         attempt: impl Fn() -> io::Result<Option<Held>>,
     ) -> io::Result<()> {
         let bucket = self.bucket();
-        let mut waiting = None;
+        let mut waiting = Waiting(None);
         loop {
             let seen = bucket.changes.load(SeqCst);
-            if waiting.is_some() {
-                bucket.sleeping.store(1, SeqCst);
-            }
             let Some(held) = attempt()? else {
                 return Ok(());
             };
             let Some(interrupted) = wait else {
                 return Err(error(libc::EAGAIN));
             };
-            let waiting = waiting.get_or_insert(Waiting(None));
-            waiting.on(self, process, held.process)?;
             if interrupted() {
                 return Err(error(libc::EINTR));
             }
-            // The first time round only announces the wait.
-            if bucket.sleeping.load(SeqCst) != 0 {
+            if waiting.on(self, seen, process, held.process)? {
                 wait_word(&bucket.changes, seen, RECHECK)?;
             }
         }
@@ -576,20 +570,28 @@ impl InodeLocks<'_> {
 /// This thread's entry of [`RecordLocks::waits`].
 struct Waiting<'a>(Option<&'a Wait>);
 impl<'a> Waiting<'a> {
-    /// `process` waits for `blocker`: EDEADLK if that waits, through up to
-    /// ten others, for `process` (`posix_locks_deadlock`). Neither is
-    /// followed through a description, which has no process.
+    /// `process` is about to wait for `blocker`, unless locks went since
+    /// `changes` was `seen`: EDEADLK if that waits, through up to ten
+    /// others, for `process` (`posix_locks_deadlock`). A description has
+    /// no process to follow.
     fn on(
         &mut self,
         locks: &InodeLocks<'a>,
+        seen: u32,
         process: Option<Process>,
         blocker: Process,
-    ) -> io::Result<()> {
-        let Some(process) = process else {
-            return Ok(());
-        };
+    ) -> io::Result<bool> {
         let table = locks.table;
         let _gate = enter(&table.gate, &table.waiting)?;
+        // Whoever lets go moves the one, then looks at the other.
+        let bucket = &table.buckets[locks.bucket];
+        bucket.sleeping.store(1, SeqCst);
+        if bucket.changes.load(SeqCst) != seen {
+            return Ok(false);
+        }
+        let Some(process) = process else {
+            return Ok(true);
+        };
         let used = |wait: &&Wait| wait.program.load(Relaxed) != 0;
         let mut next = blocker;
         for _ in 0..10 {
@@ -638,7 +640,7 @@ impl<'a> Waiting<'a> {
         wait.bucket.store(locks.bucket as u32, Relaxed);
         wait.program.store(current()?, Relaxed);
         self.0 = Some(wait);
-        Ok(())
+        Ok(true)
     }
 }
 impl Drop for Waiting<'_> {

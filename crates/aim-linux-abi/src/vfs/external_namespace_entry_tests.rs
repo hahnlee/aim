@@ -1,4 +1,5 @@
 use super::*;
+use crate::sys::posix_locks::Command as Lock;
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
 const CHILD: &str = "vfs::external_namespace_entry_tests::external_entry_child";
@@ -82,6 +83,7 @@ fn external_entry_child() {
         Err(crate::errno::EPERM)
     );
     aim_storage::process_namespace::register_mount_namespace(&table, current, owner.id()).unwrap();
+    crate::vfs::init(map.parent().unwrap(), Some(&map)).unwrap();
     crate::sys::posix_locks::start_external(Some(&locator)).unwrap();
     let client = crate::sys::posix_locks::current().unwrap();
     assert_eq!(client.owner.guest_pid, current.host_pid);
@@ -100,7 +102,9 @@ fn external_entry_child() {
         pid: 0,
         pad2: 0,
     };
-    client.lock(file.as_fd(), 6, lock, || false).unwrap();
+    client
+        .lock(file.as_fd(), Lock::Set, lock, || false)
+        .unwrap();
 
     println!("EXTERNAL_NAMESPACE_BOUND");
     std::io::stdout().flush().unwrap();
@@ -116,7 +120,9 @@ fn external_entry_child() {
         .write(true)
         .open(map.parent().unwrap().join("actual-lock"))
         .unwrap();
-    client.lock(final_file.as_fd(), 6, lock, || false).unwrap();
+    client
+        .lock(final_file.as_fd(), Lock::Set, lock, || false)
+        .unwrap();
     println!("EXTERNAL_FINAL_LOCK_HELD");
     std::io::stdout().flush().unwrap();
     line.clear();
@@ -138,18 +144,11 @@ fn admission_target_child() {
             .unwrap();
     aim_storage::process_namespace::register_mount_namespace(&table, process, "actual-owner")
         .unwrap();
-    let holder = aim_paths::input(
-        aim_paths::host_bin("aim-lock-holder"),
-        "host/aim-lock-holder",
-    )
+    let controller = aim_storage::posix_broker::Controller::start(format!(
+        "dev.aim.external-admission.{}",
+        process.host_pid
+    ))
     .unwrap();
-    let controller =
-        aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
-            endpoint: format!("dev.aim.external-admission.{}", process.host_pid),
-            holder,
-            startup_timeout: std::time::Duration::from_secs(5),
-        })
-        .unwrap();
     controller.bind_namespace(&table, &init).unwrap();
     controller
         .register_guest(aim_storage::posix_control::Owner {
@@ -179,15 +178,6 @@ fn explicit_external_entry_requires_live_authentic_owner() {
     if crate::sys::fdtab::isolated_kernel_test(
         "vfs::external_namespace_entry_tests::explicit_external_entry_requires_live_authentic_owner",
     ) {
-        return;
-    }
-    // The admission target needs the lock holder; without it the test skips here.
-    if aim_paths::input(
-        aim_paths::host_bin("aim-lock-holder"),
-        "host/aim-lock-holder",
-    )
-    .is_none()
-    {
         return;
     }
     let root = std::env::temp_dir().join(format!("aim-external-namespace-{}", std::process::id()));
@@ -287,6 +277,7 @@ fn explicit_external_entry_requires_live_authentic_owner() {
     use std::os::fd::AsFd;
     enter_init_namespace(Some(&map), None).unwrap();
     crate::sys::cred::init(crate::sys::cred::Identity::default(), Some(table.clone()));
+    crate::vfs::init(&root, Some(&map)).unwrap();
     crate::sys::posix_locks::start_external(Some(&root.join("posix-control-owner"))).unwrap();
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -303,7 +294,9 @@ fn explicit_external_entry_requires_live_authentic_owner() {
         pid: 0,
         pad2: 0,
     };
-    let held = client.lock(file.as_fd(), 5, query, || false).unwrap();
+    let held = client
+        .lock(file.as_fd(), Lock::Get, query, || false)
+        .unwrap();
     assert_eq!(held.kind, 1);
     assert_eq!(held.pid, child.0.id() as i32);
     writeln!(input, "close-lock").unwrap();
@@ -315,14 +308,20 @@ fn explicit_external_entry_requires_live_authentic_owner() {
         }
     }
     assert_eq!(
-        client.lock(file.as_fd(), 5, query, || false).unwrap().kind,
+        client
+            .lock(file.as_fd(), Lock::Get, query, || false)
+            .unwrap()
+            .kind,
         1
     );
     writeln!(input, "final-exit").unwrap();
     drop(input);
     assert!(child.0.wait().unwrap().success());
     assert_eq!(
-        client.lock(file.as_fd(), 5, query, || false).unwrap().kind,
+        client
+            .lock(file.as_fd(), Lock::Get, query, || false)
+            .unwrap()
+            .kind,
         2
     );
     // Admission retains the actual namespace independently of the target receipt.

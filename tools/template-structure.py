@@ -584,7 +584,7 @@ def validate_input_pins(captured, pins):
             raise ValueError('input pin changed ' + filename)
     values = captured['inputs']['inputs']
     for field, basename in (('linux_run_sha256', 'linux-run'), ('guest_init_sha256', 'guest-init'),
-                            ('display_sha256', 'aim-display'), ('posix_lock_holder_sha256', 'aim-lock-holder')):
+                            ('display_sha256', 'aim-display')):
         filename = str(Path(values['host_runtime']) / basename)
         if manifest.get(filename) != values[field]:
             raise ValueError('capture is not bound to input pin manifest ' + field)

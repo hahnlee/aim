@@ -10,6 +10,7 @@ use std::{
 };
 
 mod inode_lock;
+pub mod record_lock;
 pub use inode_lock::{InodeLock, ProcessLock};
 pub mod open;
 pub(crate) mod table;

@@ -152,18 +152,11 @@ pub fn watch(init: ProcessIdentity) -> io::Result<()> {
     detach()?;
     let dir = std::env::temp_dir().join(format!("{PRIVATE}{}", init.host_pid));
     watch_table(&dir, init, || {
-        let holder = std::env::current_exe()?.with_file_name("aim-lock-holder");
         let process = ProcessIdentity::running(me())?;
-        let controller =
-            aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
-                endpoint: format!(
-                    "dev.aim.posix.{}.{}.{}",
-                    process.host_pid, process.start_seconds, process.start_microseconds
-                ),
-                holder: std::fs::canonicalize(&holder)
-                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", holder.display())))?,
-                startup_timeout: Duration::from_secs(5),
-            })?;
+        let controller = aim_storage::posix_broker::Controller::start(format!(
+            "dev.aim.posix.{}.{}.{}",
+            process.host_pid, process.start_seconds, process.start_microseconds
+        ))?;
         controller.bind_standalone(&dir, init)?;
         controller
             .owner_config()?

@@ -44,6 +44,7 @@ struct Table {
     directories: Directories,
     files: [AtomicU32; FILE_SLOTS],
     remembered: [Remembered; REMEMBERED_SLOTS],
+    record_locks: super::record_lock::RecordLocks,
     journal: Journal,
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
@@ -815,6 +816,20 @@ impl InodeState {
         // SAFETY: the guard borrows the mapping. Only atomic fields are accessed.
         let bucket = unsafe { &(*(self.0.0 as *const Table)).inode_locks[(hash >> 56) as usize] };
         bucket.lock(device, inode)
+    }
+
+    fn record_locks(&self) -> &super::record_lock::RecordLocks {
+        // SAFETY: as for lease_bucket.
+        unsafe { &(*(self.0.0 as *const Table)).record_locks }
+    }
+
+    pub fn record_locks_of(&self, device: i32, inode: u64) -> super::record_lock::InodeLocks<'_> {
+        self.record_locks().inode(device, inode)
+    }
+
+    /// Whether `owner` holds a record lock on any inode.
+    pub fn holds_record_lock(&self, owner: crate::posix_control::Owner) -> bool {
+        self.record_locks().any(owner)
     }
 
     // The low 62 bits are the inode digest. Reserve the top two for
