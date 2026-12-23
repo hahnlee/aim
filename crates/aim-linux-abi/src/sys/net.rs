@@ -2404,24 +2404,9 @@ fn wait_connect(fd: i32, flags: u64) -> Result<(), i64> {
     }
     // Up to SO_SNDTIMEO, then EAGAIN; a signal's EINTR is restarted as
     // ERESTARTSYS untimed, and not timed (`sock_intr_errno`).
-    let mut timeout = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut len = std::mem::size_of::<libc::timeval>() as u32;
-    // SAFETY: a timeval of ours, of its length.
-    unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            (&mut timeout as *mut libc::timeval).cast(),
-            &mut len,
-        )
-    };
-    let timed = timeout.tv_sec != 0 || timeout.tv_usec != 0;
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::new(timeout.tv_sec as u64, timeout.tv_usec as u32 * 1000);
+    let timeout = send_timeout(fd);
+    let timed = !timeout.is_zero();
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         // Waited in chunks poll's int milliseconds can hold.
         let ms = if timed {
@@ -2453,6 +2438,70 @@ fn wait_connect(fd: i32, flags: u64) -> Result<(), i64> {
                 }
                 return Err(-(error as i64));
             }
+        }
+    }
+}
+
+/// Host socket `fd`'s SO_SNDTIMEO; zero: none.
+fn send_timeout(fd: i32) -> std::time::Duration {
+    let mut timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut len = std::mem::size_of::<libc::timeval>() as u32;
+    // SAFETY: a timeval of ours, of its length.
+    unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&mut timeout as *mut libc::timeval).cast(),
+            &mut len,
+        )
+    };
+    std::time::Duration::new(timeout.tv_sec as u64, timeout.tv_usec as u32 * 1000)
+}
+
+/// A datagram `send` on host socket `fd` to a receiver whose queue may be
+/// full. Darwin AF_UNIX reports that as ENOBUFS, even on a blocking send,
+/// and POLLOUT does not track the destination's queue. Linux waits
+/// interruptibly (`unix_wait_for_peer`, `netlink_attachskb`), or returns
+/// EAGAIN for a non-blocking send or an expired SO_SNDTIMEO. Own the wait
+/// here, using timed retries: there is no peer-queue writable event, and a
+/// signal can arrive between a send and a wait.
+pub(super) fn send_when_room(fd: i32, nonblock: bool, mut send: impl FnMut() -> i64) -> i64 {
+    const FULL: i64 = -(errno::EAGAIN as i64);
+    let mut waiting = None;
+    loop {
+        match send() {
+            -105 | FULL => {}
+            result => return result,
+        }
+        if nonblock {
+            return FULL;
+        }
+        let (start, timeout) =
+            *waiting.get_or_insert_with(|| (std::time::Instant::now(), send_timeout(fd)));
+        let intr = || {
+            if !timeout.is_zero() {
+                super::signal::not_restarted();
+            }
+            -(errno::EINTR as i64)
+        };
+        if super::signal::due() {
+            return intr();
+        }
+        if !timeout.is_zero() && start.elapsed() >= timeout {
+            return FULL;
+        }
+        if let Some(th) = super::thread::current() {
+            th.park.park(th.tid, Some(super::park::after(1_000_000)));
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // A wakeup alone does not mean a timeout or a guest signal.
+        if super::signal::due() {
+            return intr();
         }
     }
 }
@@ -2574,18 +2623,25 @@ fn send(
     {
         return refused(s);
     }
-    let mut r = transmit(input, iov, name, ctrl, flags);
+    // One larger than a receiver's default buffer may never find room.
+    let waits = unix_dgram.is_some() && FRAME + iov_len(iov) <= BUFFER as usize;
+    let transmit = || {
+        let once = || transmit(input, iov, name, ctrl, flags);
+        if waits {
+            let nonblock = flags & L_MSG_DONTWAIT != 0 || fdtab::nonblocking(input.fd());
+            send_when_room(input.fd(), nonblock, once)
+        } else {
+            once()
+        }
+    };
+    let mut r = transmit();
     if let Some(s) = unix_dgram.as_ref().filter(|_| r == -104) {
         s.peer_gone.store(true, Ordering::Relaxed);
-        r = if addressed {
-            transmit(input, iov, name, ctrl, flags)
-        } else {
-            refused(s)
-        };
+        r = if addressed { transmit() } else { refused(s) };
     }
     while r == -107 && any_sock(input).is_some_and(|s| s.tcp()) {
         match wait_connect(input.fd(), flags) {
-            Ok(()) => r = transmit(input, iov, name, ctrl, flags),
+            Ok(()) => r = transmit(),
             Err(error) => {
                 return match any_sock(input) {
                     Some(s) => stream_error(&s, input.fd(), error, flags),
@@ -3233,6 +3289,23 @@ fn recv(
         get_int(input.fd(), libc::SOL_SOCKET, libc::SO_ERROR);
         r = receive(input, iov, want_name, ctrl_cap, flags);
     }
+    // A datagram the guest's buffer faults on is gone (`skb_free_datagram`),
+    // where Darwin's receive leaves it queued.
+    if let (Err(-14), Some(s)) = (&r, &socket)
+        && flags & L_MSG_PEEK == 0
+        && s.ty == SockType::Dgram
+        && !matches!(&s.family, Family::Inet(o) if o.icmp4.load(Ordering::Relaxed)
+            || o.link_udp.load(Ordering::Relaxed))
+        && matches!(s.family, Family::Unix | Family::Inet(_))
+    {
+        // Darwin's recvmsg refuses an empty vector.
+        let mut byte = 0u8;
+        let rest = libc::iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        };
+        let _ = receive(input, &[rest], false, 0, L_MSG_DONTWAIT);
+    }
     let r = match r {
         Err(-107) if shut && socket.as_ref().is_some_and(|s| s.tcp()) => Ok(end()),
         Err(-107)
@@ -3721,6 +3794,16 @@ pub(super) fn can_pause_read(pin: &fdtab::Pinned) -> bool {
     rc == 0 && tv.tv_sec == 0 && tv.tv_usec == 0
 }
 
+impl Sock {
+    pub(super) fn stream(&self) -> bool {
+        self.ty == SockType::Stream
+    }
+    /// A SOCK_SEQPACKET one, whose records the layer frames on a stream.
+    pub(super) fn framed(&self) -> bool {
+        self.ty == SockType::SeqPacket
+    }
+}
+
 /// read/readv on a socket with Linux state (a plain host read, accounted,
 /// for AF_INET options).
 pub(super) fn read_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> {
@@ -3796,7 +3879,13 @@ pub(super) fn write_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i
             r
         });
     }
-    Some(send(&input, iov, None, None, 0))
+    // A borrowed fd's send must not wait (`fdtab::pin_guest_write`).
+    let flags = if pin.borrows_socket() {
+        L_MSG_DONTWAIT
+    } else {
+        0
+    };
+    Some(send(&input, iov, None, None, flags))
 }
 
 // ---- options -----------------------------------------------------------------

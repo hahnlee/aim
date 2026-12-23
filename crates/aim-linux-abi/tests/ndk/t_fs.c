@@ -364,6 +364,30 @@ static void copies(void) {
   CHECK(copy_file_range(wo, NULL, dst, NULL, 1 << 30, 0) == -1 && errno == EBADF);
   CHECK(lseek(dst, 0, SEEK_CUR) == 17);
   close(wo);
+  // An output that cannot be written, or appends, takes no input, not
+  // even at its end.
+  int ro = open(p("dst"), O_RDONLY), append = open(p("dst"), O_WRONLY | O_APPEND);
+  CHECK(ro >= 0 && append >= 0);
+  for (loff_t at = 0; at <= 14; at += 14) {
+    CHECK(lseek(src, at, SEEK_SET) == at);
+    loff_t from = at, to = 3;
+    CHECK(copy_file_range(src, NULL, ro, NULL, 4, 0) == -1 && errno == EBADF);
+    CHECK(copy_file_range(src, &from, ro, &to, 4, 0) == -1 && errno == EBADF);
+    CHECK(copy_file_range(src, &from, append, &to, 4, 0) == -1 && errno == EBADF);
+    CHECK(sendfile(ro, src, NULL, 4) == -1 && errno == EBADF);
+    CHECK(from == at && to == 3 && lseek(src, 0, SEEK_CUR) == at);
+  }
+  // Neither does a bad output offset.
+  loff_t kept = 1;
+  CHECK(copy_file_range(src, &kept, dst, (loff_t *)8, 4, 0) == -1 && errno == EFAULT && kept == 1);
+  CHECK(pread(dst, b, 4, 0) == 4 && !memcmp(b, "me p", 4));
+  int dir = open(p("."), O_RDONLY | O_DIRECTORY), null = open("/dev/null", O_RDWR);
+  CHECK(copy_file_range(dir, NULL, dst, NULL, 4, 0) == -1 && errno == EISDIR);
+  CHECK(copy_file_range(src, NULL, null, NULL, 4, 0) == -1 && errno == EINVAL);
+  close(ro);
+  close(append);
+  close(dir);
+  close(null);
   int pp[2];
   pipe(pp);
   loff_t s0 = 0;

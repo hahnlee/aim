@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/futex.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -17,10 +18,12 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -107,6 +110,94 @@ static void bad_copies(void *bad) {
     CHECK(close(ashmem) == 0);
 }
 
+// A read into a buffer whose tail is inaccessible returns what was copied
+// before the fault, or EFAULT when that is nothing.
+static void partial_reads(int protection) {
+    char *base = mmap(NULL, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base != MAP_FAILED);
+    CHECK(mprotect(base + page_size, page_size, protection) == 0);
+    char *tail = base + page_size - 4;
+    char other[2];
+    struct iovec split[2] = { { other, 2 }, { tail, 8 } };
+
+    int file = syscall(SYS_memfd_create, "partial", MFD_CLOEXEC);
+    char path[] = "/data/local/tmp/partial-XXXXXX";
+    int plain = mkstemp(path);
+    CHECK(file >= 0 && plain >= 0 && unlink(path) == 0);
+    int files[] = { file, plain };
+    for (int i = 0; i < 2; ++i) {
+        int fd = files[i];
+        CHECK(write(fd, "0123456789", 10) == 10 && lseek(fd, 0, SEEK_SET) == 0);
+        CHECK(read(fd, tail, 8) == 4 && memcmp(tail, "0123", 4) == 0);
+        CHECK(lseek(fd, 0, SEEK_CUR) == 4);
+        FAULT(read(fd, base + page_size, 4));
+        CHECK(lseek(fd, 0, SEEK_CUR) == 4);
+        CHECK(pread(fd, tail, 8, 1) == 4 && memcmp(tail, "1234", 4) == 0);
+        FAULT(pread(fd, base + page_size, 4, 0));
+        CHECK(preadv(fd, split, 2, 2) == 6 && memcmp(other, "23", 2) == 0 && memcmp(tail, "4567", 4) == 0);
+        CHECK(readv(fd, split, 2) == 6 && memcmp(other, "45", 2) == 0 && memcmp(tail, "6789", 4) == 0);
+        CHECK(read(fd, tail, 8) == 0);
+        CHECK(close(fd) == 0);
+    }
+
+    int zero = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+    CHECK(zero >= 0 && read(zero, tail, 8) == 4 && close(zero) == 0);
+
+    // A pipe or stream buffer that does not fit whole stays queued.
+    for (int kind = 0; kind < 2; ++kind) {
+        int end[2];
+        CHECK((kind ? socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, end) : pipe2(end, O_CLOEXEC)) == 0);
+        CHECK(write(end[1], "abc", 3) == 3);
+        CHECK(read(end[0], tail, 8) == 3 && memcmp(tail, "abc", 3) == 0);
+        CHECK(write(end[1], "abcdefgh", 8) == 8);
+        FAULT(read(end[0], tail, 8));
+        char all[8];
+        CHECK(read(end[0], all, 8) == 8 && memcmp(all, "abcdefgh", 8) == 0);
+        CHECK(close(end[0]) == 0 && close(end[1]) == 0);
+    }
+
+    // A datagram that does not fit is EFAULT, and gone.
+    for (int kind = 0; kind < 2; ++kind) {
+        int pair[2];
+        if (kind) {
+            struct sockaddr_in to = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+            socklen_t length = sizeof to;
+            pair[0] = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            pair[1] = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            CHECK(bind(pair[0], (struct sockaddr *)&to, sizeof to) == 0);
+            CHECK(getsockname(pair[0], (struct sockaddr *)&to, &length) == 0);
+            CHECK(connect(pair[1], (struct sockaddr *)&to, sizeof to) == 0);
+        } else {
+            CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair) == 0);
+        }
+        CHECK(write(pair[1], "abc", 3) == 3 && write(pair[1], "abcdefgh", 8) == 8);
+        CHECK(write(pair[1], "abcdefgh", 8) == 8 && write(pair[1], "z", 1) == 1);
+        CHECK(read(pair[0], tail, 8) == 3 && memcmp(tail, "abc", 3) == 0);
+        FAULT(read(pair[0], tail, 8));
+        FAULT(recv(pair[0], tail, 8, 0));
+        CHECK(read(pair[0], tail, 8) == 1 && *tail == 'z');
+        CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+    }
+
+    // eventfd: only its eight bytes need fit.
+    int event = eventfd(5, EFD_CLOEXEC | EFD_NONBLOCK);
+    uint64_t value = 0;
+    CHECK(read(event, tail - 4, 16) == 8 && memcpy(&value, tail - 4, 8) && value == 5);
+    CHECK(close(event) == 0);
+
+    // signalfd: whole records.
+    sigset_t set, old;
+    CHECK(sigemptyset(&set) == 0 && sigaddset(&set, SIGUSR1) == 0 && sigaddset(&set, SIGUSR2) == 0);
+    CHECK(sigprocmask(SIG_BLOCK, &set, &old) == 0);
+    int signals = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
+    CHECK(signals >= 0 && raise(SIGUSR1) == 0 && raise(SIGUSR2) == 0);
+    struct signalfd_siginfo *info = (void *)(base + page_size - sizeof *info);
+    CHECK(read(signals, info, 2 * sizeof *info) == sizeof *info && info->ssi_signo == SIGUSR1);
+    while (read(signals, info, sizeof *info) > 0) {}
+    CHECK(close(signals) == 0 && sigprocmask(SIG_SETMASK, &old, NULL) == 0);
+    CHECK(munmap(base, 2 * page_size) == 0);
+}
+
 static void unexpected_handler(int signo) {
     (void)signo;
     _exit(77);
@@ -144,6 +235,8 @@ int main(void) {
     CHECK(page != MAP_FAILED);
     CHECK(mprotect(page, 2 * page_size, PROT_NONE) == 0);
     bad_copies(page);
+    partial_reads(PROT_NONE);
+    partial_reads(PROT_READ);
     CHECK(mprotect(page, page_size, PROT_READ | PROT_WRITE) == 0);
     // Every fixed-size structure straddles the inaccessible second page.
     // The default ashmem name fits, but its trailing NUL is on PROT_NONE.

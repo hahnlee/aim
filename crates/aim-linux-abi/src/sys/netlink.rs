@@ -126,7 +126,6 @@ const NETLINK_GET_STRICT_CHK: u64 = 12;
 const EOPNOTSUPP: Errno = 95;
 const ECONNREFUSED: Errno = 111;
 const EADDRINUSE: Errno = 98;
-const ENOBUFS: Errno = 105;
 const CAP_NET_ADMIN: u32 = 12;
 const CAP_SYS_ADMIN: u32 = 21;
 /// The largest uevent the kernel sends.
@@ -1143,59 +1142,16 @@ fn send_user(
     data: &[u8],
     flags: i32,
 ) -> Result<(), Errno> {
-    // Darwin AF_UNIX reports a full receive queue as ENOBUFS, even on a
-    // blocking send, and POLLOUT does not track the destination's queue.
-    // Linux netlink waits interruptibly, or returns EAGAIN for a
-    // nonblocking send / expired SO_SNDTIMEO. Own the wait here, using
-    // nonblocking host sends and timed retries: there is no peer-queue
-    // writable event, and a signal can arrive between a send and a wait.
     let nonblock = flags & libc::MSG_DONTWAIT != 0 || super::fdtab::nonblocking(fd);
-    let mut timeout: libc::timeval = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of_val(&timeout) as u32;
-    // SAFETY: reading a timeval socket option into local storage.
-    if unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            (&mut timeout as *mut libc::timeval).cast(),
-            &mut len,
-        )
-    } < 0
-    {
-        return Err(errno::last());
-    }
-    let timeout = std::time::Duration::from_secs(timeout.tv_sec as u64)
-        + std::time::Duration::from_micros(timeout.tv_usec as u64);
-    let start = std::time::Instant::now();
-    let th = super::thread::current();
-    loop {
+    let sent = super::net::send_when_room(fd, nonblock, || {
         match send_user_once(fd, proto, portid, group, from, data, flags) {
-            Err(ENOBUFS | errno::EAGAIN) => {
-                if nonblock {
-                    return Err(errno::EAGAIN);
-                }
-                if th.is_some_and(super::signal::interrupted) {
-                    return Err(errno::EINTR);
-                }
-                if !timeout.is_zero() && start.elapsed() >= timeout {
-                    return Err(errno::EAGAIN);
-                }
-                if let Some(th) = th {
-                    th.park.park(th.tid, Some(super::park::after(1_000_000)));
-                } else {
-                    // SAFETY: poll with no fds is a timeout for native callers.
-                    if unsafe { libc::poll(std::ptr::null_mut(), 0, 1) } < 0 {
-                        return Err(errno::last());
-                    }
-                }
-                // A wakeup alone does not mean a timeout or a guest signal.
-                if th.is_some_and(super::signal::interrupted) {
-                    return Err(errno::EINTR);
-                }
-            }
-            result => return result,
+            Ok(()) => 0,
+            Err(error) => -(error as i64),
         }
+    });
+    match sent {
+        0 => Ok(()),
+        error => Err(-error as Errno),
     }
 }
 
