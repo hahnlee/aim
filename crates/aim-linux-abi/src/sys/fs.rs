@@ -1067,9 +1067,11 @@ fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
         Ok(pin) => pin,
         Err(error) => return Some(-(error as i64)),
     };
-    if let Err(error) = prepare_iov(&pin, iov, true, false) {
-        return Some(-(error as i64));
-    }
+    let iov = match prepare_write_iov(&pin, iov, false) {
+        Ok(iov) => iov,
+        Err(error) => return Some(-(error as i64)),
+    };
+    let iov = &*iov;
     if iov.is_empty() {
         return Some(0);
     }
@@ -1142,10 +1144,11 @@ fn special_pio(fd: i32, buf: u64, len: usize, pos: i64, write: bool) -> Option<i
     };
     let buffer = one(buf, len);
     let result = if write {
-        prepare_iov(&pin, &buffer, true, true).map(|()| len)
+        prepare_write_iov(&pin, &buffer, true)
     } else {
-        prepare_read_iov(&pin, &buffer, true).map(|iov| iov[0].iov_len)
+        prepare_read_iov(&pin, &buffer, true)
     }
+    .map(|iov| iov[0].iov_len)
     .map_err(|error| -(error as i64))
     .and_then(|len| match pio_pinned(&pin, buf, len, pos, write) {
         // Its preparation left a mapped page's protection to the host.
@@ -1574,6 +1577,87 @@ fn prepare_read_iov<'a>(
     }
 }
 
+/// The vectors up to where `reach` stops short of one's end, and their
+/// length.
+fn accessible(
+    iov: &[libc::iovec],
+    reach: impl Fn(u64, usize) -> Result<usize, errno::Errno>,
+) -> Result<(Vec<libc::iovec>, usize), errno::Errno> {
+    let mut vectors = Vec::new();
+    let mut total = 0;
+    for vector in iov {
+        let length = reach(vector.iov_base as u64, vector.iov_len)?;
+        total += length;
+        vectors.push(libc::iovec {
+            iov_base: vector.iov_base,
+            iov_len: length,
+        });
+        if length < vector.iov_len {
+            break;
+        }
+    }
+    Ok((vectors, total))
+}
+
+/// [`prepare_iov`] for a write: the vectors it is to write, which end where
+/// guest memory stops being readable, as [`prepare_read_iov`]'s do.
+fn prepare_write_iov<'a>(
+    pin: &fdtab::Pinned,
+    iov: &'a [libc::iovec],
+    positioned: bool,
+) -> Result<Cow<'a, [libc::iovec]>, errno::Errno> {
+    match prepare_iov(pin, iov, true, positioned) {
+        Ok(()) => return Ok(Cow::Borrowed(iov)),
+        Err(errno::EFAULT) => {}
+        Err(error) => return Err(error),
+    }
+    use std::os::fd::AsRawFd;
+    let stream = match pin.kind() {
+        Some(Kind::Regular(_) | Kind::Memory(_) | Kind::ProxyFile) => false,
+        Some(Kind::Sock(s)) if s.stream() => true,
+        None => {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: fstat of the pinned descriptor into a local.
+            if unsafe { libc::fstat(pin.descriptor().as_raw_fd(), &mut st) } < 0 {
+                return Err(errno::last());
+            }
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG => false,
+                libc::S_IFIFO => true,
+                _ => return Err(errno::EFAULT),
+            }
+        }
+        // Records and commands are taken whole.
+        _ => return Err(errno::EFAULT),
+    };
+    let (vectors, mut total) = accessible(iov, super::user_memory::readable)?;
+    // A pipe or stream socket takes whole buffers, of a page.
+    if stream {
+        total -= total % super::mem::PAGE as usize;
+    }
+    if total == 0 {
+        return Err(errno::EFAULT);
+    }
+    Ok(Cow::Owned(cut(&vectors, total as u64)))
+}
+
+/// The first `left` bytes of `v`.
+fn cut(v: &[libc::iovec], mut left: u64) -> Vec<libc::iovec> {
+    let mut out = Vec::new();
+    for io in v {
+        if left == 0 {
+            break;
+        }
+        let n = (io.iov_len as u64).min(left);
+        out.push(libc::iovec {
+            iov_base: io.iov_base,
+            iov_len: n as usize,
+        });
+        left -= n;
+    }
+    out
+}
+
 fn writable_iov<'a>(
     pin: &fdtab::Pinned,
     iov: &'a [libc::iovec],
@@ -1610,19 +1694,7 @@ fn writable_iov<'a>(
         None if !super::fuse_device::is_device(fd) => false,
         _ => return Err(errno::EFAULT),
     };
-    let mut writable = Vec::new();
-    let mut total = 0;
-    for vector in iov {
-        let length = super::user_memory::writable(vector.iov_base as u64, vector.iov_len)?;
-        total += length;
-        writable.push(libc::iovec {
-            iov_base: vector.iov_base,
-            iov_len: length,
-        });
-        if length < vector.iov_len {
-            break;
-        }
-    }
+    let (writable, total) = accessible(iov, super::user_memory::writable)?;
     // A pipe or stream socket copies buffer by buffer, and one that only
     // partly fits is EFAULT and stays queued. A buffer is at most a page.
     let mut queued = 0i32;
@@ -1711,23 +1783,11 @@ fn charge_iov(fd: i32, v: &[libc::iovec]) -> Result<Cow<'_, [libc::iovec]>, i64>
     let Some(total) = total else {
         return Ok(Cow::Borrowed(v));
     };
-    let mut left = space::charge(fd, total)?;
+    let left = space::charge(fd, total)?;
     if left == total {
         return Ok(Cow::Borrowed(v));
     }
-    let mut out = Vec::new();
-    for io in v {
-        if left == 0 {
-            break;
-        }
-        let n = (io.iov_len as u64).min(left);
-        out.push(libc::iovec {
-            iov_base: io.iov_base,
-            iov_len: n as usize,
-        });
-        left -= n;
-    }
-    Ok(Cow::Owned(out))
+    Ok(Cow::Owned(cut(v, left)))
 }
 
 /// `RWF_*` (`include/uapi/linux/fs.h`, 6.12): `RWF_SUPPORTED` is every
@@ -1772,7 +1832,7 @@ pub fn preadv(write: bool, v2: bool, a: [u64; 6]) -> i64 {
     };
     let vectors = vectors.as_slice();
     let prepared = if write {
-        prepare_iov(&pin, vectors, true, pos >= 0).map(|()| Cow::Borrowed(vectors))
+        prepare_write_iov(&pin, vectors, pos >= 0)
     } else {
         prepare_read_iov(&pin, vectors, pos >= 0)
     };

@@ -13,6 +13,12 @@ pub const ISSUER: &str = "datagram-issuer";
 pub type Key = [u8; 32];
 pub const TAG: usize = 32;
 
+/// What every guest AF_UNIX datagram socket's host receive buffer has over
+/// the SO_RCVBUF the guest sees. Linux charges a datagram to its sender and
+/// ignores the receiver's SO_RCVBUF; Darwin's receiver must have room, and
+/// this holds the largest datagram an unforced SO_SNDBUF allows.
+pub const RECEIVE_ROOM: i32 = 512 << 10;
+
 pub fn derive(boot: &Key, credentials: &[u8; 12]) -> Key {
     Signer::new(boot).sign(credentials)
 }

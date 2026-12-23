@@ -583,14 +583,15 @@ pub fn create_socket(spec: &SocketSpec) -> Result<(OwnedFd, i32), String> {
 /// overflowed and liblog dropped thousands of messages in a boot.
 fn set_linux_buffers(fd: i32) {
     const BUFFER: libc::c_int = 212_992;
-    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+    const RECEIVE: libc::c_int = BUFFER + aim_storage::datagram_auth::RECEIVE_ROOM;
+    for (opt, size) in [(libc::SO_SNDBUF, BUFFER), (libc::SO_RCVBUF, RECEIVE)] {
         // SAFETY: setting an int option on our socket.
         unsafe {
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 opt,
-                (&BUFFER as *const libc::c_int).cast(),
+                (&size as *const libc::c_int).cast(),
                 size_of::<libc::c_int>() as libc::socklen_t,
             )
         };

@@ -471,6 +471,25 @@ pub(super) fn writable(address: u64, length: usize) -> Result<usize, Errno> {
     Ok(length)
 }
 
+/// How many bytes of a range that [`prepare_read`] refused are readable
+/// from its start, prepared.
+pub(super) fn readable(address: u64, length: usize) -> Result<usize, Errno> {
+    let address = user_addr(address);
+    if address == 0 {
+        return Ok(0);
+    }
+    let end = range(address, length)?;
+    let mut at = address;
+    while at < end {
+        let stop = ((at & !(PAGE - 1)) + PAGE).min(end);
+        if prepare_read(at, (stop - at) as usize).is_err() {
+            break;
+        }
+        at = stop;
+    }
+    Ok((at - address) as usize)
+}
+
 /// [`prepare_write`] for a regular file's transfer into the range. Its
 /// pages need only be mapped (a load each) where the transfer's own EFAULT
 /// matches Linux's: a positioned one (`positioned`) moves no offset, and

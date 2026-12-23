@@ -198,6 +198,50 @@ static void partial_reads(int protection) {
     CHECK(munmap(base, 2 * page_size) == 0);
 }
 
+// A write from a buffer whose tail is inaccessible writes what comes before
+// the fault, or fails with EFAULT when that is nothing.
+static void partial_writes(void) {
+    char *base = mmap(NULL, 3 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(base != MAP_FAILED);
+    memset(base, 'x', 2 * page_size);
+    CHECK(mprotect(base + 2 * page_size, page_size, PROT_NONE) == 0);
+    char *bad = base + 2 * page_size, *tail = bad - 4;
+    memcpy(tail, "tail", 4);
+    struct iovec split[3] = { { "ab", 2 }, { tail, 8 }, { "cd", 2 } };
+    char out[16];
+
+    char path[] = "/data/local/tmp/partial-XXXXXX";
+    int files[] = { syscall(SYS_memfd_create, "partial", MFD_CLOEXEC), mkstemp(path) };
+    CHECK(files[0] >= 0 && files[1] >= 0 && unlink(path) == 0);
+    for (int i = 0; i < 2; ++i) {
+        int fd = files[i];
+        CHECK(write(fd, tail, 8) == 4 && lseek(fd, 0, SEEK_CUR) == 4);
+        FAULT(write(fd, bad, 4));
+        CHECK(writev(fd, split, 3) == 6 && lseek(fd, 0, SEEK_CUR) == 10);
+        CHECK(pwrite(fd, tail, 8, 10) == 4 && pwritev(fd, split, 3, 14) == 6);
+        FAULT(pwrite(fd, bad, 4, 0));
+        CHECK(lseek(fd, 0, SEEK_END) == 20);
+        CHECK(pread(fd, out, 16, 0) == 16 && memcmp(out, "tailabtailtailab", 16) == 0);
+        CHECK(close(fd) == 0);
+    }
+
+    // A pipe or stream socket takes whole buffers, a datagram socket all.
+    for (int kind = 0; kind < 3; ++kind) {
+        int end[2], type = kind == 1 ? SOCK_STREAM : SOCK_DGRAM;
+        CHECK((kind ? socketpair(AF_UNIX, type | SOCK_CLOEXEC, 0, end) : pipe2(end, O_CLOEXEC)) == 0);
+        CHECK(fcntl(end[0], F_SETFL, O_NONBLOCK) == 0);
+        FAULT(write(end[1], tail, 8));
+        CHECK(read(end[0], out, 16) == -1 && errno == EAGAIN);
+        CHECK(write(end[1], "ok", 2) == 2 && read(end[0], out, 16) == 2);
+        CHECK(close(end[0]) == 0 && close(end[1]) == 0);
+    }
+    int pipes[2];
+    CHECK(pipe2(pipes, O_CLOEXEC) == 0);
+    CHECK(write(pipes[1], bad - page_size - 4, page_size + 8) == (ssize_t)page_size);
+    CHECK(close(pipes[0]) == 0 && close(pipes[1]) == 0);
+    CHECK(munmap(base, 3 * page_size) == 0);
+}
+
 static void unexpected_handler(int signo) {
     (void)signo;
     _exit(77);
@@ -237,6 +281,7 @@ int main(void) {
     bad_copies(page);
     partial_reads(PROT_NONE);
     partial_reads(PROT_READ);
+    partial_writes();
     CHECK(mprotect(page, page_size, PROT_READ | PROT_WRITE) == 0);
     // Every fixed-size structure straddles the inaccessible second page.
     // The default ashmem name fits, but its trailing NUL is on PROT_NONE.
