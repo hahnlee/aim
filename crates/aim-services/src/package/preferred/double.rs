@@ -153,6 +153,8 @@ pub(super) fn format(value: f64) -> String {
         (digits, decimal)
     } else {
         let normalized = f64::from_bits((1023u64 << 52) | (fraction & ((1 << 52) - 1)));
+        // The estimate's own rounding of log10(2), as in the original.
+        #[allow(clippy::approx_constant)]
         let estimate = (normalized - 1.5) * 0.289529654
             + 0.176091259
             + f64::from(exponent) * 0.301029995663981;

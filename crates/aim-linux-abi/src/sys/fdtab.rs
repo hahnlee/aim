@@ -1704,6 +1704,7 @@ pub fn anon_name(fd: i32) -> Option<String> {
             Kind::Inotify(_) => "anon_inode:inotify",
             Kind::PidFd(_) => "anon_inode:[pidfd]",
             Kind::SyncFile => "anon_inode:sync_file",
+            Kind::Bpf(_) => super::bpf::anon_name(fd)?,
             Kind::Evdev(e) => return Some(e.path()),
             Kind::Sock(_)
             | Kind::Dir(_)
@@ -1714,7 +1715,6 @@ pub fn anon_name(fd: i32) -> Option<String> {
             | Kind::Control(_)
             | Kind::Random
             | Kind::Ashmem(_)
-            | Kind::Bpf(_)
             | Kind::ProxyFile
             | Kind::Kmsg(_)
             | Kind::Cgroup(_)

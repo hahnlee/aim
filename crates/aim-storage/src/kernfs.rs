@@ -262,6 +262,14 @@ mod tests {
     /// kill(2) succeeds on a zombie.
     #[test]
     fn a_holder_that_exited_unreaped_is_gone() {
+        // The child of a threaded process may inherit a held lock.
+        const MARKER: &str = "KERNFS_UNREAPED_HOLDER_FIXTURE_EXECUTED";
+        if crate::inode_lease::tests::isolated_fork_fixture(
+            "kernfs::tests::a_holder_that_exited_unreaped_is_gone",
+            MARKER,
+        ) {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("aim-zombie-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let path = root.join("control");
@@ -299,6 +307,7 @@ mod tests {
         );
         retire(&root).unwrap();
         fs::remove_dir_all(root).unwrap();
+        println!("{MARKER}");
     }
 
     #[test]

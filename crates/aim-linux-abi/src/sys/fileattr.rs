@@ -362,7 +362,7 @@ mod tests {
         none(read.as_raw_fd());
         drop((read, write));
         // Device nodes whose host files are regular: ashmem and dma-buf.
-        let region = aim_ashmem::read_only_region(b"region",0).unwrap();
+        let region = aim_ashmem::read_only_region(b"region", 0).unwrap();
         none(region.as_raw_fd());
         let heap = super::super::dma_heap::open("/dev/dma_heap/system", 0).unwrap();
         none(heap as i32);
@@ -393,6 +393,7 @@ mod tests {
         .unwrap();
         let kernfs = std::fs::File::open(sys.join("fs")).unwrap();
         none(kernfs.as_raw_fd());
+        assert_eq!(statfs_type(kernfs.as_raw_fd()), 0x6265_6572);
         // The guest's close: a host close would leave their entries in the
         // fd table for the next file that reuses the number.
         for fd in [heap as i32, buffer, content] {
@@ -400,6 +401,18 @@ mod tests {
         }
         assert!(crate::vfs::remove_mount("/sys").unwrap());
         std::fs::remove_dir_all(sys).unwrap();
+    }
+
+    fn statfs_type(fd: i32) -> u64 {
+        // SAFETY: a guest slot of the test's own.
+        let guest = unsafe { libc::dup(fd) };
+        super::super::fdtab::publish_guest(guest).unwrap();
+        let mut stat = [0u64; 15];
+        let out = stat.as_mut_ptr() as u64;
+        let result = super::super::fs::fstatfs([guest as u64, out, 0, 0, 0, 0]);
+        super::super::fs::close([guest as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(result, 0);
+        stat[0]
     }
 
     #[test]
@@ -422,6 +435,7 @@ mod tests {
             cap_eff: !0,
             ..Default::default()
         };
+        assert_eq!(statfs_type(fd), 0x0102_1994);
         assert_eq!(get_flags(fd), Ok(0));
         assert_eq!(set_flags(fd, 0, &root), Some(0));
         // ext4 drops a visible flag it cannot set; shmem refuses it.

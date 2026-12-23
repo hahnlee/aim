@@ -222,6 +222,12 @@ mod tests {
     /// munmap(2) over a range with a hole: no error, everything in it goes.
     #[test]
     fn unmapping_over_a_hole_removes_the_mapped_pages() {
+        // Another test's mapping could land in the hole.
+        if crate::sys::fdtab::isolated_kernel_test(
+            "sys::window::tests::unmapping_over_a_hole_removes_the_mapped_pages",
+        ) {
+            return;
+        }
         // SAFETY: a fresh anonymous mapping of our own, outside the window.
         let p = unsafe {
             libc::mmap(

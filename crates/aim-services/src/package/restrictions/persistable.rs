@@ -530,13 +530,11 @@ fn read_value(cursor: &mut Cursor<'_>) -> Result<Option<Value>> {
         _ => return Err(xml(format!("unknown value {}", e.name))),
     };
     let end = e.name.clone();
-    while let Some(event) = cursor.next() {
-        match event {
-            Event::End(e, _) if e.name == end => return Ok(value),
-            _ => return Err(xml(format!("unexpected content in {end}"))),
-        }
+    match cursor.next() {
+        Some(Event::End(e, _)) if e.name == end => Ok(value),
+        Some(_) => Err(xml(format!("unexpected content in {end}"))),
+        None => Err(xml("document ended before value end")),
     }
-    Err(xml("document ended before value end"))
 }
 
 fn array<T: Clone>(

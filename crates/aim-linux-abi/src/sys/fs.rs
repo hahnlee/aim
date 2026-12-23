@@ -553,12 +553,10 @@ fn openat_host(
     } else {
         mode
     };
-    // Only an exclusive creation proves the file started empty. A lookup
-    // alone can race a rename. Never truncate a concurrent writer's data
-    // after publishing a newly created inode.
-    let fresh = creating
-        && (flags & O_TRUNC != 0 || super::inotify::direct::active())
-        && hflags & libc::O_CREAT != 0;
+    // Only an exclusive creation proves this open made the file. A lookup
+    // alone can race a rename or another creation, whose owner, mode and
+    // data must stay.
+    let fresh = creating && hflags & libc::O_CREAT != 0;
     let extra = if fresh { libc::O_EXCL } else { 0 };
     // SAFETY: host path from the resolver.
     let op = || unsafe {
@@ -2651,6 +2649,8 @@ const _: () = assert!(std::mem::size_of::<LinuxStatfs>() == 120);
 /// The guest image is presented as ext4, the filesystem of Android's
 /// system partitions.
 const EXT4_SUPER_MAGIC: u64 = 0xef53;
+const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
 const ST_RDONLY: u64 = 1;
 const ST_NOSUID: u64 = 2;
 
@@ -2665,8 +2665,18 @@ pub(super) fn kernel_fs_magic(fstype: &str) -> Option<u64> {
     })
 }
 
-fn put_statfs(s: &libc::statfs, out: u64) -> i64 {
-    put_statfs_as(s, EXT4_SUPER_MAGIC, out)
+/// The statfs type of the filesystem that holds the guest path.
+fn fs_magic(guest: &str) -> u64 {
+    if let Some(magic) = super::selinuxfs::statfs_magic(guest)
+        .or_else(|| vfs::fstype(guest).and_then(|t| kernel_fs_magic(&t)))
+    {
+        return magic;
+    }
+    match vfs::lookup(guest).1 {
+        vfs::Area::Kernfs if guest.starts_with("/proc") => PROC_SUPER_MAGIC,
+        vfs::Area::Kernfs if guest.starts_with("/sys") => SYSFS_MAGIC,
+        _ => EXT4_SUPER_MAGIC,
+    }
 }
 
 fn put_statfs_as(s: &libc::statfs, f_type: u64, out: u64) -> i64 {
@@ -2727,6 +2737,7 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
+    let guest = super::fsops::fd_guest(a[0] as i32);
     let mut a = a;
     a[0] = pin.descriptor().as_raw_fd() as u64;
     if let Some(file) = super::fuse_client::get(a[0] as i32) {
@@ -2736,10 +2747,10 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
         let name = &open.name;
         let stat = LinuxStatfs {
             f_type: super::selinuxfs::statfs_magic(name).unwrap_or(if name.starts_with("/sys/") {
-                0x62656572
+                SYSFS_MAGIC
             } else {
-                0x9fa0
-            }) as _,
+                PROC_SUPER_MAGIC
+            }),
             f_bsize: 4096,
             f_namelen: 255,
             f_frsize: 4096,
@@ -2762,10 +2773,8 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
             return -(errno::last() as i64);
         }
         space::adjust(&mut st);
-        let magic = vfs::guest_path_of_host(&host)
-            .and_then(|p| vfs::fstype(&p))
-            .and_then(|t| kernel_fs_magic(&t));
-        return put_statfs_as(&st, magic.unwrap_or(EXT4_SUPER_MAGIC), a[1]);
+        let magic = vfs::guest_path_of_host(&host).map_or(EXT4_SUPER_MAGIC, |p| fs_magic(&p));
+        return put_statfs_as(&st, magic, a[1]);
     }
     let mut s: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: local buffer.
@@ -2773,7 +2782,8 @@ pub fn fstatfs(a: [u64; 6]) -> i64 {
         return -(errno::last() as i64);
     }
     space::adjust(&mut s);
-    put_statfs(&s, a[1])
+    let magic = guest.map_or(EXT4_SUPER_MAGIC, |p| fs_magic(&p));
+    put_statfs_as(&s, magic, a[1])
 }
 
 pub fn statfs(a: [u64; 6]) -> i64 {
@@ -2810,8 +2820,7 @@ pub fn statfs(a: [u64; 6]) -> i64 {
         s.f_flags |= libc::MNT_RDONLY as u32;
     }
     space::adjust(&mut s);
-    let magic = vfs::fstype(&r.guest).and_then(|t| kernel_fs_magic(&t));
-    put_statfs_as(&s, magic.unwrap_or(EXT4_SUPER_MAGIC), a[1])
+    put_statfs_as(&s, fs_magic(&r.guest), a[1])
 }
 
 pub fn readlinkat(a: [u64; 6]) -> i64 {
