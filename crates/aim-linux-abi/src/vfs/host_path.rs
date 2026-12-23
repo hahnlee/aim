@@ -60,15 +60,8 @@ impl HostPathView {
         })
     }
 
-    pub(crate) fn guest_path(&self, host: &Path) -> Option<String> {
-        let s = host.to_str()?;
-        if HOST_DEVICES.contains(&s) {
-            return Some(s.to_owned());
-        }
-        if let Some(guest) = crate::sys::tty::pts_guest(s) {
-            return Some(guest);
-        }
-        let mut best: Option<(usize, &str, &Path)> = None;
+    /// The visible mounts, by their host path and its canonical form.
+    fn mounts(&self) -> impl Iterator<Item = (&str, &Path)> {
         let canonical = self.canonical_mounts.get_or_init(|| {
             self.visible
                 .aliases
@@ -78,18 +71,37 @@ impl HostPathView {
                 })
                 .collect()
         });
+        self.visible
+            .mounts
+            .iter()
+            .chain(canonical)
+            .map(|(guest, host)| (guest.as_str(), host.as_path()))
+    }
+
+    /// The guest path of a file opened through the mount at `mount`; as
+    /// [`Self::guest_path`] once that no longer shows it.
+    fn guest_path_through(&self, host: &Path, mount: &str) -> Option<String> {
+        self.mounts()
+            .filter(|(guest, _)| *guest == mount)
+            .find_map(|(guest, prefix)| Some(join(guest, strip_host_prefix(host, prefix)?)))
+            .or_else(|| self.guest_path(host))
+    }
+
+    pub(crate) fn guest_path(&self, host: &Path) -> Option<String> {
+        let s = host.to_str()?;
+        if HOST_DEVICES.contains(&s) {
+            return Some(s.to_owned());
+        }
+        if let Some(guest) = crate::sys::tty::pts_guest(s) {
+            return Some(guest);
+        }
+        let mut best: Option<(usize, &str, &Path)> = None;
         // The implicit root competes with bind aliases of the same host tree;
         // a later alias cannot rename ordinary paths already rooted at `/`.
         let root = self
             .canonical_root
             .get_or_init(|| canonical_host(self.root).unwrap_or(Cow::Borrowed(self.root)));
-        let mounts = || {
-            self.visible
-                .mounts
-                .iter()
-                .chain(canonical)
-                .map(|(guest, host)| (guest.as_str(), host.as_path()))
-        };
+        let mounts = || self.mounts();
         let alias = (root.as_os_str() != self.root.as_os_str()).then_some(("/", root.as_ref()));
         for (guest, prefix) in mounts().chain([("/", self.root)]).chain(alias) {
             let len = prefix.as_os_str().len();
@@ -123,11 +135,15 @@ impl HostPathView {
         }
         drop(opened);
         let (_, guest, rest) = best?;
-        Some(if rest.as_os_str().is_empty() {
-            guest.to_owned()
-        } else {
-            format!("{}/{}", guest.trim_end_matches('/'), rest.display())
-        })
+        Some(join(guest, rest))
+    }
+}
+
+fn join(mount: &str, rest: &Path) -> String {
+    if rest.as_os_str().is_empty() {
+        mount.to_owned()
+    } else {
+        format!("{}/{}", mount.trim_end_matches('/'), rest.display())
     }
 }
 
@@ -200,6 +216,15 @@ pub fn guest_path_of_host(host: &Path) -> Option<String> {
     HostPathView::capture()?.guest_path(host)
 }
 
+/// Guest path of a host path `fd` is open on.
+pub(crate) fn guest_path_of_opened(fd: i32, host: &Path) -> Option<String> {
+    let view = HostPathView::capture()?;
+    match crate::sys::fdtab::path_mount(fd) {
+        Some(mount) => view.guest_path_through(host, &mount),
+        None => view.guest_path(host),
+    }
+}
+
 /// Guest path of an open directory fd, and whether it is by host names
 /// (one the host knows it by, which [`visible`] maps), not as the guest
 /// names it already (a FUSE file's, a synthesized directory's).
@@ -234,7 +259,7 @@ pub(super) fn guest_path_of_fd(fd: i32) -> Result<(String, bool), Errno> {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     let host = Path::new(OsStr::from_bytes(&buf[..len]));
     Ok((
-        guest_path_of_host(host).unwrap_or_else(|| host.display().to_string()),
+        guest_path_of_opened(fd, host).unwrap_or_else(|| host.display().to_string()),
         true,
     ))
 }

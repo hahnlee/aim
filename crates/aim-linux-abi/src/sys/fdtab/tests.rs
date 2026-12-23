@@ -97,7 +97,7 @@ fn regular_cache_is_invalidated_by_exec_and_owner_installation() {
     assert!(pin_guest_io(fd).unwrap().regular_access().is_some());
     insert(
         fd,
-        Kind::Path(PathDescription::new(super::super::fs::O_PATH)),
+        Kind::Path(PathDescription::new(super::super::fs::O_PATH, None)),
     );
     assert_eq!(REGULAR_ACCESS[fd as usize].load(Ordering::Relaxed), 0);
     assert!(pin_guest_io(fd).unwrap().regular_access().is_none());

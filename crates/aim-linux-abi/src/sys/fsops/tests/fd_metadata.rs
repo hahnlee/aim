@@ -181,6 +181,7 @@ fn character_path_metadata_never_opens_the_device_and_preserves_dac_and_exec() {
         fd,
         crate::sys::fdtab::Kind::Path(crate::sys::fdtab::PathDescription::new(
             crate::sys::fs::O_PATH,
+            None,
         )),
     );
     crate::sys::fdtab::restore_regular_exec(record).unwrap();

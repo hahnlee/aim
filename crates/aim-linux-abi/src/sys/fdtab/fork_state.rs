@@ -138,6 +138,7 @@ pub(in crate::sys) fn save_kinds(w: &mut crate::sys::fork_state::Writer, slots: 
             Kind::Path(path) => {
                 w.u32(10);
                 w.u64(path.flags);
+                w.opt(path.mount.as_ref(), |w, mount| w.str(mount));
                 w.opt(path.reference.as_ref(), |w, reference| {
                     w.bytes(&reference.encode())
                 });
@@ -238,6 +239,7 @@ pub(in crate::sys) fn restore_kinds(r: &mut crate::sys::fork_state::Reader) {
             17 => Kind::Control(Arc::new(r.path())),
             10 => {
                 let flags = r.u64();
+                let mount = r.opt(|r| r.str());
                 let reference =
                     r.opt(|r| aim_binder_host::path_file::PathReference::decode(&r.bytes()));
                 let reference = match reference.transpose() {
@@ -250,6 +252,7 @@ pub(in crate::sys) fn restore_kinds(r: &mut crate::sys::fork_state::Reader) {
                 };
                 Kind::Path(Arc::new(PathDescription {
                     flags,
+                    mount,
                     reference,
                     proof: Mutex::new(None),
                 }))

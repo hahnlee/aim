@@ -679,6 +679,14 @@ pub(crate) fn open_mount(guest: &str) -> OpenMount {
     }
 }
 
+/// The mount point that holds a resolved guest path.
+pub(crate) fn mount_point(guest: &str) -> Option<String> {
+    let mounts = vfs().mounts.read();
+    Some(
+        holder_index(&mounts, guest).map_or_else(|| "/".into(), |(at, _)| mounts[at].guest.clone()),
+    )
+}
+
 pub(super) fn relative_route(mount: &Mount, rest: &str) -> Option<FuseRoute> {
     let mut route = mount.fuse.clone()?;
     route.relative = if rest.is_empty() {

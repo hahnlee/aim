@@ -47,11 +47,11 @@ pub use fuse_mounts::{
     FuseRoute, add_fuse_mount, bind_mount_recursive, cgroup, cgroup_v1_hierarchies, fuse_route,
     kernel_fs_root, refresh_fuse_mounts, set_mount_propagation,
 };
-pub(crate) use fuse_mounts::{OpenMount, open_mount};
+pub(crate) use fuse_mounts::{OpenMount, mount_point, open_mount};
 #[cfg(test)]
 use fuse_mounts::{bind_mount, fuse_table, fuse_table_lock, lock_mount_table, replace_fuse_table};
 pub use host_path::guest_path_of_host;
-pub(crate) use host_path::{HostPathView, visible};
+pub(crate) use host_path::{HostPathView, guest_path_of_opened, visible};
 #[cfg(test)]
 use host_path::{canonical_host, host_path_is_canonical};
 pub use mount_changes::{
