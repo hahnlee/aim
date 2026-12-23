@@ -105,6 +105,7 @@ pub(in crate::sys) fn install_path(fd: i32) -> Result<(), crate::errno::Errno> {
         fd,
         Kind::Path(Arc::new(PathDescription {
             flags: adopted.flags as u64,
+            mount: None,
             reference: adopted.reference,
             proof: Mutex::new(Some(proof)),
         })),

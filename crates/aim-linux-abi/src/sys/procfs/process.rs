@@ -51,7 +51,10 @@ fn backing_path(fd: i32, key: Option<&FileStat>, known: Option<&Path>) -> Result
         }
     };
     let text = host.to_string_lossy();
-    Ok(vfs::guest_path_of_host(Path::new(text.as_ref())).unwrap_or_else(|| text.into_owned()))
+    Ok(
+        vfs::guest_path_of_opened(fd, Path::new(text.as_ref()))
+            .unwrap_or_else(|| text.into_owned()),
+    )
 }
 
 /// Target of `/proc/self/fd/N`.

@@ -470,3 +470,38 @@ fn config_gz_is_gzip() {
         assert_eq!(out.stdout, data.as_bytes());
     }
 }
+
+/// An O_PATH descriptor keeps its own mount (open(2), d_path), whichever
+/// others show the file and the process has used.
+#[test]
+fn an_o_path_descriptor_is_named_by_its_own_mount() {
+    use crate::sys::fs::{O_PATH, close, openat};
+    use crate::vfs::{Area, LINUX_AT_FDCWD, add_mount, bind_mount_recursive, remove_mount};
+    let (_view, dir) = crate::vfs::test_view();
+    let tmp = dir.canonicalize().unwrap().join("tmp");
+    std::fs::create_dir_all(tmp.join("sub")).unwrap();
+    add_mount("/data/tmp", tmp.clone(), Area::Writable, "tmpfs", "tmpfs").unwrap();
+    bind_mount_recursive("/data/tmp", "/data/bound", tmp, Area::Writable, false).unwrap();
+    let open = |dirfd: i32, path: &str| {
+        let path = std::ffi::CString::new(path).unwrap();
+        let fd = openat([dirfd as u64, path.as_ptr() as u64, O_PATH, 0, 0, 0]);
+        assert!(fd >= 0, "{path:?}: {fd}");
+        fd as i32
+    };
+    let link = |fd| super::fd_link(fd).unwrap();
+    for mount in ["/data/tmp", "/data/bound", "/data/tmp"] {
+        let top = open(LINUX_AT_FDCWD, mount);
+        let below = open(top, "sub");
+        assert_eq!(link(top), mount);
+        assert_eq!(link(below), format!("{mount}/sub"));
+        for fd in [top, below] {
+            assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+    // Unmounted, the descriptor stays open.
+    let fd = open(LINUX_AT_FDCWD, "/data/bound/sub");
+    remove_mount("/data/bound").unwrap();
+    assert_eq!(link(fd), "/data/tmp/sub");
+    assert_eq!(close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    remove_mount("/data/tmp").unwrap();
+}

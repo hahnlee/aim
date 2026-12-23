@@ -280,7 +280,7 @@ fn openat_owned(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
         ) {
             Ok(fd) => {
                 if flags & O_PATH != 0 {
-                    fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
+                    fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags, None)));
                 }
                 fd as i64
             }
@@ -617,7 +617,8 @@ pub(super) fn openat_host(
         }
     }
     if flags & O_PATH != 0 {
-        fdtab::insert(fd, Kind::Path(fdtab::PathDescription::new(flags)));
+        let description = fdtab::PathDescription::new(flags, vfs::mount_point(&r.guest));
+        fdtab::insert(fd, Kind::Path(description));
     } else {
         // SAFETY: this open owns the unpublished descriptor until adoption finishes.
         let source = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };

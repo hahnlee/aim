@@ -131,13 +131,17 @@ impl Drop for PathProof {
 
 pub struct PathDescription {
     pub flags: u64,
+    /// The mount point it was opened through, which names it (d_path); a
+    /// description another process sent does not say.
+    pub mount: Option<String>,
     pub reference: Option<aim_binder_host::path_file::PathReference>,
     proof: Mutex<Option<Arc<PathProof>>>,
 }
 impl PathDescription {
-    pub(super) fn new(flags: u64) -> Arc<Self> {
+    pub(super) fn new(flags: u64, mount: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             flags: flags & !super::fs::O_CLOEXEC,
+            mount,
             reference: None,
             proof: Mutex::new(None),
         })
@@ -200,11 +204,20 @@ impl PathDescription {
             fd,
             Kind::Path(Arc::new(Self {
                 flags: flags & !super::fs::O_CLOEXEC,
+                mount: None,
                 reference: Some(reference),
                 proof: Mutex::new(None),
             })),
         );
         Ok(fd)
+    }
+}
+
+/// The mount point an O_PATH descriptor was opened through.
+pub(crate) fn path_mount(fd: i32) -> Option<String> {
+    match get(fd) {
+        Some(Kind::Path(path)) => path.mount.clone(),
+        _ => None,
     }
 }
 

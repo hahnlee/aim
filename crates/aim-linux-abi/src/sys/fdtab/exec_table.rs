@@ -27,6 +27,9 @@ pub(crate) fn regular_exec_text() -> Result<String, crate::errno::Errno> {
             )),
             Kind::Path(description) => {
                 let mut bytes = description.flags.to_le_bytes().to_vec();
+                let mount = description.mount.as_deref().unwrap_or_default();
+                bytes.extend_from_slice(&(mount.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(mount.as_bytes());
                 if let Some(reference) = &description.reference {
                     bytes.extend_from_slice(&reference.encode());
                 }
@@ -131,8 +134,15 @@ pub(crate) fn restore_regular_exec(text: &str) -> Result<(), crate::errno::Errno
             {
                 return Err(crate::errno::EINVAL);
             }
-            let reference = (bytes.len() > 8)
-                .then(|| aim_binder_host::path_file::PathReference::decode(&bytes[8..]))
+            let (mount, reference) = bytes[8..]
+                .split_first_chunk()
+                .and_then(|(len, rest)| rest.split_at_checked(u32::from_le_bytes(*len) as usize))
+                .ok_or(crate::errno::EINVAL)?;
+            let mount = (!mount.is_empty())
+                .then(|| String::from_utf8(mount.to_vec()).map_err(|_| crate::errno::EINVAL))
+                .transpose()?;
+            let reference = (!reference.is_empty())
+                .then(|| aim_binder_host::path_file::PathReference::decode(reference))
                 .transpose()
                 .map_err(|error| {
                     crate::errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO))
@@ -147,6 +157,7 @@ pub(crate) fn restore_regular_exec(text: &str) -> Result<(), crate::errno::Errno
                 fd,
                 Kind::Path(Arc::new(PathDescription {
                     flags,
+                    mount,
                     reference,
                     proof: Mutex::new(None),
                 })),
