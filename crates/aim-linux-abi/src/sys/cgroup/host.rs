@@ -287,6 +287,7 @@ pub(super) fn update(
             }
         })
         .map(|(_, tid)| super::super::thread::owner(tid))
+        .filter(|pid| *pid != 0)
         .collect();
     let plans = affected
         .into_iter()

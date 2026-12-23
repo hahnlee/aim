@@ -751,10 +751,11 @@ fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                     },
                 )
             });
+            // A thread may have exited since the caller listed it: a move
+            // leaves it out (cgroup_migrate_add_task), as installing does.
             if !r.ok()
-                || policies.iter().any(|(tid, p)| {
-                    thread::owner(*tid) != unsafe { libc::getpid() }
-                        || ![0, 9, 17, 21, 25, 33].contains(&p.min)
+                || policies.iter().any(|(_, p)| {
+                    ![0, 9, 17, 21, 25, 33].contains(&p.min)
                         || ![9, 17, 21, 25, 33].contains(&p.max)
                         || ![9, 17, 33].contains(&p.fair_max)
                         || p.min > p.max
