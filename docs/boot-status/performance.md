@@ -897,6 +897,27 @@ The load was 12 owned CPU workers. The complete original-bionic NDK binary
 passes 59/59 tests, with no missing-input skips; no guest boot was run
 (2026-10-31).
 
+On the M6 (2026-12-24, fresh data, headless, boot completion in 1.8-2.0 s),
+guest processes spend 38-39 % of their CPU in the kernel over the first
+10-40 s after boot completion (about 17 of 44 s at 12 s). Kernel time by
+syscall over that boot, from a temporary per-syscall profile, which adds
+its own cost and counts exited processes (16.7 s in all):
+
+| Syscall | Calls | Kernel time | Per call |
+| --- | --- | --- | --- |
+| openat | 60,000 | 2.8 s | 47 µs; creating a file in `/data` 135 µs (1.7 s) |
+| write | 431,000 | 1.9 s | 4.4 µs |
+| ioctl (binder) | 423,000 | 1.7 s | 4.1 µs |
+| read | 846,000 | 1.4 s | 1.7 µs |
+| futex | 727,000 | 0.8 s | 1.2 µs |
+| fcntl | 127,000 | 0.7 s | 5.8 µs |
+
+No single owner is left. One uncontended thread creates and closes an
+empty file on APFS in 45 µs and records an attribute in about 15 µs more,
+and `setpriority` (7.5 µs, 0.5 s) is XNU's own scheduling calls. Under
+25 %, the aim of #446, would take 9 s of kernel time at the same 27 s of
+user time, about half of today's.
+
 On a settled boot of a reused data image, main (80965c99) against the
 fixes of #446, measured 7 minutes after `sys.boot_completed`, then over
 the next 60 s of idle:

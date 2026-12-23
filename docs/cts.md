@@ -74,6 +74,55 @@ To pin another module, list its entries with `tools/cts-module.py --list
 testcases/MODULE/`, add each with the sha256 of its inflated content to
 `upstream/cts-tradefed.lock`, and fetch.
 
+## Results (2026-12-24)
+
+The 23 host-side modules, each on a fresh data directory on the M6:
+
+| Module | Pass | Fail | Skipped |
+| --- | --- | --- | --- |
+| CtsApexTestCases | 2 | 0 | 0 |
+| CtsAppMetadataHostTestCases | 2 | 0 | 0 |
+| CtsAppSecurityHostTestCases | 162 | 1 | 32 |
+| CtsClassloaderSplitsHostTestCases | 9 | 0 | 0 |
+| CtsCompilationTestCases | 28 | 1 | 0 |
+| CtsDexMetadataHostTestCases | 10 | 0 | 0 |
+| CtsDomainVerificationHostTestCases | 3 | 0 | 0 |
+| CtsIncrementalInstallHostTestCases | 0 | 2 | 12 |
+| CtsInstallHostTestCases | 42 | 34 | 44 |
+| CtsInstalledLoadingProgressHostTests | 1 | 0 | 5 |
+| CtsInstantAppsHostTestCases | 59 | 1 | 0 |
+| CtsOverlayHostTestCases | 18 | 0 | 0 |
+| CtsPackageManagerHostTestCases | 132 | 0 | 2 |
+| CtsPackageManagerIncrementalStatsHostTestCases | 3 | 0 | 0 |
+| CtsPackageManagerMultiUserHostTestCases | 3 | 0 | 0 |
+| CtsPackageManagerParsingHostTestCases | 11 | 0 | 0 |
+| CtsPackageManagerPreferredActivityHostTestCases | 2 | 0 | 0 |
+| CtsPackageManagerStatsHostTestCases | 13 | 0 | 0 |
+| CtsPackageSettingHostTestCases | 2 | 0 | 0 |
+| CtsRollbackManagerHostTestCases | 3 | 6 | 5 |
+| CtsShortcutHostTestCases | 9 | 0 | 3 |
+| CtsStagedInstallHostTestCases | 38 | 35 | 12 |
+| CtsUsesLibraryHostTestCases | 3 | 0 | 0 |
+| Total | 555 | 80 | 115 |
+
+The failures:
+
+- 74 need APEX updates, which the pre-flattened image does not have
+  (#1159): in Install, StagedInstall and RollbackManager.
+- 2 need incremental-fs (#3476), which also skips most of the rest.
+- StagedInstall `testAppStagingDirCannotBeReadByNonPrivApps` needs enforced
+  SELinux (#1136).
+- AppSecurity `testAppFailAccessPrivateData_full` finds another app's data
+  directory (#1143).
+- Compilation `PreRebootDexoptTest` builds a chroot of bind mounts (#3473).
+- InstantApps `testRecordAudioPermission` records audio, and the Mac had no
+  input device.
+
+AppSecurity ran without `ListeningPortsTest` (7 tests): the first one cannot
+pull `/proc/net/tcp` (#1144), and Tradefed then ends the module.
+`aimctl` refuses a data directory whose socket path is too long, so give a
+run a short name.
+
 ## Input status (2026-10-08)
 
 All 386 host/harness pins and all 1,065 device-input pins are present and
