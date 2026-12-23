@@ -10,6 +10,13 @@
 use crate::errno::{self, EBADF, EINVAL};
 use std::os::fd::AsRawFd;
 
+mod hangups;
+mod pipes;
+
+use hangups::Hangups;
+use pipes::pipe_revents;
+pub(super) use pipes::{PipeEnd, pipe};
+
 const POLLIN: i16 = 0x1;
 const POLLPRI: i16 = 0x2;
 const POLLOUT: i16 = 0x4;
@@ -142,69 +149,6 @@ fn eventless(events: i16) -> bool {
     to_host(events) & !(POLLERR | POLLHUP | POLLNVAL) == 0
 }
 
-fn is_fifo(fd: i32) -> bool {
-    // SAFETY: fstat into a local struct.
-    unsafe {
-        let mut status: libc::stat = std::mem::zeroed();
-        libc::fstat(fd, &mut status) == 0 && status.st_mode & libc::S_IFMT == libc::S_IFIFO
-    }
-}
-
-/// The ends of a pipe or FIFO a descriptor holds, whose Darwin readiness
-/// differs from `pipe_poll`'s.
-#[derive(Clone, Copy)]
-pub(super) enum PipeEnd {
-    Read,
-    Write,
-    /// A FIFO open for both.
-    Both,
-}
-
-/// Which ends of a pipe or FIFO host `fd` holds, by its access mode.
-fn pipe_end(fd: i32) -> Option<PipeEnd> {
-    if !is_fifo(fd) {
-        return None;
-    }
-    // SAFETY: F_GETFL on a host descriptor.
-    match unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE {
-        libc::O_RDONLY => Some(PipeEnd::Read),
-        libc::O_WRONLY => Some(PipeEnd::Write),
-        _ => Some(PipeEnd::Both),
-    }
-}
-
-/// The pipe ends of an untyped guest fd on its host descriptor `host`: a
-/// typed one's host socket or kqueue (a pidfd's, which Darwin stats as a
-/// FIFO, included) is never a FIFO.
-pub(super) fn pipe(host: i32, kind: Option<&super::fdtab::Kind>) -> Option<PipeEnd> {
-    kind.is_none().then(|| pipe_end(host)).flatten()
-}
-
-/// The bytes queued in pipe read end `fd`.
-fn pipe_queued(fd: i32) -> i32 {
-    let mut queued = 0;
-    // SAFETY: FIONREAD into a local int.
-    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) };
-    queued
-}
-
-/// A hung-up pipe end's Darwin poll `revents` as `pipe_poll` reports
-/// them. A read end is readable only with data queued, where Darwin's is
-/// also once its writers are gone. A write end whose readers are gone,
-/// which Darwin reports as hung up and, when asked, readable, is POLLERR
-/// and writable alone. Linux keeps the buffer, so a full one is not
-/// writable; Darwin frees it with its last reader, and that reader's
-/// description, which may close in any process sharing it, exit and
-/// SIGKILL included, was the only record of the count: the write end's
-/// `st_size`, FIONREAD and EVFILT_WRITE data are all 0 afterwards (#2815).
-fn pipe_revents(end: PipeEnd, fd: i32, revents: i16) -> i16 {
-    match end {
-        PipeEnd::Read if pipe_queued(fd) == 0 => revents & !(POLLIN | POLLRDNORM),
-        PipeEnd::Write => POLLERR | libc::POLLOUT,
-        PipeEnd::Read | PipeEnd::Both => revents,
-    }
-}
-
 /// What the socket `pin` holds, on host `fd`, polls from state this layer
 /// keeps ([`super::net::kept`]).
 fn kept(pin: Option<&super::fdtab::Pinned>, fd: i32) -> Option<super::net::Kept> {
@@ -287,118 +231,6 @@ fn guest_revents(fd: i32, pin: Option<&super::fdtab::Pinned>, h: &libc::pollfd, 
         revents &= !POLLWRBAND;
     }
     revents | kept.as_ref().map_or(0, reported)
-}
-
-/// The sockets and pipes polled for no event, as EVFILT_READ knotes of a
-/// kqueue of the call, polled with the others: their low-water mark out of
-/// reach, they fire for the EOF and the pending error that `sock_poll` and
-/// `pipe_poll` report whatever was asked (filt_soread, filt_piperead, a
-/// write end's at its readers' close), and for a full socket buffer, which
-/// Darwin caps the mark at. They are edge-triggered, so that a firing that
-/// reports nothing (a full buffer, a half-close) is waited past, not
-/// spun on, while a later one (the reset that follows) still wakes.
-struct Hangups {
-    kq: std::os::fd::OwnedFd,
-    /// The poll set's entries watched, one knote for those of one socket.
-    entries: Vec<usize>,
-}
-
-impl Hangups {
-    /// Watch host socket or pipe `fd`, the poll set's `index`th entry.
-    fn watch(hangups: &mut Option<Self>, fd: i32, index: usize) -> Result<(), crate::errno::Errno> {
-        let this = match hangups {
-            Some(hangups) => hangups,
-            None => {
-                // SAFETY: a new kqueue, owned from here.
-                let kq = unsafe { libc::kqueue() };
-                if kq < 0 {
-                    return Err(errno::last());
-                }
-                use std::os::fd::FromRawFd;
-                // SAFETY: the kqueue just created.
-                hangups.insert(Self {
-                    kq: unsafe { std::os::fd::OwnedFd::from_raw_fd(kq) },
-                    entries: Vec::new(),
-                })
-            }
-        };
-        this.entries.push(index);
-        let change = libc::kevent {
-            ident: fd as usize,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT,
-            fflags: libc::NOTE_LOWAT,
-            data: isize::MAX,
-            udata: std::ptr::null_mut(),
-        };
-        // SAFETY: one change, its receipt into a local event.
-        let mut receipt: libc::kevent = unsafe { std::mem::zeroed() };
-        let n = unsafe {
-            libc::kevent(
-                this.kq.as_raw_fd(),
-                &change,
-                1,
-                &mut receipt,
-                1,
-                std::ptr::null(),
-            )
-        };
-        if n < 0 {
-            return Err(errno::last());
-        }
-        match receipt.data {
-            0 => Ok(()),
-            error => Err(errno::from_darwin(error as i32)),
-        }
-    }
-
-    /// Take the knotes fired since the last pass, adding HUP to the host
-    /// revents of each entry of a socket or pipe at EOF: what Darwin's poll
-    /// reports for it.
-    fn fired(&self, host: &mut [libc::pollfd]) -> Result<(), crate::errno::Errno> {
-        let zero = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        loop {
-            // SAFETY: an event array we own.
-            let mut events: [libc::kevent; 16] = unsafe { std::mem::zeroed() };
-            let n = unsafe {
-                libc::kevent(
-                    self.kq.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    events.as_mut_ptr(),
-                    events.len() as i32,
-                    &zero,
-                )
-            };
-            if n < 0 {
-                return Err(errno::last());
-            }
-            for event in &events[..n as usize] {
-                if event.flags & libc::EV_EOF == 0 {
-                    continue;
-                }
-                for &index in &self.entries {
-                    if host[index].fd as usize == event.ident {
-                        host[index].revents |= POLLHUP;
-                    }
-                }
-            }
-            if (n as usize) < events.len() {
-                return Ok(());
-            }
-        }
-    }
-
-    fn pollfd(&self) -> libc::pollfd {
-        libc::pollfd {
-            fd: self.kq.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }
-    }
 }
 
 /// An inotify's host revents as inotify_poll reads them: its kqueue is

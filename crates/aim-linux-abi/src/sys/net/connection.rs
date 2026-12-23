@@ -1,0 +1,682 @@
+//! Binding, connecting, accepting, names and shutdown.
+
+use super::address::{family_mismatch, linux_addr_of_host, put_addr, record_bound, target_of};
+use super::create::{new_host_socket, setup_unix};
+use super::send::{had_peer, purge, unix_peer};
+use super::*;
+
+pub fn bind(a: [u64; 6]) -> i64 {
+    let input = match SocketInput::capture(a[0] as i32) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    let fd = input.fd();
+    if let Err(e) = is_socket(fd) {
+        return e;
+    }
+    if let Some(s) = any_sock(&input)
+        && let Family::Inet(o) = &s.family
+        && s.ty != SockType::Raw
+    {
+        let length = a[2] as u32;
+        if length < if o.domain == 2 { 16 } else { 24 } || length > 128 {
+            return -(EINVAL as i64);
+        }
+        let address = user_try!(crate::sys::user_memory::read_exact(a[1], length as usize));
+        // Fork saves socket state under descriptor lifecycle admission. BPF
+        // can take that admission to open a program, so retain only a copy.
+        let groups = o.bpf_groups.lock().unwrap().clone();
+        if let Err(error) = crate::sys::bpf::socket_bind(
+            &groups,
+            o.domain,
+            o.protocol,
+            if s.ty == SockType::Stream { 1 } else { 2 },
+            &address,
+        ) {
+            return -(error as i64);
+        }
+    }
+    if let Some(s) = any_sock(&input) {
+        match &s.family {
+            Family::Netlink(n) => {
+                return match crate::sys::netlink::parse_sockaddr(a[1], a[2] as u32) {
+                    Ok((portid, groups)) => crate::sys::netlink::bind(n, portid, groups),
+                    Err(e) => e,
+                };
+            }
+            Family::Packet(p) => {
+                return match crate::sys::packet::parse_sockaddr(a[1], a[2] as u32) {
+                    Ok((proto, ifindex)) => crate::sys::packet::bind(p, proto, ifindex),
+                    Err(e) => e,
+                };
+            }
+            Family::Unix | Family::Inet(_) => {}
+        }
+    }
+    let (t, name) = match target_of(a[1], a[2] as u32, true) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if family_mismatch(fd, &name) {
+        return -EAFNOSUPPORT;
+    }
+    if matches!(t, Target::Unnamed) {
+        // Linux autobind: nothing to do for a Darwin AF_UNIX socket.
+        return 0;
+    }
+    if let Some(r) = bind_on_link(&input, &name) {
+        return r;
+    }
+    let bind_once = || {
+        with_target(&t, |sa, len| {
+            errno::check(unsafe { libc::bind(fd, sa, len) } as i64)
+        })
+    };
+    let mut r = bind_once();
+    if r == -98
+        && is_abstract(&name)
+        && let Target::UnixAt { dir, name } = &t
+    {
+        // A stale file of an abstract socket that was never unbound. A
+        // datagram probe tells without queueing a connection: a live stream
+        // socket answers EPROTOTYPE, a live datagram socket accepts, and a
+        // file with no socket refuses.
+        let probe = new_host_socket(libc::AF_UNIX, libc::SOCK_DGRAM).unwrap_or(-1);
+        let c = with_target(&t, |sa, len| {
+            errno::check(unsafe { libc::connect(probe, sa, len) } as i64)
+        });
+        // SAFETY: our probe socket.
+        unsafe { libc::close(probe) };
+        if c == -111 {
+            let _ = std::fs::remove_file(dir.join(std::ffi::OsStr::from_bytes(name)));
+            r = bind_once();
+        }
+    }
+    if r == 0
+        && let Err(error) = record_bound(&name)
+    {
+        return -(error as i64);
+    }
+    if r == 0
+        && let Some(s) = sock(&input)
+    {
+        *s.local.lock().unwrap() = Some(name);
+    }
+    r
+}
+
+pub fn connect(a: [u64; 6]) -> i64 {
+    let input = match SocketInput::capture(a[0] as i32) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    let fd = input.fd();
+    if let Err(e) = is_socket(fd) {
+        return e;
+    }
+    if let Some(s) = any_sock(&input) {
+        match &s.family {
+            Family::Netlink(n) => {
+                if a[1] != 0 && a[2] >= 2
+                    // SAFETY: the guest address contains at least its family.
+                    && user_read!(a[1], u16) == 0
+                {
+                    return crate::sys::netlink::connect(n, None);
+                }
+                return match crate::sys::netlink::parse_sockaddr(a[1], a[2] as u32) {
+                    Ok(dst) => crate::sys::netlink::connect(n, Some(dst)),
+                    Err(e) => e,
+                };
+            }
+            Family::Packet(_) => return -EOPNOTSUPP,
+            Family::Unix | Family::Inet(_) => {}
+        }
+    }
+    if a[1] != 0 && (2..=128).contains(&a[2]) {
+        // SAFETY: a sockaddr of the checked length, as target_of reads below.
+        let name = unsafe { std::slice::from_raw_parts(a[1] as *const u8, a[2] as usize) };
+        if name[..2] == [0, 0] {
+            if let Some(result) = connect_to_router(&input, name) {
+                return result;
+            }
+            // `unix_dgram_connect` of AF_UNSPEC disconnects; Darwin's
+            // connect does, then fails with EINVAL.
+            if let Some(s) = any_sock(&input).filter(|s| s.unix_datagram()) {
+                let unspec = libc::sockaddr {
+                    sa_len: 2,
+                    sa_family: libc::AF_UNSPEC as u8,
+                    sa_data: [0; 14],
+                };
+                let connected = had_peer(&s, fd);
+                // SAFETY: a sockaddr of ours, of its length.
+                unsafe { libc::connect(fd, &unspec, 2) };
+                s.peer_gone.store(false, Ordering::Relaxed);
+                *s.peer.lock().unwrap() = None;
+                if connected {
+                    purge(&input);
+                }
+                return 0;
+            }
+        }
+    }
+    let (mut t, name) = match target_of(a[1], a[2] as u32, false) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if family_mismatch(fd, &name) {
+        return -EAFNOSUPPORT;
+    }
+    if let Some(r) = connect_to_router(&input, &name) {
+        return r;
+    }
+    let unix_dgram = any_sock(&input).filter(|s| s.unix_datagram());
+    let old_peer = unix_dgram
+        .as_ref()
+        .map(|s| (had_peer(s, fd), unix_peer(fd)));
+    let zero_port = datagram_to_port_zero(fd, &mut t);
+    let mut r = with_target(&t, |sa, len| {
+        errno::check(unsafe { libc::connect(fd, sa, len) } as i64)
+    });
+    if let Some(s) = any_sock(&input)
+        && let Family::Inet(o) = &s.family
+        && matches!(s.ty, SockType::Stream)
+    {
+        r = reconnect(fd, o, r);
+        if r == 0 {
+            clamp_mss(fd, o);
+        }
+    }
+    // A new peer: the one that closed is forgotten, and what an AF_UNIX
+    // datagram socket queued from another one dropped
+    // (`unix_dgram_connect`).
+    if r == 0
+        && let Some(s) = any_sock(&input)
+    {
+        s.peer_gone.store(false, Ordering::Relaxed);
+        if let Some((true, old)) = old_peer
+            && (old == 0 || unix_peer(fd) != old)
+        {
+            purge(&input);
+        }
+    }
+    if r == -(libc::ENOENT as i64) && is_abstract(&name) {
+        // An abstract name nobody bound: refused, not missing.
+        r = -111;
+    }
+    if (r == 0 || r == -115)
+        && let Some(s) = sock(&input)
+    {
+        *s.peer.lock().unwrap() = Some(name);
+    }
+    if r == 0 {
+        match (any_sock(&input), zero_port) {
+            (Some(s), _) => {
+                if let Family::Inet(o) = &s.family {
+                    o.port_zero.store(zero_port, Ordering::Relaxed);
+                }
+            }
+            (None, _) => {}
+        }
+    }
+    r
+}
+
+/// `inet_stream_connect`'s answer to a stream connect whose Darwin result
+/// is `r`. Darwin answers a connect of a socket that is still connecting
+/// with EALREADY, and of one connected since with EISCONN. Linux reports
+/// the connection to the first connect after it (`SS_CONNECTING`): with 0
+/// once established, and a blocking socket waits for it. A blocking
+/// connect interrupted by a signal is such a repeat when it restarts, as
+/// is libcore's retry of it after EINTR.
+/// `tcp_connect_init`: the MSS the user set clamps the connection's.
+pub(super) fn clamp_mss(fd: i32, o: &InetOpts) {
+    let user = o.user_mss.load(Ordering::Relaxed) as i32;
+    if user != 0 && get_int(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG).is_some_and(|h| user < h) {
+        // SAFETY: an int option on the host socket; Darwin takes no less
+        // than its minmss less headers.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_MAXSEG,
+                (&user as *const i32).cast(),
+                4,
+            )
+        };
+    }
+}
+
+fn reconnect(fd: i32, o: &InetOpts, r: i64) -> i64 {
+    const EINTR: i64 = errno::EINTR as i64;
+    const EINPROGRESS: i64 = errno::from_darwin(libc::EINPROGRESS) as i64;
+    const EALREADY: i64 = errno::from_darwin(libc::EALREADY) as i64;
+    const EISCONN: i64 = errno::from_darwin(libc::EISCONN) as i64;
+    let connecting = o.connecting.load(Ordering::Relaxed);
+    let r = match -r {
+        EALREADY if connecting && !nonblocking(fd) => connected(fd),
+        EISCONN if connecting => 0,
+        _ => r,
+    };
+    o.connecting.store(
+        matches!(-r, EINTR | EINPROGRESS | EALREADY),
+        Ordering::Relaxed,
+    );
+    r
+}
+
+/// Whether the host descriptor is in non-blocking mode.
+pub(super) fn nonblocking(fd: i32) -> bool {
+    // SAFETY: F_GETFL on a descriptor the caller holds.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags & libc::O_NONBLOCK != 0
+}
+
+/// `inet_wait_for_connect` on a blocking socket, then the connection's
+/// result (SO_ERROR); EINTR when a signal interrupts the wait, as the
+/// connect is then restarted or retried.
+pub(super) fn connected(fd: i32) -> i64 {
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one pollfd on the stack, for a descriptor the caller holds.
+    if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+        return -(errno::last() as i64);
+    }
+    let mut e: libc::c_int = 0;
+    let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: an int and its length on the stack.
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut e as *mut libc::c_int).cast(),
+            &mut l,
+        )
+    };
+    if r < 0 {
+        -(errno::last() as i64)
+    } else if e != 0 {
+        -(errno::from_darwin(e) as i64)
+    } else {
+        0
+    }
+}
+
+/// A datagram socket bound to a device other than the loopback that
+/// connects to the DHCP server port (DhcpClient, once bound to its lease)
+/// is connected to `eth0`'s virtual router, where its datagrams go
+/// (`dhcp_to_router`), not to the Mac's network. The host socket stays
+/// unconnected: the Mac's own DHCP client holds that address pair, so a
+/// host connect fails with EADDRINUSE. None: an ordinary connect.
+fn connect_to_router(input: &SocketInput, name: &[u8]) -> Option<i64> {
+    let fd = input.fd();
+    let s = any_sock(&input)?;
+    let Family::Inet(o) = &s.family else {
+        return None;
+    };
+    if o.link_udp.load(Ordering::Relaxed)
+        && name.len() >= 2
+        && u16::from_le_bytes([name[0], name[1]]) == 0
+    {
+        if let Err(error) = link_udp::update(fd, Some(None), None) {
+            return Some(-(error as i64));
+        }
+        o.router.store(false, Ordering::Relaxed);
+        *s.peer.lock().unwrap() = None;
+        return Some(0);
+    }
+    let server = name.len() >= 8
+        && u16::from_le_bytes([name[0], name[1]]) == L_AF_INET
+        && u16::from_be_bytes([name[2], name[3]]) == crate::sys::dhcp::SERVER_PORT;
+    let routed = server && on_link(fd, o);
+    if !routed {
+        o.router.store(false, Ordering::Relaxed);
+        return None;
+    }
+    if o.link_udp.load(Ordering::Relaxed) {
+        let addr = name[4..8].try_into().unwrap();
+        let port = u16::from_be_bytes([name[2], name[3]]);
+        if let Err(error) = link_udp::update(fd, Some(Some((addr, port))), None) {
+            return Some(-(error as i64));
+        }
+    }
+    o.router.store(true, Ordering::Relaxed);
+    *s.peer.lock().unwrap() = Some(name.to_vec());
+    Some(0)
+}
+
+/// A datagram socket bound to a device other than the loopback that binds
+/// the DHCP client port (DhcpClient) is bound on the device's virtual link
+/// only, as the local name it reports: its DHCP messages go to the virtual
+/// router (`dhcp_to_router`), which answers both UDP and packet sockets, and
+/// nothing from the Mac's network reaches it. A host bind would take the
+/// Mac's UDP port 68 from the Mac and from other guests. None: an ordinary
+/// bind.
+fn bind_on_link(input: &SocketInput, name: &[u8]) -> Option<i64> {
+    let fd = input.fd();
+    let s = any_sock(&input)?;
+    let Family::Inet(o) = &s.family else {
+        return None;
+    };
+    let client = name.len() >= 8
+        && u16::from_le_bytes([name[0], name[1]]) == L_AF_INET
+        && u16::from_be_bytes([name[2], name[3]]) == crate::sys::dhcp::CLIENT_PORT;
+    if !client || !on_link(fd, o) {
+        return None;
+    }
+    let mut local = s.local.lock().unwrap();
+    if local.is_some() || host_inet_name(fd, false).is_some_and(|(port, _)| port != 0) {
+        return Some(-(EINVAL as i64));
+    }
+    let addr: [u8; 4] = name[4..8].try_into().unwrap();
+    if addr != [0; 4]
+        && !crate::sys::netif::links().iter().any(|l| {
+            l.addrs
+                .iter()
+                .any(|a| a.ip == std::net::IpAddr::V4(addr.into()))
+        })
+    {
+        return Some(-99); // EADDRNOTAVAIL: inet_addr_type_table must be RTN_LOCAL.
+    }
+    if let Err(error) = link_udp::bind(fd, addr, o.reuseport.load(Ordering::Relaxed)) {
+        return Some(-(error as i64));
+    }
+    o.link_udp.store(true, Ordering::Relaxed);
+    *local = Some(name[..name.len().min(16)].to_vec());
+    Some(0)
+}
+
+/// Whether `fd` is a datagram socket bound to a device other than the
+/// loopback, whose DHCP messages go to the virtual router.
+pub(super) fn on_link(fd: i32, o: &InetOpts) -> bool {
+    let device = o.device.lock().unwrap().clone();
+    !device.is_empty()
+        && !o.icmp4.load(Ordering::Relaxed)
+        && get_int(fd, libc::SOL_SOCKET, libc::SO_TYPE) == Some(libc::SOCK_DGRAM)
+        && crate::sys::netif::by_name(&device).is_some_and(|l| !l.loopback())
+}
+
+/// The discard port, which stands in for port 0 on the host.
+const DISCARD: u16 = 9;
+
+/// Linux connects a datagram socket to port 0 (bionic's and
+/// DnsResolver's "have IPv4/IPv6" probes do, then read the source address
+/// the route chose); Darwin refuses it. The host socket is connected to
+/// the discard port instead, and getpeername reports port 0. Returns
+/// whether `t` was changed.
+fn datagram_to_port_zero(fd: i32, t: &mut Target) -> bool {
+    let Target::Host(sa) = t else {
+        return false;
+    };
+    let inet = sa[1] as i32 == libc::AF_INET || sa[1] as i32 == libc::AF_INET6;
+    if !inet
+        || sa[2..4] != [0, 0]
+        || get_int(fd, libc::SOL_SOCKET, libc::SO_TYPE) != Some(libc::SOCK_DGRAM)
+    {
+        return false;
+    }
+    sa[2..4].copy_from_slice(&DISCARD.to_be_bytes());
+    true
+}
+
+pub fn listen(a: [u64; 6]) -> i64 {
+    let input = match SocketInput::capture(a[0] as i32) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    // SAFETY: plain listen.
+    let result = errno::check(unsafe { libc::listen(input.fd(), a[1] as i32) } as i64);
+    if result == 0 {
+        if let Some(s) = any_sock(&input) {
+            s.listening.store(true, Ordering::Relaxed);
+        }
+    }
+    result
+}
+
+pub fn accept4(a: [u64; 6]) -> i64 {
+    let input = match SocketInput::capture(a[0] as i32) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    let (fd, addr, addrlen, flags) = (input.fd(), a[1], a[2], a[3]);
+    if flags & !(L_SOCK_NONBLOCK | L_SOCK_CLOEXEC) != 0 {
+        return -(EINVAL as i64);
+    }
+    if let Err(error) = fdtab::check_capacity() {
+        return -(error as i64);
+    }
+    let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+    let mut input = input;
+    let nfd = loop {
+        let peer = crate::sys::thread::current().filter(|_| crate::sys::fork::native::enabled());
+        if let Some(th) = peer {
+            th.fork_wait.start_poll();
+        }
+        // SAFETY: accept into local storage.
+        let nfd = unsafe {
+            libc::accept(
+                fd,
+                (&mut sa as *mut libc::sockaddr_storage).cast(),
+                &mut len,
+            )
+        };
+        let err = errno::last();
+        if let Some(th) = peer
+            && th.fork_wait.end_poll()
+        {
+            if nfd < 0 && err == errno::EINTR {
+                input = th.fork_wait.hold_resources(th, input);
+                if !crate::sys::signal::interrupted(th) {
+                    len = std::mem::size_of_val(&sa) as u32;
+                    continue;
+                }
+            } else {
+                // A new socket must be published before a child can inherit it.
+                th.fork_wait.cancel_poll();
+            }
+        }
+        if nfd < 0 {
+            return -(err as i64);
+        }
+        break nfd;
+    };
+    // Darwin accepted sockets inherit O_NONBLOCK; Linux's do not.
+    // SAFETY: plain fcntl on the new fd.
+    unsafe {
+        let fl = libc::fcntl(nfd, libc::F_GETFL);
+        libc::fcntl(nfd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
+    }
+    fdtab::set_flags(
+        nfd,
+        flags & L_SOCK_NONBLOCK != 0,
+        flags & L_SOCK_CLOEXEC != 0,
+    );
+    set_int(nfd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1);
+    let peer = linux_addr_of_host(&sa, len);
+    if let Some(l) = sock(&input) {
+        setup_unix(nfd, l.ty);
+        let s = Sock::new(nfd, l.ty);
+        *s.local.lock().unwrap() = l.local.lock().unwrap().clone();
+        s.passcred
+            .store(l.passcred.load(Ordering::Relaxed), Ordering::Relaxed);
+        fdtab::insert(nfd, Kind::Sock(s));
+    }
+    if sa.ss_family as i32 == libc::AF_INET || sa.ss_family as i32 == libc::AF_INET6 {
+        let owner = match proc_table::created(nfd) {
+            Ok(owner) => owner,
+            Err(error) => {
+                fdtab::on_close(nfd);
+                unsafe {
+                    libc::close(nfd);
+                }
+                return -(error as i64);
+            }
+        };
+        let options = InetOpts {
+            domain: if sa.ss_family as i32 == libc::AF_INET {
+                2
+            } else {
+                10
+            },
+            protocol: 6,
+            ..InetOpts::default()
+        };
+        if let Some(listener) = any_sock(&input)
+            && let Family::Inet(original) = &listener.family
+        {
+            *options.bpf_groups.lock().unwrap() = original.bpf_groups.lock().unwrap().clone();
+        }
+        let socket = Sock::of(SockType::Stream, Family::Inet(options));
+        *socket.inet_owner.lock().unwrap() = Some(owner);
+        fdtab::insert(nfd, Kind::Sock(socket));
+    }
+    if let Err(error) = socket_inode::allocated(nfd) {
+        fdtab::on_close(nfd);
+        unsafe {
+            libc::close(nfd);
+        }
+        return -(error as i64);
+    }
+    if addr != 0
+        && let Some(p) = peer
+    {
+        if let Err(error) = put_addr(&p, addr, addrlen) {
+            fdtab::on_close(nfd);
+            unsafe {
+                libc::close(nfd);
+            }
+            return -(error as i64);
+        }
+    }
+    crate::sys::shared_files::opened(nfd as i64)
+}
+
+fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
+    let fd = input.fd();
+    if let Some(s) = any_sock(&input) {
+        let name = match &s.family {
+            Family::Netlink(n) if peer => match crate::sys::netlink::peer_name(n) {
+                Ok(name) => Some(name),
+                Err(e) => return -(e as i64),
+            },
+            Family::Netlink(n) => Some(n.local_name()),
+            Family::Packet(_) if peer => return -107, // ENOTCONN
+            Family::Packet(p) => Some(p.local_name()),
+            Family::Inet(o) if peer && o.router.load(Ordering::Relaxed) => {
+                s.peer.lock().unwrap().clone()
+            }
+            // Bound on a virtual link (`bind_on_link`).
+            Family::Inet(_) if !peer && s.local.lock().unwrap().is_some() => {
+                s.local.lock().unwrap().clone()
+            }
+            Family::Inet(o) if peer && o.port_zero.load(Ordering::Relaxed) => {
+                let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+                // SAFETY: getpeername into local storage.
+                let r = unsafe {
+                    libc::getpeername(
+                        fd,
+                        (&mut sa as *mut libc::sockaddr_storage).cast(),
+                        &mut len,
+                    )
+                };
+                if r < 0 {
+                    return -(errno::last() as i64);
+                }
+                linux_addr_of_host(&sa, len).map(|mut a| {
+                    a[2..4].fill(0);
+                    a
+                })
+            }
+            Family::Unix | Family::Inet(_) => None,
+        };
+        if let Some(n) = name {
+            user_try!(put_addr(&n, out, outlen));
+            return 0;
+        }
+    }
+    if let Some(s) = sock(&input) {
+        let known = if peer { &s.peer } else { &s.local };
+        if let Some(n) = known.lock().unwrap().clone() {
+            // A peer name is only valid while connected.
+            if !peer || get_int(fd, 0, libc::LOCAL_PEERPID).is_some() {
+                user_try!(put_addr(&n, out, outlen));
+                return 0;
+            }
+        }
+    }
+    let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+    let p = (&mut sa as *mut libc::sockaddr_storage).cast();
+    // SAFETY: into local storage.
+    let r = unsafe {
+        if peer {
+            libc::getpeername(fd, p, &mut len)
+        } else {
+            libc::getsockname(fd, p, &mut len)
+        }
+    };
+    if r < 0 {
+        return -(errno::last() as i64);
+    }
+    match linux_addr_of_host(&sa, len) {
+        Some(a) => {
+            user_try!(put_addr(&a, out, outlen));
+            0
+        }
+        None => -(EOPNOTSUPP),
+    }
+}
+
+pub fn getsockname(a: [u64; 6]) -> i64 {
+    let input = match SocketInput::capture(a[0] as i32) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    name_of(&input, false, a[1], a[2])
+}
+
+pub fn getpeername(a: [u64; 6]) -> i64 {
+    let input = match SocketInput::capture(a[0] as i32) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    name_of(&input, true, a[1], a[2])
+}
+
+pub fn shutdown(a: [u64; 6]) -> i64 {
+    let input = match SocketInput::capture(a[0] as i32) {
+        Ok(input) => input,
+        Err(error) => return error,
+    };
+    if a[1] > 2 {
+        return -(EINVAL as i64);
+    }
+    // SAFETY: SHUT_RD/WR/RDWR agree.
+    let r = errno::check(unsafe { libc::shutdown(input.fd(), a[1] as i32) } as i64);
+    // Darwin's fails with ENOTCONN where Linux records the shutdown and
+    // wakes the waiters: `unix_shutdown` in any state, and succeeds;
+    // `inet_shutdown` of a `TCP_CLOSE` socket, an unconnected TCP or
+    // datagram one, and fails.
+    if r == -107
+        && let Some(s) = any_sock(&input)
+        && let unix = matches!(s.family, Family::Unix)
+        && (unix || s.datagram() || unconnected(&s, input.fd()).is_some())
+    {
+        let how = a[1] as u32 + 1;
+        let _ = s
+            .shutdown
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+                Some((word | how).wrapping_add(4))
+            });
+        if unix {
+            return 0;
+        }
+    }
+    r
+}

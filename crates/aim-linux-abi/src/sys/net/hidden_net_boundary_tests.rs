@@ -1,3 +1,4 @@
+use super::control::control_to_host;
 use super::*;
 #[test]
 fn hidden_proof_descriptors_cannot_be_used_or_sent_as_guest_sockets() {

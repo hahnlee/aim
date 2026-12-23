@@ -1,6 +1,9 @@
 //! LTP-style descriptor-flag checks against epoll_create1(2), fcntl(2)
 //! and each creator's CLOEXEC contract. No guest image is required.
 use super::*;
+use crate::sys::fs::descriptor::F_GETFD;
+use crate::sys::fs::descriptor::{F_DUPFD, F_DUPFD_CLOEXEC};
+use crate::sys::fs::open::O_CREAT;
 use crate::sys::{epoll, event, inotify, net};
 
 fn get(fd: u64) -> i64 {

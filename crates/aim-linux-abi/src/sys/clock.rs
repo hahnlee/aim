@@ -20,7 +20,7 @@
 //! Timers and sleeps keep their deadlines on their own clock
 //! ([`Deadline`]).
 
-use aim_hostcall::clock::{boottime_ns, monotonic_ns, ticks_to_ns};
+use aim_hostcall::clock::{boottime_ns, monotonic_ns};
 
 use super::park::write_timespec;
 use crate::errno::{EINVAL, EPERM};

@@ -99,6 +99,10 @@ fn a_raw_socket_read_returns_its_pending_error_first() {
     assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
 }
 
+use super::address::parse_header;
+use super::create::Cred;
+use super::options::{IPPROTO_IP, L_IP_MULTICAST_ALL, L_TCP_USER_TIMEOUT, TCP_RXT_CONNDROPTIME};
+use super::query_options::RCV_SHUTDOWN;
 use super::*;
 
 #[test]
@@ -238,12 +242,12 @@ fn partial_frame_advances_across_empty_vectors_without_moving_the_tail() {
         iov_len,
     });
     let tail = vectors.as_ptr().wrapping_add(2);
-    let rest = super::advance(&mut vectors, 6);
+    let rest = super::send::advance(&mut vectors, 6);
     assert_eq!(rest.as_ptr(), tail);
     assert_eq!(rest[0].iov_base, base.wrapping_add(6).cast());
     assert_eq!(rest[0].iov_len, 3);
-    let rest = super::advance(rest, 3);
+    let rest = super::send::advance(rest, 3);
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].iov_base, base.wrapping_add(9).cast());
-    assert!(super::advance(rest, 3).is_empty());
+    assert!(super::send::advance(rest, 3).is_empty());
 }

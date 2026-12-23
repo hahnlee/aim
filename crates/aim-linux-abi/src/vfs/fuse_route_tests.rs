@@ -1,3 +1,7 @@
+use super::fuse_mounts::{PRIVATE_MOUNTS, PROPAGATION_RULES, fuse_table_lines};
+use super::mount_changes::install_mount;
+use super::namespace::{NAMESPACE_VIEW, NamespaceView, refresh_namespace};
+use super::setup::parse_map;
 use super::*;
 fn mount_test_syscall(number: u64, args: [u64; 6]) -> i64 {
     let mut context: crate::context::GuestContext = unsafe { std::mem::zeroed() };

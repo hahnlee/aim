@@ -1,8 +1,5 @@
 //! One kqueue worker forwards actual opaque-pipe EOF into the owner port set.
-use crate::{
-    posix_control::{SendRight, task},
-    private_fd::PrivateFd,
-};
+use crate::{posix_control::SendRight, private_fd::PrivateFd};
 use std::{
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},

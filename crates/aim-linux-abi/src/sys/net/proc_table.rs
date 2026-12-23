@@ -1,5 +1,7 @@
 //! Namespace socket tables (#1144). Linux proc_net_tcp and udp_seq_show;
 //! Darwin socket_fdinfo is read only for registered guest socket owners.
+#[cfg(test)]
+use super::options::L_SO_KEEPALIVE;
 use super::*;
 use crate::errno::{EIO, ESRCH, Errno};
 use std::collections::BTreeMap;

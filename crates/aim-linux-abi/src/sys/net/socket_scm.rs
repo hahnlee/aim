@@ -1,5 +1,7 @@
 //! Socket allocation receipts travel in one regular kernel lease descriptor.
 //! Synchronous retirement releases backing after the last actual lease (#1191).
+#[cfg(test)]
+use super::message::LinuxMsghdr;
 use super::{
     super::{binder, fdtab},
     socket_inode,
