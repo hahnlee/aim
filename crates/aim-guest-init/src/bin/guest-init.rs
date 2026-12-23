@@ -2,7 +2,7 @@
 //! [--only svc1,svc2] [--exclude svc1,svc2] [--runtime DIR] [--linux-run PATH]
 //! [--gpu DIR | --gpu-daemon DIR] [--vulkan DIR] [--display SOCKET] [--trace]
 //! [--binder-trace FILE [--binder-capture DESCRIPTOR#CODE,...]]
-//! [--binder-shadow SERVICES --binder-shadow-log FILE] [--timeout SECS] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]
+//! [--binder-shadow SERVICES --binder-shadow-log FILE] [--timeout SECS] [--locale TAG] [--androidboot KEY=VALUE]... [--quiet] [--userdata DIR] [--package-constructor-capture DIR]
 //! [--image-logd PATH] [--android-logd | --private-logd PATH]`
 //!
 //! Development entry point for aimd's init role. With `--run`, the data
@@ -159,6 +159,12 @@ fn main() {
                     value().parse().unwrap_or_else(|_| usage()),
                 ))
             }
+            "--locale" => {
+                if let Err(error) = aim_services::locale::select(&value()) {
+                    eprintln!("guest-init: --locale {error}");
+                    std::process::exit(2);
+                }
+            }
             "--androidboot" => {
                 let entry = value();
                 let (k, v) = entry.split_once('=').unwrap_or_else(|| usage());
@@ -244,8 +250,9 @@ fn main() {
                 Err(error) => format!("  ERROR: {error}"),
             };
             println!(
-                "{:8.3} [{}] {}:{} {}{}",
+                "{:8.3}-{:.3} [{}] {}:{} {}{}",
                 command.at.as_secs_f64(),
+                command.end.as_secs_f64(),
                 executed.action,
                 executed.file,
                 executed.line,

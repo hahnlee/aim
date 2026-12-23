@@ -1262,6 +1262,9 @@ mod native_library_tests {
     }
     #[test]
     fn live_install_prepares_selected_abi_and_extract_or_direct_libraries() {
+        let Some(image) = aim_paths::input(aim_paths::derived_image(), "derived-image") else {
+            return;
+        };
         struct Data(PathBuf);
         impl Drop for Data {
             fn drop(&mut self) {
@@ -1283,7 +1286,7 @@ mod native_library_tests {
             files: Box::new(move |path| {
                 (path == "/data/app/fixture/base.apk").then(|| files.clone())
             }),
-            platform: Platform::load(&aim_paths::derived_image(), Default::default()).unwrap(),
+            platform: Platform::load(&image, Default::default()).unwrap(),
         };
         let policy = scan::AbiPolicy {
             all: vec!["arm64-v8a".into()],

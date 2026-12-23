@@ -10,6 +10,13 @@ description = "vold (IVold) for a host directory /data: user storage and the emu
 [package.metadata.daemon]
 program = "vold"
 
+# The program is for the guest alone; `cargo aim test` runs the library's
+# tests on the host.
+[[bin]]
+name = "vold"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 aim-framework-aidl = { path = "../aidl/aim-framework-aidl" }

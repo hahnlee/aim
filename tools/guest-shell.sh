@@ -5,7 +5,8 @@
 # binder and its pid namespace, as root. `aimctl shell` does the same for
 # an aimctl guest.
 #
-# Usage: tools/guest-shell.sh [--linux-run PATH] [--image ROOT] [--cts-owner PATH] DATA [COMMAND]
+# Usage: tools/guest-shell.sh [--linux-run PATH] [--image ROOT] [--cts-owner PATH] [--runtime DIR] DATA [COMMAND]
+#   --runtime DIR  its guest-init's --runtime; default: DATA.run
 #   DATA     the boot's data directory (guest-init's --data)
 #   COMMAND  run by `sh -c`; default: an interactive shell
 set -euo pipefail
@@ -14,6 +15,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 linux_run=
 image=
 cts_owner=
+runtime=
 while [[ "${1:-}" == --* ]]; do
   [[ $# -ge 2 && -n "$2" ]] || { echo "$1 requires a value" >&2; exit 2; }
   case "$1" in
@@ -21,6 +23,7 @@ while [[ "${1:-}" == --* ]]; do
     --linux-run) linux_run="$2" ;;
     --image) image="$2" ;;
     --cts-owner) cts_owner="$2" ;;
+    --runtime) runtime="$2" ;;
     *) echo "unknown guest-shell option: $1" >&2; exit 2 ;;
   esac
   shift 2
@@ -31,10 +34,10 @@ cts_owner="${cts_owner:-$root/target/release/aim-cts-owner}"
 [[ -x "$linux_run" && -x "$cts_owner" && -d "$image" ]] || {
   echo 'guest-shell requires executable runtime/identity owner and selected image' >&2; exit 2;
 }
-[[ $# -ge 1 ]] || { sed -n '8,10p' "$0" >&2; exit 2; }
+[[ $# -ge 1 ]] || { sed -n '8,11p' "$0" >&2; exit 2; }
 data="$1"
 shift
-runtime="$data.run"
+runtime="${runtime:-$data.run}"
 # The DATA controller may also hold data.lock. Select the registered init,
 # authenticated by its exact kernel birth and actual init identity record.
 [[ -f "$runtime/path-map" ]] || { echo "$data: no runtime path map" >&2; exit 1; }

@@ -648,6 +648,7 @@ fn one_run(
     stop::running(stop::Running {
         display: Some(display.id()),
         init: Some(init.id()),
+        data: Some(data.clone()),
         ..Default::default()
     });
     let mut session = Session { display, init };
@@ -660,10 +661,11 @@ fn one_run(
     let capture = dir.join("capture.bmp");
     let result = measure(&guest, &mut session, &capture, fixtures, epoch0, t0, run);
     drop(session);
+    let detached = aim_storage::data::detach_existing(&data);
     if !keep {
         let _ = aim_storage::data::remove(&data);
     }
-    result
+    result.and(detached)
 }
 
 fn measure(
@@ -909,7 +911,7 @@ mod guest_command_tests {
         stop::stop(stop::Running {
             display: Some(display.id()),
             init: Some(init.id()),
-            apps: None,
+            ..Default::default()
         });
         assert!(marker.exists(), "guest-init got no SIGTERM");
         for pid in [init.id(), display.id()] {

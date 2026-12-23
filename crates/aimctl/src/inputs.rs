@@ -11,6 +11,7 @@ pub struct Selection {
     pub binder_trace: Option<PathBuf>,
     pub private_logd: Option<bool>,
     pub adb_port: Option<u16>,
+    pub locale: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +22,7 @@ pub struct Inputs {
     pub binder_trace: Option<PathBuf>,
     pub private_logd: Option<bool>,
     pub adb_port: Option<u16>,
+    pub locale: Option<String>,
 }
 
 impl Default for Inputs {
@@ -32,6 +34,7 @@ impl Default for Inputs {
             binder_trace: None,
             private_logd: None,
             adb_port: None,
+            locale: None,
         }
     }
 }
@@ -100,6 +103,7 @@ impl Selection {
                 .transpose()?,
             private_logd: self.private_logd,
             adb_port: self.adb_port,
+            locale: self.locale,
         })
     }
 }
@@ -123,6 +127,9 @@ impl Inputs {
         }
         if let Some(port) = self.adb_port {
             args.extend(["--adb-port".into(), port.to_string().into()]);
+        }
+        if let Some(locale) = &self.locale {
+            args.extend(["--locale".into(), locale.into()]);
         }
         if let Some(native) = self.private_logd {
             args.push(
@@ -156,6 +163,9 @@ impl Inputs {
         }
         if let Some(port) = self.adb_port {
             text.push_str(&format!("adb_port={port}\n"));
+        }
+        if let Some(locale) = &self.locale {
+            text.push_str(&format!("locale={locale}\n"));
         }
         if let Some(native) = self.private_logd {
             text.push_str(if native {
@@ -227,6 +237,7 @@ impl Inputs {
             },
             private_logd,
             adb_port,
+            locale: field("locale=").map(String::from),
         })
     }
 }
@@ -285,6 +296,7 @@ mod tests {
             binder_trace: Some("/trace with space\noutput.tsv".into()),
             private_logd: Some(true),
             adb_port: Some(5637),
+            locale: Some("en-US".into()),
         };
         assert_eq!(Inputs::parse(&selected.to_text()).unwrap(), selected);
         assert_eq!(Inputs::parse("pid=1\n").unwrap(), Inputs::default());

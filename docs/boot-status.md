@@ -353,14 +353,13 @@ Settings resumed and rendered in both fullscreen and freeform. The
 
 Settings, Clock, Contacts, Files and Calendar rendered in earlier checks.
 [Dialer](https://github.com/hahnlee/aim/issues/1919) still crashed.
-Known intermittent failures include a [GMS crash](https://github.com/hahnlee/aim/issues/3258),
-[aconfigd socket failures](https://github.com/hahnlee/aim/issues/3281)
+Known intermittent failures include a [GMS crash](https://github.com/hahnlee/aim/issues/3258)
 and ActivityManager dropping the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 
 Full boots use native [aim-logd](boot-status/logging.md#native-logging).
 Use `aimctl start --android-logd` for Android logd.
 [Log drops](https://github.com/hahnlee/aim/issues/3108) and
-[launch variation](https://github.com/hahnlee/aim/issues/3109) affect measurements.
+[launch variation](https://github.com/hahnlee/aim/issues/415) affect measurements.
 
 Eligible headless and [GPU daemon](../tools/gpu-study/README.md) clients
 use [native fork](fork.md#android-zygote-study). The child inherits signal

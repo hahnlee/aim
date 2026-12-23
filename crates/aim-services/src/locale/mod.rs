@@ -8,15 +8,36 @@
 
 mod mac;
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 
 use aim_binder_host::local::{LocalProcess, Strong};
 use aim_binder_host::parcel::Parcel;
 use aim_service_aidl::dev_aim_server_ibridge as ib;
 
-pub use mac::preferred_locales;
-
 use crate::system::System;
+
+/// The languages a run chose instead of the Mac's ([`select`]).
+static SELECTED: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Gives the guest `tag` as its one language in place of the Mac's list,
+/// for the life of the process (`guest-init --locale`, test runs).
+pub fn select(tag: &str) -> Result<(), String> {
+    if android_locale(tag, None).as_deref() != Some(tag) {
+        return Err(format!("{tag}: not a language tag such as en-US"));
+    }
+    SELECTED
+        .set(vec![tag.to_string()])
+        .map_err(|_| "the language is already selected".into())
+}
+
+/// The device's locale list: the selected language, or the Mac's
+/// preferred languages.
+pub fn preferred_locales() -> Vec<String> {
+    SELECTED
+        .get()
+        .cloned()
+        .unwrap_or_else(mac::preferred_locales)
+}
 
 enum Event {
     /// system_server attached its bridge.
@@ -83,7 +104,7 @@ fn apply(bridge: &Strong, tags: &str) -> bool {
     let reply = bridge.transact(ib::UPDATE_LOCALES, &data, false);
     match reply.map(|r| ib::read_update_locales_reply(&mut r.reader())) {
         Ok(Ok(Ok(()))) => {
-            eprintln!("locale: the Mac's languages {tags}");
+            eprintln!("locale: languages {tags}");
             true
         }
         Ok(Ok(Err(e))) => {
@@ -186,6 +207,17 @@ mod tests {
 
     fn strings(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Process-wide, so the one test that selects.
+    #[test]
+    fn a_selected_language_replaces_the_macs() {
+        for bad in ["", "English", "en_US", "en-us", "en-US,ko-KR"] {
+            assert!(select(bad).is_err(), "{bad}");
+        }
+        select("fr-CA").unwrap();
+        assert_eq!(preferred_locales(), ["fr-CA"]);
+        assert!(select("en-US").is_err());
     }
 
     #[test]

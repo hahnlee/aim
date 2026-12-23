@@ -181,6 +181,7 @@ mod tests {
             binder_trace: None,
             private_logd: None,
             adb_port: None,
+            locale: None,
         };
         let original = State {
             pid: 1,

@@ -40,10 +40,16 @@ jars require JDK 21, supplied by Android Studio's JBR or Homebrew
 cargo aim build
 cargo aim boot --data DATA -- --androidboot aim.adb.port=5611
 # With the resident controller:
-aimctl --data DATA start --adb-port 5611
+aimctl --data DATA start --adb-port 5611 --locale en-US
 # once sys.boot_completed is 1:
 tools/cts-tradefed.sh DATA 5611 -m CtsPackageSettingHostTestCases
 ```
+
+CTS UI tests find text in English. `--locale en-US` (`aimctl start` and
+`run`, `guest-init`) gives the guest that language instead of the Mac's
+([mac-settings.md](mac-settings.md), "The language list"). A guest whose
+guest-init was given `--runtime DIR` needs the same `--runtime DIR` before
+`DATA` here, in `tools/guest-shell.sh` and in `tools/cts-pm.py run`.
 
 `tools/cts-tradefed.sh DATA PORT [option]...` starts an adb server of its
 own on PORT + 1 (never the Mac's default one), authorizes the Mac's key,

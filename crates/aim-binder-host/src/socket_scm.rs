@@ -180,6 +180,36 @@ impl Endpoint {
         })
     }
 }
+/// The endpoint directory's name: this, the owner's host pid and a nonce.
+const DIRECTORY: &str = "aim-scm-";
+
+/// Removes the endpoint directories of ended processes: most owners live as
+/// long as their process and never drop their service.
+fn remove_orphans(parent: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let owner = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(DIRECTORY)?.split_once('-'))
+            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok());
+        let ended = owner.is_some_and(|pid| {
+            // SAFETY: signal 0 only probes the pid.
+            pid > 0
+                && unsafe { libc::kill(pid, 0) } < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        });
+        // Another process may remove the same one.
+        if ended
+            && let Err(error) = std::fs::remove_dir_all(entry.path())
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("socket SCM orphan {}: {error}", entry.path().display());
+        }
+    }
+}
 pub struct Service {
     endpoint: Endpoint,
     directory: std::path::PathBuf,
@@ -196,8 +226,10 @@ impl Service {
         unsafe {
             libc::arc4random_buf(nonce.as_mut_ptr().cast(), nonce.len());
         }
-        let directory = std::env::temp_dir().join(format!(
-            "aim-scm-{}-{}",
+        let parent = std::env::temp_dir();
+        remove_orphans(&parent);
+        let directory = parent.join(format!(
+            "{DIRECTORY}{}-{}",
             std::process::id(),
             nonce
                 .iter()

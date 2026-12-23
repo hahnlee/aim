@@ -32,6 +32,7 @@ pub fn run(
     let display = start_display(ctx, &dir, windows)?;
     let mut now = stop::Running {
         display: Some(display.id()),
+        data: Some(data.clone()),
         ..Default::default()
     };
     stop::running(now.clone());

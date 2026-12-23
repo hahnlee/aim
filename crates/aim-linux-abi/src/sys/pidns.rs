@@ -152,6 +152,7 @@ pub fn watch(init: ProcessIdentity) -> io::Result<()> {
     detach()?;
     let dir = std::env::temp_dir().join(format!("{PRIVATE}{}", init.host_pid));
     watch_table(&dir, init, || {
+        let holder = std::env::current_exe()?.with_file_name("aim-lock-holder");
         let process = ProcessIdentity::running(me())?;
         let controller =
             aim_storage::posix_broker::Controller::start(aim_storage::posix_broker::Config {
@@ -159,9 +160,8 @@ pub fn watch(init: ProcessIdentity) -> io::Result<()> {
                     "dev.aim.posix.{}.{}.{}",
                     process.host_pid, process.start_seconds, process.start_microseconds
                 ),
-                holder: std::fs::canonicalize(
-                    std::env::current_exe()?.with_file_name("aim-lock-holder"),
-                )?,
+                holder: std::fs::canonicalize(&holder)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", holder.display())))?,
                 startup_timeout: Duration::from_secs(5),
             })?;
         controller.bind_standalone(&dir, init)?;
@@ -298,6 +298,7 @@ fn watch_existing_table(
     let kq = init_queue(init, libc::NOTE_EXIT | libc::NOTE_EXEC)?;
     // Retain the directory: teardown walks this one, wherever it is by then.
     let directory = std::fs::File::open(dir)?;
+    aim_storage::process_identity::hold(&directory)?;
     let _holder = hold_watcher_lock(
         std::fs::OpenOptions::new()
             .create(true)

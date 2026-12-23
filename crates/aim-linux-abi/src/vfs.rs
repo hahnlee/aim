@@ -37,15 +37,26 @@ use crate::sys::fscrypt::Lock;
 pub const LINUX_AT_FDCWD: i32 = -100;
 const MAX_SYMLINKS: usize = 40;
 
-/// Host device nodes the guest sees at the same path.
+/// Guest device nodes served by a host one ([`host_device`]).
 pub const HOST_DEVICES: &[&str] = &[
     "/dev/null",
     "/dev/zero",
     "/dev/random",
     "/dev/urandom",
+    "/dev/hw_random",
     "/dev/tty",
     "/dev/ptmx",
 ];
+
+/// The host node behind guest device `guest`. The hardware random number
+/// generator is macOS's own generator, which its hardware sources seed.
+fn host_device(guest: &str) -> Option<&'static str> {
+    let device = *HOST_DEVICES.iter().find(|device| **device == guest)?;
+    Some(match device {
+        "/dev/hw_random" => "/dev/random",
+        device => device,
+    })
+}
 
 /// Where a guest path lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2169,8 +2180,8 @@ pub fn lookup(guest: &str) -> (PathBuf, Area) {
 // Reuse the walk's storage, but select the mount anew at each component.
 fn lookup_into(guest: &str, host: &mut PathBuf) -> Area {
     host.clear();
-    if HOST_DEVICES.contains(&guest) {
-        host.push(guest);
+    if let Some(device) = host_device(guest) {
+        host.push(device);
         return Area::HostDevice;
     }
     if let Some(pts) = crate::sys::tty::pts_host(guest) {

@@ -404,7 +404,8 @@ pub fn hidden() -> bool {
 }
 
 /// Follow whether the Mac shows windows: its screen's locking and
-/// unlocking, its displays' sleep and wake. When it stops, the drawables
+/// unlocking, its displays' sleep and wake, its user's session leaving and
+/// taking the console. When it stops, the drawables
 /// waiting to be shown will not be until it starts again, so their fences
 /// signal as not shown now. Main thread.
 pub fn watch_screen() {
@@ -418,6 +419,8 @@ pub fn watch_screen() {
         (distributed, "com.apple.screenIsUnlocked"),
         (workspace, "NSWorkspaceScreensDidSleepNotification"),
         (workspace, "NSWorkspaceScreensDidWakeNotification"),
+        (workspace, "NSWorkspaceSessionDidResignActiveNotification"),
+        (workspace, "NSWorkspaceSessionDidBecomeActiveNotification"),
     ] {
         send!(center, c"addObserverForName:object:queue:usingBlock:" => Id,
             Id = nsstring(name), Id = std::ptr::null_mut(), Id = std::ptr::null_mut(),

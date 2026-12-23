@@ -670,8 +670,8 @@ pub(super) fn mapping_lease() -> Result<
     // From here until the memory and its records are copied, no mapping
     // changes, as Linux holds mmap_lock for writing while it copies the
     // mappings. The lease is taken first: it waits for enables in
-    // progress, which hold the epoch; a verified mapping made meanwhile
-    // needs another one.
+    // progress, which hold the epoch; a verified mapping made or removed
+    // meanwhile needs another one.
     loop {
         let tracked = super::super::verity_pager::tracked_identities().map_err(io)?;
         let identity_count = tracked.len();
@@ -688,10 +688,8 @@ pub(super) fn mapping_lease() -> Result<
                 io(error)
             })?;
         let epoch = super::super::verity_pager::exclusive_mutation();
-        if super::super::verity_pager::tracked_identities()
-            .map_err(io)?
-            .is_subset(&tracked)
-        {
+        // The child is registered for exactly what it maps.
+        if super::super::verity_pager::tracked_identities().map_err(io)? == tracked {
             return Ok((fork_lease, epoch));
         }
         drop(epoch);

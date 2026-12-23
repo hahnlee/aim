@@ -51,16 +51,10 @@ impl Files {
     /// absent, as ApkAssets treats a missing resources.arsc; a stored entry is
     /// mapped and a deflated one inflated to its declared size, neither
     /// checked against its CRC-32. The archive opens as the general ZIP
-    /// reader opens it and, as OpenArchive, fails on a name given twice;
-    /// OpenArchive's other entry checks (name validity, local header
-    /// offsets past the directory) are not applied.
+    /// reader opens it, with OpenArchive's own checks ([`check_open`]).
     pub fn asset(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let archive = Archive::open(self.source.as_ref()).map_err(|e| bad(e.to_string()))?;
-        // OpenArchive's AddToMap: a name twice fails the whole archive.
-        let mut names = std::collections::HashSet::new();
-        if !archive.entries.iter().all(|e| names.insert(&e.name)) {
-            return Err(bad("duplicate ZIP entry name"));
-        }
+        check_open(&archive)?;
         let Some(entry) = archive.find(name.as_bytes()) else {
             return Ok(None);
         };
@@ -101,6 +95,48 @@ impl Files {
     pub fn asset_file(&self, name: &str) -> Result<Vec<u8>> {
         self.asset(name)?.ok_or_else(|| bad(format!("no {name}")))
     }
+}
+
+/// The checks of libziparchive's OpenArchive (ParseZipArchive) the general
+/// ZIP reader does not make; a failed one fails the whole archive.
+fn check_open(archive: &Archive<'_>) -> Result<()> {
+    if archive.entries.is_empty() {
+        return Err(bad("empty ZIP archive"));
+    }
+    let mut names = std::collections::HashSet::new();
+    for entry in &archive.entries {
+        if entry.local_offset >= archive.central_offset {
+            return Err(bad("ZIP local header offset past the entries"));
+        }
+        if !valid_entry_name(&entry.name) {
+            return Err(bad("invalid ZIP entry name"));
+        }
+        if !names.insert(&entry.name) {
+            return Err(bad("duplicate ZIP entry name"));
+        }
+    }
+    let start = archive.source().read_vec(0, 4);
+    if start.map_err(|e| bad(e.to_string()))? != b"PK\x03\x04" {
+        return Err(bad("no ZIP local header at offset 0"));
+    }
+    Ok(())
+}
+
+/// IsValidEntryName: no NUL, and lead bytes of up to six-byte sequences
+/// followed by their continuation bytes (overlong forms pass).
+fn valid_entry_name(name: &[u8]) -> bool {
+    let mut bytes = name.iter();
+    while let Some(&byte) = bytes.next() {
+        let following = match byte.leading_ones() {
+            0 if byte != 0 => 0,
+            ones @ 2..=6 => ones - 1,
+            _ => return false,
+        };
+        if !(0..following).all(|_| bytes.next().is_some_and(|b| b & 0xc0 == 0x80)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// ParseZip64ExtendedInfoInExtraField for a local header whose sizes are
@@ -470,9 +506,9 @@ mod tests {
         // The local header's CRC-32 field (without a data descriptor).
         bytes[14] ^= 1;
         assert!(files(bytes).asset("a").unwrap().is_none());
-        let mut bytes = archive(&[("a", 0, 7, crc, payload)]);
-        bytes[0] = b'X';
-        assert!(files(bytes).asset("a").unwrap().is_none());
+        let mut bytes = archive(&[("a", 0, 7, crc, payload), ("b", 0, 7, crc, payload)]);
+        bytes[38] = b'X'; // the second local header, after 30 + 1 + 7 bytes
+        assert!(files(bytes).asset("b").unwrap().is_none());
         // With a data descriptor the local header's sizes are not compared.
         let mut bytes = archive(&[("a", 0, 7, crc, payload)]);
         bytes[6] |= 8;
@@ -508,6 +544,30 @@ mod tests {
         let one = files(archive(&[("res/a.xml", 0, 1, 0, b"x")]));
         assert_eq!(one.asset_file("res/a.xml").unwrap(), b"x");
         assert!(one.asset_file("res/b.xml").is_err());
+    }
+
+    #[test]
+    fn assets_fail_where_open_archive_rejects_an_entry() {
+        let one = |name: &str| archive(&[(name, 0, 1, crc32(b"x"), b"x")]);
+        let opens = |bytes: Vec<u8>| files(bytes).asset("other").is_ok();
+        assert!(opens(one("a")));
+        assert!(opens(one("caf\u{e9}/\u{1f600}")));
+        assert!(!opens(one("a\0b")));
+        // Its name's only byte, in the local and the central header.
+        for byte in [0x80, 0xc3, 0xfe, 0xff] {
+            let mut bytes = one("a");
+            bytes[30] = byte;
+            bytes[32 + 46] = byte;
+            assert!(!opens(bytes), "{byte:#x}");
+        }
+        // The central header's local header offset, at the directory.
+        let mut bytes = one("a");
+        bytes[32 + 42] = 32;
+        assert!(!opens(bytes));
+        let mut bytes = one("a");
+        bytes[0] = b'X';
+        assert!(!opens(bytes));
+        assert!(!opens(archive(&[])));
     }
 
     #[test]

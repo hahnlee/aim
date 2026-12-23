@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -56,8 +56,11 @@ const LINK_CREATE: u64 = 28;
 
 // Object ids are scoped to the boot. Retain the arena while Map pointers live.
 static MAPPED: Mutex<Option<HashMap<u64, (Map, Object)>>> = Mutex::new(None);
+/// The runtime directory, a standalone run's process table (which goes with
+/// its init), or for a unit test, which has neither, one of its own.
 pub(super) fn objects_dir() -> PathBuf {
-    vfs::runtime_dir().map(|r| r.to_owned()).unwrap_or_else(|| {
+    let owner = vfs::runtime_dir().or_else(|| super::cred::by_pid_dir().map(PathBuf::as_path));
+    owner.map(Path::to_owned).unwrap_or_else(|| {
         let dir = std::env::temp_dir().join(format!("linux-abi-bpf-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         dir

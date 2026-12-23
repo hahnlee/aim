@@ -11,18 +11,22 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 /// The children running: aim-display's and guest-init's pids, and
-/// aim-apps's with its binary and the shims' directory it cleans.
+/// aim-apps's with its binary and the shims' directory it cleans; and the
+/// guest's data directory, whose image guest-init leaves to its parent to
+/// detach.
 #[derive(Clone, Default)]
 pub(crate) struct Running {
     pub(crate) display: Option<u32>,
     pub(crate) init: Option<u32>,
     pub(crate) apps: Option<(u32, PathBuf, PathBuf)>,
+    pub(crate) data: Option<PathBuf>,
 }
 
 static RUNNING: Mutex<Running> = Mutex::new(Running {
     display: None,
     init: None,
     apps: None,
+    data: None,
 });
 
 /// Records what a signal stops.
@@ -86,7 +90,7 @@ pub(crate) fn on_signals(command: &'static str) {
 
 /// Stops guest-init (which stops its services on SIGTERM), killing it
 /// after a minute, then aim-display, then aim-apps, whose shims go out of
-/// Launch Services.
+/// Launch Services, and detaches the data image.
 pub(crate) fn stop(now: Running) {
     let reaped = |pid: u32| {
         let mut status = 0;
@@ -119,6 +123,11 @@ pub(crate) fn stop(now: Running) {
             std::thread::sleep(Duration::from_millis(100));
         }
         clean_shims(&binary, &into);
+    }
+    if let Some(data) = now.data
+        && let Err(e) = aim_storage::data::detach_existing(&data)
+    {
+        eprintln!("{}: {e}", data.display());
     }
 }
 
@@ -198,6 +207,7 @@ mod tests {
             display: None,
             init: None,
             apps: Some((apps.id(), binary, dir.clone())),
+            data: None,
         });
         assert!(dir.join("cleaned").exists(), "the shims were not cleaned");
         // SAFETY: probing a pid this test started and stop reaped.

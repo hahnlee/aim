@@ -2556,8 +2556,8 @@ static void fasync_fork_once_owner(void) {
   sigaddset(&set, sig);
   sigaddset(&set, sig2);
   CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0, "block");
-  const char* dir = "/data/local/tmp/fasync-fork";
-  mkdir(dir, 0755);
+  char dir[] = "/data/local/tmp/fasync-fork-XXXXXX";
+  CHECK(mkdtemp(dir), "mkdtemp");
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
   int ino = inotify_init1(IN_NONBLOCK);

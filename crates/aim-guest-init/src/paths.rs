@@ -21,7 +21,7 @@
 //! | everything else | `<image>/...` | read-only image | |
 //!
 //! Host device nodes (`/dev/null`, `/dev/zero`, `/dev/random`,
-//! `/dev/urandom`, `/dev/tty`) keep the syscall layer's passthrough and take
+//! `/dev/urandom`, `/dev/hw_random`, `/dev/tty`) keep the syscall layer's passthrough and take
 //! precedence over the `/dev` entry.
 
 use std::fs;
@@ -30,14 +30,25 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// Guest paths the syscall layer passes through to the host device node.
+/// Guest device nodes the syscall layer serves with a host one.
 pub const HOST_DEVICES: &[&str] = &[
     "/dev/null",
     "/dev/zero",
     "/dev/random",
     "/dev/urandom",
+    "/dev/hw_random",
     "/dev/tty",
 ];
+
+/// The host node behind guest device `guest`. The hardware random number
+/// generator is macOS's own generator, which its hardware sources seed.
+fn host_device(guest: &str) -> Option<&'static str> {
+    let device = *HOST_DEVICES.iter().find(|device| **device == guest)?;
+    Some(match device {
+        "/dev/hw_random" => "/dev/random",
+        device => device,
+    })
+}
 
 /// Marks a runtime directory this crate created, so a new boot may wipe it.
 const RUNTIME_MARKER: &str = ".aim-guest-init-runtime";
@@ -175,8 +186,8 @@ impl PathMap {
     /// Host path and area of a normalized guest path, without following
     /// symlinks.
     pub fn lookup(&self, guest: &str) -> (PathBuf, Area) {
-        if HOST_DEVICES.contains(&guest) {
-            return (PathBuf::from(guest), Area::HostDevice);
+        if let Some(device) = host_device(guest) {
+            return (PathBuf::from(device), Area::HostDevice);
         }
         for entry in &self.entries {
             let rest = if guest == entry.guest {
