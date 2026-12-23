@@ -1,4 +1,7 @@
 // /proc and /sys as bionic, ART and system_server read them.
+#include <time.h>
+#include <sys/personality.h>
+#include <sys/auxv.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -396,6 +399,65 @@ static void system_files(void) {
   CHECK(slurp("/proc/sys/kernel/osrelease", big, sizeof big) > 0 && !strcmp(big, release));
 }
 
+// The files of the process itself: its auxiliary vector, limits, CPU times
+// and personality.
+static void own_files(void) {
+  ssize_t n = slurp("/proc/self/auxv", big, sizeof big);
+  CHECK(n > 0 && n % 16 == 0);
+  unsigned long* v = (unsigned long*)big;
+  int pairs = n / 16, phdr = 0;
+  CHECK(v[2 * pairs - 2] == AT_NULL);
+  for (int i = 0; i < pairs - 1; i++) {
+    CHECK(getauxval(v[2 * i]) == v[2 * i + 1]);
+    phdr |= v[2 * i] == AT_PHDR;
+  }
+  CHECK(phdr);
+  struct stat st;
+  CHECK(stat("/proc/self/auxv", &st) == 0 && st.st_mode == (S_IFREG | 0400));
+  CHECK(stat("/proc/self/environ", &st) == 0 && st.st_mode == (S_IFREG | 0400));
+  CHECK(stat("/proc/self/limits", &st) == 0 && st.st_mode == (S_IFREG | 0444));
+
+  struct rlimit old, l;
+  CHECK(getrlimit(RLIMIT_NOFILE, &old) == 0);
+  l = old;
+  l.rlim_cur = 321;
+  CHECK(setrlimit(RLIMIT_NOFILE, &l) == 0);
+  CHECK(slurp("/proc/self/limits", big, sizeof big) > 0);
+  CHECK(setrlimit(RLIMIT_NOFILE, &old) == 0);
+  char hard[32], want[128];
+  snprintf(hard, sizeof hard, "%lu", (unsigned long)l.rlim_max);
+  snprintf(want, sizeof want, "\nMax open files            321                  %-20s files     \n",
+           l.rlim_max == RLIM_INFINITY ? "unlimited" : hard);
+  CHECK(strncmp(big, "Limit                     Soft Limit           Hard Limit           Units     \n", 79) == 0);
+  CHECK(strstr(big, want) != NULL);
+  int lines = 0;
+  for (char* s = big; (s = strchr(s, '\n')); s++) lines++;
+  CHECK(lines == 17);
+
+  // Half a second on a CPU shows in stat (clock ticks) and schedstat (ns).
+  struct timespec t;
+  do clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+  while (t.tv_sec == 0 && t.tv_nsec < 500000000);
+  CHECK(slurp("/proc/self/stat", big, sizeof big) > 0);
+  char* f = strrchr(big, ')');
+  for (int i = 2; i < 14; i++) f = strchr(f + 1, ' ');
+  unsigned long user, sys;
+  CHECK(sscanf(f, "%lu %lu", &user, &sys) == 2);
+  double seconds = (double)(user + sys) / sysconf(_SC_CLK_TCK);
+  CHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) == 0);
+  double now = t.tv_sec + t.tv_nsec / 1e9;
+  CHECK(seconds > 0.4 && seconds <= now + 0.1);
+  unsigned long long run, delay, times;
+  CHECK(slurp("/proc/self/schedstat", big, sizeof big) > 0);
+  CHECK(sscanf(big, "%llu %llu %llu\n", &run, &delay, &times) == 3);
+  CHECK(run > 400000000ull && run / 1e9 < now + 1 && times > 0);
+
+  CHECK(slurp("/proc/self/personality", big, sizeof big) == 9);
+  CHECK(strtoul(big, NULL, 16) == (unsigned long)personality(0xffffffff));
+  CHECK(slurp("/proc/self/cpuset", big, sizeof big) >= 2 && big[0] == '/');
+  CHECK(slurp("/proc/self/wchan", big, sizeof big) == 1 && big[0] == '0');
+}
+
 static void proc_dirs(void) {
   DIR* d = opendir("/proc");
   CHECK(d != NULL);
@@ -623,6 +685,7 @@ int main(int argc, char** argv) {
   RUN(fd_reopen_checks_the_file);
   RUN(vm_totals);
   RUN(system_files);
+  RUN(own_files);
   RUN(proc_dirs);
   RUN(mount_table);
   RUN(threads_and_names);

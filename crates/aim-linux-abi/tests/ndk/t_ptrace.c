@@ -233,6 +233,20 @@ static void other_process_proc(void) {
   snprintf(path, sizeof path, "/proc/%d/fd/9999", c);
   char t[16];
   CHECK(readlink(path, t, sizeof t) == -1 && errno == ENOENT);
+  // The child is a fork: its auxiliary vector and environment are ours.
+  const char* same[] = {"auxv", "environ", "personality"};
+  for (int i = 0; i < 3; i++) {
+    static char mine[65536], theirs[65536];
+    snprintf(path, sizeof path, "/proc/self/%s", same[i]);
+    fd = open(path, O_RDONLY);
+    ssize_t a = read(fd, mine, sizeof mine);
+    close(fd);
+    snprintf(path, sizeof path, "/proc/%d/%s", c, same[i]);
+    fd = open(path, O_RDONLY);
+    ssize_t b = read(fd, theirs, sizeof theirs);
+    close(fd);
+    CHECK(a > 0 && a == b && memcmp(mine, theirs, a) == 0);
+  }
   // Without ptrace read access the nodes exist but are refused (EACCES),
   // as proc_maps_open and proc_fd_permission refuse them.
   pid_t o = fork();
@@ -243,6 +257,11 @@ static void other_process_proc(void) {
     snprintf(p, sizeof p, "/proc/%d/maps", c);
     if (open(p, O_RDONLY) != -1 || errno != EACCES) _exit(11);
     if (stat(p, &s) != 0 || !S_ISREG(s.st_mode)) _exit(12);
+    snprintf(p, sizeof p, "/proc/%d/auxv", c);
+    if (open(p, O_RDONLY) != -1 || errno != EACCES) _exit(20);
+    if (stat(p, &s) != 0 || s.st_mode != (S_IFREG | 0400)) _exit(21);
+    snprintf(p, sizeof p, "/proc/%d/limits", c);
+    if (access(p, R_OK) != 0) _exit(22);
     snprintf(p, sizeof p, "/proc/%d/fd", c);
     if (open(p, O_RDONLY | O_DIRECTORY) != -1 || errno != EACCES) _exit(13);
     if (stat(p, &s) != 0 || !S_ISDIR(s.st_mode)) _exit(14);

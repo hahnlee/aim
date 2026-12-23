@@ -677,6 +677,15 @@ pub fn proc_cgroup(_pid: i32, tid: i32) -> String {
     out
 }
 
+/// `/proc/<pid>/cpuset`: the task's group in the cpuset hierarchy, the root
+/// when none is mounted.
+pub fn proc_cpuset(tid: i32) -> String {
+    vfs::cgroup_v1_hierarchies()
+        .into_iter()
+        .find(|(controller, _)| *controller == Controller::Cpuset)
+        .map_or_else(|| "/".into(), |(_, root)| group_in(&root, tid))
+}
+
 /// A new thread `tid` is in its creator's group (`cgroup_post_fork`).
 pub fn thread_created(creator: i32, tid: i32) -> Result<(), Errno> {
     let _own = super::fork::spawn::own_fds();

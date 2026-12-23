@@ -828,6 +828,16 @@ pub fn remote_smaps(pid: i32, rollup: bool) -> Option<String> {
     Some(Reader::new(&b).str())
 }
 
+/// Another process's `/proc/<pid>/<name>` that only a caller that may read
+/// it (PTRACE_MODE_READ_FSCREDS) reads.
+pub fn remote_private_file(pid: i32, name: &str) -> Option<Vec<u8>> {
+    if !cred::may_ptrace(pid, true) {
+        return None;
+    }
+    let b = call_result(pid, &request(agent::PRIVATE_FILE, |w| w.str(name))).ok()?;
+    Some(Reader::new(&b).bytes())
+}
+
 /// Another process's open fds, as `/proc/<pid>/fd` lists them.
 pub fn remote_fds(pid: i32) -> Option<Vec<i32>> {
     if !cred::may_ptrace(pid, true) {
