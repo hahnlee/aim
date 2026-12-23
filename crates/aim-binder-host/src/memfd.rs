@@ -101,10 +101,11 @@ pub(crate) fn executable_extent(
     ))
 }
 
-/// Map a gralloc descriptor in a native renderer. The endpoint's kernel
-/// peer identifies guest-init even when Binder and SCM_RIGHTS relayed it.
+/// Map a guest memfd, or a file, in native code. The endpoint's kernel
+/// peer identifies the memfd server, guest-init or a standalone runner,
+/// even when Binder and SCM_RIGHTS relayed it.
 /// The caller owns the resulting mapping and releases it with munmap.
-pub fn map_graphics(
+pub fn map_shared(
     fd: std::os::fd::BorrowedFd<'_>,
     length: usize,
     write: bool,
@@ -143,7 +144,9 @@ pub fn map_graphics(
         return Err(errno::EBADF);
     }
     let service = crate::regular_scm::FilePort::new(
-        mach::look_up(&format!("dev.aim.guest-init.{pid}.binder")).map_err(|_| errno::EBADF)?,
+        mach::look_up(&format!("dev.aim.guest-init.{pid}.binder"))
+            .or_else(|_| mach::look_up(&format!("dev.aim.memfd.{pid}")))
+            .map_err(|_| errno::EBADF)?,
     );
     let client = crate::client::Client::from_service_port(service.as_port());
     let fds = client.memfd_open(wire::MEMFD_RESOLVE, Some(raw), vec![])?;
@@ -214,9 +217,9 @@ fn renderer_and_display_share_multiple_extents() {
     })
     .unwrap();
     let fd = fds[0].as_fd();
-    assert!(map_graphics(fd, (len + 1) as usize, true).is_err());
-    let rw = map_graphics(fd, len as usize, true).unwrap();
-    let ro = map_graphics(fd, len as usize, false).unwrap();
+    assert!(map_shared(fd, (len + 1) as usize, true).is_err());
+    let rw = map_shared(fd, len as usize, true).unwrap();
+    let ro = map_shared(fd, len as usize, false).unwrap();
     drop(fds);
     for i in [0, len as usize - 1] {
         unsafe {

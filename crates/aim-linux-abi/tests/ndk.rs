@@ -646,7 +646,7 @@ fn ashmem() {
 }
 
 #[test]
-fn audio_input_open() {
+fn audio_rings() {
     check("t_audio", &[]);
 }
 

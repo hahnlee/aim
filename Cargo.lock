@@ -186,6 +186,7 @@ dependencies = [
 name = "aim-host-audio"
 version = "0.1.0"
 dependencies = [
+ "aim-binder-host",
  "aim-hostcall",
  "aim-process",
  "libc",

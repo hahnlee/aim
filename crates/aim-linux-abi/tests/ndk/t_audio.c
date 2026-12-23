@@ -1,4 +1,4 @@
-// Audio host-call v1, as the audio HAL opens an input ring. No start:
+// Audio host-call v1, as the audio HAL opens its rings. No input starts:
 // opening must not ask for microphone access. The selected device rate
 // can be 16/24 kHz on a Bluetooth headset (#439).
 #include <stdint.h>
@@ -58,7 +58,31 @@ static void input_open(void) {
   CHECK(close(fd) == 0);
 }
 
+// The ring is shared with the host's CoreAudio process, which consumes it
+// (or the null sink does). It holds silence.
+static void output_consumes_the_ring(void) {
+  enum { FRAMES = 4800, FRAME_BYTES = 4 };
+  uint64_t length = 256 + FRAMES * FRAME_BYTES;
+  int fd = memfd_create("audio-output", MFD_CLOEXEC);
+  CHECK(fd >= 0 && ftruncate(fd, length) == 0);
+  uint32_t* header = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(header != MAP_FAILED);
+  header[0] = FRAMES;
+  header[1] = FRAME_BYTES;
+  _Atomic uint64_t* position = (_Atomic uint64_t*)(header + 2);  // write, read
+  position[0] = FRAMES;
+  struct audio_open args = {.direction = 0, .format = 1, .sample_rate = 48000,
+                            .channels = 2, .fd = fd, .length = length};
+  CHECK(syscall(0x48430000, 7, 2, &args, sizeof args) == 0 && args.stream != 0);
+  CHECK(syscall(0x48430000, 7, 3, &args.stream, sizeof args.stream) == 0);
+  for (int i = 0; i < 500 && position[1] < FRAMES; i++) usleep(10000);
+  CHECK(position[1] == FRAMES);
+  CHECK(syscall(0x48430000, 7, 5, &args.stream, sizeof args.stream) == 0);
+  CHECK(munmap(header, length) == 0 && close(fd) == 0);
+}
+
 int main(void) {
   RUN(input_open);
+  RUN(output_consumes_the_ring);
   DONE();
 }
