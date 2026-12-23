@@ -122,6 +122,8 @@ pub struct Info {
     /// No memory behind it yet (`SM_EMPTY`): never touched.
     pub empty: bool,
     pub tag: u32,
+    /// Offset of `start` in the memory behind it: a file's, for its mapping.
+    pub offset: u64,
 }
 
 pub const SM_COW: u32 = 1;
@@ -151,6 +153,7 @@ pub fn info_at(addr: u64) -> Option<Info> {
         shared: r.inheritance == VM_INHERIT_SHARE,
         empty: r.share_mode == SM_EMPTY && r.pages_resident == 0 && r.pages_swapped_out == 0,
         tag: r.user_tag,
+        offset: r.offset,
     })
 }
 
@@ -203,6 +206,7 @@ fn outline_at(addr: u64) -> Option<(Info, bool)> {
             shared: r.inheritance == VM_INHERIT_SHARE,
             empty: u32::from(r.share_mode) == SM_EMPTY,
             tag: r.user_tag,
+            offset: r.offset,
         };
         (info, r.external_pager != 0)
     })
@@ -295,6 +299,7 @@ fn clipped<T>(
             if i.start >= hi || i.end <= cur {
                 break;
             }
+            i.offset += cur.saturating_sub(i.start);
             i.start = i.start.max(cur);
             i.end = i.end.min(hi);
             cur = i.end;
