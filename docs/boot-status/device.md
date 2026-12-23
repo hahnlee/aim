@@ -102,7 +102,14 @@ Measured on a loaded host (load average 90, other agents' boots running),
 ActivityManager's process groups constrain Darwin CPU/QoS and disk policy
 through the cgroup controllers, with freezer explicitly unavailable. A new
 thread copies its creator's record in the shared table without a file lock
-([membership](../cgroups.md)). Host checks cover concurrent
+([membership](../cgroups.md)). In a guest benchmark (ABBA boots, against
+045ed14e6) creating and joining a thread took 59 vs 34 µs of the creator's
+CPU when it was in a group of its own and 39 vs 33 µs otherwise. A restart
+creates about 1,700 threads, 44% of them the first kind: in profiles of three
+restarts per build, `clone` took 104 vs 53 ms in all guest processes and all
+cgroup work 202 vs 137 ms. Median boot completion over eight alternating
+pairs was 1,290 vs 1,279 ms on restart and 1,518 vs 1,521 ms on first boot,
+with overlapping samples. Host checks cover concurrent
 births, reads, migrations, independent descendant membership and TID reuse.
 Dead-task pruning reads each process incarnation's thread record once within
 the exclusive transaction, instead of rereading it for every tid (#2485).
