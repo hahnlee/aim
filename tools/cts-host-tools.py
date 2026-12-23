@@ -83,7 +83,10 @@ def cmake_build_directory(name, source, out):
             if separator:
                 entries[entry.partition(':')[0]] = value
         expected = {'CMAKE_CACHEFILE_DIR': build, 'CMAKE_HOME_DIRECTORY': source}
-        if any(entries.get(key) != str(path.resolve()) for key, path in expected.items()):
+        # An Xcode update removes the SDK an older build was configured for.
+        sysroot = entries.get('CMAKE_OSX_SYSROOT')
+        if (any(entries.get(key) != str(path.resolve()) for key, path in expected.items())
+                or sysroot and not Path(sysroot).exists()):
             shutil.rmtree(build)
     build.mkdir(parents=True, exist_ok=True)
     return build

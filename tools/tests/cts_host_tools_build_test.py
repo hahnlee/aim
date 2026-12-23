@@ -55,6 +55,24 @@ class CMakeBuildDirectory(unittest.TestCase):
             self.assertEqual(cache.read_text(), contents)
             self.assertEqual(artifact.read_text(), 'incremental')
 
+    def test_missing_sdk_resets_build(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary).resolve()
+            source = out / 'src/protobuf'
+            build = out / 'build/protobuf'
+            build.mkdir(parents=True)
+            sdk = out / 'MacOSX.sdk'
+            sdk.mkdir()
+            (build / 'CMakeCache.txt').write_text(
+                f'CMAKE_CACHEFILE_DIR:INTERNAL={build}\n'
+                f'CMAKE_HOME_DIRECTORY:INTERNAL={source}\n'
+                f'CMAKE_OSX_SYSROOT:PATH={sdk}\n')
+            recipe.cmake_build_directory('protobuf', source, out)
+            self.assertTrue((build / 'CMakeCache.txt').exists())
+            sdk.rmdir()
+            recipe.cmake_build_directory('protobuf', source, out)
+            self.assertEqual(list(build.iterdir()), [])
+
     def test_no_cache_creates_build_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
             out = Path(temporary)
