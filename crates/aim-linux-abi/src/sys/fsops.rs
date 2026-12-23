@@ -179,19 +179,24 @@ fn mknodat_as(a: [u64; 6], id: &super::cred::Identity) -> i64 {
         Ok(parent) => parent,
         Err(error) => return error,
     };
-    let res = mknod_host(&r, mode);
-    if res == 0 {
-        let host = Host::Path(&r.host);
-        if let Err(error) = attrs::created_with(
-            host,
-            || r.guest.clone(),
-            parent.as_ref().map(|(path, stat)| (path.as_c_str(), stat)),
-            |made| Some(super::fs::created_mode(made, mode)),
-        ) {
-            return -(error as i64);
+    let parent = parent.as_ref().map(|(path, stat)| (path.as_c_str(), stat));
+    let make = || {
+        let res = mknod_host(&r, mode);
+        if res == 0 {
+            attrs::created_with(
+                Host::Path(&r.host),
+                || r.guest.clone(),
+                parent,
+                |made| Some(super::fs::created_mode(made, mode)),
+            )?;
         }
+        Ok(res)
+    };
+    match parent {
+        Some((path, stat)) => attrs::with_creation_lock(Host::Path(path), stat, make),
+        None => make(),
     }
-    res
+    .unwrap_or_else(|error| -(error as i64))
 }
 
 fn mknod_host(r: &Resolved, mode: u32) -> i64 {
@@ -3737,6 +3742,30 @@ mod unlink_permission_tests {
         assert_eq!(unlinkat_as(args, &id), -EPERM);
         id.cap_eff = 1 << 3;
         assert_eq!(unlinkat_as(args, &id), 0);
+        std::fs::remove_dir_all(&host).unwrap();
+    }
+    /// An open that skips the directory's lock must see the creation begin.
+    #[test]
+    fn mknod_creates_under_its_directorys_creation_lock() {
+        use std::ffi::CString;
+        let (_guard, view) = crate::vfs::test_view();
+        let name = format!("mknod-lock-{}", std::process::id());
+        let host = view.join("data").join(&name);
+        std::fs::create_dir_all(&host).unwrap();
+        let stat = {
+            let path = CString::new(host.as_os_str().as_encoded_bytes()).unwrap();
+            super::super::attrs::host_stat(super::super::attrs::Host::Path(&path)).unwrap()
+        };
+        let cwd = crate::vfs::LINUX_AT_FDCWD as u64;
+        for (name, kind) in [("file", libc::S_IFREG), ("fifo", libc::S_IFIFO)] {
+            let quiet = super::super::attrs::Quiet::of(&stat).unwrap();
+            let path = CString::new(format!("/data/mknod-lock-{}/{name}", std::process::id()));
+            let path = path.unwrap();
+            let mode = kind as u64 | 0o640;
+            assert_eq!(mknodat([cwd, path.as_ptr() as u64, mode, 0, 0, 0]), 0);
+            assert!(!quiet.kept(), "{name}");
+            assert!(super::super::attrs::Quiet::of(&stat).is_some(), "{name}");
+        }
         std::fs::remove_dir_all(&host).unwrap();
     }
     #[test]

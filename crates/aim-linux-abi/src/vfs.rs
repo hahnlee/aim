@@ -2386,10 +2386,25 @@ fn install_mount(
     Ok(())
 }
 
-/// The filesystem type of the mount that holds the normalized guest path.
+/// The type of the filesystem that holds the normalized guest path: below
+/// a bind mount, its source's when it was bound.
 pub fn fstype(guest: &str) -> Option<String> {
     let mounts = VFS.get()?.mounts.read();
-    holder(&mounts, guest).and_then(|(m, _)| m.fstype.clone())
+    let (mut mount, rest) = holder(&mounts, guest)?;
+    let mut rest = rest.to_owned();
+    while mount.fstype.as_deref() == Some("bind")
+        && let Some(source) = &mount.bind_source
+    {
+        let path = format!("{}/{rest}", source.trim_end_matches('/'));
+        let path = path.trim_end_matches('/');
+        let earlier = mounts.iter().filter(|m| m.seq < mount.seq);
+        let (next, below) = earlier
+            .filter_map(|m| Some((m, below(&m.guest, path)?)))
+            .max_by_key(|(m, _)| (m.guest.len(), m.seq))?;
+        rest = below.to_owned();
+        mount = next;
+    }
+    mount.fstype.clone()
 }
 
 /// The kernel filesystem `guest` is on, and the path below its root, for

@@ -110,6 +110,15 @@ fn token(fd: i32) -> Option<(u32, i32)> {
 pub(super) fn backing(fd: i32) -> Option<Object> {
     Object::get(&objects_dir(), token(fd)?.0).ok()
 }
+/// The name the object's fd has in `/proc/self/fd`.
+pub(super) fn anon_name(fd: i32) -> Option<&'static str> {
+    match read_header(fd)?.0.kind {
+        KIND_MAP => Some("anon_inode:bpf-map"),
+        KIND_PROG => Some("anon_inode:bpf-prog"),
+        KIND_BTF => Some("anon_inode:btf"),
+        _ => None,
+    }
+}
 pub(super) fn access_of(fd: i32) -> i32 {
     token(fd).map_or(-1, |x| x.1)
 }
@@ -394,6 +403,10 @@ fn map_create(attr: &[u32]) -> i64 {
         (attr[0], attr[1], attr[2], attr[3], attr[4]);
     if matches!(ty, DEVMAP | DEVMAP_HASH) {
         flags |= F_RDONLY_PROG;
+    }
+    // Of the maps here, only `array_map_alloc_check` allows it.
+    if flags & F_MMAPABLE != 0 && ty != ARRAY {
+        return -(EINVAL as i64);
     }
     let mut name = [0u8; 16];
     for (i, w) in attr[7..11].iter().enumerate() {
@@ -1608,6 +1621,10 @@ mod tests {
         let fd = call(MAP_CREATE, &mut create);
         assert!(fd >= 0);
         assert!(matches!(fdtab::get(fd as i32), Some(fdtab::Kind::Bpf(_))));
+        assert_eq!(
+            fdtab::anon_name(fd as i32).as_deref(),
+            Some("anon_inode:bpf-map")
+        );
         let (_, st) = read_header(fd as i32).unwrap();
         let at = st.st_size - HEADER as i64 + std::mem::offset_of!(Header, max_entries) as i64;
         let many = (1u32 << 30).to_ne_bytes();
@@ -1662,6 +1679,9 @@ mod tests {
         let plain = call(MAP_CREATE, &mut create) as u64;
         assert_eq!(mem::mmap([0, page, 1, 1, plain, 0]), -(EINVAL as i64));
         create[4] = F_MMAPABLE;
+        create[0] = HASH;
+        assert_eq!(call(MAP_CREATE, &mut create), -(EINVAL as i64));
+        create[0] = ARRAY;
         let fd = call(MAP_CREATE, &mut create);
         assert!(fd >= 0);
         let fd = fd as u64;

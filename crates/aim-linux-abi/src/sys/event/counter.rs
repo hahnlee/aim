@@ -240,33 +240,36 @@ impl EventFd {
             return -(EINVAL as i64);
         }
         let state = self.state();
-        while value > 0 {
-            let epoch = state.reads.load(SeqCst);
-            if let Ok(old) = state.count.try_update(SeqCst, SeqCst, |n| {
-                n.checked_add(value).filter(|v| *v < u64::MAX)
-            }) {
-                if old + value == u64::MAX - 1 || state.observed.load(SeqCst) != 0 {
-                    self.refresh(fd);
+        // Adding nothing never waits.
+        if value > 0 {
+            loop {
+                let epoch = state.reads.load(SeqCst);
+                if let Ok(old) = state.count.try_update(SeqCst, SeqCst, |n| {
+                    n.checked_add(value).filter(|v| *v < u64::MAX)
+                }) {
+                    if old + value == u64::MAX - 1 || state.observed.load(SeqCst) != 0 {
+                        self.refresh(fd);
+                    }
+                    break;
                 }
-                break;
-            }
-            if fdtab::nonblocking(fd) {
-                return -(EAGAIN as i64);
-            }
-            // A writer needing more than one unit can block while POLLOUT
-            // remains set. Compare the read generation to avoid lost wakeups.
-            state.waiters.store(1, SeqCst);
-            let r = unsafe {
-                __ulock_wait2(
-                    WAIT_SHARED | NO_ERRNO,
-                    state.reads.as_ptr().cast(),
-                    epoch as u64,
-                    0,
-                    0,
-                )
-            };
-            if r < 0 && -r != libc::EAGAIN {
-                return -(errno::from_darwin(-r) as i64);
+                if fdtab::nonblocking(fd) {
+                    return -(EAGAIN as i64);
+                }
+                // A writer needing more than one unit can block while POLLOUT
+                // remains set. Compare the read generation to avoid lost wakeups.
+                state.waiters.store(1, SeqCst);
+                let r = unsafe {
+                    __ulock_wait2(
+                        WAIT_SHARED | NO_ERRNO,
+                        state.reads.as_ptr().cast(),
+                        epoch as u64,
+                        0,
+                        0,
+                    )
+                };
+                if r < 0 && -r != libc::EAGAIN {
+                    return -(errno::from_darwin(-r) as i64);
+                }
             }
         }
         trace_event(fd, "write", value, self.semaphore);

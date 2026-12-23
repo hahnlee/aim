@@ -1256,6 +1256,42 @@ fn a_mount_hides_the_older_ones_below_it() {
     assert_eq!(lookup("/data/user/0/p").0, data.join("data/p"));
 }
 
+/// A bind mount is its source's filesystem, whatever is mounted later.
+#[test]
+fn a_bind_mount_has_the_type_of_its_source() {
+    let (_view, dir) = test_view();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(tmp.join("sub")).unwrap();
+    let bind = |source: &str, target: &str| {
+        bind_mount_recursive(source, target, tmp.join("sub"), Area::Writable, false).unwrap()
+    };
+    add_mount("/data/tmp", tmp.clone(), Area::Writable, "tmpfs", "tmpfs").unwrap();
+    bind("/data/tmp/sub", "/data/bound");
+    bind("/data/bound", "/data/again");
+    bind("/data/again", "/data/again");
+    for guest in ["/data/bound", "/data/bound/f", "/data/again/f"] {
+        assert_eq!(fstype(guest).as_deref(), Some("tmpfs"), "{guest}");
+    }
+    add_mount(
+        "/data/tmp/sub",
+        dir.join("data"),
+        Area::Writable,
+        "x",
+        "ext4",
+    )
+    .unwrap();
+    assert_eq!(fstype("/data/bound/f").as_deref(), Some("tmpfs"));
+    for guest in [
+        "/data/tmp/sub",
+        "/data/again",
+        "/data/again",
+        "/data/bound",
+        "/data/tmp",
+    ] {
+        remove_mount(guest).unwrap();
+    }
+}
+
 /// readlink(/proc/self/fd/N) names the mount the file was opened through.
 #[test]
 fn an_open_file_is_named_through_the_mount_it_was_opened_through() {

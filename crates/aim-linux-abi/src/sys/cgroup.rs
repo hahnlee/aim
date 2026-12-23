@@ -463,15 +463,13 @@ fn write_at(open: &Open, input: &[u8], offset: u64) -> i64 {
         File::SubtreeControl => {
             let text = std::str::from_utf8(input).map_err(|_| EINVAL);
             text.and_then(|t| {
-                for word in t.split_whitespace() {
-                    if !word.starts_with(['+', '-']) || word.len() == 1 {
-                        return Err(EINVAL);
-                    }
-                    // cgroup_subtree_control_write: no v2 controller is
-                    // available (the resource controllers are bound to v1).
-                    return Err(crate::errno::ENOENT);
+                // cgroup_subtree_control_write: no v2 controller is
+                // available (the resource controllers are bound to v1).
+                match t.split_whitespace().next() {
+                    None => Ok(()),
+                    Some(word) if !word.starts_with(['+', '-']) || word.len() == 1 => Err(EINVAL),
+                    Some(_) => Err(crate::errno::ENOENT),
                 }
-                Ok(())
             })
         }
         File::Events | File::Controllers => Err(EACCES),
