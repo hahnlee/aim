@@ -676,6 +676,15 @@ descriptor links. All twelve boots verified BPF, odsign and native
 SystemServer fork. A separate candidate boot rendered all five apps
 with 82 native forks and no fallback.
 
+A link names the mount the process opened files through, as d_path does.
+The host gives only the file, which a bind shows at a second path: a bind
+the process opened nothing through does not name it, unless it is mounted
+below one it did (`/data/user/0`). Files under `/data/user_de` no longer
+read as `/data_mirror/data_de/null`, which an app cannot search. Before,
+bionic's `realpath` failed on them, and Play services could not load its
+Cronet library. Two mounts of one file that a process uses both of still
+read as the deeper one.
+
 ## Path lookup
 
 A path walk now returns the final host path directly. On writable mounts

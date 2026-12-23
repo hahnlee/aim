@@ -1256,6 +1256,24 @@ fn a_mount_hides_the_older_ones_below_it() {
     assert_eq!(lookup("/data/user/0/p").0, data.join("data/p"));
 }
 
+/// readlink(/proc/self/fd/N) names the mount the file was opened through.
+#[test]
+fn an_open_file_is_named_through_the_mount_it_was_opened_through() {
+    let (_view, dir) = test_view();
+    let file = dir.join("data/user_de/0/p");
+    let name = || guest_path_of_host(&file).unwrap();
+    assert_eq!(name(), "/data_mirror/data_de/null/0/p");
+    open_mount("/data/user_de/0/p");
+    assert_eq!(name(), "/data/user_de/0/p");
+    // A bind below the mount it opened through stays the name.
+    assert_eq!(
+        guest_path_of_host(&dir.join("data/data/p")).as_deref(),
+        Some("/data/user/0/p")
+    );
+    open_mount("/data_mirror/data_de/null/0/p");
+    assert_eq!(name(), "/data_mirror/data_de/null/0/p");
+}
+
 #[test]
 fn root_search_detects_a_covering_mount_and_its_removal() {
     let map = parse_map("rw\t/data\t/r/data\n", None).unwrap();

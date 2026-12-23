@@ -23,7 +23,7 @@
 
 use parking_lot::RwLock;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
@@ -988,12 +988,14 @@ pub(crate) enum OpenMount {
 /// Resolve the route and kernel filesystem against one mount snapshot.
 pub(crate) fn open_mount(guest: &str) -> OpenMount {
     let mounts = vfs().mounts.read();
-    let Some((mount, rest)) = holder(&mounts, guest) else {
+    let Some((index, rest)) = holder_index(&mounts, guest) else {
         return OpenMount::Other;
     };
+    let mount = &mounts[index];
     if let Some(route) = relative_route(mount, rest) {
         return OpenMount::Fuse(route);
     }
+    mounts.opened(index);
     match mount.fstype.as_deref() {
         Some("bpf") => OpenMount::Bpf,
         Some("cgroup2") => OpenMount::Cgroup,
@@ -1173,8 +1175,14 @@ struct Table {
     by_prefix: OnceLock<[Vec<usize>; 64]>,
     attr_roots: OnceLock<Vec<usize>>,
     canonical: OnceLock<Vec<OnceLock<bool>>>,
+    /// Whether [`OPENED`] has the mount.
+    opened: OnceLock<Vec<OnceLock<()>>>,
     generation: u64,
 }
+/// The mount points this process opened files through. A file names the
+/// mount it was opened through on Linux (d_path); the host names only the
+/// file, which binds show at several paths.
+static OPENED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 impl MountTable {
     fn new(mounts: Vec<Mount>) -> Self {
         Self(RwLock::new(Table {
@@ -1184,6 +1192,7 @@ impl MountTable {
             by_prefix: OnceLock::new(),
             attr_roots: OnceLock::new(),
             canonical: OnceLock::new(),
+            opened: OnceLock::new(),
             generation: 0,
         }))
     }
@@ -1203,6 +1212,7 @@ impl Table {
         self.by_prefix = OnceLock::new();
         self.attr_roots = OnceLock::new();
         self.canonical = OnceLock::new();
+        self.opened = OnceLock::new();
         self.generation += 1;
     }
 }
@@ -1230,6 +1240,14 @@ impl MountsRead<'_> {
             });
             roots
         })
+    }
+    fn opened(&self, index: usize) {
+        self.0
+            .opened
+            .get_or_init(|| (0..self.len()).map(|_| OnceLock::new()).collect())[index]
+            .get_or_init(|| {
+                OPENED.lock().unwrap().insert(self[index].guest.clone());
+            });
     }
     fn generation(&self) -> u64 {
         self.0.generation
@@ -2958,14 +2976,15 @@ impl HostPathView {
         let root = self
             .canonical_root
             .get_or_init(|| canonical_host(self.root).unwrap_or(Cow::Borrowed(self.root)));
-        let mounts = self
-            .visible
-            .mounts
-            .iter()
-            .chain(canonical)
-            .map(|(guest, host)| (guest.as_str(), host.as_path()));
+        let mounts = || {
+            self.visible
+                .mounts
+                .iter()
+                .chain(canonical)
+                .map(|(guest, host)| (guest.as_str(), host.as_path()))
+        };
         let alias = (root.as_os_str() != self.root.as_os_str()).then_some(("/", root.as_ref()));
-        for (guest, prefix) in mounts.chain([("/", self.root)]).chain(alias) {
+        for (guest, prefix) in mounts().chain([("/", self.root)]).chain(alias) {
             let len = prefix.as_os_str().len();
             if best.is_none_or(|(n, name, _)| len > n || (len == n && guest.len() < name.len()))
                 && let Some(rest) = strip_host_prefix(host, prefix)
@@ -2973,6 +2992,29 @@ impl HostPathView {
                 best = Some((len, guest, rest));
             }
         }
+        // A bind this process opened nothing through gives way to a mount it
+        // did, unless it is mounted below that one.
+        let opened = OPENED.lock().unwrap();
+        if best.is_some_and(|(_, guest, _)| guest != "/" && !opened.contains(guest)) {
+            let showing: Vec<_> = mounts()
+                .filter_map(|(guest, prefix)| {
+                    let rest = strip_host_prefix(host, prefix)?;
+                    Some((prefix.as_os_str().len(), guest, rest))
+                })
+                .collect();
+            let reached = |guest: &str| {
+                showing
+                    .iter()
+                    .any(|(_, at, _)| opened.contains(*at) && below(at, guest).is_some())
+            };
+            best = showing
+                .iter()
+                .filter(|(_, guest, _)| reached(guest))
+                .max_by_key(|(len, guest, _)| (*len, std::cmp::Reverse(guest.len())))
+                .copied()
+                .or(best);
+        }
+        drop(opened);
         let (_, guest, rest) = best?;
         Some(if rest.as_os_str().is_empty() {
             guest.to_owned()
@@ -3778,6 +3820,9 @@ pub(crate) fn test_view() -> (std::sync::MutexGuard<'static, ()>, &'static Path)
         init(&root, Some(&map)).unwrap();
         dir
     });
+    // What an earlier test opened names no file of this one.
+    OPENED.lock().unwrap().clear();
+    drop(vfs().mounts.write());
     (guard, dir)
 }
 
