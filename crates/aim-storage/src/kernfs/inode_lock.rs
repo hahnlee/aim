@@ -105,6 +105,7 @@ pub(super) fn wake_word(word: &AtomicU32) {
 }
 
 /// Zero-initialized process ownership for shared kernel records.
+#[derive(Default)]
 #[repr(transparent)]
 pub struct ProcessLock(AtomicU64);
 impl ProcessLock {

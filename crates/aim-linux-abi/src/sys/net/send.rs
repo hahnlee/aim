@@ -435,7 +435,7 @@ fn authenticated_destination(socket: &Sock, destination: Option<&[u8]>) -> bool 
     };
     match destination {
         Some(addr) => addr == endpoint,
-        None => socket.peer.lock().unwrap().as_deref() == Some(endpoint.as_slice()),
+        None => socket.peer.get().as_deref() == Some(endpoint.as_slice()),
     }
 }
 
@@ -644,7 +644,7 @@ pub(super) fn dhcp_to_router(
     let Family::Inet(o) = &s.family else {
         return None;
     };
-    if o.device.lock().unwrap().is_empty() {
+    if o.device.get().is_none() {
         return None;
     }
     let inet = |b: &[u8]| {
@@ -656,14 +656,14 @@ pub(super) fn dhcp_to_router(
         Some((p, l)) => inet(&user_try!(crate::sys::user_memory::read_exact(
             p, l as usize
         ))),
-        None if o.router.load(Ordering::Relaxed) => inet(s.peer.lock().unwrap().as_deref()?),
+        None if o.router.load(Ordering::Relaxed) => inet(s.peer.get().as_deref()?),
         None => host_inet_name(fd, true),
     };
     let (port, dst) = dst?;
     if port != crate::sys::dhcp::SERVER_PORT || !on_link(fd, o) {
         return None;
     }
-    let src = match s.local.lock().unwrap().as_deref() {
+    let src = match s.local.get().as_deref() {
         Some(local) => [local[4], local[5], local[6], local[7]],
         None => host_inet_name(fd, false).map_or([0; 4], |(_, a)| a),
     };

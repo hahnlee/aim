@@ -674,7 +674,7 @@ pub(super) fn receive(
                 flags: first_flags | if len > cap { libc::MSG_TRUNC } else { 0 },
                 ctrl: hctrl,
                 cred: passcred.then_some(c),
-                name: s.peer.lock().unwrap().clone(),
+                name: s.peer.get(),
             })
         }
     }

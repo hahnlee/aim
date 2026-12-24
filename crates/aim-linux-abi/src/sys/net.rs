@@ -22,9 +22,9 @@
 //! - **Recognition across processes:** SEQPACKET and datagram sockets carry
 //!   a marker (the SO_LINGER time, unused while lingering is off); sockets
 //!   guest-init created are listed in `<runtime>/sockets`.
-//! - **Options Darwin has no place for:** an AF_INET/AF_INET6 socket given
-//!   SO_MARK, SO_BINDTODEVICE or TCP_USER_TIMEOUT gets an entry holding
-//!   them (`Family::Inet`); SO_BINDTODEVICE also binds the host socket to
+//! - **State Darwin has no place for** (SO_MARK, SO_BINDTODEVICE, a kept
+//!   error, ...) is shared by the processes that hold the socket
+//!   ([`State`]). SO_BINDTODEVICE also binds the host socket to
 //!   the host interface behind the device (`IP_BOUND_IF`), and
 //!   TCP_USER_TIMEOUT sets Darwin's `TCP_RXT_CONNDROPTIME` in seconds. A datagram socket
 //!   connected to port 0 is connected to the discard port on the host.
@@ -32,8 +32,10 @@
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use aim_storage::socket_state::{Slot, SocketState, Values};
 
 use super::fdtab::{self, Kind};
 use crate::errno::{self, EAGAIN, EBADF, EINVAL};
@@ -88,7 +90,7 @@ use message::recvmsg_one;
 pub use message::{recvmmsg, recvmsg, sendmmsg, sendmsg};
 pub(super) use options::rebind_devices;
 pub use options::setsockopt;
-use options::{IPPROTO_TCP, bind_host_interface};
+use options::{IPPROTO_TCP, bind_host_interface, watch_devices};
 pub use query_options::getsockopt;
 pub(super) use query_options::{Kept, Pending, kept, pending_error, shut_directions, unconnected};
 pub(super) use receive::fionread;
@@ -156,34 +158,13 @@ pub enum Family {
     Packet(Arc<super::packet::Socket>),
 }
 
-/// SO_MARK, SO_BINDTODEVICE and IP_MULTICAST_ALL of an AF_INET/AF_INET6
-/// socket, whether it is connected to port 0 (`datagram_to_port_zero`) or
-/// to the virtual DHCP server (`connect_to_router`), whether it is an IPv4
-/// ping socket (`recv_ping`), and whether a stream connect is in progress
-/// (`reconnect`).
+/// An AF_INET/AF_INET6 socket.
 #[derive(Default)]
 pub struct InetOpts {
     bpf_groups: Mutex<Vec<String>>,
     domain: u32,
     protocol: u32,
-    mark: std::sync::atomic::AtomicU32,
-    device: Mutex<String>,
-    /// IP_MULTICAST_ALL cleared (Linux sets it on a new socket).
-    multicast_own: AtomicBool,
-    /// TCP_USER_TIMEOUT in milliseconds, as set.
-    user_timeout: std::sync::atomic::AtomicU32,
-    /// TCP_MAXSEG as set (`user_mss`; 0: none).
-    user_mss: std::sync::atomic::AtomicU32,
-    port_zero: AtomicBool,
-    router: AtomicBool,
-    /// A UDP receive queue on the virtual link, rather than the host network.
-    link_udp: AtomicBool,
-    /// SO_REUSEPORT as requested (host SO_REUSEADDR also enables it).
-    reuseport: AtomicBool,
-    icmp4: AtomicBool,
-    /// Linux's `SS_CONNECTING`: a connect started (EINPROGRESS, or a
-    /// blocking one interrupted) whose result no connect has reported yet.
-    connecting: AtomicBool,
+    state: Arc<State>,
 }
 
 /// A socket's Linux state: an AF_UNIX socket's, or another family's.
@@ -192,46 +173,47 @@ pub struct Sock {
     pub family: Family,
     pub(super) inode_allocation: Mutex<Option<aim_storage::socket_inode::Receipt>>,
     inet_owner: Mutex<Option<SocketMetadata>>,
-    /// SO_PASSCRED: attach SCM_CREDENTIALS to received messages.
-    passcred: AtomicBool,
-    /// The receive timestamps asked for (SO_TIMESTAMP and SO_TIMESTAMPNS,
-    /// old or new): `STAMP_*`.
-    stamp: std::sync::atomic::AtomicU8,
+    state: Arc<State>,
     /// Serializes framed receives, so one message is read whole.
     recv: Mutex<()>,
-    /// Listening (`TCP_LISTEN`): what SO_ACCEPTCONN reports, which Darwin
-    /// does not answer for AF_UNIX.
-    listening: AtomicBool,
-    /// A TCP, AF_UNIX stream or AF_UNIX seqpacket socket that may still
-    /// be unconnected: `TCP_CLOSE` with no shutdown, which `tcp_poll`,
-    /// `unix_poll` and `unix_dgram_poll` report as EPOLLOUT | EPOLLHUP and
-    /// Darwin as nothing. Cleared once its host socket is in another
-    /// state, which it never returns to: a closed connection stays shut.
-    unconnected: AtomicBool,
-    /// The shutdowns of an unconnected TCP socket, which `inet_shutdown`
-    /// records though it fails with ENOTCONN, where Darwin's records
-    /// none: Linux's `sk_shutdown` how in the low two bits, above them a
-    /// count of the calls, each of which wakes its waiters.
-    shutdown: std::sync::atomic::AtomicU32,
-    /// The error, a Linux errno, of a recvmmsg that had received messages
-    /// already: `do_recvmmsg` writes it back to `sk_err`, for the next
-    /// receive, send, SO_ERROR or poll to report.
-    kept_error: std::sync::atomic::AtomicI32,
-    /// An AF_UNIX datagram socket whose connected peer closed, which
-    /// Darwin reports as an ECONNRESET socket error and Linux as no error
-    /// at all: the next send without an address fails with ECONNREFUSED
-    /// and disconnects it (`unix_dgram_sendmsg`).
-    peer_gone: AtomicBool,
     /// An AF_UNIX datagram socket whose last datagram its peer refused.
     full: Mutex<Option<room::Full>>,
-    /// An AF_UNIX stream or seqpacket socket's host send buffer size, 0
-    /// once [`Sock::peer_reset`] was reported or for any other socket.
-    /// Darwin takes the bytes its peer has not read off the size, and
-    /// leaves them off when the peer closes.
-    send_space: std::sync::atomic::AtomicU32,
-    /// Linux sockaddr of the local and peer names, when known.
-    local: Mutex<Option<Vec<u8>>>,
-    peer: Mutex<Option<Vec<u8>>>,
+}
+
+/// The state every holder of a socket shares, in its inode record's slot;
+/// until it has a record, this process's own.
+#[derive(Default)]
+struct State {
+    own: SocketState,
+    shared: OnceLock<Slot>,
+}
+
+impl std::ops::Deref for State {
+    type Target = SocketState;
+    fn deref(&self) -> &SocketState {
+        self.shared.get().map_or(&self.own, |slot| slot)
+    }
+}
+
+impl std::ops::Deref for InetOpts {
+    type Target = SocketState;
+    fn deref(&self) -> &SocketState {
+        &self.state
+    }
+}
+
+impl InetOpts {
+    /// The device it is bound to, or "".
+    fn device_name(&self) -> String {
+        String::from_utf8_lossy(&self.device.get().unwrap_or_default()).into_owned()
+    }
+}
+
+impl std::ops::Deref for Sock {
+    type Target = SocketState;
+    fn deref(&self) -> &SocketState {
+        &self.state
+    }
 }
 
 impl Sock {
@@ -249,6 +231,17 @@ impl Sock {
     /// An AF_INET or AF_INET6 stream socket: TCP.
     pub(super) fn tcp(&self) -> bool {
         self.ty == SockType::Stream && matches!(self.family, Family::Inet(_))
+    }
+
+    /// Whether a recvmmsg kept an error (`sk_err`) no call reported yet.
+    pub(super) fn keeps_error(&self) -> bool {
+        self.kept_error.load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether both are the same socket, which a process can hold as
+    /// several: one it sent to itself, say.
+    pub(super) fn same(&self, other: &Sock) -> bool {
+        std::ptr::eq::<SocketState>(&**self, &**other)
     }
 
     /// The AF_UNIX socket of host socket `fd`.
@@ -285,23 +278,19 @@ impl Sock {
             (SockType::Stream, Family::Inet(_) | Family::Unix)
                 | (SockType::SeqPacket, Family::Unix)
         );
+        let state = match &family {
+            Family::Inet(options) => options.state.clone(),
+            _ => Arc::default(),
+        };
+        state.unconnected.store(connection, Ordering::Relaxed);
         Arc::new(Sock {
             ty,
             family,
             inode_allocation: Mutex::new(None),
             inet_owner: Mutex::new(None),
-            passcred: AtomicBool::new(false),
-            stamp: std::sync::atomic::AtomicU8::new(0),
+            state,
             recv: Mutex::new(()),
-            listening: AtomicBool::new(false),
-            unconnected: AtomicBool::new(connection),
-            shutdown: std::sync::atomic::AtomicU32::new(0),
-            kept_error: std::sync::atomic::AtomicI32::new(0),
-            peer_gone: AtomicBool::new(false),
             full: Mutex::new(None),
-            send_space: std::sync::atomic::AtomicU32::new(0),
-            local: Mutex::new(None),
-            peer: Mutex::new(None),
         })
     }
 }
@@ -322,15 +311,14 @@ pub(super) fn save_sock(s: &Sock, w: &mut super::fork_state::Writer) {
         w.u64(owner.inode);
         w.u64(owner.cookie);
     });
-    w.bool(s.passcred.load(std::sync::atomic::Ordering::Relaxed));
-    w.u32(s.stamp.load(Ordering::Relaxed) as u32);
-    w.bool(s.listening.load(Ordering::Relaxed));
-    w.u32(s.shutdown.load(Ordering::Relaxed));
-    w.i32(s.kept_error.load(Ordering::Relaxed));
-    w.bool(s.peer_gone.load(Ordering::Relaxed));
-    w.u32(s.send_space.load(Ordering::Relaxed));
-    w.opt(s.local.lock().unwrap().as_deref(), |w, a| w.bytes(a));
-    w.opt(s.peer.lock().unwrap().as_deref(), |w, a| w.bytes(a));
+    w.opt(s.state.shared.get(), |w, slot| w.u64(slot.index() as u64));
+    if s.state.shared.get().is_none() {
+        let values = s.values();
+        values.fields.iter().for_each(|&v| w.u32(v));
+        for name in values.names {
+            w.opt(name, |w, name| w.bytes(&name));
+        }
+    }
     match &s.family {
         Family::Unix => w.u32(0),
         Family::Inet(o) => {
@@ -338,16 +326,6 @@ pub(super) fn save_sock(s: &Sock, w: &mut super::fork_state::Writer) {
             w.u32(o.domain);
             w.u32(o.protocol);
             w.bytes(o.bpf_groups.lock().unwrap().join("\n").as_bytes());
-            w.u32(o.mark.load(Ordering::Relaxed));
-            w.bytes(o.device.lock().unwrap().as_bytes());
-            w.bool(o.port_zero.load(Ordering::Relaxed));
-            w.bool(o.router.load(Ordering::Relaxed));
-            w.bool(o.link_udp.load(Ordering::Relaxed));
-            w.bool(o.reuseport.load(Ordering::Relaxed));
-            w.bool(o.icmp4.load(Ordering::Relaxed));
-            w.bool(o.multicast_own.load(Ordering::Relaxed));
-            w.u32(o.user_timeout.load(Ordering::Relaxed));
-            w.u32(o.user_mss.load(Ordering::Relaxed));
         }
         Family::Netlink(n) => {
             w.u32(2);
@@ -381,15 +359,11 @@ pub(super) fn load_sock(r: &mut super::fork_state::Reader) -> Arc<Sock> {
         port_zero: false,
         tcp: None,
     });
-    let passcred = r.bool();
-    let stamp = r.u32() as u8;
-    let listening = r.bool();
-    let shutdown = r.u32();
-    let kept_error = r.i32();
-    let peer_gone = r.bool();
-    let send_space = r.u32();
-    let local = r.opt(|r| r.bytes());
-    let peer = r.opt(|r| r.bytes());
+    let slot = r.opt(|r| r.u64() as usize);
+    let values = slot.is_none().then(|| Values {
+        fields: std::array::from_fn(|_| r.u32()),
+        names: std::array::from_fn(|_| r.opt(|r| r.bytes())),
+    });
     let family = match r.u32() {
         1 => {
             let o = InetOpts {
@@ -402,16 +376,6 @@ pub(super) fn load_sock(r: &mut super::fork_state::Reader) -> Arc<Sock> {
                 .lines()
                 .map(str::to_owned)
                 .collect();
-            o.mark.store(r.u32(), Ordering::Relaxed);
-            *o.device.lock().unwrap() = String::from_utf8_lossy(&r.bytes()).into_owned();
-            o.port_zero.store(r.bool(), Ordering::Relaxed);
-            o.router.store(r.bool(), Ordering::Relaxed);
-            o.link_udp.store(r.bool(), Ordering::Relaxed);
-            o.reuseport.store(r.bool(), Ordering::Relaxed);
-            o.icmp4.store(r.bool(), Ordering::Relaxed);
-            o.multicast_own.store(r.bool(), Ordering::Relaxed);
-            o.user_timeout.store(r.u32(), Ordering::Relaxed);
-            o.user_mss.store(r.u32(), Ordering::Relaxed);
             Family::Inet(o)
         }
         2 => Family::Netlink(super::netlink::Socket::load(r)),
@@ -421,15 +385,13 @@ pub(super) fn load_sock(r: &mut super::fork_state::Reader) -> Arc<Sock> {
     let s = Sock::of(ty, family);
     *s.inode_allocation.lock().unwrap() = inode_allocation;
     *s.inet_owner.lock().unwrap() = inet_owner;
-    s.passcred.store(passcred, Ordering::Relaxed);
-    s.stamp.store(stamp, Ordering::Relaxed);
-    s.listening.store(listening, Ordering::Relaxed);
-    s.shutdown.store(shutdown, Ordering::Relaxed);
-    s.kept_error.store(kept_error, Ordering::Relaxed);
-    s.peer_gone.store(peer_gone, Ordering::Relaxed);
-    s.send_space.store(send_space, Ordering::Relaxed);
-    *s.local.lock().unwrap() = local;
-    *s.peer.lock().unwrap() = peer;
+    if let Some(slot) = slot {
+        let slot = socket_inode::slot(slot).expect("a held socket's state");
+        let _ = s.state.shared.set(slot);
+    }
+    if let Some(values) = values {
+        s.set(&values);
+    }
     s
 }
 

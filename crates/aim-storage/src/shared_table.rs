@@ -10,7 +10,7 @@ impl<const N: usize> MemoryStripe<N> {
     // Keep selectors together. A lookup in a newly started process faults
     // in only the index and matching payload, even for multi-page tables.
     const STRIDE: usize = 8 + 2 * N;
-    const LIMIT: usize = crate::kernfs::table::CAPACITY / Self::STRIDE;
+    pub(crate) const LIMIT: usize = crate::kernfs::table::CAPACITY / Self::STRIDE;
     const DATA: usize = Self::LIMIT * 8;
 
     pub fn access<T>(
@@ -20,6 +20,18 @@ impl<const N: usize> MemoryStripe<N> {
         decode: impl FnMut(&[u8; N]) -> io::Result<Option<T>>,
     ) -> io::Result<Option<T>> {
         self.find(None, update, remove, decode)
+    }
+
+    /// The position `decode`'s record keeps until it is removed.
+    pub(crate) fn position(
+        &mut self,
+        mut decode: impl FnMut(&[u8; N]) -> io::Result<bool>,
+    ) -> io::Result<Option<usize>> {
+        let records = self.0.data() as usize + Self::DATA;
+        self.find(None, None, false, |bytes| {
+            let position = (bytes.as_ptr() as usize - records) / (2 * N);
+            Ok(decode(bytes)?.then_some(position))
+        })
     }
 
     // The low word is the selector, the high word the record's first four

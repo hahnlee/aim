@@ -103,7 +103,7 @@ pub fn adopt(fd: i32) {
     };
     let s = Sock::new(fd, ty);
     s.passcred.store(passcred, Ordering::Relaxed);
-    *s.local.lock().unwrap() = local;
+    s.local.set(local.as_deref());
     fdtab::insert(fd, Kind::Sock(s));
 }
 

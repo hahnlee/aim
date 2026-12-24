@@ -1,5 +1,6 @@
 //! Socket inode allocation shared by native init and the Linux syscall owner.
 use crate::shared_table::{Kind, MemoryStripe, Records};
+use crate::socket_state::{Slot, SocketState};
 use std::{io, os::fd::RawFd, path::Path};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -129,6 +130,7 @@ fn decode(bytes: &[u8], receipt: Receipt) -> io::Result<Record> {
 }
 const BLOCK: usize = 252;
 const PAYLOAD: usize = BLOCK - 56;
+pub(crate) const LIMIT: usize = MemoryStripe::<BLOCK>::LIMIT;
 
 /// Each receipt selects one allocation, even when Darwin reuses a socket address.
 pub struct Table {
@@ -156,7 +158,27 @@ impl Table {
         if record.mode & !0o7777 != 0 {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        self.access(Some(record), false).map(drop)
+        if self.access(Some(record), false)?.is_none() {
+            self.slot()?.clear();
+        }
+        Ok(())
+    }
+    /// The recorded socket's Linux state, which is `state` if no holder of
+    /// the socket has filled it yet.
+    pub fn state(&mut self, state: &SocketState) -> io::Result<Slot> {
+        let slot = self.slot()?;
+        slot.fill(state);
+        Ok(slot)
+    }
+    fn slot(&mut self) -> io::Result<Slot> {
+        let key = self.receipt.to_bytes();
+        let position = self
+            .stripe
+            .position(|b| Ok(b[8..48] == key && &b[..8] != b"SOCKCG01"))?;
+        Slot::of(
+            self.stripe.0.pin(),
+            position.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?,
+        )
     }
     /// Immutable INET cgroup ancestry. Publish block zero last so a failed
     /// allocation cannot expose an incomplete list to a receiving process.

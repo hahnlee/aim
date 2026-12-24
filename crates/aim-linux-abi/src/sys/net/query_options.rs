@@ -157,8 +157,8 @@ pub(in crate::sys) struct Kept {
 /// [`Kept`] of `s` on host socket `fd`, if any: an unconnected socket's
 /// readiness, the shutdowns recorded where Darwin's failed with ENOTCONN
 /// (`RCV_SHUTDOWN` readable, both hung up), and the error a recvmmsg kept
-/// (EPOLLERR, for no wakeup: only a level-triggered interest reports it,
-/// as `ep_send_events` keeps one on the ready list).
+/// (EPOLLERR, for no wakeup: only a level-triggered interest reports it
+/// alone, as `ep_send_events` keeps one on the ready list).
 pub(in crate::sys) fn kept(s: &Sock, fd: i32) -> Option<Kept> {
     const IN: u32 = 0x1 | 0x40 | 0x2000;
     const OUT: u32 = 0x4 | 0x100;
@@ -246,7 +246,7 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
                 } as i32);
             }
             (1, L_SO_BINDTODEVICE, Family::Inet(o)) => {
-                let mut n = o.device.lock().unwrap().as_bytes().to_vec();
+                let mut n = o.device.get().unwrap_or_default();
                 n.push(0);
                 return put_opt(&n, val, len);
             }

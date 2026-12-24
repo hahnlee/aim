@@ -566,7 +566,7 @@ pub(in crate::sys) fn wake_full(sock: &Arc<crate::sys::net::Sock>) {
             .collect();
         if writers
             .into_iter()
-            .any(|fd| matches!(fdtab::get(fd), Some(Kind::Sock(s)) if Arc::ptr_eq(&s, sock)))
+            .any(|fd| matches!(fdtab::get(fd), Some(Kind::Sock(s)) if s.same(sock)))
         {
             // EBADF: closed since.
             wake(epfd);
@@ -581,7 +581,7 @@ pub(in crate::sys) fn wake_kept(sock: &Arc<crate::sys::net::Sock>) {
         let Kind::Epoll(ep) = kind else { continue };
         let reports = kept_interests(&ep)
             .iter()
-            .any(|(fd, _)| matches!(fdtab::get(*fd), Some(Kind::Sock(s)) if Arc::ptr_eq(&s, sock)));
+            .any(|(fd, _)| matches!(fdtab::get(*fd), Some(Kind::Sock(s)) if s.same(sock)));
         if reports {
             // EBADF: closed since.
             wake(epfd);

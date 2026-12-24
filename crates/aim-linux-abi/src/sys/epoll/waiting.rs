@@ -674,6 +674,13 @@ pub(super) fn ready(
         out.push((fd, b, i.data));
     }
     drop(interest);
+    // `ep_send_events` polls what it reports anew: an error a socket kept,
+    // which wakes no edge of its own, comes with any other event.
+    for (fd, b, _) in &mut out {
+        if matches!(fdtab::get(*fd), Some(Kind::Sock(s)) if s.keeps_error()) {
+            *b |= EPOLLERR;
+        }
+    }
     use std::os::fd::AsRawFd;
     let mut retired = Vec::new();
     let mut ptys = ep.ptys.lock().unwrap();

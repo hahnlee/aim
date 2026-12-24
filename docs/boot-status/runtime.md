@@ -172,7 +172,8 @@ with the error's EPOLLERR (#2780), as does a raw socket's read; a recvmmsg that
 received messages keeps a later error for the next call, of any socket (a stream
 socket's receive returns it once nothing is queued, an AF_UNIX datagram or
 seqpacket one's before what is, #2932), which
-poll and a level-triggered epoll interest report; a closed TCP connection
+poll and a level-triggered epoll interest report, an edge-triggered one with
+its next event; a closed TCP connection
 polls IN|OUT|HUP as `tcp_done` shuts it both ways (#2713), never Darwin's
 POLLPRI|POLLRDBAND at EOF, nor a TCP socket's POLLWRBAND (#2918), to select as
 well. A TCP, AF_UNIX stream or
@@ -191,9 +192,16 @@ edge-triggered once per
 change, a shutdown included: its shutdown is recorded, as `inet_shutdown` (with
 ENOTCONN, an unconnected UDP socket's too, #2921) and `unix_shutdown` (with success, in any state Darwin's fails in:
 unconnected, listening, its peer closed) do, so SHUT_RD adds IN|RDHUP; a
-waiter already blocked is not woken by it; a fork child copies the record and
-a recvmmsg's kept error, an exec or SCM_RIGHTS receiver does not (#2781,
-#2919). A shut AF_UNIX or datagram socket that is writable is
+waiter already blocked in another process is not woken by it (#3530). What
+Linux keeps in the `struct sock` and Darwin has no place for (the recorded
+shutdown, a kept error, a closed datagram peer, SO_PASSCRED, SO_MARK, the bound
+device, port 0, the names) is one record beside the socket's inode record, which
+a fork child, an execed program and a receiver over SCM_RIGHTS or binder read
+and change like its creator. Each process used to keep its own: a fork child
+got a copy, and the others rebuilt a default one from the host socket, which
+knows none of it (#2931). A socket still finds only its own record, not its
+peer's (#3530), and one left open by an exiting process keeps its record until
+the guest stops (#3531). A shut AF_UNIX or datagram socket that is writable is
 POLLWRBAND too, and epoll reports EPOLLWRBAND, alone or with EPOLLOUT, for a
 writable datagram or AF_UNIX socket only (#2925). A stream or seqpacket peer's close with data unread is not
 ECONNRESET/POLLERR, as Linux's `unix_release_sock` makes it. An AF_UNIX datagram

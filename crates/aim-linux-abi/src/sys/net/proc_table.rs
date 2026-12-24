@@ -206,10 +206,10 @@ pub(crate) fn metadata() -> Result<Vec<SocketMetadata>, Errno> {
                 value
             })
         };
-        owner.local = copied(socket.local.lock().unwrap().clone());
+        owner.local = copied(socket.local.get());
         if let Family::Inet(options) = &socket.family {
             if options.router.load(Ordering::Relaxed) {
-                owner.peer = copied(socket.peer.lock().unwrap().clone());
+                owner.peer = copied(socket.peer.get());
             }
             owner.port_zero = options.port_zero.load(Ordering::Relaxed);
         }
@@ -656,7 +656,7 @@ pub(crate) fn unix_metadata() -> Result<Vec<UnixMetadata>, Errno> {
         if !matches!(s.family, Family::Unix) {
             continue;
         }
-        let name = s.local.lock().unwrap().clone();
+        let name = s.local.get();
         let Some(addr) = name.filter(|v| super::is_abstract(v)) else {
             continue;
         };

@@ -810,24 +810,32 @@ fn orphaned_linux_run(root: &Path, args: &[&str], admit: impl FnOnce(i32)) -> (V
     (out.join().unwrap(), err.join().unwrap())
 }
 
-#[test]
-fn socket_inode_owner_is_shared_across_real_guest_fork() {
+/// As `check`, with the binder host that carries a sent socket's record, as
+/// in a boot.
+fn check_with_binder(name: &str) {
     let Some(root) = root() else { return };
-    // A socket's owner travels with it through the binder host, as in a boot.
-    let binder = format!("dev.aim.test.process-scm.{}", std::process::id());
+    let binder = format!("dev.aim.test.process-{name}.{}", std::process::id());
     let _server = aim_binder_host::server::Server::start(&binder).expect("binder host");
-    let out = linux_run(
-        root,
-        &["--binder", &binder, PROGRAM, "socket_inode_owner_fork"],
-        |_| {},
-    );
+    let out = linux_run(root, &["--binder", &binder, PROGRAM, name], |_| {});
     assert!(
         out.status.success()
-            && String::from_utf8_lossy(&out.stdout).contains("ok socket_inode_owner_fork\n"),
-        "{:?}\n{}",
+            && String::from_utf8_lossy(&out.stdout).contains(&format!("ok {name}\n")),
+        "{name}: {:?}\n{}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn socket_inode_owner_is_shared_across_real_guest_fork() {
+    check_with_binder("socket_inode_owner_fork");
+}
+
+/// A fork child, an execed program and a receiver of SCM_RIGHTS see and
+/// change the same socket state as its creator (`struct sock`).
+#[test]
+fn every_holder_of_a_socket_shares_its_state() {
+    check_with_binder("socket_state_shared");
 }
 
 /// Linux retains blocked default-disposition SIGCHLD for synchronous waits,

@@ -1,7 +1,7 @@
 //! Host waits on sockets whose shutdown the layer records because Darwin's
 //! fails ([`super::shutdown`]). Nothing ends such a wait on the host, so its
 //! thread publishes it, and the shutdown interrupts it (`sk_state_change`).
-use super::Sock;
+use super::{Sock, SocketState};
 use crate::sys::thread::{self, Thread};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -14,6 +14,11 @@ static SHUTDOWNS: AtomicU64 = AtomicU64::new(0);
 /// looked at its sockets. Zero is none.
 pub(in crate::sys) struct Wait(&'static Thread, u64);
 
+/// The same for every description of the socket.
+fn address(s: &Sock) -> u64 {
+    std::ptr::from_ref::<SocketState>(s) as u64
+}
+
 impl Wait {
     fn publish(value: u64) -> Option<Self> {
         let th = thread::current()?;
@@ -23,7 +28,7 @@ impl Wait {
 
     /// Before the check of `s`'s shutdown that a receive waits after.
     pub(super) fn receive(s: &Sock) -> Option<Self> {
-        Self::publish(std::ptr::from_ref(s) as u64)
+        Self::publish(address(s))
     }
 
     /// Before the check of its sockets that a poll waits after.
@@ -47,7 +52,7 @@ impl Drop for Wait {
 /// its shutdown before the one just recorded.
 pub(super) fn wake(s: &Sock, receive: bool) {
     let recorded = SHUTDOWNS.fetch_add(1, SeqCst) + 1;
-    let socket = std::ptr::from_ref(s) as u64;
+    let socket = address(s);
     let started = Instant::now();
     loop {
         let waiting = thread::with_table(|table| {
