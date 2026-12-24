@@ -234,8 +234,10 @@ syscall layer was written, and how the layer answers it.
   layer defers bionic's stack-teardown `munmap`.
 - **futex:** an in-process waiter table for private futexes,
   covering bitsets, requeue and exact counts, with kqueue timeouts that have
-  no leeway. `os_sync` SHARED is for MAP_SHARED memory. The flavour follows
-  the mapping, not FUTEX_PRIVATE_FLAG.
+  no leeway. A non-private op on MAP_SHARED memory uses a table that all
+  processes share, keyed by backing object and offset. Its waiters sleep on
+  words of their own: `__ulock_wake` on the futex word cannot tell how many
+  it woke, or choose by bitset.
 - **Signals:** Linux frames are built for guest handlers, and
   faults are classified through the VM map to give exact SIGSEGV/SIGBUS codes
   and addresses. `rt_sigreturn` goes through a trap. A fault round trip costs

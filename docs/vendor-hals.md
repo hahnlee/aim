@@ -226,9 +226,6 @@ version `1.0.0.0` and the modem's activity times, which are constants.
     to binder calls;
   - sensorservice cannot yet create its event queue, so the sensors HAL is
     exercised end to end only by the example client.
-- The syscall layer's shared futexes have no bitsets (Darwin's shared
-  `__ulock` has none). A bitset wait is treated as a plain wait, which
-  gives spurious wakeups that libfmq tolerates.
 - Before `apex.all.ready`, libvintf reads the vendor APEXes' VINTF
   fragments from `/bootstrap-apex`, which lists only the `vendorBootstrap`
   ones (the gatekeeper HAL); the others' `addService` is refused until

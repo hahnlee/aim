@@ -454,18 +454,16 @@ log is the layer's (`sys/kmsg.rs`): guest-init creates its ring, an empty
 - `__system_property_wait` and `__system_property_wait_any` sleep with
   **non-private** `FUTEX_WAIT_BITSET` (`FUTEX_BITSET_MATCH_ANY`) on a
   serial word, and have a timeout when one is given.
-  - The layer must wait with `__ulock_wait2(UL_COMPARE_AND_WAIT_SHARED, ...)`.
-  - The flavour must follow the **mapping** (`MAP_SHARED` file or shm), not
-    `FUTEX_PRIVATE_FLAG`. `experiments/p0/03-futex` (removed; see git
-    history): SHARED and non-shared waiters are separate namespaces.
-  - `sys/futex.rs` picks the flavour from the flag today. That works for
-    bionic's property waits, which use the shared op, but breaks for private
-    ops on shared memory.
-- guest-init wakes with `__ulock_wake(UL_COMPARE_AND_WAIT_SHARED |
-  ULF_WAKE_ALL)` on its own mapping (`SharedAreaWaker`,
-  `futex::UlockShared`). This happens after every add (global serial at
-  offset 4 of `properties_serial`) and every update (the `prop_info` serial
-  word, then the global serial).
+  - The layer enters the waiter in the table of shared futexes
+    (`aim_storage::futex`), which every process maps.
+  - It uses the table for a non-private op on a `MAP_SHARED` mapping. A
+    private op on shared memory reaches only its own process, as on Linux.
+- guest-init wakes the word through its own mapping (`SharedAreaWaker`,
+  `futex::UlockShared`): the guest waiters in the table, and host readers
+  with `__ulock_wake(UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL)`. This
+  happens after every add (global serial at offset 4 of
+  `properties_serial`) and every update (the `prop_info` serial word, then
+  the global serial).
   - The key is the backing object and offset, so the addresses may differ.
   - `tests/property_service.rs` checks a wake across two mappings of one
     file.

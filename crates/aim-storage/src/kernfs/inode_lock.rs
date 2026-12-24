@@ -31,7 +31,7 @@ impl Drop for InodeLock<'_> {
     }
 }
 
-pub(super) fn current() -> io::Result<u64> {
+pub(crate) fn current() -> io::Result<u64> {
     static ID: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
     let cached = ID.load(Relaxed);
@@ -45,7 +45,7 @@ pub(super) fn current() -> io::Result<u64> {
 
 // Only proven exit or replacement permits takeover. A failed inspection
 // (including a permission error) must never revoke a living owner's lock.
-pub(super) fn gone(id: u64) -> io::Result<bool> {
+pub(crate) fn gone(id: u64) -> io::Result<bool> {
     let pid = id as i32;
     let status = ProcessIdentity::metadata_strict(pid).and_then(|info| {
         if info.pbi_status == libc::SZOMB {

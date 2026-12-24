@@ -695,6 +695,12 @@ fn zombie_pidfds() {
     check("t_pidfd_zombie", &[]);
 }
 
+/// FUTEX_WAKE of waiters in other processes: counts and bitsets (#3554).
+#[test]
+fn shared_futex_counts() {
+    check("t_futex_shared", &[]);
+}
+
 /// Signals that arrive while a thread enters a blocking call (#3451).
 #[test]
 fn signals_before_a_wait() {

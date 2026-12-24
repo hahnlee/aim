@@ -4,14 +4,10 @@
 //!   memory) use an in-process waiter table: exact wake counts, bitsets,
 //!   requeue, wake-op and priority-inheritance locks. Waiters block on their
 //!   thread's parker, so guest signals and precise deadlines interrupt them.
-//! - A non-private op on MAP_SHARED memory uses Darwin's shared `__ulock`
-//!   flavour, which other processes (and the host property service) wake
-//!   with UL_COMPARE_AND_WAIT_SHARED. The flavour follows the mapping, as
-//!   Linux keys a non-private futex by its backing object; `os_sync` keeps
-//!   the shared and private flavours apart. It has no bitsets: a bitset
-//!   wake wakes waiters of any bitset (spuriously, for the others), so a
-//!   bitset wake of fewer than all waiters may miss its target. Cross-process
-//!   bitset users (libfmq's EventFlag) wake all.
+//! - A non-private op on MAP_SHARED memory uses a table in memory shared by
+//!   all processes (`aim_storage::futex`), which the host property service
+//!   wakes too. The table follows the mapping, as Linux keys a non-private
+//!   futex by its backing object.
 //!
 //! PI futexes hand ownership to the first waiter on unlock, as Linux does;
 //! there is no priority boosting (Darwin schedules the host threads).
@@ -19,6 +15,8 @@
 use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+
+use aim_storage::futex as shared;
 
 use super::clock::{Base, Deadline};
 use super::park;
@@ -49,7 +47,6 @@ const ETIMEDOUT: i64 = 110;
 const EDEADLK: i64 = 35;
 
 const UL_COMPARE_AND_WAIT_SHARED: u32 = 3;
-const ULF_WAKE_ALL: u32 = 0x100;
 const ULF_WAKE_THREAD: u32 = 0x200;
 const ULF_NO_ERRNO: u32 = 0x0100_0000;
 
@@ -527,15 +524,44 @@ fn mapping_is_shared(addr: u64) -> bool {
     kr == 0 && a <= addr && info[2] == VM_INHERIT_SHARE
 }
 
+/// Wait on a word in shared memory, in the table of all processes.
+fn shared_wait(addr: u64, val: u32, bitset: u32, deadline: Option<Deadline>) -> i64 {
+    let (table, key) = match shared_key(addr) {
+        Ok(found) => found,
+        Err(e) => return e,
+    };
+    let waiter = match table.enter(key, bitset) {
+        Ok(waiter) => waiter,
+        Err(e) => return table_error(e),
+    };
+    let r = match word(addr).load(SeqCst) {
+        Ok(v) if v == val => sleep(&waiter, deadline),
+        Ok(_) => -(EAGAIN as i64),
+        Err(e) => -(e as i64),
+    };
+    // Woken while leaving: the wake counts.
+    if waiter.leave() { 0 } else { r }
+}
+
+/// The table of waiters in shared memory and the key of `addr` in it.
+fn shared_key(addr: u64) -> Result<(&'static shared::Table, shared::Key), i64> {
+    // The page needs an object to be known by.
+    word(addr).load(SeqCst).map_err(|e| -(e as i64))?;
+    let key = shared::Key::of(addr).ok_or(-(EFAULT as i64))?;
+    Ok((shared::table().map_err(table_error)?, key))
+}
+
+fn table_error(e: std::io::Error) -> i64 {
+    -(crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64)
+}
+
 /// Wait in the kernel until woken, the deadline, or a guest signal. A
 /// guest signal wakes this thread's wait (ULF_WAKE_THREAD) while `armed`;
 /// the waiter checks the attention flag after arming, so a signal that
 /// comes before the kernel wait is seen there or reaches it. The wait is
 /// one kernel wait, so no wake is lost to a gap between waits.
-fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
-    if user_try!(word(addr).load(SeqCst)) != val {
-        return -(EAGAIN as i64);
-    }
+fn sleep(waiter: &shared::Waiter<'_>, deadline: Option<Deadline>) -> i64 {
+    let word = waiter.word();
     let th = thread::current();
     // SAFETY: this thread's own port.
     let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
@@ -544,11 +570,11 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
     // lock, so this ends as soon as the waiter runs on.
     let wake = || {
         while armed.load(SeqCst) {
-            // SAFETY: waking this waiter's thread on its futex word.
+            // SAFETY: waking this waiter's thread on its word.
             let r = unsafe {
                 __ulock_wake(
                     UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_THREAD | ULF_NO_ERRNO,
-                    addr as *mut _,
+                    word.as_ptr().cast(),
                     port as u64,
                 )
             };
@@ -560,6 +586,9 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
         }
     };
     let wait = || loop {
+        let Some(waiting) = waiter.waits() else {
+            return 0;
+        };
         let timeout = match deadline {
             Some(d) => match d.left() {
                 0 => return -ETIMEDOUT,
@@ -575,12 +604,12 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
         let r = if th.is_some_and(|t| t.sig.attn.load(SeqCst) != 0) {
             -libc::EINTR
         } else {
-            // SAFETY: waiting on a guest futex word in shared memory.
+            // SAFETY: waiting on the waiter's word in the shared table.
             unsafe {
                 __ulock_wait2(
                     UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO,
-                    addr as *mut _,
-                    val as u64,
+                    word.as_ptr().cast(),
+                    waiting as u64,
                     timeout,
                     0,
                 )
@@ -593,49 +622,50 @@ fn shared_wait(addr: u64, val: u32, deadline: Option<Deadline>) -> i64 {
             th.fork_wait.finish_wait(th);
         }
         match -r {
-            _ if r >= 0 => return 0,
-            libc::ETIMEDOUT => {}
+            // EFAULT: the word's page was paged out, and `waits` reads it.
+            _ if r >= 0 => {}
+            libc::ETIMEDOUT | libc::EFAULT => {}
             libc::EINTR => {
                 if th.is_some_and(signal::interrupted) {
                     return -(EINTR as i64);
                 }
-                if user_try!(word(addr).load(SeqCst)) != val {
-                    return 0;
-                }
             }
-            libc::EFAULT => return -(EFAULT as i64),
-            _ => return 0,
+            e => return -(crate::errno::from_darwin(e) as i64),
         }
     };
     signal::interruptible(&wake, wait).unwrap_or(-(EINTR as i64))
 }
 
-fn shared_wake(addr: u64, n: u32) -> i64 {
-    if n == 0 {
-        return 0;
-    }
-    let one = || {
-        // SAFETY: waking waiters of a guest futex word.
-        unsafe { __ulock_wake(UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, addr as *mut _, 0) == 0 }
+/// Wake up to `n` waiters whose bitsets match; returns how many were.
+fn shared_wake(addr: u64, n: u32, bitset: u32) -> i64 {
+    let (table, key) = match shared_key(addr) {
+        Ok(found) => found,
+        Err(e) => return e,
     };
-    if n > 64 {
-        // SAFETY: as above. Darwin does not count waiters for wake-all.
-        let r = unsafe {
-            __ulock_wake(
-                UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL | ULF_NO_ERRNO,
-                addr as *mut _,
-                0,
-            )
-        };
-        return (r == 0) as i64;
+    match table.wake(key, n, bitset) {
+        Ok(woken) => woken as i64,
+        Err(e) => table_error(e),
     }
-    (0..n).take_while(|_| one()).count() as i64
+}
+
+fn shared_requeue(addr: u64, nwake: u32, nreq: u32, addr2: u64, cmp: Option<u32>) -> i64 {
+    let ((table, key), (_, to)) = match (shared_key(addr), shared_key(addr2)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    if cmp.is_some() && Some(user_try!(word(addr).load(SeqCst))) != cmp {
+        return -(EAGAIN as i64);
+    }
+    match table.requeue(key, nwake, to, nreq) {
+        Ok(n) => n as i64,
+        Err(e) => table_error(e),
+    }
 }
 
 /// A non-private wake of one waiter (CLONE_CHILD_CLEARTID and robust lists).
 pub fn wake_one(addr: u64) {
     if mapping_is_shared(addr) {
-        shared_wake(addr, 1);
+        shared_wake(addr, 1, BITSET_ANY);
     } else {
         table_wake(addr, 1, BITSET_ANY);
     }
@@ -733,7 +763,13 @@ pub fn futex(a: [u64; 6]) -> i64 {
     if uaddr & 3 != 0 {
         return -(EINVAL as i64);
     }
-    let shared = || op_full & FUTEX_PRIVATE_FLAG == 0 && mapping_is_shared(uaddr);
+    // A non-private op looks up the page, so it must be accessible.
+    let shared = |addr: u64| {
+        if op_full & FUTEX_PRIVATE_FLAG != 0 {
+            return Ok(false);
+        }
+        word(addr).load(SeqCst).map(|_| mapping_is_shared(addr))
+    };
     match op {
         FUTEX_WAIT | FUTEX_WAIT_BITSET => {
             let bitset = if op == FUTEX_WAIT { BITSET_ANY } else { val3 };
@@ -744,12 +780,8 @@ pub fn futex(a: [u64; 6]) -> i64 {
                 Ok(d) => d,
                 Err(e) => return e,
             };
-            if shared() {
-                // Darwin's shared wait has no bitset, so any wake of the
-                // word wakes this waiter. That is a spurious wakeup, which
-                // futex callers must tolerate (libfmq's EventFlag rechecks
-                // its bits and waits again).
-                shared_wait(uaddr, val, d)
+            if user_try!(shared(uaddr)) {
+                shared_wait(uaddr, val, bitset, d)
             } else {
                 let check = || {
                     let current = user_try!(word(uaddr).load(SeqCst));
@@ -763,10 +795,8 @@ pub fn futex(a: [u64; 6]) -> i64 {
             if bitset == 0 {
                 return -(EINVAL as i64);
             }
-            if shared() {
-                // Waiters' bitsets are unknown here: a bitset wake wakes
-                // them all, so the one whose bits match is among them.
-                shared_wake(uaddr, if bitset == BITSET_ANY { val } else { u32::MAX })
+            if user_try!(shared(uaddr)) {
+                shared_wake(uaddr, val, bitset)
             } else {
                 table_wake(uaddr, val, bitset)
             }
@@ -776,36 +806,43 @@ pub fn futex(a: [u64; 6]) -> i64 {
             if nwake < 0 || nreq < 0 || uaddr2 & 3 != 0 {
                 return -(EINVAL as i64);
             }
+            let (nwake, nreq) = (nwake as u32, nreq as u32);
             let cmp = (op == FUTEX_CMP_REQUEUE).then_some(val3);
-            if shared() {
-                // Darwin cannot move waiters: wake them all (spuriously).
-                if cmp.is_some() && Some(user_try!(word(uaddr).load(SeqCst))) != cmp {
-                    return -(EAGAIN as i64);
+            match (user_try!(shared(uaddr)), user_try!(shared(uaddr2))) {
+                (true, true) => shared_requeue(uaddr, nwake, nreq, uaddr2, cmp),
+                (false, false) => table_requeue(uaddr, nwake, nreq, uaddr2, cmp),
+                // Between the tables: the waiters to move wake (spuriously).
+                (from, _) => {
+                    if cmp.is_some() && Some(user_try!(word(uaddr).load(SeqCst))) != cmp {
+                        return -(EAGAIN as i64);
+                    }
+                    if from {
+                        shared_wake(uaddr, nwake + nreq, BITSET_ANY)
+                    } else {
+                        table_wake(uaddr, nwake + nreq, BITSET_ANY)
+                    }
                 }
-                shared_wake(uaddr, u32::MAX)
-            } else {
-                table_requeue(uaddr, nwake as u32, nreq as u32, uaddr2, cmp)
             }
         }
         FUTEX_WAKE_OP => {
             if uaddr2 & 3 != 0 {
                 return -(EINVAL as i64);
             }
+            let (first, second) = (user_try!(shared(uaddr)), user_try!(shared(uaddr2)));
             let old = match wake_op_apply(uaddr2, val3) {
                 Ok(o) => o,
                 Err(e) => return e,
             };
-            let private = op_full & FUTEX_PRIVATE_FLAG != 0;
-            let wake = |addr: u64, n: u32| {
-                if !private && mapping_is_shared(addr) {
-                    shared_wake(addr, n)
+            let wake = |addr: u64, shared: bool, n: u32| {
+                if shared {
+                    shared_wake(addr, n, BITSET_ANY)
                 } else {
                     table_wake(addr, n, BITSET_ANY)
                 }
             };
-            let mut n = wake(uaddr, val);
+            let mut n = wake(uaddr, first, val);
             if wake_op_cmp(old, val3) {
-                n += wake(uaddr2, ts as u32);
+                n += wake(uaddr2, second, ts as u32);
             }
             n
         }
@@ -897,18 +934,16 @@ mod tests {
         };
         let (on_1, on_2) = (wait(1), wait(2));
         // Wake once both have passed the value check, as EventFlag does:
-        // set the bits in the word, then wake. A waiter that has trapped
-        // into the kernel but is not queued yet sees the new value there
-        // (the kernel compares under its lock), so the wake is never lost.
+        // set the bits in the word, then wake.
         let ports = [rx.recv().unwrap(), rx.recv().unwrap()];
         while !ports.iter().all(|&p| in_ulock_wait(p)) {
             assert!(!on_1.is_finished() && !on_2.is_finished());
             std::thread::yield_now();
         }
         word(word_addr).store(2, SeqCst).unwrap();
-        futex([word_addr, FUTEX_WAKE_BITSET, 1, 0, 0, 2]);
+        assert_eq!(futex([word_addr, FUTEX_WAKE_BITSET, 1, 0, 0, 2]), 1);
         assert_eq!(on_2.join().unwrap(), 0, "the waiter on bit 2 timed out");
-        // The other waiter wakes spuriously, which futex users tolerate.
+        assert_eq!(futex([word_addr, FUTEX_WAKE_BITSET, 1, 0, 0, 1]), 1);
         assert_eq!(on_1.join().unwrap(), 0);
         // SAFETY: our mapping.
         unsafe { libc::munmap(word_addr as *mut _, 16384) };
