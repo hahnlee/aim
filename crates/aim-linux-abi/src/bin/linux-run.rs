@@ -43,6 +43,8 @@ const USAGE: &str = "usage: linux-run [OPTIONS] PROGRAM [ARGS...]
   --vulkan DIR           host Vulkan library (MoltenVK) for the Vulkan driver
   --display SOCKET       display server (aim-display) for the composer
                          and input (/dev/input)
+  --spawn-forks          the program's own forks are fresh processes, not
+                         Darwin forks, so its children can use Metal
   --trace                log every syscall
   --stdio-null           the guest's stdin, stdout and stderr are /dev/null
                          (as init gives services); the layer's own messages
@@ -287,6 +289,7 @@ fn main() {
             "--vulkan" => vulkan = Some(PathBuf::from(value())),
             "--display" => display = Some(PathBuf::from(value())),
             "--seclabel" => seclabel = Some(value().to_string_lossy().into_owned()),
+            "--spawn-forks" => aim_linux_abi::sys::spawn_forks(),
             "--trace" => trace = true,
             "--stdio-null" => match aim_linux_abi::diag::stdio_null() {
                 Ok(fd) => diag_fd = Some(fd),

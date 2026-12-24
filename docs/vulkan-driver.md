@@ -51,10 +51,11 @@ namespace, looks up `HMI` (a `hwvulkan_module_t`) and opens device `vk0`, a
   (`vkEnumerateInstanceVersion`); no Metal object is made then. A fork of
   a process that opened the driver is a fresh process (docs/fork.md): the
   host loads MoltenVK on the child's first forwarded call.
-- In a Darwin fork child, as an app of a standard boot is, opening the device
+- Apps have Vulkan because zygote's forks are fresh processes
+  (`ro.vendor.aim.fork.zygote`, [fork.md](fork.md), #3404). In a Darwin fork
+  child, such as an app's own fork or a WebView renderer, opening the device
   fails with `ENODEV` and `vkCreateInstance` fails: Metal's compiler service
-  is out of its reach ([#3404](https://github.com/hahnlee/aim/issues/3404)).
-  WebView then uses GLES.
+  is out of its reach.
 - The driver needs only LL-NDK libraries: libc, libdl and
   `libnativewindow.so` (`AHardwareBuffer_*`, including the LL-NDK
   `AHardwareBuffer_getNativeHandle`).

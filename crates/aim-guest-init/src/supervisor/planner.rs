@@ -160,6 +160,10 @@ impl Planner {
             sockets,
             files,
             identity,
+            spawn_forks: properties
+                .property(&format!("ro.vendor.aim.fork.{}", def.name))
+                .as_deref()
+                == Some("spawn"),
             cgroups: self.task_profiles.resolve(&def.task_profiles, &self.map),
             identity_file: self
                 .layout
