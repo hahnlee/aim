@@ -950,8 +950,13 @@ The default grants run in `PackageManagerService.systemReady`, before the
 device's service starts; on a first boot or an upgrade the bridge runs
 them again once the location packages are known.
 
-Not here: `cmd location` and the original's full dump (#569); MSL
-altitude, delivery wake locks and the emergency bypass (#570); the
+**Shell and dump** (`api/shell.rs`, `api/dump.rs`, `log.rs`):
+`cmd location` as `LocationShellCommand`, and `dumpsys location` with the
+original's sections, its event log and each client's totals. The Mac's
+own providers add nothing to their state there: the original's GNSS
+metrics (`--gnssmetrics`) measure a HAL session this device has not.
+
+Not here: MSL altitude, delivery wake locks and the emergency bypass (#570); the
 hardware activity recognition and geofence proxies (#571); usage
 statistics (#572).
 

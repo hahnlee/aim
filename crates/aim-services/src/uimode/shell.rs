@@ -6,24 +6,11 @@ impl UiModeManagerService {
     /// `dumpImpl`, after `DumpUtils.checkDumpPermission`.
     pub(super) fn dump(&self, call: &mut Call<'_>) {
         use std::io::Write;
-        let Some(mut out) = call
-            .data
-            .read_fd()
-            .ok()
-            .and_then(|fd| self.process.file(fd))
-            .and_then(|f| aim_binder_host::server::file_fd(&f))
+        let Some((mut out, _)) =
+            crate::dump::output(&self.process, &self.system, call, "UiModeManager")
         else {
             return;
         };
-        let (pid, uid) = (call.sender_pid, call.sender_euid as i32);
-        if !self.check(DUMP, Caller { uid, pid }) {
-            let _ = writeln!(
-                out,
-                "Permission Denial: can't dump UiModeManager from from pid={pid}, uid={uid} due \
-                 to missing android.permission.DUMP permission"
-            );
-            return;
-        }
         let twilight = self.bridge().map(|b| b.dump_twilight());
         let s = self.state.lock().unwrap();
         let mut t = String::from("Current UI Mode Service state:\n");
@@ -100,7 +87,7 @@ impl UiModeManagerService {
                             0
                         }
                         Err(e) => {
-                            c.exception(&java_exception(&e));
+                            c.exception(&java::exception(&e));
                             -1
                         }
                     }
@@ -181,7 +168,7 @@ impl UiModeManagerService {
                 .and_then(|()| self.set_night_mode_internal(caller, MODE_NIGHT_CUSTOM, custom));
         }
         if let Err(e) = result {
-            c.exception(&java_exception(&e));
+            c.exception(&java::exception(&e));
             return -1;
         }
         self.print_night_mode(caller, c)
@@ -193,7 +180,7 @@ impl UiModeManagerService {
             self.system
                 .enforce_permission(MODIFY_DAY_NIGHT_MODE, caller.pid, caller.uid)
         {
-            c.exception(&java_exception(&e));
+            c.exception(&java::exception(&e));
             return -1;
         }
         let s = self.state.lock().unwrap();

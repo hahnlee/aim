@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use aim_binder_host::local::Strong;
 
-use super::env::{Env, Identity, PERMISSION_FINE};
+use super::env::{Env, Identity, PERMISSION_FINE, client_flags};
 use super::parcels::{Geofence, Intent, Location, LocationRequest, Value, WorkSource};
 
 /// `LocationManager.KEY_PROXIMITY_ENTERING`.
@@ -92,6 +92,21 @@ pub struct Geofences {
 }
 
 impl Geofences {
+    /// The fences as their `toString` prints them, and whether each is
+    /// active.
+    pub fn dump(&self, caller_active: &dyn Fn(&Identity) -> bool) -> Vec<(String, bool)> {
+        self.registrations
+            .iter()
+            .map(|r| {
+                let flags = client_flags(true, r.permitted);
+                (
+                    format!("{}{flags} {}", r.identity, r.geofence),
+                    r.permitted && caller_active(&r.identity),
+                )
+            })
+            .collect()
+    }
+
     /// `addGeofence`: replaces the registration of the same intent and
     /// fence; returns the replaced one's cleanup.
     pub fn add(&mut self, env: &Env, mut r: Registration) -> Vec<Box<dyn FnOnce() + Send>> {

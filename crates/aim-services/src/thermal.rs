@@ -37,13 +37,12 @@ use aim_service_aidl::{
 };
 
 use crate::bundle::java_hash;
-use crate::shell::{SHELL_COMMAND_TRANSACTION, ShellCommand};
+use crate::dump::DUMP_TRANSACTION;
+use crate::java;
+use crate::shell::{ROOT_UID, SHELL_COMMAND_TRANSACTION, SHELL_UID, ShellCommand};
 use crate::system::System;
 
 const DEVICE_POWER: &str = "android.permission.DEVICE_POWER";
-const DUMP: &str = "android.permission.DUMP";
-/// `IBinder.DUMP_TRANSACTION`.
-const DUMP_TRANSACTION: u32 = u32::from_be_bytes(*b"_DMP");
 /// How often the Mac's thermal state is read, as the HAL read it.
 const POLL: Duration = Duration::from_secs(5);
 
@@ -98,9 +97,6 @@ const MAX_FORECAST_SEC: i32 = 60;
 /// `SHUTDOWN_BATTERY_THERMAL_STATE`.
 const SHUTDOWN_THERMAL_STATE: &str = "thermal";
 const SHUTDOWN_BATTERY_THERMAL_STATE: &str = "thermal,battery";
-/// `Process.SHELL_UID` and `ROOT_UID`, who may run shell commands.
-const SHELL_UID: u32 = 2000;
-const ROOT_UID: u32 = 0;
 
 type Result<T> = std::result::Result<T, Exception>;
 
@@ -131,23 +127,12 @@ impl std::fmt::Display for Temperature {
         write!(
             f,
             "Temperature{{mValue={}, mType={}, mName={}, mStatus={}}}",
-            java_float(self.value),
+            java::float(self.value),
             self.kind,
             self.name,
             self.status
         )
     }
-}
-
-/// `Float.toString` for what a temperature holds.
-fn java_float(v: f32) -> String {
-    if v.is_infinite() {
-        return if v > 0.0 { "Infinity" } else { "-Infinity" }.into();
-    }
-    if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e7 {
-        return format!("{v:.1}");
-    }
-    format!("{v}")
 }
 
 /// The throttling status Android gives macOS's thermal state, as the HAL
@@ -587,29 +572,31 @@ impl ThermalManagerService {
     fn shell_command(&self, mut c: ShellCommand) {
         let result = match c.command().map(str::to_string).as_deref() {
             Some("inject-temperature") => self.inject_temperature(&mut c),
-            Some("override-status") => match c.next_arg_required().and_then(|a| java_int(&a)) {
-                Err(e) => {
-                    c.println(&format!("Error: {e}"));
-                    -1
+            Some("override-status") => {
+                match c.next_arg_required().and_then(|a| java::parse_int(&a)) {
+                    Err(e) => {
+                        c.println(&format!("Error: {e}"));
+                        -1
+                    }
+                    Ok(status) if !(0..=THROTTLING_SHUTDOWN).contains(&status) => {
+                        c.println(&format!("Invalid status: {status}"));
+                        -1
+                    }
+                    Ok(status) => {
+                        let mut s = self.state.lock().unwrap();
+                        s.overridden = true;
+                        self.set_status(&mut s, status);
+                        0
+                    }
                 }
-                Ok(status) if !(0..=THROTTLING_SHUTDOWN).contains(&status) => {
-                    c.println(&format!("Invalid status: {status}"));
-                    -1
-                }
-                Ok(status) => {
-                    let mut s = self.state.lock().unwrap();
-                    s.overridden = true;
-                    self.set_status(&mut s, status);
-                    0
-                }
-            },
+            }
             Some("reset") => {
                 let mut s = self.state.lock().unwrap();
                 s.overridden = false;
                 self.map_changed(&mut s);
                 0
             }
-            Some("headroom") => match c.next_arg_required().and_then(|a| java_int(&a)) {
+            Some("headroom") => match c.next_arg_required().and_then(|a| java::parse_int(&a)) {
                 Err(e) => {
                     c.println(&format!("Error: {e}"));
                     -1
@@ -652,13 +639,9 @@ impl ThermalManagerService {
             let name = c.next_arg_required()?;
             let value = match c.next_arg() {
                 None => 28.0,
-                Some(v) => match java_float_parse(&v) {
-                    Some(v) => v,
-                    None => {
-                        return Ok(Err(format!(
-                            "Error: java.lang.NumberFormatException: For input string: \"{v}\""
-                        )));
-                    }
+                Some(v) => match java::parse_float(&v) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(format!("Error: {e}"))),
                 },
             };
             // `Temperature`'s `checkStringNotEmpty`.
@@ -691,28 +674,11 @@ impl ThermalManagerService {
     /// `dumpInternal`, after `DumpUtils.checkDumpPermission`.
     fn dump(&self, call: &mut Call<'_>) {
         use std::io::Write;
-        let Some(mut out) = call
-            .data
-            .read_fd()
-            .ok()
-            .and_then(|fd| self.process.file(fd))
-            .and_then(|f| aim_binder_host::server::file_fd(&f))
+        let Some((mut out, _)) =
+            crate::dump::output(&self.process, &self.system, call, "ThermalManagerService")
         else {
             return;
         };
-        let (pid, uid) = (call.sender_pid, call.sender_euid as i32);
-        if !self
-            .system
-            .check_permission(DUMP, pid, uid)
-            .unwrap_or(false)
-        {
-            let _ = writeln!(
-                out,
-                "Permission Denial: can't dump ThermalManagerService from from pid={pid}, \
-                 uid={uid} due to missing android.permission.DUMP permission"
-            );
-            return;
-        }
         let mut text = String::new();
         {
             let s = self.state.lock().unwrap();
@@ -770,34 +736,6 @@ fn help(c: &mut ShellCommand) {
         "",
     ] {
         c.println(line);
-    }
-}
-
-/// `Integer.parseInt`, or its exception as `toString` prints it.
-fn java_int(s: &str) -> std::result::Result<i32, String> {
-    s.parse()
-        .map_err(|_| format!("java.lang.NumberFormatException: For input string: \"{s}\""))
-}
-
-/// `Float.parseFloat`: a decimal with an optional `f` or `d` suffix,
-/// `NaN` or `Infinity`, around blanks.
-pub(crate) fn java_float_parse(s: &str) -> Option<f32> {
-    let t = s.trim();
-    let t = t.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(t);
-    let (sign, body) = match t.strip_prefix('-') {
-        Some(rest) => (-1.0, rest),
-        None => (1.0, t.strip_prefix('+').unwrap_or(t)),
-    };
-    match body {
-        "NaN" => Some(f32::NAN),
-        "Infinity" => Some(sign * f32::INFINITY),
-        _ if body
-            .chars()
-            .all(|c| c.is_ascii_digit() || ".eE+-".contains(c)) =>
-        {
-            body.parse::<f32>().ok().map(|v| sign * v)
-        }
-        _ => None,
     }
 }
 
@@ -889,8 +827,6 @@ mod tests {
             t.to_string(),
             "Temperature{mValue=50.0, mType=0, mName=cpu, mStatus=0}"
         );
-        assert_eq!(java_float(f32::NAN), "NaN");
-        assert_eq!(java_float(48.9), "48.9");
         let mut p = Parcel::new();
         t.write_to(&mut p);
         let mut r = Reader::new(p.data(), p.objects());
@@ -898,21 +834,6 @@ mod tests {
         assert_eq!(r.read_i32().unwrap(), TYPE_CPU);
         assert_eq!(r.read_string16().unwrap().as_deref(), Some("cpu"));
         assert_eq!(r.read_i32().unwrap(), THROTTLING_NONE);
-    }
-
-    #[test]
-    fn parses_numbers_as_java() {
-        assert_eq!(java_int("3"), Ok(3));
-        assert_eq!(java_int("-1"), Ok(-1));
-        assert_eq!(
-            java_int("x"),
-            Err("java.lang.NumberFormatException: For input string: \"x\"".into())
-        );
-        assert_eq!(java_float_parse("41.5f"), Some(41.5));
-        assert_eq!(java_float_parse(" -2 "), Some(-2.0));
-        assert!(java_float_parse("NaN").unwrap().is_nan());
-        assert_eq!(java_float_parse("inf"), None);
-        assert_eq!(java_float_parse("abc"), None);
     }
 
     #[test]

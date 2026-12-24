@@ -10,6 +10,7 @@ use aim_binder_host::parcel::{BAD_VALUE, Binder, Parcel, Reader, Result};
 use aim_service_aidl::{ReadParcelable, WriteParcelable, read_int_array, read_string_list};
 
 mod request;
+mod text;
 
 pub use request::{
     ACCURACY_FINE, INTERVAL_DISABLED, LastLocationRequest, LocationRequest, PASSIVE_INTERVAL,
@@ -657,20 +658,26 @@ impl ReadParcelable for Geofence {
     }
 }
 
-/// `android.location.GnssMeasurementRequest`, up to what the service
-/// decides by.
+/// `android.location.GnssMeasurementRequest`.
+#[derive(Clone)]
 pub struct GnssMeasurementRequest {
+    pub full_tracking: bool,
     pub correlation_vector_outputs_enabled: bool,
+    pub interval_ms: i32,
+    pub work_source: Option<WorkSource>,
+}
+
+impl GnssMeasurementRequest {
+    pub const PASSIVE_INTERVAL: i32 = i32::MAX;
 }
 
 impl ReadParcelable for GnssMeasurementRequest {
     fn read_from(r: &mut Reader<'_>) -> Result<Self> {
-        r.read_bool()?; // full tracking
-        let correlation_vector_outputs_enabled = r.read_bool()?;
-        r.read_i32()?; // interval
-        aim_service_aidl::read_typed::<WorkSource>(r)?;
         Ok(GnssMeasurementRequest {
-            correlation_vector_outputs_enabled,
+            full_tracking: r.read_bool()?,
+            correlation_vector_outputs_enabled: r.read_bool()?,
+            interval_ms: r.read_i32()?,
+            work_source: aim_service_aidl::read_typed(r)?,
         })
     }
 }

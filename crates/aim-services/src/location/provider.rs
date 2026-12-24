@@ -24,6 +24,7 @@ use aim_service_aidl::{
 
 use super::env::{Env, Identity, PERMISSION_COARSE, PERMISSION_FINE};
 use super::fudger::Fudger;
+use super::log::{Change, ProviderEvent};
 use super::parcels::{
     Intent, LastLocationRequest, Location, LocationRequest, PASSIVE_INTERVAL, ProviderProperties,
     ProviderRequest, QUALITY_LOW_POWER, Value, WorkSource,
@@ -144,6 +145,10 @@ impl Registration {
         &self.request
     }
 
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     fn is_current(&self) -> bool {
         matches!(self.transport, Transport::Current(_))
     }
@@ -245,6 +250,11 @@ pub trait RealProvider: Send + Sync {
     /// locations are out.
     fn flush(&self, done: Box<dyn FnOnce() + Send>) {
         done()
+    }
+
+    /// What it adds to its state in the dump.
+    fn dump(&self) -> String {
+        String::new()
     }
 
     /// `start()` and `stop()`: a test provider in its place stops it.
@@ -428,6 +438,9 @@ impl ProviderManager {
         if was == Some(enabled) {
             return;
         }
+        if was.is_some() || enabled {
+            env.log_provider(&self.name, ProviderEvent::Enabled { user, enabled });
+        }
         if !enabled && let Some(last) = self.last.get_mut(&user) {
             last.clear_locations();
         }
@@ -514,6 +527,7 @@ impl ProviderManager {
     /// the real one back; the real one serves no request meanwhile.
     pub fn set_mock(&mut self, env: &Env, mock: Option<Mock>, effects: &mut Effects) {
         let removing = mock.is_none();
+        env.log_provider(&self.name, ProviderEvent::Mocked(!removing));
         if removing && self.mock.is_none() {
             return;
         }
@@ -698,7 +712,7 @@ impl ProviderManager {
             if self.service_registered {
                 self.merged = None;
                 self.service_registered = false;
-                self.set_provider_request(ProviderRequest::empty(), effects);
+                self.set_provider_request(env, ProviderRequest::empty(), effects);
             }
             return;
         }
@@ -724,22 +738,23 @@ impl ProviderManager {
                 self.request_delay_ms(env, merged.interval_ms)
             };
         if delay < MIN_REQUEST_DELAY_MS {
-            self.set_provider_request(merged, effects);
+            self.set_provider_request(env, merged, effects);
         } else {
             self.delayed = Some((merged, env.now_ms() + delay));
         }
     }
 
     /// A delayed request that is due.
-    pub fn delayed_due(&mut self, effects: &mut Effects) {
+    pub fn delayed_due(&mut self, env: &Env, effects: &mut Effects) {
         if let Some((request, _)) = self.delayed.take() {
-            self.set_provider_request(request, effects);
+            self.set_provider_request(env, request, effects);
         }
     }
 
     /// `setProviderRequest`.
-    fn set_provider_request(&mut self, request: ProviderRequest, effects: &mut Effects) {
+    fn set_provider_request(&mut self, env: &Env, request: ProviderRequest, effects: &mut Effects) {
         self.delayed = None;
+        env.log_provider(&self.name, ProviderEvent::Request(request.clone()));
         self.current_request = request.clone();
         if let (None, Some(real)) = (&self.mock, &self.real) {
             real.set_request(&request);

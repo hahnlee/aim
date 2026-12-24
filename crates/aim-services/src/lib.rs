@@ -20,6 +20,8 @@ mod bundle;
 pub mod clip;
 pub mod clipboard;
 mod clipboard_permissions;
+mod dump;
+mod java;
 pub mod locale;
 pub mod location;
 pub mod media;

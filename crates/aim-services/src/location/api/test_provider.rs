@@ -1,4 +1,4 @@
-//! Test providers, extra commands and the dump.
+//! Test providers and extra commands.
 
 use super::*;
 
@@ -167,6 +167,19 @@ impl LocationManagerService {
         })
     }
 
+    /// Who may send an extra command.
+    pub(super) fn check_extra_command(&self, caller: Caller) -> Result<()> {
+        if self.env.permission_level(caller.uid, caller.pid) < PERMISSION_COARSE {
+            return Err(Exception::security(format!(
+                "uid {} does not have {} or {}.",
+                caller.uid,
+                env::ACCESS_COARSE_LOCATION,
+                env::ACCESS_FINE_LOCATION
+            )));
+        }
+        self.enforce_calling(caller, ACCESS_LOCATION_EXTRA_COMMANDS, None)
+    }
+
     /// `sendExtraCommand(provider, command, inout extras)`: no provider
     /// here acts on commands; the extras go back as they came.
     pub(super) fn send_extra_command(
@@ -184,15 +197,7 @@ impl LocationManagerService {
             0 => None,
             _ => parcels::RawBundle::read(r).map_err(bad_parcel)?,
         };
-        if self.env.permission_level(caller.uid, caller.pid) < PERMISSION_COARSE {
-            return Err(Exception::security(format!(
-                "uid {} does not have {} or {}.",
-                caller.uid,
-                env::ACCESS_COARSE_LOCATION,
-                env::ACCESS_FINE_LOCATION
-            )));
-        }
-        self.enforce_calling(caller, ACCESS_LOCATION_EXTRA_COMMANDS, None)?;
+        self.check_extra_command(caller)?;
         reply.write_no_exception();
         // The `inout` bundle: written back as a typed object.
         match &extras {
@@ -203,56 +208,5 @@ impl LocationManagerService {
             None => reply.write_i32(0),
         }
         Ok(())
-    }
-
-    /// `dump`: each provider's state, as `dumpsys location` shows it.
-    pub(super) fn dump(&self, call: &mut Call<'_>) {
-        use std::io::Write;
-        let Ok(fd) = call.data.read_fd() else { return };
-        let Some(file) = self.env.process.file(fd) else {
-            return;
-        };
-        let Some(mut fd) = aim_binder_host::server::file_fd(&file) else {
-            return;
-        };
-        let text = self.with(|inner, env, effects| {
-            let mut s = String::from("Location Manager State:\n  Location Providers:\n");
-            for m in &mut inner.providers {
-                s += &format!(
-                    "    {} provider{}:\n      service: {}\n",
-                    m.name,
-                    if m.is_mock() { " [mock]" } else { "" },
-                    m.current_request()
-                );
-                for key in m.keys() {
-                    if let Some(r) = m.registration(key) {
-                        s += &format!("        {} {}\n", r.identity, r.request());
-                    }
-                }
-                for user in env.running_users() {
-                    let enabled = m.is_enabled(env, user, effects);
-                    let last = m.last_location_unsafe(env, user, PERMISSION_FINE, false, i64::MAX);
-                    s += &format!(
-                        "      last location={}\n      enabled={enabled}\n",
-                        match last {
-                            Some(l) => format!(
-                                "Location[{} {:.6},{:.6}]",
-                                l.provider.unwrap_or_default(),
-                                l.latitude,
-                                l.longitude
-                            ),
-                            None => "null".into(),
-                        }
-                    );
-                }
-                let state = m.provider_state();
-                s += &format!("      allowed={}\n", state.allowed);
-                if let Some(i) = state.identity {
-                    s += &format!("      identity={i}\n");
-                }
-            }
-            s
-        });
-        let _ = fd.write_all(text.as_bytes());
     }
 }

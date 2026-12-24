@@ -188,6 +188,12 @@ impl RealProvider for ProxyProvider {
         true
     }
 
+    fn dump(&self) -> String {
+        let s = self.state.lock().unwrap();
+        let service = s.bound.as_ref().map_or("null", |b| b.package.as_str());
+        format!("target service={service}\nconnected={}", s.bound.is_some())
+    }
+
     fn set_started(&self, started: bool) {
         if let Some(service) = self.service.upgrade() {
             service.set_provider_started(self.name, started);

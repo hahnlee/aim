@@ -153,6 +153,7 @@ impl WriteParcelable for WorkSource {
 /// `LocationRequest.QUALITY_*`.
 pub const QUALITY_HIGH_ACCURACY: i32 = 100;
 
+pub const QUALITY_BALANCED_POWER_ACCURACY: i32 = 102;
 pub const QUALITY_LOW_POWER: i32 = 104;
 
 /// `LocationRequest.PASSIVE_INTERVAL`.
@@ -190,7 +191,7 @@ impl LocationRequest {
         LocationRequest {
             provider: None,
             interval_ms,
-            quality: 102, // QUALITY_BALANCED_POWER_ACCURACY
+            quality: QUALITY_BALANCED_POWER_ACCURACY,
             expire_at_realtime_ms: i64::MAX,
             duration_ms: i64::MAX,
             max_updates: i32::MAX,
@@ -212,6 +213,12 @@ impl LocationRequest {
         } else {
             self.min_update_interval_ms.min(self.interval_ms)
         }
+    }
+
+    /// The minimum interval, if one shorter than the interval was asked for.
+    pub fn explicit_min_update_interval_ms(&self) -> Option<i64> {
+        Some(self.min_update_interval_ms)
+            .filter(|&ms| ms != IMPLICIT_MIN_UPDATE_INTERVAL && ms < self.interval_ms)
     }
 
     pub fn set_min_update_interval_ms(&mut self, ms: i64) {
@@ -292,33 +299,6 @@ impl ReadParcelable for LocationRequest {
     }
 }
 
-impl std::fmt::Display for LocationRequest {
-    /// `LocationRequest.toString`, as `dumpsys location` shows it.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Request[")?;
-        if self.interval_ms == PASSIVE_INTERVAL {
-            write!(f, "PASSIVE")?;
-        } else {
-            let quality = match self.quality {
-                QUALITY_HIGH_ACCURACY => "HIGH_ACCURACY",
-                QUALITY_LOW_POWER => "LOW_POWER",
-                _ => "BALANCED",
-            };
-            write!(f, "@{}ms {quality}", self.interval_ms)?;
-        }
-        if self.max_updates != i32::MAX {
-            write!(f, ", maxUpdates={}", self.max_updates)?;
-        }
-        if self.hidden_from_app_ops {
-            write!(f, ", hiddenFromAppOps")?;
-        }
-        if self.location_settings_ignored {
-            write!(f, ", settingsBypass")?;
-        }
-        write!(f, "]")
-    }
-}
-
 /// `android.location.LastLocationRequest`.
 #[derive(Clone, Debug, Default)]
 pub struct LastLocationRequest {
@@ -392,21 +372,6 @@ impl WriteParcelable for ProviderRequest {
             p.write_bool(self.location_settings_ignored);
             aim_service_aidl::write_typed(p, Some(&self.work_source));
         }
-    }
-}
-
-impl std::fmt::Display for ProviderRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if !self.is_active() {
-            return write!(f, "ProviderRequest[OFF]");
-        }
-        write!(f, "ProviderRequest[@{}ms", self.interval_ms)?;
-        let quality = match self.quality {
-            QUALITY_HIGH_ACCURACY => "HIGH_ACCURACY",
-            QUALITY_LOW_POWER => "LOW_POWER",
-            _ => "BALANCED",
-        };
-        write!(f, ", {quality}]")
     }
 }
 

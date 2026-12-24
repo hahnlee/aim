@@ -19,8 +19,10 @@ use super::parcels::{
 use super::provider::{GPS, Key, Mock, ProviderManager, ProviderState, Registration, Transport};
 use super::*;
 
+mod dump;
 mod hardware;
 mod requests;
+mod shell;
 mod test_provider;
 
 impl LocationManagerService {
@@ -191,6 +193,7 @@ impl LocationManagerService {
                     a.attribution_tag,
                     a.listener_id,
                     true,
+                    None,
                 )?;
                 ilm::write_register_gnss_status_callback_reply(&mut reply);
             }
@@ -209,6 +212,7 @@ impl LocationManagerService {
                     a.attribution_tag,
                     a.listener_id,
                     true,
+                    None,
                 )?;
                 ilm::write_register_gnss_nmea_callback_reply(&mut reply);
             }
@@ -234,6 +238,7 @@ impl LocationManagerService {
                     a.attribution_tag,
                     a.listener_id,
                     false,
+                    Some(request),
                 )?;
                 ilm::write_add_gnss_measurements_listener_reply(&mut reply);
             }
@@ -260,6 +265,7 @@ impl LocationManagerService {
                     a.attribution_tag,
                     a.listener_id,
                     true,
+                    None,
                 )?;
                 ilm::write_add_gnss_navigation_message_listener_reply(&mut reply);
             }
@@ -278,6 +284,7 @@ impl LocationManagerService {
                     a.attribution_tag,
                     a.listener_id,
                     false,
+                    None,
                 )?;
                 ilm::write_add_gnss_antenna_info_listener_reply(&mut reply);
             }
@@ -465,36 +472,12 @@ impl LocationManagerService {
             }
             ilm::IS_LOCATION_ENABLED_FOR_USER => {
                 let a = ilm::IsLocationEnabledForUser::read(r).map_err(bad_parcel)?;
-                let user = self.env.system.handle_incoming_user(
-                    caller.pid,
-                    caller.uid,
-                    a.user_id,
-                    false,
-                    "isLocationEnabledForUser",
-                    None,
-                )?;
-                let enabled = self.env.location_enabled(user);
+                let enabled = self.location_enabled_for_user(caller, a.user_id)?;
                 ilm::write_is_location_enabled_for_user_reply(&mut reply, enabled);
             }
             ilm::SET_LOCATION_ENABLED_FOR_USER => {
                 let a = ilm::SetLocationEnabledForUser::read(r).map_err(bad_parcel)?;
-                let user = self.env.system.handle_incoming_user(
-                    caller.pid,
-                    caller.uid,
-                    a.user_id,
-                    false,
-                    "setLocationEnabledForUser",
-                    None,
-                )?;
-                self.enforce_calling(caller, WRITE_SECURE_SETTINGS, None)?;
-                let mode = if a.enabled {
-                    LOCATION_MODE_ON
-                } else {
-                    LOCATION_MODE_OFF
-                };
-                self.env
-                    .settings
-                    .put_secure(env::LOCATION_MODE, mode, user)?;
+                self.set_location_enabled_for_user(caller, a.enabled, a.user_id)?;
                 ilm::write_set_location_enabled_for_user_reply(&mut reply);
             }
             ilm::IS_ADAS_GNSS_LOCATION_ENABLED_FOR_USER => {
@@ -608,8 +591,44 @@ impl LocationManagerService {
                 self.dump(call);
                 reply.write_no_exception();
             }
+            SHELL_COMMAND_TRANSACTION => {
+                let command = ShellCommand::read(&self.env.process, r).map_err(bad_parcel)?;
+                if command.has_output() {
+                    self.shell_command(caller, command.from_adb(call.sender_euid)?);
+                }
+                reply.write_no_exception();
+            }
             _ => return Ok(None),
         }
         Ok(Some(reply))
+    }
+
+    /// `isLocationEnabledForUser`.
+    fn location_enabled_for_user(&self, caller: Caller, user: i32) -> Result<bool> {
+        let user = self.incoming_user(caller, user, "isLocationEnabledForUser")?;
+        Ok(self.env.location_enabled(user))
+    }
+
+    /// `setLocationEnabledForUser`.
+    fn set_location_enabled_for_user(
+        &self,
+        caller: Caller,
+        enabled: bool,
+        user: i32,
+    ) -> Result<()> {
+        let user = self.incoming_user(caller, user, "setLocationEnabledForUser")?;
+        self.enforce_calling(caller, WRITE_SECURE_SETTINGS, None)?;
+        let mode = if enabled {
+            LOCATION_MODE_ON
+        } else {
+            LOCATION_MODE_OFF
+        };
+        self.env.settings.put_secure(env::LOCATION_MODE, mode, user)
+    }
+
+    fn incoming_user(&self, caller: Caller, user: i32, name: &str) -> Result<i32> {
+        self.env
+            .system
+            .handle_incoming_user(caller.pid, caller.uid, user, false, name, None)
     }
 }

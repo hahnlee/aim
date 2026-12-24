@@ -100,6 +100,7 @@ impl LocationManagerService {
         tag: Option<String>,
         listener_id: Option<String>,
         needs_fine: bool,
+        request: Option<parcels::GnssMeasurementRequest>,
     ) -> Result<()> {
         if needs_fine {
             self.enforce_calling(caller, env::ACCESS_FINE_LOCATION, None)?;
@@ -114,7 +115,8 @@ impl LocationManagerService {
             Box::new(move || {
                 fg.post(move || {
                     if let Some(service) = this.upgrade() {
-                        service.inner.lock().unwrap().gnss.remove(kind, h);
+                        let mut inner = service.inner.lock().unwrap();
+                        inner.gnss.remove(&service.env, kind, h);
                     }
                 })
             }),
@@ -124,15 +126,18 @@ impl LocationManagerService {
         let registration = gnss::Registration {
             identity,
             listener: strong,
+            request,
             cleanup: vec![Box::new(move || process.clear_death(&s, cookie))],
         };
-        self.inner.lock().unwrap().gnss.add(kind, h, registration);
+        let mut inner = self.inner.lock().unwrap();
+        inner.gnss.add(&self.env, kind, h, registration);
         Ok(())
     }
 
     pub(super) fn remove_gnss_listener(&self, kind: gnss::Kind, listener: Option<Binder>) {
         if let Some(h) = handle(listener) {
-            self.inner.lock().unwrap().gnss.remove(kind, h);
+            let mut inner = self.inner.lock().unwrap();
+            inner.gnss.remove(&self.env, kind, h);
         }
     }
 

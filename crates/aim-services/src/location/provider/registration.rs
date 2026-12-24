@@ -1,6 +1,7 @@
 //! Registrations and what changes their activity.
 
 use super::*;
+use crate::location::env::client_flags;
 
 impl ProviderManager {
     /// `setRealProvider`.
@@ -31,15 +32,26 @@ impl ProviderManager {
         if let Some(mut old) = self.registrations.remove(&key) {
             old.registered = false;
             self.set_active(env, &mut old, false);
+            env.log_provider(
+                &self.name,
+                ProviderEvent::Unregistered(old.identity.clone()),
+            );
             reg.last_delivered = old.last_delivered.take();
             for undo in old.cleanup.drain(..) {
                 undo();
             }
         }
         reg.registered = true;
+        env.log_provider(
+            &self.name,
+            ProviderEvent::Registered(reg.identity.clone(), reg.base.clone()),
+        );
         reg.permitted = env.has_location_permissions(reg.permission_level, &reg.identity);
         reg.foreground = env.foreground(reg.identity.uid);
         reg.request = self.provider_location_request(env, &reg);
+        if reg.foreground {
+            self.log_change(env, &reg.identity, Change::Foreground(true));
+        }
         let now = env.now_ms();
         reg.expiration_ms = reg.request.expiration_realtime_ms(now);
         let (current, expired, user) = (
@@ -98,6 +110,10 @@ impl ProviderManager {
         if let Some(mut reg) = self.registrations.remove(&key) {
             reg.registered = false;
             self.set_active(env, &mut reg, false);
+            env.log_provider(
+                &self.name,
+                ProviderEvent::Unregistered(reg.identity.clone()),
+            );
             for undo in reg.cleanup.drain(..) {
                 undo();
             }
@@ -184,6 +200,8 @@ impl ProviderManager {
             let reg = self.registrations.get_mut(&key).unwrap();
             if reg.identity.uid == uid && reg.foreground != foreground {
                 reg.foreground = foreground;
+                let identity = reg.identity.clone();
+                self.log_change(env, &identity, Change::Foreground(foreground));
                 self.update_one(env, key, effects);
             }
         }
@@ -196,6 +214,7 @@ impl ProviderManager {
             return None;
         }
         reg.active = active;
+        self.log_change(env, &reg.identity, Change::Active(active));
         if active {
             if !reg.request.hidden_from_app_ops {
                 env.start_op(OP_MONITOR_LOCATION, &reg.identity);
@@ -213,5 +232,23 @@ impl ProviderManager {
             }
         }
         Some(active)
+    }
+
+    fn log_change(&self, env: &Env, identity: &Identity, change: Change) {
+        env.log
+            .lock()
+            .unwrap()
+            .change(env.now_ms(), &self.name, identity, change);
+    }
+}
+
+impl std::fmt::Display for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let flags = client_flags(self.foreground, self.permitted);
+        write!(f, "{}{flags}", self.identity)?;
+        if self.permission_level == PERMISSION_COARSE {
+            write!(f, " (COARSE)")?;
+        }
+        write!(f, " {}", self.request)
     }
 }

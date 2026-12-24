@@ -103,6 +103,7 @@ impl LocationManagerService {
         if let Some(users) = &mut *self.env.users.lock().unwrap() {
             users.current = to;
         }
+        self.env.log(Event::UserSwitched { from, to });
         let mut profiles = Vec::new();
         for user in [from, to] {
             profiles.extend(
@@ -125,6 +126,7 @@ impl LocationManagerService {
         if let Some(users) = &mut *self.env.users.lock().unwrap() {
             users.visible.insert(user, visible);
         }
+        self.env.log(Event::UserVisibility { user, visible });
         self.with(|inner, env, effects| {
             for m in &mut inner.providers {
                 m.update_registrations(env, effects, |r| r.identity.user_id() == user);
@@ -139,6 +141,9 @@ impl LocationManagerService {
         let power = {
             let mut power = self.env.power.lock().unwrap();
             if let Some(mode) = mode {
+                if mode != power.mode {
+                    self.env.log(Event::PowerSaveMode(mode));
+                }
                 power.mode = mode;
             }
             if let Some(i) = interactive {
@@ -180,7 +185,7 @@ impl LocationManagerService {
             for m in &mut inner.providers {
                 m.package_reset(env, package, effects);
             }
-            inner.gnss.package_reset(package);
+            inner.gnss.package_reset(env, package);
         });
     }
 

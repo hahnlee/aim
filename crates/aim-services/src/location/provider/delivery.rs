@@ -142,6 +142,7 @@ impl ProviderManager {
                 }
                 previous = l.elapsed_realtime_ns;
             }
+            env.log_provider(&self.name, ProviderEvent::Received(processed.len()));
         }
         let last = processed.last()?.clone();
         self.set_last_location(env, &last, crate::location::env::USER_ALL, effects);
@@ -229,6 +230,10 @@ impl ProviderManager {
             return;
         }
         let reg = self.registrations.get_mut(&key).unwrap();
+        env.log_provider(
+            &self.name,
+            ProviderEvent::Delivered(result.len(), reg.identity.clone()),
+        );
         reg.delivered += 1;
         if reg.delivered >= reg.request.max_updates {
             self.remove(env, key, effects);
@@ -264,7 +269,13 @@ impl ProviderManager {
                 location: location.clone(),
             }
             .write(&mut data);
-            let _ = cb.transact(location_callback::ON_LOCATION, &data, true);
+            if cb
+                .transact(location_callback::ON_LOCATION, &data, true)
+                .is_ok()
+            {
+                let delivered = usize::from(location.is_some());
+                env.log_provider(&self.name, ProviderEvent::Delivered(delivered, identity));
+            }
         }
         self.remove(env, key, effects);
     }

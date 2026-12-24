@@ -20,8 +20,9 @@ use aim_service_aidl::{
     android_location_ignssstatuslistener as status,
 };
 
-use super::env::{Env, Identity};
-use super::parcels::GnssCapabilities;
+use super::env::{Env, Identity, PERMISSION_FINE, client_flags};
+use super::log::Event;
+use super::parcels::{GnssCapabilities, GnssMeasurementRequest};
 
 /// `IGnssCallback.CAPABILITY_SCHEDULING`, the HAL's only capability.
 const CAPABILITY_SCHEDULING: i32 = 1;
@@ -52,6 +53,8 @@ pub enum Kind {
 pub struct Registration {
     pub identity: Identity,
     pub listener: Arc<Strong>,
+    /// A measurement listener's.
+    pub request: Option<GnssMeasurementRequest>,
     pub cleanup: Vec<Box<dyn FnOnce() + Send>>,
 }
 
@@ -66,7 +69,7 @@ pub struct Gnss {
 impl Gnss {
     /// `addListener`: replaces a registration of the same binder. A
     /// measurement or navigation message listener is told it is ready.
-    pub fn add(&mut self, kind: Kind, handle: u32, registration: Registration) {
+    pub fn add(&mut self, env: &Env, kind: Kind, handle: u32, registration: Registration) {
         let ready = match kind {
             Kind::Measurements => Some(measurements::ON_STATUS_CHANGED),
             Kind::NavigationMessages => Some(navigation::ON_STATUS_CHANGED),
@@ -86,7 +89,13 @@ impl Gnss {
             }
             let _ = registration.listener.transact(code, &data, true);
         }
-        self.remove(kind, handle);
+        self.remove(env, kind, handle);
+        if let Some(request) = &registration.request {
+            env.log(Event::GnssRegistered(
+                registration.identity.clone(),
+                request.clone(),
+            ));
+        }
         self.registrations.insert((kind, handle), registration);
     }
 
@@ -97,7 +106,7 @@ impl Gnss {
     }
 
     /// `onPackageReset`: the package's listeners go.
-    pub fn package_reset(&mut self, package: &str) {
+    pub fn package_reset(&mut self, env: &Env, package: &str) {
         let keys: Vec<(Kind, u32)> = self
             .registrations
             .iter()
@@ -105,32 +114,47 @@ impl Gnss {
             .map(|(k, _)| *k)
             .collect();
         for (kind, handle) in keys {
-            self.remove(kind, handle);
+            self.remove(env, kind, handle);
         }
     }
 
-    pub fn remove(&mut self, kind: Kind, handle: u32) {
+    pub fn remove(&mut self, env: &Env, kind: Kind, handle: u32) {
         if let Some(mut r) = self.registrations.remove(&(kind, handle)) {
+            if r.request.is_some() {
+                env.log(Event::GnssUnregistered(r.identity.clone()));
+            }
             for undo in r.cleanup.drain(..) {
                 undo();
             }
         }
     }
 
-    /// The registrations a status delivery goes to: fine location
-    /// permission, foreground or exempt from background restrictions, and
-    /// a caller for whom the gps provider is on (`isActive`).
+    /// The registrations a status delivery goes to.
     fn active_status(&self, env: &Env, active: &dyn Fn(&Identity) -> bool) -> Vec<Arc<Strong>> {
         self.registrations
             .iter()
-            .filter(|((kind, _), _)| *kind == Kind::Status)
-            .filter(|(_, r)| {
-                let i = &r.identity;
-                env.has_location_permissions(super::env::PERMISSION_FINE, i)
-                    && (env.foreground(i.uid) || background_exempt(env, i))
-                    && active(i)
-            })
+            .filter(|((kind, _), r)| *kind == Kind::Status && r.is_active(env, active))
             .map(|(_, r)| r.listener.clone())
+            .collect()
+    }
+
+    /// The listeners of `kind` as their `toString` prints them, and
+    /// whether each is active.
+    pub fn dump(
+        &self,
+        env: &Env,
+        kind: Kind,
+        active: &dyn Fn(&Identity) -> bool,
+    ) -> Vec<(String, bool)> {
+        self.registrations
+            .iter()
+            .filter(|((k, _), _)| *k == kind)
+            .map(|(_, r)| {
+                let i = &r.identity;
+                let permitted = env.has_location_permissions(PERMISSION_FINE, i);
+                let flags = client_flags(env.foreground(i.uid), permitted);
+                (format!("{i}{flags}"), r.is_active(env, active))
+            })
             .collect()
     }
 
@@ -178,6 +202,18 @@ impl Gnss {
     }
 }
 
+impl Registration {
+    /// `GnssListenerMultiplexer.isActive`: fine location permission,
+    /// foreground or exempt from background restrictions, and a caller for
+    /// whom the gps provider is on.
+    fn is_active(&self, env: &Env, active: &dyn Fn(&Identity) -> bool) -> bool {
+        let i = &self.identity;
+        env.has_location_permissions(PERMISSION_FINE, i)
+            && (env.foreground(i.uid) || background_exempt(env, i))
+            && active(i)
+    }
+}
+
 /// `isBackgroundRestrictionExempt`.
 fn background_exempt(env: &Env, identity: &Identity) -> bool {
     identity.uid == super::env::SYSTEM_UID
@@ -185,4 +221,18 @@ fn background_exempt(env: &Env, identity: &Identity) -> bool {
             .background_throttle_package_whitelist()
             .contains(&identity.package)
         || env.is_provider(None, identity)
+}
+
+impl std::fmt::Display for GnssCapabilities {
+    /// `GnssCapabilities.toString` of what [`capabilities`] can hold.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names = Vec::new();
+        if self.top_flags & CAPABILITY_SCHEDULING != 0 {
+            names.push("SCHEDULING");
+        }
+        if !self.is_adr_capability_known {
+            names.push("ACCUMULATED_DELTA_RANGE(unknown)");
+        }
+        write!(f, "[{}]", names.join(" "))
+    }
 }
