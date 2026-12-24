@@ -71,9 +71,13 @@ nested epoll; the watcher's level is now raised first (#3525), which runs out
 only after nine reversals of one link. An epoll fd polls readable, and an epoll
 watching it reports it, only while an interest of it is ready (#3522): Darwin
 counts every knote that fired since the kqueue was last read, so a readable one
-is read and looked at again, which leaves its interests armed. Not looked at,
-and so woken once for what is gone, are an edge-triggered interest in an epoll,
-which the look would queue again, and an epoll shared with another process.
+is read and looked at again, which leaves its interests armed. One shared with
+another process is read in its group's transaction, as a wait on it is (#3527).
+A look made inside another transaction never waits for that one, whose holder
+may be waiting for this process: if it is taken, the interests are polled
+instead, and an edge is reported unlooked at. A look that finds something would
+queue an edge-triggered interest in the epoll again, so for one the interests
+are polled first and the epoll is read only if none is ready.
 What is ready is reported before a signal, also when the signal ends the look
 at it. Waits read the mask when they look, as a blocked read does whenever a
 signal is sent to the process. Fork and host exec give each process its own

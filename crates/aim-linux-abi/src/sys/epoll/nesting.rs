@@ -6,10 +6,11 @@
 //! And the poll of one (`ep_eventpoll_poll`), which Darwin answers from the
 //! knotes that fired since the kqueue was last read.
 
-use super::ctl::{polled, signal_interests, wake};
+use super::ctl::{armed, polled, signal_interests, wake};
 use super::interest::{apply, kev};
 use super::waiting::ready;
 use super::*;
+use crate::sys::shared_files;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const MAX_NESTS: usize = 4;
@@ -75,15 +76,79 @@ fn add(kq: i32, change: &libc::kevent) -> Result<(), errno::Errno> {
 /// Whether a poll of `ep`, on `epfd`, finds an interest ready in the calling
 /// thread's context, its kqueue having `fired` or not. What fired is read
 /// and looked at again, which leaves the interests as they were: a knote
-/// whose readiness is gone sleeps, any other fires again. One shared with
-/// another process is taken at its word, as reading it is a transaction,
-/// which a caller may hold on another epoll.
+/// whose readiness is gone sleeps, any other fires again.
 pub(in crate::sys) fn readable(epfd: i32, ep: &Epoll, fired: bool) -> bool {
+    polled(ep).0 || fired && look(epfd, ep, None).unwrap_or(true)
+}
+
+/// [`readable`] of an epoll that fired, looked at through the interest `i`
+/// of another in `held`. The look queues an edge of `i` again if it finds
+/// something, so an edge-triggered `i` only takes it to find nothing.
+pub(super) fn watched_readable(epfd: i32, ep: &Epoll, i: &Interest, held: Option<&Held>) -> bool {
     if polled(ep).0 {
         return true;
     }
-    if !fired || ep.group.get().is_some() || crate::sys::shared_files::active() {
-        return fired;
+    if i.events & EPOLLET != 0 {
+        // Not looked at, it stays fired, and no later event is an edge.
+        return polls_ready(ep) || look(epfd, ep, held).unwrap_or(true);
+    }
+    look(epfd, ep, held).unwrap_or_else(|_| polls_ready(ep))
+}
+
+/// Whether an interest of `ep` polls ready, its edges reported before among
+/// them, without reading the kqueue.
+fn polls_ready(ep: &Epoll) -> bool {
+    let mut fds = Vec::new();
+    for (fd, i) in armed(ep) {
+        if let Some(Kind::Epoll(child)) = fdtab::get(fd) {
+            if i.events & (EPOLLIN | EPOLLRDNORM) != 0 && polls_ready(&child) {
+                return true;
+            }
+        } else {
+            // POLL* and EPOLL* are the same bits.
+            fds.push((fd, i.events as i16));
+        }
+    }
+    let ptys = ep.ptys.lock().unwrap();
+    fds.extend(
+        ptys.iter()
+            .filter(|pty| !pty.interest.disabled)
+            .map(|pty| (pty.fd, pty.interest.events as i16)),
+    );
+    drop(ptys);
+    let mut fds: Vec<_> = fds
+        .into_iter()
+        .map(|(fd, events)| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        })
+        .collect();
+    let now = [0i64; 2];
+    crate::sys::poll::ppoll([
+        fds.as_mut_ptr() as u64,
+        fds.len() as u64,
+        now.as_ptr() as u64,
+        0,
+        0,
+        0,
+    ]) != 0
+}
+
+/// Reads what fired in `ep` and looks at it again, in the transaction of an
+/// epoll shared with another process. EBUSY if another holds that one and
+/// this look is made in some already: the other may wait for those, or for
+/// this process to answer.
+fn look(epfd: i32, ep: &Epoll, held: Option<&Held>) -> Result<bool, errno::Errno> {
+    let wait = held.is_none();
+    let txn = match ep.group.get() {
+        Some(group) => Some(group.enter(wait)?),
+        None if held.is_some_and(|held| held.table) => None,
+        None => shared_files::enter(false, wait)?,
+    };
+    let mut inner = txn.as_ref().map(Held::in_transaction);
+    if let Some(held) = held {
+        inner.get_or_insert_default().table |= held.table;
     }
     // A read and a write knote for each interest, three for a pty, a wake
     // and the kernel log's.
@@ -105,11 +170,19 @@ pub(in crate::sys) fn readable(epfd: i32, ep: &Epoll, fired: bool) -> bool {
             &zero,
         );
         if n < 0 {
-            return true;
+            return Err(errno::last());
         }
         kevs.set_len(n as usize);
     }
-    let (_, rearm, left) = ready(ep, &kevs, 0, &signal_interests(ep), &[], &[], None);
+    let (_, rearm, left) = ready(
+        ep,
+        &kevs,
+        0,
+        &signal_interests(ep),
+        &[],
+        &[],
+        inner.as_mut(),
+    );
     // Neither belongs to an interest: they wake the waits on `ep`.
     if ep.waiting.load(Ordering::SeqCst) > 0
         && kevs
@@ -118,7 +191,7 @@ pub(in crate::sys) fn readable(epfd: i32, ep: &Epoll, fired: bool) -> bool {
     {
         wake(epfd);
     }
-    apply(epfd, &rearm) < 0 || left
+    Ok(apply(epfd, &rearm) < 0 || left)
 }
 
 /// The epolls `ep` watches.

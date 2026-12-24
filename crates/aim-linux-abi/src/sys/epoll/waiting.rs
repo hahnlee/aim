@@ -46,7 +46,7 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
     }
     // SAFETY: kevent initialized the returned prefix.
     unsafe { kevs.set_len(n as usize) };
-    let mut edges = Vec::new();
+    let mut held = Held::default();
     let (found, rearm, _) = ready(
         &ep,
         &kevs,
@@ -54,7 +54,7 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
         &signal_interests(&ep),
         &kept_interests(&ep),
         &polled_files(&ep).ready,
-        Some(&mut edges),
+        Some(&mut held),
     );
     let result = apply(epfd, &rearm);
     if result < 0 {
@@ -75,7 +75,8 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
                 data,
                 key: target(fd)?,
                 oneshot,
-                filters: edges
+                filters: held
+                    .edges
                     .iter()
                     .filter_map(|&(slot, filter)| (slot == fd).then_some(filter))
                     .collect(),
@@ -391,7 +392,7 @@ pub(super) fn wait(
         if nested && woke {
             polled = polled_files(&ep);
         }
-        let mut edges = Vec::new();
+        let mut held = txn.as_ref().map(Held::in_transaction);
         let (mut found, rearm, _) = ready(
             &ep,
             &kevs,
@@ -399,13 +400,13 @@ pub(super) fn wait(
             &signals,
             &kept,
             &polled.ready,
-            txn.as_ref().map(|_| &mut edges),
+            held.as_mut(),
         );
         let result = apply(epfd, &rearm);
         if result < 0 {
             return result;
         }
-        if let Some(txn) = txn {
+        if let (Some(txn), Some(Held { edges, .. })) = (txn, held) {
             if !edges.is_empty() {
                 user_try!(txn.each(|peer| crate::sys::ptrace::epoll_edges(
                     peer,
@@ -467,7 +468,8 @@ fn now_ns() -> i64 {
 /// one-shot ones and re-arm the fds past `limit`, which stay ready for the
 /// next wait as on Linux (a retrieved edge-triggered or dispatched knote
 /// would otherwise not fire again), and the one-shot ones whose readiness
-/// was stale, which `ep_item_poll` leaves armed. The `signals` interests
+/// was stale, which `ep_item_poll` leaves armed. In a transaction, `held`
+/// gets the edges it reports. The `signals` interests
 /// are read as the waiter reads them, whether their socket fired or not,
 /// the `unconnected` ones as `tcp_poll` reports them, and the `polled` ones as
 /// their poll does. The last value is whether any was left past `limit`.
@@ -478,9 +480,9 @@ pub(super) fn ready(
     signals: &[(i32, Arc<crate::sys::signalfd::SignalFd>, u64)],
     kept: &[(i32, crate::sys::net::Kept)],
     polled: &[(i32, u32, u64)],
-    mut edges: Option<&mut Vec<(i32, i16)>>,
+    mut held: Option<&mut Held>,
 ) -> (Vec<(i32, u32, u64)>, Vec<libc::kevent>, bool) {
-    let idle = idle_epolls(ep, kevs);
+    let idle = idle_epolls(ep, kevs, held.as_deref());
     let mut left = false;
     let mut out: Vec<(i32, u32, u64)> = Vec::with_capacity(kevs.len().min(limit));
     let mut rearm = Vec::new();
@@ -570,9 +572,9 @@ pub(super) fn ready(
             && !i.disabled
             && i.events & (EPOLLET | EPOLLONESHOT) == EPOLLET
             && (previous.is_some() || space)
-            && let Some(edges) = edges.as_mut()
+            && let Some(held) = held.as_mut()
         {
-            edges.push((fd, k.filter));
+            held.edges.push((fd, k.filter));
         }
         // Both filters of a one-shot can fire in this batch. Merge them
         // before discarding stale events already delivered by a peer.
@@ -770,18 +772,16 @@ pub(super) fn ready(
     (out, rearm, left)
 }
 
-/// The epolls among `kevs` with nothing ready for the calling thread. Not
-/// looked at for an edge-triggered interest, which the look would queue
-/// again. Before `ready`'s locks, as a look closes what it retires.
-fn idle_epolls(ep: &Epoll, kevs: &[libc::kevent]) -> Vec<i32> {
+/// The epolls among `kevs` with nothing ready for the calling thread. Before
+/// `ready`'s locks, as a look closes what it retires.
+fn idle_epolls(ep: &Epoll, kevs: &[libc::kevent], held: Option<&Held>) -> Vec<i32> {
     kevs.iter()
         .filter(|k| k.filter == libc::EVFILT_READ && k.udata.is_null())
         .map(|k| k.ident as i32)
         .filter(|&fd| match fdtab::get(fd) {
             Some(Kind::Epoll(child)) => {
                 let interest = ep.interest.lock().unwrap().get(&fd).copied();
-                interest.is_some_and(|i| i.events & EPOLLET == 0)
-                    && !super::nesting::readable(fd, &child, true)
+                interest.is_some_and(|i| !super::nesting::watched_readable(fd, &child, &i, held))
             }
             _ => false,
         })
