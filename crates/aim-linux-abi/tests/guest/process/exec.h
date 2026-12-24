@@ -749,6 +749,114 @@ static void fasync_shared_record(void) {
   printf("ok fasync_shared_record\n");
 }
 
+// Another process of the namespace signals its init (this process, the first
+// of its run) with the sender's siginfo, and for an O_ASYNC file only it
+// still holds.
+static siginfo_t init_take(int sig) {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  siginfo_t info = {0};
+  struct timespec wait = {2, 0};
+  CHECK(sigtimedwait(&set, &info, &wait) == sig, "signal %d", sig);
+  return info;
+}
+
+static void init_siginfo(void) {
+  int sigs[] = {SIGUSR1, SIGRTMIN + 3, SIGIO, SIGSEGV};
+  sigset_t set;
+  sigfillset(&set);
+  CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0, "block");
+  pid_t me = getpid();
+  for (int i = 0; i < 4; i++) {
+    int codes[] = {SI_USER, SI_QUEUE, SI_TKILL};
+    for (int how = 0; how < 3; how++) {
+      pid_t child = fork();
+      if (child == 0) {
+        union sigval value = {.sival_int = 42};
+        _exit(how == 0   ? kill(me, sigs[i])
+              : how == 1 ? sigqueue(me, sigs[i], value)
+                         : syscall(SYS_tgkill, me, me, sigs[i]));
+      }
+      int st;
+      CHECK(waitpid(child, &st, 0) == child && st == 0, "signal %d, %d: %#x", sigs[i], how, st);
+      siginfo_t info = init_take(sigs[i]);
+      CHECK(info.si_code == codes[how] && info.si_pid == child &&
+                (how != 1 || info.si_value.sival_int == 42),
+            "signal %d, %d: code %d pid %d", sigs[i], how, info.si_code, info.si_pid);
+    }
+  }
+  int sv[2], sig = SIGRTMIN + 5;
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && fcntl(sv[0], F_SETOWN, me) == 0 &&
+            fcntl(sv[0], F_SETSIG, sig) == 0 && fcntl(sv[0], F_SETFL, O_ASYNC) == 0,
+        "fasync");
+  int fd = sv[0], ready[2];
+  CHECK(pipe(ready) == 0, "pipe");
+  pid_t child = fork();
+  if (child == 0) {
+    close(sv[1]);
+    write(ready[1], "x", 1);
+    pause();
+  }
+  char c;
+  CHECK(read(ready[0], &c, 1) == 1 && close(sv[0]) == 0, "child holds the file");
+  CHECK(write(sv[1], "x", 1) == 1, "write");
+  siginfo_t info;
+  do info = init_take(sig);
+  while (info.si_code != POLL_IN);
+  CHECK(info.si_fd == fd, "fd %d", info.si_fd);
+  kill(child, SIGKILL);
+  waitpid(child, NULL, 0);
+  puts("ok init_siginfo");
+}
+
+// What a host exec (one a POSIX timer forces) hands to the new image: an
+// O_ASYNC socket with its owner and unread data, a listener and a file's
+// offset. The fds are at 512 to 515.
+static void host_exec_fds(void) {
+  struct sigevent ev = {.sigev_notify = SIGEV_NONE};
+  timer_t timer;
+  CHECK(!timer_create(CLOCK_MONOTONIC, &ev, &timer), "exec timer");
+  int sig = SIGRTMIN + 5, sv[2], tcp = socket(AF_INET, SOCK_STREAM, 0);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  CHECK(sigprocmask(SIG_BLOCK, &set, NULL) == 0, "block");
+  struct sockaddr_in any = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  CHECK(bind(tcp, (struct sockaddr*)&any, sizeof(any)) == 0 && listen(tcp, 1) == 0, "listen");
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && write(sv[1], "kept", 4) == 4, "socketpair");
+  int file = open("/data/local/tmp/host-exec-fds", O_RDWR | O_CREAT | O_TRUNC, 0600);
+  CHECK(write(file, "offset", 6) == 6 && lseek(file, 3, SEEK_SET) == 3, "file");
+  int fds[] = {sv[0], sv[1], tcp, file};
+  for (int i = 0; i < 4; i++) CHECK(dup2(fds[i], 512 + i) == 512 + i && close(fds[i]) == 0, "dup2");
+  CHECK(fcntl(512, F_SETOWN, getpid()) == 0 && fcntl(512, F_SETSIG, sig) == 0 &&
+            fcntl(512, F_SETFL, O_ASYNC) == 0,
+        "fasync");
+  execl(self_path, "fds-exec", NULL);
+  CHECK(0, "exec");
+}
+
+static void host_exec_fds_restored(void) {
+  char buf[8] = {0};
+  CHECK(read(512, buf, sizeof(buf)) == 4 && !memcmp(buf, "kept", 4), "unread data");
+  CHECK(fcntl(512, F_GETOWN) == getpid() && fcntl(512, F_GETSIG) == SIGRTMIN + 5 &&
+            (fcntl(512, F_GETFL) & O_ASYNC),
+        "fasync state");
+  while (fasync_signals(SIGRTMIN + 5, 512) > 0) {}
+  CHECK(write(513, "x", 1) == 1, "write");
+  int signals = fasync_signals(SIGRTMIN + 5, 512);
+  CHECK(signals == 1, "signals %d", signals);
+  struct sockaddr_in to;
+  socklen_t len = sizeof(to);
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(getsockname(514, (struct sockaddr*)&to, &len) == 0 &&
+            connect(client, (struct sockaddr*)&to, len) == 0 && accept(514, NULL, NULL) >= 0,
+        "listener");
+  CHECK(read(515, buf, sizeof(buf)) == 3 && !memcmp(buf, "set", 3), "file offset");
+  unlink("/data/local/tmp/host-exec-fds");
+  puts("ok host_exec_fds");
+}
+
 // A forked child inherits an epoll fd with its registrations.
 static void epoll_fork(void) {
   int p[2];

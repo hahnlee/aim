@@ -391,6 +391,16 @@ fn host_exec_closes_kqueues_without_republishing_them() {
 }
 
 #[test]
+fn host_exec_hands_over_sockets_files_and_o_async_owners() {
+    check("host_exec_fds");
+}
+
+#[test]
+fn a_namespace_init_takes_siginfo_from_its_other_processes() {
+    check("init_siginfo");
+}
+
+#[test]
 fn a_host_exec_keeps_its_runtime_directory_beside_starting_runs() {
     std::thread::scope(|scope| {
         for _ in 0..14 {

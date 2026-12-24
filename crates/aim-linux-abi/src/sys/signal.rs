@@ -71,6 +71,7 @@ const NSIG: i32 = 64;
 const SIGKILL: i32 = 9;
 const SIGSTOP: i32 = 19;
 const SIGCONT: i32 = 18;
+const SIGTTOU: i32 = 22;
 pub(super) const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 /// Delivered before other pending signals, as Linux's `dequeue_synchronous_signal`.
 const SYNCHRONOUS: u64 = bit(4) | bit(5) | bit(7) | bit(8) | bit(11) | bit(31);
