@@ -42,6 +42,48 @@ pub enum Credential {
     Pattern,
 }
 
+/// What a device administrator's limit on wrong credentials erases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wipes {
+    Device = 1,
+    Profile,
+    User,
+}
+
+/// The wrong credentials so far, when an administrator limits them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attempts {
+    pub made: u32,
+    pub maximum: u32,
+    pub wipes: Wipes,
+}
+
+impl Attempts {
+    /// What SystemUI's credential view says at the last attempt and after
+    /// it (`getFinalAttemptMessageOrBlank`).
+    pub fn warning(&self, credential: Credential) -> Option<String> {
+        let what = match credential {
+            Credential::Pin => "PIN",
+            Credential::Password => "password",
+            Credential::Pattern => "pattern",
+        };
+        let left = self.maximum.saturating_sub(self.made);
+        let lost = match (self.wipes, left) {
+            (Wipes::Device, _) => "this device\u{2019}s data will be deleted",
+            (Wipes::User, _) => "this user will be deleted",
+            (Wipes::Profile, 0) => "this work profile and its data will be deleted",
+            (Wipes::Profile, _) => "your work profile and its data will be deleted",
+        };
+        match left {
+            0 => Some(format!("Too many incorrect attempts: {lost}.")),
+            1 => Some(format!(
+                "If you enter an incorrect {what} on the next attempt, {lost}."
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// A request for the device credential (`IStatusBar.showAuthenticationDialog`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authenticate {
@@ -81,11 +123,12 @@ pub enum Message {
     /// Host to status bar: what the user entered.
     Secret { id: u64, secret: String },
     /// Status bar to host: the secret was wrong; no new one is taken for
-    /// `lockout_ms`.
+    /// `lockout_ms`. `attempts` when too many erase something.
     Retry {
         id: u64,
         package: String,
         lockout_ms: u32,
+        attempts: Option<Attempts>,
     },
     /// Host to status bar: the user cancelled, or (`shown` false) the
     /// sheet could not be shown.
@@ -278,11 +321,19 @@ impl Message {
                 id,
                 package,
                 lockout_ms,
+                attempts,
             } => {
                 o.u8(RETRY);
                 o.u64(*id);
                 o.str(package);
                 o.u32(*lockout_ms);
+                let (made, maximum, wipes) = match attempts {
+                    Some(a) => (a.made, a.maximum, a.wipes as u8),
+                    None => (0, 0, 0),
+                };
+                o.u32(made);
+                o.u32(maximum);
+                o.u8(wipes);
             }
             Message::Cancel { id, shown } => {
                 o.u8(CANCEL);
@@ -369,6 +420,21 @@ impl Message {
                 id: i.u64()?,
                 package: i.str()?,
                 lockout_ms: i.u32()?,
+                attempts: {
+                    let (made, maximum, wipes) = (i.u32()?, i.u32()?, i.u8()?);
+                    let wipes = match wipes {
+                        0 => None,
+                        1 => Some(Wipes::Device),
+                        2 => Some(Wipes::Profile),
+                        3 => Some(Wipes::User),
+                        _ => return Err(bad()),
+                    };
+                    wipes.map(|wipes| Attempts {
+                        made,
+                        maximum,
+                        wipes,
+                    })
+                },
             },
             CANCEL => Message::Cancel {
                 id: i.u64()?,
@@ -436,6 +502,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_last_attempts_warn() {
+        let warning = |made, wipes| {
+            Attempts {
+                made,
+                maximum: 5,
+                wipes,
+            }
+            .warning(Credential::Pin)
+        };
+        assert_eq!(warning(3, Wipes::Device), None);
+        assert_eq!(
+            warning(4, Wipes::Profile).unwrap(),
+            "If you enter an incorrect PIN on the next attempt, \
+             your work profile and its data will be deleted."
+        );
+        // A limit lowered after the attempts were made.
+        assert_eq!(
+            warning(6, Wipes::User).unwrap(),
+            "Too many incorrect attempts: this user will be deleted."
+        );
+    }
+
+    #[test]
     fn frames_round_trip() {
         let messages = [
             Message::Toast {
@@ -486,6 +575,17 @@ mod tests {
                 id: 3,
                 package: "p".into(),
                 lockout_ms: 30_000,
+                attempts: None,
+            },
+            Message::Retry {
+                id: 3,
+                package: "p".into(),
+                lockout_ms: 0,
+                attempts: Some(Attempts {
+                    made: 4,
+                    maximum: 5,
+                    wipes: Wipes::Profile,
+                }),
             },
             Message::Cancel {
                 id: 3,

@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 
-use aim_host_display::shell::{Authenticate, Credential, Message};
+use aim_host_display::shell::{Attempts, Authenticate, Credential, Message};
 
 use crate::objc::{CGRect, CGSize, Id, class, nsstring, on_main_after, release, text};
 
@@ -62,6 +62,8 @@ struct Asking {
     error: Id,
     /// When the lockout ends (`on_main_after` ticks count it down).
     lockout_s: u32,
+    /// The wrong credentials so far, when their number is limited.
+    attempts: Option<Attempts>,
 }
 
 thread_local! {
@@ -180,18 +182,20 @@ pub fn authenticate(request: Authenticate) {
             field: std::ptr::null_mut(),
             error: std::ptr::null_mut(),
             lockout_s: 0,
+            attempts: None,
         })
     });
     ask("");
 }
 
 /// The secret of sheet `id` was wrong: ask again, once `lockout_ms` has
-/// passed.
-pub fn retry(id: u64, lockout_ms: u32) {
+/// passed. `attempts` counts them when too many erase something.
+pub fn retry(id: u64, lockout_ms: u32, attempts: Option<Attempts>) {
     let asking = ASKING.with(|a| {
         let mut a = a.borrow_mut();
         let asking = a.as_mut().filter(|a| a.request.id == id)?;
         asking.lockout_s = lockout_ms.div_ceil(1000);
+        asking.attempts = attempts;
         Some(asking.request.credential)
     });
     let Some(credential) = asking else { return };
@@ -200,7 +204,12 @@ pub fn retry(id: u64, lockout_ms: u32) {
         Credential::Password => "Wrong password",
         Credential::Pattern => "Wrong pattern",
     };
-    ask(wrong);
+    match attempts {
+        Some(Attempts { made, maximum, .. }) => {
+            ask(&format!("{wrong}. Attempt {made} of {maximum}."))
+        }
+        None => ask(wrong),
+    }
     if lockout_ms > 0 {
         tick(id);
     }
@@ -235,10 +244,11 @@ fn close() {
 /// Show the credential sheet, with `error` under the field.
 fn ask(error: &str) {
     let _pool = crate::objc::Pool::new();
-    let Some((request, lockout_s)) = ASKING.with(|a| {
-        a.borrow()
-            .as_ref()
-            .map(|a| (a.request.clone(), a.lockout_s))
+    let Some((request, lockout_s, warning)) = ASKING.with(|a| {
+        a.borrow().as_ref().map(|a| {
+            let warning = a.attempts.and_then(|n| n.warning(a.request.credential));
+            (a.request.clone(), a.lockout_s, warning)
+        })
     }) else {
         return;
     };
@@ -248,7 +258,12 @@ fn ask(error: &str) {
         Credential::Pattern => "pattern",
     };
     let alert = send!(class(c"NSAlert"), c"new" => Id);
-    send!(alert, c"setAlertStyle:" => (), usize = INFORMATIONAL);
+    let style = if warning.is_some() {
+        WARNING
+    } else {
+        INFORMATIONAL
+    };
+    send!(alert, c"setAlertStyle:" => (), usize = style);
     let title = if request.title.is_empty() {
         format!("Enter your {what}")
     } else {
@@ -263,6 +278,7 @@ fn ask(error: &str) {
     if request.credential == Credential::Pattern {
         info.push("Enter your pattern as the numbers of its dots, 1 to 9, row by row.");
     }
+    info.extend(warning.as_deref());
     send!(alert, c"setInformativeText:" => (), Id = nsstring(&info.join("\n\n")));
     send!(alert, c"addButtonWithTitle:" => Id, Id = nsstring("OK"));
     send!(alert, c"addButtonWithTitle:" => Id, Id = nsstring("Cancel"));

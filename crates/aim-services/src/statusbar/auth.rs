@@ -6,13 +6,15 @@
 //! handle, then a hardware auth token for the request's operation
 //! (`verifyGatekeeperPasswordHandle`), which the receiver gets with
 //! `DISMISSED_REASON_CREDENTIAL_CONFIRMED`. A wrong credential lets the
-//! user try again, after the lockout LockSettingsService imposes. There
+//! user try again, after the lockout LockSettingsService imposes, and counts
+//! towards a device administrator's limit (DevicePolicyManager). There
 //! are no biometric sensors: a request that does not allow the credential
 //! cannot be shown.
 
 use aim_binder_host::local::Strong;
-use aim_host_display::shell::{Authenticate, Credential, Message};
+use aim_host_display::shell::{Attempts, Authenticate, Credential, Message, Wipes};
 use aim_service_aidl::{
+    android_app_admin_idevicepolicymanager as dpm, android_app_trust_itrustmanager as trust,
     android_hardware_biometrics_ibiometricsysuireceiver as receiver, android_os_iusermanager as um,
     com_android_internal_statusbar_istatusbar as bar,
     com_android_internal_widget_ilocksettings as lock,
@@ -20,6 +22,7 @@ use aim_service_aidl::{
 
 use super::StatusBar;
 use super::parcels::{LockscreenCredential, PromptInfo, VerifyCredentialResponse};
+use crate::notifications::parcels::ComponentName;
 
 /// `BiometricPrompt.DISMISSED_REASON_*`.
 const DISMISSED_USER_CANCEL: i32 = 3;
@@ -34,6 +37,9 @@ const CREDENTIAL_PASSWORD: i32 = 4;
 const REQUEST_GK_PW_HANDLE: i32 = 1;
 /// `VerifyCredentialResponse.RESPONSE_OK`.
 const RESPONSE_OK: i32 = 0;
+
+/// `UserManager.USER_TYPE_PROFILE_MANAGED`.
+const PROFILE_MANAGED: &str = "android.os.usertype.profile.MANAGED";
 
 /// The request shown.
 pub struct Request {
@@ -173,14 +179,24 @@ impl StatusBar {
         );
         let response = match response {
             Ok(Some(r)) => r,
-            Ok(None) => return self.retry(id, package, 0),
+            Ok(None) => return self.retry(id, package, 0, None),
             Err(e) => {
                 eprintln!("guest-init: statusbar: verifyCredential: {e}");
-                return self.retry(id, package, 0);
+                return self.retry(id, package, 0, None);
             }
         };
         if response.code != RESPONSE_OK {
-            return self.retry(id, package, response.timeout_ms.max(0) as u32);
+            // An attempt during a lockout was not one.
+            let lockout_ms = response.timeout_ms.max(0) as u32;
+            let attempts = if lockout_ms == 0 {
+                self.failed(owner).unwrap_or_else(|e| {
+                    eprintln!("guest-init: statusbar: failed attempt: {e}");
+                    None
+                })
+            } else {
+                None
+            };
+            return self.retry(id, package, lockout_ms, attempts);
         }
         let Some(request) = self.take(id) else {
             return;
@@ -233,11 +249,109 @@ impl StatusBar {
         }
     }
 
-    fn retry(&self, id: u64, package: String, lockout_ms: u32) {
+    /// `user`'s credential was wrong: how many times now, if an
+    /// administrator limits them, and the report that counts it, which
+    /// erases what the administrator chose at the limit.
+    fn failed(&self, user: i32) -> Result<Option<Attempts>, String> {
+        let made = self.call(
+            "device_policy",
+            dpm::GET_CURRENT_FAILED_PASSWORD_ATTEMPTS,
+            |p| {
+                dpm::GetCurrentFailedPasswordAttempts {
+                    caller_package_name: Some("com.android.systemui".into()),
+                    user_handle: user,
+                    parent: false,
+                }
+                .write(p)
+            },
+            dpm::read_get_current_failed_password_attempts_reply,
+        )? + 1;
+        let maximum = self.call(
+            "device_policy",
+            dpm::GET_MAXIMUM_FAILED_PASSWORDS_FOR_WIPE,
+            |p| {
+                dpm::GetMaximumFailedPasswordsForWipe {
+                    admin: None::<ComponentName<'_>>,
+                    user_handle: user,
+                    parent: false,
+                }
+                .write(p)
+            },
+            dpm::read_get_maximum_failed_passwords_for_wipe_reply,
+        )?;
+        let attempts = if maximum > 0 && made > 0 {
+            Some(Attempts {
+                made: made as u32,
+                maximum: maximum as u32,
+                wipes: self.wipes(user)?,
+            })
+        } else {
+            None
+        };
+        self.call(
+            "device_policy",
+            dpm::REPORT_FAILED_PASSWORD_ATTEMPT,
+            |p| {
+                dpm::ReportFailedPasswordAttempt {
+                    user_handle: user,
+                    parent: false,
+                }
+                .write(p)
+            },
+            dpm::read_report_failed_password_attempt_reply,
+        )?;
+        self.call(
+            "trust",
+            trust::REPORT_UNLOCK_ATTEMPT,
+            |p| {
+                trust::ReportUnlockAttempt {
+                    successful: false,
+                    user_id: user,
+                }
+                .write(p)
+            },
+            trust::read_report_unlock_attempt_reply,
+        )?;
+        Ok(attempts)
+    }
+
+    /// What too many wrong credentials of `user` erase.
+    fn wipes(&self, user: i32) -> Result<Wipes, String> {
+        let wiped = self.call(
+            "device_policy",
+            dpm::GET_PROFILE_WITH_MINIMUM_FAILED_PASSWORDS_FOR_WIPE,
+            |p| {
+                dpm::GetProfileWithMinimumFailedPasswordsForWipe {
+                    user_handle: user,
+                    parent: false,
+                }
+                .write(p)
+            },
+            dpm::read_get_profile_with_minimum_failed_passwords_for_wipe_reply,
+        )?;
+        // The system user is the primary one, and USER_NULL no other.
+        if wiped <= 0 {
+            return Ok(Wipes::Device);
+        }
+        let profile = self.call(
+            "user",
+            um::GET_PROFILE_TYPE,
+            |p| um::GetProfileType { user_id: wiped }.write(p),
+            um::read_get_profile_type_reply,
+        )?;
+        Ok(if profile.as_deref() == Some(PROFILE_MANAGED) {
+            Wipes::Profile
+        } else {
+            Wipes::User
+        })
+    }
+
+    fn retry(&self, id: u64, package: String, lockout_ms: u32, attempts: Option<Attempts>) {
         self.send(&Message::Retry {
             id,
             package,
             lockout_ms,
+            attempts,
         });
     }
 

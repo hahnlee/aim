@@ -177,7 +177,12 @@ pub fn handle(m: Message) {
         Message::Toast { id, text, .. } => crate::toast::show(id, text),
         Message::HideToast { id, .. } => crate::toast::hide(id),
         Message::Authenticate(a) => crate::sheets::authenticate(a),
-        Message::Retry { id, lockout_ms, .. } => crate::sheets::retry(id, lockout_ms),
+        Message::Retry {
+            id,
+            lockout_ms,
+            attempts,
+            ..
+        } => crate::sheets::retry(id, lockout_ms, attempts),
         Message::Dismiss { id, .. } => crate::sheets::dismiss(id),
         Message::Pin { task } => crate::sheets::pin(task),
         Message::LockTask { task, pinned } => crate::system_icons::pinned(task, pinned),
