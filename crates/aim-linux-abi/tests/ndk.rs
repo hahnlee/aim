@@ -695,6 +695,12 @@ fn zombie_pidfds() {
     check("t_pidfd_zombie", &[]);
 }
 
+/// The timeouts of poll, select and epoll (#3560).
+#[test]
+fn wait_timeouts() {
+    check("t_wait_timeout", &[]);
+}
+
 /// FUTEX_WAKE of waiters in other processes: counts and bitsets (#3554).
 #[test]
 fn shared_futex_counts() {

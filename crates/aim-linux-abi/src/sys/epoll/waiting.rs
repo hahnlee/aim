@@ -1,7 +1,7 @@
 //! `epoll_wait` and its variants.
 
 use super::ctl::{
-    WRITABLE, bits, kept_bits, kept_interests, needs_peer, poll_ms, polled_files, signal_interests,
+    WRITABLE, bits, kept_bits, kept_interests, needs_peer, poll_ns, polled_files, signal_interests,
     watched_signals,
 };
 use super::interest::{apply, changes, fired, guest_event, kev, pty_changes};
@@ -198,7 +198,7 @@ pub(super) fn wait(
         let mut asked = None;
         let mut wakes = Vec::new();
         if polled.peers {
-            let sleeps = poll_ms(left) != 0;
+            let sleeps = poll_ns(left) != 0;
             let peers = user_try!(Peers::ask(&children(&ep), sleeps));
             polled = polled_files(&ep, Some(&peers.ready));
             // One found ready but not reported, at an edge, has no wake.
@@ -211,18 +211,18 @@ pub(super) fn wait(
         } else {
             Some(zero)
         };
-        let pending = poll_ms(wait) != 0 && mask.pending();
+        let pending = poll_ns(wait) != 0 && mask.pending();
         if pending {
             wait = Some(zero);
         }
         // Until when to wait before looking at a FIFO's end again.
-        let again = (polled.unwatched && poll_ms(wait) != 0).then(|| {
-            let ms = recheck.next(poll_ms(wait));
+        let again = (polled.unwatched && poll_ns(wait) != 0).then(|| {
+            let ns = recheck.next(poll_ns(wait));
             wait = Some(libc::timespec {
                 tv_sec: 0,
-                tv_nsec: ms as i64 * 1_000_000,
+                tv_nsec: ns,
             });
-            ms
+            ns
         });
         let watched = watched_signals(&ep);
         let nested = watched.len() > signals.len();
@@ -238,8 +238,6 @@ pub(super) fn wait(
         let mut fetch_events = |wait: Option<&libc::timespec>| unsafe {
             blocking::kevent(
                 epfd,
-                std::ptr::null(),
-                0,
                 kevs.as_mut_ptr(),
                 fetch as i32,
                 wait.map_or(std::ptr::null(), |t| t as *const _),
@@ -249,16 +247,16 @@ pub(super) fn wait(
         // before sleeping. Zero-time queries take ready events directly.
         let peers = ep.remote.load(Ordering::Acquire)
             && user_try!(ep.group.get().map(|q| q.has_peers()).transpose()).unwrap_or(false);
-        let mut ms = poll_ms(wait);
+        let mut ns = poll_ns(wait);
         if peers
-            && ms != 0
+            && ns != 0
             && let Some(txn) = user_try!(transaction(&ep))
         {
             user_try!(txn.each(|pid| {
                 wakes.push(crate::sys::ptrace::EpollWake::arm(pid, txn.queue_id())?);
                 Ok(())
             }));
-            ms = again.unwrap_or_else(|| poll_ms(remaining()));
+            ns = again.unwrap_or_else(|| poll_ns(remaining()));
         }
         // With signalfds the wait is on the kqueue and the wake token, then
         // the kqueue is read without waiting.
@@ -277,7 +275,7 @@ pub(super) fn wait(
         // must take the table transaction before reading their local kqueue.
         let shared = ep.group.get().is_some() || crate::sys::shared_files::active();
         let (n, woke) = if !shared && polling.is_none() && wakes.is_empty() {
-            let n = if ms == 0 {
+            let n = if ns == 0 {
                 fetch_events(wait.as_ref())
             } else {
                 crate::sys::thread::host_wait(|| fetch_events(wait.as_ref()))
@@ -314,7 +312,7 @@ pub(super) fn wait(
                 &mut extended[..]
             };
             // SAFETY: the slice owns all poll slots for this call.
-            match unsafe { blocking::poll(fds.as_mut_ptr(), fds.len() as u32, ms) } {
+            match unsafe { blocking::poll(fds.as_mut_ptr(), fds.len() as u32, ns) } {
                 woke if woke <= 0 => (woke, woke != 0),
                 _ if shared => (0, true),
                 _ => (fetch_events(Some(&zero)), true),
@@ -356,7 +354,7 @@ pub(super) fn wait(
         }
         // A subscription timeout needs no final RPC. A zero-time query
         // still has to inspect the peer even if no local knote fired.
-        if !woke && ms > 0 && peers && again.is_none() {
+        if !woke && ns > 0 && peers && again.is_none() {
             break Vec::new();
         }
         let txn = user_try!(transaction(&ep));

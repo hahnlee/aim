@@ -114,13 +114,12 @@ pub(super) fn wait_connect(fd: i32, flags: u64) -> Result<(), i64> {
     let timed = !timeout.is_zero();
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        // Waited in chunks poll's int milliseconds can hold.
-        let ms = if timed {
+        let ns = if timed {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 return Err(-(EAGAIN as i64));
             }
-            left.as_millis().clamp(1, i32::MAX as u128) as i32
+            left.as_nanos().min(i64::MAX as u128) as i64
         } else {
             -1
         };
@@ -130,7 +129,7 @@ pub(super) fn wait_connect(fd: i32, flags: u64) -> Result<(), i64> {
             revents: 0,
         };
         // SAFETY: one pollfd of ours.
-        match unsafe { blocking::poll(&mut ready, 1, ms) } {
+        match unsafe { blocking::poll(&mut ready, 1, ns) } {
             0 => {}
             n if n > 0 => return Ok(()),
             _ => {

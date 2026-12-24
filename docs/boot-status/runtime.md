@@ -349,6 +349,11 @@ EFAULT. A timeout in shared memory fires on time, by the runtime's precise
 timers (#3557). Each shared wait or wake looks up its word's
 backing object, which takes about 1 µs.
 
+poll, select and epoll_wait end on time (#3560). Darwin lets the timeout of a
+host poll or kevent run up to 2 ms late, so the wait asks for less than what is
+left and repeats until the deadline (`sys/blocking.rs`). A wait that an event
+ends costs nothing more.
+
 Syscall user-memory copies and futex atomics initialize host fault recovery before direct arm64 accesses, including calls without guest context setup; exception-table fixups retry pager-owned faults and return EFAULT for invalid or concurrently revoked mappings (#495; host-buffer and fault-recovery unit checks, 2026-10-28).
 
 Regular-file opens serialize with creation through the actual parent inode until
