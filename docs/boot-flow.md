@@ -254,6 +254,17 @@ flowchart TD
   finish permission monitoring setup. Its BPF map updates are distinct
   from the program loader at V. [Worker measurements](boot-status/timeline.md)
   describe both this wait and the role path.
+* **NetworkStack started twice** — Events can show two `am_proc_start` for
+  `com.android.networkstack.process` and an `am_drop_process` for the first
+  (#3261). This is a race in Android's
+  [ActivityManagerService.systemReady](https://android.googlesource.com/platform/frameworks/base/+/android-16.0.0_r1/services/core/java/com/android/server/am/ActivityManagerService.java#9075).
+  Its callback binds the NetworkStack service, which starts the process, and
+  `startPersistentApps` then starts every persistent app that has not
+  attached yet. `ProcessList.startProcessLocked` forgets the first pid, so
+  that child is dropped and killed when it attaches. In 12 restart boots the
+  child needed 13 to 17 ms to attach and the second start came after 16 to
+  37 ms, so either can win. One working process remains, and the image is
+  not changed for it.
 * **Display** — The host listener, GPU handshake, SurfaceFlinger startup,
   boot animation exit and first presented app frame have different owners.
   Measure presentation separately. A sysctl write such as
