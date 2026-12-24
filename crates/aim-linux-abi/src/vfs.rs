@@ -51,7 +51,9 @@ pub(crate) use fuse_mounts::{OpenMount, mount_point, open_mount};
 #[cfg(test)]
 use fuse_mounts::{bind_mount, fuse_table, fuse_table_lock, lock_mount_table, replace_fuse_table};
 pub use host_path::guest_path_of_host;
-pub(crate) use host_path::{HostPathView, guest_path_of_opened, visible};
+pub(crate) use host_path::{
+    HostPathView, guest_path_of_fd, guest_path_of_opened, last_path, removed, visible,
+};
 #[cfg(test)]
 use host_path::{canonical_host, host_path_is_canonical};
 pub use mount_changes::{
@@ -132,7 +134,17 @@ struct Vfs {
     journal: aim_storage::mount_namespace::Generation,
     /// Directory holding the path map (the guest-init runtime directory).
     runtime: Option<PathBuf>,
-    cwd: Mutex<String>,
+    cwd: Mutex<Cwd>,
+}
+
+/// The working directory (`fs->pwd`).
+struct Cwd {
+    /// Its guest path as it was entered.
+    guest: String,
+    /// Whether it is the process's host working directory, which follows a
+    /// rename and passes to a fork child and through an exec; else it is a
+    /// directory of the layer's own, or `/`.
+    host: bool,
 }
 
 /// The mount table, with which of its mounts no later one hides (found
@@ -262,12 +274,72 @@ pub fn input_dir() -> Option<&'static Path> {
     INPUT.get().map(PathBuf::as_path)
 }
 
-pub fn cwd() -> String {
-    vfs().cwd.lock().unwrap().clone()
+/// Guest path of the working directory; ENOENT once it is removed.
+pub fn cwd() -> Result<String, Errno> {
+    match cwd_path()? {
+        (path, true) => visible(path),
+        (path, false) => Ok(path),
+    }
 }
 
-pub fn set_cwd(guest: String) {
-    *vfs().cwd.lock().unwrap() = guest;
+/// [`cwd`], and whether it is by host names, as [`guest_path_of_fd`]'s.
+fn cwd_path() -> Result<(String, bool), Errno> {
+    match cwd_state() {
+        (_, true, true) => Err(errno::ENOENT),
+        (path, host, _) => Ok((path, host)),
+    }
+}
+
+/// The path of the working directory by host names, whether it is the
+/// process's host working directory, and whether it is removed.
+fn cwd_state() -> (String, bool, bool) {
+    let cwd = vfs().cwd.lock().unwrap();
+    if !cwd.host {
+        return (cwd.guest.clone(), false, false);
+    }
+    let Some((host, removed)) = host_path::working_directory() else {
+        return (cwd.guest.clone(), true, true);
+    };
+    let mount = mount_point(&cwd.guest);
+    let path = HostPathView::capture().and_then(|view| match mount {
+        Some(mount) => view.guest_path_through(&host, &mount),
+        None => view.guest_path(&host),
+    });
+    let path = path.unwrap_or_else(|| host.display().to_string());
+    (path, true, removed)
+}
+
+/// What `/proc/self/cwd` shows (d_path).
+pub fn cwd_link() -> String {
+    match cwd_state() {
+        (path, _, true) => path + " (deleted)",
+        (path, true, _) => visible(path.clone()).unwrap_or(path),
+        (path, ..) => path,
+    }
+}
+
+/// The working directory for a fork child or an exec, whose host working
+/// directory is this process's: its name, and whether that is it.
+pub fn kept_cwd() -> (String, bool) {
+    let (path, host, _) = cwd_state();
+    (path, host)
+}
+
+/// Take over what [`kept_cwd`] gave.
+pub fn restore_cwd((guest, host): (String, bool)) {
+    *vfs().cwd.lock().unwrap() = Cwd { guest, host };
+}
+
+/// Make guest directory `guest` the working directory. `enter` makes it the
+/// host's; None for one of the layer's own.
+pub fn set_cwd(guest: String, enter: Option<impl FnOnce() -> i32>) -> Result<(), Errno> {
+    let mut cwd = vfs().cwd.lock().unwrap();
+    let host = enter.is_some() && guest != "/";
+    if enter.is_some_and(|enter| enter() < 0) {
+        return Err(errno::last());
+    }
+    *cwd = Cwd { guest, host };
+    Ok(())
 }
 
 /// The rest of `path` below the mount point `at`, if it is there.

@@ -95,8 +95,10 @@ pub fn launch_args() -> Option<&'static [CString]> {
 /// Process state carried over exec on `linux-run`'s command line.
 #[derive(Default)]
 pub struct ExecState {
-    /// Guest working directory.
+    /// Guest working directory to enter.
     pub cwd: Option<String>,
+    /// The one the process had (`vfs::kept_cwd`).
+    pub kept_cwd: Option<(String, bool)>,
     pub sigmask: u64,
     /// Signals whose disposition is SIG_IGN (bit n-1 for signal n).
     pub sigign: u64,
@@ -130,9 +132,6 @@ impl ExecState {
     }
     /// Install this state in the new process, before the guest runs.
     pub fn apply(&self) -> Result<(), String> {
-        if let Some(cwd) = &self.cwd {
-            vfs::set_cwd(cwd.clone());
-        }
         let mask = self.sigmask;
         super::signal::rt_sigprocmask([SIG_SETMASK, &mask as *const u64 as u64, 0, 8, 0, 0]);
         for sig in 1..=64u64 {
@@ -144,6 +143,14 @@ impl ExecState {
         super::pstate::set_personality(self.personality);
         vfs::load_own_mounts(&self.mounts)
             .map_err(|error| format!("exec mount namespace: errno {error}"))?;
+        if let Some(cwd) = &self.kept_cwd {
+            vfs::restore_cwd(cwd.clone());
+        }
+        if let Some(cwd) = &self.cwd {
+            vfs::resolve(LINUX_AT_FDCWD, cwd.as_bytes(), true)
+                .and_then(super::fs::enter)
+                .map_err(|error| format!("working directory {cwd}: errno {error}"))?;
+        }
         super::itimer::exec_restore(&self.itimers);
         super::fdtab::restore_regular_exec(&self.regular_fds)
             .map_err(|error| format!("regular exec inheritance: errno {error}"))?;
@@ -165,7 +172,8 @@ impl ExecState {
             }
         }
         ExecState {
-            cwd: Some(vfs::cwd()),
+            cwd: None,
+            kept_cwd: Some(vfs::kept_cwd()),
             sigmask: mask,
             sigign,
             personality: super::pstate::personality_value(),
@@ -547,9 +555,13 @@ fn relaunch(program: &str, argv: &[CString], envp: &[CString], execfn: &[u8]) ->
     if let Some(dir) = super::cred::by_pid_dir() {
         host.extend([arg("--by-pid"), arg(dir.as_os_str().as_bytes())]);
     }
+    if let Some((cwd, host_cwd)) = &state.kept_cwd {
+        host.extend([
+            arg(if *host_cwd { "--host-cwd" } else { "--own-cwd" }),
+            arg(cwd),
+        ]);
+    }
     host.extend([
-        arg("--cwd"),
-        arg(state.cwd.unwrap_or_default()),
         arg("--sigmask"),
         arg(format!("{:x}", state.sigmask)),
         arg("--sigign"),

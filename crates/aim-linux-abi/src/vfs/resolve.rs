@@ -437,7 +437,7 @@ fn resolve_inner(
         Walk::root(path.len())
     } else {
         let (dir, host_names) = if dirfd == LINUX_AT_FDCWD {
-            (cwd(), false)
+            cwd_path()?
         } else {
             guest_path_of_fd(dirfd)?
         };

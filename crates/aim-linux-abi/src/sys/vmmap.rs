@@ -55,6 +55,8 @@ pub struct Region {
     pub offset: u64,
     /// The backing file, if any: host path and identity from the same VM query.
     pub file: Option<(PathBuf, FileStat)>,
+    /// Whether the file has no name any more.
+    pub deleted: bool,
     /// Darwin's page counts of the whole entry, which clipping keeps.
     pub usage: Usage,
 }
@@ -263,6 +265,7 @@ pub fn region_at(addr: u64) -> Option<Region> {
         shared: r.info.inheritance == VM_INHERIT_SHARE,
         offset: r.info.offset,
         file,
+        deleted: len > 0 && r.vip.vip_vi.vi_stat.vst_nlink == 0,
         usage: Usage {
             max_prot: r.info.max_protection,
             wired: r.info.user_wired_count > 0,

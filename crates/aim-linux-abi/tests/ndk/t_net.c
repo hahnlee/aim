@@ -314,9 +314,11 @@ static void dgram_full_receiver(void) {
   CHECK(setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) == 0);
   struct sigaction sa = {.sa_handler = on_alarm};
   CHECK(sigaction(SIGALRM, &sa, NULL) == 0);
-  struct itimerval timer = {.it_value = {.tv_usec = 20000}};
+  // It repeats: the first may come before the wait has begun.
+  struct itimerval timer = {{.tv_usec = 20000}, {.tv_usec = 20000}}, off = {0};
   CHECK(setitimer(ITIMER_REAL, &timer, NULL) == 0);
   CHECK(write(sv[0], data, sizeof data) == -1 && errno == EINTR);
+  CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
   // Room made by the receiver ends each wait, and nothing is lost.
   pid_t child = fork();
   CHECK(child >= 0);

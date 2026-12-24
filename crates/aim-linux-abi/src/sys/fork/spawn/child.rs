@@ -295,7 +295,7 @@ fn become_child(h: Handover) -> String {
     load_context(&mut r, c);
     let tp = r.u64();
     let scs = r.bytes();
-    crate::vfs::set_cwd(r.str());
+    crate::vfs::restore_cwd((r.str(), r.bool()));
     if let Err(error) = crate::vfs::load_own_mounts(&r.str()) {
         return format!("fork mount namespace: errno {error}");
     }

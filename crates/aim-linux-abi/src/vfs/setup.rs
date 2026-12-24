@@ -282,7 +282,10 @@ pub fn init(root: &Path, map: Option<&Path>) -> Result<(), String> {
         read_only_stat,
         mounts: MountTable::new(mounts),
         runtime,
-        cwd: Mutex::new("/".into()),
+        cwd: Mutex::new(Cwd {
+            guest: "/".into(),
+            host: false,
+        }),
     });
     if let Some(runtime) = runtime_dir() {
         let table = crate::sys::cred::by_pid_dir()

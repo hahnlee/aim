@@ -540,6 +540,10 @@ fn inherited_and_adopted_fuse_io_keeps_its_owner() {
     assert_eq!(bytes, *b"abc");
     fdtab::adopt(inherited);
     assert!(fuse_client::get(inherited).is_some());
+    for fd in [fd, inherited] {
+        let link = crate::sys::procfs::fd_link(fd);
+        assert_eq!(link.as_deref(), Some("/mnt/inherited/file"));
+    }
     assert!(
         fdtab::pin_guest_io(inherited)
             .unwrap()
