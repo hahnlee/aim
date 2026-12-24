@@ -357,6 +357,10 @@ pub(crate) fn answer_request() {
     if *listening {
         return;
     }
+    // A fork that counted the agents goes first: the peer rings again.
+    let Some(_starting) = Starting::begin() else {
+        return;
+    };
     // SAFETY: trivial.
     let pid = unsafe { libc::getpid() };
     if let Some(d) = dir()
@@ -371,6 +375,28 @@ pub(crate) fn answer_request() {
 // Only poll between requests and lock-free status waits can pause without
 // holding locks, copying partial frames or accepting a descriptor.
 static IDLE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The start of the agent: no count of idle agents matches meanwhile, so no
+/// fork begins ([`IdleAgents::hold`]).
+struct Starting;
+
+impl Starting {
+    const COUNT: i32 = 1 << 16;
+
+    /// None while a fork holds the agents.
+    fn begin() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        IDLE.try_update(SeqCst, SeqCst, |n| (n >= 0).then_some(n + Self::COUNT))
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        IDLE.fetch_sub(Self::COUNT, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 fn change_idle(delta: i32) {
     use std::sync::atomic::Ordering::SeqCst;

@@ -403,7 +403,9 @@ the child's new registration before releasing the child. The child
 reconnects Binder, discards inherited Mach names for shared property
 files, reattaches to the lock owner and restores cgroup membership.
 The signal router handles process-agent requests because dispatch
-sources do not survive fork. The [clock and link watchers](https://github.com/hahnlee/aim/issues/3148)
+sources do not survive fork. It starts no agent while a fork holds the
+idle ones: the peer rings until the agent listens
+([#3564](https://github.com/hahnlee/aim/issues/3564)). The [clock and link watchers](https://github.com/hahnlee/aim/issues/3148)
 survive nested forks in `fork_watchers`. The namespace clock relay shares
 the timer kqueue. The child registers its own vnode filter. A routing
 watcher can pause between refreshes. The child closes the inherited
