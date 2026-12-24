@@ -695,6 +695,12 @@ fn zombie_pidfds() {
     check("t_pidfd_zombie", &[]);
 }
 
+/// Faults that meet a signal (#3562).
+#[test]
+fn faults_and_signals() {
+    check("t_fault_signal", &[]);
+}
+
 /// The timeouts of poll, select and epoll (#3560).
 #[test]
 fn wait_timeouts() {

@@ -154,14 +154,38 @@ extern "C" fn host_handler(sig: i32, info: *mut libc::siginfo_t, uc: *mut libc::
     }
     // SAFETY: SA_SIGINFO handler arguments from the kernel.
     unsafe {
+        let mut info = *info;
+        let uc = interrupted_context(uc);
+        if matches!(sig, libc::SIGILL | libc::SIGTRAP) {
+            info.si_addr = sigframe::mcontext(uc).pc as *mut _;
+        }
         if sig == libc::SIGTRAP && crate::patch::handle_brk(uc as *mut libc::ucontext_t) {
             return;
         }
-        if let Some(fatal) = host_signal(sig, &*info, uc) {
-            crate::diag::report(sig, info, uc);
+        if let Some(fatal) = host_signal(sig, &info, uc) {
+            crate::diag::report(sig, &mut info, uc);
             die(fatal);
         }
     }
+}
+
+/// The context a signal interrupted. Darwin delivers the pending signals of
+/// a thread lowest number first, so a fault that meets a carrier or a forwarded
+/// signal of a lower number has that one's handler, not yet begun, as its
+/// interrupted context. Its arguments lead to the code that faulted, and it
+/// begins with what this signal's handler makes of that code.
+///
+/// # Safety
+/// A handler's context argument from the kernel.
+unsafe fn interrupted_context(mut uc: *mut libc::c_void) -> *mut libc::c_void {
+    // SAFETY: caller contract. `_sigtramp` begins with the handler in x0 and
+    // the context in x4; nothing faults with this handler in x0 later on.
+    unsafe {
+        while sigframe::mcontext(uc).x[0] == host_handler as *const () as u64 {
+            uc = sigframe::mcontext(uc).x[4] as *mut _;
+        }
+    }
+    uc
 }
 
 /// Returns the Linux signal to die of for a fault nothing takes.
@@ -357,8 +381,11 @@ pub(super) fn host_action(hsig: i32, handler: libc::sighandler_t, flags: i32) {
         libc::sigfillset(&mut sa.sa_mask);
         // Building a guest signal frame uses fault-contained user copies too.
         // Let their synchronous faults reach the exception table recursively.
-        libc::sigdelset(&mut sa.sa_mask, libc::SIGSEGV);
-        libc::sigdelset(&mut sa.sa_mask, libc::SIGBUS);
+        // A fault of the interrupted code that is still pending comes before
+        // this handler changes what it belongs to (`interrupted_context`).
+        for fault in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGTRAP] {
+            libc::sigdelset(&mut sa.sa_mask, fault);
+        }
         if matches!(hsig, libc::SIGSEGV | libc::SIGBUS) {
             sa.sa_flags |= libc::SA_NODEFER;
         }
