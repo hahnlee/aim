@@ -274,9 +274,10 @@ mod tests {
         let issuer = Issuer::start(&table, "/dev/socket/test").unwrap();
         let request = || {
             let mut stream = crate::unixsock::connect_at(&table, auth::ISSUER).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+            // Darwin refuses the option once the issuer has closed its end,
+            // as it does at once for no member; the read cannot wait then.
+            let timeout = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            assert!(timeout.map_or_else(|e| e.raw_os_error() == Some(libc::EINVAL), |()| true));
             let mut data = Vec::new();
             stream.read_to_end(&mut data).unwrap();
             data
