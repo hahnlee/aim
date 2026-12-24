@@ -180,6 +180,11 @@ impl SignalFd {
         Ok((fd, description))
     }
 
+    /// Its line of `fdinfo` (`signalfd_show_fdinfo`).
+    pub(super) fn fdinfo(&self) -> String {
+        format!("sigmask:\t{:016x}\n", self.mask())
+    }
+
     fn mask(&self) -> u64 {
         self.shared.word().load(SeqCst)
     }

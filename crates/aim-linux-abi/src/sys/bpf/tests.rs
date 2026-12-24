@@ -322,6 +322,12 @@ fn bpffs_holds_only_pins_and_gets_check_flags_and_access() {
     info_attr[1] = 96;
     info_attr[2..4].copy_from_slice(&ptr(info.as_mut_ptr()));
     assert_eq!(call(OBJ_GET_INFO_BY_FD, &mut info_attr), 0);
+    let id = u32::from_ne_bytes(info[4..8].try_into().unwrap());
+    let own = crate::sys::procfs::fdinfo(write as i32).unwrap();
+    assert!(
+        own.contains("\nmap_type:\t") && own.contains(&format!("\nmap_id:\t{id}\n")),
+        "{own}"
+    );
     // Replacing a borrowed slot must change its access even when
     // both descriptors refer to the same cached map.
     assert_eq!(

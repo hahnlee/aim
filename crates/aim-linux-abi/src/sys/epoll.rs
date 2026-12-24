@@ -159,6 +159,34 @@ pub struct Epoll {
     reaps: Mutex<HashMap<i32, ReapAlias>>,
     ptys: Mutex<Vec<PtyInterest>>,
 }
+impl Epoll {
+    /// Its lines of `fdinfo` (`ep_show_fdinfo`), one for each interest.
+    pub(super) fn fdinfo(&self) -> String {
+        let mut watched: Vec<_> = (self.interest.lock().unwrap().iter())
+            .filter(|(fd, i)| i.current(**fd))
+            .map(|(fd, i)| (*fd, i.events | EPOLLERR | EPOLLHUP, i.data))
+            .collect();
+        let ptys = self.ptys.lock().unwrap();
+        watched.extend(ptys.iter().map(|pty| {
+            let i = &pty.interest;
+            (pty.fd, i.events | EPOLLERR | EPOLLHUP, i.data)
+        }));
+        drop(ptys);
+        watched.sort_unstable();
+        watched
+            .into_iter()
+            .filter_map(|(fd, events, data)| {
+                let st = super::fs::stat_fd(fd).ok()?;
+                Some(format!(
+                    "tfd: {fd:8} events: {events:8x} data: {data:16x}  pos:{} ino:{:x} sdev:{:x}\n",
+                    super::fs::position(fd),
+                    st.st_ino,
+                    super::fs::kernel_dev(st.st_dev)
+                ))
+            })
+            .collect()
+    }
+}
 struct PtyInterest {
     tag: u64,
     fd: i32,

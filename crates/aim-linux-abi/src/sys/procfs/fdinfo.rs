@@ -21,9 +21,17 @@ pub(in crate::sys) fn fdinfo(fd: i32) -> Option<String> {
     } else {
         0
     };
-    // A file without a position is at 0.
-    let pos = crate::sys::fs::lseek([fd as u64, 0, libc::SEEK_CUR as u64, 0, 0, 0]).max(0);
-    let own = crate::sys::dma_heap::fdinfo(fd);
+    let pos = crate::sys::fs::position(fd);
+    let own = match fdtab::get(fd) {
+        Some(Kind::Event(event)) => Some(event.fdinfo(st.st_ino)),
+        Some(Kind::Timer(timer)) => timer.fdinfo(),
+        Some(Kind::Signal(signal)) => Some(signal.fdinfo()),
+        Some(Kind::Epoll(epoll)) => Some(epoll.fdinfo()),
+        Some(Kind::Inotify(inotify)) => Some(inotify.fdinfo()),
+        Some(Kind::PidFd(pidfd)) => Some(pidfd.fdinfo()),
+        Some(Kind::Bpf(_)) => crate::sys::bpf::fdinfo(fd),
+        _ => crate::sys::dma_heap::fdinfo(fd),
+    };
     let internal =
         own.is_some() || !link.starts_with('/') || matches!(fdtab::get(fd), Some(Kind::Memory(_)));
     let mount = if internal { 0 } else { mount_id(&link)? };

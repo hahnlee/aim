@@ -36,7 +36,9 @@ use aim_storage::bpf_object::*;
 use aim_storage::private_fd::PrivateFile;
 use std::os::fd::AsRawFd;
 
+mod fdinfo;
 mod sock_create;
+pub(super) use fdinfo::fdinfo;
 pub(crate) use sock_create::{bind as socket_bind, create as socket_create};
 
 const MAP_CREATE: u64 = 0;

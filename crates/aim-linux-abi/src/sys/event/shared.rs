@@ -23,7 +23,9 @@ impl Page {
         let bits = u64::from(s.clock.index())
             | (s.token as u64) << 8
             | (s.cancel_on_set as u64) << 9
-            | (s.canceled as u64) << 10;
+            | (s.canceled as u64) << 10
+            | (s.alarm as u64) << 11
+            | s.flags << 12;
         let next = 1 - self.active.load(Acquire);
         for (word, value) in self.banks[next as usize]
             .iter()
@@ -44,6 +46,8 @@ impl Page {
             token: bits & 256 != 0,
             cancel_on_set: bits & 512 != 0,
             canceled: bits & 1024 != 0,
+            alarm: bits & 2048 != 0,
+            flags: bits >> 12,
         }
     }
 }

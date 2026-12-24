@@ -157,6 +157,7 @@ pub(crate) use fork::state as fork_state;
 pub use mem::account_image;
 pub use mem::init_brk;
 pub use mem::run_deferred_unmaps;
+pub(crate) use net::allocate_inherited as allocate_inherited_sockets;
 pub use pidns::enter as enter_pid_namespace;
 pub use pidns::leave as leave_pid_namespace;
 pub use pidns::new_table as new_pid_namespace;

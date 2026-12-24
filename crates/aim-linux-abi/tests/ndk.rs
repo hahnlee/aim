@@ -689,6 +689,12 @@ fn shared_epolls() {
     check("t_epoll_shared", &[]);
 }
 
+/// The lines each kind of file adds to its fdinfo (#3496).
+#[test]
+fn file_lines_of_fdinfo() {
+    check("t_fdinfo", &[]);
+}
+
 /// Which events waitid reports, and of whom (#3555).
 #[test]
 fn child_events() {

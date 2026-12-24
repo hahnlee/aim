@@ -38,6 +38,7 @@ pub(super) use rw::{appends, is_path_fd, read_for_copy};
 pub use rw::{pread64, pwrite64, read, write};
 use stat::attrs_host;
 pub use stat::{fstat, fstatfs, newfstatat, statfs, statx};
+pub(super) use stat::{kernel_dev, position};
 pub(super) use stat::{
     kernel_fs_magic, resolved_parent, stat_at, stat_fd, stat_fd_kernel, stat_resolved,
     stat_resolved_parent,
