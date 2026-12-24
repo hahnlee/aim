@@ -500,6 +500,7 @@ impl Boot {
             vendor_api_level,
             env: vec![("PATH".to_string(), DEFAULT_PATH.to_string())],
             rlimits: Vec::new(),
+            task_profiles: crate::task_profiles::TaskProfiles::load(&image)?,
             boot_epoch: epoch,
         };
         let mut fs = FsOps::new(map, layout.runtime.clone(), options.mode == RunMode::Run);

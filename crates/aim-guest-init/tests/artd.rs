@@ -67,6 +67,7 @@ fn fixture(tag: &str) -> (common::TempDir, GuestExecutor) {
         vendor_api_level: 36,
         env: vec![],
         rlimits: vec![],
+        task_profiles: Default::default(),
         boot_epoch: Instant::now(),
     };
     let fs = FsOps::new(layout.path_map(), layout.runtime.clone(), false);

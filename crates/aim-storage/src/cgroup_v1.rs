@@ -800,6 +800,51 @@ pub fn group_path(dir: &Path, root: &Path) -> String {
     }
 }
 
+/// `cpuset_can_attach_check`: a cpuset with no cpus or mems takes no task.
+pub fn takes_tasks(controller: Controller, group: &Path) -> bool {
+    controller != Controller::Cpuset
+        || ["cpus", "mems"].iter().all(|file| {
+            crate::kernfs::read_to_string(group.join(file)).is_ok_and(|v| !v.trim().is_empty())
+        })
+}
+
+/// The lock that keeps task moves out of the hierarchies beside `root`:
+/// `O_EXLOCK` for a move, `O_SHLOCK` for a change that is not one.
+pub fn lock_moves(root: &Path, flag: i32) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = root.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::File::options()
+        .read(true)
+        .custom_flags(flag)
+        .open(parent)
+}
+
+/// Puts the process `pid`, which has not run yet, in `group`. Its host
+/// policy follows when it starts.
+pub fn place(
+    controller: Controller,
+    root: &Path,
+    group: &Path,
+    (pid, start): (i32, Start),
+) -> io::Result<()> {
+    if !group.is_dir() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    if !takes_tasks(controller, group) {
+        return Err(io::Error::from_raw_os_error(ENOSPC));
+    }
+    let _lock = lock_moves(root, libc::O_SHLOCK)?;
+    Hierarchy::open(root)?.update(|text| {
+        let mut members = Membership::parse(text);
+        members.processes.retain(|(id, ..)| *id != pid);
+        let group = group_path(group, root);
+        if group != "/" {
+            members.processes.push((pid, start, group));
+        }
+        Some(members.text())
+    })
+}
+
 /// A hierarchy's record of its tasks' groups, in the kernfs table under
 /// the identity its directory has when opened.
 pub struct Hierarchy(crate::kernfs::table::Directory);

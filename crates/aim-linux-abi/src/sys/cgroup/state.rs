@@ -5,7 +5,6 @@
 use super::*;
 use cgroup_v1::Hierarchy;
 use std::fs::File as HostFile;
-use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{Ordering::SeqCst, fence};
 
 /// The hierarchy at `root`. Its directory stays for the runtime's lifetime,
@@ -31,14 +30,7 @@ fn policy_root(root: &Path) -> PathBuf {
 }
 
 fn lock_policy(first: &Path, flag: i32) -> Result<HostFile, Errno> {
-    let parent = first.parent().ok_or(EINVAL)?;
-    crate::errno::retry_io(|| {
-        HostFile::options()
-            .read(true)
-            .custom_flags(flag)
-            .open(parent)
-    })
-    .map_err(io_error)
+    crate::errno::retry_io(|| cgroup_v1::lock_moves(first, flag)).map_err(io_error)
 }
 
 /// The policy lock held for a task move, which keeps the count odd.

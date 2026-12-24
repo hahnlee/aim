@@ -12,6 +12,7 @@ pub struct Planner {
     pub env: Vec<(String, String)>,
     /// init's own `setrlimit`s, inherited by every service.
     pub rlimits: Vec<aim_android_init::rc::Rlimit>,
+    pub task_profiles: crate::task_profiles::TaskProfiles,
     /// `boot_clock` zero (for `ro.boottime.*`).
     pub boot_epoch: Instant,
 }
@@ -122,6 +123,10 @@ impl Planner {
             rlimits.retain(|l| l.resource != limit.resource);
             rlimits.push(*limit);
         }
+        let (cgroups, failed) = self.task_profiles.resolve(&def.task_profiles, &self.map);
+        for failure in failed {
+            eprintln!("service '{}': {failure}", def.name);
+        }
         let file_stem = sanitize(&def.name);
         let identity = Identity {
             service: def.name.clone(),
@@ -159,6 +164,7 @@ impl Planner {
             sockets,
             files,
             identity,
+            cgroups,
             identity_file: self
                 .layout
                 .identity_dir()

@@ -54,6 +54,14 @@ This matters to logd's startup `SP_BACKGROUND` profile, which joins both
 cpu/background and blkio/background; a failed profile aborts logd before
 audio services can publish their logs.
 
+Init puts a service's process in the groups of its `task_profiles` before
+the process runs (`aim-guest-init/src/task_profiles.rs`), as libprocessgroup's
+`SetProcessProfiles` does in the forked child: each profile applies on its
+own, and one that names no mounted controller or existing group, or an action
+other than `JoinCgroup`, is logged and stops neither the others nor the
+service. The process derives its host policy from that membership when it
+starts, and its children inherit it.
+
 The vendor init configuration sets `cpu.idle=1` for background CPU groups
 and lower shares for dex2oat; the original task profiles select them.
 The original's identical initial cpuset masks alone cannot distinguish

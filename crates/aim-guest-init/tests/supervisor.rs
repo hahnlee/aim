@@ -112,6 +112,7 @@ fn fixture(tag: &str) -> Fixture {
             vendor_api_level: 36,
             env: vec![("PATH".into(), DEFAULT_PATH.into())],
             rlimits: Vec::new(),
+            task_profiles: Default::default(),
             boot_epoch: now,
         },
         props,
