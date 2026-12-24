@@ -22,6 +22,7 @@ pub const EEXIST: Errno = 17;
 pub const EXDEV: Errno = 18;
 pub const EISDIR: Errno = 21;
 pub const EROFS: Errno = 30;
+pub const EPIPE: Errno = 32;
 pub const EOPNOTSUPP: Errno = 95;
 pub const ECONNABORTED: Errno = 103;
 pub const ECONNRESET: Errno = 104;

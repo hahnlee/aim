@@ -51,7 +51,7 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
         limit,
         &signal_interests(&ep),
         &kept_interests(&ep),
-        &polled_files(&ep),
+        &polled_files(&ep).ready,
         Some(&mut edges),
     );
     let result = apply(epfd, &rearm);
@@ -141,6 +141,22 @@ fn take_from_peer(txn: &Transaction, epfd: i32, limit: i32) -> Result<Vec<(i32, 
     Ok(found)
 }
 
+/// A wait in progress, which `control` wakes to look at a new FIFO.
+struct Waiting<'a>(&'a Epoll);
+
+impl<'a> Waiting<'a> {
+    fn begin(ep: &'a Epoll) -> Self {
+        ep.waiting.fetch_add(1, Ordering::SeqCst);
+        Self(ep)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub(super) fn wait(
     epfd: i32,
     events: u64,
@@ -184,18 +200,29 @@ pub(super) fn wait(
             }
         })
     };
+    let mut recheck = crate::sys::poll::Recheck::new();
     let out = loop {
         let left = remaining();
+        let waiting = Waiting::begin(&ep);
         // The signalfd interests as of now, as another thread may have
         // changed them, or reported or disabled one, since the last wait.
         let signals = signal_interests(&ep);
         let kept = kept_interests(&ep);
         let polled = polled_files(&ep);
-        let wait = if kept.is_empty() && polled.is_empty() {
+        let mut wait = if kept.is_empty() && polled.ready.is_empty() {
             left
         } else {
             Some(zero)
         };
+        // Until when to wait before looking at a FIFO's end again.
+        let again = (polled.unwatched && poll_ms(wait) != 0).then(|| {
+            let ms = recheck.next(poll_ms(wait));
+            wait = Some(libc::timespec {
+                tv_sec: 0,
+                tv_nsec: ms as i64 * 1_000_000,
+            });
+            ms
+        });
         let polling = if signals.is_empty() {
             None
         } else {
@@ -233,7 +260,7 @@ pub(super) fn wait(
                 wakes.push(crate::sys::ptrace::EpollWake::arm(pid, txn.queue_id())?);
                 Ok(())
             }));
-            ms = poll_ms(remaining());
+            ms = again.unwrap_or_else(|| poll_ms(remaining()));
         }
         let old_mask = user_try!(crate::sys::poll::swap_sigmask(mask));
         // With signalfds the wait is on the kqueue and the wake token, then
@@ -242,7 +269,7 @@ pub(super) fn wait(
             mask == 0
                 && polling.is_none()
                 && kept.is_empty()
-                && polled.is_empty()
+                && polled.ready.is_empty()
                 && wait.is_none_or(|t| t.tv_sec != 0 || t.tv_nsec != 0)
                 && crate::sys::fork::native::enabled()
         });
@@ -297,6 +324,7 @@ pub(super) fn wait(
             }
         };
         let err = errno::last();
+        drop(waiting);
         crate::sys::poll::restore_sigmask(old_mask);
         drop(wakes);
         if let Some(th) = peer
@@ -306,7 +334,9 @@ pub(super) fn wait(
             if n < 0 && err == errno::EINTR {
                 drop((kevs, signals, kept, polled));
                 ep = th.fork_wait.hold_resources(th, ep);
-                if !crate::sys::signal::interrupted(th) {
+                if !crate::sys::signal::interrupted(th)
+                    || again.is_some() && !polled_files(&ep).ready.is_empty()
+                {
                     kevs = Vec::with_capacity(fetch);
                     continue;
                 }
@@ -315,11 +345,15 @@ pub(super) fn wait(
             th.fork_wait.cancel_poll();
         }
         if n < 0 {
+            // ep_poll looks at the files again before a signal.
+            if err == errno::EINTR && again.is_some() && !polled_files(&ep).ready.is_empty() {
+                continue;
+            }
             return -(err as i64);
         }
         // A subscription timeout needs no final RPC. A zero-time query
         // still has to inspect the peer even if no local knote fired.
-        if !woke && ms > 0 && peers {
+        if !woke && ms > 0 && peers && again.is_none() {
             break Vec::new();
         }
         let txn = user_try!(transaction(&ep));
@@ -350,7 +384,7 @@ pub(super) fn wait(
             maxevents as usize,
             &signals,
             &kept,
-            &polled,
+            &polled.ready,
             txn.as_ref().map(|_| &mut edges),
         );
         let result = apply(epfd, &rearm);
@@ -392,7 +426,7 @@ pub(super) fn wait(
         // unconnected socket another waiter reported or a change removed
         // since it was found: wait on.
         if !found.is_empty()
-            || !woke && kept.is_empty() && polled.is_empty()
+            || !woke && kept.is_empty() && polled.ready.is_empty() && again.is_none()
             || left.is_some_and(|t| t.tv_sec == 0 && t.tv_nsec == 0)
         {
             break found;
@@ -598,14 +632,19 @@ fn ready(
         let Some(i) = interest.get_mut(&fd) else {
             continue;
         };
+        if let Some(e) = out.iter_mut().find(|e| e.0 == fd) {
+            e.1 |= b;
+            i.reported = Some(at);
+            continue;
+        }
         // Read again under the lock: another waiter may have reported it.
         if i.disabled || i.edge_reported(at) || out.len() == limit {
             continue;
         }
         i.reported = Some(at);
-        // Its knotes stay disabled ([`changes`]).
         if i.events & EPOLLONESHOT != 0 {
             i.disabled = true;
+            rearm.extend(changes(fd, None, None, Some(&*i)));
         }
         out.push((fd, b, i.data));
     }

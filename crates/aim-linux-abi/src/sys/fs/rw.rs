@@ -115,6 +115,12 @@ fn read_once(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> i64 {
     special_read_kernel(pin, iov).unwrap_or_else(|| {
         // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
         let fd = pin.descriptor().as_raw_fd();
+        if pin.regular_access().is_none()
+            && let Some(pipe) = crate::sys::poll::pipe(fd, pin.kind())
+            && let Some(result) = crate::sys::poll::fifo_end(pipe, fd)
+        {
+            return result;
+        }
         let result = errno::check(unsafe {
             match iov {
                 [buf] => libc::read(fd, buf.iov_base, buf.iov_len),
@@ -177,6 +183,9 @@ pub(super) fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
                 _ => libc::writev(actual, iov.as_ptr(), iov.len() as i32),
             }
         } as i64);
+        if result == -(errno::EPIPE as i64) {
+            crate::sys::poll::raise_sigpipe(actual);
+        }
         attrs::written(actual, crate::sys::dma_heap::refused(actual, result))
     }))
 }

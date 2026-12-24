@@ -69,6 +69,10 @@ pub(super) fn control(
             }
             None => n.events |= EPOLLERR | EPOLLHUP,
         }
+        if let Some(pipe) = crate::sys::poll::pipe(fd, kind.as_ref()) {
+            let data = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+            n.events &= !data | pipe.reportable() as u32;
+        }
         // EPOLLWRBAND only of a socket's `datagram_poll`, `unix_poll` and
         // `unix_dgram_poll` (`sock_writeable`, `unix_writable`), never of
         // TCP's or any other file's.
@@ -129,6 +133,10 @@ pub(super) fn control(
     drop(reaps);
     drop(interest);
     drop((alias, stale));
+    // A wait that began without a FIFO to look at again now has one.
+    if new.is_some() && ep.waiting.load(Ordering::SeqCst) > 0 && polled_files(&ep).unwatched {
+        wake(epfd);
+    }
     trace_ctl(epfd, op, fd, new.or(old));
     0
 }
@@ -158,13 +166,9 @@ pub(super) fn bits(k: &libc::kevent, i: &Interest) -> u32 {
     // either filter: `pipe_poll` reports a read end hung up, readable only
     // with data queued, and a write end EPOLLERR, never EPOLLHUP, and
     // writable, as Darwin frees the buffer with the last reader.
-    let pipe = eof
-        .then(|| {
-            let fd = k.ident as i32;
-            crate::sys::poll::pipe(fd, fdtab::get(fd).as_ref())
-        })
-        .flatten();
-    match pipe {
+    let fd = k.ident as i32;
+    let pipe = crate::sys::poll::pipe(fd, fdtab::get(fd).as_ref());
+    match pipe.filter(|_| eof).map(|pipe| pipe.end) {
         Some(crate::sys::poll::PipeEnd::Read) => {
             return EPOLLHUP
                 | if k.filter == libc::EVFILT_READ && k.data > 0 {
@@ -177,6 +181,10 @@ pub(super) fn bits(k: &libc::kevent, i: &Interest) -> u32 {
             return EPOLLERR | i.events & (EPOLLOUT | EPOLLWRNORM);
         }
         Some(crate::sys::poll::PipeEnd::Both) | None => {}
+    }
+    // A named FIFO's, which Darwin marks with nothing.
+    if let Some(pipe) = pipe {
+        b |= pipe.widowed(fd) as u32;
     }
     // A socket's shutdown, which Darwin marks with EOF either way: Linux
     // reports a hangup only once both directions are shut.
@@ -338,13 +346,39 @@ pub(super) fn kept_interests(ep: &Epoll) -> Vec<(i32, crate::sys::net::Kept)> {
         .collect()
 }
 
+/// What no knote of an epoll fires for ([`polled_files`]).
+#[derive(Default)]
+pub(super) struct Polled {
+    /// The interests to report, as (fd, events, what they are reported at).
+    pub(super) ready: Vec<(i32, u32, u32)>,
+    /// Whether a named FIFO's end, whose hangup wakes no wait, is watched.
+    pub(super) unwatched: bool,
+}
+
 /// The armed interests of `ep` in a bpf map or the kernel log with events
 /// its poll ([`crate::sys::bpf::poll`], [`crate::sys::kmsg::poll`]) reports
-/// now, which no knote fires for, and what they are reported at: read on
-/// each wait, as `ep_send_events` polls a level-triggered item again. An
+/// now, in a named FIFO whose other end is gone, or in an epoll with such
+/// interests, which no knote fires for, and what they are reported at: read
+/// on each wait, as `ep_send_events` polls a level-triggered item again. An
 /// edge-triggered one is reported once after its change, and again for
-/// each further record of the log; no producer of a map runs to wake it.
-pub(super) fn polled_files(ep: &Epoll) -> Vec<(i32, u32, u32)> {
+/// each further record of the log or hangup of the FIFO; no producer of a
+/// map runs to wake it.
+pub(super) fn polled_files(ep: &Epoll) -> Polled {
+    polled_among(ep, &mut std::collections::HashSet::new())
+}
+
+/// Whether an epoll has interests only [`polled_files`] finds ready, and
+/// whether it watches a named FIFO.
+pub(in crate::sys) fn polled(ep: &Epoll) -> (bool, bool) {
+    let polled = polled_files(ep);
+    (!polled.ready.is_empty(), polled.unwatched)
+}
+
+fn polled_among(ep: &Epoll, seen: &mut std::collections::HashSet<usize>) -> Polled {
+    let mut polled = Polled::default();
+    if !seen.insert(ep as *const Epoll as usize) {
+        return polled;
+    }
     let interests: Vec<(i32, Interest)> = ep
         .interest
         .lock()
@@ -353,19 +387,42 @@ pub(super) fn polled_files(ep: &Epoll) -> Vec<(i32, u32, u32)> {
         .filter(|(_, i)| !i.disabled)
         .map(|(fd, i)| (*fd, *i))
         .collect();
-    interests
-        .into_iter()
-        .filter_map(|(fd, i)| {
-            let (events, at) = match fdtab::get(fd)? {
-                Kind::Bpf(_) => (crate::sys::bpf::poll(fd)?, 0),
-                Kind::Kmsg(open) => crate::sys::kmsg::poll(fd, &open),
-                _ => return None,
-            };
-            let events = events & (i.events | EPOLLERR | EPOLLHUP);
+    for (fd, i) in interests {
+        let (events, at) = match fdtab::get(fd) {
+            Some(Kind::Bpf(_)) => match crate::sys::bpf::poll(fd) {
+                Some(events) => (events, 0),
+                None => continue,
+            },
+            Some(Kind::Kmsg(open)) => crate::sys::kmsg::poll(fd, &open),
+            Some(Kind::Epoll(child)) => {
+                let child = polled_among(&child, seen);
+                polled.unwatched |= child.unwatched;
+                let ready = !child.ready.is_empty();
+                (if ready { EPOLLIN | EPOLLRDNORM } else { 0 }, 0)
+            }
+            Some(_) => continue,
+            None => match crate::sys::poll::pipe(fd, None).filter(|pipe| pipe.unwatched()) {
+                Some(pipe) if i.current(fd) => {
+                    polled.unwatched = true;
+                    (pipe.widowed(fd) as u32, 0)
+                }
+                _ => continue,
+            },
+        };
+        let events = events & (i.events | EPOLLERR | EPOLLHUP);
+        if events == 0 {
+            // The next hangup is another edge.
+            if i.reported.is_some()
+                && let Some(i) = ep.interest.lock().unwrap().get_mut(&fd)
+            {
+                i.reported = None;
+            }
+        } else if !i.edge_reported(at) && i.current(fd) {
             // An fd closed since, whose knote is gone, reports nothing.
-            (events != 0 && !i.edge_reported(at) && i.current(fd)).then_some((fd, events, at))
-        })
-        .collect()
+            polled.ready.push((fd, events, at));
+        }
+    }
+    polled
 }
 
 /// Milliseconds for poll(2), rounded up, -1 for none.

@@ -3,6 +3,7 @@ use crate::sys::{epoll, event, fs, inotify, wait};
 
 mod counters;
 mod eventless;
+mod fifos;
 mod pending_errors;
 mod pidfd;
 mod pipes;
