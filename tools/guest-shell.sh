@@ -1,8 +1,8 @@
 #!/bin/bash
 # Runs the image's shell in a running guest as adbd's shell would run it
 # (docs/boot-status.md, "Debugging"): with init's global environment
-# (<data>.run/environ: PATH, BOOTCLASSPATH, ANDROID_*, ...), the boot's
-# binder and its pid namespace, as root. `aimctl shell` does the same for
+# (<data>.run/environ: PATH, BOOTCLASSPATH, ANDROID_*, ...) and host devices
+# (<data>.run/devices), the boot's binder and its pid namespace, as root. `aimctl shell` does the same for
 # an aimctl guest.
 #
 # Usage: tools/guest-shell.sh [--linux-run PATH] [--image ROOT] [--cts-owner PATH] [--runtime DIR] DATA [COMMAND]
@@ -52,7 +52,11 @@ if [[ -f "$runtime/environ" ]]; then
   [[ $# -eq 0 && -n "${TERM:-}" ]] && env+=("TERM=$TERM")
   inherit=(--inherit-env)
 fi
+devices=()
+if [[ -f "$runtime/devices" ]]; then
+  while IFS= read -r line; do devices+=("$line"); done < "$runtime/devices"
+fi
 [[ $# -gt 0 ]] && set -- -c "$*"
 exec env -i ${env[@]+"${env[@]}"} "$linux_run" ${inherit[@]+"${inherit[@]}"} --root "$image" \
   --mount-namespace-from-init --path-map "$runtime/path-map" --binder "dev.aim.guest-init.$guest_init.binder" \
-  --by-pid "$runtime/identity/by-pid" /system/bin/sh "$@"
+  --by-pid "$runtime/identity/by-pid" ${devices[@]+"${devices[@]}"} /system/bin/sh "$@"

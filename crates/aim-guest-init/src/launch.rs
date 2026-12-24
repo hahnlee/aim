@@ -219,6 +219,27 @@ pub struct LinuxRun {
 }
 
 impl LinuxRun {
+    /// The options of the host devices.
+    fn devices(&self) -> Vec<String> {
+        [
+            ("--gpu", self.options.gpu, &self.gpu),
+            ("--vulkan", self.options.vulkan, &self.vulkan),
+            ("--display", self.options.display, &self.display),
+        ]
+        .into_iter()
+        .filter_map(|(flag, on, value)| Some((flag, value.as_ref().filter(|_| on)?)))
+        .flat_map(|(flag, value)| [flag.to_string(), value.display().to_string()])
+        .collect()
+    }
+
+    /// Publishes the host devices in the layout's devices file, for the
+    /// shells started beside init's services.
+    pub fn write_devices(&self, layout: &Layout) -> Result<(), String> {
+        let path = layout.devices_file();
+        let text: String = self.devices().iter().map(|a| format!("{a}\n")).collect();
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
     /// The host command line (argv of the host process).
     pub fn command_line(&self, spec: &LaunchSpec) -> Vec<String> {
         let mut inherited = vec![0, 1, 2];
@@ -265,16 +286,7 @@ impl LinuxRun {
             out.push("--seclabel".to_string());
             out.push(spec.identity.seclabel.clone());
         }
-        for (flag, on, value) in [
-            ("--gpu", self.options.gpu, &self.gpu),
-            ("--vulkan", self.options.vulkan, &self.vulkan),
-            ("--display", self.options.display, &self.display),
-        ] {
-            if let (true, Some(value)) = (on, value) {
-                out.push(flag.to_string());
-                out.push(value.display().to_string());
-            }
-        }
+        out.extend(self.devices());
         if self.options.spawn_forks && spec.spawn_forks {
             out.push("--spawn-forks".to_string());
         }

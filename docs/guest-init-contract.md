@@ -165,6 +165,10 @@ change. It is the environment adbd's shell inherits: `aimctl shell` and
 `tools/guest-shell.sh` start the guest's shell with it and
 `--inherit-env`.
 
+Its host devices (`--gpu`, `--vulkan`, `--display`) go to
+`<runtime>/devices`, one `linux-run` argument per line, which they add as
+well: a shell's `screenrecord` draws with the GPU as adbd's does.
+
 ## 4. Service credentials
 
 Darwin runs every service as the host user. Init publishes Linux credentials

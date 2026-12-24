@@ -121,6 +121,11 @@ impl Files {
     pub fn environ(&self) -> PathBuf {
         self.runtime().join("environ")
     }
+    /// The `linux-run` options of the host devices init's services use, one
+    /// argument per line, which the guest's shells use too.
+    pub fn devices(&self) -> PathBuf {
+        self.runtime().join("devices")
+    }
 }
 
 /// A resident guest, as its `state` file records it.

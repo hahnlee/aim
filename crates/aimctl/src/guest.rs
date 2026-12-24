@@ -17,6 +17,7 @@ pub struct Guest {
     pub path_map: PathBuf,
     pub by_pid: PathBuf,
     pub environ: PathBuf,
+    pub devices: PathBuf,
     pub binder: String,
 }
 
@@ -30,13 +31,15 @@ impl Guest {
             path_map: files.path_map(),
             by_pid: files.by_pid(),
             environ: files.environ(),
+            devices: files.devices(),
             binder: format!("dev.aim.guest-init.{guest}.binder"),
         })
     }
 
     /// `argv` (a guest program and its arguments) run in the guest with
-    /// init's global environment, as adbd's shell inherits it; before
-    /// init's first `export`, with linux-run's default one.
+    /// init's global environment and host devices, as adbd's shell inherits
+    /// them; before init's first `export`, with linux-run's default
+    /// environment.
     pub fn command(&self, argv: &[&str]) -> Spec {
         let mut command = Spec::new(&self.linux_run);
         if let Ok(environ) = std::fs::read_to_string(&self.environ) {
@@ -57,8 +60,11 @@ impl Guest {
             .args(["--binder", &self.binder])
             .arg("--by-pid")
             .arg(&self.by_pid)
-            .arg("--mount-namespace-from-init")
-            .args(argv);
+            .arg("--mount-namespace-from-init");
+        if let Ok(devices) = std::fs::read_to_string(&self.devices) {
+            command.args(devices.lines());
+        }
+        command.args(argv);
         command
     }
 
@@ -174,6 +180,7 @@ mod tests {
         let files = Files::of(&root.join("data")).unwrap();
         std::fs::create_dir_all(files.path_map().parent().unwrap()).unwrap();
         std::fs::write(files.path_map(), b"fixture").unwrap();
+        std::fs::write(files.devices(), "--gpu\n/gpu dir\n").unwrap();
         let selected = crate::inputs::Inputs {
             image: "/selected-image".into(),
             host_runtime: "/selected-runtime".into(),
@@ -211,6 +218,7 @@ mod tests {
                 .any(|pair| pair == ["--binder", "dev.aim.guest-init.42.binder"])
         );
         assert!(args.iter().any(|arg| arg == "--mount-namespace-from-init"));
+        assert!(args.windows(2).any(|pair| pair == ["--gpu", "/gpu dir"]));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -234,6 +242,7 @@ mod tests {
             path_map: root.join("path-map"),
             by_pid: root.join("by-pid"),
             environ: root.join("environment"),
+            devices: root.join("devices"),
             binder: "fixture".into(),
         };
         test(&guest);
