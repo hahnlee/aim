@@ -8,6 +8,7 @@ mod fifos;
 mod pending_errors;
 mod pidfd;
 mod pipes;
+mod room;
 mod unconnected_tcp;
 mod unix_sockets;
 

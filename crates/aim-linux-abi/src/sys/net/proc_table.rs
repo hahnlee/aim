@@ -87,7 +87,7 @@ pub(super) fn created(fd: i32) -> Result<SocketMetadata, Errno> {
 }
 
 /// A live host process's descriptors, resilient to concurrent creation and exit.
-fn descriptors(pid: i32) -> Result<Vec<libc::proc_fdinfo>, Errno> {
+pub(super) fn descriptors(pid: i32) -> Result<Vec<libc::proc_fdinfo>, Errno> {
     let size = size_of::<libc::proc_fdinfo>();
     let count =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };

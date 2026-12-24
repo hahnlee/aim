@@ -364,11 +364,11 @@ pub(super) fn send(
     // One past RECEIVE_ROOM, which only SO_SNDBUFFORCE allows, may never
     // find room.
     let waits = unix_dgram.is_some() && FRAME + iov_len(iov) <= RECEIVE_ROOM as usize;
+    let nonblock = || flags & L_MSG_DONTWAIT != 0 || fdtab::nonblocking(input.fd());
     let transmit = || {
         let once = || transmit(input, iov, name, ctrl, flags);
         if waits {
-            let nonblock = flags & L_MSG_DONTWAIT != 0 || fdtab::nonblocking(input.fd());
-            send_when_room(input.fd(), nonblock, once)
+            send_when_room(input.fd(), nonblock(), once)
         } else {
             once()
         }
@@ -384,6 +384,20 @@ pub(super) fn send(
             Err(error) => {
                 return failed_send(any_sock(input).as_deref(), input.fd(), error, flags);
             }
+        }
+    }
+    if let Some(s) = unix_dgram.as_ref().filter(|_| !addressed) {
+        const FULL: i64 = -(EAGAIN as i64);
+        let mut full = None;
+        if waits && r == FULL && nonblock() {
+            // Tried again once measured, as the peer may have read since.
+            full = super::room::Full::measure(input.fd());
+            r = transmit();
+        }
+        let refused = r == FULL && full.is_some();
+        *s.full.lock().unwrap() = full.filter(|_| refused);
+        if refused {
+            crate::sys::epoll::wake_full(s);
         }
     }
     if unix_dgram.is_some() && !addressed && r == -89 {

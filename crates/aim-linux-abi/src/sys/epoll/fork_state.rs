@@ -46,6 +46,7 @@ pub(in crate::sys) fn load(r: &mut crate::sys::fork_state::Reader) -> Arc<Epoll>
                 disabled: r.bool(),
                 seen: 0,
                 reported: None,
+                stalled: false,
             },
         )
     });
@@ -60,6 +61,7 @@ pub(in crate::sys) fn load(r: &mut crate::sys::fork_state::Reader) -> Arc<Epoll>
             disabled: r.bool(),
             seen: 0,
             reported: None,
+            stalled: false,
         };
         let watch = crate::sys::pty_owner::Watch::restore(r);
         let valid = match (identity, watch) {

@@ -70,6 +70,7 @@ mod message;
 mod options;
 mod query_options;
 mod receive;
+mod room;
 mod send;
 pub(super) mod shutdown_wait;
 
@@ -95,6 +96,7 @@ pub(super) use receive::fionread;
 use receive::recv_exact;
 use receive::{Received, receive, received_shut, recv, recvmsg_host, take_error};
 pub use receive::{recvfrom, sendto};
+pub(super) use room::full;
 pub(super) use send::send_when_room;
 #[cfg(test)]
 use send::sendmsg_host;
@@ -220,6 +222,8 @@ pub struct Sock {
     /// at all: the next send without an address fails with ECONNREFUSED
     /// and disconnects it (`unix_dgram_sendmsg`).
     peer_gone: AtomicBool,
+    /// An AF_UNIX datagram socket whose last datagram its peer refused.
+    full: Mutex<Option<room::Full>>,
     /// An AF_UNIX stream or seqpacket socket's host send buffer size, 0
     /// once [`Sock::peer_reset`] was reported or for any other socket.
     /// Darwin takes the bytes its peer has not read off the size, and
@@ -238,7 +242,7 @@ impl Sock {
     }
 
     /// An AF_UNIX datagram socket.
-    pub(super) fn unix_datagram(&self) -> bool {
+    pub(in crate::sys) fn unix_datagram(&self) -> bool {
         self.ty == SockType::Dgram && matches!(self.family, Family::Unix)
     }
 
@@ -294,6 +298,7 @@ impl Sock {
             shutdown: std::sync::atomic::AtomicU32::new(0),
             kept_error: std::sync::atomic::AtomicI32::new(0),
             peer_gone: AtomicBool::new(false),
+            full: Mutex::new(None),
             send_space: std::sync::atomic::AtomicU32::new(0),
             local: Mutex::new(None),
             peer: Mutex::new(None),

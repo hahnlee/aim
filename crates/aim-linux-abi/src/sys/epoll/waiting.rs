@@ -1,7 +1,7 @@
 //! `epoll_wait` and its variants.
 
 use super::ctl::{
-    bits, kept_bits, kept_interests, needs_peer, poll_ms, polled_files, signal_interests,
+    WRITABLE, bits, kept_bits, kept_interests, needs_peer, poll_ms, polled_files, signal_interests,
 };
 use super::interest::{apply, changes, guest_event, kev, pty_changes};
 use super::*;
@@ -516,6 +516,18 @@ fn ready(
         if signals.iter().any(|signal| signal.0 == fd) {
             b = 0;
         }
+        if k.filter == libc::EVFILT_WRITE
+            && b & WRITABLE != 0
+            && matches!(fdtab::get(fd), Some(Kind::Sock(s))
+                if crate::sys::net::full(&s, fd).is_some_and(|(full, _)| full))
+        {
+            b &= !WRITABLE;
+            // Any but an edge would fire on.
+            if b == 0 && i.stalled {
+                rearm.push(kev(ident, k.filter, libc::EV_DISABLE));
+                continue;
+            }
+        }
         if b == 0 {
             // A dispatched knote that fired for nothing (a hangup-only one
             // on a full buffer, an AF_UNIX datagram peer's close) waits on.
@@ -632,6 +644,11 @@ fn ready(
         let Some(i) = interest.get_mut(&fd) else {
             continue;
         };
+        if i.stalled && out.len() < limit {
+            i.stalled = false;
+            // Added again, as Darwin looks at a knote only for an event.
+            rearm.extend(changes(fd, None, None, Some(&*i)));
+        }
         if let Some(e) = out.iter_mut().find(|e| e.0 == fd) {
             e.1 |= b;
             i.reported = Some(at);

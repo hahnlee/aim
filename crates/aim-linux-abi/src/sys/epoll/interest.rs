@@ -19,6 +19,10 @@ pub(super) struct Interest {
     /// until the socket leaves `TCP_CLOSE`. Some(0) once an edge-triggered
     /// interest in a bpf map or the kernel log was ([`polled_files`]).
     pub(super) reported: Option<u32>,
+    /// An AF_UNIX datagram socket's, found full at its peer
+    /// ([`crate::sys::net::full`]), but for an edge: its EVFILT_WRITE knote
+    /// is disabled if it fires, and added again once there is room.
+    pub(super) stalled: bool,
 }
 
 impl Interest {
@@ -83,6 +87,7 @@ pub(super) fn pty_ctl(
             disabled: false,
             seen: 0,
             reported: None,
+            stalled: false,
         })
     };
     let mut retired = None;

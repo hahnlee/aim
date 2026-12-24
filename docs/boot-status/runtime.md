@@ -186,7 +186,14 @@ socket whose peer closed has no error, though Darwin's has ECONNRESET: it polls
 writable, receives what is queued, and its next send without an address fails
 with ECONNREFUSED, which drops what it had queued, then ENOTCONN, as an
 unconnected one's does; a connect to a new peer, or of AF_UNSPEC (a disconnect),
-forgets the closed one (#2924). A poll with no event
+forgets the closed one (#2924). One whose connected peer's queue is
+full is not writable until the peer reads (#3441). Darwin finds it writable
+while a datagram of its size is refused, and for a queue full of small ones
+wakes nobody unless the peer is connected back, so a refused non-blocking send
+records what the queue held, and a poll or epoll asks for the peer's queue
+(LOCAL_PEERPID, then that process's descriptors), at once and then at up to
+64 ms intervals. A known difference: Linux counts datagrams
+(`net.unix.max_dgram_qlen`), Darwin the bytes of the queue. A poll with no event
 on a socket or pipe reports its hangup and error too, waking for one that
 arrives during the wait without spinning on a full buffer or a TCP half-close
 (#2779). A pipe or named FIFO is never POLLPRI, POLLRDBAND, POLLWRBAND or
