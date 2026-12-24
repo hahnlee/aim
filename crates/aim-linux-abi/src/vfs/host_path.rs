@@ -1,5 +1,7 @@
 //! From a host path or descriptor back to the guest's name.
 
+use std::ffi::CStr;
+
 use super::resolve::Walk;
 use super::*;
 
@@ -67,7 +69,7 @@ impl HostPathView {
 
     /// The guest path of a file opened through the mount at `mount`; as
     /// [`Self::guest_path`] once that no longer shows it.
-    fn guest_path_through(&self, host: &Path, mount: &str) -> Option<String> {
+    pub(super) fn guest_path_through(&self, host: &Path, mount: &str) -> Option<String> {
         self.mounts()
             .filter(|(guest, _)| *guest == mount)
             .find_map(|(guest, prefix)| Some(join(guest, strip_host_prefix(host, prefix)?)))
@@ -131,12 +133,9 @@ fn join(mount: &str, rest: &Path) -> String {
     }
 }
 
-/// Darwin can confirm an already canonical mount in one lookup. Only
-/// accept an exact match. Aliases and incomplete replies still use realpath.
-pub(super) fn host_path_is_canonical(path: &Path) -> bool {
-    let Ok(name) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+/// The canonical path of what is at `name`, in one lookup; None also for an
+/// incomplete reply.
+fn full_path(name: &CStr) -> Option<PathBuf> {
     let mut attrs = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -164,11 +163,33 @@ pub(super) fn host_path_is_canonical(path: &Path) -> bool {
         )
     };
     let len = reply.path.attr_length as usize;
-    status == 0
+    let whole = status == 0
         && (reply.size as usize) <= size_of::<Reply>()
         && reply.path.attr_dataoffset as usize == size_of::<libc::attrreference_t>()
-        && (reply.size as usize) >= std::mem::offset_of!(Reply, bytes) + len
-        && reply.bytes.get(..len) == Some(name.as_bytes_with_nul())
+        && (reply.size as usize) >= std::mem::offset_of!(Reply, bytes) + len;
+    let path = CStr::from_bytes_with_nul(reply.bytes.get(..len)?).ok()?;
+    whole.then(|| OsStr::from_bytes(path.to_bytes()).into())
+}
+
+/// Darwin can confirm an already canonical mount in one lookup. Only
+/// accept an exact match. Aliases and incomplete replies still use realpath.
+pub(super) fn host_path_is_canonical(path: &Path) -> bool {
+    CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|name| full_path(&name).is_some_and(|full| full.as_os_str() == path.as_os_str()))
+}
+
+/// Host path of the process's host working directory, and whether it was
+/// removed: Darwin still names it then, by a path where another directory
+/// may be now.
+pub(super) fn working_directory() -> Option<(PathBuf, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let path = full_path(c".")?;
+    let id = |path: &Path| {
+        let stat = std::fs::metadata(path).ok()?;
+        Some((stat.dev(), stat.ino()))
+    };
+    let removed = id(&path).is_none_or(|there| Some(there) != id(Path::new(".")));
+    Some((path, removed))
 }
 
 /// The canonical form of a mount's host path that is not canonical itself.
@@ -222,7 +243,7 @@ pub(crate) fn guest_path_of_opened(fd: i32, host: &Path) -> Option<String> {
 /// Guest path of an open directory fd, and whether it is by host names
 /// (one the host knows it by, which [`visible`] maps), not as the guest
 /// names it already (a FUSE file's, a synthesized directory's).
-pub(super) fn guest_path_of_fd(fd: i32) -> Result<(String, bool), Errno> {
+pub(crate) fn guest_path_of_fd(fd: i32) -> Result<(String, bool), Errno> {
     use std::os::fd::AsRawFd;
     let pin = crate::sys::fdtab::pin_guest(fd)?;
     let fd = pin.descriptor().as_raw_fd();

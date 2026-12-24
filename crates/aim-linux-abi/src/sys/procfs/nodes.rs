@@ -278,7 +278,7 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
         "attr" => Node::Dir(entries(&[("current", dir::DT_REG)])),
         "attr/current" => Node::File(attr_current(p)),
         "exe" if me => Node::Link(crate::sys::process::exe_guest_path()),
-        "cwd" if me => Node::Link(vfs::cwd()),
+        "cwd" if me => Node::Link(vfs::cwd_link()),
         "root" => Node::Link("/".into()),
         "fd" | "fdinfo" if me && !listed => Node::Dir(Vec::new()),
         "fd" | "fdinfo" if !me && !crate::sys::cred::may_ptrace(p, true) => {

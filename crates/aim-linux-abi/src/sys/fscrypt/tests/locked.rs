@@ -437,14 +437,26 @@ fn a_locked_directory_s_entries_keep_their_attributes() {
     // Permission checks stat a no-key directory by its host path too:
     // a create in it is refused for the key, and chdir enters it.
     assert_eq!(open_at(&format!("kept/{sub}/new"), 0o101), errno(ENOKEY));
-    let cwd = crate::vfs::cwd();
     assert_eq!(
         at(&format!("kept/{sub}"), |path| crate::sys::fs::chdir([
             path, 0, 0, 0, 0, 0
         ])),
         0
     );
-    crate::vfs::set_cwd(cwd);
+    // It names itself as its directory is locked now, by path and by fd.
+    let shown = || {
+        let dot = c".".as_ptr() as u64;
+        let fd = crate::sys::fs::openat([AT, dot, 0o40000, 0, 0, 0]);
+        let link = crate::sys::procfs::fd_link(fd as i32).unwrap();
+        assert_eq!(crate::sys::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(crate::vfs::cwd(), Ok(link.clone()));
+        link
+    };
+    assert_eq!(shown(), format!("{BASE}/kept/{sub}"));
+    add(&open(view, "kept"), &[0x3c; 64], &root()).unwrap();
+    assert_eq!(shown(), format!("{BASE}/kept/sub"));
+    let top = c"/".as_ptr() as u64;
+    assert_eq!(crate::sys::fs::chdir([top, 0, 0, 0, 0, 0]), 0);
     std::fs::remove_dir_all(&host).unwrap();
 }
 

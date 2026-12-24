@@ -9,7 +9,7 @@ use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
 
 use super::fdtab::{self, Kind};
 use super::{attrs, dir, event, inotify, memfd, net, space};
-use crate::errno::{self, EACCES, EBADF, EINVAL, ENOENT, ENOTTY, ERANGE};
+use crate::errno::{self, EACCES, EBADF, EINVAL, ENOENT, ENOTTY, ERANGE, Errno};
 use crate::sys::{guest_cstr, procfs};
 use crate::vfs;
 
@@ -356,7 +356,10 @@ pub fn faccessat(dirfd: u64, path: u64, mode: u64, flags: u64) -> i64 {
 }
 
 pub fn getcwd(a: [u64; 6]) -> i64 {
-    let cwd = vfs::cwd();
+    let cwd = match vfs::cwd() {
+        Ok(cwd) => cwd,
+        Err(error) => return -(error as i64),
+    };
     if cwd.len() + 1 > a[1] as usize {
         return -(ERANGE as i64);
     }
@@ -368,22 +371,20 @@ pub fn getcwd(a: [u64; 6]) -> i64 {
         .unwrap_or_else(|error| -(error as i64))
 }
 
-fn set_cwd_checked(r: vfs::Resolved) -> i64 {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if let Some(s) = procfs::stat(&r.guest, true) {
-        match s {
-            Ok(s) => st = s,
-            Err(e) => return -(e as i64),
+/// Make the resolved directory the working directory.
+pub(super) fn enter(r: vfs::Resolved) -> Result<(), Errno> {
+    let own = match vfs::fuse_route(&r.guest) {
+        Some(route) => Some(super::fuse_client::stat(&route, None, None)),
+        None => procfs::stat(&r.guest, true),
+    };
+    if let Some(st) = own {
+        if st?.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(errno::ENOTDIR);
         }
-    // SAFETY: host path and local buffer.
-    } else if unsafe { libc::stat(r.host.as_ptr(), &mut st) } < 0 {
-        return -(errno::last() as i64);
+        return vfs::set_cwd(r.guest, None::<fn() -> i32>);
     }
-    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return -20; // ENOTDIR
-    }
-    vfs::set_cwd(r.guest);
-    0
+    // SAFETY: a host path.
+    vfs::set_cwd(r.guest, Some(|| unsafe { libc::chdir(r.host.as_ptr()) }))
 }
 
 pub fn chdir(a: [u64; 6]) -> i64 {
@@ -396,7 +397,7 @@ pub fn chdir(a: [u64; 6]) -> i64 {
     let id = super::cred::current();
     match resolve_as(vfs::LINUX_AT_FDCWD, p, true, &id, attrs::FS) {
         Ok(r) => match attrs::search_resolved(&r, &id, attrs::FS) {
-            Ok(()) => set_cwd_checked(r),
+            Ok(()) => enter(r).map_or_else(|error| -(error as i64), |()| 0),
             Err(error) => -(error as i64),
         },
         Err(e) => -(e as i64),
@@ -404,34 +405,19 @@ pub fn chdir(a: [u64; 6]) -> i64 {
 }
 
 pub fn fchdir(a: [u64; 6]) -> i64 {
-    let pin = match fdtab::pin_guest(a[0] as i32) {
-        Ok(pin) => pin,
-        Err(error) => return -(error as i64),
-    };
-    use std::os::fd::AsRawFd;
-    let fd = pin.descriptor().as_raw_fd();
-    let stat = match stat_fd_kernel(fd) {
-        Ok(stat) => stat,
-        Err(error) => return error,
-    };
-    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return -(errno::ENOTDIR as i64);
-    }
-    let guest = dir::synthesized_path(fd)
-        .or_else(|| super::fuse_client::get(fd).map(|file| file.guest.clone()))
-        .or_else(|| {
-            crate::xrt::fd_path(fd)
-                .and_then(|path| vfs::guest_path_of_host(std::path::Path::new(&path)))
-        });
-    let Some(guest) = guest else {
-        return -(ENOENT as i64);
-    };
-    let id = super::cred::current();
-    if let Err(error) = attrs::search(&guest, &id, attrs::FS, None) {
-        return -(error as i64);
-    }
-    vfs::set_cwd(guest);
-    0
+    let fd = a[0] as i32;
+    let entered = fdtab::pin_guest(fd).and_then(|pin| {
+        use std::os::fd::AsRawFd;
+        let (guest, host_names) = vfs::guest_path_of_fd(fd)?;
+        attrs::search(&guest, &super::cred::current(), attrs::FS, None)?;
+        let host = pin.descriptor().as_raw_fd();
+        // SAFETY: the pinned directory.
+        vfs::set_cwd(
+            guest,
+            host_names.then_some(|| unsafe { libc::fchdir(host) }),
+        )
+    });
+    entered.map_or_else(|error| -(error as i64), |()| 0)
 }
 
 #[cfg(test)]

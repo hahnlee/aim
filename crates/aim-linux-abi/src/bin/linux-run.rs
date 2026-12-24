@@ -60,6 +60,8 @@ const USAGE: &str = "usage: linux-run [OPTIONS] PROGRAM [ARGS...]
   --by-pid DIR           the by-pid process table directory
   --inherit-env          the guest environment is linux-run's own
   --cwd DIR              guest working directory
+  --host-cwd DIR         the same, which is linux-run's own
+  --own-cwd DIR          the same, a directory only the layer has
   --sigmask HEX          blocked signals (bit n-1 = Linux signal n)
   --sigign HEX           ignored signals
   --personality HEX      personality(2) value
@@ -327,6 +329,10 @@ fn main() {
             "--by-pid" => by_pid = Some(PathBuf::from(value())),
             "--inherit-env" => inherit_env = true,
             "--cwd" => state.cwd = Some(value().to_string_lossy().into_owned()),
+            kept @ ("--host-cwd" | "--own-cwd") => {
+                let cwd = value().to_string_lossy().into_owned();
+                state.kept_cwd = Some((cwd, kept == "--host-cwd"));
+            }
             "--sigmask" => state.sigmask = hex(value()),
             "--sigign" => state.sigign = hex(value()),
             "--personality" => state.personality = hex(value()) as u32,

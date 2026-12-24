@@ -713,6 +713,12 @@ fn files_over_scm_rights() {
     check("t_scm_files", &[]);
 }
 
+/// The working directory through renames, removal, fork and exec (#3591).
+#[test]
+fn working_directory() {
+    check("t_cwd", &[]);
+}
+
 /// Another process's files opened through its pidfd (#3577).
 #[test]
 fn files_of_a_pidfd() {

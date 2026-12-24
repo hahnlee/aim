@@ -325,7 +325,9 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
     save_context(&mut w, ctx);
     w.u64(context::guest_tp());
     w.bytes(&shadow_stack());
-    w.str(&crate::vfs::cwd());
+    let (cwd, host_cwd) = crate::vfs::kept_cwd();
+    w.str(&cwd);
+    w.bool(host_cwd);
     w.str(&mount_text);
     // The memory regions and the process's state (`state::save_process`)
     // follow the head in the blob. They are taken once the child has been
