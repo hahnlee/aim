@@ -56,7 +56,9 @@ that make it up, followed by a table of them (#3580); before, the receiver got a
 bare pipe or socket. They cannot go inside a socket: Darwin's `unp_gc` empties a
 socket in flight whose other descriptors were closed, a timerfd's too, which the
 receiver then gives new ones. epoll and inotify do not pass (#2838), and binder
-still passes one descriptor.
+still passes one descriptor (#3584). The record of an O_ASYNC owner that Darwin
+cannot hold (F_SETSIG, a thread) goes with its file (#2878), so the receiver sees
+the owner and signals it once the sender has closed the file.
 
 waitid reports only the events it is asked for (#3555). Darwin's own reports and
 consumes a stop whatever its options, so that a WEXITED wait ended when the child
