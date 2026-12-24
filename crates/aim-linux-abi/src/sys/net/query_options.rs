@@ -16,7 +16,8 @@ use super::*;
 /// `.psi.soi_error` and `.psi.soi_rcv.sbi_cc`.
 const SOCKET_FDINFO: usize = 792;
 
-const SOI_OPTIONS: usize = 188;
+pub(super) const SO_ACCEPTCONN: i16 = 0x2;
+pub(super) const SOI_OPTIONS: usize = 188;
 
 pub(super) const SOI_STATE: usize = 192;
 
@@ -30,7 +31,7 @@ pub(super) const UNSI_CONN_PCB: usize = 272;
 /// Darwin's `soi_state` flags of a shut direction.
 const SS_CANTSENDMORE: i16 = 0x10;
 
-const SS_CANTRCVMORE: i16 = 0x20;
+pub(super) const SS_CANTRCVMORE: i16 = 0x20;
 
 /// Guest socket `fd`'s PROC_PIDFDSOCKETINFO; None for any other fd.
 pub(super) fn socket_info(fd: i32) -> Option<[u8; SOCKET_FDINFO]> {
@@ -110,10 +111,9 @@ pub(in crate::sys) const RCV_SHUTDOWN: u32 = 1;
 /// for receiving, and no host knote or poll as anything: neither
 /// connected, connecting nor listening (its `soi_state` and
 /// `soi_options`), nor shut either way on the host, as a closed connection
-/// is. Linux's `sk_shutdown` (`RCV_SHUTDOWN`, `SEND_SHUTDOWN`) is in the
+/// is; or a listener disconnected ([`super::listener`]). Linux's `sk_shutdown` (`RCV_SHUTDOWN`, `SEND_SHUTDOWN`) is in the
 /// low two bits, above them a count that changes with each `shutdown`.
 pub(in crate::sys) fn unconnected(s: &Sock, fd: i32) -> Option<u32> {
-    const SO_ACCEPTCONN: i16 = 0x2;
     const SS_ISCONNECTED: i16 = 0x2;
     const SS_ISCONNECTING: i16 = 0x4;
     if !s.unconnected.load(Ordering::Relaxed) {
@@ -121,10 +121,11 @@ pub(in crate::sys) fn unconnected(s: &Sock, fd: i32) -> Option<u32> {
     }
     let unconnected = socket_info(fd).is_some_and(|info| {
         let field = |at: usize| i16::from_ne_bytes(info[at..at + 2].try_into().unwrap());
-        field(SOI_OPTIONS) & SO_ACCEPTCONN == 0
-            && field(SOI_STATE)
-                & (SS_ISCONNECTED | SS_ISCONNECTING | SS_CANTSENDMORE | SS_CANTRCVMORE)
-                == 0
+        super::listener::ended(&info)
+            || field(SOI_OPTIONS) & SO_ACCEPTCONN == 0
+                && field(SOI_STATE)
+                    & (SS_ISCONNECTED | SS_ISCONNECTING | SS_CANTSENDMORE | SS_CANTRCVMORE)
+                    == 0
     });
     if !unconnected {
         s.unconnected.store(false, Ordering::Relaxed);
