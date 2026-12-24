@@ -13,6 +13,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -738,6 +739,10 @@ int main(int argc, char** argv) {
     puts("ok kqueue_host_exec");
     return 0;
   }
+  if (!strcmp(argv[0], "fds-exec")) {
+    host_exec_fds_restored();
+    return 0;
+  }
   if (strcmp(argv[0], "files-exec") == 0 && argc == 3)
     return fcntl(atoi(argv[2]), F_GETFD) >= 0 || errno != EBADF || close(atoi(argv[1])) != 0;
   if (strcmp(argv[0], "vfork-reader") == 0 && argc == 2) {
@@ -825,6 +830,8 @@ int main(int argc, char** argv) {
       {"exec_edges", exec_edges},
       {"queue_survivors", queue_survivors},
       {"kqueue_host_exec", kqueue_host_exec},
+      {"host_exec_fds", host_exec_fds},
+      {"init_siginfo", init_siginfo},
       {"exec_image", exec_image},   {"exec_argv", exec_argv},
       {"exec_script", exec_script}, {"exec_state", exec_state},
       {"waitid_variants", waitid_variants},

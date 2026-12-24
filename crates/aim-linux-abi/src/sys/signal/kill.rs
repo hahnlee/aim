@@ -1,6 +1,5 @@
 //! `kill` and the calls that queue a signal.
 
-use super::route::SIGIO;
 use super::*;
 
 pub(super) fn sender(sig: i32, code: i32) -> Siginfo {
@@ -22,10 +21,13 @@ pub(super) fn my_pid() -> i64 {
 /// namespace, with `check_kill_permission`'s rule: the credentials of
 /// `cred::may_signal`, or SIGCONT within the caller's session.
 ///
-/// Darwin has no real-time signals, and reports a SIGSEGV, SIGBUS, SIGILL,
-/// SIGFPE, SIGTRAP or SIGSYS that `kill` sends as a fault of whatever the
-/// target thread last did. Those go to the target's agent (`ptrace`),
-/// which queues them as Linux does; the rest go through Darwin.
+/// It goes to the target's agent (`ptrace`), which queues it with the
+/// sender's siginfo as Linux does. Darwin has no real-time signals, reports
+/// a SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP or SIGSYS that `kill` sends as
+/// a fault of whatever the target thread last did, and keeps one sender for
+/// a whole process: of two pending signals (a child's, and the SIGCHLD of
+/// its exit) one loses its own. Only what stops, resumes or ends a process,
+/// which Darwin has to do, goes through Darwin.
 pub(in crate::sys) fn signal_process(p: i32, sig: i32, h: i32) -> i64 {
     if p == libc_getpid() {
         return send_self(sig);
@@ -48,19 +50,19 @@ pub(in crate::sys) fn signal_process(p: i32, sig: i32, h: i32) -> i64 {
     if matches!(sig, SIGKILL | SIGSTOP) && crate::sys::pidns::is_private_init(p) {
         return 0;
     }
-    // A SIGIO too, where the agent runs, so that a host SIGIO is the
-    // kernel's (`record_external`). Without one (no pid table here, or the
-    // native namespace init) Darwin's kill delivers it, read as the
-    // kernel's.
-    let agent = || {
-        crate::sys::cred::by_pid_dir().is_some()
-            && crate::sys::pidns::is_namespace_init(p) == Ok(false)
-    };
-    if sig != 0 && (h == 0 || SYNCHRONOUS & bit(sig) != 0 || sig == SIGIO && agent()) {
-        return crate::sys::ptrace::remote_signal(p, 0, &sender(sig, sigframe::SI_USER));
-    }
     if sig == SIGSTOP {
         return crate::sys::ptrace::raise(p, sig);
+    }
+    let control = matches!(sig, 0 | SIGKILL | SIGCONT..=SIGTTOU);
+    // The native namespace init, and a process without a pid table, has no
+    // agent; a program between two images has none for a moment.
+    let agent = crate::sys::cred::by_pid_dir().is_some()
+        && crate::sys::pidns::is_native_init(p) == Ok(false);
+    if !control && (agent || h == 0) {
+        let result = crate::sys::ptrace::remote_signal(p, 0, &sender(sig, sigframe::SI_USER));
+        if result != -(ESRCH as i64) || h == 0 || SYNCHRONOUS & bit(sig) != 0 {
+            return result;
+        }
     }
     // SAFETY: plain kill of a process of the namespace.
     crate::errno::check(unsafe { libc::kill(p, h) } as i64)
@@ -268,7 +270,7 @@ pub(super) fn peer(pid: i32, tid: i32, info: Siginfo) -> i64 {
     if info.signo == 0 {
         return 0;
     }
-    match crate::sys::pidns::is_namespace_init(pid) {
+    match crate::sys::pidns::is_native_init(pid) {
         // Darwin has no sigqueue transport. Native init does not run the
         // guest ptrace signal agent; losing si_code/value is not delivery.
         Ok(true) => return -(crate::errno::EOPNOTSUPP as i64),

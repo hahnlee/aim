@@ -637,8 +637,13 @@ pub fn host_pid(guest: i32) -> Result<i32, i64> {
     }
 }
 pub fn is_namespace_init(host: i32) -> Result<bool, i64> {
-    Ok(is_private_init(host)
-        || pid_ready()? && init_registration()?.is_some_and(|init| init.process.host_pid == host))
+    Ok(is_private_init(host) || is_native_init(host)?)
+}
+
+/// Whether host process `host` is this namespace's native init (guest-init),
+/// which runs no guest code and so no signal agent (`ptrace`).
+pub fn is_native_init(host: i32) -> Result<bool, i64> {
+    Ok(pid_ready()? && init_registration()?.is_some_and(|init| init.process.host_pid == host))
 }
 
 /// Whether host process `host` is the init of this process's private
@@ -672,13 +677,7 @@ pub fn syscall_pid(pid: i32) -> Result<i32, i64> {
 }
 
 pub fn guest_pid(host: i32) -> Result<i32, i64> {
-    Ok(
-        if pid_ready()? && init_registration()?.is_some_and(|init| init.process.host_pid == host) {
-            1
-        } else {
-            host
-        },
-    )
+    Ok(if is_native_init(host)? { 1 } else { host })
 }
 
 /// The pids of the members, in order. None without a table.
