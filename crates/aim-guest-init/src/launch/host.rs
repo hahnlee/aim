@@ -322,6 +322,22 @@ impl Launcher for HostLauncher {
                         .register_guest(owner)
                         .map_err(|error| format!("POSIX child admission: {error}"))?;
                 }
+                let start = (process.start_seconds, process.start_microseconds);
+                for join in &spec.cgroups {
+                    // init reports a profile that fails and runs the service.
+                    if let Err(error) = aim_storage::cgroup_v1::place(
+                        join.controller,
+                        &join.root,
+                        &join.group,
+                        (process.host_pid, start),
+                    ) {
+                        eprintln!(
+                            "service '{}': join {}: {error}",
+                            spec.service,
+                            join.group.display()
+                        );
+                    }
+                }
                 if unsafe { libc::kill(pid as i32, libc::SIGCONT) } != 0 {
                     return Err(io::Error::last_os_error().to_string());
                 }

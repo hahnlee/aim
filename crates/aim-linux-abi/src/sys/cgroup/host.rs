@@ -409,8 +409,7 @@ mod tests {
             std::fs::create_dir_all(root.join(c.name())).unwrap();
             cgroup_v1::populate(c, &root.join(c.name()), None).unwrap();
         }
-        // Native init parses task_profiles but does not attach them at
-        // launch yet; also check the root memberships before a guest move.
+        // The root memberships of a service without profiles.
         let mut initial = Policy::default();
         for c in Controller::ALL {
             let dir = root.join(c.name());

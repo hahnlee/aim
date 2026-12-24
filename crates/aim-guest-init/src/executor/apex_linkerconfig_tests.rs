@@ -112,6 +112,7 @@ fn nonbootstrap_apex_config_invokes_selected_full_namespace_after_bootstrap_and_
         vendor_api_level: 36,
         env: vec![],
         rlimits: vec![],
+        task_profiles: Default::default(),
         boot_epoch: Instant::now(),
     };
     let fs = FsOps::new(first, layout.runtime.clone(), true);

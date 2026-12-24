@@ -391,11 +391,9 @@ fn move_task(open: &Open, text: &str) -> Result<(), Errno> {
     {
         return Err(EACCES);
     }
-    // cpuset_can_attach_check: a cpuset with no cpus or mems takes no task.
-    if open.controller == Some(Controller::Cpuset)
-        && ["cpus", "mems"].iter().any(|f| {
-            aim_storage::kernfs::read_to_string(open.dir.join(f)).is_ok_and(|v| v.trim().is_empty())
-        })
+    if open
+        .controller
+        .is_some_and(|controller| !cgroup_v1::takes_tasks(controller, &open.dir))
     {
         return Err(ENOSPC);
     }

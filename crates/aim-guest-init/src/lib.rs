@@ -10,6 +10,7 @@
 //! - [`supervisor`], [`launch`], [`identity`]: services as host processes
 //!   running `linux-run`, with their sockets, environment, credentials and
 //!   restart policies.
+//! - [`task_profiles`]: the groups a service's process starts in.
 //! - [`fsops`], [`paths`], [`guest_inode`]: filesystem builtins against
 //!   the writable areas of the guest view, and the guest owners of their
 //!   files.
@@ -44,6 +45,7 @@ pub mod service_namespace;
 pub mod sku;
 pub mod soc;
 pub mod supervisor;
+pub mod task_profiles;
 pub use aim_host_display::unixsock;
 
 pub use boot::{Boot, BootOptions, BootReport, RunMode};

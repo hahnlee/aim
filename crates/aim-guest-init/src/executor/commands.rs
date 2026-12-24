@@ -230,6 +230,7 @@ impl GuestExecutor {
                             hierarchy.controller.name()
                         ));
                     }
+                    self.planner.map = self.fs.map.clone();
                     if let Some((root, mode, uid, gid)) = self.fs.cgroup2.clone() {
                         setup_cgroup_hierarchy(&mut self.fs, &root, mode, uid, gid)?;
                         done.push(format!(

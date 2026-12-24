@@ -424,6 +424,7 @@ mod tests {
             vendor_api_level: 36,
             env: vec![],
             rlimits: vec![],
+            task_profiles: Default::default(),
             boot_epoch: Instant::now(),
         };
         let mut launcher = DryRunLauncher::new(LinuxRun {

@@ -168,3 +168,31 @@ fn thread_group_finds_the_first_entry_of_that_start() {
     assert!(!Membership::has_thread("T\t8\t1\tbad\t/old", 8));
     assert_eq!(Membership::parse(text).threads.len(), 3);
 }
+
+#[test]
+fn a_new_process_is_placed_in_an_existing_group_that_takes_tasks() {
+    let dir = root("place");
+    let cpuset = dir.join("cpuset");
+    let group = cpuset.join("foreground");
+    fs::create_dir_all(&group).unwrap();
+    populate(Controller::Cpuset, &cpuset, None).unwrap();
+    populate(Controller::Cpuset, &group, Some(&cpuset)).unwrap();
+    let place = |group: &Path| place(Controller::Cpuset, &cpuset, group, (7, (1, 2)));
+    let members = || Hierarchy::open(&cpuset).unwrap().membership().unwrap();
+
+    assert_eq!(
+        place(&cpuset.join("missing")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    // A new cpuset has no cpus or mems.
+    assert_eq!(place(&group).unwrap_err().raw_os_error(), Some(ENOSPC));
+    assert_eq!(members(), "");
+    crate::kernfs::write(group.join("cpus"), "0\n").unwrap();
+    crate::kernfs::write(group.join("mems"), "0\n").unwrap();
+    place(&group).unwrap();
+    place(&group).unwrap();
+    assert_eq!(members(), "P\t7\t1\t2\t/foreground\n");
+    place(&cpuset).unwrap();
+    assert_eq!(members(), "");
+    fs::remove_dir_all(dir).unwrap();
+}
