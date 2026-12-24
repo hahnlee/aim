@@ -215,8 +215,17 @@ pub struct Service {
     identity: (u64, u64),
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    streams: std::sync::Arc<Mutex<Vec<UnixStream>>>,
+    streams: Streams,
     workers: std::sync::Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+}
+/// The connected clients', for a stop to end them.
+type Streams = std::sync::Arc<Mutex<HashMap<u64, UnixStream>>>;
+/// One of [`Streams`], until its worker is done.
+struct Retained(Streams, u64);
+impl Drop for Retained {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
 }
 impl Service {
     pub fn start() -> io::Result<Self> {
@@ -251,8 +260,8 @@ impl Service {
         let stat = std::fs::metadata(&directory)?;
         let identity = (stat.dev(), stat.ino());
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let streams = std::sync::Arc::new(Mutex::new(vec![]));
-        let workers = std::sync::Arc::new(Mutex::new(vec![]));
+        let streams = Streams::default();
+        let workers = std::sync::Arc::new(Mutex::new(Vec::<std::thread::JoinHandle<()>>::new()));
         let worker_stop = stop.clone();
         let worker_streams = streams.clone();
         let worker_handles = workers.clone();
@@ -260,6 +269,7 @@ impl Service {
         let thread = std::thread::Builder::new()
             .name("socket-scm-listener".into())
             .spawn(move || {
+                let mut clients = 0..;
                 while !worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                     let mut poll = libc::pollfd {
                         fd: listener.as_raw_fd(),
@@ -276,11 +286,15 @@ impl Service {
                     if worker_stop.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
-                    let retained = match server.try_clone() {
+                    let stream = match server.try_clone() {
                         Ok(stream) => stream,
                         Err(_) => continue,
                     };
-                    worker_streams.lock().unwrap().push(retained);
+                    let client = clients.next().unwrap();
+                    worker_streams.lock().unwrap().insert(client, stream);
+                    let retained = Retained(worker_streams.clone(), client);
+                    let mut handles = worker_handles.lock().unwrap();
+                    handles.retain(|worker| !worker.is_finished());
                     if let Ok(handle) = std::thread::Builder::new()
                         .name("socket-scm-control".into())
                         .spawn(move || {
@@ -361,10 +375,10 @@ impl Service {
                             {
                                 return;
                             }
-                            serve_channel(server, _queue_root);
+                            serve_channel(server, retained, _queue_root);
                         })
                     {
-                        worker_handles.lock().unwrap().push(handle);
+                        handles.push(handle);
                     }
                 }
             })?;
@@ -393,7 +407,7 @@ impl Drop for Service {
                 eprintln!("socket SCM listener unwound");
             }
         }
-        for stream in self.streams.lock().unwrap().drain(..) {
+        for stream in self.streams.lock().unwrap().values() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         for worker in self.workers.lock().unwrap().drain(..) {
@@ -520,7 +534,11 @@ fn wait_auth_io(fd: i32, events: i16, deadline: std::time::Instant) -> io::Resul
         }
     }
 }
-fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root::SocketQueueRoot) {
+fn serve_channel(
+    server: UnixStream,
+    retained: Retained,
+    queue_root: aim_storage::socket_queue_root::SocketQueueRoot,
+) {
     // Idle channels have no deadline. A frame or peer EOF wakes poll.
     while wait_queued(server.as_raw_fd(), REQUEST, None).is_ok() {
         let mut bytes = [0; REQUEST];
@@ -616,6 +634,7 @@ fn serve_channel(server: UnixStream, queue_root: aim_storage::socket_queue_root:
     if let Err(failure) = queue_root.prepare_last_close(server.as_fd()) {
         eprintln!("socket SCM terminal receive cleanup: {failure}");
     }
+    drop(retained);
     drop(server);
     drop(queue_root);
     let retired = {

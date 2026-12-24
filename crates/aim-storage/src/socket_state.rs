@@ -20,6 +20,8 @@ pub struct SocketState {
     /// Whether a holder of the socket has filled the slot: guest-init, which
     /// only allocates inode records, does not.
     filled: AtomicBool,
+    /// Whether the last sweep of the records found no holder.
+    pub(crate) suspect: AtomicBool,
     /// SO_PASSCRED: attach SCM_CREDENTIALS to received messages.
     pub passcred: AtomicBool,
     /// The receive timestamps asked for (SO_TIMESTAMP and SO_TIMESTAMPNS,
@@ -225,6 +227,10 @@ impl Slot {
         Ok(Self { region, index })
     }
 
+    pub(crate) fn region(&self) -> &InodeState {
+        &self.region
+    }
+
     pub fn index(&self) -> usize {
         self.index
     }
@@ -232,6 +238,7 @@ impl Slot {
     /// For a new socket's slot, under its record's lock.
     pub(crate) fn clear(&self) {
         self.filled.store(false, Relaxed);
+        self.suspect.store(false, Relaxed);
         self.set(&SocketState::default().values());
     }
 

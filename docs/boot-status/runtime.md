@@ -200,8 +200,18 @@ a fork child, an execed program and a receiver over SCM_RIGHTS or binder read
 and change like its creator. Each process used to keep its own: a fork child
 got a copy, and the others rebuilt a default one from the host socket, which
 knows none of it (#2931). A socket still finds only its own record, not its
-peer's (#3530), and one left open by an exiting process keeps its record until
-the guest stops (#3531). A shut AF_UNIX or datagram socket that is writable is
+peer's (#3530). A record goes with the close of the socket's last descriptor;
+those of a process that exits or is killed with sockets open stayed until the
+guest stopped, slowing each lookup, until `socket()` failed with ENOSPC at
+131,072 (#3531). Each time the records double, past 512, the process that made
+the last one now sweeps those no process holds: Darwin lists every AF_UNIX
+socket, one inside a message included, but neither other processes' INET sockets
+nor a reset TCP connection still open, so those are looked for among the
+processes' descriptors and fileports, and removed when two sweeps miss them. A
+closed socket's address is soon another's, so a record also goes when the socket
+there was made after a sweep that the record is older than. The SCM service of the
+binder host also kept a copy of each client's socket and its thread until it
+stopped, one per process that ever ran; it drops them with the client. A shut AF_UNIX or datagram socket that is writable is
 POLLWRBAND too, and epoll reports EPOLLWRBAND, alone or with EPOLLOUT, for a
 writable datagram or AF_UNIX socket only (#2925). A stream or seqpacket peer's close with data unread is not
 ECONNRESET/POLLERR, as Linux's `unix_release_sock` makes it. An AF_UNIX datagram
