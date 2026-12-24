@@ -65,6 +65,7 @@ pub(super) const MEMFD_REVALIDATE: u32 = 38;
 pub(super) const PRIVATE_FILE: u32 = 39;
 pub(super) const FDINFO: u32 = 40;
 pub(super) const EPOLL_PEEK: u32 = 41;
+pub(super) const GET_FILE: u32 = 42;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;
@@ -538,6 +539,22 @@ fn connection(fd: i32) {
                 shared_files::install(peer, target, flags, kind, files)
             };
             if !send(fd, &result.map_or_else(err, |()| reply(0, |_| {}))) {
+                break;
+            }
+            continue;
+        }
+        if op == GET_FILE {
+            let (guest, privileged) = (r.i32(), r.bool());
+            let file = if misc::dumpable() || privileged {
+                crate::sys::net::Handover::of(guest)
+            } else {
+                Err(-(crate::errno::EPERM as i64))
+            };
+            let sent = match file {
+                Ok(file) => send(fd, &reply(0, |_| {})) && file.send(fd),
+                Err(error) => send(fd, &reply(error, |_| {})),
+            };
+            if !sent {
                 break;
             }
             continue;

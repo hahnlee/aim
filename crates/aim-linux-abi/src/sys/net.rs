@@ -70,6 +70,7 @@ mod address;
 mod connection;
 mod control;
 mod create;
+mod handover;
 mod listener;
 mod message;
 mod multicast;
@@ -90,6 +91,7 @@ use control::IncomingControl;
 pub(super) use create::size_buffers;
 pub use create::{adopt, hidden_socket, socket, socketpair};
 use create::{is_socket, send_whole};
+pub(super) use handover::{Handover, receive_handover};
 #[cfg(test)]
 use message::recvmsg_one;
 pub use message::{recvmmsg, recvmsg, sendmmsg, sendmsg};

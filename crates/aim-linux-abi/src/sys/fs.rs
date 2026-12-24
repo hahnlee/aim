@@ -24,7 +24,7 @@ pub(super) use open::O_CREAT;
 
 #[cfg(test)]
 use descriptor::F_SETFD;
-pub(super) use descriptor::{PIPE_SIZE, check_dup3};
+pub(super) use descriptor::{F_DUPFD_CLOEXEC, PIPE_SIZE, check_dup3};
 pub use descriptor::{close_on_exec, close_range, dup, dup3, fcntl, ioctl, pipe2};
 pub use open::openat;
 use open::{AT_EACCESS, EROFS, image_call, resolve_as};
