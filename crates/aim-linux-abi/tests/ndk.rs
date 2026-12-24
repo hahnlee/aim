@@ -695,6 +695,12 @@ fn zombie_pidfds() {
     check("t_pidfd_zombie", &[]);
 }
 
+/// The timeouts of accept and connect (#3568).
+#[test]
+fn socket_timeouts() {
+    check("t_sock_timeout", &[]);
+}
+
 /// Sockets that processes share while others look at them (#3566).
 #[test]
 fn shared_sockets() {
