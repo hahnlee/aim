@@ -844,8 +844,9 @@ fn send_user_once(
             if peer(&path)?.is_some_and(|(id, _)| id != from.0) {
                 return Err(ECONNREFUSED);
             }
-            // The outer loop owns Linux's blocking and timeout semantics.
-            deliver_on(fd, &path, group, from, data, flags | libc::MSG_DONTWAIT)
+            // The outer loop owns Linux's blocking and timeout semantics; a
+            // datagram send itself does not wait (`net::send`).
+            deliver_on(fd, &path, group, from, data, flags & !libc::MSG_DONTWAIT)
         })();
         return result.map_err(|e| if e == errno::ENOENT { ECONNREFUSED } else { e });
     }

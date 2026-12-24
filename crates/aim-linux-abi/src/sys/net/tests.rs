@@ -77,6 +77,58 @@ fn a_write_borrows_only_a_datagram_socket() {
     }
 }
 
+/// Threads that send or receive on one datagram socket with MSG_DONTWAIT
+/// take turns: EAGAIN means a full or an empty queue only.
+#[test]
+fn concurrent_datagram_calls_do_not_fail_for_each_other() {
+    use super::*;
+    const DONTWAIT: u64 = 0x40;
+    const EACH: usize = 100;
+    let _view = crate::vfs::test_view();
+    let mut unix = [0i32; 2];
+    let made = socketpair([1, 2 | 0o2000000, 0, unix.as_mut_ptr() as u64, 0, 0]);
+    assert_eq!(made, 0);
+    let udp = [0; 2].map(|_| socket([2, 2 | 0o2000000, 0, 0, 0, 0]) as i32);
+    let mut address = [0u8; 16];
+    address[0] = 2;
+    address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    let (at, mut len) = (address.as_mut_ptr() as u64, 16u32);
+    assert_eq!(bind([udp[1] as u64, at, 16, 0, 0, 0]), 0);
+    assert_eq!(
+        getsockname([udp[1] as u64, at, (&raw mut len) as u64, 0, 0, 0]),
+        0
+    );
+    assert_eq!(connect([udp[0] as u64, at, 16, 0, 0, 0]), 0);
+    for [sender, receiver] in [unix, udp] {
+        let four = |call: &(dyn Fn() -> i64 + Sync)| {
+            std::thread::scope(|scope| {
+                let calls = [(); 4].map(|_| scope.spawn(|| [(); EACH].map(|_| call())));
+                calls.map(|thread| thread.join().unwrap()).concat()
+            })
+        };
+        for _ in 0..20 {
+            let line = [7u8; 64];
+            let sent = four(&|| sendto([sender as u64, line.as_ptr() as u64, 64, DONTWAIT, 0, 0]));
+            assert!(sent.iter().all(|&r| r == 64), "{sent:?}");
+            let received = four(&|| {
+                let mut buffer = [0u8; 64];
+                recvfrom([
+                    receiver as u64,
+                    buffer.as_mut_ptr() as u64,
+                    64,
+                    DONTWAIT,
+                    0,
+                    0,
+                ])
+            });
+            assert!(received.iter().all(|&r| r == 64), "{received:?}");
+        }
+        for fd in [sender, receiver] {
+            assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+}
+
 /// A raw socket's read() is `raw_recvmsg`'s, which returns a pending
 /// error before any datagram (`skb_recv_datagram`). Darwin opens raw
 /// sockets only for root, so the raw socket here is a UDP host socket

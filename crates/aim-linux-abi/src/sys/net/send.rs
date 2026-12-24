@@ -438,7 +438,12 @@ fn sender_signer(header: &[u8; FRAME]) -> std::io::Result<aim_storage::datagram_
     let table = crate::sys::cred::by_pid_dir().ok_or(io::ErrorKind::PermissionDenied)?;
     let _guard = crate::sys::fork::spawn::own_fds();
     let mut stream = aim_host_display::unixsock::connect_at(table, auth::ISSUER)?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
+    // The issuer answers and closes at once, after which Darwin refuses the
+    // option with EINVAL. What it sent is still there, and reads do not wait.
+    match stream.set_read_timeout(Some(std::time::Duration::from_secs(1))) {
+        Err(error) if error.raw_os_error() != Some(libc::EINVAL) => return Err(error),
+        _ => {}
+    }
     let mut ids = [0; 12];
     stream.read_exact(&mut ids)?;
     if ids != header[4..] {
@@ -486,6 +491,12 @@ fn transmit(
     let mut hflags = host_send_flags(flags);
     let total = iov_len(iov);
     let ty = s.as_ref().map(|s| s.ty);
+    // A datagram send never waits for room in Darwin, but its MSG_DONTWAIT
+    // fails with EAGAIN while another thread is inside a send on the
+    // socket. Linux takes turns (#3108).
+    if any_sock(input).is_some_and(|s| s.ty == SockType::Dgram) {
+        hflags &= !libc::MSG_DONTWAIT;
+    }
     let mut full = smallvec::SmallVec::<[libc::iovec; 8]>::new();
     let mut hdr = [0u8; FRAME];
     match ty {
