@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     os::unix::fs::FileExt,
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 #[test]
@@ -180,12 +180,15 @@ fn run_guest(alignment: u64) {
             String::from_utf8_lossy(&rejected.stderr)
         );
     }
+    // A pipe that is read once the guest ended would block it when full.
+    let output = root.join("output");
+    let log = File::create(&output).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_linux-run"))
         .args(["--no-cache", "--path-map"])
         .arg(root.join("path-map"))
         .arg("/data/verity-touch")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -198,22 +201,17 @@ fn run_guest(alignment: u64) {
             child.kill().unwrap();
             child.wait().unwrap();
             panic!(
-                "owned guest verity probe timed out\n{}",
+                "owned guest verity probe timed out\n{}\n{}",
+                String::from_utf8_lossy(&fs::read(&output).unwrap()),
                 String::from_utf8_lossy(&stacks.stdout)
             );
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("VERITY_MMAP_SIGBUS_ADDRESS_COW_PASS")
-    );
+    let status = child.wait().unwrap();
+    let output = String::from_utf8_lossy(&fs::read(&output).unwrap()).into_owned();
+    assert!(status.success(), "{output}");
+    assert!(output.contains("VERITY_MMAP_SIGBUS_ADDRESS_COW_PASS"));
     let cache = root.join("fs-verity-page-cache");
     let pages: Vec<_> = fs::read_dir(&cache)
         .unwrap()
