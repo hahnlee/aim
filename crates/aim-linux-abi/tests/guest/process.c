@@ -545,10 +545,11 @@ static void other_procs(void) {
   dprintf(STDOUT_FILENO, "%s: %s\n", path, c ? c : "<unreadable>");
   CHECK(c && strcmp(c, "RenderThread\n") == 0, "thread comm '%s'", c ? c : "");
   snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid, tid);
-  c = slurp(path);
-  dprintf(STDOUT_FILENO, "%s: %s\n", path, c ? c : "<unreadable>");
   char want[64];
   int wn = snprintf(want, sizeof(want), "%d (RenderThread) S ", tid);
+  // It pauses some time after it wrote its tid.
+  for (int i = 0; (c = slurp(path)) && strncmp(c, want, wn) != 0 && i < 1000; i++) usleep(1000);
+  dprintf(STDOUT_FILENO, "%s: %s\n", path, c ? c : "<unreadable>");
   CHECK(c && strncmp(c, want, wn) == 0, "thread stat '%s'", c ? c : "");
   /* It sleeps; utime and stime are fields 14 and 15, and it ran 50 ms. */
   char* f = strchr(c, ')') + 2;

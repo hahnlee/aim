@@ -30,3 +30,22 @@ fn a_remembered_value_is_whole_and_its_inodes() {
     crate::kernfs::retire(&root).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_table_its_creator_never_sized_is_opened() {
+    let root = std::env::temp_dir().join(format!("aim-unsized-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let key = Identity::from_stat(&stat(&root).unwrap()).to_bytes();
+    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
+    // SAFETY: a new object's name and flags; our own descriptor.
+    let creator = unsafe { libc::shm_open(name(&key).as_ptr(), flags, 0o600) };
+    assert!(creator >= 0);
+    let state = InodeState::open(&root).unwrap();
+    state.remember(1, 7, [3; 5]);
+    // The slow creator finds it done.
+    assert_eq!(unsafe { libc::ftruncate(creator, LEN as i64) }, -1);
+    assert_eq!(state.remembered(1, 7), Some([3; 5]));
+    unsafe { libc::close(creator) };
+    crate::kernfs::retire(&root).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

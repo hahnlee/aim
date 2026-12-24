@@ -94,7 +94,7 @@ impl Reactor {
         self.healthy()?;
         let tag = self
             .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .map_err(|_| failure(libc::EOVERFLOW))?;

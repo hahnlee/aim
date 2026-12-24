@@ -360,11 +360,15 @@ impl Drop for CallingIdentity {
 /// `Binder.clearCallingIdentity`: until the guard is dropped, this thread's
 /// calls to this process's own services come from the process itself.
 pub fn clear_calling_identity() -> ClearedIdentity {
-    ClearedIdentity(CallingIdentity(CALLER.replace(None)))
+    ClearedIdentity {
+        _restore: CallingIdentity(CALLER.replace(None)),
+    }
 }
 
 /// The caller `clear_calling_identity` restores when dropped.
-pub struct ClearedIdentity(CallingIdentity);
+pub struct ClearedIdentity {
+    _restore: CallingIdentity,
+}
 
 /// A retained node of this process, dispatched like libbinder's BBinder.
 pub struct LocalService {

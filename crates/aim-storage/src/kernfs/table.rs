@@ -245,6 +245,29 @@ pub(super) fn retire(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Give a new shared memory object its size. Darwin takes one ftruncate:
+/// whoever finds the object empty does it, so none waits for a creator that
+/// is slow or died before it could.
+fn size(fd: &PrivateFd, len: i64) -> io::Result<()> {
+    let current = || {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        match unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } {
+            0 => Ok(st.st_size),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    if current()? == 0 && unsafe { libc::ftruncate(fd.as_raw_fd(), len) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINVAL) {
+            return Err(e);
+        }
+    }
+    if current()? != len {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 fn mapping(key: [u8; 36], create: bool) -> io::Result<Arc<Region>> {
     if let Some(m) = MAPS.lock().unwrap().iter().find(|m| m.key == key) {
         return Ok(m.region.clone());
@@ -276,27 +299,13 @@ fn mapping(key: [u8; 36], create: bool) -> io::Result<Arc<Region>> {
         Ok(unsafe { OwnedFd::from_raw_fd(raw) })
     })?;
     let len = LEN;
-    if owner != 0 && unsafe { libc::ftruncate(fd.as_raw_fd(), len as i64) } != 0 {
-        let e = io::Error::last_os_error();
-        unsafe {
-            libc::shm_unlink(name.as_ptr());
+    if let Err(e) = size(&fd, len as i64) {
+        if owner != 0 {
+            unsafe {
+                libc::shm_unlink(name.as_ptr());
+            }
         }
         return Err(e);
-    }
-    if owner == 0 {
-        let mut st = unsafe { std::mem::zeroed() };
-        for _ in 0..100 {
-            if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if st.st_size != 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        if st.st_size != len as i64 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
     }
     let ptr = unsafe {
         libc::mmap(
