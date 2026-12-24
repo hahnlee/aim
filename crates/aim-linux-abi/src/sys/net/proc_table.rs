@@ -1,5 +1,11 @@
-//! Namespace socket tables (#1144). Linux proc_net_tcp and udp_seq_show;
+//! Namespace socket tables (#1144). Linux get_tcp4_sock and udp4_format_sock;
 //! Darwin socket_fdinfo is read only for registered guest socket owners.
+//!
+//! XNU exports its TCP timers as offsets from a private epoch, its PCB list
+//! (net.inet.tcp.pcblist64) only to entitled processes, and neither the
+//! unanswered probes nor the delayed ACK state. Rows show what Linux prints
+//! for a socket without a pending timer there: `tr`, `tm->when`, `retrnsmt`,
+//! the probe count (the `timeout` column) and `ato` are zero.
 #[cfg(test)]
 use super::options::L_SO_KEEPALIVE;
 use super::*;
@@ -16,7 +22,8 @@ pub(crate) struct SocketMetadata {
     pub local: Option<[u8; 28]>,
     pub peer: Option<[u8; 28]>,
     pub port_zero: bool,
-    pub probes_known: bool,
+    /// A connected TCP socket's, which only its owner can ask for.
+    pub tcp: Option<TcpMetrics>,
 }
 
 // SDK sys/proc_info.h socket_fdinfo, the same layout used by host_protocol.
@@ -75,7 +82,7 @@ pub(super) fn created(fd: i32) -> Result<SocketMetadata, Errno> {
         local: None,
         peer: None,
         port_zero: false,
-        probes_known: info.word(188) & libc::SO_KEEPALIVE as u32 == 0,
+        tcp: None,
     })
 }
 
@@ -119,6 +126,23 @@ fn descriptors(pid: i32) -> Result<Vec<libc::proc_fdinfo>, Errno> {
         }
         return Ok(fds);
     }
+}
+
+/// Whether process `pid` has a socket `wanted` accepts: reading its guest
+/// metadata wakes its agent, which processes without one are spared.
+fn hosts(pid: i32, wanted: impl Fn(&Info) -> bool) -> Result<bool, Errno> {
+    for fd in descriptors(pid)? {
+        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
+            continue;
+        }
+        match Info::read(pid, fd.proc_fd) {
+            Ok(info) if wanted(&info) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if transient(error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 /// Live open descriptions in this network namespace, including inherited
@@ -197,6 +221,7 @@ pub(crate) fn metadata() -> Result<Vec<SocketMetadata>, Errno> {
             Err(error) => return Err(error),
         };
         if info.cookie() == owner.cookie {
+            owner.tcp = TcpMetrics::of(fd);
             owners.push(owner);
         }
     }
@@ -225,100 +250,61 @@ fn endpoint(info: &Info, local: bool, guest: Option<[u8; 28]>, port_zero: bool) 
     )
 }
 
+/// The columns of a TCP row that come from its control block.
 #[derive(Clone, Copy)]
-struct TcpMetrics {
-    retransmits: u32,
-    probes: u32,
+pub(crate) struct TcpMetrics {
+    /// Retransmission timeout, in USER_HZ ticks.
+    pub rto: u32,
+    /// Congestion window, in segments.
+    pub cwnd: u32,
+    /// Slow start threshold, in segments; -1 while still infinite.
+    pub ssthresh: i32,
 }
 
-fn tcp_metrics(
-    cookies: &std::collections::BTreeSet<u64>,
-) -> Result<BTreeMap<u64, TcpMetrics>, Errno> {
-    if cookies.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    // XNU tcp_subr.c tcpcb_to_xtcpcb64, SDK tcp_var.h pack(4). Unlike
-    // TCP_CONNECTION_INFO lifetime totals, t_rxtshift is current backoff.
-    let mut length = 0;
-    if unsafe {
-        libc::sysctlbyname(
-            c"net.inet.tcp.pcblist64".as_ptr(),
-            std::ptr::null_mut(),
-            &mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    } != 0
-    {
-        return Err(errno::last());
-    }
-    let mut bytes = Vec::new();
-    loop {
-        bytes.resize(length, 0);
-        let result = unsafe {
-            libc::sysctlbyname(
-                c"net.inet.tcp.pcblist64".as_ptr(),
-                bytes.as_mut_ptr().cast(),
-                &mut length,
-                std::ptr::null_mut(),
-                0,
+impl TcpMetrics {
+    /// What Linux initializes a socket to, and so prints for a listener:
+    /// TCP_TIMEOUT_INIT, TCP_INIT_CWND and no fast open queue.
+    const LISTENER: Self = Self {
+        rto: 100,
+        cwnd: 10,
+        ssthresh: 0,
+    };
+    /// XNU's initial `snd_ssthresh`: TCP_MAXWIN << TCP_MAX_WINSHIFT.
+    const XNU_INFINITE_SSTHRESH: u32 = 65535 << 14;
+
+    /// `None` when the socket is not TCP, or its connection has ended.
+    fn of(fd: i32) -> Option<Self> {
+        let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+        let mut size = size_of_val(&info) as libc::socklen_t;
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_CONNECTION_INFO,
+                (&raw mut info).cast(),
+                &mut size,
             )
         };
-        if result == 0 {
-            bytes.truncate(length);
-            break;
+        if status != 0 {
+            return None;
         }
-        let error = errno::last();
-        if error != crate::errno::ENOMEM {
-            return Err(error);
-        }
-        length = length.max(bytes.len().saturating_mul(2));
+        let segment = info.tcpi_maxseg.max(1);
+        // XNU reports the timeout only while its timer runs; otherwise it is
+        // what Linux computes from the same estimates (tcp_set_rto).
+        let rto = match info.tcpi_rto {
+            0 => info.tcpi_srtt + (4 * info.tcpi_rttvar).max(200),
+            rto => rto,
+        };
+        Some(Self {
+            rto: rto / 10,
+            cwnd: info.tcpi_snd_cwnd / segment,
+            ssthresh: if info.tcpi_snd_ssthresh >= Self::XNU_INFINITE_SSTHRESH {
+                -1
+            } else {
+                (info.tcpi_snd_ssthresh / segment) as i32
+            },
+        })
     }
-    let word = |at: usize| -> Result<u32, Errno> {
-        Ok(u32::from_ne_bytes(
-            bytes.get(at..at + 4).ok_or(EIO)?.try_into().unwrap(),
-        ))
-    };
-    if bytes.len() < 48 || word(0)? != 24 {
-        return Err(EIO);
-    }
-    let mut at = 24;
-    let mut found = BTreeMap::new();
-    while at < bytes.len() {
-        let size = word(at)? as usize;
-        if size == 24 {
-            if at + size != bytes.len() {
-                return Err(EIO);
-            }
-            break;
-        }
-        if size != 472 || at + size > bytes.len() {
-            return Err(EIO);
-        }
-        let cookie = u64::from_ne_bytes(bytes[at + 152..at + 160].try_into().unwrap());
-        if cookies.contains(&cookie) {
-            let backoff = word(at + 400)?;
-            if backoff > i32::MAX as u32 {
-                return Err(EIO);
-            }
-            // XNU tcp_setpersist and TCPT_REXMT use the same backoff slot;
-            // an active persistence timer distinguishes zero-window probes.
-            if word(at + 280)? != 0 {
-                // tcp_setpersist increments/caps backoff before probes. Its
-                // value cannot stand in for Linux's unanswered probe count.
-                return Err(errno::from_darwin(libc::EOPNOTSUPP));
-            }
-            found.insert(
-                cookie,
-                TcpMetrics {
-                    retransmits: backoff,
-                    probes: 0,
-                },
-            );
-        }
-        at += size;
-    }
-    Ok(found)
 }
 
 pub(crate) fn table(kind: &str) -> Result<Vec<u8>, Errno> {
@@ -339,6 +325,10 @@ pub(crate) fn table(kind: &str) -> Result<Vec<u8>, Errno> {
     for pid in members {
         let owners = if pid == me {
             metadata()?
+        } else if !hosts(pid, |info| {
+            info.family() == family && info.word(180) as i32 == protocol
+        })? {
+            continue;
         } else {
             match super::super::ptrace::remote_net_sockets(pid) {
                 Ok(owners) => owners,
@@ -386,60 +376,53 @@ pub(crate) fn table(kind: &str) -> Result<Vec<u8>, Errno> {
             if protocol == libc::IPPROTO_UDP && info.port(true) == 0 {
                 continue;
             }
-            if protocol == libc::IPPROTO_TCP
-                && state != 0x0a
-                && (!owner.probes_known || info.word(188) & libc::SO_KEEPALIVE as u32 != 0)
-            {
-                // XNU public TCB data lacks the exact keepalive probe count.
-                return Err(errno::from_darwin(libc::EOPNOTSUPP));
-            }
             sockets.entry(owner.inode).or_insert((owner, info, state));
         }
     }
-    let cookies = sockets
-        .values()
-        .filter(|(_, _, state)| protocol == libc::IPPROTO_TCP && *state != 0x0a)
-        .map(|(owner, _, _)| owner.cookie)
-        .collect();
-    let metrics = tcp_metrics(&cookies)?;
     let mut sockets = sockets.into_values().collect::<Vec<_>>();
     sockets.sort_by_key(|(owner, _, state)| (*state != 0x0a, owner.inode));
-    let mut text = String::from(
-        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
-    );
+    let mut text = String::from(if protocol == libc::IPPROTO_TCP {
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    } else {
+        "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+    });
     for (slot, (owner, info, state)) in sockets.into_iter().enumerate() {
-        // XNU exports t_timer offsets relative to a private timer-entry epoch,
-        // not absolute uptime. Its inactive keep timer is not Linux sk_timer.
-        // Until the actual epoch/probe producer exists, refuse active logical
-        // TCP timers rather than publishing an invented expiry (#1144).
-        if protocol == libc::IPPROTO_TCP && state != 0x0a {
-            for (index, enabled) in [
-                (0, true),
-                (1, true),
-                (2, info.word(188) & libc::SO_KEEPALIVE as u32 != 0),
-                (3, true),
-            ] {
-                if enabled && info.word(348 + index * 4) != 0 {
-                    return Err(errno::from_darwin(libc::EOPNOTSUPP));
-                }
-            }
-        }
-        let counters = if protocol == libc::IPPROTO_TCP && state != 0x0a {
-            *metrics.get(&owner.cookie).ok_or(crate::errno::EAGAIN)?
-        } else {
-            TcpMetrics {
-                retransmits: 0,
-                probes: 0,
-            }
-        };
         let local = endpoint(&info, true, owner.local, false);
         let peer = endpoint(&info, false, owner.peer, owner.port_zero);
-        text.push_str(&format!("{slot:4}: {}:{:04X} {}:{:04X} {state:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {} {} {}\n",
-            local.0, local.1, peer.0, peer.1,
-            if protocol == libc::IPPROTO_TCP { info.word(232) } else { info.word(240) },
-            if state == 0x0a { u16::from_ne_bytes(info.0[194..196].try_into().unwrap()) as u32 }
-                else if protocol == libc::IPPROTO_TCP { info.word(208) } else { info.word(216) },
-            0, 0, counters.retransmits, owner.uid, counters.probes, owner.inode));
+        let (tx, rx) = match (protocol, state) {
+            (_, 0x0a) => (
+                info.word(232),
+                u16::from_ne_bytes(info.0[194..196].try_into().unwrap()) as u32,
+            ),
+            (libc::IPPROTO_TCP, _) => (info.word(232), info.word(208)),
+            _ => (info.word(240), info.word(216)),
+        };
+        let mut row = |tail: std::fmt::Arguments| {
+            text.push_str(&format!(
+                "{slot:4}: {}:{:04X} {}:{:04X} {state:02X} {tx:08X}:{rx:08X} 00:00000000 \
+                 00000000 {:5} {:8} {} {tail}\n",
+                local.0, local.1, peer.0, peer.1, owner.uid, 0, owner.inode
+            ))
+        };
+        // The socket's address is masked as kptr_restrict does. The reference
+        // counts are Linux's for a socket nobody is using at the moment: the
+        // descriptor's, and for UDP the port table's.
+        if protocol == libc::IPPROTO_UDP {
+            row(format_args!("2 {:016x} 0", 0));
+            continue;
+        }
+        let tcp = if state == 0x0a {
+            TcpMetrics::LISTENER
+        } else if let Some(tcp) = owner.tcp {
+            tcp
+        } else {
+            // It ended between the two looks at it.
+            continue;
+        };
+        row(format_args!(
+            "1 {:016x} {} 0 0 {} {}",
+            0, tcp.rto, tcp.cwnd, tcp.ssthresh
+        ));
     }
     Ok(text.into_bytes())
 }
@@ -561,26 +544,16 @@ mod tests {
                     ]),
                     0
                 );
-                assert_eq!(
-                    table(kind).err(),
-                    Some(errno::from_darwin(libc::EOPNOTSUPP))
-                );
-                let disabled = 0i32;
-                assert_eq!(
-                    setsockopt([
-                        accepted as u64,
-                        1,
-                        L_SO_KEEPALIVE,
-                        (&disabled as *const i32) as u64,
-                        4,
-                        0
-                    ]),
-                    0
-                );
-                assert_eq!(
-                    table(kind).err(),
-                    Some(errno::from_darwin(libc::EOPNOTSUPP))
-                );
+                let kept = String::from_utf8(table(kind).unwrap()).unwrap();
+                let row = kept
+                    .lines()
+                    .find(|line| {
+                        line.contains(&token) && line.contains(&accepted_owner.inode.to_string())
+                    })
+                    .unwrap();
+                let fields = row.split_whitespace().collect::<Vec<_>>();
+                assert_eq!(fields.len(), 17);
+                assert_eq!((fields[5], fields[8]), ("00:00000000", "0"));
                 super::super::super::fs::close([accepted as u64, 0, 0, 0, 0, 0]);
                 super::super::super::fs::close([client as u64, 0, 0, 0, 0, 0]);
             }
@@ -784,25 +757,9 @@ fn unix_table() -> Result<Vec<u8>, Errno> {
         let sockets = if pid == me {
             unix_metadata()?
         } else {
-            // Avoid waking a guest agent unless this process actually hosts a
-            // socket with a possible bound name. Hidden Darwin-only descriptors
-            // and same-named pathname sockets are excluded by guest metadata.
-            let mut candidate = false;
-            for fd in descriptors(pid)? {
-                if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
-                    continue;
-                }
-                match Info::read(pid, fd.proc_fd) {
-                    Ok(info) if is_abstract_candidate(&info, &names) => {
-                        candidate = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(error) if transient(error) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            if !candidate {
+            // Hidden Darwin-only descriptors and same-named pathname sockets
+            // are excluded by guest metadata.
+            if !hosts(pid, |info| is_abstract_candidate(info, &names))? {
                 continue;
             }
             match super::super::ptrace::remote_unix_sockets(pid) {

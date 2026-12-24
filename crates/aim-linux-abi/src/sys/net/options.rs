@@ -307,13 +307,6 @@ pub fn setsockopt(a: [u64; 6]) -> i64 {
                 }
             }
         }
-        if result == 0 && l == libc::SOL_SOCKET && o == libc::SO_KEEPALIVE && v != 0 {
-            if let Some(socket) = any_sock(&input) {
-                if let Some(owner) = socket.inet_owner.lock().unwrap().as_mut() {
-                    owner.probes_known = false;
-                }
-            }
-        }
         return result;
     }
     if let Some(r) = setsockopt_other(&input, level, opt, val, len) {

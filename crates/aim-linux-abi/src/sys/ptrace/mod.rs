@@ -850,7 +850,11 @@ pub(crate) fn remote_net_sockets(
         local: r.opt(|r| r.bytes().try_into().expect("net local address record")),
         peer: r.opt(|r| r.bytes().try_into().expect("net peer address record")),
         port_zero: r.bool(),
-        probes_known: r.bool(),
+        tcp: r.opt(|r| super::net::TcpMetrics {
+            rto: r.u32(),
+            cwnd: r.u32(),
+            ssthresh: r.i32(),
+        }),
     }))
 }
 
