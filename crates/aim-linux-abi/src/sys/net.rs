@@ -32,7 +32,7 @@
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aim_storage::socket_state::{Slot, SocketState, Values};
@@ -70,6 +70,7 @@ mod create;
 mod listener;
 mod message;
 mod options;
+mod peer;
 mod query_options;
 mod receive;
 mod room;
@@ -106,6 +107,7 @@ use send::{
     dhcp_to_router, host_inet_name, host_recv_flags, iov_len, send, send_shut, stream_error,
     wait_connect,
 };
+pub(super) use shutdown_wait::changed_elsewhere;
 
 const L_AF_UNIX: u16 = 1;
 const L_AF_INET: u16 = 2;
@@ -186,6 +188,8 @@ pub struct Sock {
 struct State {
     own: SocketState,
     shared: OnceLock<Slot>,
+    /// The `shutdown` this process's waiters last looked at.
+    seen: AtomicU32,
 }
 
 impl std::ops::Deref for State {
@@ -233,7 +237,12 @@ impl Sock {
         self.ty == SockType::Stream && matches!(self.family, Family::Inet(_))
     }
 
-    /// Whether a recvmmsg kept an error (`sk_err`) no call reported yet.
+    /// An AF_UNIX stream or seqpacket socket.
+    fn connection(&self) -> bool {
+        self.ty != SockType::Dgram && matches!(self.family, Family::Unix)
+    }
+
+    /// Whether an error (`sk_err`) is kept that no call reported yet.
     pub(super) fn keeps_error(&self) -> bool {
         self.kept_error.load(Ordering::Relaxed) != 0
     }
@@ -241,7 +250,12 @@ impl Sock {
     /// Whether both are the same socket, which a process can hold as
     /// several: one it sent to itself, say.
     pub(super) fn same(&self, other: &Sock) -> bool {
-        std::ptr::eq::<SocketState>(&**self, &**other)
+        self.is(other)
+    }
+
+    /// Whether `state` is the socket's.
+    pub(super) fn is(&self, state: &SocketState) -> bool {
+        std::ptr::eq::<SocketState>(&**self, state)
     }
 
     /// The AF_UNIX socket of host socket `fd`.
@@ -252,7 +266,7 @@ impl Sock {
     }
 
     fn note_send_space(&self, fd: i32) {
-        if self.ty != SockType::Dgram && matches!(self.family, Family::Unix) {
+        if self.connection() {
             let size = get_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF).unwrap_or(0);
             self.send_space.store(size as u32, Ordering::Relaxed);
         }

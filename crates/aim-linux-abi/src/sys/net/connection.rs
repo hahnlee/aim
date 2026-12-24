@@ -2,8 +2,9 @@
 
 use super::address::{family_mismatch, linux_addr_of_host, put_addr, record_bound, target_of};
 use super::create::{new_host_socket, setup_unix};
+use super::peer;
 use super::query_options::RCV_SHUTDOWN;
-use super::send::{had_peer, purge, unix_peer};
+use super::send::had_peer;
 use super::*;
 
 pub fn bind(a: [u64; 6]) -> i64 {
@@ -102,6 +103,8 @@ pub fn bind(a: [u64; 6]) -> i64 {
         && let Some(s) = sock(&input)
     {
         s.local.set(Some(&name));
+        s.file
+            .set(peer::file(&t).as_ref().map(<[u8; 16]>::as_slice));
     }
     r
 }
@@ -148,13 +151,13 @@ pub fn connect(a: [u64; 6]) -> i64 {
                     sa_family: libc::AF_UNSPEC as u8,
                     sa_data: [0; 14],
                 };
-                let connected = had_peer(&s, fd);
+                let connected = had_peer(&s, fd).then(|| peer::address(fd));
                 // SAFETY: a sockaddr of ours, of its length.
                 unsafe { libc::connect(fd, &unspec, 2) };
                 s.peer_gone.store(false, Ordering::Relaxed);
                 s.peer.set(None);
-                if connected {
-                    purge(&input);
+                if let Some(old) = connected {
+                    peer::disconnected(&input, old);
                 }
                 return 0;
             }
@@ -173,7 +176,13 @@ pub fn connect(a: [u64; 6]) -> i64 {
     let unix_dgram = any_sock(&input).filter(|s| s.unix_datagram());
     let old_peer = unix_dgram
         .as_ref()
-        .map(|s| (had_peer(s, fd), unix_peer(fd)));
+        .map(|s| (had_peer(s, fd), peer::address(fd)));
+    // `unix_stream_connect` to a listener shut for receiving.
+    if let Some(s) = any_sock(&input).filter(|s| s.connection())
+        && peer::refuses(&s, fd, Some(&t))
+    {
+        return -(errno::ECONNREFUSED as i64);
+    }
     let zero_port = datagram_to_port_zero(fd, &mut t);
     let mut r = with_target(&t, |sa, len| {
         errno::check(unsafe { libc::connect(fd, sa, len) } as i64)
@@ -195,9 +204,9 @@ pub fn connect(a: [u64; 6]) -> i64 {
     {
         s.peer_gone.store(false, Ordering::Relaxed);
         if let Some((true, old)) = old_peer
-            && (old == 0 || unix_peer(fd) != old)
+            && (old == 0 || peer::address(fd) != old)
         {
-            purge(&input);
+            peer::disconnected(&input, old);
         }
     }
     if r == -(libc::ENOENT as i64) && is_abstract(&name) {
@@ -459,7 +468,7 @@ pub fn accept4(a: [u64; 6]) -> i64 {
             .and_then(super::shutdown_wait::Wait::receive);
         // An AF_UNIX listener shut for receiving still gives the
         // connections queued (`unix_accept`).
-        if unix.as_deref().is_some_and(received_shut) {
+        if unix.as_deref().is_some_and(|s| received_shut(s)) {
             let mut queued = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -518,7 +527,7 @@ pub fn accept4(a: [u64; 6]) -> i64 {
         }
         if nfd < 0 {
             if err == errno::EINTR
-                && unix.as_deref().is_some_and(received_shut)
+                && unix.as_deref().is_some_and(|s| received_shut(s))
                 && crate::sys::thread::current()
                     .is_some_and(|th| !crate::sys::signal::interrupted(th))
             {
@@ -704,13 +713,19 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
         }
         let r = super::listener::disconnect(&s, input.fd());
         if r == 0 {
-            crate::sys::epoll::wake_kept(&s);
-            super::shutdown_wait::wake(&s, false);
+            super::shutdown_wait::changed(&s, peer::shared(input.fd()));
         }
         return r;
     }
+    let how = a[1] as u32 + 1;
+    let changed = any_sock(&input)
+        .filter(|s| s.connection())
+        .and_then(|s| peer::receive_shutdown(&s, input.fd(), how));
     // SAFETY: SHUT_RD/WR/RDWR agree.
     let r = errno::check(unsafe { libc::shutdown(input.fd(), a[1] as i32) } as i64);
+    if let Some(peer) = changed {
+        peer.wake();
+    }
     // Darwin's fails with ENOTCONN where Linux records the shutdown and
     // wakes the waiters: `unix_shutdown` in any state, and succeeds;
     // `inet_shutdown` of a `TCP_CLOSE` socket, an unconnected TCP or
@@ -720,14 +735,11 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
         && let unix = matches!(s.family, Family::Unix)
         && (unix || s.datagram() || unconnected(&s, input.fd()).is_some())
     {
-        let how = a[1] as u32 + 1;
-        let _ = s
-            .shutdown
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
-                Some((word | how).wrapping_add(4))
-            });
-        crate::sys::epoll::wake_kept(&s);
-        super::shutdown_wait::wake(&s, how & RCV_SHUTDOWN != 0);
+        peer::record(&s, how);
+        if how & RCV_SHUTDOWN != 0 {
+            peer::refuse(&s);
+        }
+        super::shutdown_wait::changed(&s, peer::shared(input.fd()));
         if unix {
             return 0;
         }

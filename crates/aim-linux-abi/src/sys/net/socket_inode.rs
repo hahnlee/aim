@@ -34,7 +34,7 @@ impl AsRawFd for Private {
         self.file().as_raw_fd()
     }
 }
-fn directory() -> PathBuf {
+pub(super) fn directory() -> PathBuf {
     vfs::runtime_dir().map(PathBuf::from).unwrap_or_else(|| {
         std::env::temp_dir().join(format!("aim-socket-inodes-{}", unsafe { libc::getuid() }))
     })

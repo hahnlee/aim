@@ -13,10 +13,10 @@ use super::options::{
 use super::*;
 
 /// sizeof(struct socket_fdinfo), and offsetof its `.psi.soi_state`,
-/// `.psi.soi_pcb`, `.psi.soi_error` and `.psi.soi_rcv.sbi_cc`.
+/// `.psi.soi_so`, `.psi.soi_error` and `.psi.soi_rcv.sbi_cc`.
 pub(super) const SOCKET_FDINFO: usize = 792;
 
-pub(super) const SOI_PCB: usize = 168;
+pub(super) const SOI_SO: usize = 160;
 
 pub(super) const SO_ACCEPTCONN: i16 = 0x2;
 pub(super) const SOI_OPTIONS: usize = 188;
@@ -27,11 +27,11 @@ const SOI_ERROR: usize = 202;
 
 pub(super) const SBI_CC: usize = 208;
 
-/// `soi_proto.pri_un.unsi_conn_pcb`.
-pub(super) const UNSI_CONN_PCB: usize = 272;
+/// `soi_proto.pri_un.unsi_conn_so`.
+pub(super) const UNSI_CONN_SO: usize = 264;
 
 /// Darwin's `soi_state` flags of a shut direction.
-const SS_CANTSENDMORE: i16 = 0x10;
+pub(super) const SS_CANTSENDMORE: i16 = 0x10;
 
 pub(super) const SS_CANTRCVMORE: i16 = 0x20;
 
@@ -99,18 +99,22 @@ pub(in crate::sys) fn pending_error(fd: i32) -> Option<Pending> {
 /// The directions shut on guest socket `fd` (its `soi_state`'s
 /// SS_CANTRCVMORE and SS_CANTSENDMORE), as Linux's `sk_shutdown`, which
 /// `unix_poll` and `datagram_poll` report as a hangup only once both are
-/// shut. Darwin marks either with EOF and HUP alike. None for any other fd.
+/// shut. Darwin marks either with EOF and HUP alike, and none for sending
+/// whose AF_UNIX peer is shut for receiving. None for any other fd.
 pub(in crate::sys) fn shut_directions(fd: i32) -> Option<crate::sys::tcp_shutdown::Shutdown> {
     let info = socket_info(fd)?;
     let state = i16::from_ne_bytes(info[SOI_STATE..SOI_STATE + 2].try_into().unwrap());
+    let peer = matches!(fdtab::get(fd), Some(Kind::Sock(s))
+        if s.connection() && s.shutdown.load(Ordering::Relaxed) & SEND_SHUTDOWN != 0);
     Some(crate::sys::tcp_shutdown::Shutdown {
         receive: state & SS_CANTRCVMORE != 0,
-        send: state & SS_CANTSENDMORE != 0,
+        send: state & SS_CANTSENDMORE != 0 || peer,
     })
 }
 
 /// `RCV_SHUTDOWN` in a word of [`unconnected`].
 pub(in crate::sys) const RCV_SHUTDOWN: u32 = 1;
+pub(super) const SEND_SHUTDOWN: u32 = 2;
 
 /// The shutdowns of `s`, on host socket `fd`, if it is a
 /// connection-oriented socket never connected, which `tcp_poll`,
@@ -177,7 +181,11 @@ pub(in crate::sys) fn kept(s: &Sock, fd: i32) -> Option<Kept> {
     if generation & RCV_SHUTDOWN != 0 {
         events |= IN;
     }
-    if generation & 3 == 3 {
+    if generation & 3 == 3
+        || generation & SEND_SHUTDOWN != 0
+            && s.connection()
+            && shut_directions(fd).is_some_and(|shut| shut.hangup())
+    {
         events |= HUP;
     }
     (unconnected.is_some() || events != 0).then_some(Kept {

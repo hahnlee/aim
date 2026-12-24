@@ -36,14 +36,16 @@ pub struct SocketState {
     /// Darwin as nothing. Cleared once its host socket is in another
     /// state, which it never returns to: a closed connection stays shut.
     pub unconnected: AtomicBool,
-    /// The shutdowns of an unconnected TCP socket, which `inet_shutdown`
-    /// records though it fails with ENOTCONN, where Darwin's records
-    /// none: Linux's `sk_shutdown` how in the low two bits, above them a
-    /// count of the calls, each of which wakes its waiters.
+    /// The shutdowns Darwin's socket does not have: of a socket where its
+    /// `shutdown` fails with ENOTCONN and Linux's records it, and
+    /// `SEND_SHUTDOWN` of one whose AF_UNIX peer is shut for receiving
+    /// (`unix_shutdown`). Linux's `sk_shutdown` in the low two bits, above
+    /// them a count of the changes, each of which wakes its waiters.
     pub shutdown: AtomicU32,
-    /// The error, a Linux errno, of a recvmmsg that had received messages
-    /// already: `do_recvmmsg` writes it back to `sk_err`, for the next
-    /// receive, send, SO_ERROR or poll to report.
+    /// An error, a Linux errno, for the next receive, send, SO_ERROR or
+    /// poll to report (`sk_err`): of a recvmmsg that had received messages
+    /// already (`do_recvmmsg`), or ECONNRESET of an AF_UNIX datagram socket
+    /// whose peer disconnected (`unix_dgram_disconnected`).
     pub kept_error: AtomicI32,
     /// An AF_UNIX datagram socket whose connected peer closed, which
     /// Darwin reports as an ECONNRESET socket error and Linux as no error
@@ -81,6 +83,8 @@ pub struct SocketState {
     pub peer: Value<128>,
     /// SO_BINDTODEVICE.
     pub device: Value<16>,
+    /// The file an AF_UNIX socket is bound to, whatever its name since.
+    pub file: Value<16>,
 }
 
 /// The first `N` bytes of a value, or none. A writer fills the inactive copy and then
@@ -157,12 +161,13 @@ field! {
 }
 
 const FIELDS: usize = 18;
+pub const NAMES: usize = 4;
 
 /// A copy, for a fork child of a socket that has no slot.
 pub struct Values {
     pub fields: [u32; FIELDS],
-    /// `local`, `peer` and `device`.
-    pub names: [Option<Vec<u8>>; 3],
+    /// `local`, `peer`, `device` and `file`.
+    pub names: [Option<Vec<u8>>; NAMES],
 }
 
 impl SocketState {
@@ -192,7 +197,12 @@ impl SocketState {
     pub fn values(&self) -> Values {
         Values {
             fields: self.fields().map(|field| field.get()),
-            names: [self.local.get(), self.peer.get(), self.device.get()],
+            names: [
+                self.local.get(),
+                self.peer.get(),
+                self.device.get(),
+                self.file.get(),
+            ],
         }
     }
 
@@ -200,10 +210,11 @@ impl SocketState {
         for (field, value) in self.fields().into_iter().zip(values.fields) {
             field.set(value);
         }
-        let [local, peer, device] = &values.names;
+        let [local, peer, device, file] = &values.names;
         self.local.set(local.as_deref());
         self.peer.set(peer.as_deref());
         self.device.set(device.as_deref());
+        self.file.set(file.as_deref());
     }
 }
 

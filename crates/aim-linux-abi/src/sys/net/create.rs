@@ -78,10 +78,8 @@ pub fn adopt(fd: i32) {
         )
     };
     let mut local = linux_addr_of_host(&sa, len);
-    let listed = local
-        .as_deref()
-        .and_then(unix_path_of)
-        .and_then(|n| sockets_table(&n));
+    let host = local.as_deref().and_then(unix_path_of);
+    let listed = host.as_deref().and_then(sockets_table);
     if let Some((guest, ..)) = &listed {
         local = Some(unix_addr(guest));
     }
@@ -104,6 +102,10 @@ pub fn adopt(fd: i32) {
     let s = Sock::new(fd, ty);
     s.passcred.store(passcred, Ordering::Relaxed);
     s.local.set(local.as_deref());
+    let file = host
+        .filter(|_| listed.is_some())
+        .and_then(|host| aim_storage::socket_inode::file(Path::new(&host)));
+    s.file.set(file.as_ref().map(<[u8; 16]>::as_slice));
     fdtab::insert(fd, Kind::Sock(s));
 }
 

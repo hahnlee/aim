@@ -399,10 +399,10 @@ pub(super) fn recv(
         r = receive(input, iov, want_name, ctrl_cap, flags);
     }
     drop(wait);
-    // Interrupted by a shutdown, which the receive now finds.
+    // Interrupted by a shutdown or an error, which the receive now finds.
     if matches!(r, Err(-4))
         && !shut
-        && datagram.is_some_and(|s| received_shut(s))
+        && datagram.is_some_and(|s| received_shut(s) || s.keeps_error())
         && crate::sys::thread::current().is_some_and(|th| !crate::sys::signal::interrupted(th))
     {
         return recv(input, iov, want_name, ctrl_cap, flags);
@@ -457,7 +457,7 @@ pub(super) fn recv(
 /// once its queue is empty. An AF_UNIX stream socket not connected fails
 /// with EINVAL first (`unix_stream_read_generic`), whose Darwin
 /// ENOTCONN the receive translates.
-pub(super) fn received_shut(s: &Sock) -> bool {
+pub(super) fn received_shut(s: &SocketState) -> bool {
     s.shutdown.load(Ordering::Relaxed) & RCV_SHUTDOWN != 0
 }
 

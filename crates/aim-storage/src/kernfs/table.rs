@@ -51,6 +51,7 @@ struct Table {
     records: [Arena; 10],
     sockets: [crate::socket_state::SocketState; crate::socket_inode::LIMIT],
     socket_sweep: crate::socket_inode::Sweep,
+    socket_refusals: AtomicU32,
     keyring: crate::fscrypt::Keyring,
     mount_ids: AtomicU64,
     migrations: AtomicU64,
@@ -805,6 +806,9 @@ impl InodeState {
     }
     pub(crate) fn socket_sweep(&self) -> &crate::socket_inode::Sweep {
         unsafe { &(*(self.0.0 as *const Table)).socket_sweep }
+    }
+    pub(crate) fn socket_refusals(&self) -> &AtomicU32 {
+        unsafe { &(*(self.0.0 as *const Table)).socket_refusals }
     }
     pub(crate) fn mount_ids(&self) -> &AtomicU64 {
         unsafe { &(*(self.0.0 as *const Table)).mount_ids }

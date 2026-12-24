@@ -623,6 +623,7 @@ static void ns_init_wait(void) {
 
 #include "process/bench.h"
 #include "process/socket_state.h"
+#include "process/socket_peer.h"
 
 static void seccomp_filter(void) {
   // What minijail does for mediaextractor and media.swcodec.
@@ -780,6 +781,7 @@ int main(int argc, char** argv) {
   } checks[] = {
       {"socket_inode_owner_fork", socket_inode_owner_fork},
       {"socket_state_shared", socket_state_shared},
+      {"socket_peer_change", socket_peer_change},
       {"default_sigchld_sigtimedwait", default_sigchld_sigtimedwait},
       {"clone_new_mount_namespace", clone_new_mount_namespace},
       {"fork_proc_pool", fork_proc_pool},

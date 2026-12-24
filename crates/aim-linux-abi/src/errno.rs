@@ -26,6 +26,7 @@ pub const EPIPE: Errno = 32;
 pub const EOPNOTSUPP: Errno = 95;
 pub const ECONNABORTED: Errno = 103;
 pub const ECONNRESET: Errno = 104;
+pub const ECONNREFUSED: Errno = 111;
 pub const ENODEV: Errno = 19;
 pub const ENOTDIR: Errno = 20;
 pub const EINVAL: Errno = 22;
