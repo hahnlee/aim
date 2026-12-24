@@ -3,22 +3,21 @@
 use super::resolve::Walk;
 use super::*;
 
-/// One inverse namespace view for a generated procfs read. Host aliases are
-/// resolved once per view; a later read observes mount and symlink changes.
+/// One inverse namespace view for a generated procfs read; a later read
+/// observes mount changes.
 pub(crate) struct HostPathView {
-    pub(super) visible: Arc<Visible>,
-    pub(super) root: &'static Path,
-    canonical_mounts: std::cell::OnceCell<Vec<(String, PathBuf)>>,
-    canonical_root: std::cell::OnceCell<Cow<'static, Path>>,
+    visible: Arc<Visible>,
+    root: &'static Path,
 }
 
-/// The visible mounts of a mount table, by guest and host path.
-pub(super) struct Visible {
-    pub(super) mounts: Vec<(String, PathBuf)>,
-    /// Those whose host path is not canonical when the table is first
-    /// seen (an alias through a symlink, or not there yet): each view
-    /// resolves them again. A canonical one stays so (`canonical_host`).
-    pub(super) aliases: Vec<(String, PathBuf)>,
+/// The visible mounts of a mount table.
+struct Visible {
+    /// By guest and host path, each whose host path is not canonical (an
+    /// alias through a symlink) also by the canonical one. A mount stays on
+    /// the directory it was made on, so they are resolved once per table.
+    mounts: Vec<(String, PathBuf)>,
+    /// The root's canonical path, when it is another.
+    root: Option<PathBuf>,
 }
 
 impl HostPathView {
@@ -32,20 +31,20 @@ impl HostPathView {
         let current = match visible.as_ref() {
             Some((generation, current)) if *generation == mounts.generation() => current.clone(),
             _ => {
-                let all: Vec<_> = mounts
+                let mut all: Vec<_> = mounts
                     .iter()
                     .enumerate()
                     .filter(|(index, _)| mounts.visible(*index))
                     .map(|(_, m)| (m.guest.clone(), m.host.clone()))
                     .collect();
-                let aliases = all
+                let aliases: Vec<_> = all
                     .iter()
-                    .filter(|(_, host)| canonical_host(host).as_deref() != Some(host.as_path()))
-                    .cloned()
+                    .filter_map(|(guest, host)| Some((guest.clone(), other_name(host)?)))
                     .collect();
+                all.extend(aliases);
                 let current = Arc::new(Visible {
                     mounts: all,
-                    aliases,
+                    root: other_name(&v.root),
                 });
                 *visible = Some((mounts.generation(), current.clone()));
                 current
@@ -55,26 +54,14 @@ impl HostPathView {
         Some(Self {
             visible: current,
             root: &v.root,
-            canonical_mounts: std::cell::OnceCell::new(),
-            canonical_root: std::cell::OnceCell::new(),
         })
     }
 
     /// The visible mounts, by their host path and its canonical form.
     fn mounts(&self) -> impl Iterator<Item = (&str, &Path)> {
-        let canonical = self.canonical_mounts.get_or_init(|| {
-            self.visible
-                .aliases
-                .iter()
-                .filter_map(|(guest, path)| {
-                    canonical_host(path).map(|path| (guest.clone(), path.into_owned()))
-                })
-                .collect()
-        });
         self.visible
             .mounts
             .iter()
-            .chain(canonical)
             .map(|(guest, host)| (guest.as_str(), host.as_path()))
     }
 
@@ -98,11 +85,8 @@ impl HostPathView {
         let mut best: Option<(usize, &str, &Path)> = None;
         // The implicit root competes with bind aliases of the same host tree;
         // a later alias cannot rename ordinary paths already rooted at `/`.
-        let root = self
-            .canonical_root
-            .get_or_init(|| canonical_host(self.root).unwrap_or(Cow::Borrowed(self.root)));
         let mounts = || self.mounts();
-        let alias = (root.as_os_str() != self.root.as_os_str()).then_some(("/", root.as_ref()));
+        let alias = self.visible.root.as_deref().map(|root| ("/", root));
         for (guest, prefix) in mounts().chain([("/", self.root)]).chain(alias) {
             let len = prefix.as_os_str().len();
             if best.is_none_or(|(n, name, _)| len > n || (len == n && guest.len() < name.len()))
@@ -185,6 +169,16 @@ pub(super) fn host_path_is_canonical(path: &Path) -> bool {
         && reply.path.attr_dataoffset as usize == size_of::<libc::attrreference_t>()
         && (reply.size as usize) >= std::mem::offset_of!(Reply, bytes) + len
         && reply.bytes.get(..len) == Some(name.as_bytes_with_nul())
+}
+
+/// The canonical form of a mount's host path that is not canonical itself.
+/// Of one that is not there yet, the part that is gets resolved: what makes
+/// the rest makes directories.
+fn other_name(path: &Path) -> Option<PathBuf> {
+    let canonical = path
+        .ancestors()
+        .find_map(|there| Some(canonical_host(there)?.join(path.strip_prefix(there).ok()?)))?;
+    (canonical != path).then_some(canonical)
 }
 
 /// The canonical form of a mount's host path. A path that was already

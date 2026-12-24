@@ -515,7 +515,7 @@ fn canonical_host_aliases_preserve_deepest_shortest_and_hidden_mounts() {
     std::fs::remove_dir_all(nested).unwrap();
 }
 #[test]
-fn inverse_procfs_read_resolves_aliases_once_and_new_reads_see_retargeting() {
+fn a_mount_through_an_alias_stays_on_its_directory() {
     let (_view, dir) = test_view();
     let before = dir.join("inverse-before");
     let after = dir.join("inverse-after");
@@ -523,35 +523,42 @@ fn inverse_procfs_read_resolves_aliases_once_and_new_reads_see_retargeting() {
     std::fs::create_dir_all(&before).unwrap();
     std::fs::create_dir_all(&after).unwrap();
     std::os::unix::fs::symlink(&before, &alias).unwrap();
-    add_mount(
-        "/inverse-changing",
-        alias.clone(),
-        Area::Writable,
-        "tmpfs",
-        "tmpfs",
-    )
-    .unwrap();
-    let read = HostPathView::capture().unwrap();
-    let before_file = before.canonicalize().unwrap().join("file");
-    assert_eq!(
-        read.guest_path(&before_file).as_deref(),
-        Some("/inverse-changing/file")
-    );
+    let mount = |host: &Path| {
+        add_mount(
+            "/inverse-changing",
+            host.to_owned(),
+            Area::Writable,
+            "tmpfs",
+            "tmpfs",
+        )
+        .unwrap()
+    };
+    mount(&alias);
+    let file = |dir: &Path| dir.canonicalize().unwrap().join("file");
+    let shown = Some("/inverse-changing/file");
+    assert_eq!(guest_path_of_host(&file(&before)).as_deref(), shown);
     std::fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(&after, &alias).unwrap();
+    assert_eq!(guest_path_of_host(&file(&before)).as_deref(), shown);
+    assert!(guest_path_of_host(&file(&after)).is_none());
+    // A new mount is on what the alias names now.
+    assert!(remove_mount("/inverse-changing").unwrap());
+    mount(&alias);
+    assert_eq!(guest_path_of_host(&file(&after)).as_deref(), shown);
+    assert!(guest_path_of_host(&file(&before)).is_none());
+    // Of a directory made after the mount, only the alias above it is known.
+    assert!(remove_mount("/inverse-changing").unwrap());
+    mount(&alias.join("later/below"));
+    assert!(guest_path_of_host(&file(&after)).is_none());
+    std::fs::create_dir_all(after.join("later/below")).unwrap();
     assert_eq!(
-        read.guest_path(&before_file).as_deref(),
-        Some("/inverse-changing/file")
+        guest_path_of_host(&file(&after.join("later/below"))).as_deref(),
+        shown
     );
-    assert_eq!(
-        guest_path_of_host(&after.canonicalize().unwrap().join("file")).as_deref(),
-        Some("/inverse-changing/file")
-    );
-    assert!(guest_path_of_host(&before_file).is_none());
     assert!(remove_mount("/inverse-changing").unwrap());
     std::fs::remove_file(alias).unwrap();
     std::fs::remove_dir(before).unwrap();
-    std::fs::remove_dir(after).unwrap();
+    std::fs::remove_dir_all(after).unwrap();
 }
 
 #[test]
@@ -577,35 +584,6 @@ fn canonical_host_requires_an_exact_existing_path() {
     }
     std::fs::remove_file(alias).unwrap();
     std::fs::remove_dir_all(real).unwrap();
-}
-
-#[test]
-fn inverse_view_resolves_again_only_mounts_not_canonical() {
-    let (_view, dir) = test_view();
-    let canonical = dir.join("inverse-canonical");
-    std::fs::create_dir_all(&canonical).unwrap();
-    let canonical = canonical.canonicalize().unwrap();
-    let alias = dir.join("inverse-canonical-alias");
-    std::os::unix::fs::symlink(&canonical, &alias).unwrap();
-    for (guest, host) in [
-        ("/inverse-canonical", &canonical),
-        ("/inverse-through-alias", &alias),
-    ] {
-        add_mount(guest, host.clone(), Area::Writable, "tmpfs", "tmpfs").unwrap();
-    }
-    let read = HostPathView::capture().unwrap();
-    let aliases: Vec<&str> = read
-        .visible
-        .aliases
-        .iter()
-        .map(|(g, _)| g.as_str())
-        .collect();
-    assert!(aliases.contains(&"/inverse-through-alias"));
-    assert!(!aliases.contains(&"/inverse-canonical"));
-    assert!(remove_mount("/inverse-canonical").unwrap());
-    assert!(remove_mount("/inverse-through-alias").unwrap());
-    std::fs::remove_file(alias).unwrap();
-    std::fs::remove_dir(canonical).unwrap();
 }
 
 #[test]
