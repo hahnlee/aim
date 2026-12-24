@@ -13,6 +13,7 @@
 pub mod copy;
 pub mod data;
 pub mod disk;
+pub mod futex;
 pub mod guest_inode;
 pub mod image_attrs;
 pub mod kernfs;

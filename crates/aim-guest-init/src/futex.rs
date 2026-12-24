@@ -2,15 +2,15 @@
 //!
 //! bionic's property readers sleep in `__system_property_wait` with a
 //! non-private `FUTEX_WAIT_BITSET` on a serial word of a `MAP_SHARED`
-//! mapping of `/dev/__properties__/<area>`. The syscall layer turns that
-//! wait into Darwin's `__ulock_wait2(UL_COMPARE_AND_WAIT_SHARED, ...)`
-//! because the flavour follows the mapping type
-//! (ADR 0012, "Platform probes": SHARED and non-shared waiters live
-//! in separate namespaces, and a SHARED key is the backing object and
-//! offset, not the address). The writer here therefore wakes with the same
-//! SHARED flavour through its own mapping of the same file.
+//! mapping of `/dev/__properties__/<area>`. The syscall layer enters that
+//! waiter in the table of shared futexes (`aim_storage::futex`), by the
+//! word's backing object and offset, so the writer here wakes it through
+//! its own mapping of the same file. Host readers ([`wait_shared`]) sleep
+//! on the word itself in Darwin's `UL_COMPARE_AND_WAIT_SHARED`.
 
 use std::sync::atomic::AtomicU32;
+
+use aim_storage::futex::{self, Key};
 
 /// `UL_COMPARE_AND_WAIT_SHARED` (xnu `sys/ulock.h`).
 const UL_COMPARE_AND_WAIT_SHARED: u32 = 3;
@@ -37,9 +37,7 @@ pub trait SharedFutex: Send + Sync {
     fn wake_all(&self, word: &AtomicU32);
 }
 
-/// [`SharedFutex`] over `__ulock_wake(UL_COMPARE_AND_WAIT_SHARED |
-/// ULF_WAKE_ALL)`, the flavour `os_sync_wake_by_address_all` with
-/// `OS_SYNC_WAKE_BY_ADDRESS_SHARED` uses.
+/// [`SharedFutex`] for guest and host waiters.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UlockShared;
 
@@ -53,6 +51,14 @@ impl SharedFutex for UlockShared {
                 word.as_ptr().cast(),
                 0,
             );
+        }
+        let guests = || {
+            let key = Key::of(word.as_ptr() as u64)
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EFAULT))?;
+            futex::table()?.wake(key, u32::MAX, futex::ANY)
+        };
+        if let Err(e) = guests() {
+            eprintln!("guest-init: property futex wake: {e}");
         }
     }
 }
@@ -68,8 +74,7 @@ pub enum WaitResult {
     Interrupted,
 }
 
-/// A SHARED-flavour wait on `word` while it holds `expected`, as the
-/// syscall layer performs it for a guest `FUTEX_WAIT` on shared memory.
+/// A SHARED-flavour wait on `word` while it holds `expected`.
 /// `timeout_ns == 0` waits forever. Used by tests and by guest-init's own
 /// readers.
 pub fn wait_shared(word: &AtomicU32, expected: u32, timeout_ns: u64) -> WaitResult {
