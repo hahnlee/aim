@@ -24,12 +24,14 @@ use crate::errno::{self, EACCES, ENOENT, Errno};
 use crate::vfs::{self, Area};
 use aim_storage::kernfs::KernelMappings;
 
+mod fdinfo;
 mod maps;
 mod mounts;
 mod nodes;
 mod process;
 mod system;
 
+pub(super) use fdinfo::fdinfo;
 pub(super) use maps::{Vma, maps, push_name, vmas, vmas_in};
 #[cfg(test)]
 use maps::{vmas_with_probe, whole_regions};

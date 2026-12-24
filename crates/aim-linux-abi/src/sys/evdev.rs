@@ -779,29 +779,19 @@ pub fn fstat(fd: i32, st: &mut libc::stat) -> Option<()> {
 /// Whether directory fd `fd` is the device directory (its sockets list as
 /// character devices).
 pub fn is_device_dir(fd: i32) -> bool {
-    let Some(dir) = vfs::input_dir() else {
-        return false;
-    };
-    let (mut a, mut b): (libc::stat, libc::stat) = unsafe { std::mem::zeroed() };
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    // SAFETY: stats into local buffers.
-    let both = unsafe { libc::fstat(fd, &mut a) == 0 && libc::stat(c.as_ptr(), &mut b) == 0 };
-    both && (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    vfs::input_dir().is_some_and(|dir| super::dir::is_host_dir(fd, dir))
 }
 
 /// Directory entries of the device directory: sockets are devices, and
 /// the nodes of a server that died are gone.
 pub fn fix_types(entries: &mut Vec<Entry>) {
     const DT_SOCK: u8 = 12;
-    const DT_CHR: u8 = 2;
     if vfs::input_dir().is_some_and(server::remove_stale) {
         entries.retain(|e| !e.name.starts_with(b"event"));
     }
     for e in entries {
         if e.ty == DT_SOCK {
-            e.ty = DT_CHR;
+            e.ty = super::dir::DT_CHR;
         }
     }
 }

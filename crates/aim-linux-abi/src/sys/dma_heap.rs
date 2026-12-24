@@ -21,6 +21,7 @@ enum Kind {
 const PREFIX: &str = "aimdma";
 const PAGE: u64 = 16384;
 /// The heaps there are: the system heap's node.
+pub(super) const DIR: &str = "/dev/dma_heap";
 const SYSTEM: &str = "/dev/dma_heap/system";
 /// `DMA_HEAP_IOCTL_ALLOC`: `_IOWR('H', 0, struct dma_heap_allocation_data)`.
 const HEAP_ALLOC: u64 = 0xc018_4800;
@@ -38,6 +39,7 @@ const O_CLOEXEC: u64 = 0o2000000;
 const VALID_FD_FLAGS: u64 = O_CLOEXEC | 3;
 /// The heap node's device number: a dynamic character major, minor 0.
 const RDEV: i32 = 248 << 24;
+const INO: u64 = RDEV as u64;
 
 fn error(e: std::io::Error) -> i64 {
     -(errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)) as i64)
@@ -118,6 +120,7 @@ pub fn as_device(st: &mut libc::stat) -> bool {
     }
     st.st_mode = libc::S_IFCHR | 0o444;
     st.st_rdev = RDEV;
+    st.st_ino = INO;
     st.st_nlink = 1;
     st.st_size = 0;
     st.st_blocks = 0;
@@ -136,6 +139,38 @@ pub fn stat(guest: &str) -> Option<libc::stat> {
     st.st_flags = MARK;
     as_device(&mut st);
     Some(st)
+}
+
+/// The heap's node in its directory's listing.
+pub(super) fn entry() -> super::dir::Entry {
+    super::dir::Entry::new(INO, super::dir::DT_CHR, "system")
+}
+
+/// The host's `result` of a read or write of `fd`: shared memory has neither
+/// (ENXIO), nor do a heap and a dma-buf, which Linux refuses with EINVAL.
+pub(super) fn refused(fd: i32, result: i64) -> i64 {
+    if result == -(errno::ENXIO as i64) && stat_of(fd).is_some() {
+        -(EINVAL as i64)
+    } else {
+        result
+    }
+}
+
+/// A buffer's lines in `/proc/<pid>/fdinfo` (`dma_buf_show_fdinfo`). None: not
+/// a buffer. Darwin says only whether other descriptors refer to the open
+/// file, here or in another process: `count` is then 2.
+pub(super) fn fdinfo(fd: i32) -> Option<String> {
+    let st = stat_of(fd).filter(is_buffer)?;
+    let count = 1 + u8::from(shm::shared(fd)?);
+    let mut text = format!(
+        "size:\t{}\ncount:\t{count}\nexp_name:\tsystem\n",
+        st.st_size
+    );
+    let name = label(fd, &st, None).ok()?;
+    if !name.is_empty() {
+        text += &format!("name:\t{name}\n");
+    }
+    Some(text)
 }
 
 /// The name of a buffer, as `DMA_BUF_SET_NAME` set it.

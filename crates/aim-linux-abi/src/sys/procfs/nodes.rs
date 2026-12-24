@@ -77,6 +77,7 @@ const PID_ENTRIES: &[(&str, u8)] = &[
     ("environ", dir::DT_REG),
     ("exe", dir::DT_LNK),
     ("fd", dir::DT_DIR),
+    ("fdinfo", dir::DT_DIR),
     ("limits", dir::DT_REG),
     ("net", dir::DT_DIR),
     ("maps", dir::DT_REG),
@@ -279,22 +280,25 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
         "exe" if me => Node::Link(crate::sys::process::exe_guest_path()),
         "cwd" if me => Node::Link(vfs::cwd()),
         "root" => Node::Link("/".into()),
-        "fd" if me && !listed => Node::Dir(Vec::new()),
-        "fd" if me => Node::Dir(
-            crate::sys::fd_visibility::visible()
-                .into_iter()
-                .map(|fd| Entry::new(fd as u64 + 1, dir::DT_LNK, fd.to_string()))
-                .collect(),
-        ),
-        "fd" if !crate::sys::cred::may_ptrace(p, true) => {
-            Node::Denied(Some(libc::S_IFDIR as u32 | 0o500))
+        "fd" | "fdinfo" if me && !listed => Node::Dir(Vec::new()),
+        "fd" | "fdinfo" if !me && !crate::sys::cred::may_ptrace(p, true) => {
+            let mode = if rest == "fd" { 0o500 } else { 0o555 };
+            Node::Denied(Some(libc::S_IFDIR as u32 | mode))
         }
-        "fd" => Node::Dir(
-            crate::sys::ptrace::remote_fds(p)?
-                .into_iter()
-                .map(|fd| Entry::new(fd as u64 + 1, dir::DT_LNK, fd.to_string()))
-                .collect(),
-        ),
+        "fd" | "fdinfo" => {
+            let ty = if rest == "fd" {
+                dir::DT_LNK
+            } else {
+                dir::DT_REG
+            };
+            let fds = if me {
+                crate::sys::fd_visibility::visible()
+            } else {
+                crate::sys::ptrace::remote_fds(p)?
+            };
+            let entry = |fd: i32| Entry::new(fd as u64 + 1, ty, fd.to_string());
+            Node::Dir(fds.into_iter().map(entry).collect())
+        }
         "task" if thread.is_none() => Node::Dir(
             tids(p)
                 .into_iter()
@@ -314,6 +318,18 @@ fn pid_node(p: i32, rest: &str, thread: Option<i32>, listed: bool) -> Option<Nod
                     crate::sys::ptrace::remote_fd_link(p, fd)
                 }
                 .map(Node::Link);
+            }
+            if let Some(n) = rest.strip_prefix("fdinfo/") {
+                let fd: i32 = n.parse().ok()?;
+                if !me && !crate::sys::cred::may_ptrace(p, true) {
+                    return Some(Node::Denied(None));
+                }
+                return if me {
+                    fdinfo(fd)
+                } else {
+                    crate::sys::ptrace::remote_fdinfo(p, fd)
+                }
+                .map(|text| Node::File(text.into_bytes()));
             }
             let t = rest.strip_prefix("task/").filter(|_| thread.is_none())?;
             let (tid, sub) = t.split_once('/').unwrap_or((t, ""));
