@@ -279,6 +279,19 @@ pub(super) fn apply(kq: i32, changes: &[libc::kevent]) -> i64 {
             if c.flags & libc::EV_DELETE != 0 && r.data == libc::ENOENT as isize {
                 continue;
             }
+            if r.data == libc::EINVAL as isize
+                && c.filter == libc::EVFILT_READ
+                && c.flags & libc::EV_ADD != 0
+                && matches!(
+                    fdtab::get(c.ident as i32),
+                    Some(Kind::Epoll(_) | Kind::Inotify(_) | Kind::PidFd(_))
+                )
+            {
+                match super::nesting::add_raised(kq, c) {
+                    Ok(()) => continue,
+                    Err(error) => return -(error as i64),
+                }
+            }
             return -(errno::from_darwin(r.data as i32) as i64);
         }
     }

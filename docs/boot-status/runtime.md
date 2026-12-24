@@ -55,21 +55,23 @@ in it the same way, at any depth, as `ep_eventpoll_poll` polls its items for
 the thread that asks (#2687): a kqueue is readable by the signalfd's socket
 alone, which holds only the process's signals, so such a wait also watches its
 thread's wake token. epoll_ctl gives ELOOP for a loop of epolls or a chain of
-more than five (#3523), checked here as `ep_loop_check` does; Darwin's level
-rule for nested kqueues still refuses some valid trees with EINVAL (#3525). An
-epoll fd polls readable, and an epoll watching it reports it, only while an
-interest of it is ready (#3522): Darwin counts every knote that fired since the
-kqueue was last read, so a readable one is read and looked at again, which
-leaves its interests armed. Not looked at, and so woken once for what is gone,
-are an edge-triggered interest in an epoll, which the look would queue again,
-and an epoll shared with another process. What is ready is reported before a
-signal, also when the signal ends the look at it. Waits read the mask when they
-look, as a blocked read does whenever a signal is sent to the process. Fork and
-host exec give each process its own readiness under the same fds. Each process
-maps the same anonymous POSIX shared memory object and reads or updates its
-atomic 64-bit mask without file I/O. The final mapping and descriptor release
-the object. The guest CLONE_FILES test checks mask updates across processes and
-independent pending signals.
+more than five (#3523), checked here as `ep_loop_check` does; Darwin instead
+gives each kqueue a level that only grows and refuses one above its watcher's,
+so links made in some orders failed with EINVAL and a fork child could lose a
+nested epoll; the watcher's level is now raised first (#3525), which runs out
+only after nine reversals of one link. An epoll fd polls readable, and an epoll
+watching it reports it, only while an interest of it is ready (#3522): Darwin
+counts every knote that fired since the kqueue was last read, so a readable one
+is read and looked at again, which leaves its interests armed. Not looked at,
+and so woken once for what is gone, are an edge-triggered interest in an epoll,
+which the look would queue again, and an epoll shared with another process.
+What is ready is reported before a signal, also when the signal ends the look
+at it. Waits read the mask when they look, as a blocked read does whenever a
+signal is sent to the process. Fork and host exec give each process its own
+readiness under the same fds. Each process maps the same anonymous POSIX shared
+memory object and reads or updates its atomic 64-bit mask without file I/O. The
+final mapping and descriptor release the object. The guest CLONE_FILES test
+checks mask updates across processes and independent pending signals.
 Poll, select and epoll ask a descriptor only for the events its Linux `_poll`
 reports (#2667): a timerfd is POLLIN alone, once expired, never writable as its
 socket is; an eventfd is POLLIN|POLLOUT without POLLRDNORM/POLLWRNORM, with

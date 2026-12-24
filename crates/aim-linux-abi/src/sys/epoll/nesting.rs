@@ -1,13 +1,16 @@
 //! Epolls that watch epolls: `ep_loop_check` refuses a loop, or a chain of
-//! more than five. Darwin's own check, of a level each kqueue keeps for
-//! good, would let some loops through and refuses some trees with EINVAL.
+//! more than five. Darwin's own check is of a level each kqueue keeps for
+//! good (`filt_kqueue`): it would let some loops through, and refuses a
+//! kqueue whose level is above its watcher's, unless that watches and is
+//! watched by none so far, whatever the tree ([`add_raised`]).
 //! And the poll of one (`ep_eventpoll_poll`), which Darwin answers from the
 //! knotes that fired since the kqueue was last read.
 
 use super::ctl::{polled, signal_interests, wake};
-use super::interest::apply;
+use super::interest::{apply, kev};
 use super::waiting::ready;
 use super::*;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const MAX_NESTS: usize = 4;
 
@@ -15,6 +18,58 @@ const MAX_NESTS: usize = 4;
 pub(super) fn too_deep(ep: &Epoll, to: &Epoll) -> bool {
     let below = depth(to, ep);
     below > MAX_NESTS || below + 1 + height(ep, &all()) > MAX_NESTS
+}
+
+/// Darwin's highest level (`MAX_NESTED_KQ`).
+const MAX_LEVEL: usize = 10;
+
+/// Apply `change`, which adds a kqueue to `kq` and was refused with EINVAL
+/// for its level. Watching a kqueue of its own level raises that of `kq` by
+/// one, so it is made to watch, for a moment, an empty one of each level
+/// from the lowest up until the change is taken. EINVAL once the levels
+/// run out, after nine reversals of one link.
+pub(super) fn add_raised(kq: i32, change: &libc::kevent) -> Result<(), errno::Errno> {
+    let mut step = empty_queue()?;
+    for _ in 1..MAX_LEVEL {
+        // One level above `step`, which this makes at least 1.
+        let next = empty_queue()?;
+        add(
+            next.as_raw_fd(),
+            &kev(step.as_raw_fd(), libc::EVFILT_READ, libc::EV_ADD),
+        )?;
+        let watch = |flags| add(kq, &kev(step.as_raw_fd(), libc::EVFILT_READ, flags));
+        watch(libc::EV_ADD | libc::EV_DISABLE)?;
+        watch(libc::EV_DELETE)?;
+        match add(kq, change) {
+            Err(EINVAL) => step = next,
+            result => return result,
+        }
+    }
+    Err(EINVAL)
+}
+
+fn empty_queue() -> Result<OwnedFd, errno::Errno> {
+    // SAFETY: a new kqueue of our own.
+    unsafe {
+        let kq = libc::kqueue();
+        if kq < 0 {
+            return Err(errno::last());
+        }
+        Ok(OwnedFd::from_raw_fd(kq))
+    }
+}
+
+/// One change, without [`apply`]'s retry.
+fn add(kq: i32, change: &libc::kevent) -> Result<(), errno::Errno> {
+    let mut receipt = *change;
+    // SAFETY: one change with EV_RECEIPT and room for its receipt.
+    if unsafe { libc::kevent(kq, change, 1, &mut receipt, 1, std::ptr::null()) } < 0 {
+        return Err(errno::last());
+    }
+    match receipt.data {
+        0 => Ok(()),
+        error => Err(errno::from_darwin(error as i32)),
+    }
 }
 
 /// Whether a poll of `ep`, on `epfd`, finds an interest ready in the calling
