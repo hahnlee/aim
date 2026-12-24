@@ -191,9 +191,16 @@ fn run_guest(alignment: u64) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
+            let stacks = Command::new("/usr/bin/sample")
+                .args([&child.id().to_string(), "1"])
+                .output()
+                .unwrap();
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("owned guest verity probe timed out");
+            panic!(
+                "owned guest verity probe timed out\n{}",
+                String::from_utf8_lossy(&stacks.stdout)
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
     }

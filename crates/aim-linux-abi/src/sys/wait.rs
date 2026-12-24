@@ -19,6 +19,7 @@
 //! process, which the receiver replaces with a pidfd of its own ([`adopt`]).
 
 mod reap_watch;
+mod waitid;
 
 use super::fdtab::{self, Kind};
 use aim_storage::process_namespace::ProcessIdentity;
@@ -26,11 +27,10 @@ use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::errno::{self, EAGAIN, EBADF, EINVAL, ESRCH};
+use crate::errno::{self, EBADF, EINVAL, ESRCH};
 use crate::sys::blocking;
 use reap_watch::ReapWatch;
-
-const LINUX_SIGCHLD: i32 = 17;
+pub use waitid::waitid;
 
 // Linux wait options.
 const WNOHANG: u64 = 0x1;
@@ -119,14 +119,16 @@ fn child_info(pid: i32, code: i32, status: i32) -> (i32, i32) {
 static REAPED_CHILDREN: Mutex<VecDeque<(i32, u32, Option<i32>)>> = Mutex::new(VecDeque::new());
 const REAPED_KEPT: usize = 32;
 
+/// The real uid of host child `pid` in the guest's model.
+fn uid_of(pid: i32) -> u32 {
+    super::cred::child_uid(pid).unwrap_or_else(|| super::signal::sender_uid(pid))
+}
+
 /// Host child `pid` was reaped: keep what its SIGCHLD reports, then drop
-/// its entry and record.
-fn reaped(pid: i32) {
-    let child = (
-        pid,
-        super::cred::child_uid(pid).unwrap_or_else(|| super::signal::sender_uid(pid)),
-        super::procrec::fatal_of(pid),
-    );
+/// its entry and record. Its [`uid_of`].
+fn reaped(pid: i32) -> u32 {
+    let uid = uid_of(pid);
+    let child = (pid, uid, super::procrec::fatal_of(pid));
     {
         let mut r = REAPED_CHILDREN.lock().unwrap();
         r.retain(|c| c.0 != pid);
@@ -136,6 +138,51 @@ fn reaped(pid: i32) {
         r.push_back(child);
     }
     super::cred::forget(pid);
+    notice_reaped(pid);
+    uid
+}
+
+/// A child's change of state: its host pid, Linux status word and
+/// [`uid_of`].
+struct Event {
+    pid: i32,
+    status: i32,
+    uid: u32,
+}
+
+/// Darwin's wait4 of `pid` with the Linux `options`, which consumes the
+/// event it finds. None: none yet.
+fn wait_event(pid: i32, options: u64, ru: &mut libc::rusage) -> Result<Option<Event>, i64> {
+    let mut hopts = 0;
+    for (l, d) in [
+        (WNOHANG, libc::WNOHANG),
+        (WUNTRACED, libc::WUNTRACED),
+        (WCONTINUED, libc::WCONTINUED),
+    ] {
+        if options & l != 0 {
+            hopts |= d;
+        }
+    }
+    let mut st = 0;
+    let r = wait_child(options & WNOHANG != 0, || {
+        // SAFETY: local status and usage buffers.
+        unsafe { blocking::wait4(pid, &mut st, hopts, ru) }
+    });
+    if r <= 0 {
+        return if r < 0 { Err(r as i64) } else { Ok(None) };
+    }
+    // Read before the record goes with the entry.
+    let status = status_of(r, st);
+    let uid = if status & 0x7f == 0x7f {
+        uid_of(r)
+    } else {
+        reaped(r)
+    };
+    Ok(Some(Event {
+        pid: r,
+        status,
+        uid,
+    }))
 }
 
 /// The guest's `si_pid`, `si_uid`, `si_code` and `si_status` of a SIGCHLD
@@ -226,6 +273,10 @@ fn wait_child(nohang: bool, mut wait: impl FnMut() -> i32) -> i32 {
 pub fn wait4(a: [u64; 6]) -> i64 {
     let mut a = a;
     let pid = a[0] as i32;
+    // Its negation is no process group.
+    if pid == i32::MIN {
+        return -(ESRCH as i64);
+    }
     a[0] = if pid < -1 {
         match super::pidns::syscall_pid(-pid) {
             Ok(group) => (-group) as u64,
@@ -259,189 +310,23 @@ pub fn wait4(a: [u64; 6]) -> i64 {
             Err(e) => e,
         };
     }
-    let mut hopts = 0;
-    if options & WNOHANG != 0 {
-        hopts |= libc::WNOHANG;
-    }
-    if options & WUNTRACED != 0 {
-        hopts |= libc::WUNTRACED;
-    }
-    if options & WCONTINUED != 0 {
-        hopts |= libc::WCONTINUED;
-    }
-    let mut st = 0;
-    // SAFETY: local buffers.
+    // SAFETY: local buffer.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    let r = wait_child(options & WNOHANG != 0, || {
-        // SAFETY: local status and usage buffers.
-        unsafe { blocking::wait4(pid, &mut st, hopts, &mut ru) }
-    });
-    if r < 0 {
-        return r as i64;
-    }
-    if r > 0 {
-        // Read before the record goes with the entry.
-        let st = status_of(r, st);
-        if st & 0x7f != 0x7f {
-            // Exited or killed: reaped.
-            reaped(r);
-            notice_reaped(r);
-        }
-        if status != 0 {
-            // SAFETY: guest int.
-            user_write!(status, i32, st);
-        }
-        if rusage != 0 {
-            user_try!(put_rusage(&ru, rusage));
-        }
-    }
-    if r > 0 {
-        super::pidns::guest_pid(r)
-            .map(|pid| pid as i64)
-            .unwrap_or(-(crate::errno::ESRCH as i64))
-    } else {
-        r as i64
-    }
-}
-
-/// The Linux `siginfo_t` fields `waitid` writes: the child's host pid,
-/// the Linux `si_code` and `si_status`, and `uid`, the child's real uid in
-/// the guest's model (the host one is not it); zeros for no child.
-fn put_wait_siginfo(
-    out: u64,
-    info: Option<(i32, (i32, i32), u32)>,
-) -> Result<(), crate::errno::Errno> {
-    let (signo, code, pid, uid, status) = match info {
-        Some((pid, (code, status), uid)) => (
-            LINUX_SIGCHLD,
-            code,
-            super::pidns::guest_pid(pid).unwrap_or(0),
-            uid,
-            status,
-        ),
-        None => (0, 0, 0, 0, 0),
+    let event = match wait_event(pid, options, &mut ru) {
+        Ok(Some(event)) => event,
+        Ok(None) => return 0,
+        Err(error) => return error,
     };
-    // SAFETY: guest siginfo_t (128 bytes).
-    {
-        let p = out as *mut u8;
-        user_write!(p, [i32; 3], [signo, 0, code]);
-        user_write!(out + 16, [i32; 3], [pid, uid as i32, status]);
+    if status != 0 {
+        // SAFETY: guest int.
+        user_write!(status, i32, event.status);
     }
-    Ok(())
-}
-
-pub fn waitid(a: [u64; 6]) -> i64 {
-    let (idtype, id, infop, options, rusage) = (a[0], a[1], a[2], a[3], a[4]);
-    if options & !(WNOHANG | WUNTRACED | WEXITED | WCONTINUED | WNOWAIT | WNOTHREAD | WALL | WCLONE)
-        != 0
-        || options & (WUNTRACED | WEXITED | WCONTINUED) == 0
-    {
-        return -(EINVAL as i64);
+    if rusage != 0 {
+        user_try!(put_rusage(&ru, rusage));
     }
-    let mut nohang = options & WNOHANG != 0;
-    let (htype, hid) = match idtype {
-        P_ALL => (libc::P_ALL, 0),
-        P_PID if (id as i32) > 0 => (
-            libc::P_PID,
-            match super::pidns::syscall_pid(id as i32) {
-                Ok(pid) => pid as u32,
-                Err(error) => return error,
-            },
-        ),
-        P_PGID if (id as i32) >= 0 => (
-            libc::P_PGID,
-            if id == 0 {
-                // SAFETY: trivial.
-                unsafe { libc::getpgrp() as u32 }
-            } else {
-                match super::pidns::syscall_pid(id as i32) {
-                    Ok(group) => group as u32,
-                    Err(error) => return error,
-                }
-            },
-        ),
-        P_PIDFD => match pidfd_of(id as i32) {
-            Some(pidfd) => {
-                // The open file's O_NONBLOCK, as F_SETFL left it.
-                nohang |= fdtab::nonblocking(id as i32);
-                // A readable pidfd's process has exited, and Linux has made
-                // it a zombie by then. Darwin posts NOTE_EXIT a moment
-                // before the zombie can be waited for: wait that moment
-                // out rather than find nothing.
-                if nohang && options & WEXITED != 0 && pidfd_readable(id as i32) {
-                    nohang = false;
-                }
-                (libc::P_PID, pidfd.pid as u32)
-            }
-            None => return -(EBADF as i64),
-        },
-        _ => return -(EINVAL as i64),
-    };
-    let mut hopts = 0;
-    for (l, d) in [
-        (WEXITED, libc::WEXITED),
-        (WUNTRACED, libc::WSTOPPED),
-        (WCONTINUED, libc::WCONTINUED),
-    ] {
-        if options & l != 0 {
-            hopts |= d;
-        }
-    }
-    if nohang {
-        hopts |= libc::WNOHANG;
-    }
-    // Darwin's waitid reports no rusage: peek with WNOWAIT, then reap the
-    // child found with wait4, which does.
-    let reap_with_wait4 = rusage != 0 && options & WNOWAIT == 0;
-    if options & WNOWAIT != 0 || reap_with_wait4 {
-        hopts |= libc::WNOWAIT;
-    }
-    // SAFETY: local siginfo.
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let r = wait_child(nohang, || {
-        // SAFETY: local siginfo.
-        unsafe { libc::waitid(htype, hid, &mut info, hopts) }
-    });
-    if r < 0 {
-        return r as i64;
-    }
-    if info.si_pid == 0 && idtype == P_PIDFD && options & WNOHANG == 0 {
-        // A non-blocking pidfd whose process is still running.
-        return -(EAGAIN as i64);
-    }
-    if reap_with_wait4 && info.si_pid != 0 {
-        let mut st = 0;
-        // SAFETY: local buffers.
-        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-        let flags = libc::WNOHANG | libc::WUNTRACED | libc::WCONTINUED;
-        if unsafe { libc::wait4(info.si_pid, &mut st, flags, &mut ru) } > 0 {
-            user_try!(put_rusage(&ru, rusage));
-        }
-    } else if rusage != 0 {
-        // SAFETY: guest struct rusage.
-        user_try!(super::user_memory::write_exact(rusage, &[0; 144]));
-    }
-    let ended = matches!(
-        info.si_code,
-        libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
-    );
-    // Read before the entry and the record go.
-    let child = (info.si_pid != 0).then(|| {
-        (
-            info.si_pid,
-            child_info(info.si_pid, info.si_code, info.si_status),
-            super::cred::child_uid(info.si_pid)
-                .unwrap_or_else(|| super::signal::sender_uid(info.si_pid)),
-        )
-    });
-    if info.si_pid != 0 && ended && options & WNOWAIT == 0 {
-        reaped(info.si_pid);
-        notice_reaped(info.si_pid);
-    }
-    if infop != 0 {
-        user_try!(put_wait_siginfo(infop, child));
-    }
-    0
+    super::pidns::guest_pid(event.pid)
+        .map(|pid| pid as i64)
+        .unwrap_or(-(ESRCH as i64))
 }
 
 // ---- pidfd -----------------------------------------------------------------
@@ -797,25 +682,15 @@ pub fn pidfd_open(a: [u64; 6]) -> i64 {
     open_pidfd(pid, flags & PIDFD_NONBLOCK != 0)
 }
 
-/// Send Linux signal `sig` to `pid`: through the signal layer for this
-/// process, as the host signal for another one. A pid the Mac reused
-/// after the process exited is no longer in the namespace.
-fn send_signal(pid: i32, sig: i32) -> i64 {
-    if pid as i64 == super::process::getpid() {
-        return super::signal::kill([pid as u64, sig as u64, 0, 0, 0, 0]);
-    }
-    if let Err(e) = super::pidns::check(pid) {
-        return e;
-    }
-    let host = if sig == 0 {
-        0
+/// Send Linux signal `sig` to host process `pid`, with the guest's siginfo
+/// at `info` if any. A pid the Mac reused after the process exited is no
+/// longer in the namespace.
+fn send_signal(pid: i32, sig: i32, info: u64) -> i64 {
+    if info == 0 || sig == 0 {
+        super::signal::kill([pid as u64, sig as u64, 0, 0, 0, 0])
     } else {
-        match super::signal::to_host(sig) {
-            0 => return -(EINVAL as i64),
-            h => h,
-        }
-    };
-    super::signal::signal_process(pid, sig, host)
+        super::signal::rt_sigqueueinfo([pid as u64, sig as u64, info, 0, 0, 0])
+    }
 }
 
 pub fn pidfd_send_signal(a: [u64; 6]) -> i64 {
@@ -829,13 +704,20 @@ pub fn pidfd_send_signal(a: [u64; 6]) -> i64 {
             return -(EINVAL as i64);
         }
     }
-    let Some(pidfd) = pidfd_of(fd) else {
-        return -(EBADF as i64);
-    };
-    if pidfd.reaped() {
-        return -(ESRCH as i64);
+    if let Some(pidfd) = pidfd_of(fd) {
+        if pidfd.reaped() {
+            return -(ESRCH as i64);
+        }
+        return send_signal(pidfd.pid, sig, info);
     }
-    send_signal(pidfd.pid, sig)
+    // `tgid_pidfd_to_pid`: a `/proc/<pid>` directory is one too.
+    let pid = super::dir::synthesized_path(fd)
+        .and_then(|path| path.strip_prefix("/proc/")?.parse::<i32>().ok());
+    match pid.map(super::pidns::syscall_pid) {
+        Some(Ok(pid)) => send_signal(pid, sig, info),
+        Some(Err(error)) => error,
+        None => -(EBADF as i64),
+    }
 }
 
 /// In a forked child: kqueues are not inherited, so each pidfd is made

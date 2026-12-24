@@ -43,6 +43,15 @@ signals (setitimer, POSIX timers) that it has no handler for, as it drops
 `kill`s and rt_(tg)sigqueueinfo of itself (#2774, #2805): bionic's abort() in
 a standalone guest, its namespace's init, ends in `_exit(127)` as on Linux.
 
+waitid reports only the events it is asked for (#3555). Darwin's own reports and
+consumes a stop whatever its options, so that a WEXITED wait ended when the child
+stopped, and names another process for a continued child. A wait that takes an
+exit is Darwin's wait4, which keeps to its options; for the others each child is
+looked at. pidfd_send_signal takes a `/proc/<pid>` directory too, and passes the
+sender's siginfo. No signal dumps core, so none sets WCOREDUMP. bionic's `clone()`
+gives a CLONE_PIDFD call no place for the pidfd (EFAULT), and its `getpid()` is
+the parent's in a child of a raw clone3, on a device as here.
+
 A signal that arrives as its thread enters a blocking Darwin call ends that call
 (#3451): the last look at the thread's attention flag and the `svc` are one region
 of the trampoline, which a signal moves the thread out of (`sys/blocking.rs`).
