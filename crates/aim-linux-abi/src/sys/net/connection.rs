@@ -833,6 +833,8 @@ fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
             0
         }
         Ok(None) => -(EOPNOTSUPP),
+        // Darwin's of a socket whose connect failed; Linux's is unconnected.
+        Err(EINVAL) if peer => -107, // ENOTCONN
         Err(error) => -(error as i64),
     }
 }

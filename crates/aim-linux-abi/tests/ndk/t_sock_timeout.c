@@ -183,11 +183,36 @@ static void connect_to_full_listener(void) {
   close(client);
 }
 
+// MSG_WAITALL returns what came before the timeout, or a signal.
+static void waits_for_all(void) {
+  for (int signalled = 0; signalled < 2; signalled++) {
+    int s[2];
+    char bytes[8];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0);
+    if (signalled) {
+      struct sigaction action = {.sa_handler = on_alarm};
+      sigaction(SIGALRM, &action, NULL);
+      alarm_in(50);
+    } else {
+      CHECK(limit(s[1], SO_RCVTIMEO, 50) == 0);
+    }
+    CHECK(write(s[0], "abc", 3) == 3);
+    long start = now_ms();
+    CHECK(recv(s[1], bytes, 8, MSG_WAITALL) == 3);
+    long took = now_ms() - start;
+    CHECK(took >= 40 && took < 1000);
+    CHECK(recv(s[1], bytes, 8, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    close(s[0]);
+    close(s[1]);
+  }
+}
+
 int main(void) {
   RUN(accept_ends_inet);
   RUN(accept_ends_unix);
   RUN(accepts_share_a_connection);
   RUN(connect_in_time);
   RUN(connect_to_full_listener);
+  RUN(waits_for_all);
   DONE();
 }
