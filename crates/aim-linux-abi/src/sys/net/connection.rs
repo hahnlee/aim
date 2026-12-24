@@ -252,14 +252,19 @@ pub fn connect(a: [u64; 6]) -> i64 {
     }
     let zero_port = datagram_to_port_zero(fd, &mut t);
     super::multicast::scope(fd, &mut t);
+    let deadline = Deadline::of(fd, libc::SO_SNDTIMEO);
+    let timed = deadline.timed() && !nonblocking(fd) && any_sock(&input).is_some_and(|s| s.tcp());
     let mut r = with_target(&t, |sa, len| {
+        if timed {
+            return connect_by(deadline, fd, sa, len);
+        }
         errno::check(unsafe { blocking::connect(fd, sa, len) } as i64)
     });
     if let Some(s) = any_sock(&input)
         && let Family::Inet(o) = &s.family
         && matches!(s.ty, SockType::Stream)
     {
-        r = reconnect(fd, o, r);
+        r = reconnect(fd, o, r, deadline);
         if r == 0 {
             clamp_mss(fd, o);
         }
@@ -324,14 +329,14 @@ pub(super) fn clamp_mss(fd: i32, o: &InetOpts) {
     }
 }
 
-fn reconnect(fd: i32, o: &InetOpts, r: i64) -> i64 {
+fn reconnect(fd: i32, o: &InetOpts, r: i64, deadline: Deadline) -> i64 {
     const EINTR: i64 = errno::EINTR as i64;
     const EINPROGRESS: i64 = errno::from_darwin(libc::EINPROGRESS) as i64;
     const EALREADY: i64 = errno::from_darwin(libc::EALREADY) as i64;
     const EISCONN: i64 = errno::from_darwin(libc::EISCONN) as i64;
     let connecting = o.connecting.load(Ordering::Relaxed);
     let r = match -r {
-        EALREADY if connecting && !nonblocking(fd) => connected(fd),
+        EALREADY if connecting && !nonblocking(fd) => connected(fd, deadline).unwrap_or(r),
         EISCONN if connecting => 0,
         _ => r,
     };
@@ -349,18 +354,32 @@ pub(super) fn nonblocking(fd: i32) -> bool {
     flags & libc::O_NONBLOCK != 0
 }
 
+/// A connect of TCP socket `fd` until `deadline`, after which it goes on
+/// (EINPROGRESS). Darwin's waits without end unless the socket is
+/// non-blocking, which it is made for the call.
+fn connect_by(deadline: Deadline, fd: i32, sa: *const libc::sockaddr, len: libc::socklen_t) -> i64 {
+    // SAFETY: flags of a descriptor the caller holds, and its address.
+    let r = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let r = errno::check(libc::connect(fd, sa, len) as i64);
+        libc::fcntl(fd, libc::F_SETFL, flags);
+        r
+    };
+    if r != -(errno::from_darwin(libc::EINPROGRESS) as i64) {
+        return r;
+    }
+    connected(fd, deadline).unwrap_or(r)
+}
+
 /// `inet_wait_for_connect` on a blocking socket, then the connection's
 /// result (SO_ERROR); EINTR when a signal interrupts the wait, as the
-/// connect is then restarted or retried.
-pub(super) fn connected(fd: i32) -> i64 {
-    let mut p = libc::pollfd {
-        fd,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: one pollfd on the stack, for a descriptor the caller holds.
-    if unsafe { blocking::poll(&mut p, 1, -1) } < 0 {
-        return -(errno::last() as i64);
+/// connect is then restarted or retried. None after `deadline`.
+fn connected(fd: i32, deadline: Deadline) -> Option<i64> {
+    match deadline.wait(fd, libc::POLLOUT) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return Some(-(error as i64)),
     }
     let mut e: libc::c_int = 0;
     let mut l = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -374,13 +393,13 @@ pub(super) fn connected(fd: i32) -> i64 {
             &mut l,
         )
     };
-    if r < 0 {
+    Some(if r < 0 {
         -(errno::last() as i64)
     } else if e != 0 {
         -(errno::from_darwin(e) as i64)
     } else {
         0
-    }
+    })
 }
 
 /// A datagram socket bound to a device other than the loopback that
@@ -514,6 +533,29 @@ pub fn listen(a: [u64; 6]) -> i64 {
     result
 }
 
+/// Runs `accept` once a connection is queued on listener `s`, host socket
+/// `fd`, or fails with EAGAIN after `deadline`.
+fn accept_by(
+    deadline: Deadline,
+    s: &Sock,
+    fd: i32,
+    mut accept: impl FnMut() -> Result<i32, errno::Errno>,
+) -> Result<i32, errno::Errno> {
+    while deadline.poll(fd, libc::POLLIN)? {
+        let _accepting = s.accepting.lock().expect("lock of a socket's state");
+        let mut queued = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, no wait.
+        if unsafe { libc::poll(&mut queued, 1, 0) } != 0 {
+            return accept();
+        }
+    }
+    Err(EAGAIN)
+}
+
 pub fn accept4(a: [u64; 6]) -> i64 {
     let input = match SocketInput::capture(a[0] as i32) {
         Ok(input) => input,
@@ -530,6 +572,8 @@ pub fn accept4(a: [u64; 6]) -> i64 {
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
     let mut input = input;
     let unix = sock(&input);
+    let deadline = Deadline::of(fd, libc::SO_RCVTIMEO);
+    let timed = any_sock(&input).filter(|_| deadline.timed() && !nonblocking(fd));
     let nfd = loop {
         let wait = unix
             .as_deref()
@@ -561,28 +605,33 @@ pub fn accept4(a: [u64; 6]) -> i64 {
         if let Some(th) = peer {
             th.fork_wait.start_poll();
         }
-        // SAFETY: accept into local storage.
-        let nfd = unsafe {
-            blocking::accept(
-                fd,
-                (&mut sa as *mut libc::sockaddr_storage).cast(),
-                &mut len,
-            )
+        let mut accept = || {
+            // SAFETY: accept into local storage.
+            let nfd = unsafe {
+                blocking::accept(
+                    fd,
+                    (&mut sa as *mut libc::sockaddr_storage).cast(),
+                    &mut len,
+                )
+            };
+            if nfd < 0 { Err(errno::last()) } else { Ok(nfd) }
         };
-        let mut err = errno::last();
+        let mut accepted = match &timed {
+            Some(s) => accept_by(deadline, s, fd, accept),
+            None => accept(),
+        };
         drop(wait);
         // Darwin's answers for a listener that was disconnected.
-        if nfd < 0
-            && matches!(err, errno::ECONNABORTED | EAGAIN)
+        if matches!(accepted, Err(errno::ECONNABORTED | EAGAIN))
             && unix.is_none()
             && super::listener::disconnected(fd)
         {
-            err = EINVAL;
+            accepted = Err(EINVAL);
         }
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
-            if nfd < 0 && err == errno::EINTR {
+            if accepted == Err(errno::EINTR) {
                 input = th.fork_wait.hold_resources(th, input);
                 if !crate::sys::signal::interrupted(th) {
                     len = std::mem::size_of_val(&sa) as u32;
@@ -593,17 +642,20 @@ pub fn accept4(a: [u64; 6]) -> i64 {
                 th.fork_wait.cancel_poll();
             }
         }
-        if nfd < 0 {
-            if err == errno::EINTR
-                && unix.as_deref().is_some_and(|s| received_shut(s))
-                && crate::sys::thread::current()
-                    .is_some_and(|th| !crate::sys::signal::interrupted(th))
-            {
-                continue;
-            }
-            return -(err as i64);
+        let err = match accepted {
+            Ok(nfd) => break nfd,
+            Err(err) => err,
+        };
+        if err == errno::EINTR
+            && unix.as_deref().is_some_and(|s| received_shut(s))
+            && crate::sys::thread::current().is_some_and(|th| !crate::sys::signal::interrupted(th))
+        {
+            continue;
         }
-        break nfd;
+        if err == errno::EINTR && timed.is_some() && !deadline.interrupted() {
+            continue;
+        }
+        return -(err as i64);
     };
     // Darwin accepted sockets inherit O_NONBLOCK; Linux's do not.
     // SAFETY: plain fcntl on the new fd.

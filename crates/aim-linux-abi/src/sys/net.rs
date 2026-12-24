@@ -47,6 +47,7 @@ mod proc_table;
 mod regular_scm;
 pub(super) mod socket_inode;
 mod socket_scm;
+mod timeout;
 mod traffic;
 pub(super) use link_udp::deliver as deliver_link_udp;
 pub(super) use proc_table::{
@@ -110,6 +111,7 @@ use send::{
     wait_connect,
 };
 pub(super) use shutdown_wait::changed_elsewhere;
+use timeout::Deadline;
 
 const L_AF_UNIX: u16 = 1;
 const L_AF_INET: u16 = 2;

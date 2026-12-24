@@ -79,6 +79,9 @@ pub struct SocketState {
     /// Linux's `SS_CONNECTING`: a connect started (EINPROGRESS, or a
     /// blocking one interrupted) whose result no connect has reported yet.
     pub connecting: AtomicBool,
+    /// Of an `accept` with a timeout, from its look for a connection until it
+    /// took it: Darwin's waits without one if another was faster.
+    pub accepting: ProcessLock,
     /// Linux sockaddr of the local and peer names, when known.
     pub local: Value<128>,
     pub peer: Value<128>,

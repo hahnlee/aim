@@ -108,63 +108,11 @@ pub(super) fn wait_connect(fd: i32, flags: u64) -> Result<(), i64> {
     {
         return Err(-(EAGAIN as i64));
     }
-    // Up to SO_SNDTIMEO, then EAGAIN; a signal's EINTR is restarted as
-    // ERESTARTSYS untimed, and not timed (`sock_intr_errno`).
-    let timeout = send_timeout(fd);
-    let timed = !timeout.is_zero();
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let ns = if timed {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero() {
-                return Err(-(EAGAIN as i64));
-            }
-            left.as_nanos().min(i64::MAX as u128) as i64
-        } else {
-            -1
-        };
-        let mut ready = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: one pollfd of ours.
-        match unsafe { blocking::poll(&mut ready, 1, ns) } {
-            0 => {}
-            n if n > 0 => return Ok(()),
-            _ => {
-                let error = errno::last();
-                // A host signal with no guest signal due goes on waiting.
-                if error == crate::errno::EINTR && !crate::sys::signal::due() {
-                    continue;
-                }
-                if error == crate::errno::EINTR && timed {
-                    crate::sys::signal::not_restarted();
-                }
-                return Err(-(error as i64));
-            }
-        }
+    match Deadline::of(fd, libc::SO_SNDTIMEO).wait(fd, libc::POLLOUT) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(-(EAGAIN as i64)),
+        Err(error) => Err(-(error as i64)),
     }
-}
-
-/// Host socket `fd`'s SO_SNDTIMEO; zero: none.
-fn send_timeout(fd: i32) -> std::time::Duration {
-    let mut timeout = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut len = std::mem::size_of::<libc::timeval>() as u32;
-    // SAFETY: a timeval of ours, of its length.
-    unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            (&mut timeout as *mut libc::timeval).cast(),
-            &mut len,
-        )
-    };
-    std::time::Duration::new(timeout.tv_sec as u64, timeout.tv_usec as u32 * 1000)
 }
 
 /// A datagram `send` on host socket `fd` to a receiver whose queue may be
@@ -189,8 +137,12 @@ pub(in crate::sys) fn send_when_room(
         if nonblock {
             return FULL;
         }
-        let (start, timeout) =
-            *waiting.get_or_insert_with(|| (std::time::Instant::now(), send_timeout(fd)));
+        let (start, timeout) = *waiting.get_or_insert_with(|| {
+            (
+                std::time::Instant::now(),
+                timeout::of(fd, libc::SO_SNDTIMEO),
+            )
+        });
         let intr = || {
             if !timeout.is_zero() {
                 crate::sys::signal::not_restarted();
