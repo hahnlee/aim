@@ -267,8 +267,8 @@ fn inotify_revents(host: &mut libc::pollfd) {
     }
 }
 
-/// Milliseconds for a guest timespec (rounded up), -1 for none.
-fn timeout_ms(ts: u64) -> Result<i32, i64> {
+/// Nanoseconds for a guest timespec, -1 for none.
+fn timeout_ns(ts: u64) -> Result<i64, i64> {
     if ts == 0 {
         return Ok(-1);
     }
@@ -277,10 +277,7 @@ fn timeout_ms(ts: u64) -> Result<i32, i64> {
     if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) {
         return Err(-(EINVAL as i64));
     }
-    let ms = t[0]
-        .saturating_mul(1000)
-        .saturating_add((t[1] + 999_999) / 1_000_000);
-    Ok(ms.min(i32::MAX as i64) as i32)
+    Ok(t[0].saturating_mul(1_000_000_000).saturating_add(t[1]))
 }
 
 fn now_ns() -> i64 {
@@ -303,7 +300,7 @@ fn update_timeout(ts: u64, t0: i64) -> Result<(), crate::errno::Errno> {
 
 pub(super) fn poll_events(
     fds: &mut [libc::pollfd],
-    ms: i32,
+    ns: i64,
     writer: impl Fn(usize, i32) -> Option<i32>,
 ) -> i32 {
     let mut split = Vec::new();
@@ -326,9 +323,9 @@ pub(super) fn poll_events(
         }
     }
     if split.is_empty() {
-        return unsafe { blocking::poll(fds.as_mut_ptr(), fds.len() as u32, ms) };
+        return unsafe { blocking::poll(fds.as_mut_ptr(), fds.len() as u32, ns) };
     }
-    let n = unsafe { blocking::poll(host.as_mut_ptr(), host.len() as u32, ms) };
+    let n = unsafe { blocking::poll(host.as_mut_ptr(), host.len() as u32, ns) };
     if n <= 0 {
         for p in fds {
             p.revents = 0;
@@ -346,7 +343,7 @@ pub(super) fn poll_events(
 
 fn host_poll(
     fds: &mut [libc::pollfd],
-    ms: i32,
+    ns: i64,
     mask: &WaitMask,
     pins: &[Option<super::fdtab::Pinned>],
 ) -> i64 {
@@ -405,8 +402,8 @@ fn host_poll(
         .iter()
         .filter(|(_, _, events)| *events != 0)
         .count() as i64;
-    let ms = if ready > 0 { 0 } else { ms };
-    let pending = ms != 0 && mask.pending();
+    let ns = if ready > 0 { 0 } else { ns };
+    let pending = ns != 0 && mask.pending();
     // SAFETY: a pollfd array we own.
     let fuse_ready = fds.iter().any(|descriptor| {
         super::fuse_device::readiness(descriptor.fd).is_some_and(|events| {
@@ -415,7 +412,7 @@ fn host_poll(
     });
     let n = poll_events(
         fds,
-        if fuse_ready || pending { 0 } else { ms },
+        if fuse_ready || pending { 0 } else { ns },
         |i, _| match pins.get(i).and_then(Option::as_ref).and_then(|p| p.kind()) {
             Some(super::fdtab::Kind::Event(e)) => Some(e.writer()),
             _ => None,
@@ -439,12 +436,12 @@ fn host_poll(
 thread_local! {pub(super) static BEFORE_WAIT:std::cell::RefCell<Option<Box<dyn FnOnce()>>>=const{std::cell::RefCell::new(None)};}
 
 fn start_peer_wait(
-    ms: i32,
+    ns: i64,
     pins: &[Option<super::fdtab::Pinned>],
     pipes: &[Option<Pipe>],
 ) -> Option<&'static super::thread::Thread> {
     use super::fdtab::Kind;
-    if ms == 0 || !super::fork::native::enabled() {
+    if ns == 0 || !super::fork::native::enabled() {
         return None;
     }
     let th = super::thread::current()?;
@@ -475,8 +472,8 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
     if nfds > 1 << 20 {
         return -(EINVAL as i64);
     }
-    let ms = match timeout_ms(ts) {
-        Ok(ms) => ms,
+    let ns = match timeout_ns(ts) {
+        Ok(ns) => ns,
         Err(e) => return e,
     };
     // struct pollfd { int fd; short events; short revents; } on both.
@@ -606,10 +603,10 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         }
     });
     loop {
-        let left = if ms < 0 {
+        let left = if ns < 0 {
             -1
         } else {
-            (ms as i64 - (now_ns() - t0) / 1_000_000).max(0) as i32
+            (ns - (now_ns() - t0)).max(0)
         };
         if let Some(polling) = &polling {
             polling.sync();
@@ -747,8 +744,8 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
     if nfds > 1 << 20 {
         return -(EINVAL as i64);
     }
-    let ms = match timeout_ms(ts) {
-        Ok(ms) => ms,
+    let ns = match timeout_ns(ts) {
+        Ok(ns) => ns,
         Err(e) => return e,
     };
     let mut input_sets = Vec::new();
@@ -847,10 +844,10 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
     let mut recheck = unwatched(&writers, &pins, &pipes).then(Recheck::new);
     let t0 = now_ns();
     loop {
-        let left = if ms < 0 {
+        let left = if ns < 0 {
             -1
         } else {
-            (ms as i64 - (now_ns() - t0) / 1_000_000).max(0) as i32
+            (ns - (now_ns() - t0)).max(0)
         };
         if let Some(polling) = &polling {
             polling.sync();

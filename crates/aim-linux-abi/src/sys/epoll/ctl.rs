@@ -530,12 +530,11 @@ fn polled_among(ep: &Epoll, nested: bool, asked: Option<&[u64]>) -> Polled {
 }
 
 /// Milliseconds for poll(2), rounded up, -1 for none.
-pub(super) fn poll_ms(timeout: Option<libc::timespec>) -> i32 {
+pub(super) fn poll_ns(timeout: Option<libc::timespec>) -> i64 {
     timeout.map_or(-1, |t| {
         t.tv_sec
-            .saturating_mul(1000)
-            .saturating_add((t.tv_nsec + 999_999) / 1_000_000)
-            .min(i32::MAX as i64) as i32
+            .saturating_mul(1_000_000_000)
+            .saturating_add(t.tv_nsec)
     })
 }
 

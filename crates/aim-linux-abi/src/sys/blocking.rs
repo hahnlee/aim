@@ -15,7 +15,8 @@
 
 use std::sync::atomic::AtomicU32;
 
-use super::{signal, thread};
+use super::{park, signal, thread};
+use crate::errno;
 
 /// `linux_abi_wait` did not enter the kernel.
 const NOT_ENTERED: i64 = i64::MIN;
@@ -124,6 +125,13 @@ calls! {
     connect(fd: i32, addr: *const libc::sockaddr, len: libc::socklen_t) -> i32 = 98,
         waits(fd) && !connected(fd);
     poll_once(fds: *mut libc::pollfd, count: libc::nfds_t, ms: i32) -> i32 = 230, ms != 0;
+    select_once(
+        nfds: i32,
+        read: *mut u32,
+        write: *mut u32,
+        except: *mut u32,
+        timeout: *mut libc::timeval
+    ) -> i32 = 93, true;
     kevent_once(
         kq: i32,
         changes: *const libc::kevent,
@@ -153,30 +161,194 @@ fn or_ready(n: i32, look: impl FnOnce() -> i32) -> i32 {
     n
 }
 
+/// Darwin lets a timed wait end late, by a quarter of its timeout up to 2 ms
+/// for poll and kevent. The nanoseconds to ask for so that the latest end is
+/// `left` from now. One that ends sooner waits again.
+fn early(left: u64) -> u64 {
+    match left {
+        // Linux's own slack.
+        ..50_000 => left,
+        _ => left - (left / 5).min(2_000_000),
+    }
+}
+
+/// Waits for what `fds` ask for a time poll's milliseconds are too long for.
+/// Poll then tells what is ready.
+unsafe fn select_briefly(fds: &[libc::pollfd], left: u64) -> i32 {
+    let words = fds.iter().map(|p| p.fd.max(0) as usize / 32 + 1).max();
+    let mut sets = [
+        libc::POLLIN | libc::POLLRDNORM,
+        libc::POLLOUT,
+        libc::POLLPRI,
+    ]
+    .map(|events| {
+        let mut set = vec![0u32; words.unwrap_or(0)];
+        for p in fds.iter().filter(|p| p.fd >= 0 && p.events & events != 0) {
+            set[p.fd as usize / 32] |= 1 << (p.fd % 32);
+        }
+        set
+    });
+    let [read, write, except] = sets.each_mut().map(|set| set.as_mut_ptr());
+    // Select ends late by half of its timeout.
+    let mut timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: (left / 1500).max(1) as i32,
+    };
+    // SAFETY: sets of `words` words, and a local.
+    unsafe { select_once(sets[0].len() as i32 * 32, read, write, except, &mut timeout) }
+}
+
+/// Polls for `timeout` nanoseconds, or without end if that is negative.
+///
 /// # Safety
 /// As libc's.
-pub unsafe fn poll(fds: *mut libc::pollfd, count: libc::nfds_t, ms: i32) -> i32 {
+pub unsafe fn poll(fds: *mut libc::pollfd, count: libc::nfds_t, timeout: i64) -> i32 {
     // SAFETY: caller contract.
-    unsafe { or_ready(poll_once(fds, count, ms), || poll_once(fds, count, 0)) }
+    let once = |ms| unsafe { or_ready(poll_once(fds, count, ms), || poll_once(fds, count, 0)) };
+    let Ok(timeout) = u64::try_from(timeout) else {
+        return once(-1);
+    };
+    let deadline = park::after(timeout);
+    loop {
+        let left = deadline.left().min(timeout);
+        let ms = (early(left) / 1_000_000).min(i32::MAX as u64) as i32;
+        if left == 0 || ms > 0 {
+            let n = once(ms);
+            if n != 0 || left == 0 {
+                return n;
+            }
+            continue;
+        }
+        // SAFETY: caller contract.
+        let n = unsafe { select_briefly(std::slice::from_raw_parts(fds, count as usize), left) };
+        if n < 0 && errno::last() == errno::EINTR {
+            return or_ready(n, || once(0));
+        }
+        if n != 0 {
+            // What only select finds ready, or refuses, is left to poll.
+            let n = match once(0) {
+                0 => once(1),
+                n => n,
+            };
+            if n != 0 {
+                return n;
+            }
+        }
+    }
 }
 
 /// # Safety
 /// As libc's.
 pub unsafe fn kevent(
     kq: i32,
-    changes: *const libc::kevent,
-    change_count: i32,
     events: *mut libc::kevent,
     event_count: i32,
     timeout: *const libc::timespec,
 ) -> i32 {
-    let once = |timeout| {
+    let once = |timeout: *const libc::timespec| {
         // SAFETY: caller contract.
-        unsafe { kevent_once(kq, changes, change_count, events, event_count, timeout) }
+        unsafe { kevent_once(kq, std::ptr::null(), 0, events, event_count, timeout) }
     };
-    let zero = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
+    let timespec = |ns: u64| libc::timespec {
+        tv_sec: (ns / 1_000_000_000) as i64,
+        tv_nsec: (ns % 1_000_000_000) as i64,
     };
-    or_ready(once(timeout), || once(&zero))
+    let look = || once(&timespec(0));
+    // SAFETY: caller contract.
+    let Some(timeout) = (unsafe { timeout.as_ref() }) else {
+        return or_ready(once(std::ptr::null()), look);
+    };
+    let ns = (timeout.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(timeout.tv_nsec as u64);
+    if ns == 0 {
+        return look();
+    }
+    let deadline = park::after(ns);
+    loop {
+        let left = deadline.left();
+        let n = or_ready(once(&timespec(early(left))), look);
+        if n != 0 || left == 0 {
+            return n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The median lateness of `wait` for `timeout`.
+    fn lateness(timeout: Duration, wait: impl Fn(u64)) -> Duration {
+        let mut late: Vec<_> = (0..15)
+            .map(|_| {
+                let started = Instant::now();
+                wait(timeout.as_nanos() as u64);
+                started.elapsed().checked_sub(timeout).expect("too early")
+            })
+            .collect();
+        late.sort();
+        late[7]
+    }
+
+    #[test]
+    fn timeouts_are_on_time() {
+        let mut pipe = [0; 2];
+        // SAFETY: fresh descriptors, closed below.
+        let kq = unsafe {
+            assert_eq!(libc::pipe(pipe.as_mut_ptr()), 0);
+            libc::kqueue()
+        };
+        for us in [300, 1000, 3000, 10_000, 25_000] {
+            let timeout = Duration::from_micros(us);
+            let poll = lateness(timeout, |ns| {
+                let mut fds = libc::pollfd {
+                    fd: pipe[0],
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one local pollfd.
+                assert_eq!(unsafe { poll(&mut fds, 1, ns as i64) }, 0);
+            });
+            let kevent = lateness(timeout, |ns| {
+                let timeout = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: ns as i64,
+                };
+                // SAFETY: room for one event.
+                let n = unsafe { kevent(kq, &mut std::mem::zeroed(), 1, &timeout) };
+                assert_eq!(n, 0);
+            });
+            let limit = Duration::from_micros(450);
+            assert!(poll < limit && kevent < limit, "{us}: {poll:?} {kevent:?}");
+        }
+        for fd in pipe.into_iter().chain([kq]) {
+            // SAFETY: ours.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
+    fn a_poll_reports_what_becomes_ready_in_its_last_millisecond() {
+        let mut pipe = [0; 2];
+        // SAFETY: fresh descriptors, closed below.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+        let mut fds = libc::pollfd {
+            fd: pipe[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: local descriptors and a pollfd.
+        unsafe {
+            assert_eq!(libc::write(pipe[1], [1u8].as_ptr().cast(), 1), 1);
+            assert_eq!(poll(&mut fds, 1, 900_000), 1);
+            assert_eq!(fds.revents, libc::POLLIN);
+            libc::close(pipe[1]);
+            libc::close(pipe[0]);
+            // A closed descriptor, as poll reports it.
+            assert_eq!(poll(&mut fds, 1, 900_000), 1);
+            assert_eq!(fds.revents, libc::POLLNVAL);
+        }
+    }
 }

@@ -244,19 +244,19 @@ pub(super) fn hung_up(host: &[libc::pollfd], pipes: &[Option<Pipe>]) -> bool {
 /// The waits of a poll with an [`unwatched`](Pipe::unwatched) end, which
 /// Darwin wakes nothing but select and a blocked read or write for: they
 /// look again after 1 ms, then ever less often.
-pub(in crate::sys) struct Recheck(i32);
+pub(in crate::sys) struct Recheck(i64);
 
 impl Recheck {
-    const MAX_MS: i32 = 64;
+    const MAX: i64 = 64_000_000;
 
     pub(in crate::sys) fn new() -> Self {
-        Self(1)
+        Self(1_000_000)
     }
 
-    /// The next wait's milliseconds, of the `left` ones (-1 for no limit).
-    pub(in crate::sys) fn next(&mut self, left: i32) -> i32 {
+    /// The next wait's nanoseconds, of the `left` ones (-1 for no limit).
+    pub(in crate::sys) fn next(&mut self, left: i64) -> i64 {
         let wait = self.0;
-        self.0 = (wait * 2).min(Self::MAX_MS);
+        self.0 = (wait * 2).min(Self::MAX);
         if left < 0 { wait } else { wait.min(left) }
     }
 }
