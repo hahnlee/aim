@@ -288,7 +288,7 @@ pub(super) fn changes(
     old: Option<&Interest>,
     new: Option<&Interest>,
 ) -> Vec<libc::kevent> {
-    // Shared memory descriptors cannot carry knotes. polled_files checks
+    // Shared memory and `/dev/random` descriptors cannot carry knotes. polled_files checks
     // the live map on each wait and Interest::current rejects reused slots.
     let kind = fdtab::get(fd);
     if let Some(Kind::Event(e)) = &kind
@@ -296,7 +296,9 @@ pub(super) fn changes(
     {
         e.observe(fd);
     }
-    if matches!(kind, Some(Kind::Bpf(_))) {
+    if matches!(kind, Some(Kind::Bpf(_)))
+        || crate::sys::poll::devices::always(fd, kind.as_ref()).is_some()
+    {
         return Vec::new();
     }
     // The kernel log's too, woken by one knote on its ring for all of the

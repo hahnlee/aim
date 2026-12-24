@@ -2,6 +2,7 @@ use super::*;
 use crate::sys::{epoll, event, fs, inotify, wait};
 
 mod counters;
+mod devices;
 mod eventless;
 mod fifos;
 mod pending_errors;

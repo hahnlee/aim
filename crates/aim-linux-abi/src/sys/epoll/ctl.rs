@@ -2,6 +2,7 @@
 
 use super::interest::{apply, changes, kev, pty_ctl};
 use super::*;
+use crate::sys::poll::devices;
 
 pub(super) fn control(
     epfd: i32,
@@ -35,6 +36,7 @@ pub(super) fn control(
         || !polled && crate::sys::control::shared(kind.as_ref())
         || !polled && matches!(kind, Some(Kind::Bpf(_)))
         || !polled && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
+        || devices::always(fd, kind.as_ref()) == Some(devices::DEFAULT)
     {
         return -(EPERM as i64);
     }
@@ -357,7 +359,7 @@ pub(super) struct Polled {
 
 /// The armed interests of `ep` in a bpf map or the kernel log with events
 /// its poll ([`crate::sys::bpf::poll`], [`crate::sys::kmsg::poll`]) reports
-/// now, in a named FIFO whose other end is gone, or in an epoll with such
+/// now, in `/dev/random`, in a named FIFO whose other end is gone, or in an epoll with such
 /// interests, which no knote fires for, and what they are reported at: read
 /// on each wait, as `ep_send_events` polls a level-triggered item again. An
 /// edge-triggered one is reported once after its change, and again for
@@ -400,6 +402,7 @@ fn polled_among(ep: &Epoll, seen: &mut std::collections::HashSet<usize>) -> Poll
                 let ready = !child.ready.is_empty();
                 (if ready { EPOLLIN | EPOLLRDNORM } else { 0 }, 0)
             }
+            kind if let Some(events) = devices::always(fd, kind.as_ref()) => (events as u32, 0),
             Some(_) => continue,
             None => match crate::sys::poll::pipe(fd, None).filter(|pipe| pipe.unwatched()) {
                 Some(pipe) if i.current(fd) => {
