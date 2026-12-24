@@ -534,6 +534,8 @@ static void splice_through_a_pipe(void) {
     }
   }
   alarm(0);
+  int status;
+  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   CHECK(total == sizeof(data));
   static char back[256 << 10];
   CHECK(pread(dst, back, sizeof(back), 0) == (ssize_t)sizeof(back) && !memcmp(back, data, sizeof(data)));
@@ -546,8 +548,6 @@ static void splice_through_a_pipe(void) {
   int src = make("spliced2", "x");
   loff_t o = 0;
   CHECK(splice(src, &o, pp[1], NULL, 1, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
-  int status;
-  CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
   close(src);
   close(dst);
   close(sv[0]);

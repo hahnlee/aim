@@ -5,7 +5,7 @@ use std::{io, os::fd::RawFd, path::Path, sync::atomic::Ordering::Relaxed};
 
 mod others;
 mod sweep;
-pub use others::{connected_to, file, find, holders, queued};
+pub use others::{connected_to, file, find, full, holders, queued};
 pub(crate) use sweep::Sweep;
 
 /// sizeof(struct socket_fdinfo).

@@ -205,7 +205,9 @@ with ENOTCONN; a connecting one's waits for the connection up to SO_SNDTIMEO
 (then EAGAIN; a signal's EINTR restarts only untimed), or is EAGAIN
 non-blocking. An accept ends after SO_RCVTIMEO (EAGAIN) and a TCP connect after
 SO_SNDTIMEO (EINPROGRESS, then EALREADY from a repeat), where Darwin's wait on
-(#3568). A TCP write raises SIGPIPE for EPIPE like a send (#2927), and a
+(#3568). A connect to an AF_UNIX listener whose queue is full, which Darwin
+refuses, waits the same way until there is room, or is EAGAIN; it looks for room
+every 1 to 8 ms (#3571). A TCP write raises SIGPIPE for EPIPE like a send (#2927), and a
 TCP send or write that Darwin fails with EPIPE returns a pending error instead,
 without SIGPIPE, as `sk_stream_error` does: a refused connect's first send is
 ECONNREFUSED (#2937);

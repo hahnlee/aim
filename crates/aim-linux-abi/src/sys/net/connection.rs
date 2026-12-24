@@ -130,6 +130,53 @@ pub(super) fn autobind_passcred(input: &SocketInput) -> i64 {
     }
 }
 
+/// The answer of AF_UNIX address `t` to a datagram socket, which tells what is
+/// there without queueing a connection: a live stream socket answers
+/// EPROTOTYPE, a live datagram socket accepts, and a file with no socket
+/// refuses.
+fn probe(t: &Target) -> i64 {
+    let probe = new_host_socket(libc::AF_UNIX, libc::SOCK_DGRAM).unwrap_or(-1);
+    let r = with_target(t, |sa, len| {
+        errno::check(unsafe { libc::connect(probe, sa, len) } as i64)
+    });
+    // SAFETY: our probe socket.
+    unsafe { libc::close(probe) };
+    r
+}
+
+/// `unix_stream_connect` to `t`, which refused `connect` (ECONNREFUSED): if
+/// its queue is full, a blocking socket waits until it takes the connection,
+/// else EAGAIN. Nothing tells of the accept that makes room.
+fn connect_when_room(
+    fd: i32,
+    t: &Target,
+    deadline: Deadline,
+    mut connect: impl FnMut() -> i64,
+) -> i64 {
+    const REFUSED: i64 = -(errno::ECONNREFUSED as i64);
+    let there = || probe(t) == -(errno::from_darwin(libc::EPROTOTYPE) as i64);
+    if !there() || !peer::full(t) {
+        return REFUSED;
+    }
+    if nonblocking(fd) {
+        return -(EAGAIN as i64);
+    }
+    let mut wait = std::time::Duration::from_millis(1);
+    loop {
+        match deadline.sleep(wait) {
+            Ok(true) => {}
+            Ok(false) => return -(EAGAIN as i64),
+            Err(error) => return -(error as i64),
+        }
+        let r = connect();
+        // Its name still has a listener: the same, or one that has room soon.
+        if r != REFUSED || !there() {
+            return r;
+        }
+        wait = (wait * 2).min(std::time::Duration::from_millis(8));
+    }
+}
+
 /// Binds the socket to `t`, whose guest name is `name`.
 fn bind_to(input: &SocketInput, t: &Target, name: &[u8]) -> i64 {
     let fd = input.fd();
@@ -143,17 +190,8 @@ fn bind_to(input: &SocketInput, t: &Target, name: &[u8]) -> i64 {
         && is_abstract(name)
         && let Target::UnixAt { dir, name } = t
     {
-        // A stale file of an abstract socket that was never unbound. A
-        // datagram probe tells without queueing a connection: a live stream
-        // socket answers EPROTOTYPE, a live datagram socket accepts, and a
-        // file with no socket refuses.
-        let probe = new_host_socket(libc::AF_UNIX, libc::SOCK_DGRAM).unwrap_or(-1);
-        let c = with_target(t, |sa, len| {
-            errno::check(unsafe { libc::connect(probe, sa, len) } as i64)
-        });
-        // SAFETY: our probe socket.
-        unsafe { libc::close(probe) };
-        if c == -111 {
+        // A stale file of an abstract socket that was never unbound.
+        if probe(t) == -111 {
             let _ = std::fs::remove_file(dir.join(std::ffi::OsStr::from_bytes(name)));
             r = bind_once();
         }
@@ -254,12 +292,18 @@ pub fn connect(a: [u64; 6]) -> i64 {
     super::multicast::scope(fd, &mut t);
     let deadline = Deadline::of(fd, libc::SO_SNDTIMEO);
     let timed = deadline.timed() && !nonblocking(fd) && any_sock(&input).is_some_and(|s| s.tcp());
-    let mut r = with_target(&t, |sa, len| {
-        if timed {
-            return connect_by(deadline, fd, sa, len);
-        }
-        errno::check(unsafe { blocking::connect(fd, sa, len) } as i64)
-    });
+    let once = || {
+        with_target(&t, |sa, len| {
+            if timed {
+                return connect_by(deadline, fd, sa, len);
+            }
+            errno::check(unsafe { blocking::connect(fd, sa, len) } as i64)
+        })
+    };
+    let mut r = once();
+    if r == -(errno::ECONNREFUSED as i64) && any_sock(&input).is_some_and(|s| s.connection()) {
+        r = connect_when_room(fd, &t, deadline, once);
+    }
     if let Some(s) = any_sock(&input)
         && let Family::Inet(o) = &s.family
         && matches!(s.ty, SockType::Stream)
@@ -523,8 +567,13 @@ pub fn listen(a: [u64; 6]) -> i64 {
         Ok(input) => input,
         Err(error) => return error,
     };
+    // Linux's queue takes one more than the backlog, a negative one its limit.
+    let backlog = match any_sock(&input) {
+        Some(s) if s.connection() && a[1] as i32 >= 0 => (a[1] as i32).saturating_add(1),
+        _ => a[1] as i32,
+    };
     // SAFETY: plain listen.
-    let result = errno::check(unsafe { libc::listen(input.fd(), a[1] as i32) } as i64);
+    let result = errno::check(unsafe { libc::listen(input.fd(), backlog) } as i64);
     if result == 0 {
         if let Some(s) = any_sock(&input) {
             s.listening.store(true, Ordering::Relaxed);

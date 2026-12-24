@@ -1,5 +1,6 @@
-// accept waits up to SO_RCVTIMEO and connect up to SO_SNDTIMEO.
+// The waits of accept (SO_RCVTIMEO) and connect (SO_SNDTIMEO).
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -139,10 +140,54 @@ static void connect_in_time(void) {
   close(client);
 }
 
+// A full AF_UNIX listener lets connects wait, and refuses once it is closed.
+static void connect_to_full_listener(void) {
+  struct sockaddr_storage address = {0};
+  socklen_t length;
+  int s = listener(AF_UNIX, &address, &length);
+  CHECK(s >= 0);
+  CHECK(listen(s, 1) == 0);
+  int clients[3];
+  for (int i = 0; i < 3; i++) clients[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+  for (int i = 0; i < 2; i++) CHECK(!connect(clients[i], (struct sockaddr *)&address, length));
+  int client = clients[2];
+  CHECK(limit(client, SO_SNDTIMEO, 50) == 0);
+  long start = now_ms();
+  CHECK(connect(client, (struct sockaddr *)&address, length) == -1 && errno == EAGAIN);
+  CHECK(now_ms() - start >= 49);
+  CHECK(fcntl(client, F_SETFL, O_NONBLOCK) == 0);
+  CHECK(connect(client, (struct sockaddr *)&address, length) == -1 && errno == EAGAIN);
+  CHECK(fcntl(client, F_SETFL, 0) == 0);
+  struct sigaction action = {.sa_handler = on_alarm, .sa_flags = SA_RESTART};
+  CHECK(sigaction(SIGALRM, &action, NULL) == 0);
+  CHECK(limit(client, SO_SNDTIMEO, 900) == 0);
+  alarm_in(30);
+  CHECK(connect(client, (struct sockaddr *)&address, length) == -1 && errno == EINTR);
+  CHECK(limit(client, SO_SNDTIMEO, 0) == 0);
+  for (int closed = 0; closed < 2; closed++) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+      usleep(30000);
+      if (closed == 0) close(accept(s, NULL, NULL));
+      usleep(100000);
+      _exit(0);
+    }
+    // Then only the child holds the listener.
+    if (closed == 1) close(s), client = socket(AF_UNIX, SOCK_STREAM, 0);
+    int r = connect(client, (struct sockaddr *)&address, length);
+    CHECK(closed ? r == -1 && errno == ECONNREFUSED : r == 0);
+    CHECK(waitpid(child, NULL, 0) == child);
+  }
+  for (int i = 0; i < 3; i++) close(clients[i]);
+  close(client);
+}
+
 int main(void) {
   RUN(accept_ends_inet);
   RUN(accept_ends_unix);
   RUN(accepts_share_a_connection);
   RUN(connect_in_time);
+  RUN(connect_to_full_listener);
   DONE();
 }
