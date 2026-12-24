@@ -215,7 +215,7 @@ instance is undeclared and the original services take their no-HAL paths:
 - replaced by ours: Bluetooth ([bluetooth.md](bluetooth.md));
 - replaced by ours: the camera providers ([camera.md](camera.md));
 - replaced by ours later: the composer;
-- hardware the device does not have: radio, Wi-Fi (with hostapd and the
+- hardware the device does not have: Wi-Fi (with hostapd and the
   supplicant), fingerprint, USB, lights, storage health, the goldfish
   Codec2 store, and the vendor APEXes contexthub, rebootescrow, Thread, UWB
   and vibrator.

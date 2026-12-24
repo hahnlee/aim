@@ -227,7 +227,7 @@ Partition basics:
   - `audio_policy_configuration.xml` (with the audio HAL),
     `media_codecs*.xml` (software codecs) and `ueventd.rc` (unused by
     guest-init).
-  - Framework RROs for device config: telephony off, display, and what the
+  - Framework RROs for device config: display, and what the
     `framework-res__sdk_gphone16k` RRO sets today.
 
 HALs whose absence blocks or breaks system services:

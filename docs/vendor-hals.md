@@ -1,7 +1,7 @@
-# Small vendor HALs: power, sensors and GNSS (ADR 0012)
+# Small vendor HALs: power, sensors, GNSS and radio (ADR 0012)
 
 These HALs report what a Mac can tell Android about its power,
-surroundings and position. Each of ours is a Rust AIDL service under `hal/`
+surroundings, position and radio. Each of ours is a Rust AIDL service under `hal/`
 that reaches its host side through host-call ([host-call.md](host-call.md)),
 built by `cargo aim` ([build.md](build.md)) and placed by `image/overlay.toml`,
 like the health HAL. Everything a HAL reports comes from a public or
@@ -14,6 +14,7 @@ faked.
 | thermal | none | none: `thermalservice` is native and reads the Mac ([Thermal](#thermal-no-hal)) | none |
 | sensors | `ISensors/default` V3 | `android.hardware.sensors-service.aim` (`hal/sensors`) | 5 `sensors` (`crates/aim-host-sensors`) |
 | GNSS | `IGnss/default` V2 | `android.hardware.gnss-service.aim` (`hal/gnss`) | 6 `location` (`crates/aim-host-location`) |
+| radio | `IRadio*/slot1` V3, `IRadioConfig/default` V3 | the original (`android.hardware.radio-service.ranchu`), over our modem (`hal/modem`) | none |
 
 ## Power: the original is kept
 
@@ -149,6 +150,46 @@ Wi-Fi positioning or a nearby iPhone's GNSS.
   fixed.
 - V2 is the emulator's version and is accepted by the device's target FCM
   level (8, `2-3`) and by later matrices.
+
+## Radio
+
+The device is a phone without a SIM. It declares telephony, because
+Google's Dialer, and any app that assumes a phone, reads services such as
+`carrier_config` that the framework gives only to a device that has the
+feature. Without it `getSystemService` returned null and the Dialer crashed
+in `Application.onCreate` (#1919). The phone process, the radio HAL and the
+framework are the originals. What we supply is the modem.
+
+The ranchu radio HAL is a translator: it turns the `IRadio*` interfaces
+into AT commands (3GPP TS 27.007) and sends them to the port named by
+`vendor.qemu.vport.modem`. In the emulator that is a virtio port to QEMU's
+modem. Here `modem.aim` (`hal/modem`) opens a raw pty, publishes its path in
+that property and answers. It runs as `radio`, the HAL's user, because a pty
+belongs to its opener, and in `early_hal`, before the HAL.
+
+What it answers is true of the Mac:
+
+- the SIM is not inserted (`+CME ERROR: 10`), so the card is `ABSENT` and
+  there is no subscription, number or IMSI;
+- no network is in reach (`+CME ERROR: 30`), so the phone is out of service
+  and every call fails, emergency calls too;
+- the IMEI is all zeros, that of an unprogrammed modem. The HAL takes no
+  error for it, and an invented one would be a false identity;
+- the radio turns on and off, and settings are kept, as in any modem.
+
+No fake SIM or carrier exists, unlike in the emulator. IMS stays
+undeclared. Calls through a paired iPhone would answer the same commands
+from the Mac (#1923).
+
+Two rules follow from the HAL. A reply must be of a kind it parses, or it
+aborts. A reply must also be one the request expects: after three seconds
+without one, the HAL closes the port under its own blocked reader and serves
+no further request. `hal/modem/core` therefore answers every command the
+phone sends without a SIM, including those (`CTEC`, `CSCA`, `CSCB`, `CCSS`)
+where the HAL expects no error. Its unit tests run on the host.
+
+Some values come from the HAL itself and not from the modem: the baseband
+version `1.0.0.0` and the modem's activity times, which are constants.
 
 ## Verified (2026-09-28, MacBook Pro M2 Pro, macOS 27, lid closed)
 

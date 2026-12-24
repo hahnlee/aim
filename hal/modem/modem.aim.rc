@@ -1,0 +1,6 @@
+# Up before the radio HAL (class hal), which aborts without its port. The
+# same user, since a pty belongs to whoever opened it.
+service vendor.modem-aim /vendor/bin/hw/modem.aim
+    class early_hal
+    user radio
+    group radio

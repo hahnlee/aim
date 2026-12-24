@@ -13,11 +13,11 @@
      See the License for the specific language governing permissions and
      limitations under the License.
 -->
-<!-- The emulator's handheld_core_hardware.xml without the telephony
-     features: the device has no modem and no radio HAL, as a Wi-Fi-only
-     tablet. With android.hardware.telephony the phone process builds its
-     phones and RIL and waits for IRadio services that never come.
-     Without the sensor features too: the sensors HAL (hal/sensors) lists
+<!-- The emulator's handheld_core_hardware.xml. Telephony stays: the radio
+     HAL's modem has no SIM (docs/vendor-hals.md, "Radio"), and apps read
+     services only a device with these features has. Without its IMS
+     feature, which a carrier provides.
+     Without the sensor features: the sensors HAL (hal/sensors) lists
      the ambient light sensor and the lid angle only on a Mac that has them,
      whose SKU's directory declares them (docs/vendor-hals.md), and nothing
      backs the others. Without picture-in-picture: the lightweight shell
@@ -38,6 +38,13 @@
 
     <!-- basic system services -->
     <feature name="android.software.app_widgets" />
+    <feature name="android.hardware.telephony" />
+    <feature name="android.hardware.telephony.calling" />
+    <feature name="android.hardware.telephony.data" />
+    <feature name="android.hardware.telephony.gsm" />
+    <feature name="android.hardware.telephony.messaging" />
+    <feature name="android.hardware.telephony.radio.access" />
+    <feature name="android.hardware.telephony.subscription" />
     <feature name="android.software.telecom" />
     <feature name="android.software.voice_recognizers" notLowRam="true" />
     <feature name="android.software.backup" />

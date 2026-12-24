@@ -820,25 +820,27 @@ UI surface opens a host window. Host clock and build-argument checks pass;
 the GPU protocol/window check has no Metal device here and is not run. No
 build-time guest boot was rerun (2026-10-28).
 
-Two fresh first boots of main (49eed57f, host load 9.5) and of the device
-without telephony (load 3.9), measured from guest-init's start to
-`sys.boot_completed` and the 5 minutes after, CPU per guest process from
-the host every 2 s:
+A phone without a SIM ([vendor-hals.md](../vendor-hals.md#radio)) against
+the same tree without telephony (2026-12-24, `cargo aim bench`, medians of
+three fresh boots each):
 
-| Check | Before | Without telephony |
+| Check | Without telephony | Phone without a SIM |
 | --- | --- | --- |
-| `sys.boot_completed` (1 s polling, within noise) | 14 s | 16 s |
-| `am_anr`, `am_crash` | 0, 0 | 0, 0 |
-| RILJ log lines (phone process) | 180 | 0 |
-| lmkd kills (host memory pressure, #300) | 25 | 0 |
-| Guest CPU: boot, 0-2 min, 2-5 min | 17.5, 191, 10.4 s | 20.4, 167, 12.3 s |
-| Settings cold start | 278 ms | 253 ms |
+| `boot.completed_s` | 2.11 | 2.13 |
+| `boot.enable_screen_s` | 1.82 | 1.84 |
+| `settings.cold_start_ms` | 103 | 91 |
+| `com.android.phone` PSS (single boot; four boots) | 49 MB | 59-71 MB |
+| Radio HAL and modem PSS (four boots) | - | 6.7 and 4.0 MB |
 
-The ANRs of com.android.phone and GMS persistent ("failed to complete
-startup") no longer happen. The device declares no telephony (the
-emulator's `handheld_core_hardware.xml` without it, `image/overlay.toml`),
-so the phone process no longer builds a GSM phone and RIL for a modem it
-does not have. The first two minutes are Android's and Google's own work:
+`idle.cpu_cores` ranged 0.17-1.19 without and 0.69-0.99 with telephony, so
+it shows no difference either way. Over 35 idle seconds after a restart the
+phone process used 0.05 s of CPU, the HAL and the modem none, and the crash
+log stayed empty. Telephony was off before because the phone process waited
+for radio services that never came, and ANRs followed.
+
+After a first boot, in an earlier measurement of the device without
+telephony:
+The first two minutes are Android's and Google's own work:
 Play Store and GMS update themselves from the network 40-70 s after boot
 (`installPackageLI` stops them and their clients), dex2oat compiles the
 updates (about 28 s of CPU), GMS and the Google apps start (about 90 s),

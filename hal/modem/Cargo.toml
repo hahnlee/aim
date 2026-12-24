@@ -1,0 +1,17 @@
+[package]
+name = "modem"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The modem behind the original ranchu radio HAL: AT commands over a pty"
+
+# Installed as /vendor/bin/hw/<binary> (Cargo target names cannot hold dots).
+[package.metadata.vendor-hal]
+binary = "modem.aim"
+
+[dependencies]
+daemon-log.workspace = true
+libc.workspace = true
+log.workspace = true
+modem-core = { path = "core" }

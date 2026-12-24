@@ -200,6 +200,19 @@ path = "/vendor/etc/vintf/manifest/android.hardware.gnss-service.aim.xml"
 source = "hal/gnss/android.hardware.gnss-service.aim.xml"
 reason = "declares android.hardware.gnss.IGnss/default V2"
 
+# The modem of the original ranchu radio HAL (docs/vendor-hals.md, "Radio"):
+# one without a SIM, in place of the emulator's.
+
+[[add]]
+path = "/vendor/bin/hw/modem.aim"
+source = "target/aim/hal/bin/modem.aim"
+reason = "answers the radio HAL's AT commands over a pty, as a modem without a SIM or a network"
+
+[[add]]
+path = "/vendor/etc/init/modem.aim.rc"
+source = "hal/modem/modem.aim.rc"
+reason = "starts the modem before the radio HAL"
+
 # android.hardware.bluetooth: IBluetoothHci/default, a virtual LE controller
 # over CoreBluetooth (host-call module `bluetooth`, docs/bluetooth.md). It
 # replaces the default HAL removed below.
@@ -738,18 +751,10 @@ reason = "installs dynamic system images (DSU) to boot next, which a derived ima
 path = "/system_ext/priv-app/MultiDisplayProvider"
 reason = "the emulator's multi-display app (persistent, system uid): its receiver and JNI drive the extra displays the emulator host adds over its pipe (#462)"
 
-[[remove]]
-path = "/vendor/etc/init/android.hardware.radio.ranchu.rc"
-reason = "the ranchu radio HAL talks to QEMU's modem; telephony is undeclared"
-
 [[replace]]
 path = "/vendor/etc/permissions/handheld_core_hardware.xml"
 source = "image/vendor/etc/permissions/handheld_core_hardware.xml"
-reason = "declares telephony (calling, data, GSM, IMS, messaging, radio access, subscriptions) for the removed ranchu radio HAL, and sensors QEMU fed the removed multihal; the device has no modem, so the phone process builds no phones or RIL, and declares no sensor the sensors HAL does not list on every Mac; and picture-in-picture, which the lightweight shell does not offer (docs/m1-shell.md, D3)"
-
-[[remove]]
-path = "/vendor/etc/vintf/manifest/android.hardware.radio.ranchu.xml"
-reason = "declares the removed ranchu radio HAL"
+reason = "declares sensors QEMU fed the removed multihal; the device declares no sensor the sensors HAL does not list on every Mac; IMS, which no carrier provides without a SIM; and picture-in-picture, which the lightweight shell does not offer (docs/m1-shell.md, D3)"
 
 [[remove]]
 path = "/vendor/etc/init/android.hardware.sensors-service-multihal.rc"

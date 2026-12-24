@@ -1205,6 +1205,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "modem"
+version = "0.1.0"
+dependencies = [
+ "daemon-log",
+ "libc",
+ "log",
+ "modem-core",
+]
+
+[[package]]
+name = "modem-core"
+version = "0.1.0"
+
+[[package]]
 name = "n2"
 version = "0.1.0"
 source = "git+https://github.com/evmar/n2?rev=b1fead52ccda0c497d816696f23f4099c3e8ec1f#b1fead52ccda0c497d816696f23f4099c3e8ec1f"
