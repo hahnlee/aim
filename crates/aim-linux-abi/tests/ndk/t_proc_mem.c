@@ -1,5 +1,6 @@
 // proc_pid_mem(5), ptrace(2), Linux fs/proc/base.c mem_rw/mem_lseek;
 // LTP-style checks of bytes, partial transfers, errno and open lifetime.
+#include <grp.h>
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <stdint.h>
@@ -185,12 +186,15 @@ static void proc_mem(int argc, char** argv) {
   CHECK(fallocate(ro, 0, 0, 16) == -1 && errno == EBADF);
   CHECK(fallocate(fd, 0, 0, 16) == -1 && errno == EOPNOTSUPP);
   close(ro); close(wo);
-  // Filesystem credentials, not real credentials, govern a new open.
+  // Filesystem credentials, not real credentials, govern a new open. The
+  // group of /proc's hidepid finds the file it may not open.
+  const gid_t readproc = 3009;
   reader = fork();
   CHECK(reader >= 0);
   if (!reader) {
     struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
     struct __user_cap_data_struct caps[2] = {{0}, {0}};
+    CHECK(setgroups(1, &readproc) == 0);
     setfsuid(10001);
     CHECK(syscall(SYS_capset, &h, caps) == 0);
     CHECK(open(path, O_RDONLY) == -1 && errno == EACCES);

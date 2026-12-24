@@ -4,6 +4,7 @@
 #include <sys/auxv.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <grp.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/uio.h>
@@ -531,6 +532,54 @@ static void own_directories_unprivileged(void) {
   CHECK(WEXITSTATUS(status) == 0);
 }
 
+// hidepid=invisible: a process that may not ptrace another, and is not in
+// the mount's group, does not find it.
+static int finds(pid_t pid) {
+  char path[64];
+  struct stat st;
+  int found = 0, listed = 0;
+  const char* names[] = {"", "/status", "/task"};
+  for (int i = 0; i < 3; i++) {
+    snprintf(path, sizeof path, "/proc/%d%s", pid, names[i]);
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) close(fd);
+    else if (errno != ENOENT) return -1;
+    if ((stat(path, &st) == 0) != (fd >= 0)) return -1;
+    found += fd >= 0;
+  }
+  DIR* d = opendir("/proc");
+  if (d == NULL) return -1;
+  for (struct dirent* e; (e = readdir(d)) != NULL;) listed |= atoi(e->d_name) == pid;
+  closedir(d);
+  return found == 3 && listed ? 1 : found == 0 && !listed ? 0 : -1;
+}
+
+static void hidden_processes(void) {
+  pid_t root = getpid();
+  const gid_t readproc = 3009;
+  for (int member = 0; member < 2; member++) {
+    pid_t child = fork();
+    if (child == 0) {
+      if (setgroups(member, &readproc) != 0 || setresgid(10001, 10001, 10001) != 0 ||
+          setresuid(10001, 10001, 10001) != 0)
+        _exit(1);
+      // Its own child has its ids.
+      pid_t same = fork();
+      if (same == 0) {
+        pause();
+        _exit(0);
+      }
+      int ok = finds(root) == member && finds(getpid()) == 1 && finds(same) == 1;
+      kill(same, SIGKILL);
+      waitpid(same, NULL, 0);
+      _exit(ok ? 0 : 2);
+    }
+    int status = -1;
+    CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+  }
+}
+
 static void proc_dirs(void) {
   DIR* d = opendir("/proc");
   CHECK(d != NULL);
@@ -587,16 +636,16 @@ static void proc_dirs(void) {
 static void mount_table(void) {
   CHECK(slurp("/proc/mounts", big, sizeof big) > 0);
   CHECK(!strncmp(big, "/dev/root / erofs ro,", 21));
-  CHECK(strstr(big, "\nproc /proc proc rw,") && strstr(big, " /data ext4 rw,") &&
+  CHECK(strstr(big, "\nproc /proc proc rw,relatime,gid=3009,hidepid=invisible 0 0\n") && strstr(big, " /data ext4 rw,") &&
         strstr(big, "\ntmpfs /dev tmpfs rw,"));
   // Mount ids are the kernel's to choose; a shared mount names its peer
   // group (shared:N) before the separator.
   CHECK(slurp("/proc/self/mountinfo", big, sizeof big) > 0);
   char* root = strstr(big, " / / ro,");
   CHECK(root && root < strchr(big, '\n'));
-  char* proc = strstr(big, " / /proc rw,nosuid,nodev,noexec,relatime ");
+  char* proc = strstr(big, " / /proc rw,relatime ");
   CHECK(proc);
-  char* separator = strstr(proc, " - proc proc rw\n");
+  char* separator = strstr(proc, " - proc proc rw,gid=3009,hidepid=invisible\n");
   CHECK(separator && separator < strchr(proc, '\n'));
 }
 
@@ -762,6 +811,7 @@ int main(int argc, char** argv) {
   RUN(minimum_signal_stack);
   RUN(pointer_authentication);
   RUN(own_directories_unprivileged);
+  RUN(hidden_processes);
   RUN(proc_dirs);
   RUN(mount_table);
   RUN(threads_and_names);

@@ -3,6 +3,12 @@
 use super::nodes::BLOCK_MOUNTS;
 use super::*;
 
+/// Android's AID_READPROC.
+pub(super) const READPROC: u32 = 3009;
+/// The options of `/proc` itself (`proc_show_options`), as Android's
+/// first-stage init, whose part guest-init has, mounts it.
+pub(super) const PROC_OPTIONS: &str = ",gid=3009,hidepid=invisible";
+
 /// The mount table: the read-only image at `/` and the path map's areas.
 /// Each is `(source, target, fstype, options)`.
 pub(super) fn mount_table(points: Vec<vfs::MountPoint>) -> Vec<(String, String, String, String)> {
@@ -60,9 +66,7 @@ fn mount_entry(
         .map(|(_, block)| block.as_str());
     let (source, fstype, options) = match (mp.area, guest.as_str(), block) {
         (vfs::Area::Image, _, _) => ("/dev/root".into(), "erofs", "ro,relatime"),
-        (vfs::Area::Kernfs, "/proc", _) => {
-            ("proc".into(), "proc", "rw,nosuid,nodev,noexec,relatime")
-        }
+        (vfs::Area::Kernfs, "/proc", _) => ("proc".into(), "proc", "rw,relatime"),
         (vfs::Area::Kernfs, "/sys", _) => {
             ("sysfs".into(), "sysfs", "rw,nosuid,nodev,noexec,relatime")
         }
@@ -77,12 +81,18 @@ fn mount_entry(
     Some((source, guest, fstype.to_string(), options.to_string()))
 }
 
+/// What a filesystem adds to the options of its mount.
+fn superblock_options(fstype: &str) -> &'static str {
+    if fstype == "proc" { PROC_OPTIONS } else { "" }
+}
+
 /// `/proc/<pid>/mounts`, as fstab(5) lines.
 pub(super) fn mounts(points: Vec<vfs::MountPoint>) -> String {
     mount_table(points)
         .into_iter()
         .map(|(source, target, fstype, options)| {
-            format!("{source} {target} {fstype} {options} 0 0\n")
+            let own = superblock_options(&fstype);
+            format!("{source} {target} {fstype} {options}{own} 0 0\n")
         })
         .collect()
 }
@@ -97,7 +107,7 @@ pub(super) fn mountinfo(points: Vec<vfs::MountPoint>) -> String {
         let device=std::fs::metadata(&point.host).map(|stat|crate::sys::regular_file::guest_device(stat.dev() as i32,point.host.as_os_str().as_encoded_bytes()) as u32 as u64).unwrap_or(0);
         mount_entry(point, &blocks).map(|(source,target,fstype,options)|{
             let rw=options.split(',').next().unwrap_or("rw");
-            format!("{id} {parent} {}:{} {root} {target} {options}{propagation} - {fstype} {source} {rw}\n",(device>>24)&0xff,device&0xffffff)
+            format!("{id} {parent} {}:{} {root} {target} {options}{propagation} - {fstype} {source} {rw}{}\n",(device>>24)&0xff,device&0xffffff,superblock_options(&fstype))
         })
     }).collect()
 }

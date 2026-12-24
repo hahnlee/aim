@@ -640,6 +640,11 @@ pub fn may_ptrace(pid: i32, fs: bool) -> bool {
     })
 }
 
+/// `in_group_p` (kernel/groups.c), with the filesystem gid.
+pub fn in_group(gid: u32) -> bool {
+    read(|id| id.gid[3] == gid || id.groups.contains(&gid))
+}
+
 /// `__cgroup1_procs_write`: an opener with effective uid `euid` (root, or
 /// the target's real or saved uid) may move process `pid`; CAP_SYS_NICE is
 /// the caller's to check.

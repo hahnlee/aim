@@ -1,5 +1,6 @@
 //! Which node a path names, and what a directory lists.
 
+use super::mounts::READPROC;
 use super::process::{cmdline, cpu_times, ncpu, read_guest, stat_line, statm, status, task_info};
 use super::system::{
     KERNEL_CONFIG, cpu_range, cpuinfo, gzip_stored, loadavg, meminfo, proc_stat, random_uuid,
@@ -32,6 +33,15 @@ pub(in crate::sys) fn pids() -> Vec<i32> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// `has_pid_permissions` with [`PROC_OPTIONS`](super::mounts::PROC_OPTIONS):
+/// `/proc` shows process `p` to those in the group, or that may ptrace it.
+fn shown(p: i32) -> bool {
+    p == pid()
+        || vfs::lookup("/proc").1 != Area::Kernfs
+        || crate::sys::cred::in_group(READPROC)
+        || crate::sys::cred::may_ptrace(p, true)
 }
 
 /// The tids of process `p`: its guest threads, another process's from its
@@ -353,6 +363,7 @@ pub(super) fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                 e.extend(
                     pids()
                         .into_iter()
+                        .filter(|&p| crate::sys::pidns::syscall_pid(p).is_ok_and(shown))
                         .map(|p| Entry::new(p as u64, dir::DT_DIR, p.to_string())),
                 );
                 Node::Dir(e)
@@ -394,6 +405,9 @@ pub(super) fn node_listed(guest: &str, listed: bool) -> Option<Node> {
                 let guest: i32 = n.parse().ok()?;
                 let n = crate::sys::pidns::syscall_pid(guest).ok()?;
                 let p = crate::sys::thread::owner(n);
+                if !shown(p) {
+                    return None;
+                }
                 if p == n {
                     return pid_node(p, tail, None, listed);
                 }
