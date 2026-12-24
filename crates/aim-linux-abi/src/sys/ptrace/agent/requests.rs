@@ -379,7 +379,11 @@ pub(super) fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                     w.opt(owner.local, |w, value| w.bytes(&value));
                     w.opt(owner.peer, |w, value| w.bytes(&value));
                     w.bool(owner.port_zero);
-                    w.bool(owner.probes_known);
+                    w.opt(owner.tcp, |w, tcp| {
+                        w.u32(tcp.rto);
+                        w.u32(tcp.cwnd);
+                        w.i32(tcp.ssthresh);
+                    });
                 })
             })
         }

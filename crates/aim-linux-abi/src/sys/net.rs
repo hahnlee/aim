@@ -47,7 +47,7 @@ mod socket_scm;
 mod traffic;
 pub(super) use link_udp::deliver as deliver_link_udp;
 pub(super) use proc_table::{
-    SocketMetadata, UnixMetadata, metadata as proc_metadata,
+    SocketMetadata, TcpMetrics, UnixMetadata, metadata as proc_metadata,
     socket_identity as proc_socket_identity, table as proc_table, unix_metadata,
 };
 pub(crate) use socket_inode::install as install_socket_receipt;
@@ -316,7 +316,6 @@ pub(super) fn save_sock(s: &Sock, w: &mut super::fork_state::Writer) {
         w.u32(owner.uid);
         w.u64(owner.inode);
         w.u64(owner.cookie);
-        w.bool(owner.probes_known);
     });
     w.bool(s.passcred.load(std::sync::atomic::Ordering::Relaxed));
     w.u32(s.stamp.load(Ordering::Relaxed) as u32);
@@ -375,7 +374,7 @@ pub(super) fn load_sock(r: &mut super::fork_state::Reader) -> Arc<Sock> {
         local: None,
         peer: None,
         port_zero: false,
-        probes_known: r.bool(),
+        tcp: None,
     });
     let passcred = r.bool();
     let stamp = r.u32() as u8;

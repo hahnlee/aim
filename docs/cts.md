@@ -118,8 +118,10 @@ The failures:
 - InstantApps `testRecordAudioPermission` records audio, and the Mac had no
   input device.
 
-AppSecurity ran without `ListeningPortsTest` (7 tests): the first one cannot
-pull `/proc/net/tcp` (#1144), and Tradefed then ends the module.
+AppSecurity's `ListeningPortsTest` ran on its own (2026-12-24) and is not in
+the table: 6 of 7 pass. `testNoListeningLoopbackTcpPorts` finds the port the
+harness itself needs, adbd's on the Mac's loopback; the test excepts
+adbd's port 5555 only on other addresses.
 `aimctl` refuses a data directory whose socket path is too long, so give a
 run a short name.
 

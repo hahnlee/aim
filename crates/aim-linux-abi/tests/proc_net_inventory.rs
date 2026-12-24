@@ -1,9 +1,8 @@
 //! Real sockets through the Linux ABI, with no image or running guest input.
-//! #1144: supported inventories are read through stat/open/read, while an
-//! unknowable timer/probe state must fail instead of publishing invented rows.
+//! #1144: inventories are read through stat/open/read; timers and probes that
+//! Darwin does not export read as none pending.
 use aim_linux_abi::{context, sys, vfs};
 use std::ffi::CString;
-use std::time::{Duration, Instant};
 
 fn call(nr: u64, args: [u64; 6]) -> i64 {
     let ctx = context::current_ctx();
@@ -120,16 +119,6 @@ fn read_table(kind: &str) -> Result<String, i64> {
     assert_eq!(call(57, [fd as u64, 0, 0, 0, 0, 0]), 0);
     Ok(String::from_utf8(bytes).unwrap())
 }
-fn supported_table(kind: &str) -> String {
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        match read_table(kind) {
-            Ok(table) => return table,
-            Err(-95) if Instant::now() < until => std::thread::yield_now(),
-            Err(error) => panic!("table {kind}: {error}"),
-        }
-    }
-}
 fn endpoint(family: u64, addr: &[u8]) -> String {
     let ip = if family == 2 {
         "0100007F"
@@ -165,7 +154,7 @@ fn traffic(sender: &Socket, receiver: &Socket) {
     assert_eq!(&received, sent);
 }
 #[test]
-fn isolated_registered_ipv4_ipv6_idle_active_and_unknown_probe_states() {
+fn isolated_registered_ipv4_ipv6_idle_active_and_keepalive_states() {
     context::init_thread();
     let directory =
         std::env::temp_dir().join(format!("aim-procnet-integration-{}", std::process::id()));
@@ -179,7 +168,7 @@ fn isolated_registered_ipv4_ipv6_idle_active_and_unknown_probe_states() {
         let listener = socket(family, 1);
         let local = bind(&listener, family);
         assert_eq!(call(201, [listener.0 as u64, 2, 0, 0, 0, 0]), 0);
-        let idle = supported_table(&tcp);
+        let idle = read_table(&tcp).unwrap();
         let row = idle
             .lines()
             .find(|row| row.contains(&endpoint(family, &local)))
@@ -206,7 +195,7 @@ fn isolated_registered_ipv4_ipv6_idle_active_and_unknown_probe_states() {
         assert!(accepted >= 0);
         let accepted = Socket(accepted as i32);
         traffic(&client, &accepted);
-        let active = supported_table(&tcp);
+        let active = read_table(&tcp).unwrap();
         assert!(
             active
                 .lines()
@@ -231,7 +220,11 @@ fn isolated_registered_ipv4_ipv6_idle_active_and_unknown_probe_states() {
             0
         );
         traffic(&udp_sender, &udp_receiver);
-        assert!(supported_table(&udp).contains(&endpoint(family, &udp_addr)));
+        assert!(
+            read_table(&udp)
+                .unwrap()
+                .contains(&endpoint(family, &udp_addr))
+        );
         let enabled = 1i32;
         assert_eq!(
             call(
@@ -247,8 +240,14 @@ fn isolated_registered_ipv4_ipv6_idle_active_and_unknown_probe_states() {
             ),
             0
         );
-        assert_eq!(read_table(&tcp), Err(-95)); // Known missing exact keepalive producer, not empty success.
-        assert!(read_table(&udp).is_ok()); // The unrelated TCP limitation must not hide UDP inventory.
+        for row in read_table(&tcp).unwrap().lines().skip(1) {
+            let fields = row.split_whitespace().collect::<Vec<_>>();
+            assert_eq!(fields.len(), 17, "{row}");
+            assert_eq!((fields[5], fields[8]), ("00:00000000", "0"), "{row}");
+        }
+        for row in read_table(&udp).unwrap().lines().skip(1) {
+            assert_eq!(row.split_whitespace().count(), 13, "{row}");
+        }
     }
     std::fs::remove_dir(directory).unwrap();
 }
