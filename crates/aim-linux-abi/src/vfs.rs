@@ -61,7 +61,8 @@ pub use mount_changes::{
 pub(crate) use mount_changes::{fork_mounts_text, publish_fork_mounts, publish_fork_namespace};
 pub(crate) use mount_points::data_pending;
 pub use mount_points::{
-    MountPoint, is_mountpoint, mount_points, namespace_mount_points, writable_hosts,
+    MountPoint, is_mountpoint, mount_points, namespace_mount_points, opened_in_mount, same_mount,
+    writable_hosts,
 };
 pub(crate) use namespace::publish_process_namespace;
 #[cfg(test)]

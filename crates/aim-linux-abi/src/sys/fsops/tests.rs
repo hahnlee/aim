@@ -386,3 +386,48 @@ fn stat_cost() {
         start.elapsed().as_micros()
     );
 }
+
+/// A link or rename stays in one mount, though two are of one filesystem
+/// (`do_linkat`, `do_renameat2`).
+#[test]
+fn links_and_renames_do_not_cross_mounts() {
+    let (_view, root) = vfs::test_view();
+    let host = root.join("data/cross");
+    std::fs::create_dir_all(host.join("bound")).unwrap();
+    std::fs::write(host.join("file"), b"").unwrap();
+    crate::vfs::add_mount(
+        "/data/cross-view",
+        host.join("bound"),
+        vfs::Area::Writable,
+        "none",
+        "ext4",
+    )
+    .unwrap();
+    let at = vfs::LINUX_AT_FDCWD as u64;
+    let id = crate::sys::cred::current();
+    let two = |old: &str, new: &str, call: fn([u64; 6], &crate::sys::cred::Identity) -> i64| {
+        let [old, new] = [old, new].map(|path| CString::new(path).unwrap());
+        call(
+            [at, old.as_ptr() as u64, at, new.as_ptr() as u64, 0, 0],
+            &id,
+        )
+    };
+    let exdev = -(crate::errno::EXDEV as i64);
+    let enoent = -(ENOENT as i64);
+    let (file, out, inside) = (
+        "/data/cross/file",
+        "/data/cross-view/x",
+        "/data/cross/bound/x",
+    );
+    assert_eq!(two(file, out, linkat_as), exdev);
+    assert_eq!(two(file, out, renameat2_as), exdev);
+    // A rename compares the mounts before it looks the old name up.
+    assert_eq!(two("/data/cross/none", out, linkat_as), enoent);
+    assert_eq!(two("/data/cross/none", out, renameat2_as), exdev);
+    assert_eq!(two(file, inside, linkat_as), 0);
+    assert_eq!(two(file, out, linkat_as), -(crate::errno::EEXIST as i64));
+    assert_eq!(two(out, "/data/cross-view/y", renameat2_as), 0);
+    assert!(host.join("bound/y").exists());
+    assert!(vfs::remove_mount("/data/cross-view").unwrap());
+    std::fs::remove_dir_all(host).unwrap();
+}
