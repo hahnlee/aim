@@ -6,6 +6,7 @@ use super::ctl::{
 };
 use super::interest::{apply, changes, guest_event, kev, pty_changes};
 use super::*;
+use crate::sys::blocking;
 
 // The waiter owns the group transaction. Only the agent that has the
 // target needs a descriptor for it. Passing an extra fd would postpone EOF.
@@ -242,7 +243,7 @@ pub(super) fn wait(
         };
         // SAFETY: output array with capacity `fetch`.
         let mut fetch_events = |wait: Option<&libc::timespec>| unsafe {
-            libc::kevent(
+            blocking::kevent(
                 epfd,
                 std::ptr::null(),
                 0,
@@ -321,7 +322,7 @@ pub(super) fn wait(
                 &mut extended[..]
             };
             // SAFETY: the slice owns all poll slots for this call.
-            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, ms) } {
+            match unsafe { blocking::poll(fds.as_mut_ptr(), fds.len() as u32, ms) } {
                 woke if woke <= 0 => (woke, woke != 0),
                 _ if shared => (0, true),
                 _ => (fetch_events(Some(&zero)), true),

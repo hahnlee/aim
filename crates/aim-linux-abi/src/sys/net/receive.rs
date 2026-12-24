@@ -5,6 +5,7 @@ use super::create::{Cred, peer_cred};
 use super::query_options::{RCV_SHUTDOWN, queued};
 use super::send::{advance, prefix};
 use super::*;
+use crate::sys::blocking;
 
 /// A receive on a netlink or packet socket. None: another family.
 fn recv_other(
@@ -186,7 +187,7 @@ pub(super) fn recvmsg_host(
     }
     let r = loop {
         // SAFETY: a msghdr over live buffers.
-        let r = unsafe { libc::recvmsg(fd, &mut m, flags) };
+        let r = unsafe { blocking::recvmsg(fd, &mut m, flags) };
         if r >= 0 {
             break r;
         }

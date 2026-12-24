@@ -43,6 +43,15 @@ signals (setitimer, POSIX timers) that it has no handler for, as it drops
 `kill`s and rt_(tg)sigqueueinfo of itself (#2774, #2805): bionic's abort() in
 a standalone guest, its namespace's init, ends in `_exit(127)` as on Linux.
 
+A signal that arrives as its thread enters a blocking Darwin call ends that call
+(#3451): the last look at the thread's attention flag and the `svc` are one region
+of the trampoline, which a signal moves the thread out of (`sys/blocking.rs`).
+Before, the thread slept through a signal in that gap of a few microseconds; the
+ptrace tests hung on it now and then. The handler then runs before the call,
+which starts afresh, so only poll, select and epoll, which Linux never restarts,
+report EINTR, and only with nothing ready. Not covered: tcdrain and TCSETSW on
+a host terminal.
+
 `signalfd4` (#2648) creates and updates signal descriptors whose reads take the
 reader's pending signals as `signalfd_siginfo` records, returning the records
 copied before a fault. Poll, select and epoll report POLLIN alone, for a masked

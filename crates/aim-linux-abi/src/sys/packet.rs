@@ -326,7 +326,8 @@ pub fn recv(
 ) -> Result<(usize, bool, Vec<u8>), i64> {
     let mut frame = vec![0u8; 65536 + 14];
     // SAFETY: receiving into our buffer.
-    let n = unsafe { libc::recv(fd, frame.as_mut_ptr().cast(), frame.len(), flags) };
+    let n =
+        unsafe { crate::sys::blocking::recv(fd, frame.as_mut_ptr().cast(), frame.len(), flags) };
     if n < 0 {
         return Err(-(errno::last() as i64));
     }

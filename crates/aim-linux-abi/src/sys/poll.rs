@@ -8,6 +8,7 @@
 //! hangup and error Linux poll always reports.
 
 use crate::errno::{self, EBADF, EINVAL};
+use crate::sys::blocking;
 use std::os::fd::AsRawFd;
 
 pub(super) mod devices;
@@ -324,9 +325,9 @@ pub(super) fn poll_events(
         }
     }
     if split.is_empty() {
-        return unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u32, ms) };
+        return unsafe { blocking::poll(fds.as_mut_ptr(), fds.len() as u32, ms) };
     }
-    let n = unsafe { libc::poll(host.as_mut_ptr(), host.len() as u32, ms) };
+    let n = unsafe { blocking::poll(host.as_mut_ptr(), host.len() as u32, ms) };
     if n <= 0 {
         for p in fds {
             p.revents = 0;

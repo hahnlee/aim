@@ -3,6 +3,7 @@
 use super::open::{EISDIR, EPERM, ESPIPE};
 use super::vectored::{charge_iov, prepare_read_iov, prepare_write_iov, writable_iov};
 use super::*;
+use crate::sys::blocking;
 
 /// The first non-empty buffer of an iovec list.
 fn first(iov: &[libc::iovec]) -> (u64, usize) {
@@ -123,8 +124,8 @@ fn read_once(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> i64 {
         }
         let result = errno::check(unsafe {
             match iov {
-                [buf] => libc::read(fd, buf.iov_base, buf.iov_len),
-                _ => libc::readv(fd, iov.as_ptr(), iov.len() as i32),
+                [buf] => blocking::read(fd, buf.iov_base, buf.iov_len),
+                _ => blocking::readv(fd, iov.as_ptr(), iov.len() as i32),
             }
         } as i64);
         crate::sys::dma_heap::refused(fd, result)
@@ -179,8 +180,8 @@ pub(super) fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
         };
         let result = errno::check(unsafe {
             match &iov[..] {
-                [buf] => libc::write(actual, buf.iov_base, buf.iov_len),
-                _ => libc::writev(actual, iov.as_ptr(), iov.len() as i32),
+                [buf] => blocking::write(actual, buf.iov_base, buf.iov_len),
+                _ => blocking::writev(actual, iov.as_ptr(), iov.len() as i32),
             }
         } as i64);
         if result == -(errno::EPIPE as i64) {
@@ -536,7 +537,7 @@ pub fn read(mut a: [u64; 6]) -> i64 {
         return r;
     }
     // SAFETY: guest buffer.
-    errno::check(unsafe { libc::read(fd, buf as *mut _, len) } as i64)
+    errno::check(unsafe { blocking::read(fd, buf as *mut _, len) } as i64)
 }
 
 pub fn write(mut a: [u64; 6]) -> i64 {
@@ -550,7 +551,7 @@ pub fn write(mut a: [u64; 6]) -> i64 {
         Err(e) => return e,
     };
     // SAFETY: guest buffer.
-    errno::check(unsafe { libc::write(fd, buf as *const _, len) } as i64)
+    errno::check(unsafe { blocking::write(fd, buf as *const _, len) } as i64)
 }
 
 pub fn pread64(mut a: [u64; 6]) -> i64 {

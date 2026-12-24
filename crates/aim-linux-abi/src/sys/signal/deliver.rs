@@ -226,8 +226,16 @@ pub(in crate::sys) fn due() -> bool {
 /// a handler that runs for it does not restart it, SA_RESTART or not.
 pub(in crate::sys) fn not_restarted() {
     if let Some(th) = thread::current() {
-        th.sig.no_restart.store(true, Relaxed);
+        th.sig.restart_as.store(RESTART_NEVER, Relaxed);
     }
+}
+
+/// Whether the current syscall's wait has not begun: its EINTR then stands
+/// for a signal just before the syscall, whose handler runs first and which
+/// a call that Linux restarts never reports.
+pub(in crate::sys) fn wait_not_begun(th: &Thread, not_begun: bool) {
+    let restart = if not_begun { RESTART_ALWAYS } else { 0 };
+    th.sig.restart_as.store(restart, Relaxed);
 }
 
 /// Called after every syscall the dispatcher ran (`a` are its arguments).
@@ -251,8 +259,10 @@ pub fn after_syscall(ctx: &GuestContext, nr: u64, a: &[u64; 6], r: i64) -> bool 
             _ => {}
         }
     }
-    if th.sig.no_restart.swap(false, Relaxed) {
-        flags = RESTART_NEVER;
+    match th.sig.restart_as.swap(0, Relaxed) {
+        0 => {}
+        RESTART_ALWAYS if !restartable(nr, false) => {}
+        restart => flags = restart,
     }
     th.sig.restart_nr.store((nr + 1) | flags, Relaxed);
     th.sig.restart_a0.store(a[0], Relaxed);
@@ -393,6 +403,7 @@ pub(super) unsafe fn act_now(ctx: *mut GuestContext, m: &mut DarwinMcontext) {
             // SAFETY: caller contract.
             m.sp = unsafe { (*ctx).host_sp };
         }
+        context::Region::Wait => m.pc = context::wait_interrupted(),
         // An exit check comes later.
         context::Region::Trampoline => {}
         // SAFETY: caller contract.

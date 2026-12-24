@@ -6,6 +6,7 @@ use super::rw::{
     special_write, special_write_kernel,
 };
 use super::*;
+use crate::sys::blocking;
 
 /// Whether guest `fd` is open for reading, or for writing when `write`.
 pub(in crate::sys) fn check_access(fd: i32, write: bool) -> Result<(), errno::Errno> {
@@ -228,7 +229,7 @@ pub fn readv(a: [u64; 6]) -> i64 {
         return r;
     }
     // SAFETY: guest iovec array.
-    errno::check(unsafe { libc::readv(a[0] as i32, v.as_ptr(), v.len() as i32) } as i64)
+    errno::check(unsafe { blocking::readv(a[0] as i32, v.as_ptr(), v.len() as i32) } as i64)
 }
 
 pub fn writev(a: [u64; 6]) -> i64 {
@@ -245,7 +246,7 @@ pub fn writev(a: [u64; 6]) -> i64 {
         Err(e) => return e,
     };
     // SAFETY: guest iovec array.
-    errno::check(unsafe { libc::writev(a[0] as i32, v.as_ptr(), v.len() as i32) } as i64)
+    errno::check(unsafe { blocking::writev(a[0] as i32, v.as_ptr(), v.len() as i32) } as i64)
 }
 
 /// vmsplice(2) as a copy: into a pipe what it has room for, waiting only
@@ -492,15 +493,15 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
     if pos == -1 {
         return if write {
             special_write_kernel(&pin, vectors).unwrap_or_else(|| {
-                errno::check(
-                    unsafe { libc::writev(actual, vectors.as_ptr(), vectors.len() as i32) } as i64,
-                )
+                errno::check(unsafe {
+                    blocking::writev(actual, vectors.as_ptr(), vectors.len() as i32)
+                } as i64)
             })
         } else {
             special_read_kernel(&pin, vectors).unwrap_or_else(|| {
-                errno::check(
-                    unsafe { libc::readv(actual, vectors.as_ptr(), vectors.len() as i32) } as i64,
-                )
+                errno::check(unsafe {
+                    blocking::readv(actual, vectors.as_ptr(), vectors.len() as i32)
+                } as i64)
             })
         };
     }

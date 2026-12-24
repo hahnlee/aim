@@ -781,7 +781,7 @@ pub fn wait_for(fd: i32, events: i16) -> i64 {
         revents: 0,
     };
     // SAFETY: one pollfd on our stack.
-    if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+    if unsafe { crate::sys::blocking::poll(&mut p, 1, -1) } < 0 {
         return -(crate::errno::last() as i64);
     }
     0

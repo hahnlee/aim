@@ -35,6 +35,7 @@ mod arena;
 mod ashmem;
 pub(crate) mod attrs;
 mod binder;
+mod blocking;
 mod bpf;
 mod cgroup;
 pub(crate) mod clock;

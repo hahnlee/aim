@@ -6,6 +6,7 @@ use super::peer;
 use super::query_options::{RCV_SHUTDOWN, SEND_SHUTDOWN, queued};
 use super::send::had_peer;
 use super::*;
+use crate::sys::blocking;
 
 /// `net.ipv4.ip_unprivileged_port_start`: the kernel's default.
 const UNPRIVILEGED_PORT_START: u16 = 1024;
@@ -199,7 +200,7 @@ pub fn connect(a: [u64; 6]) -> i64 {
     let zero_port = datagram_to_port_zero(fd, &mut t);
     super::multicast::scope(fd, &mut t);
     let mut r = with_target(&t, |sa, len| {
-        errno::check(unsafe { libc::connect(fd, sa, len) } as i64)
+        errno::check(unsafe { blocking::connect(fd, sa, len) } as i64)
     });
     if let Some(s) = any_sock(&input)
         && let Family::Inet(o) = &s.family
@@ -305,7 +306,7 @@ pub(super) fn connected(fd: i32) -> i64 {
         revents: 0,
     };
     // SAFETY: one pollfd on the stack, for a descriptor the caller holds.
-    if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+    if unsafe { blocking::poll(&mut p, 1, -1) } < 0 {
         return -(errno::last() as i64);
     }
     let mut e: libc::c_int = 0;
@@ -509,7 +510,7 @@ pub fn accept4(a: [u64; 6]) -> i64 {
         }
         // SAFETY: accept into local storage.
         let nfd = unsafe {
-            libc::accept(
+            blocking::accept(
                 fd,
                 (&mut sa as *mut libc::sockaddr_storage).cast(),
                 &mut len,

@@ -6,6 +6,7 @@ use super::control::{HostControl, control_to_host};
 use super::create::own_cred;
 use super::query_options::{SBI_CC, SEND_SHUTDOWN, SOI_STATE, socket_info};
 use super::*;
+use crate::sys::blocking;
 
 // ---- send / receive --------------------------------------------------------
 
@@ -129,7 +130,7 @@ pub(super) fn wait_connect(fd: i32, flags: u64) -> Result<(), i64> {
             revents: 0,
         };
         // SAFETY: one pollfd of ours.
-        match unsafe { libc::poll(&mut ready, 1, ms) } {
+        match unsafe { blocking::poll(&mut ready, 1, ms) } {
             0 => {}
             n if n > 0 => return Ok(()),
             _ => {
@@ -286,7 +287,7 @@ pub(super) fn sendmsg_host(
         m.msg_controllen = ctrl.len() as u32;
     }
     // SAFETY: a msghdr over live buffers.
-    errno::check(unsafe { libc::sendmsg(fd, &m, flags) } as i64)
+    errno::check(unsafe { blocking::sendmsg(fd, &m, flags) } as i64)
 }
 
 pub(super) fn iov_len(iov: &[libc::iovec]) -> usize {

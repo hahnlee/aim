@@ -11,8 +11,8 @@
 //! Anywhere else (the trampoline, host code) a poke only leaves the
 //! attention flag set, and the next exit check delivers. Blocking syscalls
 //! of the layer re-check it through the thread's parker; a blocking Darwin
-//! syscall returns EINTR and is restarted when no handler runs (or when the
-//! handler has SA_RESTART), as Linux restarts it.
+//! syscall ([`crate::sys::blocking`]) returns EINTR and is restarted when no
+//! handler runs (or when the handler has SA_RESTART), as Linux restarts it.
 //!
 //! - Asynchronous guest signals are queued per thread or per process. The
 //!   target's flag is set, its parker unparked and the carrier (Darwin
@@ -47,7 +47,9 @@ mod route;
 #[cfg(test)]
 use deliver::linux_abi_deliver;
 pub use deliver::{after_syscall, fatal_pending, interrupted, interruptible};
-pub(super) use deliver::{due, not_restarted, tty_signal_group, tty_signal_ignored};
+pub(super) use deliver::{
+    due, not_restarted, tty_signal_group, tty_signal_ignored, wait_not_begun,
+};
 pub use host::install_host_handlers;
 #[cfg(test)]
 use host::{HostErrno, guest_fault};
@@ -284,9 +286,9 @@ pub struct ThreadSignals {
     restart_a0: AtomicU64,
     /// After `rt_sigreturn`: the context must be resumed exactly.
     exact: AtomicBool,
-    /// The syscall's EINTR is Linux's plain EINTR, never restarted: a
-    /// wait with a timeout (`sock_intr_errno`).
-    no_restart: AtomicBool,
+    /// How the syscall's EINTR restarts when SA_RESTART does not decide:
+    /// `RESTART_NEVER`, `RESTART_ALWAYS` or 0.
+    restart_as: AtomicU64,
     /// Set while the thread blocks in [`interruptible`].
     waker: Mutex<Option<Waker>>,
 }
@@ -318,9 +320,14 @@ impl ThreadSignals {
             restart_nr: AtomicU64::new(0),
             restart_a0: AtomicU64::new(0),
             exact: AtomicBool::new(false),
-            no_restart: AtomicBool::new(false),
+            restart_as: AtomicU64::new(0),
             waker: Mutex::new(None),
         }
+    }
+
+    /// The attention flag, up while a signal may be due.
+    pub(crate) fn attention(&self) -> &AtomicU32 {
+        &self.attn
     }
 
     pub fn mask(&self) -> u64 {
