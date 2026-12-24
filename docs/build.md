@@ -87,7 +87,8 @@ Write just that fingerprint to the ignored file
 The build signs the staging copy as `dev.aim.linux-run` and verifies it
 before replacing the published binary. A signing failure leaves the
 previous executable in place. Removing the file and rebuilding restores
-the linker signature. Only select a signing identity in a trusted checkout.
+the linker's ad hoc signature, of the same name. Only select a signing
+identity in a trusted checkout.
 
 Keep the same executable path when comparing builds. macOS can prompt
 again for a copy at a different path, even with a stable signature.

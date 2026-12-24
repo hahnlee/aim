@@ -144,6 +144,11 @@ static_assertions = "1"
 incremental = true
 codegen-units = 16
 
+# `strip` signs linux-run again under its hashed file name, so its linker
+# leaves the debug info out instead (its build.rs).
+[profile.release.package.aim-linux-abi]
+strip = "none"
+
 # The guest crates are built with this profile (`cargo aim`), as Soong
 # builds them: LTO (which rules out incremental), one codegen unit, no
 # debug info.

@@ -217,8 +217,9 @@ SKF_NET_OFF). Packet sockets of other processes do not see these frames.
   interface index, so IPv4 groups are joined with its MCAST_JOIN_GROUP.
 - Binding a port below 1024 needs CAP_NET_BIND_SERVICE; Darwin asks it of
   nobody.
-- macOS denies `linux-run` the local network (EHOSTUNREACH), IPv6 multicast on
-  the loopback included, and a grant does not apply to it yet (#3540).
+- Until the user allows AIM Runtime on the local network, macOS denies it
+  (EHOSTUNREACH), IPv6 multicast on the loopback included
+  ([host-privacy.md](host-privacy.md)).
 
 **netd.** Our netd sets and reads interfaces through the ioctls and
 rtnetlink, as the original's InterfaceController does; networks, routes,

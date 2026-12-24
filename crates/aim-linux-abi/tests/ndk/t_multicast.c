@@ -183,7 +183,12 @@ int main(void) {
   lo = if_nametoindex("lo");
   in_port_t port;
   int s = udp(AF_INET6, &port);
-  denied = receives(s, GROUP6, port) == -EHOSTUNREACH;
+  // The grant reaches a new build of linux-run after its first attempt.
+  for (int i = 0; i < 6; i++) {
+    denied = receives(s, GROUP6, port) == -EHOSTUNREACH;
+    if (!denied) break;
+    usleep(500000);
+  }
   close(s);
   RUN(ipv4);
   RUN(ipv6);

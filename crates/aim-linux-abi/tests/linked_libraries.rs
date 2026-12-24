@@ -44,3 +44,19 @@ fn linux_run_links_only_libsystem_and_libiconv() {
         ["/usr/lib/libSystem.B.dylib", "/usr/lib/libiconv.2.dylib"]
     );
 }
+
+/// macOS keeps the user's privacy grants by this name; one that changes with
+/// the build asks again (docs/host-privacy.md).
+#[test]
+fn linux_run_is_signed_under_a_stable_name() {
+    let output = std::process::Command::new("/usr/bin/codesign")
+        .args(["--display", "--verbose", env!("CARGO_BIN_EXE_linux-run")])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.lines()
+            .any(|line| line == "Identifier=dev.aim.linux-run"),
+        "{text}"
+    );
+}
