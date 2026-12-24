@@ -171,8 +171,18 @@ pub(super) fn recvmsg_host(
     iov: &mut [libc::iovec],
     ctrl: &mut [u8],
     name: bool,
-    flags: i32,
+    mut flags: i32,
 ) -> Result<HostRecv, i64> {
+    // A receive that may not wait takes what is queued (`sock_rcvtimeo` of 0),
+    // where Darwin's MSG_WAITALL waits despite MSG_DONTWAIT and fails with
+    // EAGAIN despite the data on an O_NONBLOCK socket.
+    if flags & libc::MSG_WAITALL != 0
+        && (flags & libc::MSG_DONTWAIT != 0
+            // SAFETY: F_GETFL on the pinned socket.
+            || unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK != 0)
+    {
+        flags &= !libc::MSG_WAITALL;
+    }
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
     if name {
@@ -318,7 +328,7 @@ pub(super) fn recv_exact(
     let mut remaining = iov.as_mut_slice();
     while !remaining.is_empty() {
         let ended = ended();
-        let flags = flags | libc::MSG_WAITALL | if ended { libc::MSG_DONTWAIT } else { 0 };
+        let flags = flags | if ended { libc::MSG_DONTWAIT } else { 0 };
         match recvmsg_host(fd, remaining, &mut [], false, flags) {
             Ok((0, ..)) => break,
             Err(e) if ended && e == -(EAGAIN as i64) => break,

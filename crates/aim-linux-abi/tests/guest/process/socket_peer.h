@@ -245,6 +245,19 @@ static void queued_before_shutdown(int family, int type) {
   finish(child);
   close(s[0]), close(s[1]);
 
+  // One that may not wait, or starts after the shutdown, takes what is queued.
+  for (int how = 0; how < 3; how++) {
+    connected_pair(family, type, s);
+    CHECK(write(s[0], "abc", 3) == 3, "write");
+    struct pollfd p = {s[1], POLLIN, 0};
+    CHECK(poll(&p, 1, 5000) == 1, "queued");
+    if (how == 1) CHECK(fcntl(s[1], F_SETFL, O_NONBLOCK) == 0, "O_NONBLOCK");
+    if (how == 2) CHECK(shutdown(s[1], SHUT_RD) == 0, "shutdown");
+    int flags = MSG_WAITALL | (how == 0 ? MSG_DONTWAIT : 0);
+    CHECK(recv(s[1], bytes, 8, flags) == 3, "what is queued, %d: %d", how, errno);
+    close(s[0]), close(s[1]);
+  }
+
   // Shut for sending first.
   connected_pair(family, type, s);
   CHECK(write(s[0], "abc", 3) == 3 && shutdown(s[1], SHUT_WR) == 0, "write");
