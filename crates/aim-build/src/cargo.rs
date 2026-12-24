@@ -55,7 +55,8 @@ struct Target {
 }
 
 pub struct Workspace {
-    pub target_dir: PathBuf,
+    /// Where cargo compiles.
+    target_dir: PathBuf,
     packages: HashMap<String, Package>,
     members: Vec<String>,
     default_members: BTreeSet<String>,
@@ -146,8 +147,14 @@ impl Workspace {
                 },
             );
         }
+        let target_dir = PathBuf::from(
+            json["target_directory"]
+                .as_str()
+                .ok_or("cargo metadata: no target directory")?,
+        );
+        check_target_dir(&target_dir, &aim_paths::root().join("target"))?;
         Ok(Workspace {
-            target_dir: json["target_directory"].as_str().unwrap_or("target").into(),
+            target_dir,
             packages,
             members: strings(&json["workspace_members"]),
             default_members: strings(&json["workspace_default_members"])
@@ -173,9 +180,9 @@ impl Workspace {
         self.packages.get(id).map_or(id.into(), |p| p.name.clone())
     }
 
-    /// The host binary `bin`'s path.
+    /// Where the host binary `bin` is published.
     pub fn host_bin(&self, bin: &str) -> PathBuf {
-        self.target_dir.join("release").join(bin)
+        aim_paths::host_bin(bin)
     }
 
     fn declared_inputs(&self, id: &str) -> Vec<PathBuf> {
@@ -239,10 +246,7 @@ impl Workspace {
                             batch: "host".into(),
                             package: package.name.clone(),
                             bin: Some(target.name.clone()),
-                            artifact: self
-                                .target_dir
-                                .join("aim-host-build/release")
-                                .join(&target.name),
+                            artifact: self.target_dir.join("release").join(&target.name),
                             install: Some(artifact),
                         }),
                         boot: true,
@@ -295,6 +299,20 @@ impl Workspace {
     }
 }
 
+/// Cargo may replace or relink its own artifacts. They must never be the
+/// published ones: the executable vnodes currently running a guest (#1146),
+/// signed with the developer's identity (#3543).
+fn check_target_dir(cargo: &Path, public: &Path) -> Result<(), String> {
+    let resolve = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| normalize(path));
+    if resolve(cargo) == resolve(public) {
+        return Err(format!(
+            "cargo would build over the programs published in {}: unset CARGO_TARGET_DIR, or name another directory",
+            public.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Where a guest package's metadata table installs it, and whether the image
 /// needs it (test clients are not in the image).
 fn guest_install(prefix: &str, table: &Value) -> Option<(PathBuf, bool)> {
@@ -324,10 +342,7 @@ pub fn build(units: &[&Unit], ctx: &Ctx, log: &mut Log) -> Result<Vec<Vec<PathBu
         prepare_guest_links()?;
         cmd.args(["--target", ANDROID_TARGET, "--profile", ANDROID_PROFILE]);
     } else {
-        // Cargo may replace or relink its own artifacts. They must never be
-        // the executable vnodes currently running a guest (#1146).
-        let staging = units[0].artifact.parent().unwrap().parent().unwrap();
-        cmd.arg("--release").arg("--target-dir").arg(staging);
+        cmd.arg("--release");
     }
     let mut packages = BTreeSet::new();
     for unit in units {
@@ -613,11 +628,22 @@ mod tests {
         assert_eq!(unit.install.as_ref(), Some(&public));
         assert_eq!(
             unit.artifact,
-            workspace
-                .target_dir
-                .join("aim-host-build/release/fixture-bin")
+            workspace.target_dir.join("release/fixture-bin")
         );
         assert_ne!(unit.artifact, public);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cargo_does_not_build_over_the_published_programs() {
+        let dir = aim_paths::scratch_dir("aim-target-dir");
+        let (public, link) = (dir.join("target"), dir.join("link"));
+        fs::create_dir(&public).unwrap();
+        std::os::unix::fs::symlink(&public, &link).unwrap();
+        assert!(check_target_dir(&public, &public).is_err());
+        assert!(check_target_dir(&link, &public).is_err());
+        assert!(check_target_dir(&public.join("aim-host-build"), &public).is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

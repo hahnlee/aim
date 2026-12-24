@@ -2,6 +2,11 @@
 # The build graph (crates/aim-build, docs/build.md).
 aim = "run --release --quiet --package aim-build --bin cargo-aim --"
 
+# Cargo's own outputs, tests included, stay out of `target/release`, where
+# `cargo aim build` publishes the host programs (docs/build.md, "Keys and stamps").
+[build]
+target-dir = "target/aim-host-build"
+
 [target.aarch64-linux-android]
 # The pinned NDK's clang for API 35, through a wrapper `cargo aim` writes
 # (the NDK's location is machine-specific; aim_paths::ndk_wrappers).

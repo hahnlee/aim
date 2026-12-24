@@ -237,13 +237,15 @@ cargo nodes of one kind share one cargo invocation (`host`, `hal`, `daemon`:
 the daemons build AOSP's binder crate with its `system` feature, the HALs
 without it, so they cannot share an invocation).
 
-Host batches compile in `target/aim-host-build/release`, separate from the public
-`target/release` commands. After Cargo succeeds, each executable is copied to a
+Cargo compiles in `target/aim-host-build` (`.cargo/config.toml`), for `cargo aim`
+and for a direct `cargo build` or `cargo test`, separate from the public
+`target/release` commands, which only `cargo aim build` writes: running the tests
+leaves the signed `linux-run` and its macOS grants alone (#3543). After Cargo succeeds, each executable is copied to a
 new sibling inode and atomically renamed into its public path. Running processes
 retain their old executable vnode; later Cargo compilation never writes that
 vnode or shares a hardlink with it (#1146). The public command paths and embedded
 signatures are preserved. This is executable publication, not an atomic boot
-cohort upgrade; ordinary direct `cargo build --release` is outside this publisher.
+cohort upgrade.
 
 The `generate-service-aidl` command calls the pinned service generator directly
 under the workspace build lock and original-image read lease. It rebuilds no
@@ -451,13 +453,11 @@ the system image's attachment and the user's translation cache
 (`~/Library/Caches/aim/translated`, whose entries are published
 atomically). Window mode's shims have bundle identifiers scoped to the
 data directory (docs/windows.md, "Identity"), so window-mode boots of two
-checkouts run side by side too. Run
-`target/release/cargo-aim` only through `cargo aim` or with the same
-`CARGO_TARGET_DIR`: it builds the host binaries it starts into cargo's
-target directory.
+checkouts run side by side too.
 
 `target` may be a link to a directory elsewhere (such as a per-worktree
-target directory), but then set `CARGO_TARGET_DIR` to its real path: tests
+target directory), but then set `CARGO_TARGET_DIR` to the real path of its
+`aim-host-build` (`cargo aim` refuses `target` itself): tests
 put guest directories under cargo's `CARGO_TARGET_TMPDIR` and hand them to
 linux-run, whose path maps do not match a host path that goes through a
 link (fd-relative calls such as `mkdirat` then fail with `EROFS`).
