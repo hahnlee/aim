@@ -716,6 +716,7 @@ const AT_RANDOM: u64 = 25;
 const AT_HWCAP2: u64 = 26;
 const AT_EXECFN: u64 = 31;
 const AT_SYSINFO_EHDR: u64 = 33;
+const AT_MINSIGSTKSZ: u64 = 51;
 
 const STACK_SIZE: u64 = 8 << 20;
 
@@ -782,8 +783,9 @@ pub fn build_stack(inp: &StackInputs) -> Result<u64, String> {
         id.gid[1] as u64,
     );
     let p = inp.program;
-    let auxv: [(u64, u64); 20] = [
+    let auxv: [(u64, u64); crate::sys::AUXV_LEN] = [
         (AT_SYSINFO_EHDR, vdso),
+        (AT_MINSIGSTKSZ, crate::sys::sigframe::STACK_NEEDED),
         (AT_HWCAP, hwcap),
         (AT_PAGESZ, PAGE),
         (AT_CLKTCK, 100),

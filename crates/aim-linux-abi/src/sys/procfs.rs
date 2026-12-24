@@ -67,6 +67,9 @@ pub enum Node {
     Denied(Option<u32>),
 }
 
+/// Entries of the auxiliary vector, with AT_NULL.
+pub const AUXV_LEN: usize = 21;
+
 /// The main thread's stack and argument areas, recorded by the loader.
 #[derive(Clone, Copy, Default)]
 pub struct StackInfo {
@@ -76,7 +79,7 @@ pub struct StackInfo {
     pub args: (u64, u64),
     pub env: (u64, u64),
     /// The auxiliary vector, up to AT_NULL (`mm->saved_auxv`).
-    pub auxv: [[u64; 2]; 20],
+    pub auxv: [[u64; 2]; AUXV_LEN],
 }
 
 /// The current program's; replaced when the process execs in place.
@@ -117,7 +120,7 @@ pub(super) fn fork_save(w: &mut super::fork_state::Writer) {
 pub(super) fn fork_restore(r: &mut super::fork_state::Reader) {
     if let Some((v, auxv)) = r.opt(|r| {
         let v = [(); 7].map(|_| r.u64());
-        (v, [(); 20].map(|_| [r.u64(), r.u64()]))
+        (v, [(); AUXV_LEN].map(|_| [r.u64(), r.u64()]))
     }) {
         note_stack(StackInfo {
             lo: v[0],

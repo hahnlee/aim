@@ -5,6 +5,9 @@
 //!
 //! SME and SME2 are never set: bionic's SME helpers would hold state in
 //! x18, which Darwin clobbers (ADR 0012, "Platform probes").
+//!
+//! PACA and PACG are never set: XNU disables the signing keys in a process
+//! that is not arm64e, and a process cannot set its keys (PR_PAC_RESET_KEYS).
 
 use std::ffi::CString;
 
@@ -69,8 +72,6 @@ pub fn host_hwcaps() -> (u64, u64) {
     set(arm("FEAT_FlagM"), 27, false);
     set(arm("FEAT_SSBS"), 28, false);
     set(arm("FEAT_SB"), 29, false);
-    set(arm("FEAT_PAuth"), 30, false); // PACA
-    set(arm("FEAT_PAuth"), 31, false); // PACG
     // AT_HWCAP2
     set(arm("FEAT_DPB2"), 0, true);
     set(arm("FEAT_FlagM2"), 7, true);

@@ -399,6 +399,52 @@ static void system_files(void) {
   CHECK(slurp("/proc/sys/kernel/osrelease", big, sizeof big) > 0 && !strcmp(big, release));
 }
 
+// AT_MINSIGSTKSZ covers what a signal frame takes from a stack, whatever the
+// alignment of its top.
+static uintptr_t frame_low;
+
+static void note_frame(int sig, siginfo_t* info, void* uc) { frame_low = (uintptr_t)info; }
+
+static void minimum_signal_stack(void) {
+  unsigned long min = getauxval(AT_MINSIGSTKSZ), most = 0;
+  static char stack[65536];
+  struct sigaction act = {.sa_sigaction = note_frame, .sa_flags = SA_SIGINFO | SA_ONSTACK}, old;
+  CHECK(sigaction(SIGUSR1, &act, &old) == 0);
+  stack_t before;
+  CHECK(sigaltstack(NULL, &before) == 0);
+  for (int skew = 0; skew < 16; skew++) {
+    stack_t alt = {.ss_sp = stack, .ss_size = sizeof stack - skew};
+    CHECK(sigaltstack(&alt, NULL) == 0);
+    frame_low = 0;
+    CHECK(raise(SIGUSR1) == 0 && frame_low > (uintptr_t)stack);
+    unsigned long used = (uintptr_t)stack + alt.ss_size - frame_low;
+    if (used > most) most = used;
+  }
+  CHECK(sigaltstack(&before, NULL) == 0 && sigaction(SIGUSR1, &old, NULL) == 0);
+  CHECK(most <= min && min - most < 16);
+}
+
+// A CPU that advertises pointer authentication signs with the process's keys;
+// one that does not has no keys to reset.
+static void pointer_authentication(void) {
+  unsigned long caps = getauxval(AT_HWCAP);
+  int changed = 0;
+  for (uintptr_t modifier = 1; modifier <= 16; modifier++) {
+    register uintptr_t pointer __asm__("x17") = (uintptr_t)note_frame;
+    register uintptr_t context __asm__("x16") = modifier;
+    __asm__("hint #8" : "+r"(pointer) : "r"(context));  // pacia1716
+    changed |= pointer != (uintptr_t)note_frame;
+  }
+  CHECK(changed == !!(caps & HWCAP_PACA));
+  errno = 0;
+  int reset = prctl(PR_PAC_RESET_KEYS, 0, 0, 0, 0);
+  if (caps & (HWCAP_PACA | HWCAP_PACG)) {
+    CHECK(reset == 0);
+  } else {
+    CHECK(reset == -1 && errno == EINVAL);
+  }
+}
+
 // The files of the process itself: its auxiliary vector, limits, CPU times
 // and personality.
 static void own_files(void) {
@@ -713,6 +759,8 @@ int main(int argc, char** argv) {
   RUN(vm_totals);
   RUN(system_files);
   RUN(own_files);
+  RUN(minimum_signal_stack);
+  RUN(pointer_authentication);
   RUN(own_directories_unprivileged);
   RUN(proc_dirs);
   RUN(mount_table);

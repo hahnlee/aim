@@ -164,7 +164,7 @@ pub use pidns::watch as watch_pid_namespace;
 pub use pidns::watch_init as watch_pid_namespace_init;
 pub(crate) use private_offset::{held as private_offsets_held, release as release_private_offsets};
 pub use process::set_exe;
-pub use procfs::{StackInfo, note_stack};
+pub use procfs::{AUXV_LEN, StackInfo, note_stack};
 pub use pstate::kernel_release;
 pub use ptrace::start as start_ptrace_agent;
 pub(crate) use signal::{install_host_handlers, repoke_self};

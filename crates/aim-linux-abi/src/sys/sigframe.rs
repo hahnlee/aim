@@ -45,6 +45,11 @@ const RESERVED_SIZE: u64 = 4096;
 /// `sizeof(struct rt_sigframe)`, 16-byte aligned.
 const FRAME_SIZE: u64 = MC_RESERVED + RESERVED_SIZE;
 const _: () = assert!(FRAME_SIZE == 4688 && FRAME_SIZE % 16 == 0);
+/// The frame record above the frame.
+const RECORD_SIZE: u64 = 16;
+/// AT_MINSIGSTKSZ: what `setup` takes from a stack at most, including the
+/// alignment of its top.
+pub const STACK_NEEDED: u64 = FRAME_SIZE + RECORD_SIZE + 16;
 
 /// Linux `siginfo_t` (128 bytes). The union starts at byte 16.
 #[repr(C)]
@@ -311,9 +316,9 @@ pub unsafe fn setup(cpu: &Cpu, d: &Delivery, alt: &mut AltStack) -> Result<Entry
             *alt = AltStack::DISABLED;
         }
     }
-    let record = sp.checked_sub(16).ok_or(crate::errno::EFAULT)? & !15;
+    let record = sp.checked_sub(RECORD_SIZE).ok_or(crate::errno::EFAULT)? & !15;
     let f = record.checked_sub(FRAME_SIZE).ok_or(crate::errno::EFAULT)? & !15;
-    let mut bytes = vec![0u8; (record + 16 - f) as usize];
+    let mut bytes = vec![0u8; (record + RECORD_SIZE - f) as usize];
     // SAFETY: caller contract; everything written lies in [f, record + 16).
     unsafe {
         let record = bytes.as_mut_ptr() as u64 + record - f;
