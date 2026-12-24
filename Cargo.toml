@@ -57,6 +57,8 @@ members = [
     "hal/gles",
     "hal/gnss",
     "hal/health",
+    "hal/modem",
+    "hal/modem/core",
     "hal/sensors",
     "hal/vulkan",
     "hal/tests/bluetooth-hci-client",
@@ -105,10 +107,12 @@ default-members = [
     "crates/aim-uplink",
     "crates/aimctl",
     "tools/android-image-extract",
-    # lmkd's policy and the task bridge's parcel reading, guest libraries,
-    # are built for the host too to run their tests.
+    # lmkd's policy, the task bridge's parcel reading and the modem's
+    # commands, guest libraries, are built for the host too to run their
+    # tests.
     "daemons/lmkd/core",
     "daemons/windows/core",
+    "hal/modem/core",
 ]
 resolver = "2"
 

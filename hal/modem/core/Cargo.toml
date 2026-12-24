@@ -1,0 +1,10 @@
+[package]
+name = "modem-core"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The AT command set of a modem without a SIM, independent of its port"
+
+# Built for the guest as part of `modem`, and for the host to run its tests
+# (a default member of the workspace).

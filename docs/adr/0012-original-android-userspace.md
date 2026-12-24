@@ -352,8 +352,13 @@ nothing unprivileged for it to drive ([vendor-hals.md](../vendor-hals.md)).
   service UUIDs onto `CBPeripheralManager`; macOS owns pairing. A USB dongle
   path can add Classic audio. The SCS-built Bluetooth JNI loads through the
   load-time rewrite, which turns its shadow-call-stack instructions.
+- **Radio:** the image's ranchu radio HAL, unmodified, over a modem of ours
+  (`hal/modem`, AT commands on a pty) that has no SIM and reaches no network
+  ([vendor-hals.md](../vendor-hals.md#radio)). The device declares telephony
+  because apps, Google's Dialer first, assume a phone's services; what the
+  modem lacks is reported as absent, never invented.
 
-Undeclared, so absent: telephony, NFC, vibrator (its HAL, and the
+Undeclared, so absent: NFC, vibrator (its HAL, and the
 framework's vibrator control service that only a vibrator HAL's vendor
 side calls), IR, UWB and Thread, plus `update_engine` and `snapuserd`
 (the image is pre-flattened).

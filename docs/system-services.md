@@ -580,8 +580,8 @@ Start times are the service's start plus its boot phases, first / second
 boot, in ms; calls are the binder transactions it received in the 2 idle
 minutes / Settings' start / Chrome's start.
 
-**Already off** on this device: ConsumerIr, MMS (no telephony feature),
-fingerprint, face and iris, HDMI-CEC, TV input and interactive apps,
+**Already off** on this device: ConsumerIr, fingerprint,
+face and iris, HDMI-CEC, TV input and interactive apps,
 tuner, broadcast radio, context hub, UWB, persistent data block and OEM
 lock (no `ro.frp.pst`), VR, Wear and Auto services, display offload,
 isolated compilation, contextual search and system captions (no
@@ -622,7 +622,7 @@ CPU up to idle. The three are removed since 2026-09-30.
 | --- | --- | --- | --- |
 | TradeInModeService | 2 / 7 | - | Phone trade-in evaluation (a read-only aconfig flag, `enableTradeInMode`). |
 | `soundtrigger_middleware`, `soundtrigger` | 4 / 4 | 0 | No hotword DSP (no sound trigger HAL): no modules. VoiceInteraction asks for them. |
-| `telephony.registry` (TelephonyRegistry) and `com.android.phone` | 2 / 1 | 0 | Tablets without telephony start both. Apps register telephony callbacks without checking the feature, so the registry stays unless replaced by a native one that never calls back. |
+| `telephony.registry` (TelephonyRegistry) and `com.android.phone` | 2 / 1 | 0 | The device is a phone without a SIM ([vendor-hals.md](vendor-hals.md#radio)): apps need both, and the phone process runs the radio. |
 | EmergencyAffordanceService | 0 / 2 | - | Emergency-call affordance of telephony. |
 | `reboot_readiness`, `system_update`, `updatelock`, `recovery` (RecoverySystemService), `dynamic_system` | 5 / 5 | 0 | OTA, recovery and dynamic system updates; factory reset (`rebootWipeUserData`) is the one path apps and Settings reach, which on the Mac is a new data image. |
 | `serial` (SerialService) | 1 / 1 | 0 | No serial ports. |
