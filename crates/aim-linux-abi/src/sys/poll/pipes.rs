@@ -20,7 +20,7 @@ unsafe extern "C" {
 
 /// The ends of a pipe or FIFO a descriptor holds, whose Darwin readiness
 /// differs from `pipe_poll`'s.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::sys) enum PipeEnd {
     Read,
     Write,
@@ -28,7 +28,7 @@ pub(in crate::sys) enum PipeEnd {
     Both,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::sys) struct Pipe {
     pub(in crate::sys) end: PipeEnd,
     /// A named FIFO, a pair of sockets to Darwin.
@@ -272,8 +272,16 @@ pub(in crate::sys) fn pipe(host: i32, kind: Option<&crate::sys::fdtab::Kind>) ->
     let status = unsafe {
         let mut status: libc::stat = std::mem::zeroed();
         (libc::fstat(host, &mut status) == 0).then_some(status)
+    }?;
+    pipe_of(host, &status)
+}
+
+/// The pipe ends of an untyped guest fd whose host descriptor `host` has
+/// `status`.
+pub(in crate::sys) fn pipe_of(host: i32, status: &libc::stat) -> Option<Pipe> {
+    if status.st_mode & libc::S_IFMT != libc::S_IFIFO {
+        return None;
     }
-    .filter(|status| status.st_mode & libc::S_IFMT == libc::S_IFIFO)?;
     // By its access mode.
     // SAFETY: F_GETFL on a host descriptor.
     let end = match unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_ACCMODE {

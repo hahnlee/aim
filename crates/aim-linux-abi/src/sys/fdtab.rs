@@ -30,8 +30,8 @@ mod fork_state;
 #[cfg(test)]
 pub(super) use export::export_fd;
 
+use borrow::{PLAIN, TABLE, clear_plain};
 pub use borrow::{Pinned, pin_guest, pin_guest_io, pin_guest_write};
-use borrow::{REGULAR_ACCESS, TABLE, clear_regular_access};
 pub(super) use borrow::{ashmem, bpf_description, pin_binder_ioctl, pin_private_mapping};
 #[cfg(test)]
 pub(super) use closing::BEFORE_EXEC_NATIVE_CLOSE;
@@ -361,7 +361,7 @@ pub(super) fn publish_existing(fd: i32) -> Result<(), crate::errno::Errno> {
     publish_slot(fd, false, false)
 }
 fn publish_slot(fd: i32, typed: bool, allocate: bool) -> Result<(), crate::errno::Errno> {
-    clear_regular_access(fd);
+    clear_plain(fd);
     // Past the limit are the layer's own hidden slots too.
     if allocate && fd as u64 >= super::cred::fd_limit() && !visible(fd) {
         return Err(crate::errno::from_darwin(libc::EMFILE));
@@ -385,7 +385,7 @@ pub fn require_guest_visible(fd: i32) -> Result<(), crate::errno::Errno> {
     super::fd_visibility::require(fd)
 }
 pub fn withdraw_guest(fd: i32) -> Result<(), crate::errno::Errno> {
-    clear_regular_access(fd);
+    clear_plain(fd);
     set_slow(fd, true);
     super::fd_visibility::withdraw(fd).map(|_| ())
 }
@@ -398,7 +398,7 @@ pub fn insert(fd: i32, kind: Kind) {
     };
     let install = || {
         let mut table = TABLE.write();
-        clear_regular_access(fd);
+        clear_plain(fd);
         table.insert(fd, kind)
     };
     let previous = match native {
@@ -422,7 +422,7 @@ pub fn get(fd: i32) -> Option<Kind> {
 /// The guest closed `fd` (or is about to replace it with dup2).
 pub fn on_close(fd: i32) {
     epoll::on_close(fd);
-    clear_regular_access(fd);
+    clear_plain(fd);
     super::fuse_client::close(fd);
     super::fasync::on_close(fd);
     if super::fuse_device::is_device(fd) {
@@ -605,7 +605,7 @@ fn adopt_inherited() {
 /// execve in place: the kept fds this process holds as plain fds (a fork
 /// child's evdev fds, say) get their Linux state, as in a new process.
 pub fn adopt_plain() {
-    for (fd, slot) in REGULAR_ACCESS.iter().enumerate() {
+    for (fd, slot) in PLAIN.iter().enumerate() {
         slot.store(0, Ordering::Relaxed);
         super::attrs::forget_write_mode(fd as i32);
     }

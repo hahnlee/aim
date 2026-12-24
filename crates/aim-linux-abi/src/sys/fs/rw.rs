@@ -91,7 +91,7 @@ fn read_pinned(pin: fdtab::Pinned, iov: &[libc::iovec], _scalar: bool) -> Option
         && pin.regular_access().is_none()
         && crate::sys::fork::native::enabled()
         && let Some(th) = crate::sys::thread::current()
-        && (crate::sys::poll::pipe(actual, pin.kind()).is_some() || net::can_pause_read(&pin))
+        && (pin.pipe().is_some() || net::can_pause_read(&pin))
     {
         let mut held = pin;
         loop {
@@ -116,8 +116,7 @@ fn read_once(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> i64 {
     special_read_kernel(pin, iov).unwrap_or_else(|| {
         // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
         let fd = pin.descriptor().as_raw_fd();
-        if pin.regular_access().is_none()
-            && let Some(pipe) = crate::sys::poll::pipe(fd, pin.kind())
+        if let Some(pipe) = pin.pipe()
             && let Some(result) = crate::sys::poll::fifo_end(pipe, fd)
         {
             return result;
@@ -174,20 +173,27 @@ pub(super) fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
         ));
     }
     Some(special_write_kernel(&pin, iov).unwrap_or_else(|| {
+        let write = |iov: &[libc::iovec]| {
+            // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
+            errno::check(unsafe {
+                match iov {
+                    [buf] => blocking::write(actual, buf.iov_base, buf.iov_len),
+                    _ => blocking::writev(actual, iov.as_ptr(), iov.len() as i32),
+                }
+            } as i64)
+        };
+        if pin.pipe().is_some() {
+            let result = write(iov);
+            if result == -(errno::EPIPE as i64) {
+                crate::sys::poll::raise_sigpipe(actual);
+            }
+            return result;
+        }
         let iov = match charge_iov(actual, iov) {
             Ok(iov) => iov,
             Err(error) => return error,
         };
-        let result = errno::check(unsafe {
-            match &iov[..] {
-                [buf] => blocking::write(actual, buf.iov_base, buf.iov_len),
-                _ => blocking::writev(actual, iov.as_ptr(), iov.len() as i32),
-            }
-        } as i64);
-        if result == -(errno::EPIPE as i64) {
-            crate::sys::poll::raise_sigpipe(actual);
-        }
-        attrs::written(actual, crate::sys::dma_heap::refused(actual, result))
+        attrs::written(actual, crate::sys::dma_heap::refused(actual, write(&iov)))
     }))
 }
 
@@ -294,7 +300,7 @@ fn pio_pinned(pin: &fdtab::Pinned, buf: u64, len: usize, pos: i64, write: bool) 
 }
 
 pub(super) fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> {
-    if pin.regular_access().is_some() && pin.kind().is_none() {
+    if (pin.regular_access().is_some() || pin.pipe().is_some()) && pin.kind().is_none() {
         return None;
     }
     if pin.socket_allowed() && matches!(pin.kind(), Some(Kind::Sock(_))) {
@@ -363,7 +369,7 @@ pub(super) fn special_read_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> O
 }
 
 pub(super) fn special_write_kernel(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i64> {
-    if pin.regular_access().is_some() && pin.kind().is_none() {
+    if (pin.regular_access().is_some() || pin.pipe().is_some()) && pin.kind().is_none() {
         return None;
     }
     if pin.socket_allowed() && matches!(pin.kind(), Some(Kind::Sock(_))) {
@@ -601,6 +607,11 @@ pub(super) fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), er
     } else if let Some(Kind::Regular(description)) = pin.kind() {
         let mode = description.flags & 3;
         if mode == 3 || write && mode == 0 || !write && mode == 1 {
+            return Err(EBADF);
+        }
+    } else if let Some(pipe) = pin.pipe() {
+        use crate::sys::poll::PipeEnd;
+        if pipe.end == if write { PipeEnd::Read } else { PipeEnd::Write } {
             return Err(EBADF);
         }
     } else if let Some(mode) = pin.regular_access() {

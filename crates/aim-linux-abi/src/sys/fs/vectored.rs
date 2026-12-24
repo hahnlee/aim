@@ -156,7 +156,7 @@ pub(super) fn writable_iov<'a>(
         Some(Kind::Sock(s)) if s.framed() => return Err(errno::EFAULT),
         Some(Kind::Sock(s)) if !s.stream() => return Ok(Cow::Borrowed(iov)),
         Some(Kind::Sock(_)) => true,
-        kind if crate::sys::poll::pipe(fd, kind).is_some() => true,
+        _ if pin.pipe().is_some() => true,
         Some(
             Kind::Regular(_)
             | Kind::Memory(_)
@@ -261,7 +261,7 @@ pub fn vmsplice(a: [u64; 6]) -> i64 {
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
-    let end = crate::sys::poll::pipe(pin.descriptor().as_raw_fd(), pin.kind()).map(|pipe| pipe.end);
+    let end = pin.pipe().map(|pipe| pipe.end);
     let v = match crate::sys::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,

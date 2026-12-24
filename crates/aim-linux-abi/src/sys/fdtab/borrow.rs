@@ -1,6 +1,7 @@
 //! Descriptors pinned for the time of a call.
 
 use super::*;
+use crate::sys::poll::{Pipe, PipeEnd};
 
 /// A stable host open description and retained Linux owner, captured together
 /// under lifecycle admission. Blocking I/O never holds the lifecycle lock.
@@ -11,7 +12,52 @@ pub struct Pinned {
     pub(super) socket_allowed: bool,
     pub(super) fuse: Option<Arc<crate::sys::fuse_client::Open>>,
     borrowed: Option<Borrow>,
-    pub(super) regular_access: Option<i32>,
+    pub(super) plain: Option<Plain>,
+}
+
+/// What an fd without Linux state is on the host, as far as I/O on it asks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Plain {
+    /// A regular file, with its access mode.
+    Regular(i32),
+    Pipe(Pipe),
+}
+
+impl Plain {
+    const PIPE: u8 = 0x80;
+    const NAMED: u8 = 0x40;
+
+    /// Never 0.
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Regular(access) => access as u8 + 1,
+            Self::Pipe(pipe) => {
+                Self::PIPE | if pipe.named { Self::NAMED } else { 0 } | pipe.end as u8
+            }
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => None,
+            _ if byte & Self::PIPE == 0 => Some(Self::Regular(byte as i32 - 1)),
+            _ => Some(Self::Pipe(Pipe {
+                named: byte & Self::NAMED != 0,
+                end: [PipeEnd::Read, PipeEnd::Write, PipeEnd::Both][(byte & 3) as usize],
+            })),
+        }
+    }
+
+    /// What is known of `fd`; the caller has found no Linux state for it.
+    pub(super) fn known(fd: i32) -> Option<Self> {
+        Self::from_byte(PLAIN.get(fd as usize)?.load(Ordering::Relaxed))
+    }
+
+    fn note(self, fd: i32) {
+        if let Some(slot) = PLAIN.get(fd as usize) {
+            slot.store(self.to_byte(), Ordering::Relaxed);
+        }
+    }
 }
 
 impl Pinned {
@@ -57,7 +103,17 @@ impl Pinned {
         self.socket_allowed && self.borrowed.is_some()
     }
     pub fn regular_access(&self) -> Option<i32> {
-        self.regular_access
+        match self.plain {
+            Some(Plain::Regular(access)) => Some(access),
+            _ => None,
+        }
+    }
+    /// The pipe or FIFO this is, if it is one.
+    pub(in crate::sys) fn pipe(&self) -> Option<Pipe> {
+        match self.plain {
+            Some(Plain::Pipe(pipe)) => Some(pipe),
+            _ => None,
+        }
     }
 }
 
@@ -128,12 +184,16 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
     let mut inherited_file = false;
     let mut socket_allowed = false;
     let mut fuse = None;
+    let mut plain = None;
     let descriptor = aim_storage::private_fd::PrivateFd::allocate(|| {
         require_guest_visible(fd).map_err(std::io::Error::from_raw_os_error)?;
         // Binder sockets and verified regular files have known types. Keep the duplicate
         // through blocking IPC, but skip host type discovery under lifecycle.
         kind = get(fd);
-        if !matches!(kind, Some(Kind::Binder(_) | Kind::Regular(_))) {
+        if kind.is_none() {
+            plain = Plain::known(fd).filter(|plain| matches!(plain, Plain::Pipe(_)));
+        }
+        if plain.is_none() && !matches!(kind, Some(Kind::Binder(_) | Kind::Regular(_))) {
             // Only a descriptor the table does not know needs its host type.
             let is_socket = if kind.is_none() {
                 let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -149,6 +209,10 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
                     crate::sys::dir::adopt_directory(fd)
                         .map_err(std::io::Error::from_raw_os_error)?;
                     kind = get(fd);
+                } else if let Some(pipe) = crate::sys::poll::pipe_of(fd, &stat) {
+                    let found = Plain::Pipe(pipe);
+                    found.note(fd);
+                    plain = Some(found);
                 }
                 is_socket
             } else {
@@ -204,7 +268,7 @@ pub fn pin_guest(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         socket_allowed,
         fuse,
         borrowed: None,
-        regular_access: None,
+        plain,
     })
 }
 
@@ -217,14 +281,14 @@ static BORROWS: LazyLock<Box<[std::sync::atomic::AtomicU32]>> = LazyLock::new(||
         .collect()
 });
 
-// Only plain host regular descriptions qualify. Owners are checked on every
-// pin, before this cache; installation and exec adoption also invalidate it.
-// The borrow serializes descriptor replacement; type/access mode are immutable.
-// Zero is unknown; otherwise the value is O_ACCMODE + 1.
-pub(super) static REGULAR_ACCESS: [AtomicU8; SLOW_FDS] = [const { AtomicU8::new(0) }; SLOW_FDS];
+// What plain host descriptions are ([`Plain::to_byte`]; zero is unknown).
+// Owners are checked on every pin, before this cache; installation and exec
+// adoption also invalidate it. The borrow, or for a pipe the lifecycle lock,
+// serializes descriptor replacement; type/access mode are immutable.
+pub(super) static PLAIN: [AtomicU8; SLOW_FDS] = [const { AtomicU8::new(0) }; SLOW_FDS];
 
-pub(super) fn clear_regular_access(fd: i32) {
-    if let Some(slot) = REGULAR_ACCESS.get(fd as usize) {
+pub(super) fn clear_plain(fd: i32) {
+    if let Some(slot) = PLAIN.get(fd as usize) {
         slot.store(0, Ordering::Relaxed);
     }
     crate::sys::private_offset::forget(fd);
@@ -252,9 +316,7 @@ impl Drop for Borrow {
 /// while this thread alone owns the fd table. Otherwise keep a duplicate:
 /// a concurrent close must not wait on VM or pager work.
 pub(in crate::sys) fn pin_private_mapping(fd: i32) -> Result<Pinned, crate::errno::Errno> {
-    if REGULAR_ACCESS
-        .get(fd as usize)
-        .is_some_and(|a| a.load(Ordering::Relaxed) == libc::O_RDONLY as u8 + 1)
+    if Plain::known(fd) == Some(Plain::Regular(libc::O_RDONLY))
         && !crate::sys::shared_files::active()
         && crate::sys::thread::alone()
     {
@@ -318,7 +380,7 @@ pub fn pin_guest_write(fd: i32) -> Result<Pinned, crate::errno::Errno> {
                 socket_allowed: true,
                 fuse: None,
                 borrowed: Some(borrow),
-                regular_access: None,
+                plain: None,
             });
         }
     }
@@ -330,32 +392,35 @@ pub fn pin_guest_write(fd: i32) -> Result<Pinned, crate::errno::Errno> {
 /// a closer waits for the borrow (regular file I/O always finishes). Other fds,
 /// which can block indefinitely, get a duplicate.
 pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
-    use std::sync::atomic::Ordering;
     let Some(borrow) = try_borrow(fd) else {
         return pin_guest(fd);
     };
     require_guest_visible(fd)?;
     let kind = get(fd);
-    let cached = REGULAR_ACCESS[fd as usize].load(Ordering::Relaxed);
+    let known = Plain::known(fd);
+    if kind.is_none() && matches!(known, Some(Plain::Pipe(_))) {
+        drop(borrow);
+        return pin_guest(fd);
+    }
     // A regular file description, or a plain fd found regular since it was
     // published, is no FUSE marker socket: only others are asked (a
     // getsockopt).
-    let regular = matches!(kind, Some(Kind::Regular(_))) || cached != 0 && kind.is_none();
+    let regular = matches!(kind, Some(Kind::Regular(_))) || known.is_some() && kind.is_none();
     if !matches!(kind, None | Some(Kind::Regular(_)))
         || crate::sys::fuse_client::get(fd).is_some()
         || !regular && crate::sys::fuse_device::is_typed(fd)
     {
-        clear_regular_access(fd);
+        clear_plain(fd);
         drop(borrow);
         return pin_guest(fd);
     }
     // Regular descriptions are checked at open, import and exec restore.
     // The borrow prevents replacement until this operation returns.
-    let access = if kind.is_some() {
-        clear_regular_access(fd);
+    let plain = if kind.is_some() {
+        clear_plain(fd);
         None
-    } else if cached != 0 {
-        Some(cached as i32 - 1)
+    } else if known.is_some() {
+        known
     } else {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut stat) } < 0 {
@@ -369,7 +434,7 @@ pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         if flags < 0 {
             return Err(crate::errno::last());
         }
-        let access = flags & libc::O_ACCMODE;
+        let found = Plain::Regular(flags & libc::O_ACCMODE);
         // Serialize cache publication with Linux owner installation.
         let table = TABLE.read();
         if table.contains_key(&fd) {
@@ -377,8 +442,8 @@ pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
             drop(borrow);
             return pin_guest(fd);
         }
-        REGULAR_ACCESS[fd as usize].store(access as u8 + 1, Ordering::Relaxed);
-        Some(access)
+        found.note(fd);
+        Some(found)
     };
     Ok(Pinned {
         source: fd,
@@ -387,7 +452,7 @@ pub fn pin_guest_io(fd: i32) -> Result<Pinned, crate::errno::Errno> {
         socket_allowed: false,
         fuse: None,
         borrowed: Some(borrow),
-        regular_access: access,
+        plain,
     })
 }
 
