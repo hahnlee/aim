@@ -526,6 +526,13 @@ fn a_peers_thread_stop_and_kill_succeed() {
     check("peer_thread_stop_kill");
 }
 
+/// Signals to a stopped peer return at once and wait for its SIGCONT, but
+/// SIGKILL ends it (#2980).
+#[test]
+fn signals_to_a_stopped_peer_wait_for_sigcont() {
+    check("peer_stopped_signals");
+}
+
 /// SIGCHLD, waitid and waitpid report a child killed by a signal, one
 /// Darwin cannot carry too, and an exit of 128 + a signal as an exit
 /// (#2773).

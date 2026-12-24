@@ -261,6 +261,7 @@ pub fn begin_group_exit() {
     {
         await_group_exit();
     }
+    super::procrec::set_exiting();
     // A fatal host fault can interrupt a table writer. Never wait for
     // that lock here. Request a stop at the next guest boundary. Sending
     // a carrier to every peer can race synchronous faults in _sigtramp.

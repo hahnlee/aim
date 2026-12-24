@@ -12,9 +12,10 @@
 //! peer held here: the tracer exited (or execed, which Darwin cannot run
 //! with the connection open).
 
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
+use super::signals;
 use super::tracee::{self, Traced};
 use crate::sys::fork_state::{Reader, Writer};
 use crate::sys::{fdtab, misc, procfs, smaps, thread};
@@ -22,7 +23,6 @@ use crate::sys::{fdtab, misc, procfs, smaps, thread};
 mod requests;
 
 use requests::handle;
-pub(super) use requests::signals_answered;
 
 pub(super) const SEIZE: u32 = 1;
 pub(super) const INTERRUPT: u32 = 2;
@@ -104,10 +104,8 @@ unsafe extern "C" {
 static OWN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// Whether this process listens.
 static LISTENING: Mutex<bool> = Mutex::new(false);
-/// SIGNAL requests taken and not yet answered ([`signals_answered`]).
-static SIGNALS: Answers = Answers::new();
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -348,6 +346,7 @@ extern "C" fn rung(_: *mut libc::c_void) {
 }
 
 pub(crate) fn answer_request() {
+    signals::take_posted();
     let mut listening = lock(&LISTENING);
     if *listening {
         return;
@@ -549,75 +548,18 @@ fn connection(fd: i32) {
             }
             continue;
         }
-        let sent = if op != SIGNAL {
-            send(fd, &handle(op, &mut r, peer))
-        } else if let Some(answering) = SIGNALS.begin() {
-            let sent = send(fd, &signal(&mut r));
-            drop(answering);
-            sent
-        } else {
-            // The group is exiting: the signal is dropped, as Linux drops
-            // it then, and kill succeeds.
-            send(fd, &reply(0, |w| w.i32(0)))
-        };
-        if !sent {
+        if op == SIGNAL {
+            // A connection of its own: the sender's traces outlive it.
+            signals::serve(fd, &mut r);
+            close(fd);
+            return;
+        }
+        if !send(fd, &handle(op, &mut r, peer)) {
             break;
         }
     }
     close(fd);
     tracee::tracer_gone(peer);
-}
-
-/// A SIGNAL request: the result, then the SIGKILL or SIGSTOP (or 0) the
-/// sender raises on this process ([`super::remote_signal`]).
-fn signal(r: &mut Reader) -> Vec<u8> {
-    let tid = r.i32();
-    let mut info = crate::sys::sigframe::Siginfo::new(r.i32(), r.i32());
-    for f in &mut info.fields {
-        *f = r.u64();
-    }
-    let (result, raise) = crate::sys::signal::from_peer(tid, info);
-    reply(result, |w| w.i32(raise.unwrap_or(0)))
-}
-
-/// Requests taken and not yet answered, until this process ends.
-struct Answers {
-    /// The requests being answered, and whether the process is ending.
-    state: Mutex<(usize, bool)>,
-    done: Condvar,
-}
-/// A request from its taking until its reply is sent.
-struct Answering<'a>(&'a Answers);
-impl Answers {
-    const fn new() -> Self {
-        Answers {
-            state: Mutex::new((0, false)),
-            done: Condvar::new(),
-        }
-    }
-    /// None once the process is ending: what arrives then is not waited
-    /// for, so a stream of requests cannot hold the exit back.
-    fn begin(&self) -> Option<Answering<'_>> {
-        let mut state = lock(&self.state);
-        if state.1 {
-            return None;
-        }
-        state.0 += 1;
-        Some(Answering(self))
-    }
-    fn end(&self) {
-        let mut state = lock(&self.state);
-        state.1 = true;
-        while state.0 != 0 {
-            state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-}
-impl Drop for Answering<'_> {
-    fn drop(&mut self) {
-        lock(&self.0.state).0 -= 1;
-        self.0.done.notify_all();
-    }
 }
 
 /// Deliver before consuming a status: removing the last exit report lets

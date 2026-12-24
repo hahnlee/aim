@@ -14,6 +14,8 @@
 //!   mapping;
 //! - the process's `total_vm`, `data_vm` and `hiwater_vm` as the layer
 //!   counts them (`vm_account`), for `/proc/<pid>/status` and `stat`;
+//! - whether it began to exit, when a stop no longer takes effect
+//!   (`ptrace::raise`);
 //! - the signal that killed it, when Darwin cannot carry it and the
 //!   process exits instead (`signal::die`), for its parent's wait;
 //! - the pages of the main thread's stack that hold its argument and
@@ -55,6 +57,8 @@ struct Header {
     /// The Linux signal that killed the process, when it exited 128 + it
     /// because Darwin cannot carry it; else 0.
     fatal: AtomicI32,
+    /// Not 0 once the process began to exit.
+    exiting: AtomicI32,
 }
 
 #[repr(C)]
@@ -112,6 +116,9 @@ const _: () = assert!(std::mem::offset_of!(Header, vm) as u64 == VM_AT);
 /// Offset of the fatal signal in the header.
 const FATAL_AT: u64 = 88;
 const _: () = assert!(std::mem::offset_of!(Header, fatal) as u64 == FATAL_AT);
+/// Offset of the exit mark in the header.
+const EXITING_AT: u64 = 92;
+const _: () = assert!(std::mem::offset_of!(Header, exiting) as u64 == EXITING_AT);
 
 /// The string pages mapped from the record: start and end.
 static MAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -289,6 +296,21 @@ pub fn fatal_of(pid: i32) -> Option<i32> {
     (sig != 0).then_some(sig)
 }
 
+/// Record that this process began to exit; async-signal-safe.
+pub fn set_exiting() {
+    if let Some(t) = table() {
+        t.header.exiting.store(1, SeqCst);
+    }
+}
+
+/// Whether process `pid` began to exit, or left the namespace since.
+pub fn exiting(pid: i32) -> bool {
+    match open(pid) {
+        Some(record) => read_at(&record, EXITING_AT, 4).iter().any(|&b| b != 0),
+        None => !super::pidns::contains(pid),
+    }
+}
+
 /// Whether the mapping at `addr` is the string pages, which a fork copies.
 pub fn is_strings(addr: u64) -> bool {
     (MAPPED[0].load(Relaxed)..MAPPED[1].load(Relaxed)).contains(&addr)
@@ -389,15 +411,22 @@ pub fn gone(tid: i32) {
     }
 }
 
-/// The process `pid` is gone: drop its record and its agent's socket.
+/// The process `pid` is gone: drop its record, its agent's socket and the
+/// signals posted to it.
 pub fn forget(pid: i32) {
     if let Some(dir) = super::cred::by_pid_dir()
         && let Err(e) = aim_storage::process_record::retire(dir, pid)
     {
         crate::diag!("process record retirement: {e}");
     }
-    if let Some(p) = super::ptrace::socket_path(pid) {
-        let _ = std::fs::remove_file(p);
+    for path in [
+        super::ptrace::socket_path(pid),
+        super::ptrace::posted_path(pid),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = std::fs::remove_file(path);
     }
 }
 

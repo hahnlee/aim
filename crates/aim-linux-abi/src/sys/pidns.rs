@@ -704,6 +704,11 @@ pub fn running(pid: i32) -> bool {
     bsd_info(pid).is_some_and(|i| i.pbi_status != libc::SZOMB)
 }
 
+/// Whether host process `pid` is stopped, its agent with it.
+pub fn stopped(pid: i32) -> bool {
+    bsd_info(pid).is_some_and(|i| i.pbi_status == libc::SSTOP)
+}
+
 /// Whether host process `pid` has exited or is exiting, and is not reaped.
 pub fn ending(pid: i32) -> bool {
     // <sys/proc_info.h>: the process is working its way in exit().

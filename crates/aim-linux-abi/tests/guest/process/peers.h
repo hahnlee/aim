@@ -358,6 +358,88 @@ static void peer_thread_stop_kill(void) {
   printf("ok peer_thread_stop_kill\n");
 }
 
+// Signals to a stopped peer (signal(7), tgkill(2)): the send returns at
+// once, whether or not the peer was signalled before; they stay pending in
+// order until SIGCONT, and SIGKILL ends the peer without one.
+static void on_stopped_signal(int sig, siginfo_t* si, void* uc) {
+  (void)uc;
+  int r[4] = {sig, si->si_code, si->si_value.sival_int, gettid()};
+  write(stop_kill_out, r, sizeof(r));
+}
+static void stopped_peer_sends(pid_t child, pid_t tid, int out, int base) {
+  int st;
+  CHECK(kill(child, SIGSTOP) == 0, "SIGSTOP: errno %d", errno);
+  CHECK(waitpid(child, &st, WUNTRACED) == child && WIFSTOPPED(st), "stopped: %#x", st);
+  struct timespec from, to;
+  clock_gettime(CLOCK_MONOTONIC, &from);
+  for (int i = 0; i < 3; i++)
+    CHECK(sigqueue(child, SIGRTMIN + 1, (union sigval){.sival_int = base + i}) == 0,
+          "sigqueue: errno %d", errno);
+  CHECK(syscall(SYS_tgkill, child, tid, SIGRTMIN + 2) == 0, "tgkill: errno %d", errno);
+  clock_gettime(CLOCK_MONOTONIC, &to);
+  long ms = (to.tv_sec - from.tv_sec) * 1000 + (to.tv_nsec - from.tv_nsec) / 1000000;
+  CHECK(ms < 1000, "sends took %ld ms", ms);
+  struct pollfd p = {.fd = out, .events = POLLIN};
+  CHECK(poll(&p, 1, 100) == 0, "delivered while stopped");
+  CHECK(kill(child, SIGCONT) == 0, "SIGCONT: errno %d", errno);
+  int queued = 0, directed = 0;
+  for (int i = 0; i < 4; i++) {
+    int r[4];
+    CHECK(read(out, r, sizeof(r)) == sizeof(r), "handled");
+    if (r[0] == SIGRTMIN + 1) {
+      CHECK(r[1] == SI_QUEUE && r[2] == base + queued, "code %d value %d, sent %d", r[1], r[2],
+            base + queued);
+      queued++;
+    } else {
+      CHECK(r[0] == SIGRTMIN + 2 && r[1] == SI_TKILL && r[3] == tid, "got %d code %d on %d", r[0],
+            r[1], r[3]);
+      directed++;
+    }
+  }
+  CHECK(queued == 3 && directed == 1, "queued %d directed %d", queued, directed);
+}
+static void peer_stopped_signals(void) {
+  int out[2];
+  CHECK(pipe(out) == 0, "pipe");
+  pid_t child = fork();
+  CHECK(child >= 0, "fork");
+  if (child == 0) {
+    close(out[0]);
+    stop_kill_out = out[1];
+    struct sigaction sa = {.sa_sigaction = on_stopped_signal, .sa_flags = SA_SIGINFO};
+    // One handler at a time, so that the order is the queue's.
+    sigfillset(&sa.sa_mask);
+    sigaction(SIGRTMIN + 1, &sa, NULL);
+    sigaction(SIGRTMIN + 2, &sa, NULL);
+    pthread_t t;
+    if (pthread_create(&t, NULL, stop_kill_worker, NULL) != 0) _exit(9);
+    // The queued signals are the worker's alone, which takes them in order.
+    sigset_t rt;
+    sigemptyset(&rt);
+    sigaddset(&rt, SIGRTMIN + 1);
+    pthread_sigmask(SIG_BLOCK, &rt, NULL);
+    pthread_join(t, NULL);
+  }
+  close(out[1]);
+  pid_t tid;
+  CHECK(read(out[0], &tid, sizeof(tid)) == sizeof(tid) && tid != child, "worker tid %d", tid);
+  usleep(50000);
+  stopped_peer_sends(child, tid, out[0], 10);
+  CHECK(syscall(SYS_tgkill, child, tid, SIGRTMIN + 2) == 0, "tgkill: errno %d", errno);
+  int r[4];
+  CHECK(read(out[0], r, sizeof(r)) == sizeof(r) && r[0] == SIGRTMIN + 2, "handled");
+  stopped_peer_sends(child, tid, out[0], 20);
+  close(out[0]);
+  int st;
+  CHECK(kill(child, SIGSTOP) == 0, "SIGSTOP: errno %d", errno);
+  CHECK(waitpid(child, &st, WUNTRACED) == child && WIFSTOPPED(st), "stopped: %#x", st);
+  CHECK(syscall(SYS_tgkill, child, tid, SIGSTOP) == 0, "tgkill SIGSTOP: errno %d", errno);
+  CHECK(syscall(SYS_tgkill, child, tid, SIGKILL) == 0, "tgkill SIGKILL: errno %d", errno);
+  CHECK(waitpid(child, &st, 0) == child, "waitpid: errno %d", errno);
+  CHECK(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL, "status %#x", st);
+  printf("ok peer_stopped_signals\n");
+}
+
 // A signal to a child that exited and is not yet reaped succeeds, as
 // kill(2) of a zombie does, also for one only its agent could carry.
 static void peer_zombie_signal(void) {
