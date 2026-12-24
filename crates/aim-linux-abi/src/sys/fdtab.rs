@@ -694,6 +694,7 @@ pub fn kqueue_fds() -> Vec<i32> {
 pub fn after_fork_child() -> Result<(), crate::errno::Errno> {
     super::display::init();
     super::host_descriptors::init();
+    super::net::after_fork_child();
     super::memfd::after_fork_child()?;
     epoll::after_fork_child()?;
     inotify::after_fork_child()?;

@@ -45,20 +45,21 @@ fn next(records: usize) -> u32 {
     (2 * records).clamp(FEW, LIMIT - 1) as u32
 }
 
-struct Entry {
-    index: usize,
+pub(super) struct Entry {
+    pub(super) index: usize,
     cookie: u64,
     written: u64,
     /// AF_INET or AF_INET6: only such a socket has cgroup records.
-    inet: bool,
+    pub(super) inet: bool,
     suspect: bool,
 }
 
 /// Darwin lists every AF_UNIX socket, one in a message included. It lists
 /// other processes' INET sockets to entitled processes only, and none whose
-/// connection was reset, so those are looked for among the processes'
-/// descriptors. One on its way between two of them could be missed: it is
-/// dead if it is still missing at the next sweep and nobody received it.
+/// connection was reset, so those are dead without a holder
+/// ([`crate::socket_state::SocketState::holders`]). One on its way between two processes has none
+/// either: it is dead if that is still so at the next sweep and nobody
+/// received it.
 pub(super) fn sweep(dir: &Path) -> io::Result<()> {
     let region = InodeState::open(dir)?;
     let last = region.socket_sweep();
@@ -94,21 +95,13 @@ pub(super) fn sweep(dir: &Path) -> io::Result<()> {
             unlisted.push((key, entry));
         }
     }
-    let held = if unlisted.is_empty() {
-        HashSet::new()
-    } else {
-        let mut held = HashSet::new();
-        held_sockets(|_, cookie| {
-            held.insert(cookie);
-        })?;
-        held
-    };
     let mut stripe = stripe(dir)?;
     let mut suspects = HashMap::new();
     for (key, entry) in unlisted {
-        let suspect = !held.contains(&entry.cookie);
+        let state = &region.sockets()[entry.index];
+        let suspect = state.holders().is_some_and(|holders| holders.is_empty());
         // Receiving it cleared the mark.
-        if suspect && entry.suspect && region.sockets()[entry.index].suspect.load(Relaxed) {
+        if suspect && entry.suspect && state.suspect.load(Relaxed) {
             dead.insert(key);
         } else {
             suspects.insert(key, suspect);
@@ -147,7 +140,7 @@ pub(super) fn is_groups(bytes: &[u8; BLOCK]) -> bool {
     &bytes[..8] == b"SOCKCG01"
 }
 
-fn entries(
+pub(super) fn entries(
     region: &InodeState,
     stripe: &mut MemoryStripe<BLOCK>,
 ) -> io::Result<HashMap<[u8; 40], Entry>> {
@@ -193,43 +186,57 @@ pub(super) struct Listed {
     /// Its protocol control block, and the one it is connected to or 0.
     pub(super) pcb: u64,
     pub(super) peer: u64,
+    /// The bytes queued to receive.
+    pub(super) queued: u32,
 }
+
+const STREAM: &CStr = c"net.local.stream.pcblist64";
+pub(super) const DGRAM: &CStr = c"net.local.dgram.pcblist64";
 
 /// The system's AF_UNIX sockets by address, and the count of those made.
 pub(super) fn unix_sockets() -> io::Result<(HashMap<u64, Listed>, u64)> {
+    let mut sockets = HashMap::new();
+    let mut made = 0;
+    for name in [STREAM, DGRAM] {
+        made = list(name, |address, listed| {
+            sockets.insert(address, listed);
+        })?;
+    }
+    Ok((sockets, made))
+}
+
+/// Calls `each` with the AF_UNIX sockets of list `name` and their addresses.
+/// The count of all those made.
+pub(super) fn list(name: &CStr, mut each: impl FnMut(u64, Listed)) -> io::Result<u64> {
     /// sizeof(struct xunpgen), around the list, and offsetof(.xug_gen).
     const XUNPGEN: usize = 24;
     const XUG_GEN: usize = 8;
-    /// offsetof(struct xunpcb64, xu_unpp), (.xunp_socket), (.xunp_conn) and
-    /// (.xunp_gencnt).
+    /// offsetof(struct xunpcb64, xu_unpp), (.xunp_socket), (.xunp_conn),
+    /// (.xunp_gencnt) and (.xu_socket.so_rcv.sb_cc).
     const PCB: usize = 4;
     const SOCKET: usize = 28;
     const PEER: usize = 52;
     const GENCNT: usize = 92;
-    let mut sockets = HashMap::new();
-    let mut made = 0;
-    for name in [c"net.local.stream.pcblist64", c"net.local.dgram.pcblist64"] {
-        let list = sysctl(name)?;
-        made = word(&list, XUG_GEN)?;
-        let mut at = XUNPGEN;
-        loop {
-            let len = word(&list, at)? as u32 as usize;
-            if len == XUNPGEN {
-                break;
-            }
-            if len < GENCNT + 8 {
-                return Err(malformed());
-            }
-            let listed = Listed {
-                generation: word(&list, at + GENCNT)?,
-                pcb: word(&list, at + PCB)?,
-                peer: word(&list, at + PEER)?,
-            };
-            sockets.insert(word(&list, at + SOCKET)?, listed);
-            at += len;
+    const QUEUED: usize = 672;
+    let list = sysctl(name)?;
+    let mut at = XUNPGEN;
+    loop {
+        let len = word(&list, at)? as u32 as usize;
+        if len == XUNPGEN {
+            return word(&list, XUG_GEN);
         }
+        if len < QUEUED + 8 {
+            return Err(malformed());
+        }
+        let listed = Listed {
+            generation: word(&list, at + GENCNT)?,
+            pcb: word(&list, at + PCB)?,
+            peer: word(&list, at + PEER)?,
+            queued: word(&list, at + QUEUED)? as u32,
+        };
+        each(word(&list, at + SOCKET)?, listed);
+        at += len;
     }
-    Ok((sockets, made))
 }
 
 fn sysctl(name: &CStr) -> io::Result<Vec<u8>> {
@@ -257,82 +264,6 @@ fn sysctl(name: &CStr) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Calls `held` with each process of this user and the address of each socket
-/// it holds as a descriptor or, in a Binder transaction, as a fileport.
-pub(super) fn held_sockets(mut held: impl FnMut(i32, u64)) -> io::Result<()> {
-    const PROC_UID_ONLY: u32 = 4;
-    const PROC_PIDLISTFILEPORTS: i32 = 14;
-    const PROC_PIDFDSOCKETINFO: i32 = 3;
-    const PROC_PIDFILEPORTSOCKETINFO: i32 = 3;
-    unsafe extern "C" {
-        fn proc_pidfileportinfo(
-            pid: i32,
-            fileport: u32,
-            flavor: i32,
-            buffer: *mut libc::c_void,
-            size: i32,
-        ) -> i32;
-    }
-    let pids: Vec<i32> = listed(|buffer, size| unsafe {
-        libc::proc_listpids(PROC_UID_ONLY, libc::geteuid(), buffer, size)
-    })?;
-    for pid in pids.into_iter().filter(|&pid| pid != 0) {
-        // (descriptor or fileport, type) both ways.
-        let list = |flavor| {
-            listed::<[u32; 2]>(|buffer, size| unsafe {
-                libc::proc_pidinfo(pid, flavor, 0, buffer, size)
-            })
-        };
-        let fds = list(libc::PROC_PIDLISTFDS)?;
-        let ports = list(PROC_PIDLISTFILEPORTS)?;
-        let files = fds.into_iter().map(|file| (file, false));
-        for ([file, ty], port) in files.chain(ports.into_iter().map(|file| (file, true))) {
-            if ty != libc::PROX_FDTYPE_SOCKET as u32 {
-                continue;
-            }
-            let mut info = [0u8; super::INFO];
-            let (buffer, size) = (info.as_mut_ptr().cast(), info.len() as i32);
-            // SAFETY: at most `size` bytes are written to `info`.
-            let read = unsafe {
-                if port {
-                    proc_pidfileportinfo(pid, file, PROC_PIDFILEPORTSOCKETINFO, buffer, size)
-                } else {
-                    libc::proc_pidfdinfo(pid, file as i32, PROC_PIDFDSOCKETINFO, buffer, size)
-                }
-            };
-            // Closed since, unless it was read.
-            if read == size {
-                held(pid, super::cookie(&info));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// What `list` writes to a buffer of the given size, in bytes; nothing for a
-/// process that exited.
-fn listed<T: Copy + Default>(list: impl Fn(*mut libc::c_void, i32) -> i32) -> io::Result<Vec<T>> {
-    let mut items = vec![T::default(); 1024];
-    loop {
-        let size = std::mem::size_of_val(&items[..]);
-        // SAFETY: errno is this thread's.
-        unsafe { *libc::__error() = 0 };
-        let n = list(items.as_mut_ptr().cast(), size as i32);
-        if n <= 0 {
-            return match io::Error::last_os_error() {
-                error if matches!(error.raw_os_error(), Some(0 | libc::ESRCH)) => Ok(Vec::new()),
-                error => Err(error),
-            };
-        }
-        if n as usize == size {
-            items.resize(2 * items.len(), T::default());
-            continue;
-        }
-        items.truncate(n as usize / size_of::<T>());
-        return Ok(items);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{Receipt, Record, allocated};
@@ -355,10 +286,10 @@ mod tests {
         dir
     }
 
-    fn inet(dir: &Path, fd: i32) -> Receipt {
+    fn inet(dir: &Path, fd: i32) -> (Receipt, Slot) {
         let receipt = Receipt::mint(fd).unwrap();
-        Table::allocate(dir, receipt, RECORD, Some("group"), None).unwrap();
-        receipt
+        let slot = Table::allocate(dir, receipt, RECORD, Some("group"), None).unwrap();
+        (receipt, slot)
     }
 
     fn recorded(dir: &Path, receipt: Receipt) -> bool {
@@ -393,13 +324,11 @@ mod tests {
         let unix = |fd: i32| allocated(&dir, fd, 1, 1).unwrap();
         // An earlier socket had this one's address.
         let earlier = unix(open.as_raw_fd());
-        let live = [
-            unix(open.as_raw_fd()),
-            inet(&dir, reset.as_raw_fd()),
-            inet(&dir, listener.as_raw_fd()),
-        ];
-        let dead = [unix(closed.as_raw_fd()), inet(&dir, gone.as_raw_fd())];
-        drop((closed, gone));
+        let held = [&reset.as_fd(), &listener.as_fd()].map(|fd| inet(&dir, fd.as_raw_fd()));
+        let live = [unix(open.as_raw_fd()), held[0].0, held[1].0];
+        let (receipt, slot) = inet(&dir, gone.as_raw_fd());
+        let dead = [unix(closed.as_raw_fd()), receipt];
+        drop((closed, gone, slot));
         sweep(&dir).unwrap();
         assert!(!recorded(&dir, earlier) && !recorded(&dir, dead[0]));
         assert!(

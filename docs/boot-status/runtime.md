@@ -248,15 +248,23 @@ socket bound to a file keeps the file's device and inode, so sending to a
 receiver shut for receiving is EPIPE and connecting to such a listener is
 ECONNREFUSED; that is looked up only while such a socket exists, none after a
 boot. Waits elsewhere are ended by asking the other holders' signal routers to
-look (SIGINFO, as ptrace does); finding the holders takes 2 to 11 ms and
-happened four times in a boot. A record goes with the close of the socket's last descriptor;
+look (SIGINFO, as ptrace does). The holders note themselves in the record, up to
+eight (with more, every guest process is asked), as nobody may look at another
+process's sockets: if the descriptor that `proc_pidfdinfo` reads the socket
+through is closed meanwhile, Darwin marks the socket itself as draining for
+good, and each call that would wait on it fails with EBADF in all its holders.
+Finding the holders that way broke sockets of the guest and of other programs
+at each shutdown, and with them forks, which wait on one (#3566); so do the
+tables in `/proc/net`, for which each process now reads its own sockets. A
+program that looks at the guest's sockets, `lsof` say, still can break one
+(#3569). A record goes with the close of the socket's last descriptor;
 those of a process that exits or is killed with sockets open stayed until the
 guest stopped, slowing each lookup, until `socket()` failed with ENOSPC at
 131,072 (#3531). Each time the records double, past 512, the process that made
 the last one now sweeps those no process holds: Darwin lists every AF_UNIX
 socket, one inside a message included, but neither other processes' INET sockets
-nor a reset TCP connection still open, so those are looked for among the
-processes' descriptors and fileports, and removed when two sweeps miss them. A
+nor a reset TCP connection still open, so those are removed when two sweeps
+find no living holder noted. A
 closed socket's address is soon another's, so a record also goes when the socket
 there was made after a sweep that the record is older than. The SCM service of the
 binder host also kept a copy of each client's socket and its thread until it

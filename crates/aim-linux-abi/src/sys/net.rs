@@ -50,7 +50,7 @@ mod socket_scm;
 mod traffic;
 pub(super) use link_udp::deliver as deliver_link_udp;
 pub(super) use proc_table::{
-    SocketMetadata, TcpMetrics, UnixMetadata, metadata as proc_metadata,
+    Info as SocketInfo, SocketMetadata, TcpMetrics, UnixMetadata, metadata as proc_metadata,
     socket_identity as proc_socket_identity, table as proc_table, unix_metadata,
 };
 pub(crate) use socket_inode::install as install_socket_receipt;
@@ -80,9 +80,9 @@ mod send;
 pub(super) mod shutdown_wait;
 
 pub(super) use address::{Target, host_target_of_path, with_target};
-use address::{abstract_dir, header, is_abstract};
 #[cfg(test)]
 use address::{escape, unescape};
+use address::{header, is_abstract};
 pub use connection::{accept4, bind, connect, getpeername, getsockname, listen, shutdown};
 use control::IncomingControl;
 pub(super) use create::size_buffers;
@@ -414,6 +414,17 @@ pub(super) fn load_sock(r: &mut super::fork_state::Reader) -> Arc<Sock> {
         s.set(&values);
     }
     s
+}
+
+/// In a fork child, which holds its parent's sockets too.
+pub(super) fn after_fork_child() {
+    for (_, kind) in fdtab::fds_where(|kind| matches!(kind, Kind::Sock(_))) {
+        if let Kind::Sock(s) = kind
+            && let Some(slot) = s.state.shared.get()
+        {
+            slot.inherit();
+        }
+    }
 }
 
 enum SocketPin<'a> {

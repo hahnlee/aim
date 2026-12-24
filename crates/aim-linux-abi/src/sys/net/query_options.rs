@@ -5,7 +5,7 @@ use super::create::{Cred, peer_cred};
 use super::options::{
     IPPROTO_IP, L_IP_MULTICAST_ALL, L_SO_ACCEPTCONN, L_SO_BINDTODEVICE, L_SO_DOMAIN, L_SO_ERROR,
     L_SO_LINGER, L_SO_MARK, L_SO_PASSCRED, L_SO_PEERCRED, L_SO_PRIORITY, L_SO_PROTOCOL,
-    L_SO_RCVBUF, L_SO_RCVTIMEO, L_SO_RCVTIMEO_NEW, L_SO_SNDTIMEO, L_SO_SNDTIMEO_NEW,
+    L_SO_RCVBUF, L_SO_RCVTIMEO, L_SO_RCVTIMEO_NEW, L_SO_SNDLOWAT, L_SO_SNDTIMEO, L_SO_SNDTIMEO_NEW,
     L_SO_TIMESTAMP_NEW, L_SO_TIMESTAMP_OLD, L_SO_TIMESTAMPNS_NEW, L_SO_TIMESTAMPNS_OLD, L_SO_TYPE,
     L_TCP_MAXSEG, L_TCP_USER_TIMEOUT, STAMP, STAMP_NEW, STAMP_NS, TCP_MSS_DEFAULT,
     TCP_RXT_CONNDROPTIME, host_protocol, int_option, put_opt,
@@ -40,18 +40,12 @@ pub(super) fn socket_info(fd: i32) -> Option<[u8; SOCKET_FDINFO]> {
     if !matches!(fdtab::get(fd), Some(Kind::Sock(_))) {
         return None;
     }
-    // SAFETY: plain getpid.
-    socket_info_of(unsafe { libc::getpid() }, fd)
-}
-
-/// The PROC_PIDFDSOCKETINFO of host process `pid`'s socket `fd`.
-pub(super) fn socket_info_of(pid: i32, fd: i32) -> Option<[u8; SOCKET_FDINFO]> {
     const PROC_PIDFDSOCKETINFO: i32 = 3;
     let mut info = [0u8; SOCKET_FDINFO];
-    // SAFETY: proc_pidfdinfo into a buffer of the struct's size.
+    // SAFETY: getpid; proc_pidfdinfo into a buffer of the struct's size.
     let n = unsafe {
         libc::proc_pidfdinfo(
-            pid,
+            libc::getpid(),
             fd,
             PROC_PIDFDSOCKETINFO,
             info.as_mut_ptr().cast(),

@@ -8,8 +8,8 @@ use std::{
     ops::Deref,
     path::Path,
     sync::atomic::{
-        AtomicBool, AtomicI32, AtomicU8, AtomicU32,
-        Ordering::{Acquire, Relaxed, Release},
+        AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64,
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
 };
 
@@ -22,6 +22,7 @@ pub struct SocketState {
     filled: AtomicBool,
     /// Whether the last sweep of the records found no holder.
     pub(crate) suspect: AtomicBool,
+    holders: Holders,
     /// SO_PASSCRED: attach SCM_CREDENTIALS to received messages.
     pub passcred: AtomicBool,
     /// The receive timestamps asked for (SO_TIMESTAMP and SO_TIMESTAMPNS,
@@ -85,6 +86,66 @@ pub struct SocketState {
     pub device: Value<16>,
     /// The file an AF_UNIX socket is bound to, whatever its name since.
     pub file: Value<16>,
+}
+
+/// The processes that hold a socket, which each notes itself: Darwin tells
+/// of another process's sockets only through its descriptors, and a socket
+/// whose descriptor is closed meanwhile never blocks again (`soo_drain`).
+#[derive(Default)]
+#[repr(C)]
+struct Holders {
+    /// Tells the slot's socket from those that had it before.
+    tag: AtomicU32,
+    /// Whether there were too many to note.
+    more: AtomicBool,
+    /// A process's id above the tag, for each time it took the slot, or 0.
+    /// One that died stays until its place is needed.
+    noted: [AtomicU64; 8],
+}
+
+fn process(noted: u64) -> i32 {
+    (noted >> 32) as i32
+}
+
+fn lives(noted: u64) -> bool {
+    // SAFETY: signal 0 only asks for the process.
+    noted != 0
+        && (unsafe { libc::kill(process(noted), 0) } == 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
+}
+
+impl Holders {
+    fn clear(&self, tag: u32) {
+        for noted in &self.noted {
+            noted.store(0, SeqCst);
+        }
+        self.more.store(false, SeqCst);
+        self.tag.store(tag, SeqCst);
+    }
+
+    /// Notes this process: what to [`forget`](Self::forget).
+    fn note(&self) -> u64 {
+        let own = u64::from(std::process::id()) << 32 | u64::from(self.tag.load(SeqCst));
+        let noted = self.noted.iter().any(|place| {
+            let old = place.load(SeqCst);
+            !lives(old) && place.compare_exchange(old, own, SeqCst, SeqCst).is_ok()
+        });
+        if !noted {
+            self.more.store(true, SeqCst);
+        }
+        own
+    }
+
+    fn has(&self, own: u64) -> bool {
+        self.noted.iter().any(|place| place.load(SeqCst) == own)
+    }
+
+    fn forget(&self, own: u64) {
+        let _ = self
+            .noted
+            .iter()
+            .any(|place| place.compare_exchange(own, 0, SeqCst, SeqCst).is_ok());
+    }
 }
 
 /// The first `N` bytes of a value, or none. A writer fills the inactive copy and then
@@ -171,6 +232,22 @@ pub struct Values {
 }
 
 impl SocketState {
+    /// The processes that hold the socket, and some that did; None if they
+    /// are too many to tell.
+    pub fn holders(&self) -> Option<Vec<i32>> {
+        let mut holders: Vec<i32> = self
+            .holders
+            .noted
+            .iter()
+            .map(|place| place.load(SeqCst))
+            .filter(|&noted| lives(noted))
+            .map(process)
+            .collect();
+        holders.sort_unstable();
+        holders.dedup();
+        (!self.holders.more.load(SeqCst)).then_some(holders)
+    }
+
     fn fields(&self) -> [&dyn Field; FIELDS] {
         [
             &self.passcred,
@@ -222,20 +299,44 @@ impl SocketState {
 pub struct Slot {
     region: InodeState,
     index: usize,
+    /// This process as [`Holders`] notes it, 0 for a socket of others.
+    noted: AtomicU64,
 }
 
 impl Slot {
     /// Slot `index` of the runtime directory `dir`, which a holder of the
     /// socket passed on.
     pub fn at(dir: &Path, index: usize) -> io::Result<Self> {
-        Self::of(InodeState::open(dir)?, index)
+        let slot = Self::of(InodeState::open(dir)?, index)?;
+        slot.inherit();
+        Ok(slot)
+    }
+
+    /// Notes that this process holds the socket.
+    pub(crate) fn hold(self) -> Self {
+        self.noted.store(self.holders.note(), Relaxed);
+        self
+    }
+
+    /// Notes that this process holds the socket, as a fork's child does or
+    /// what it executes, for which it may be noted already.
+    pub fn inherit(&self) {
+        let own = u64::from(std::process::id()) << 32 | u64::from(self.holders.tag.load(SeqCst));
+        if !self.holders.has(own) {
+            self.holders.note();
+        }
+        self.noted.store(own, Relaxed);
     }
 
     pub(crate) fn of(region: InodeState, index: usize) -> io::Result<Self> {
         if index >= region.sockets().len() {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        Ok(Self { region, index })
+        Ok(Self {
+            region,
+            index,
+            noted: AtomicU64::new(0),
+        })
     }
 
     pub(crate) fn region(&self) -> &InodeState {
@@ -246,8 +347,10 @@ impl Slot {
         self.index
     }
 
-    /// For a new socket's slot, under its record's lock.
-    pub(crate) fn clear(&self) {
+    /// For a new socket's slot, under its record's lock. `tag` is the
+    /// record's.
+    pub(crate) fn clear(&self, tag: u32) {
+        self.holders.clear(tag);
         self.filled.store(false, Relaxed);
         self.suspect.store(false, Relaxed);
         self.set(&SocketState::default().values());
@@ -262,6 +365,16 @@ impl Slot {
     }
 }
 
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let noted = *self.noted.get_mut();
+        // Not what a fork's child inherited of its parent's.
+        if noted != 0 && process(noted) == std::process::id() as i32 {
+            self.holders.forget(noted);
+        }
+    }
+}
+
 impl Deref for Slot {
     type Target = SocketState;
     fn deref(&self) -> &SocketState {
@@ -272,6 +385,38 @@ impl Deref for Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_holders_of_a_socket_are_those_that_live_and_kept_it() {
+        let own = std::process::id() as i32;
+        let state = SocketState::default();
+        state.holders.clear(7);
+        let first = state.holders.note();
+        let second = state.holders.note();
+        assert_eq!(state.holders(), Some(vec![own]));
+        state.holders.forget(first);
+        assert_eq!(state.holders(), Some(vec![own]));
+        state.holders.forget(second);
+        assert_eq!(state.holders(), Some(vec![]));
+        // The dead make room.
+        let mut dead = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        dead.wait().unwrap();
+        for noted in &state.holders.noted {
+            noted.store(u64::from(dead.id()) << 32 | 7, Relaxed);
+        }
+        assert_eq!(state.holders(), Some(vec![]));
+        for _ in &state.holders.noted {
+            state.holders.note();
+        }
+        assert_eq!(state.holders(), Some(vec![own]));
+        state.holders.note();
+        assert_eq!(state.holders(), None);
+        // A later socket's slot is not the earlier one's to leave.
+        state.holders.clear(8);
+        state.holders.note();
+        state.holders.forget(first);
+        assert_eq!(state.holders(), Some(vec![own]));
+    }
 
     #[test]
     fn a_value_survives_a_writer_that_died() {

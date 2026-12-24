@@ -846,25 +846,29 @@ pub fn remote_fds(pid: i32) -> Option<Vec<i32>> {
 /// Public netns metadata, not process memory or remote descriptor access.
 pub(crate) fn remote_net_sockets(
     pid: i32,
-) -> Result<Vec<super::net::SocketMetadata>, crate::errno::Errno> {
+) -> Result<Vec<(super::net::SocketMetadata, super::net::SocketInfo)>, crate::errno::Errno> {
     if !pidns::contains(pid) {
         return Err(crate::errno::ESRCH);
     }
     let bytes = call_result(pid, &request(agent::NET_SOCKET_METADATA, |_| {}))
         .map_err(|error| (-error) as crate::errno::Errno)?;
-    Ok(Reader::new(&bytes).seq(|r| super::net::SocketMetadata {
-        fd: r.i32(),
-        uid: r.u32(),
-        inode: r.u64(),
-        cookie: r.u64(),
-        local: r.opt(|r| r.bytes().try_into().expect("net local address record")),
-        peer: r.opt(|r| r.bytes().try_into().expect("net peer address record")),
-        port_zero: r.bool(),
-        tcp: r.opt(|r| super::net::TcpMetrics {
-            rto: r.u32(),
-            cwnd: r.u32(),
-            ssthresh: r.i32(),
-        }),
+    Ok(Reader::new(&bytes).seq(|r| {
+        let info = r.bytes().try_into().expect("net socket info record");
+        let owner = super::net::SocketMetadata {
+            fd: r.i32(),
+            uid: r.u32(),
+            inode: r.u64(),
+            cookie: r.u64(),
+            local: r.opt(|r| r.bytes().try_into().expect("net local address record")),
+            peer: r.opt(|r| r.bytes().try_into().expect("net peer address record")),
+            port_zero: r.bool(),
+            tcp: r.opt(|r| super::net::TcpMetrics {
+                rto: r.u32(),
+                cwnd: r.u32(),
+                ssthresh: r.i32(),
+            }),
+        };
+        (owner, super::net::SocketInfo(info))
     }))
 }
 
