@@ -382,7 +382,13 @@ pub(super) fn linux_addr_of_host(sa: &libc::sockaddr_storage, len: u32) -> Optio
     }
     let host = Path::new(path);
     let adir = abstract_dir();
-    if let Ok(name) = host.strip_prefix(&adir) {
+    // `with_target` binds an abstract name relative to its directory.
+    let name = if host.is_absolute() {
+        host.strip_prefix(&adir).ok()
+    } else {
+        Some(host).filter(|name| adir.join(name).symlink_metadata().is_ok())
+    };
+    if let Some(name) = name {
         out.push(0);
         out.extend_from_slice(&unescape(name.as_os_str().as_bytes()));
         return Some(out);

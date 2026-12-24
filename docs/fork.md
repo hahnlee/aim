@@ -67,6 +67,8 @@ a new worker on demand. [Interval timer and input workers](https://github.com/ha
 publish their idle count outside runtime locks. Fork freezes that count
 until the parent resumes. The child clears its interval timers and CPU
 clock samples and resumes input monitoring at the boot-shared cursor.
+The thread that follows the Mac's network parks between refreshes; fork waits
+up to 100 ms for one that starts or refreshes (#3547).
 After joining the external
 signal router, the runner allows 5 ms for exiting host threads to retire.
 A host thread count mismatch at this stage causes EAGAIN.

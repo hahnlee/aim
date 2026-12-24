@@ -1,6 +1,8 @@
 //! Binding, connecting, accepting, names and shutdown.
 
-use super::address::{family_mismatch, linux_addr_of_host, put_addr, record_bound, target_of};
+use super::address::{
+    abstract_dir, escape, family_mismatch, linux_addr_of_host, put_addr, record_bound, target_of,
+};
 use super::create::{new_host_socket, setup_unix};
 use super::peer;
 use super::query_options::{RCV_SHUTDOWN, SEND_SHUTDOWN, queued};
@@ -77,28 +79,76 @@ pub fn bind(a: [u64; 6]) -> i64 {
         return -EAFNOSUPPORT;
     }
     if matches!(t, Target::Unnamed) {
-        // Linux autobind: nothing to do for a Darwin AF_UNIX socket.
-        return 0;
+        return autobind(&input);
     }
     if let Some(r) = bind_on_link(&input, &name) {
         return r;
     }
+    bind_to(&input, &t, &name)
+}
+
+/// `unix_autobind`: gives an AF_UNIX socket without a name an abstract one
+/// of five hexadecimal digits.
+fn autobind(input: &SocketInput) -> i64 {
+    const NAMES: u32 = 1 << 20;
+    match host_name(input.fd(), false) {
+        Ok(Some(name)) if name.len() > 2 => return 0,
+        Ok(_) => {}
+        Err(error) => return -(error as i64),
+    }
+    // SAFETY: no arguments.
+    let first = unsafe { libc::arc4random() };
+    for i in 0..NAMES {
+        let digits = format!("{:05x}", first.wrapping_add(i) % NAMES);
+        let mut name = L_AF_UNIX.to_le_bytes().to_vec();
+        name.push(0);
+        name.extend_from_slice(digits.as_bytes());
+        let target = Target::UnixAt {
+            dir: abstract_dir(),
+            name: escape(digits.as_bytes()),
+        };
+        let r = bind_to(input, &target, &name);
+        if r != -(errno::from_darwin(libc::EADDRINUSE) as i64) {
+            return r;
+        }
+    }
+    -(errno::ENOSPC as i64)
+}
+
+/// The name a connect or a datagram send first gives an AF_UNIX socket with
+/// SO_PASSCRED (`unix_may_passcred`), for the receiver to answer to.
+pub(super) fn autobind_passcred(input: &SocketInput) -> i64 {
+    match any_sock(input) {
+        Some(s)
+            if matches!(s.family, Family::Unix)
+                && s.passcred.load(Ordering::Relaxed)
+                && s.local.get().is_none() =>
+        {
+            autobind(input)
+        }
+        _ => 0,
+    }
+}
+
+/// Binds the socket to `t`, whose guest name is `name`.
+fn bind_to(input: &SocketInput, t: &Target, name: &[u8]) -> i64 {
+    let fd = input.fd();
     let bind_once = || {
-        with_target(&t, |sa, len| {
+        with_target(t, |sa, len| {
             errno::check(unsafe { libc::bind(fd, sa, len) } as i64)
         })
     };
     let mut r = bind_once();
     if r == -98
-        && is_abstract(&name)
-        && let Target::UnixAt { dir, name } = &t
+        && is_abstract(name)
+        && let Target::UnixAt { dir, name } = t
     {
         // A stale file of an abstract socket that was never unbound. A
         // datagram probe tells without queueing a connection: a live stream
         // socket answers EPROTOTYPE, a live datagram socket accepts, and a
         // file with no socket refuses.
         let probe = new_host_socket(libc::AF_UNIX, libc::SOCK_DGRAM).unwrap_or(-1);
-        let c = with_target(&t, |sa, len| {
+        let c = with_target(t, |sa, len| {
             errno::check(unsafe { libc::connect(probe, sa, len) } as i64)
         });
         // SAFETY: our probe socket.
@@ -109,16 +159,15 @@ pub fn bind(a: [u64; 6]) -> i64 {
         }
     }
     if r == 0
-        && let Err(error) = record_bound(&name)
+        && let Err(error) = record_bound(name)
     {
         return -(error as i64);
     }
     if r == 0
-        && let Some(s) = sock(&input)
+        && let Some(s) = sock(input)
     {
-        s.local.set(Some(&name));
-        s.file
-            .set(peer::file(&t).as_ref().map(<[u8; 16]>::as_slice));
+        s.local.set(Some(name));
+        s.file.set(peer::file(t).as_ref().map(<[u8; 16]>::as_slice));
     }
     r
 }
@@ -185,6 +234,10 @@ pub fn connect(a: [u64; 6]) -> i64 {
         return -EAFNOSUPPORT;
     }
     if let Some(r) = connect_to_router(&input, &name) {
+        return r;
+    }
+    let r = autobind_passcred(&input);
+    if r < 0 {
         return r;
     }
     let unix_dgram = any_sock(&input).filter(|s| s.unix_datagram());
@@ -673,6 +726,18 @@ fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
             }
         }
     }
+    match host_name(fd, peer) {
+        Ok(Some(a)) => {
+            user_try!(put_addr(&a, out, outlen));
+            0
+        }
+        Ok(None) => -(EOPNOTSUPP),
+        Err(error) => -(error as i64),
+    }
+}
+
+/// The Linux sockaddr of what Darwin knows as the socket's name.
+fn host_name(fd: i32, peer: bool) -> Result<Option<Vec<u8>>, errno::Errno> {
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
     let p = (&mut sa as *mut libc::sockaddr_storage).cast();
@@ -685,15 +750,9 @@ fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
         }
     };
     if r < 0 {
-        return -(errno::last() as i64);
+        return Err(errno::last());
     }
-    match linux_addr_of_host(&sa, len) {
-        Some(a) => {
-            user_try!(put_addr(&a, out, outlen));
-            0
-        }
-        None => -(EOPNOTSUPP),
-    }
+    Ok(linux_addr_of_host(&sa, len))
 }
 
 pub fn getsockname(a: [u64; 6]) -> i64 {
