@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -687,6 +688,68 @@ static void shutdown_wakes_epoll(void) {
   }
 }
 
+enum { RECV, READ, RECVMSG, POLL, SELECT, POLL_FOREVER };
+struct blocked {
+  int how, fd, result;
+  short revents;
+};
+
+static void* block(void* arg) {
+  struct blocked* b = arg;
+  char byte;
+  struct iovec v = {&byte, 1};
+  struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
+  struct pollfd p = {b->fd, POLLIN, 0};
+  struct timeval tv = {5, 0};
+  fd_set set;
+  FD_ZERO(&set);
+  FD_SET(b->fd, &set);
+  switch (b->how) {
+    case RECV: b->result = (int)recv(b->fd, &byte, 1, 0); break;
+    case READ: b->result = (int)read(b->fd, &byte, 1); break;
+    case RECVMSG: b->result = (int)recvmsg(b->fd, &m, 0); break;
+    case SELECT: b->result = select(b->fd + 1, &set, NULL, NULL, &tv); break;
+    default: b->result = poll(&p, 1, b->how == POLL ? 5000 : -1);
+  }
+  b->revents = p.revents;
+  return NULL;
+}
+
+static long ms_since(const struct timespec* t) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (now.tv_sec - t->tv_sec) * 1000 + (now.tv_nsec - t->tv_nsec) / 1000000;
+}
+
+// It wakes a receive, which is at end of file, and a poll too. A send
+// shutdown ends neither, nor does another socket's.
+static void shutdown_wakes_receive_and_poll(void) {
+  int domains[] = {AF_INET, AF_UNIX};
+  for (int i = 0; i < 2; i++) {
+    for (int how = RECV; how <= POLL_FOREVER; how++) {
+      int s = socket(domains[i], SOCK_DGRAM | SOCK_CLOEXEC, 0), other = socket(domains[i], SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      struct timeval tv = {5, 0};
+      CHECK(setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0);
+      struct blocked b = {.how = how, .fd = s, .result = -2};
+      pthread_t t;
+      struct timespec start;
+      CHECK(pthread_create(&t, NULL, block, &b) == 0);
+      usleep(20000);
+      shutdown(other, SHUT_RDWR);
+      shutdown(s, SHUT_WR);
+      usleep(20000);
+      CHECK(__atomic_load_n(&b.result, __ATOMIC_SEQ_CST) == -2);
+      clock_gettime(CLOCK_MONOTONIC, &start);
+      shutdown(s, SHUT_RD);
+      CHECK(pthread_join(t, NULL) == 0 && ms_since(&start) < 1000);
+      CHECK(b.result == (how >= POLL));
+      CHECK(how != POLL || b.revents == (POLLIN | POLLHUP));
+      close(s);
+      close(other);
+    }
+  }
+}
+
 static void options(void) {
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
   int sz = 65536;
@@ -839,6 +902,7 @@ int main(int argc, char** argv) {
   RUN(stream_passcred_and_shutdown);
   RUN(send_after_shutdown);
   RUN(shutdown_wakes_epoll);
+  RUN(shutdown_wakes_receive_and_poll);
   RUN(options);
   RUN(inet_loopback);
   RUN(inet_connect_again);

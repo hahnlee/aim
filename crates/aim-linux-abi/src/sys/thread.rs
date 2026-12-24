@@ -89,6 +89,8 @@ pub struct Thread {
     pub park: Parker,
     host_wait: AtomicBool,
     pub(super) fork_wait: fork_wait::Wait,
+    /// The wait a recorded shutdown ends ([`super::net::shutdown_wait`]).
+    pub(super) shutdown_wait: AtomicU64,
     clear_child_tid: AtomicU64,
     robust_list: AtomicU64,
     pub(super) tagged_addr: AtomicBool,
@@ -144,6 +146,7 @@ impl Thread {
             park: Parker::default(),
             host_wait: AtomicBool::new(false),
             fork_wait: fork_wait::Wait::default(),
+            shutdown_wait: AtomicU64::new(0),
             clear_child_tid: AtomicU64::new(0),
             robust_list: AtomicU64::new(0),
             tagged_addr: AtomicBool::new(false),
