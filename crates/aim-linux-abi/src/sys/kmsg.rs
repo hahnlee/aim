@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use aim_storage::private_fd::PrivateFile;
 
 use super::fdtab::{self, Kind};
-use crate::errno::{EAGAIN, EINTR, EINVAL, EIO, EPERM, Errno};
+use crate::errno::{EAGAIN, EINTR, EINVAL, EIO, EPERM, EPIPE, Errno};
 use crate::vfs;
 
 /// `1 << CONFIG_LOG_BUF_SHIFT` of GKI kernels (17).
@@ -43,7 +43,6 @@ const CONSOLE_MIN: u64 = 1;
 const RATELIMIT_INTERVAL_NS: u64 = 5_000_000_000;
 const RATELIMIT_BURST: u32 = 10;
 const ESPIPE: Errno = 29;
-const EPIPE: Errno = 32;
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_SYSLOG: u32 = 34;
 

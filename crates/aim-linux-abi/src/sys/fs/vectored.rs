@@ -256,7 +256,7 @@ pub fn vmsplice(a: [u64; 6]) -> i64 {
         Err(error) => return -(error as i64),
     };
     use std::os::fd::AsRawFd;
-    let end = crate::sys::poll::pipe(pin.descriptor().as_raw_fd(), pin.kind());
+    let end = crate::sys::poll::pipe(pin.descriptor().as_raw_fd(), pin.kind()).map(|pipe| pipe.end);
     let v = match crate::sys::user_memory::iovs(a[1], a[2]) {
         Ok(v) => v,
         Err(e) => return e,

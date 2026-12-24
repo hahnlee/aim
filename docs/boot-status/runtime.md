@@ -190,18 +190,28 @@ forgets the closed one (#2924). A poll with no event
 on a socket or pipe reports its hangup and error too, waking for one that
 arrives during the wait without spinning on a full buffer or a TCP half-close
 (#2779). A pipe or named FIFO is never POLLPRI, POLLRDBAND, POLLWRBAND or
-POLLRDHUP, nor its read end writable, as `pipe_poll` reports it. A pipe's write
+POLLRDHUP, nor its read end writable or a named FIFO's write end readable, as
+`pipe_poll` reports it, to epoll too. A pipe's write
 end without readers is POLLERR|POLLOUT|POLLWRNORM to poll, select and epoll,
 never Darwin's HUP (#2800, #2801). A known difference: a pipe that was full
 is writable too, where Linux, keeping the data, reports POLLERR alone; Darwin
 frees the buffer with the last reader, whose close in any process (exit and
 SIGKILL included) leaves no record of the count (#2815). Its read end without writers is
-POLLHUP, readable only with data queued. A named FIFO does not yet report its
-other end's close (#2819): Darwin's FIFO gives no sign of it, neither poll,
-select nor a knote's EV_EOF, and a poll blocked on either end never wakes for
-it, though a read then returns 0 and a write EPIPE. A non-TCP socket's half-close (the peer's SHUT_WR, its own SHUT_RD)
+POLLHUP, readable only with data queued. A named FIFO's ends report
+the same (#2819), though Darwin's poll and knotes never do: its FIFO is a pair
+of sockets whose close no vnode event tells. The state is in the FIFO itself,
+so it holds whoever closed the end, a killed process included: a read end
+without writers is readable to select(2) with nothing queued until a read
+returns 0, which a guest's read therefore never asks Darwin for, and a write of
+no bytes to a write end without readers fails with EPIPE. A blocked poll or
+epoll looks at them again after 1 ms, then at up to 64 ms intervals; a blocked
+read or write ends at once. Known differences: Darwin does not tell a hangup
+while data is queued, so POLLHUP follows once it is read, where Linux adds it to
+POLLIN; and a reader opened with O_NONBLOCK after the last writer left, while
+another reader kept the FIFO open, is hung up already. A non-TCP socket's half-close (the peer's SHUT_WR, its own SHUT_RD)
 is POLLIN|POLLRDHUP, with POLLHUP only once both directions are shut, as
-`unix_poll` and `datagram_poll` report it, in poll and epoll (#2802). Host checks only; no guest boot (2026-11-10).
+`unix_poll` and `datagram_poll` report it, in poll and epoll (#2802). Host checks, and for
+the FIFO a shell's timed read in a guest (2026-12-24).
 
 Build freshness checks regular-file output fingerprints and includes the Rust
 AIDL generators as inputs, so restoring sources cannot leave an externally

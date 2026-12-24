@@ -167,14 +167,8 @@ pub(in crate::sys) const PIPE_SIZE: i64 = 65536;
 /// What the pipe `fd` holds: a named FIFO, a pair of sockets to Darwin,
 /// holds less. None: no pipe.
 fn pipe_capacity(fd: i32) -> Option<i64> {
-    crate::sys::poll::pipe(fd, fdtab::get(fd).as_ref())?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat into a local.
-    (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(if st.st_nlink == 0 && st.st_dev == 0 {
-        PIPE_SIZE
-    } else {
-        8192
-    })
+    let pipe = crate::sys::poll::pipe(fd, fdtab::get(fd).as_ref())?;
+    Some(if pipe.named { 8192 } else { PIPE_SIZE })
 }
 
 /// Whether an open made the description, which gives it O_LARGEFILE

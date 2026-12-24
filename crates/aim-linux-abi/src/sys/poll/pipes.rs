@@ -2,12 +2,20 @@
 
 use super::*;
 
-fn is_fifo(fd: i32) -> bool {
-    // SAFETY: fstat into a local struct.
-    unsafe {
-        let mut status: libc::stat = std::mem::zeroed();
-        libc::fstat(fd, &mut status) == 0 && status.st_mode & libc::S_IFMT == libc::S_IFIFO
-    }
+/// `sys/fcntl.h`, not in libc.
+const F_SETNOSIGPIPE: i32 = 73;
+const F_GETNOSIGPIPE: i32 = 74;
+
+unsafe extern "C" {
+    /// select(2) without the FD_SETSIZE limit on descriptors.
+    #[link_name = "select$DARWIN_EXTSN"]
+    fn select_unlimited(
+        nfds: i32,
+        read: *mut u32,
+        write: *mut u32,
+        except: *mut u32,
+        timeout: *mut libc::timeval,
+    ) -> i32;
 }
 
 /// The ends of a pipe or FIFO a descriptor holds, whose Darwin readiness
@@ -20,24 +28,231 @@ pub(in crate::sys) enum PipeEnd {
     Both,
 }
 
-/// Which ends of a pipe or FIFO host `fd` holds, by its access mode.
-fn pipe_end(fd: i32) -> Option<PipeEnd> {
-    if !is_fifo(fd) {
+#[derive(Clone, Copy)]
+pub(in crate::sys) struct Pipe {
+    pub(in crate::sys) end: PipeEnd,
+    /// A named FIFO, a pair of sockets to Darwin.
+    pub(in crate::sys) named: bool,
+}
+
+impl Pipe {
+    /// The events of the end that Darwin's readiness is asked for: never
+    /// POLLPRI, POLLRDBAND or POLLWRBAND, which Darwin's is whenever
+    /// readable or writable, nor POLLRDHUP, a read end never writable, and
+    /// a write end not readable, each of which a named FIFO's is on Darwin
+    /// (`pipe_poll`). An unnamed pipe's write end is so only once its
+    /// readers are gone, which wakes its poller ([`pipe_revents`]).
+    pub(in crate::sys) fn reportable(self) -> i16 {
+        match self.end {
+            PipeEnd::Read => POLLIN | POLLRDNORM,
+            PipeEnd::Write if self.named => POLLOUT | POLLWRNORM,
+            PipeEnd::Write | PipeEnd::Both => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,
+        }
+    }
+
+    /// Whether Darwin's poll and knotes miss the other end's close: a named
+    /// FIFO's. One open for both is its own other end.
+    pub(in crate::sys) fn unwatched(self) -> bool {
+        self.named && !matches!(self.end, PipeEnd::Both)
+    }
+
+    /// What `pipe_poll` reports of an [`unwatched`](Self::unwatched) end,
+    /// host `fd`, whose other end is gone: POLLHUP for a read end, POLLERR
+    /// for a write end. Darwin keeps the hangup in the FIFO itself, whoever
+    /// closed it, until the other end is opened again: a read end is then
+    /// readable to select with nothing queued, which with data queued tells
+    /// nothing, and a write of no bytes fails.
+    pub(in crate::sys) fn widowed(self, fd: i32) -> i16 {
+        if !self.unwatched() {
+            return 0;
+        }
+        match self.end {
+            // Queued data read by another reader meanwhile is no hangup.
+            PipeEnd::Read
+                if pipe_queued(fd) == 0
+                    && readable(fd, Some(std::time::Duration::ZERO)) == Ok(true)
+                    && pipe_queued(fd) == 0 =>
+            {
+                POLLHUP
+            }
+            // SAFETY: a write of no bytes. Its description raises no SIGPIPE
+            // from here on; [`raise_sigpipe`] does for the guest's writes.
+            PipeEnd::Write
+                if unsafe {
+                    libc::fcntl(fd, F_SETNOSIGPIPE, 1) == 0
+                        && libc::write(fd, std::ptr::null(), 0) < 0
+                } && errno::last() == errno::EPIPE =>
+            {
+                POLLERR
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Wait for select(2) to find `fd` readable; false on timeout.
+fn readable(fd: i32, timeout: Option<std::time::Duration>) -> Result<bool, errno::Errno> {
+    let mut set = vec![0u32; fd as usize / 32 + 1];
+    set[fd as usize / 32] = 1 << (fd % 32);
+    let mut timeout = timeout.map(|t| libc::timeval {
+        tv_sec: t.as_secs() as i64,
+        tv_usec: t.subsec_micros() as i32,
+    });
+    // SAFETY: a set that covers fd, and a local timeout.
+    match unsafe {
+        select_unlimited(
+            fd + 1,
+            set.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            timeout.as_mut().map_or(std::ptr::null_mut(), |t| t),
+        )
+    } {
+        n if n < 0 => Err(errno::last()),
+        n => Ok(n > 0),
+    }
+}
+
+/// Whether the FIFO of `fd` has a writer: a read, to no buffer, of another
+/// description of it returns 0 only without one. None if it cannot be
+/// opened, as after its unlink.
+fn has_writer(fd: i32) -> Option<bool> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: fstat into a local, an open owned here, and a read whose
+    // buffer is in Darwin's unmapped first page.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) < 0 {
+            return None;
+        }
+        let path = std::ffi::CString::new(format!("/.vol/{}/{}", st.st_dev, st.st_ino)).unwrap();
+        let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let other = libc::open(path.as_ptr(), flags);
+        if other < 0 {
+            return None;
+        }
+        let other = std::os::fd::OwnedFd::from_raw_fd(other);
+        Some(libc::read(other.as_raw_fd(), std::ptr::without_provenance_mut(1), 1) != 0)
+    }
+}
+
+/// Before a read of named FIFO `fd`: its end or an error, or None to read.
+/// Darwin forgets the hangup [`Pipe::widowed`] reports once a read returns
+/// 0, so none that would is made: a blocking one waits here.
+pub(in crate::sys) fn fifo_end(pipe: Pipe, fd: i32) -> Option<i64> {
+    if !matches!(pipe.end, PipeEnd::Read) || !pipe.named {
         return None;
     }
-    // SAFETY: F_GETFL on a host descriptor.
-    match unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE {
-        libc::O_RDONLY => Some(PipeEnd::Read),
-        libc::O_WRONLY => Some(PipeEnd::Write),
-        _ => Some(PipeEnd::Both),
+    loop {
+        if pipe.widowed(fd) != 0 {
+            return Some(0);
+        }
+        if pipe_queued(fd) != 0 || crate::sys::fdtab::nonblocking(fd) {
+            return None;
+        }
+        if !has_writer(fd)? {
+            return Some(0);
+        }
+        if let Err(error) = readable(fd, None) {
+            return Some(-(error as i64));
+        }
+    }
+}
+
+/// A write to `fd` failed with EPIPE: raise the SIGPIPE that
+/// [`Pipe::widowed`] made its description leave to us.
+pub(in crate::sys) fn raise_sigpipe(fd: i32) {
+    // SAFETY: directing SIGPIPE at the calling thread, as Linux does.
+    unsafe {
+        if libc::fcntl(fd, F_GETNOSIGPIPE) == 1 {
+            libc::pthread_kill(libc::pthread_self(), libc::SIGPIPE);
+        }
+    }
+}
+
+/// Whether Darwin's poll misses an event of one of `pins`: a hangup of a
+/// named FIFO's `pipes` end, or of one an epoll watches.
+pub(super) fn unwatched(
+    pins: &[Option<crate::sys::fdtab::Pinned>],
+    pipes: &[Option<Pipe>],
+) -> bool {
+    pipes.iter().flatten().any(|pipe| pipe.unwatched())
+        || pins.iter().flatten().any(|pin| match pin.kind() {
+            Some(crate::sys::fdtab::Kind::Epoll(ep)) => crate::sys::epoll::polled(ep).1,
+            _ => false,
+        })
+}
+
+/// Add to `h`, a host poll of `pin`, the events Darwin's poll misses
+/// ([`unwatched`]).
+pub(super) fn missed_revents(
+    pin: Option<&crate::sys::fdtab::Pinned>,
+    pipe: Option<Pipe>,
+    h: &mut libc::pollfd,
+) {
+    if let Some(pipe) = pipe {
+        h.revents |= pipe.widowed(h.fd);
+    }
+    if let Some(crate::sys::fdtab::Kind::Epoll(ep)) = pin.and_then(|pin| pin.kind())
+        && crate::sys::epoll::polled(ep).0
+    {
+        h.revents |= POLLIN | POLLRDNORM;
+    }
+}
+
+/// Whether an [`unwatched`](Pipe::unwatched) end of `pipes`, polled as
+/// `host`, has lost its other end.
+pub(super) fn hung_up(host: &[libc::pollfd], pipes: &[Option<Pipe>]) -> bool {
+    host.iter()
+        .zip(pipes)
+        .any(|(h, pipe)| pipe.is_some_and(|pipe| pipe.widowed(h.fd) != 0))
+}
+
+/// The waits of a poll with an [`unwatched`](Pipe::unwatched) end, which
+/// Darwin wakes nothing but select and a blocked read or write for: they
+/// look again after 1 ms, then ever less often.
+pub(in crate::sys) struct Recheck(i32);
+
+impl Recheck {
+    const MAX_MS: i32 = 64;
+
+    pub(in crate::sys) fn new() -> Self {
+        Self(1)
+    }
+
+    /// The next wait's milliseconds, of the `left` ones (-1 for no limit).
+    pub(in crate::sys) fn next(&mut self, left: i32) -> i32 {
+        let wait = self.0;
+        self.0 = (wait * 2).min(Self::MAX_MS);
+        if left < 0 { wait } else { wait.min(left) }
     }
 }
 
 /// The pipe ends of an untyped guest fd on its host descriptor `host`: a
 /// typed one's host socket or kqueue (a pidfd's, which Darwin stats as a
 /// FIFO, included) is never a FIFO.
-pub(in crate::sys) fn pipe(host: i32, kind: Option<&crate::sys::fdtab::Kind>) -> Option<PipeEnd> {
-    kind.is_none().then(|| pipe_end(host)).flatten()
+pub(in crate::sys) fn pipe(host: i32, kind: Option<&crate::sys::fdtab::Kind>) -> Option<Pipe> {
+    if kind.is_some() {
+        return None;
+    }
+    // SAFETY: fstat into a local struct.
+    let status = unsafe {
+        let mut status: libc::stat = std::mem::zeroed();
+        (libc::fstat(host, &mut status) == 0).then_some(status)
+    }
+    .filter(|status| status.st_mode & libc::S_IFMT == libc::S_IFIFO)?;
+    // By its access mode.
+    // SAFETY: F_GETFL on a host descriptor.
+    let end = match unsafe { libc::fcntl(host, libc::F_GETFL) } & libc::O_ACCMODE {
+        libc::O_RDONLY => PipeEnd::Read,
+        libc::O_WRONLY => PipeEnd::Write,
+        _ => PipeEnd::Both,
+    };
+    Some(Pipe {
+        end,
+        // An unnamed pipe has no device or link.
+        named: status.st_nlink != 0 || status.st_dev != 0,
+    })
 }
 
 /// The bytes queued in pipe read end `fd`.

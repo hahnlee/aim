@@ -34,7 +34,7 @@ mod interest;
 mod waiting;
 
 use ctl::control;
-pub(super) use ctl::{missing_target, observes_sockets, wake_kept};
+pub(super) use ctl::{missing_target, observes_sockets, polled, wake_kept};
 pub(super) use edges::{
     consume_edges, load_edges, remote, restore_edges, save_edges, save_edges_for,
 };
@@ -143,6 +143,8 @@ pub struct Epoll {
     group: std::sync::OnceLock<Arc<Queue>>,
     remote: AtomicBool,
     turn: AtomicU64,
+    /// The waits in progress.
+    waiting: AtomicU64,
     interest: Mutex<HashMap<i32, Interest>>,
     /// The pidfd interests' own fds of their reap watches.
     reaps: Mutex<HashMap<i32, ReapAlias>>,
@@ -321,6 +323,7 @@ pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
             group: Default::default(),
             remote: AtomicBool::new(false),
             turn: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
             interest: Mutex::new(HashMap::new()),
             reaps: Mutex::new(HashMap::new()),
             ptys: Mutex::new(Vec::new()),

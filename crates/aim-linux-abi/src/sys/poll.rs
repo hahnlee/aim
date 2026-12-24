@@ -14,8 +14,8 @@ mod hangups;
 mod pipes;
 
 use hangups::Hangups;
-use pipes::pipe_revents;
-pub(super) use pipes::{PipeEnd, pipe};
+use pipes::{Pipe, hung_up, missed_revents, pipe_revents, unwatched};
+pub(super) use pipes::{PipeEnd, Recheck, fifo_end, pipe, raise_sigpipe};
 
 const POLLIN: i16 = 0x1;
 const POLLPRI: i16 = 0x2;
@@ -84,20 +84,14 @@ pub(super) fn reportable(kind: Option<&super::fdtab::Kind>) -> Option<i16> {
 
 /// The events of `asked` that guest fd `fd` can report, a signalfd's as
 /// of a mask read now: those polled for, and the only ones its host
-/// readiness is translated back to. A pipe or FIFO, `pipe`, is never
-/// POLLPRI, POLLRDBAND or POLLWRBAND, which Darwin's is whenever readable
-/// or writable, nor POLLRDHUP, and its read end never writable, which a
-/// named FIFO's is on Darwin (`pipe_poll`).
-fn asked_events(kind: Option<&super::fdtab::Kind>, pipe: Option<PipeEnd>, asked: i16) -> i16 {
+/// readiness is translated back to. Those of a pipe or FIFO, `pipe`, are
+/// [`Pipe::reportable`].
+fn asked_events(kind: Option<&super::fdtab::Kind>, pipe: Option<Pipe>, asked: i16) -> i16 {
     if let Some(super::fdtab::Kind::Signal(description)) = kind {
         super::signalfd::ready(description);
     }
-    match pipe {
-        Some(PipeEnd::Read) => {
-            return asked & !(POLLPRI | POLLRDBAND | POLLWRBAND | POLLRDHUP | POLLOUT | POLLWRNORM);
-        }
-        Some(_) => return asked & !(POLLPRI | POLLRDBAND | POLLWRBAND | POLLRDHUP),
-        None => {}
+    if let Some(pipe) = pipe {
+        return asked & pipe.reportable();
     }
     reportable(kind).map_or(asked, |events| asked & events)
 }
@@ -474,7 +468,7 @@ thread_local! {pub(super) static BEFORE_WAIT:std::cell::RefCell<Option<Box<dyn F
 fn start_peer_wait(
     ms: i32,
     pins: &[Option<super::fdtab::Pinned>],
-    pipes: &[Option<PipeEnd>],
+    pipes: &[Option<Pipe>],
 ) -> Option<&'static super::thread::Thread> {
     use super::fdtab::Kind;
     if ms == 0 || !super::fork::native::enabled() {
@@ -628,6 +622,7 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         .iter()
         .flatten()
         .any(|pin| matches!(pin.kind(), Some(super::fdtab::Kind::Sock(_))));
+    let mut recheck = unwatched(&pins, &pipes).then(Recheck::new);
     let t0 = now_ns();
     #[cfg(test)]
     BEFORE_WAIT.with(|hook| {
@@ -667,7 +662,11 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
                 || kept(pin.as_ref(), h.fd)
                     .is_some_and(|kept| kept.events as i16 & (g.events | POLLHUP | POLLERR) != 0)
         });
-        let timeout = if invalid || errored { 0 } else { left };
+        let timeout = match &mut recheck {
+            _ if invalid || errored => 0,
+            Some(recheck) => recheck.next(left),
+            None => left,
+        };
         let peer = if polling.is_none()
             && hangups.is_none()
             && ptys.iter().all(Option::is_none)
@@ -700,7 +699,8 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             }
             continue;
         }
-        if n < 0 {
+        // do_poll and do_select look at the files again before a signal.
+        if n < 0 && !(n == -(crate::errno::EINTR as i64) && hung_up(&host, &pipes)) {
             return mask.finish_error(n);
         }
         if let Some(hangups) = &hangups {
@@ -733,14 +733,15 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
                 };
             }
             if let Some(end) = pipe.filter(|_| h.revents & POLLHUP != 0) {
-                h.revents = pipe_revents(end, h.fd, h.revents);
+                h.revents = pipe_revents(end.end, h.fd, h.revents);
             }
+            missed_revents(pin.as_ref(), *pipe, h);
             g.revents = guest_revents(g.fd, pin.as_ref(), h, g.events);
             if g.revents != 0 {
                 ready += 1;
             }
         }
-        if ready > 0 || n == 0 && !errored || left == 0 {
+        if ready > 0 || n == 0 && !errored && recheck.is_none() || left == 0 {
             user_try!(update_timeout(ts, t0));
             for (index, entry) in guest.iter().enumerate() {
                 user_write!(fds + index as u64 * 8 + 6, i16, entry.revents);
@@ -854,6 +855,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         .iter()
         .flatten()
         .any(|pin| matches!(pin.kind(), Some(super::fdtab::Kind::Sock(_))));
+    let mut recheck = unwatched(&pins, &pipes).then(Recheck::new);
     let t0 = now_ns();
     loop {
         let left = if ms < 0 {
@@ -883,7 +885,11 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
                     || write && events & (POLLOUT | POLLERR) != 0
             })
         });
-        let timeout = if unconnected { 0 } else { left };
+        let timeout = match &mut recheck {
+            _ if unconnected => 0,
+            Some(recheck) => recheck.next(left),
+            None => left,
+        };
         let peer = if polling.is_none() && ptys.iter().all(Option::is_none) {
             start_peer_wait(timeout, &pins, &pipes)
         } else {
@@ -912,7 +918,8 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             }
             continue;
         }
-        if n < 0 {
+        // do_poll and do_select look at the files again before a signal.
+        if n < 0 && !(n == -(crate::errno::EINTR as i64) && hung_up(&host, &pipes)) {
             return mask.finish_error(n);
         }
         for descriptor in &mut host {
@@ -930,8 +937,9 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             }
             signal_revents(pin.as_ref(), descriptor);
             if let Some(end) = pipe.filter(|_| descriptor.revents & POLLHUP != 0) {
-                descriptor.revents = pipe_revents(end, descriptor.fd, descriptor.revents);
+                descriptor.revents = pipe_revents(end.end, descriptor.fd, descriptor.revents);
             }
+            missed_revents(pin.as_ref(), *pipe, descriptor);
             inotify_revents(descriptor);
         }
         if host.iter().any(|p| p.revents & POLLNVAL != 0) {
@@ -947,8 +955,8 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
                 revents & (POLLOUT | POLLERR) != 0,
                 revents & POLLPRI != 0,
             ];
-            for (index, ((s, w), hit)) in sets.iter().zip(wanted).zip(hits).enumerate() {
-                if *s != 0 && p.events & w != 0 && hit {
+            for (index, hit) in hits.into_iter().enumerate() {
+                if input_sets[index][fd / 8] & (1 << (fd % 8)) != 0 && hit {
                     // SAFETY: guest fd_set word covering fd.
                     output_sets[index][fd / 8] |= 1 << (fd % 8);
                     count += 1;
@@ -957,7 +965,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         }
         // A wake token, a pty notification or an inotify note with nothing
         // ready: wait on.
-        if count > 0 || n == 0 && !unconnected || left == 0 {
+        if count > 0 || n == 0 && !unconnected && recheck.is_none() || left == 0 {
             user_try!(update_timeout(ts, t0));
             for (set, bytes) in sets.iter().zip(&output_sets) {
                 if *set != 0 {
