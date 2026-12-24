@@ -317,16 +317,23 @@ pub fn setsockopt(a: [u64; 6]) -> i64 {
             errno::check(
                 unsafe { libc::setsockopt(fd, l, o, (&v as *const i32).cast(), 4) } as i64,
             );
-        if result == 0 && level == 1 && opt == L_SO_REUSEPORT {
-            if let Some(s) = any_sock(&input) {
-                if let Family::Inet(o) = &s.family {
-                    if o.link_udp.load(Ordering::Relaxed) {
-                        if let Err(error) = link_udp::update(fd, None, Some(v != 0)) {
-                            return -(error as i64);
-                        }
-                    }
-                    o.reuseport.store(v != 0, Ordering::Relaxed);
-                }
+        if result == 0
+            && level == 1
+            && matches!(opt, L_SO_REUSEADDR | L_SO_REUSEPORT)
+            && let Some(s) = any_sock(&input)
+            && let Family::Inet(o) = &s.family
+        {
+            let change = match opt {
+                L_SO_REUSEPORT => link_udp::Change::Reuseport(v != 0),
+                _ => link_udp::Change::Reuseaddr(v != 0),
+            };
+            if o.link_udp.load(Ordering::Relaxed)
+                && let Err(error) = link_udp::update(fd, change)
+            {
+                return -(error as i64);
+            }
+            if opt == L_SO_REUSEPORT {
+                o.reuseport.store(v != 0, Ordering::Relaxed);
             }
         }
         return result;

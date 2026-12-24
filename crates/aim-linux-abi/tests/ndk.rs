@@ -695,6 +695,12 @@ fn zombie_pidfds() {
     check("t_pidfd_zombie", &[]);
 }
 
+/// Sockets that processes share while others look at them (#3566).
+#[test]
+fn shared_sockets() {
+    check("t_shared_sockets", &[]);
+}
+
 /// Faults that meet a signal (#3562).
 #[test]
 fn faults_and_signals() {

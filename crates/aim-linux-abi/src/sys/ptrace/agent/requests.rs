@@ -380,7 +380,8 @@ pub(super) fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                 Err(error) => return err(error),
             };
             reply(0, |w| {
-                w.seq(sockets.into_iter(), |w, owner| {
+                w.seq(sockets.into_iter(), |w, (owner, info)| {
+                    w.bytes(&info.0);
                     w.i32(owner.fd);
                     w.u32(owner.uid);
                     w.u64(owner.inode);

@@ -9,7 +9,6 @@
 
 use super::*;
 use crate::errno::{EIO, Errno};
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::net::Ipv4Addr;
@@ -22,20 +21,41 @@ struct Binding {
     port: u16,
     addr: [u8; 4],
     peer: Option<([u8; 4], u16)>,
+    reuseaddr: bool,
     reuseport: bool,
     uid: u32,
 }
 
+/// What a bound endpoint's socket changes of its binding.
+pub(super) enum Change {
+    Peer(Option<([u8; 4], u16)>),
+    Reuseaddr(bool),
+    Reuseport(bool),
+}
+
 impl Binding {
-    fn conflicts(&self, other: &Self, options: &BTreeMap<u64, (u32, u16)>) -> bool {
-        let reuseaddr = |cookie| {
-            options
-                .get(&cookie)
-                .is_some_and(|o| o.0 & libc::SO_REUSEADDR as u32 != 0)
-        };
+    fn conflicts(&self, other: &Self) -> bool {
         (self.addr == [0; 4] || other.addr == [0; 4] || self.addr == other.addr)
-            && !(reuseaddr(self.cookie) && reuseaddr(other.cookie))
+            && !(self.reuseaddr && other.reuseaddr)
             && !(self.reuseport && other.reuseport && self.uid == other.uid)
+    }
+
+    /// Whether a process still holds the endpoint. A later socket can have
+    /// its address, but not its port.
+    fn lives(&self) -> Result<bool, Errno> {
+        let slot = aim_storage::socket_inode::find(&socket_inode::directory(), self.cookie)
+            .map_err(io_error)?;
+        if slot.is_none_or(|slot| slot.holders().is_some_and(|held| held.is_empty())) {
+            return Ok(false);
+        }
+        match std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, self.port)) {
+            Ok(free) => {
+                drop(Hidden::new(free));
+                Ok(false)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(true),
+            Err(error) => Err(io_error(error)),
+        }
     }
 
     fn accepts(&self, src: ([u8; 4], u16), dst: [u8; 4]) -> bool {
@@ -73,7 +93,6 @@ impl<T: AsRawFd> Drop for Hidden<T> {
 struct Registry {
     file: Hidden<File>,
     entries: Vec<Binding>,
-    options: BTreeMap<u64, (u32, u16)>,
 }
 fn io_error(e: std::io::Error) -> Errno {
     e.raw_os_error().map(errno::from_darwin).unwrap_or(EIO)
@@ -93,7 +112,6 @@ impl Registry {
         let mut r = Self {
             file,
             entries: Vec::new(),
-            options: BTreeMap::new(),
         };
         loop {
             if unsafe { libc::flock(r.file.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -109,17 +127,10 @@ impl Registry {
         if bytes.len() % 32 != 0 {
             return Err(EIO);
         }
-        r.options = proc_table::live_socket_options()?;
         for b in bytes.chunks_exact(32) {
-            let cookie = u64::from_le_bytes(b[..8].try_into().unwrap());
-            let port = u16::from_be_bytes(b[8..10].try_into().unwrap());
-            // A recycled host socket handle is not the old bound endpoint.
-            if !r.options.get(&cookie).is_some_and(|o| o.1 == port) {
-                continue;
-            }
-            r.entries.push(Binding {
-                cookie,
-                port,
+            let entry = Binding {
+                cookie: u64::from_le_bytes(b[..8].try_into().unwrap()),
+                port: u16::from_be_bytes(b[8..10].try_into().unwrap()),
                 addr: b[10..14].try_into().unwrap(),
                 peer: (b[20] != 0).then(|| {
                     (
@@ -129,7 +140,11 @@ impl Registry {
                 }),
                 reuseport: b[21] != 0,
                 uid: u32::from_le_bytes(b[22..26].try_into().unwrap()),
-            });
+                reuseaddr: b[26] != 0,
+            };
+            if entry.lives()? {
+                r.entries.push(entry);
+            }
         }
         Ok(r)
     }
@@ -147,6 +162,7 @@ impl Registry {
             }
             b[21] = u8::from(e.reuseport);
             b[22..26].copy_from_slice(&e.uid.to_le_bytes());
+            b[26] = u8::from(e.reuseaddr);
             bytes.extend_from_slice(&b);
         }
         self.file.rewind().map_err(io_error)?;
@@ -176,14 +192,11 @@ pub(super) fn bind(fd: i32, addr: [u8; 4], reuseport: bool) -> Result<(), Errno>
         port: 0,
         addr,
         peer: None,
+        reuseaddr: get_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR).is_some_and(|on| on != 0),
         reuseport,
         uid: owner.uid,
     };
-    if registry
-        .entries
-        .iter()
-        .any(|e| e.conflicts(&entry, &registry.options))
-    {
+    if registry.entries.iter().any(|e| e.conflicts(&entry)) {
         return Err(98);
     }
     // The transport is local; guest SO_BINDTODEVICE continues to name eth0.
@@ -197,11 +210,7 @@ pub(super) fn bind(fd: i32, addr: [u8; 4], reuseport: bool) -> Result<(), Errno>
     registry.save()
 }
 
-pub(super) fn update(
-    fd: i32,
-    peer: Option<Option<([u8; 4], u16)>>,
-    reuseport: Option<bool>,
-) -> Result<(), Errno> {
+pub(super) fn update(fd: i32, change: Change) -> Result<(), Errno> {
     let _own = super::super::fork::spawn::own_fds();
     let cookie = proc_table::created(fd)?.cookie;
     let mut registry = Registry::open()?;
@@ -210,11 +219,10 @@ pub(super) fn update(
         .iter_mut()
         .find(|e| e.cookie == cookie)
         .ok_or(EIO)?;
-    if let Some(peer) = peer {
-        entry.peer = peer;
-    }
-    if let Some(reuseport) = reuseport {
-        entry.reuseport = reuseport;
+    match change {
+        Change::Peer(peer) => entry.peer = peer,
+        Change::Reuseaddr(on) => entry.reuseaddr = on,
+        Change::Reuseport(on) => entry.reuseport = on,
     }
     registry.save()
 }
@@ -334,9 +342,10 @@ mod tests {
     use std::os::fd::OwnedFd;
 
     fn socket() -> OwnedFd {
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        let fd = super::super::socket([2, 2, 0, 0, 0, 0]);
         assert!(fd >= 0);
-        unsafe { OwnedFd::from_raw_fd(fd) }
+        // SAFETY: a new descriptor.
+        unsafe { OwnedFd::from_raw_fd(fd as i32) }
     }
     fn endpoint(cookie: u64, addr: [u8; 4]) -> Binding {
         Binding {
@@ -344,6 +353,7 @@ mod tests {
             port: 0,
             addr,
             peer: None,
+            reuseaddr: false,
             reuseport: false,
             uid: 1000,
         }
@@ -351,26 +361,21 @@ mod tests {
 
     #[test]
     fn wildcard_conflicts_and_both_sockets_must_allow_reuse() {
-        let any = endpoint(1, [0; 4]);
-        let exact = endpoint(2, [192, 0, 2, 1]);
-        for (a, b, conflicts) in [
-            (0, 0, true),
-            (libc::SO_REUSEADDR, 0, true),
-            (0, libc::SO_REUSEADDR, true),
-            (libc::SO_REUSEADDR, libc::SO_REUSEADDR, false),
-        ] {
-            let options = BTreeMap::from([(1, (a as u32, 0)), (2, (b as u32, 0))]);
-            assert_eq!(any.conflicts(&exact, &options), conflicts);
-            assert_eq!(exact.conflicts(&any, &options), conflicts);
+        let mut any = endpoint(1, [0; 4]);
+        let mut exact = endpoint(2, [192, 0, 2, 1]);
+        for (a, b) in [(true, true), (true, false), (false, true), (false, false)] {
+            (any.reuseaddr, exact.reuseaddr) = (a, b);
+            assert_eq!(any.conflicts(&exact), !(a && b));
+            assert_eq!(exact.conflicts(&any), !(a && b));
         }
-        assert!(!exact.conflicts(&endpoint(3, [192, 0, 2, 2]), &BTreeMap::new()));
+        assert!(!exact.conflicts(&endpoint(3, [192, 0, 2, 2])));
         let mut first = any.clone();
         let mut next = exact.clone();
         first.reuseport = true;
         next.reuseport = true;
-        assert!(!first.conflicts(&next, &BTreeMap::new()));
+        assert!(!first.conflicts(&next));
         next.uid += 1;
-        assert!(first.conflicts(&next, &BTreeMap::new()));
+        assert!(first.conflicts(&next));
     }
 
     #[test]

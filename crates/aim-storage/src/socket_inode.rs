@@ -5,7 +5,7 @@ use std::{io, os::fd::RawFd, path::Path, sync::atomic::Ordering::Relaxed};
 
 mod others;
 mod sweep;
-pub use others::{connected_to, file, find, holders};
+pub use others::{connected_to, file, find, holders, queued};
 pub(crate) use sweep::Sweep;
 
 /// sizeof(struct socket_fdinfo).
@@ -187,6 +187,7 @@ impl Table {
             slot.fill(state);
         }
         drop(table);
+        let slot = slot.hold();
         // The socket is allocated even if the others' records stay.
         if sweep::due(&slot)
             && let Err(error) = sweep::sweep(dir)
@@ -220,17 +221,18 @@ impl Table {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
         if self.access(Some(record), false)?.is_none() {
-            self.slot()?.clear();
+            let tag = self.receipt.generation[..4].try_into().unwrap();
+            self.slot()?.clear(u32::from_ne_bytes(tag));
         }
         Ok(())
     }
-    /// The recorded socket's Linux state, which is `state` if no holder of
-    /// the socket has filled it yet.
+    /// The Linux state of the recorded socket, which this process holds: it
+    /// is `state` if no holder has filled it yet.
     pub fn state(&mut self, state: &SocketState) -> io::Result<Slot> {
         let slot = self.slot()?;
         slot.suspect.store(false, Relaxed);
         slot.fill(state);
-        Ok(slot)
+        Ok(slot.hold())
     }
     fn slot(&mut self) -> io::Result<Slot> {
         let key = self.receipt.to_bytes();

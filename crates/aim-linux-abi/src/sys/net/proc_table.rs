@@ -27,11 +27,14 @@ pub(crate) struct SocketMetadata {
 }
 
 // SDK sys/proc_info.h socket_fdinfo, the same layout used by host_protocol.
-struct Info([u8; 792]);
+pub(crate) struct Info(pub [u8; 792]);
 impl Info {
-    fn read(pid: i32, fd: i32) -> Result<Self, Errno> {
+    /// Of this process's host socket `fd`, which nothing closes meanwhile.
+    fn read(fd: i32) -> Result<Self, Errno> {
         let mut info = Self([0; 792]);
-        let size = unsafe { libc::proc_pidfdinfo(pid, fd, 3, info.0.as_mut_ptr().cast(), 792) };
+        // SAFETY: getpid, and the size of the buffer.
+        let size =
+            unsafe { libc::proc_pidfdinfo(libc::getpid(), fd, 3, info.0.as_mut_ptr().cast(), 792) };
         if size != 792 {
             let error = errno::last();
             return Err(if error == 0 { EIO } else { error });
@@ -63,7 +66,7 @@ impl Info {
 }
 
 pub(super) fn created(fd: i32) -> Result<SocketMetadata, Errno> {
-    let info = Info::read(unsafe { libc::getpid() }, fd)?;
+    let info = Info::read(fd)?;
     if !matches!(info.family(), libc::AF_INET | libc::AF_INET6) {
         return Err(97);
     }
@@ -86,103 +89,42 @@ pub(super) fn created(fd: i32) -> Result<SocketMetadata, Errno> {
     })
 }
 
-/// A live host process's descriptors, resilient to concurrent creation and exit.
-pub(super) fn descriptors(pid: i32) -> Result<Vec<libc::proc_fdinfo>, Errno> {
-    let size = size_of::<libc::proc_fdinfo>();
-    let count =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        let error = errno::last();
-        if error == ESRCH {
-            return Ok(Vec::new());
-        }
-        return Err(if error == 0 { EIO } else { error });
-    }
-    let mut capacity = count as usize / size + 32;
-    loop {
-        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
-        let n = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDLISTFDS,
-                0,
-                fds.as_mut_ptr().cast(),
-                (capacity * size) as i32,
-            )
-        };
-        if n <= 0 {
-            let error = errno::last();
-            if error == ESRCH {
-                return Ok(Vec::new());
-            }
-            return Err(if error == 0 { EIO } else { error });
-        }
-        if n as usize == capacity * size {
-            capacity *= 2;
-            continue;
-        }
-        unsafe {
-            fds.set_len(n as usize / size);
-        }
-        return Ok(fds);
-    }
-}
-
-/// Whether process `pid` has a socket `wanted` accepts: reading its guest
-/// metadata wakes its agent, which processes without one are spared.
-fn hosts(pid: i32, wanted: impl Fn(&Info) -> bool) -> Result<bool, Errno> {
-    for fd in descriptors(pid)? {
-        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
-            continue;
-        }
-        match Info::read(pid, fd.proc_fd) {
-            Ok(info) if wanted(&info) => return Ok(true),
-            Ok(_) => {}
-            Err(error) if transient(error) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
-}
-
-/// Live open descriptions in this network namespace, including inherited
-/// aliases. A virtual UDP binding lasts until its last descriptor closes.
-pub(super) fn live_socket_options() -> Result<BTreeMap<u64, (u32, u16)>, Errno> {
+/// The members of the network namespace to ask about their sockets that
+/// `wanted` accepts, given their states and whether they are INET ones: a
+/// process is asked through its agent, which others are spared. Only a socket's
+/// own process may read its kernel state: Darwin's inspection of another's
+/// descriptor while that is closed breaks the socket for all its holders.
+fn members(wanted: impl Fn(&SocketState, bool) -> bool) -> Result<Vec<i32>, Errno> {
+    // SAFETY: trivial.
     let me = unsafe { libc::getpid() };
-    let members = super::super::pidns::members().unwrap_or_else(|| vec![me]);
-    let mut sockets = BTreeMap::new();
-    for pid in members {
-        let descriptors = descriptors(pid)?;
-        for fd in descriptors {
-            if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET as u32 {
-                continue;
-            }
-            match Info::read(pid, fd.proc_fd) {
-                Ok(info) => {
-                    sockets.insert(info.cookie(), (info.word(188), info.port(true)));
-                }
-                Err(error) if matches!(error, errno::EBADF | errno::ENOENT | ESRCH) => {}
-                Err(error) => return Err(error),
-            }
+    // Without a configured guest namespace, only this kernel process is owned.
+    let Some(mut members) = super::super::pidns::members() else {
+        return Ok(vec![me]);
+    };
+    match aim_storage::socket_inode::holders(&super::socket_inode::directory(), wanted) {
+        Ok(Some(holders)) => members.retain(|pid| holders.contains(pid)),
+        // One socket has too many to tell.
+        Ok(None) => {}
+        Err(error) => {
+            return Err(errno::from_darwin(
+                error.raw_os_error().unwrap_or(libc::EIO),
+            ));
         }
     }
-    Ok(sockets)
+    Ok(members)
 }
 
 pub(crate) fn socket_identity(fd: i32) -> Option<(u64, u32)> {
     let Kind::Sock(socket) = fdtab::get(fd)? else {
         return None;
     };
-    let owner = (*socket.inet_owner.lock().unwrap())?;
-    let info = Info::read(unsafe { libc::getpid() }, fd).ok()?;
-    if info.cookie() != owner.cookie {
-        return None;
-    }
-    let uid = super::socket_inode::stat(fd)?.ok()?.st_uid;
-    Some((owner.inode, uid))
+    (*socket.inet_owner.lock().unwrap())?;
+    let stat = super::socket_inode::stat(fd)?.ok()?;
+    Some((stat.st_ino, stat.st_uid))
 }
 
-pub(crate) fn metadata() -> Result<Vec<SocketMetadata>, Errno> {
+/// This process's INET sockets, with their kernel state.
+pub(crate) fn metadata() -> Result<Vec<(SocketMetadata, Info)>, Errno> {
     let mut owners = Vec::new();
     for fd in fdtab::open_fds() {
         if fdtab::is_hidden(fd) {
@@ -195,8 +137,11 @@ pub(crate) fn metadata() -> Result<Vec<SocketMetadata>, Errno> {
             continue;
         };
         owner.fd = fd;
-        if let Some(stat) = super::socket_inode::stat(fd) {
-            owner.uid = stat?.st_uid;
+        match super::socket_inode::stat(fd) {
+            Some(Ok(stat)) => owner.uid = stat.st_uid,
+            Some(Err(error)) if transient(error) => continue,
+            Some(Err(error)) => return Err(error),
+            None => {}
         }
         let copied = |name: Option<Vec<u8>>| {
             name.map(|bytes| {
@@ -213,16 +158,16 @@ pub(crate) fn metadata() -> Result<Vec<SocketMetadata>, Errno> {
             }
             owner.port_zero = options.port_zero.load(Ordering::Relaxed);
         }
-        let info = match Info::read(unsafe { libc::getpid() }, fd) {
-            Ok(info) => info,
-            Err(error) if matches!(error, crate::errno::EBADF | crate::errno::ENOENT | ESRCH) => {
-                continue;
-            }
+        let pin = match fdtab::pin_guest(fd) {
+            Ok(pin) => pin,
+            Err(error) if transient(error) => continue,
             Err(error) => return Err(error),
         };
+        let pinned = pin.descriptor().as_raw_fd();
+        let info = Info::read(pinned)?;
         if info.cookie() == owner.cookie {
-            owner.tcp = TcpMetrics::of(fd);
-            owners.push(owner);
+            owner.tcp = TcpMetrics::of(pinned);
+            owners.push((owner, info));
         }
     }
     Ok(owners)
@@ -318,17 +263,12 @@ pub(crate) fn table(kind: &str) -> Result<Vec<u8>, Errno> {
         "udp6" => (libc::AF_INET6, libc::IPPROTO_UDP),
         _ => return Err(crate::errno::ENOENT),
     };
+    // SAFETY: trivial.
     let me = unsafe { libc::getpid() };
-    // Without a configured guest namespace, only this kernel process is owned.
-    let members = super::super::pidns::members().unwrap_or_else(|| vec![me]);
     let mut sockets = BTreeMap::new();
-    for pid in members {
+    for pid in members(|_, inet| inet)? {
         let owners = if pid == me {
             metadata()?
-        } else if !hosts(pid, |info| {
-            info.family() == family && info.word(180) as i32 == protocol
-        })? {
-            continue;
         } else {
             match super::super::ptrace::remote_net_sockets(pid) {
                 Ok(owners) => owners,
@@ -336,21 +276,8 @@ pub(crate) fn table(kind: &str) -> Result<Vec<u8>, Errno> {
                 Err(error) => return Err(error),
             }
         };
-        for owner in owners {
-            let info = match Info::read(pid, owner.fd) {
-                Ok(info) => info,
-                // FD close and process exit are normal table traversal races.
-                Err(error)
-                    if matches!(error, crate::errno::EBADF | crate::errno::ENOENT | ESRCH) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if info.cookie() != owner.cookie
-                || info.family() != family
-                || info.word(180) as i32 != protocol
-            {
+        for (owner, info) in owners {
+            if info.family() != family || info.word(180) as i32 != protocol {
                 continue;
             }
             let state = if protocol == libc::IPPROTO_TCP {
@@ -460,8 +387,9 @@ mod tests {
             let owner = metadata()
                 .unwrap()
                 .into_iter()
-                .find(|owner| owner.fd == fd)
-                .unwrap();
+                .find(|(owner, _)| owner.fd == fd)
+                .unwrap()
+                .0;
             assert_eq!(
                 owner.uid,
                 super::super::super::attrs::ids(super::super::super::attrs::FS).0
@@ -523,8 +451,9 @@ mod tests {
                 let accepted_owner = metadata()
                     .unwrap()
                     .into_iter()
-                    .find(|value| value.fd == accepted)
-                    .unwrap();
+                    .find(|(owner, _)| owner.fd == accepted)
+                    .unwrap()
+                    .0;
                 assert_eq!(accepted_owner.uid, owner.uid);
                 assert_ne!(accepted_owner.inode, owner.inode);
                 let connected = String::from_utf8(table(kind).unwrap()).unwrap();
@@ -674,7 +603,7 @@ pub(crate) fn unix_metadata() -> Result<Vec<UnixMetadata>, Errno> {
         let Some(receipt) = *actual.inode_allocation.lock().unwrap() else {
             continue;
         };
-        let kernel = Info::read(unsafe { libc::getpid() }, pin.descriptor().as_raw_fd())?;
+        let kernel = Info::read(pin.descriptor().as_raw_fd())?;
         if kernel.family() != libc::AF_UNIX || kernel.cookie() != receipt.identity.cookie {
             continue;
         }
@@ -710,58 +639,22 @@ pub(crate) fn unix_metadata() -> Result<Vec<UnixMetadata>, Errno> {
     Ok(owned.into_values().collect())
 }
 
-/// Match only a socket's *bound* Darwin sockaddr, never a connected peer's.
-/// A Linux process may bind a long or binary name. Its original bytes
-/// come from the guest socket metadata, not this filename prefilter.
-fn is_abstract_candidate(info: &Info, names: &std::collections::BTreeSet<Vec<u8>>) -> bool {
-    if info.family() != libc::AF_UNIX || info.0[281] as i32 != libc::AF_UNIX {
-        return false;
-    }
-    let n = info.0[280] as usize;
-    if !(3..=std::mem::size_of::<libc::sockaddr_un>()).contains(&n) {
-        return false;
-    }
-    let path = &info.0[282..280 + n];
-    let len = path.iter().position(|&b| b == 0).unwrap_or(path.len());
-    names.contains(&path[..len])
-}
-
 fn unix_table() -> Result<Vec<u8>, Errno> {
-    use std::{
-        collections::BTreeSet,
-        os::unix::{ffi::OsStrExt, fs::FileTypeExt},
-    };
     let mut text = b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec();
-    let mut names = BTreeSet::new();
-    // Only the runtime's private abstract namespace. A socket filesystem entry
-    // is a candidate for locating its owner, never proof that it is live.
-    for entry in std::fs::read_dir(super::abstract_dir())
-        .map_err(|e| errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?
-    {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(EIO),
-        };
-        if entry.file_type().is_ok_and(|t| t.is_socket()) {
-            names.insert(entry.file_name().as_bytes().to_vec());
-        }
-    }
-    if names.is_empty() {
-        return Ok(text);
-    }
+    let named = |state: &SocketState, inet: bool| {
+        !inet
+            && state
+                .local
+                .get()
+                .is_some_and(|name| super::is_abstract(&name))
+    };
+    // SAFETY: trivial.
     let me = unsafe { libc::getpid() };
-    let members = super::super::pidns::members().unwrap_or_else(|| vec![me]);
     let mut rows = BTreeMap::new();
-    for pid in members {
+    for pid in members(named)? {
         let sockets = if pid == me {
             unix_metadata()?
         } else {
-            // Hidden Darwin-only descriptors and same-named pathname sockets
-            // are excluded by guest metadata.
-            if !hosts(pid, |info| is_abstract_candidate(info, &names))? {
-                continue;
-            }
             match super::super::ptrace::remote_unix_sockets(pid) {
                 Ok(rows) => rows,
                 Err(ESRCH) => continue,

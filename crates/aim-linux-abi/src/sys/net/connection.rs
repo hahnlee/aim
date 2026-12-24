@@ -399,7 +399,7 @@ fn connect_to_router(input: &SocketInput, name: &[u8]) -> Option<i64> {
         && name.len() >= 2
         && u16::from_le_bytes([name[0], name[1]]) == 0
     {
-        if let Err(error) = link_udp::update(fd, Some(None), None) {
+        if let Err(error) = link_udp::update(fd, link_udp::Change::Peer(None)) {
             return Some(-(error as i64));
         }
         o.router.store(false, Ordering::Relaxed);
@@ -417,7 +417,7 @@ fn connect_to_router(input: &SocketInput, name: &[u8]) -> Option<i64> {
     if o.link_udp.load(Ordering::Relaxed) {
         let addr = name[4..8].try_into().unwrap();
         let port = u16::from_be_bytes([name[2], name[3]]);
-        if let Err(error) = link_udp::update(fd, Some(Some((addr, port))), None) {
+        if let Err(error) = link_udp::update(fd, link_udp::Change::Peer(Some((addr, port)))) {
             return Some(-(error as i64));
         }
     }
@@ -787,7 +787,7 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
         }
         let r = super::listener::disconnect(&s, input.fd());
         if r == 0 {
-            super::shutdown_wait::changed(&s, peer::shared(input.fd()));
+            super::shutdown_wait::changed(&s);
         }
         return r;
     }
@@ -814,7 +814,7 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
     };
     if let Some(s) = recorded.filter(|_| r == 0) {
         peer::record(&s, how);
-        super::shutdown_wait::changed(&s, peer::shared(input.fd()));
+        super::shutdown_wait::changed(&s);
     }
     if let Some(peer) = changed {
         peer.wake();
@@ -832,7 +832,7 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
         if how & RCV_SHUTDOWN != 0 {
             peer::refuse(&s);
         }
-        super::shutdown_wait::changed(&s, peer::shared(input.fd()));
+        super::shutdown_wait::changed(&s);
         if unix {
             return 0;
         }

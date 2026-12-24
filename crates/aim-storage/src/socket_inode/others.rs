@@ -2,10 +2,14 @@
 //! bound where it sends or connects to.
 use super::{
     Table,
-    sweep::{held_sockets, is_groups, stripe, unix_sockets},
+    sweep::{DGRAM, entries, is_groups, list, stripe, unix_sockets},
 };
-use crate::{kernfs::InodeState, socket_state::Slot};
+use crate::{
+    kernfs::InodeState,
+    socket_state::{Slot, SocketState},
+};
 use std::{
+    collections::HashSet,
     io,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -32,15 +36,37 @@ pub fn find(dir: &Path, cookie: u64) -> io::Result<Option<Slot>> {
         .transpose()
 }
 
-/// This user's processes that hold the socket at address `cookie`.
-pub fn holders(cookie: u64) -> io::Result<Vec<i32>> {
-    let mut holders = Vec::new();
-    held_sockets(|pid, held| {
-        if held == cookie && holders.last() != Some(&pid) {
-            holders.push(pid);
+/// The processes that hold the recorded sockets `wanted` accepts, given their
+/// states and whether they are INET ones; None if they are too many to tell.
+pub fn holders(
+    dir: &Path,
+    wanted: impl Fn(&SocketState, bool) -> bool,
+) -> io::Result<Option<HashSet<i32>>> {
+    let region = InodeState::open(dir)?;
+    let entries = entries(&region, &mut stripe(dir)?)?;
+    let mut holders = HashSet::new();
+    for entry in entries.values() {
+        let state = &region.sockets()[entry.index];
+        if wanted(state, entry.inet) {
+            let Some(held) = state.holders() else {
+                return Ok(None);
+            };
+            holders.extend(held);
+        }
+    }
+    Ok(Some(holders))
+}
+
+/// The bytes queued at the AF_UNIX datagram socket at address `cookie`, None
+/// once it is closed.
+pub fn queued(cookie: u64) -> io::Result<Option<u32>> {
+    let mut queued = None;
+    list(DGRAM, |address, listed| {
+        if address == cookie {
+            queued = Some(listed.queued);
         }
     })?;
-    Ok(holders)
+    Ok(queued)
 }
 
 /// Whether the AF_UNIX socket at address `from` is connected to the one at
@@ -135,10 +161,15 @@ mod tests {
         let found = find(&dir, receipt.identity.cookie).unwrap().unwrap();
         assert_eq!(found.index(), newer.index());
         assert!(find(&dir, 1).unwrap().is_none());
-        assert_eq!(
-            holders(receipt.identity.cookie).unwrap(),
-            [std::process::id() as i32]
-        );
+        let own = HashSet::from([std::process::id() as i32]);
+        assert_eq!(holders(&dir, |_, inet| !inet).unwrap(), Some(own));
+        assert_eq!(holders(&dir, |_, inet| inet).unwrap(), Some(HashSet::new()));
+        assert_eq!(queued(receipt.identity.cookie).unwrap(), Some(0));
+        UnixDatagram::unbound()
+            .unwrap()
+            .send_to(b"abc", &moved)
+            .unwrap();
+        assert!(queued(receipt.identity.cookie).unwrap() > Some(2));
 
         // Once none refuses, none is looked for.
         Table::lock(&dir, receipt).unwrap().remove().unwrap();

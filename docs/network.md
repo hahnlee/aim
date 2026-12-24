@@ -260,8 +260,9 @@ fields and fresh counters after loopback UDP traffic; the original toybox
 `ifconfig -a` lists both devices without a boot (2026-10-28).
 
 `/proc/net/{tcp,tcp6,udp,udp6}` list the guest's own sockets with Linux's
-columns. Each socket's owner supplies its creator and, through
-`TCP_CONNECTION_INFO`, its timeout and congestion window. macOS does not
+columns. Each socket's owner supplies its creator, its state (nobody else may
+read that, #3566) and, through `TCP_CONNECTION_INFO`, its timeout and
+congestion window. macOS does not
 export pending TCP timers or the counts of unanswered probes and
 retransmissions, so those columns always read as no timer pending (#1144).
 

@@ -71,14 +71,10 @@ impl Drop for Wait {
 }
 
 /// After a change of `state` is recorded: all that wait for it look again, in
-/// the other processes that hold the socket, at host address `shared`, too.
-pub(super) fn changed(state: &SocketState, shared: Option<u64>) {
+/// the other processes that hold the socket too.
+pub(super) fn changed(state: &SocketState) {
     wake(state);
-    let holders = shared.map(aim_storage::socket_inode::holders);
-    let holders = holders.transpose().unwrap_or_else(|error| {
-        crate::diag!("[shutdown] the holders of a changed socket: {error}");
-        None
-    });
+    let holders = state.holders().or_else(crate::sys::pidns::members);
     // SAFETY: getpid; SIGINFO, which a process without a router ignores.
     unsafe {
         let own = libc::getpid();
