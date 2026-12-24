@@ -400,8 +400,12 @@ A dry run of the pinned image records 43 values (dry run, 2026-09-27):
 `/sys/block/zram0/*`, `/sys/kernel/debug/*` and `/sys/class/*`.
 
 Kernel filesystems init mounts stay unmounted: `/dev/memcg` and
-`/dev/stune` (not in `cgroups.json`), configfs, tracefs, pstore, bpf,
-functionfs and binderfs. Commands on their files are logged as no-ops.
+`/dev/stune` (not in `cgroups.json`), configfs, tracefs, pstore,
+functionfs and binderfs. Commands on their files are logged as no-ops, but
+for the directories of tracefs instances
+(`/sys/kernel/tracing/instances/<name>`): init makes them under
+`kernfs/sys`, with their owner and mode, and the syscall layer serves the
+files in them.
 
 The cgroup v1 controllers of `cgroups.json` the layer provides (`blkio`,
 `cpu`, `cpuset`, `aim_storage::cgroup_v1`) are mounted by `SetupCgroups` as
