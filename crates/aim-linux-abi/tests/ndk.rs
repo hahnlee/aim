@@ -689,6 +689,12 @@ fn shared_epolls() {
     check("t_epoll_shared", &[]);
 }
 
+/// Which events waitid reports, and of whom (#3555).
+#[test]
+fn child_events() {
+    check("t_wait", &[]);
+}
+
 /// Pidfds of a zombie that another process reaps (#2793).
 #[test]
 fn zombie_pidfds() {
