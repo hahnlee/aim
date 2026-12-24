@@ -6,7 +6,7 @@ use std::{
     ffi::CString,
     io,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-    time::Duration,
+    time::{Duration, Instant},
 };
 fn error(code: i32) -> io::Error {
     io::Error::from_raw_os_error(code)
@@ -356,7 +356,17 @@ impl Pending {
         timeout: Duration,
         controller: ProcessIdentity,
     ) -> io::Result<Frame> {
-        let incoming = receive(self.reply.0, timeout)?;
+        // A signal of the caller's does not end the wait.
+        let deadline = Instant::now() + timeout;
+        let incoming = loop {
+            match receive(
+                self.reply.0,
+                deadline.saturating_duration_since(Instant::now()),
+            ) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                received => break received?,
+            }
+        };
         if authenticate_actor(incoming.pid, incoming.pid_version)? != controller {
             return Err(error(libc::EPERM));
         }

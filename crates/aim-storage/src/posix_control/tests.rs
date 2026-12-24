@@ -29,6 +29,40 @@ fn queue_pressure_waits_instead_of_returning_io_error() {
     received.unwrap();
 }
 #[test]
+fn a_signal_does_not_end_the_wait_for_a_reply() {
+    extern "C" fn ignore(_: i32) {}
+    let name = format!("com.aim.posix-interrupt.{}", std::process::id());
+    let endpoint = Endpoint::register(&name).unwrap();
+    let client = Client::lookup(&name).unwrap();
+    let actual = ProcessIdentity::running(std::process::id() as i32).unwrap();
+    // SAFETY: a handler that does nothing, without SA_RESTART.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = ignore as *const () as usize;
+        assert_eq!(
+            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
+            0
+        );
+    }
+    let waiter = std::thread::spawn(move || {
+        client
+            .begin(Frame::new(Operation::Attach, 1))?
+            .wait_authenticated(Duration::from_secs(5), actual)
+    });
+    let request = endpoint.receive(Duration::from_secs(2)).unwrap();
+    for _ in 0..20 {
+        use std::os::unix::thread::JoinHandleExt;
+        std::thread::sleep(Duration::from_millis(5));
+        // SAFETY: the waiter is not joined yet.
+        assert_eq!(
+            unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGUSR2) },
+            0
+        );
+    }
+    request.reply.send(request.frame).unwrap();
+    assert_eq!(waiter.join().unwrap().unwrap().errno, 0);
+}
+#[test]
 fn protocol_is_checked() {
     let mut frame = Frame::new(Operation::ExternalAttach, 12);
     frame.errno = libc::EPERM;
