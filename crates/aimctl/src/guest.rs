@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
-use aim_service_aidl::android_content_pm_ipackagemanager as package;
+use aim_service_aidl::android_os_ipowermanager as power;
 
 use crate::spawn::Spec;
 use crate::state::{Files, State};
@@ -73,26 +73,41 @@ impl Guest {
         crate::output::run(&self.command(argv), timeout)
     }
 
-    /// PackageManager defers user restrictions writes. Ask the running
-    /// owner to persist them before guest-init takes Binder down.
-    pub fn flush_package_restrictions(&self) -> Result<(), String> {
+    /// Asks Android to power off, as its power menu does: ShutdownThread
+    /// tells the apps (ACTION_SHUTDOWN), lets the activity and package
+    /// managers write what they defer, and ends in `sys.powerctl`. Whether
+    /// it was asked: before boot completed there is nothing to ask.
+    pub fn power_off(&self) -> Result<bool, String> {
         let (_, boot) = self.output(
             &["/system/bin/getprop", "sys.boot_completed"],
             Duration::from_secs(1),
         )?;
         if boot.trim() != "1" {
-            return Ok(());
+            return Ok(false);
         }
-        let code = package::FLUSH_PACKAGE_RESTRICTIONS_AS_USER.to_string();
+        // `svc power shutdown`'s call, `shutdown(confirm: false, reason: null,
+        // wait: false)`; svc itself may be killed by the shutdown it asked for.
+        let code = power::SHUTDOWN.to_string();
         let (_, out) = self.output(
-            &["/system/bin/service", "call", "package", &code, "i32", "0"],
+            &[
+                "/system/bin/service",
+                "call",
+                "power",
+                &code,
+                "i32",
+                "0",
+                "i32",
+                "-1",
+                "i32",
+                "0",
+            ],
             Duration::from_secs(2),
         )?;
         // service can exit successfully even for a missing service or an exception.
         if !service_reply(&out, &["00000000"]) {
-            return Err(format!("unexpected package reply: {}", out.trim()));
+            return Err(format!("unexpected power reply: {}", out.trim()));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn booted(&self) -> bool {
@@ -249,30 +264,33 @@ mod tests {
     }
 
     #[test]
-    fn flush_only_after_boot_and_check_the_binder_reply() {
-        with_guest("flush", |guest| {
-            let code = package::FLUSH_PACKAGE_RESTRICTIONS_AS_USER;
-            let flush = |boot: &str, reply: &str| {
+    fn power_off_only_after_boot_and_check_the_binder_reply() {
+        with_guest("power-off", |guest| {
+            let code = power::SHUTDOWN;
+            let power_off = |boot: &str, reply: &str| {
                 std::fs::write(
                     &guest.linux_run,
                     format!(
                         r#"#!/bin/sh
 case "$*" in
   *'/system/bin/getprop sys.boot_completed') echo "{boot}" ;;
-  *'/system/bin/service call package {code} i32 0') echo "{reply}" ;;
+  *'/system/bin/service call power {code} i32 0 i32 -1 i32 0') echo "{reply}" ;;
   *) exit 1 ;;
 esac
 "#
                     ),
                 )
                 .unwrap();
-                guest.flush_package_restrictions()
+                guest.power_off()
             };
-            flush("", "unexpected call").unwrap();
-            flush("1", "Result: Parcel(  00000000   '....')").unwrap();
-            assert!(flush("1", "Service package does not exist").is_err());
-            assert!(flush("1", "Result: Parcel(ffffffff 00000000)").is_err());
-            assert!(flush("1", "Result: Parcel(bad 00000000)").is_err());
+            assert_eq!(power_off("", "unexpected call"), Ok(false));
+            assert_eq!(
+                power_off("1", "Result: Parcel(  00000000   '....')"),
+                Ok(true)
+            );
+            assert!(power_off("1", "Service power does not exist").is_err());
+            assert!(power_off("1", "Result: Parcel(ffffffff 00000000)").is_err());
+            assert!(power_off("1", "Result: Parcel(bad 00000000)").is_err());
         });
     }
 

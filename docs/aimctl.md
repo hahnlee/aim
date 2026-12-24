@@ -75,13 +75,13 @@ both PID and birth time and scans the registry again after waiting.
 Registration alone never authorizes a signal. A live worker at the
 deadline prevents detach and makes the cleanup receipt report failure.
 
-On a stop request the keeper first checks `sys.boot_completed` (one
-second). If set to 1, it asks PackageManager to flush user 0's pending
-package restrictions through `IPackageManager.flushPackageRestrictionsAsUser`
-(two seconds). Both commands run inside the stop deadline. A missing
-service, timeout or Binder error is logged and teardown continues.
-This saves package settings independently of the permission module's
-role updates.
+On a stop request the keeper first asks Android to power off (`IPowerManager.shutdown`), as its power menu does: ShutdownThread broadcasts
+`ACTION_SHUTDOWN`, the activity and package managers write the state they
+defer, and `sys.powerctl` then makes guest-init stop its services as init's
+`DoReboot` does. An Android that has not set `sys.boot_completed` (asked for
+one second), refuses, or has not powered off after 20 seconds gets
+guest-init's own stop (SIGTERM), without the framework's shutdown. All of it
+runs inside the stop deadline.
 
 `aimctl start` runs `aimctl run` in a session of its own, with its output
 in the log, and returns once guest-init has laid out the guest (the first

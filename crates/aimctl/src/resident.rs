@@ -24,6 +24,10 @@ const DISPLAY_PATIENCE: Duration = Duration::from_secs(10);
 /// How long `start` waits for guest-init to lay out the guest (the first
 /// start creates the data image).
 const START_PATIENCE: Duration = Duration::from_secs(180);
+/// How long Android's own shutdown may take before guest-init is told to
+/// stop: ShutdownThread gives its broadcast and the activity manager ten
+/// seconds each.
+const POWER_OFF_PATIENCE: Duration = Duration::from_secs(20);
 /// How long guest-init may take to stop its services and detach the data
 /// image before it is killed.
 const STOP_PATIENCE: Duration = Duration::from_secs(180);
@@ -484,6 +488,8 @@ fn supervise(
     // server that does not come up stops the guest as a stop request does.
     let mut display = None;
     let mut stopping: Option<Instant> = None;
+    // When guest-init is told to stop, unless Android powered off before.
+    let mut terminate_at: Option<Instant> = None;
     let status = loop {
         if let Some(status) = guest.try_wait().map_err(|e| e.to_string())? {
             break status;
@@ -507,20 +513,33 @@ fn supervise(
         match stopping {
             None if STOP.load(Ordering::Relaxed) => {
                 stopping = Some(Instant::now());
-                if let Some(running) = crate::guest::Guest::of(files, state)
-                    && let Err(error) = running.flush_package_restrictions()
-                {
-                    eprintln!("aimctl: could not flush user 0 package restrictions: {error}");
-                }
-                // SAFETY: signals the child we started; guest-init stops its
-                // services and detaches the data image.
-                unsafe { libc::kill(guest.id() as i32, libc::SIGTERM) };
+                let asked = crate::guest::Guest::of(files, state)
+                    .map_or(Ok(false), |running| running.power_off())
+                    .unwrap_or_else(|error| {
+                        eprintln!("aimctl: could not ask Android to power off: {error}");
+                        false
+                    });
+                let patience = if asked {
+                    POWER_OFF_PATIENCE
+                } else {
+                    Duration::ZERO
+                };
+                terminate_at = Some(Instant::now() + patience);
             }
             Some(since) if since.elapsed() > STOP_PATIENCE => {
                 eprintln!("aimctl: guest-init did not stop within {STOP_PATIENCE:?}; killing it");
                 let _ = guest.kill();
             }
             _ => {}
+        }
+        if terminate_at.is_some_and(|at| Instant::now() >= at) {
+            terminate_at = None;
+            if stopping.is_some_and(|since| since.elapsed() >= POWER_OFF_PATIENCE) {
+                eprintln!("aimctl: Android did not power off within {POWER_OFF_PATIENCE:?}");
+            }
+            // SAFETY: signals the child we started; guest-init stops its
+            // services and detaches the data image.
+            unsafe { libc::kill(guest.id() as i32, libc::SIGTERM) };
         }
         std::thread::sleep(Duration::from_millis(if display.is_none() {
             10
