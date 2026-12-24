@@ -494,7 +494,10 @@ impl Watch {
     fn take(&self, timeout: *const libc::timespec) -> Result<(), Errno> {
         let mut event: libc::kevent = unsafe { std::mem::zeroed() };
         // SAFETY: one event into a local.
-        if unsafe { libc::kevent(self.fd(), std::ptr::null(), 0, &mut event, 1, timeout) } < 0 {
+        if unsafe {
+            crate::sys::blocking::kevent(self.fd(), std::ptr::null(), 0, &mut event, 1, timeout)
+        } < 0
+        {
             return Err(crate::errno::last());
         }
         Ok(())

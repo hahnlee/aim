@@ -40,6 +40,9 @@ unsafe extern "C" {
     fn linux_abi_recheck();
     fn linux_abi_tail_end();
     fn linux_abi_resume_trap() -> !;
+    fn linux_abi_wait_check();
+    fn linux_abi_wait_entered();
+    fn linux_abi_wait_interrupted();
     fn linux_abi_text_end();
 }
 
@@ -452,6 +455,9 @@ pub enum Region {
     /// The full path's exit check and register restore: restart at
     /// [`full_recheck`] on the host stack.
     FullTail,
+    /// A host call not entered yet ([`crate::sys::blocking`]): it returns from
+    /// [`wait_interrupted`].
+    Wait,
     /// Elsewhere in the trampoline: an exit check follows.
     Trampoline,
     /// Guest code (or host code, see `GuestContext::in_host`).
@@ -464,6 +470,8 @@ pub fn region(pc: u64) -> Region {
         Region::LeanTail
     } else if (a(linux_abi_check)..a(linux_abi_tail_end)).contains(&pc) {
         Region::FullTail
+    } else if (a(linux_abi_wait_check)..a(linux_abi_wait_entered)).contains(&pc) {
+        Region::Wait
     } else if (a(linux_abi_syscall_entry)..a(linux_abi_text_end)).contains(&pc) {
         Region::Trampoline
     } else {
@@ -477,6 +485,10 @@ pub fn lean_check() -> u64 {
 
 pub fn full_recheck() -> u64 {
     linux_abi_recheck as usize as u64
+}
+
+pub fn wait_interrupted() -> u64 {
+    linux_abi_wait_interrupted as usize as u64
 }
 
 #[cfg(test)]
@@ -494,9 +506,12 @@ mod tests {
             a(linux_abi_lean_end),
             a(linux_abi_check),
             a(linux_abi_tail_end),
+            a(linux_abi_wait_check),
+            a(linux_abi_wait_entered),
+            a(linux_abi_wait_interrupted),
             a(linux_abi_text_end),
         ];
         assert!(labels.windows(2).all(|w| w[0] < w[1]), "{labels:x?}");
-        assert!(labels[5] - labels[0] < 16 * 1024, "{labels:x?}");
+        assert!(labels[8] - labels[0] < 16 * 1024, "{labels:x?}");
     }
 }

@@ -25,6 +25,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::errno::{self, EAGAIN, EBADF, EINVAL, ESRCH};
+use crate::sys::blocking;
 
 const LINUX_SIGCHLD: i32 = 17;
 
@@ -270,7 +271,7 @@ pub fn wait4(a: [u64; 6]) -> i64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     let r = wait_child(options & WNOHANG != 0, || {
         // SAFETY: local status and usage buffers.
-        unsafe { libc::wait4(pid, &mut st, hopts, &mut ru) }
+        unsafe { blocking::wait4(pid, &mut st, hopts, &mut ru) }
     });
     if r < 0 {
         return r as i64;

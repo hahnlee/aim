@@ -506,7 +506,9 @@ pub fn flock(a: [u64; 6]) -> i64 {
     if matches!(pinned.kind(), Some(crate::sys::fdtab::Kind::Path(_))) {
         return -(crate::errno::EBADF as i64);
     }
-    errno::check(unsafe { libc::flock(pinned.descriptor().as_raw_fd(), a[1] as i32) } as i64)
+    errno::check(unsafe {
+        crate::sys::blocking::flock(pinned.descriptor().as_raw_fd(), a[1] as i32)
+    } as i64)
 }
 
 pub(super) const UTIME_NOW: i64 = (1 << 30) - 1;

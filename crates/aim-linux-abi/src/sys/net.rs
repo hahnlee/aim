@@ -39,6 +39,7 @@ use aim_storage::socket_state::{Slot, SocketState, Values};
 
 use super::fdtab::{self, Kind};
 use crate::errno::{self, EAGAIN, EBADF, EINVAL};
+use crate::sys::blocking;
 use crate::vfs;
 
 mod link_udp;
@@ -616,8 +617,9 @@ pub(super) fn read_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i6
             return Some(error);
         }
         // SAFETY: the guest's iovec buffers.
-        let r =
-            errno::check(unsafe { libc::readv(input.fd(), iov.as_ptr(), iov.len() as i32) } as i64);
+        let r = errno::check(
+            unsafe { blocking::readv(input.fd(), iov.as_ptr(), iov.len() as i32) } as i64,
+        );
         traffic::account(&s, input.fd(), false, r, None);
         return Some(r);
     }
@@ -643,7 +645,7 @@ pub(super) fn write_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i
             }
             dhcp_to_router(fd, &s, iov, None).unwrap_or_else(|| {
                 // SAFETY: the guest's iovec buffers.
-                errno::check(unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as i32) } as i64)
+                errno::check(unsafe { blocking::writev(fd, iov.as_ptr(), iov.len() as i32) } as i64)
             })
         };
         let mut r = write();

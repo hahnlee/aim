@@ -331,6 +331,36 @@ _linux_abi_resume:
     mov     x29, #0
     b       _linux_abi_recheck
 
+// i64 linux_abi_wait(const u32 *attn, u64 nr, const u64 args[6])
+// A Darwin call that may block (sys/blocking.rs): its result, a negative
+// errno, or INT64_MIN when the flag was up or a signal came before the svc.
+    .globl _linux_abi_wait
+    .alt_entry _linux_abi_wait
+    .p2align 2
+_linux_abi_wait:
+    mov     x9, x0
+    mov     x16, x1
+    mov     x10, x2
+    ldp     x0, x1, [x10]
+    ldp     x2, x3, [x10, #16]
+    ldp     x4, x5, [x10, #32]
+    .globl _linux_abi_wait_check
+    .alt_entry _linux_abi_wait_check
+_linux_abi_wait_check:
+    ldr     w9, [x9]
+    cbnz    w9, _linux_abi_wait_interrupted
+    svc     #0x80
+    .globl _linux_abi_wait_entered
+    .alt_entry _linux_abi_wait_entered
+_linux_abi_wait_entered:
+    cneg    x0, x0, cs
+    ret
+    .globl _linux_abi_wait_interrupted
+    .alt_entry _linux_abi_wait_interrupted
+_linux_abi_wait_interrupted:
+    mov     x0, #0x8000000000000000
+    ret
+
 // rt_sigreturn's exact resume: SIGILL here loads the whole context.
     .globl _linux_abi_resume_trap
     .alt_entry _linux_abi_resume_trap

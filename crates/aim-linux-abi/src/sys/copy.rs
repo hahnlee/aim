@@ -184,8 +184,11 @@ pub(super) fn pipe_room(fd: i32, nonblock: bool) -> Option<Result<usize, i64>> {
                 events: libc::POLLOUT,
                 revents: 0,
             };
-            if libc::poll(&mut p, 1, -1) < 0 && errno::last() != errno::EINTR {
-                return Some(Err(-(errno::last() as i64)));
+            if crate::sys::blocking::poll(&mut p, 1, -1) < 0 {
+                let error = errno::last();
+                if error != errno::EINTR || crate::sys::signal::due() {
+                    return Some(Err(-(error as i64)));
+                }
             }
         }
     }

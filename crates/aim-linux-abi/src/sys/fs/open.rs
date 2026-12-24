@@ -572,7 +572,7 @@ pub(super) fn openat_host(
     let extra = if fresh { libc::O_EXCL } else { 0 };
     // SAFETY: host path from the resolver.
     let op = || unsafe {
-        libc::open(
+        crate::sys::blocking::open(
             r.host.as_ptr(),
             (hflags & !libc::O_TRUNC) | extra,
             host_create_mode as libc::c_uint,
