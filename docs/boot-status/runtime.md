@@ -180,8 +180,8 @@ reclaim the election after process death or host exec (#2861). Inherited
 inotify holders register late O_ASYNC changes through their process agents,
 using the setter's descriptor number for si_fd even after dup (#2953). An exec
 that runs linux-run again carries the record and the registration of each fd
-it keeps (an exec in place keeps them anyway); SCM_RIGHTS does not carry them
-yet, so a receiver sees no owner and no F_SETSIG (#2878). An evdev signals its
+it keeps (an exec in place keeps them anyway), and SCM_RIGHTS passes the record
+beside the file (#2878). An evdev signals its
 owner the same way, POLL_IN on events and POLL_HUP when the device goes, and a
 pty POLL_IN on input and POLL_OUT on write space; a pty's O_ASYNC is its
 description's in the pty keeper, and both keep every owner in the layer
