@@ -268,7 +268,7 @@ impl Server {
             transition.published()?;
         }
         match exchange {
-            Ok((published, receipt))
+            Ok((published, _))
                 if published.operation == Operation::Abort
                     && published.transaction == frame.transaction
                     && !committed =>

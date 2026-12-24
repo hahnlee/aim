@@ -37,10 +37,11 @@ holds it for its whole session, and a `test --integration` meanwhile
 waits until that boot ends. The lock is machine-wide only among checkouts
 whose `_build/android16-image.dmg` links the same real image (a worktree
 links the main checkout's); a checkout with its own image copy has a lock
-of its own. A script that boots a guest by other means
-(`aimctl`, guest-init) and must not overlap one takes its own lock; it
-must not wrap a `cargo aim` command in this one, which would wait for
-itself.
+of its own. A resident guest (`aimctl`) does not
+take it: it stays up for days, and every build would wait for it. A script
+that boots a guest by other means (`aimctl`, guest-init) and must not
+overlap one takes its own lock; it must not wrap a `cargo aim` command in
+this one, which would wait for itself.
 
 ## Requirements
 

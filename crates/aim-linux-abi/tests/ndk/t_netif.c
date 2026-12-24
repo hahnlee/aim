@@ -503,7 +503,8 @@ static void dhcp(void) {
   CHECK(rb[240] == 53 && rb[242] == 2);                                             // OFFER
   // The same broadcast reaches both UDP readers, even with SO_RCVBUF 0.
   struct pollfd ready[2] = {{.fd = u, .events = POLLIN}, {.fd = u2, .events = POLLIN}};
-  CHECK(poll(ready, 2, 2000) == 2);
+  // One at a time: poll returns once either is ready.
+  CHECK(poll(&ready[0], 1, 2000) == 1 && poll(&ready[1], 1, 2000) == 1);
   int available = 0;
   CHECK(ioctl(u, FIONREAD, &available) == 0 && available == n - 42);
   unsigned char payload[2048];
