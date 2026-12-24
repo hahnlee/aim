@@ -372,7 +372,11 @@ impl FsOps {
         uid: Option<u32>,
         gid: Option<u32>,
     ) -> FsResult {
-        if let Some(effect) = self.cgroup_noop("mkdir", path) {
+        let instance = tracing_instance(path);
+        let path = instance.as_deref().unwrap_or(path);
+        if instance.is_none()
+            && let Some(effect) = self.cgroup_noop("mkdir", path)
+        {
             return Ok(effect);
         }
         let mode = mode.unwrap_or(0o755);
@@ -435,6 +439,14 @@ impl FsOps {
             Area::Kernfs { .. } => {
                 if self.apply {
                     fs::create_dir_all(&resolved.host).map_err(|e| e.to_string())?;
+                }
+                if instance.is_some() {
+                    self.record_attrs(
+                        &resolved,
+                        Some(uid.unwrap_or(0)),
+                        Some(gid.unwrap_or(0)),
+                        Some(mode),
+                    );
                 }
                 Ok(Effect::Recorded(format!(
                     "mkdir {} (kernfs directory recorded; e.g. cgroup nodes are answered unsupported)",
@@ -504,7 +516,11 @@ impl FsOps {
 
     /// `do_chmod`.
     pub fn chmod(&mut self, mode: u32, path: &str) -> FsResult {
-        if let Some(effect) = self.cgroup_noop("chmod", path) {
+        let instance = tracing_instance(path);
+        let path = instance.as_deref().unwrap_or(path);
+        if instance.is_none()
+            && let Some(effect) = self.cgroup_noop("chmod", path)
+        {
             return Ok(effect);
         }
         let resolved = self.resolve(path, true)?;
@@ -539,7 +555,11 @@ impl FsOps {
     /// `do_chown`: the host cannot chown to Android ids, so the owner is
     /// recorded for `stat`.
     pub fn chown(&mut self, uid: u32, gid: Option<u32>, path: &str) -> FsResult {
-        if let Some(effect) = self.cgroup_noop("chown", path) {
+        let instance = tracing_instance(path);
+        let path = instance.as_deref().unwrap_or(path);
+        if instance.is_none()
+            && let Some(effect) = self.cgroup_noop("chown", path)
+        {
             return Ok(effect);
         }
         let resolved = self.resolve(path, true)?;
@@ -811,8 +831,9 @@ impl FsOps {
             "binder" | "binderfs" => "binder devices come from the syscall layer's binder driver",
             "proc" | "sysfs" => "/proc and /sys are synthesized by the syscall layer",
             "selinuxfs" | "securityfs" => "SELinux is permissive; no security filesystem",
-            "tracefs" | "debugfs" | "pstore" | "bpf" | "configfs" | "functionfs" => {
-                "kernel filesystem not emulated (tracing, pstore, eBPF, sdcardfs config and USB gadget are absent)"
+            "tracefs" => "the syscall layer serves tracefs, whose instances alone init makes",
+            "debugfs" | "pstore" | "bpf" | "configfs" | "functionfs" => {
+                "kernel filesystem not emulated (pstore, eBPF, sdcardfs config and USB gadget are absent)"
             }
             "fuse" => "FUSE mounts are made by the MediaProvider path, not by init",
             _ => "block-device filesystems are pre-extracted into the derived image",
@@ -821,6 +842,9 @@ impl FsOps {
             && self.map.lookup(target).1 != Area::ReadOnlyImage
         {
             self.add_unmounted_root(target, &format!("{fs_type}: {reason}"));
+            if fs_type == "tracefs" {
+                self.add_unmounted_root("/sys/kernel/debug/tracing", reason);
+            }
         }
         Ok(Effect::NoOp(format!(
             "mount {fs_type} {device} {target}: {reason}"
@@ -848,6 +872,17 @@ impl FsOps {
         let resolved = self.resolve(guest, true)?;
         self.record_kernfs(&resolved, value)
     }
+}
+
+/// `path` if it is the directory of a tracefs instance, under tracefs's own
+/// mount point: debugfs shows it at `tracing`.
+fn tracing_instance(path: &str) -> Option<String> {
+    let name = ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"]
+        .iter()
+        .find_map(|root| path.strip_prefix(root)?.strip_prefix("/instances/"))?
+        .trim_end_matches('/');
+    (!name.is_empty() && !name.contains('/'))
+        .then(|| format!("/sys/kernel/tracing/instances/{name}"))
 }
 
 #[cfg(test)]

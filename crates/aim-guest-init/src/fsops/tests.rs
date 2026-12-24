@@ -234,6 +234,35 @@ fn commands_act_on_mapped_areas() {
         Effect::Applied(_)
     ));
     assert!(layout.bpf_dir().join("netd_shared").is_dir());
+    // Init makes tracefs's instances; the layer has the files in them.
+    ops.mount("tracefs", "tracefs", "/sys/kernel/tracing", &[])
+        .unwrap();
+    for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+        ops.mkdir(
+            &format!("{root}/instances/one"),
+            Some(0o700),
+            Some(1000),
+            Some(1000),
+        )
+        .unwrap();
+        ops.chown(1010, None, &format!("{root}/instances/one"))
+            .unwrap();
+        assert!(matches!(
+            ops.write(&format!("{root}/instances/one/tracing_on"), "1"),
+            Ok(Effect::NoOp(_))
+        ));
+        let made = layout.kernfs_dir().join("sys/kernel/tracing/instances/one");
+        assert_eq!(fs::read_dir(&made).unwrap().count(), 0);
+        assert_eq!(
+            read(&made).unwrap(),
+            Some(GuestInode {
+                uid: Some(1010),
+                gid: Some(1000),
+                mode: Some(0o700)
+            })
+        );
+        fs::remove_dir(made).unwrap();
+    }
     ops.mount("configfs", "none", "/config", &[]).unwrap();
     assert!(matches!(
         ops.mkdir("/config/sdcardfs/extensions/1055", None, None, None)
