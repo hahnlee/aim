@@ -100,6 +100,7 @@ BP_FILES = [
     "art/libprofile/Android.bp",
     "art/libelffile/Android.bp",
     "art/dex2oat/Android.bp",
+    "art/oatdump/Android.bp",
     "art/openjdkjvmti/Android.bp",
     "art/odrefresh/Android.bp",
     "art/perfetto_hprof/Android.bp",
@@ -611,6 +612,13 @@ class Build:
                         [libart, artbase, dexfile, profile, palette, libbase,
                          art_apex("liblz4.so"), liblog, art_apex("libsigchain.so"), libz,
                          libcxx_so] + libc)
+
+        # oatdump: reads oat files and images through libart's internals.
+        self.executable("oatdump",
+                        self.objects("oatdump", self.srcs("oatdump"), flags_for("oatdump")),
+                        [elffile],
+                        [libart, art_apex("libart-disassembler.so"), artbase, dexfile, profile,
+                         libbase, libcxx_so] + libc)
 
         write_if_changed(os.path.join(self.out, "build.ninja"), "\n".join(self.lines) + "\n")
 

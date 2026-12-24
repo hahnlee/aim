@@ -1,5 +1,5 @@
 //! `art`: the ART exception (docs/art-exception-patches.md): libart,
-//! dex2oat64 and the libraries they bring, rebuilt from the pinned AOSP
+//! dex2oat64, oatdump and the libraries they bring, rebuilt from the pinned AOSP
 //! sources with the base-relative reference series in
 //! `patches/art-android/`, as android-arm64 ELF linked against the
 //! original image's platform libraries.
@@ -29,7 +29,7 @@ use std::process::Command;
 const LOCK: &str = "patches/art-android/sources.lock";
 const ART: &str = "platform/art";
 /// What the derived image takes from the build.
-const STRIPPED: [&str; 9] = [
+const STRIPPED: [&str; 10] = [
     "lib64/libartbase.so",
     "lib64/libdexfile.so",
     "lib64/libprofile.so",
@@ -39,6 +39,7 @@ const STRIPPED: [&str; 9] = [
     "lib64/libopenjdkjvmti.so",
     "lib64/libperfetto_hprof.so",
     "bin/dex2oat64",
+    "bin/oatdump",
 ];
 
 pub fn node() -> Node {

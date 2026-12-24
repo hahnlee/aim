@@ -23,6 +23,7 @@ SOURCE_TREES=(
   "platform/art|libnativebridge|d67606b1ebde29f08d88fa0472db1698d88804577d90e83795066adab206fde1"
   "platform/art|libnativeloader|9e1dbb46be0a58874c85ebd55f853f54ced3a5d7febcf60d2cb826f2a333aeb2"
   "platform/art|libprofile|dedb159c178be2df3f4edcc29fb7b3ee4d3ffc262106c32753f6c31fb2ed6fa2"
+  "platform/art|oatdump|386c73c1fcac93e6d82681ec11de3a1efc220a1f4f6c6b4fc9b39f9894591997"
   "platform/art|odrefresh|f3df6988bc671d602809307f57d37b535e7c39c4144e1d08012d6125cf774008"
   "platform/art|openjdkjvm|9a406a48190957dc9f178fead70a1f3da8c57b7c6034b48b19d97c5292420dde"
   "platform/art|openjdkjvmti|beb3e684c7a36751797737e0e117714dd97f8a1e41044f11a84ccef4c6b779ce"
