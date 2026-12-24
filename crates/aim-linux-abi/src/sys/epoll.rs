@@ -296,6 +296,24 @@ fn transaction(ep: &Epoll) -> Result<Option<Transaction>, i32> {
     }
 }
 
+/// The transactions a look at an epoll is made in, by the calling thread or
+/// the process it answers, and what the look consumes.
+#[derive(Default)]
+struct Held {
+    /// Whether one is the descriptor table's.
+    table: bool,
+    edges: Vec<(i32, i16)>,
+}
+
+impl Held {
+    fn in_transaction(txn: &Transaction) -> Self {
+        Self {
+            table: txn.queue_id() == 0,
+            edges: Vec::new(),
+        }
+    }
+}
+
 pub(super) fn peer_slot(peer: i32, id: u64, epfd: i32) -> Result<i32, i32> {
     if id == 0 {
         super::shared_files::authorize(peer)?;

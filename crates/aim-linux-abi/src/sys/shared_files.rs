@@ -104,12 +104,25 @@ impl Group {
         }
         Ok(false)
     }
-    fn begin(&self) -> Result<(), Errno> {
-        while !self.transaction.elect().map_err(host)? {
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
-        Ok(())
+    fn begin(&self, wait: bool) -> Result<(), Errno> {
+        until(wait, || self.transaction.elect().map_err(host))
     }
+}
+
+/// Retries `claim` until it succeeds; EBUSY at once unless it may `wait`.
+fn until(wait: bool, mut claim: impl FnMut() -> Result<bool, Errno>) -> Result<(), Errno> {
+    while !claim()? {
+        if !wait {
+            return Err(errno::EBUSY);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(50));
+    }
+    Ok(())
+}
+
+// A host mutex with other waiters cannot be copied into a fork child.
+fn claim(local: &AtomicBool) -> Result<bool, Errno> {
+    Ok(local.compare_exchange(false, true, SeqCst, SeqCst).is_ok())
 }
 
 fn join(fd: i32) -> Result<(), Errno> {
@@ -186,13 +199,12 @@ impl Queue {
     }
 
     pub(super) fn begin(self: &Arc<Self>) -> Result<Transaction, Errno> {
-        while self
-            .local
-            .compare_exchange(false, true, SeqCst, SeqCst)
-            .is_err()
-        {
-            std::thread::sleep(std::time::Duration::from_micros(50));
-        }
+        self.enter(true)
+    }
+
+    /// EBUSY if another holds it and this may not `wait`.
+    pub(super) fn enter(self: &Arc<Self>, wait: bool) -> Result<Transaction, Errno> {
+        until(wait, || claim(&self.local))?;
         let mut txn = Transaction {
             file: -1,
             group: None,
@@ -200,7 +212,7 @@ impl Queue {
             queue: Some(self.clone()),
         };
         let group = Mapping::new(self.fd)?;
-        group.begin()?;
+        group.begin(wait)?;
         txn.group = Some(group);
         txn.file = self.fd;
         Ok(txn)
@@ -245,13 +257,15 @@ impl Drop for Transaction {
 }
 
 pub(super) fn begin(create: bool) -> Result<Option<Transaction>, Errno> {
+    enter(create, true)
+}
+
+/// EBUSY if another holds it and this may not `wait`.
+pub(super) fn enter(create: bool, wait: bool) -> Result<Option<Transaction>, Errno> {
     if !create && !active() {
         return Ok(None);
     }
-    // A host mutex with other waiters cannot be copied into a fork child.
-    while LOCAL.compare_exchange(false, true, SeqCst, SeqCst).is_err() {
-        std::thread::sleep(std::time::Duration::from_micros(50));
-    }
+    until(wait, || claim(&LOCAL))?;
     let mut txn = Transaction {
         queue: None,
         file: -1,
@@ -271,7 +285,7 @@ pub(super) fn begin(create: bool) -> Result<Option<Transaction>, Errno> {
     }
     let fd = FILE.load(SeqCst);
     let group = Mapping::new(fd)?;
-    group.begin()?;
+    group.begin(wait)?;
     txn.file = fd;
     txn.group = Some(group);
     if !create && !txn.group.as_ref().unwrap().has(None)? {

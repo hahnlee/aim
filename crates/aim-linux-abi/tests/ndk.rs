@@ -682,6 +682,13 @@ fn unix_autobind() {
     check("t_autobind", &[]);
 }
 
+/// Epolls shared between processes and watched edge-triggered: a poll of one
+/// finds only what is still ready.
+#[test]
+fn shared_epolls() {
+    check("t_epoll_shared", &[]);
+}
+
 /// Signals that arrive while a thread enters a blocking call (#3451).
 #[test]
 fn signals_before_a_wait() {

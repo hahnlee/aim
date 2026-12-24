@@ -356,7 +356,7 @@ pub(in crate::sys) fn watched_signals(
 }
 
 /// The interests of `ep` that are neither disabled nor in a closed fd.
-fn armed(ep: &Epoll) -> Vec<(i32, Interest)> {
+pub(super) fn armed(ep: &Epoll) -> Vec<(i32, Interest)> {
     ep.interest
         .lock()
         .unwrap()
