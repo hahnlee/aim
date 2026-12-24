@@ -5,6 +5,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -648,6 +649,44 @@ static void send_after_shutdown(void) {
   signal(SIGPIPE, old);
 }
 
+struct waiter {
+  int ep, result;
+  struct epoll_event event;
+};
+
+static void* epoll_waiter(void* arg) {
+  struct waiter* w = arg;
+  w->result = epoll_wait(w->ep, &w->event, 1, 2000);
+  return NULL;
+}
+
+// A shutdown recorded on a socket not connected wakes an epoll_wait already
+// blocked on it (sk_state_change).
+static void shutdown_wakes_epoll(void) {
+  struct { int domain, type; uint32_t events, want; } kinds[] = {
+      {AF_INET, SOCK_DGRAM, EPOLLIN, EPOLLIN | EPOLLHUP},
+      {AF_UNIX, SOCK_DGRAM, EPOLLIN | EPOLLET, EPOLLIN | EPOLLHUP},
+      {AF_INET, SOCK_STREAM, EPOLLIN | EPOLLET, EPOLLIN | EPOLLHUP},
+      {AF_UNIX, SOCK_STREAM, EPOLLIN | EPOLLET, EPOLLIN | EPOLLHUP},
+  };
+  for (int i = 0; i < 4; i++) {
+    int s = socket(kinds[i].domain, kinds[i].type | SOCK_CLOEXEC, 0), ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event e = {.events = kinds[i].events, .data.fd = s};
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, s, &e) == 0);
+    // The hangup a stream socket has from the start.
+    CHECK(epoll_wait(ep, &e, 1, 0) == (kinds[i].type == SOCK_STREAM));
+    struct waiter w = {.ep = ep};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, epoll_waiter, &w) == 0);
+    usleep(50000);
+    CHECK(shutdown(s, SHUT_RDWR) == (kinds[i].domain == AF_UNIX ? 0 : -1));
+    CHECK(pthread_join(t, NULL) == 0);
+    CHECK(w.result == 1 && w.event.data.fd == s && w.event.events == kinds[i].want);
+    close(ep);
+    close(s);
+  }
+}
+
 static void options(void) {
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
   int sz = 65536;
@@ -799,6 +838,7 @@ int main(int argc, char** argv) {
   RUN(close_with_unread_data);
   RUN(stream_passcred_and_shutdown);
   RUN(send_after_shutdown);
+  RUN(shutdown_wakes_epoll);
   RUN(options);
   RUN(inet_loopback);
   RUN(inet_connect_again);

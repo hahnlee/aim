@@ -389,9 +389,29 @@ pub(in crate::sys) fn missing_target(epfd: i32, op: u64) -> i64 {
         Err(e) => return e,
     };
     ep.remote.store(true, Ordering::Release);
+    wake(epfd)
+}
+
+/// Ends a wait on `epfd`, which looks at its interests again.
+fn wake(epfd: i32) -> i64 {
     let mut change = kev(-1, libc::EVFILT_USER, libc::EV_ADD | libc::EV_ONESHOT);
     change.fflags = libc::NOTE_TRIGGER;
     apply(epfd, &[change])
+}
+
+/// `sk_state_change` for events of `sock` that no knote fires for
+/// ([`crate::sys::net::kept`]): wakes the epolls that have some to report.
+pub(in crate::sys) fn wake_kept(sock: &Arc<crate::sys::net::Sock>) {
+    for (epfd, kind) in fdtab::fds_where(|kind| matches!(kind, Kind::Epoll(_))) {
+        let Kind::Epoll(ep) = kind else { continue };
+        let reports = kept_interests(&ep)
+            .iter()
+            .any(|(fd, _)| matches!(fdtab::get(*fd), Some(Kind::Sock(s)) if Arc::ptr_eq(&s, sock)));
+        if reports {
+            // EBADF: closed since.
+            wake(epfd);
+        }
+    }
 }
 
 pub(super) fn needs_peer(ep: &Epoll, interests: &HashMap<i32, Interest>) -> bool {

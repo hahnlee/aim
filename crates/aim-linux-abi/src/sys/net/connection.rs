@@ -674,6 +674,7 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
                 Some((word | how).wrapping_add(4))
             });
+        crate::sys::epoll::wake_kept(&s);
         if unix {
             return 0;
         }
