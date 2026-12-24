@@ -51,7 +51,7 @@ pub(super) const O_DIRECTORY: u64 = 0o40000;
 
 pub(super) const O_NOFOLLOW: u64 = 0o100000;
 
-const O_LARGEFILE: u64 = 0o400000;
+pub(super) const O_LARGEFILE: u64 = 0o400000;
 
 pub(in crate::sys) const O_CLOEXEC: u64 = 0o2000000;
 
@@ -128,7 +128,7 @@ pub(super) fn open_flags_from_host(h: i32) -> u64 {
     if h & libc::O_EVTONLY != 0 {
         return O_PATH;
     }
-    let mut f = (h & libc::O_ACCMODE) as u64 | O_LARGEFILE;
+    let mut f = (h & libc::O_ACCMODE) as u64;
     for (l, d) in [
         (O_APPEND, libc::O_APPEND),
         (O_NONBLOCK, libc::O_NONBLOCK),

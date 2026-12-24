@@ -82,6 +82,32 @@ static void pipes_and_dup(void) {
   close(fds[1]);
 }
 
+// Only open and memfd_create give a description O_LARGEFILE, which is
+// 0400000 in the kernel (0 for a 64-bit program).
+static void largefile_flag(void) {
+  const int largefile = 0400000;
+  int fds[2], unix_fds[2];
+  CHECK(pipe(fds) == 0 && fcntl(fds[0], F_GETFL) == O_RDONLY && fcntl(fds[1], F_GETFL) == O_WRONLY);
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, unix_fds) == 0);
+  CHECK(fcntl(unix_fds[0], F_GETFL) == O_RDWR);
+  int epoll = epoll_create1(0);
+  CHECK(epoll >= 0 && fcntl(epoll, F_GETFL) == O_RDWR);
+  int memory = syscall(SYS_memfd_create, "flags", 0);
+  CHECK(memory >= 0 && fcntl(memory, F_GETFL) == (O_RDWR | largefile));
+  int file = make("flags", NULL);
+  CHECK(file >= 0 && fcntl(file, F_GETFL) == (O_RDWR | largefile));
+  int device = open("/dev/null", O_WRONLY);
+  CHECK(device >= 0 && fcntl(device, F_GETFL) == (O_WRONLY | largefile));
+  int dir = open(base, O_RDONLY | O_DIRECTORY);
+  CHECK(dir >= 0 && (fcntl(dir, F_GETFL) & largefile));
+  CHECK(mkfifo(p("named"), 0600) == 0);
+  int fifo = open(p("named"), O_RDWR);
+  CHECK(fifo >= 0 && fcntl(fifo, F_GETFL) == (O_RDWR | largefile));
+  int all[] = {fds[0], fds[1], unix_fds[0], unix_fds[1], epoll, memory, file, device, dir, fifo};
+  for (int i = 0; i < 10; i++) close(all[i]);
+  CHECK(unlink(p("flags")) == 0 && unlink(p("named")) == 0);
+}
+
 static void stat_layout(void) {
   int fd = make("stat.txt", "12345");
   CHECK(fd >= 0);
@@ -768,6 +794,7 @@ int main(int argc, char** argv) {
   snprintf(base, sizeof base, "%s/fs-%d", argc > 1 ? argv[1] : "/data/local/tmp", getpid());
   mkdir(base, 0755);
   RUN(pipes_and_dup);
+  RUN(largefile_flag);
   RUN(stat_layout);
   RUN(getdents_types);
   RUN(at_calls);
