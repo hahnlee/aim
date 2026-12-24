@@ -64,6 +64,7 @@ pub(super) const TIMER_SLACK: u32 = 37;
 pub(super) const MEMFD_REVALIDATE: u32 = 38;
 pub(super) const PRIVATE_FILE: u32 = 39;
 pub(super) const FDINFO: u32 = 40;
+pub(super) const EPOLL_PEEK: u32 = 41;
 
 const NT_PRSTATUS: u32 = 1;
 const NT_PRFPREG: u32 = 2;

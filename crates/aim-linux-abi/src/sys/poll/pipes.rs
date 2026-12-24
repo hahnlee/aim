@@ -182,7 +182,7 @@ pub(super) fn unwatched(
         || pipes.iter().flatten().any(|pipe| pipe.unwatched())
         || pins.iter().flatten().any(|pin| match pin.kind() {
             Some(crate::sys::fdtab::Kind::Epoll(ep)) => {
-                let (ready, unwatched) = crate::sys::epoll::polled(ep);
+                let (ready, unwatched) = crate::sys::epoll::polled(ep, None);
                 ready || unwatched
             }
             _ => false,
@@ -190,11 +190,13 @@ pub(super) fn unwatched(
 }
 
 /// Add to `h`, a host poll of `pin`, the events Darwin's poll misses
-/// ([`unwatched`]), and take an epoll's back that are gone.
+/// ([`unwatched`]), `asked` ([`peers`]) among them, and take an epoll's back
+/// that are gone.
 pub(super) fn missed_revents(
     pin: Option<&crate::sys::fdtab::Pinned>,
     pipe: Option<Pipe>,
     h: &mut libc::pollfd,
+    asked: &[u64],
 ) {
     if let Some(pipe) = pipe {
         h.revents |= pipe.widowed(h.fd);
@@ -205,10 +207,30 @@ pub(super) fn missed_revents(
         let read = POLLIN | POLLRDNORM;
         let fired = h.revents & read != 0;
         h.revents &= !read;
-        if crate::sys::epoll::readable(h.fd, ep, fired) {
+        if crate::sys::epoll::readable(h.fd, ep, fired, asked) {
             h.revents |= read;
         }
     }
+}
+
+/// What other processes find ready in the epolls among `pins` that `host`
+/// polls for reading, whose wakes it adds to `host` if this is to `wait`.
+pub(super) fn peers(
+    pins: &[Option<crate::sys::fdtab::Pinned>],
+    host: &mut Vec<libc::pollfd>,
+    wait: bool,
+) -> Result<crate::sys::epoll::Peers, errno::Errno> {
+    let read = pins.iter().zip(host.iter()).filter_map(|(pin, h)| {
+        match pin.as_ref().and_then(|pin| pin.kind()) {
+            Some(crate::sys::fdtab::Kind::Epoll(ep)) if h.events & (POLLIN | POLLRDNORM) != 0 => {
+                Some(ep)
+            }
+            _ => None,
+        }
+    });
+    let peers = crate::sys::epoll::Peers::ask(read, wait)?;
+    host.extend(peers.pollfds());
+    Ok(peers)
 }
 
 /// Whether an [`unwatched`](Pipe::unwatched) end of `pipes`, polled as

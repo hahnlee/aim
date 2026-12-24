@@ -58,6 +58,15 @@ pub(super) fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
                 Err(e) => err(e),
             }
         }
+        EPOLL_PEEK => {
+            let group = r.u64();
+            if !r.ok() || group == 0 {
+                return err(EINVAL);
+            }
+            crate::sys::epoll::peer_slot(peer, group, -1)
+                .and_then(crate::sys::epoll::peek)
+                .map_or_else(err, |ready| reply(ready as i64, |_| {}))
+        }
         EPOLL_EDGES => {
             let group = r.u64();
             let epfd = r.i32();

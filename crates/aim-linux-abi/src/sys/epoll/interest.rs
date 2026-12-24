@@ -234,6 +234,39 @@ pub(super) fn guest_event(mut k: libc::kevent) -> libc::kevent {
     k
 }
 
+/// What fired in `kq` now, at most `room` of it. A signal, which is no
+/// answer, may end even a read that does not wait.
+pub(super) fn fired(kq: i32, room: usize) -> Result<Vec<libc::kevent>, errno::Errno> {
+    let mut kevs = Vec::with_capacity(room);
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    loop {
+        // SAFETY: an output array with `room` free entries, of which the
+        // kernel fills the first n.
+        let n = unsafe {
+            libc::kevent(
+                kq,
+                std::ptr::null(),
+                0,
+                kevs.as_mut_ptr(),
+                room as i32,
+                &zero,
+            )
+        };
+        if n >= 0 {
+            // SAFETY: as above.
+            unsafe { kevs.set_len(n as usize) };
+            return Ok(kevs);
+        }
+        match errno::last() {
+            errno::EINTR => {}
+            error => return Err(error),
+        }
+    }
+}
+
 /// Apply `changes` to `kq`; the first error other than a missing knote on
 /// delete, as a negative Linux errno.
 pub(super) fn apply(kq: i32, changes: &[libc::kevent]) -> i64 {
