@@ -6,6 +6,11 @@
 //! own aspect ratio (`android.scaler.cropRegion` is the whole array).
 //! Scaling is bilinear. YUV is BT.601 full range (JFIF), the camera
 //! outputs' default dataspace.
+//!
+//! Colors are converted by vImage, on the calling thread
+//! (`kvImageDoNotTile`): spreading a frame over the cores costs more CPU
+//! than it saves time. Scaling is not: vImage's resampling filter takes
+//! more CPU than the bilinear one here.
 
 /// A BGRA frame whose rows are `stride` bytes apart.
 #[derive(Clone, Debug, Default)]
@@ -38,6 +43,14 @@ impl Bgra {
             return out;
         }
         let (cx, cy, cw, ch) = crop(self.width, self.height, width, height);
+        let row_bytes = self.width as usize * 4;
+        if (cw, ch) == (width, height) {
+            let rows = self.data[cy as usize * self.stride..].chunks(self.stride);
+            for (out_row, row) in out.data.chunks_exact_mut(out.stride).zip(rows) {
+                out_row.copy_from_slice(&row[cx as usize * 4..][..width as usize * 4]);
+            }
+            return out;
+        }
         // For each output column (row): the two source columns (rows) around
         // its center, within the crop, and the weight of the second one in
         // 1/256ths.
@@ -55,7 +68,6 @@ impl Bgra {
         };
         let xs = axis(width, cx, cw);
         let ys = axis(height, cy, ch);
-        let row_bytes = self.width as usize * 4;
         for (out_row, &(y0, y1, fy)) in out.data.chunks_exact_mut(width as usize * 4).zip(&ys) {
             let r0 = &self.data[y0 * self.stride..][..row_bytes];
             let r1 = &self.data[y1 * self.stride..][..row_bytes];
@@ -86,17 +98,131 @@ pub fn crop(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, u32, u32) {
     }
 }
 
+aim_hostcall::dylib! {
+    static ACCELERATE = c"/System/Library/Frameworks/Accelerate.framework/Accelerate" {
+        fn vImagePermuteChannelsWithMaskedInsert_ARGB8888(
+            src: *const Plane,
+            dst: *const Plane,
+            map: *const u8,
+            insert: u8,
+            values: *const u8,
+            flags: u32,
+        ) -> isize;
+        fn vImageConvert_ARGBToYpCbCr_GenerateConversion(
+            matrix: *const [f32; 8],
+            range: *const [i32; 8],
+            out: *mut Conversion,
+            from: i32,
+            to: i32,
+            flags: u32,
+        ) -> isize;
+        fn vImageConvert_ARGB8888To420Yp8_CbCr8(
+            src: *const Plane,
+            luma: *const Plane,
+            chroma: *const Plane,
+            conversion: *const Conversion,
+            map: *const u8,
+            flags: u32,
+        ) -> isize;
+    }
+}
+
+const DO_NOT_TILE: u32 = 16; // kvImageDoNotTile
+
+/// `vImage_Buffer`.
+#[repr(C)]
+struct Plane {
+    data: *mut u8,
+    height: usize,
+    width: usize,
+    row_bytes: usize,
+}
+
+impl Plane {
+    /// `rows` of `width` pixels, `row_bytes` apart, each of which uses
+    /// `used` bytes of `data`.
+    fn new(data: &mut [u8], width: usize, rows: usize, row_bytes: usize, used: usize) -> Plane {
+        assert!(used <= row_bytes && data.len() >= (rows - 1) * row_bytes + used);
+        Plane {
+            data: data.as_mut_ptr(),
+            height: rows,
+            width,
+            row_bytes,
+        }
+    }
+
+    /// The frame `src`, which vImage only reads.
+    fn of(src: &Bgra) -> Plane {
+        let (w, h) = (src.width as usize, src.height as usize);
+        assert!(w * 4 <= src.stride && src.data.len() >= (h - 1) * src.stride + w * 4);
+        Plane {
+            data: src.data.as_ptr().cast_mut(),
+            height: h,
+            width: w,
+            row_bytes: src.stride,
+        }
+    }
+}
+
+/// `vImage_ARGBToYpCbCr`.
+#[repr(C, align(16))]
+struct Conversion([u8; 128]);
+
+impl Conversion {
+    /// BT.601 full range, chroma as Cb and Cr. vImage has no Cr-first
+    /// format, so with `cr_first` its Cb is computed as Cr and its Cr as
+    /// Cb, from pixels whose red and blue are exchanged (the matrix shares
+    /// one coefficient between them).
+    fn new(cr_first: bool) -> Conversion {
+        // R, G and B of Y; R and G of Cb; B of Cb and R of Cr; G and B of Cr.
+        // In 1/256ths, as [`luma`] and [`chroma`] have them.
+        let matrix = if cr_first {
+            [29, 150, 77, -21, -107, 128, -85, -43]
+        } else {
+            [77, 150, 29, -43, -85, 128, -107, -21]
+        }
+        .map(|c| c as f32 / 256.);
+        // Bias of Y and CbCr, their range, then the maximum and minimum of
+        // each.
+        let range = [0, 128, 255, 255, 255, 0, 255, 0];
+        const ARGB8888: i32 = 0;
+        const YP8_CBCR8_420: i32 = 4;
+        let mut out = Conversion([0; 128]);
+        // SAFETY: the structures vImage declares, valid for the call.
+        let e = unsafe {
+            vImageConvert_ARGBToYpCbCr_GenerateConversion(
+                &matrix,
+                &range,
+                &mut out,
+                ARGB8888,
+                YP8_CBCR8_420,
+                0,
+            )
+        };
+        assert_eq!(e, 0, "vImage YUV conversion");
+        out
+    }
+}
+
 /// Write `src` (already at the output's size) as RGBA rows `stride` bytes
 /// apart. RGBX gets alpha 255 too.
 pub fn to_rgba(src: &Bgra, dst: &mut [u8], stride: usize) {
-    let w = src.width as usize;
-    for y in 0..src.height as usize {
-        let s = &src.data[y * src.stride..][..w * 4];
-        let d = &mut dst[y * stride..][..w * 4];
-        for (d, s) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
-            d.copy_from_slice(&[s[2], s[1], s[0], 255]);
-        }
-    }
+    let (w, h) = (src.width as usize, src.height as usize);
+    let out = Plane::new(dst, w, h, stride, w * 4);
+    // The last channel comes from the values, not from the source.
+    let (map, insert, values) = ([2, 1, 0, 3], 1, [255; 4]);
+    // SAFETY: both planes are checked against their buffers.
+    let e = unsafe {
+        vImagePermuteChannelsWithMaskedInsert_ARGB8888(
+            &Plane::of(src),
+            &out,
+            map.as_ptr(),
+            insert,
+            values.as_ptr(),
+            DO_NOT_TILE,
+        )
+    };
+    assert_eq!(e, 0, "vImage BGRA to RGBA");
 }
 
 fn luma(p: &[u8]) -> u8 {
@@ -123,6 +249,24 @@ pub fn to_nv(
     cr_first: bool,
 ) {
     let (w, h) = (src.width as usize, src.height as usize);
+    // vImage leaves the partial blocks of odd sizes out.
+    if w % 2 == 0 && h % 2 == 0 {
+        let (y, c) = dst.split_at_mut(chroma_offset);
+        let map: [u8; 4] = if cr_first { [3, 0, 1, 2] } else { [3, 2, 1, 0] };
+        // SAFETY: the planes are checked against their buffers.
+        let e = unsafe {
+            vImageConvert_ARGB8888To420Yp8_CbCr8(
+                &Plane::of(src),
+                &Plane::new(y, w, h, stride, w),
+                &Plane::new(c, w / 2, h / 2, chroma_stride, w),
+                &Conversion::new(cr_first),
+                map.as_ptr(),
+                DO_NOT_TILE,
+            )
+        };
+        assert_eq!(e, 0, "vImage BGRA to 420");
+        return;
+    }
     let row = |y: usize| &src.data[y * src.stride..][..w * 4];
     for y in 0..h {
         let d = &mut dst[y * stride..][..w];
@@ -235,6 +379,36 @@ mod tests {
             true,
         );
         assert_eq!(&dst[chroma_offset..chroma_offset + 2], &[255, 85]);
+    }
+
+    #[test]
+    fn a_crop_at_the_source_scale_is_a_copy() {
+        let mut f = Bgra::new(6, 4);
+        for (i, b) in f.data.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let s = f.scaled(2, 4);
+        for y in 0..4 {
+            assert_eq!(s.data[y * 8..][..8], f.data[y * 24 + 8..][..8]);
+        }
+        let s = f.scaled(6, 2);
+        assert_eq!(s.data, f.data[24..72]);
+    }
+
+    #[test]
+    fn chroma_is_the_mean_of_its_block() {
+        // One red pixel in a black 2x2 block, next to a blue block.
+        let mut f = solid(4, 2, [0, 0, 0, 255]);
+        f.data[..4].copy_from_slice(&[0, 0, 255, 255]);
+        for x in [2, 3, 6, 7] {
+            f.data[x * 4..][..4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+        for (cr_first, want) in [(false, [117, 160, 255, 107]), (true, [160, 117, 107, 255])] {
+            let mut dst = [0; 64 * 3];
+            to_nv(&f, &mut dst, 64, 128, 64, cr_first);
+            assert_eq!(dst[..4], [77, 0, 29, 29]);
+            assert_eq!(dst[128..132], want);
+        }
     }
 
     #[test]
