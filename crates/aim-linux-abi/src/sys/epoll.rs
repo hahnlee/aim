@@ -25,12 +25,13 @@ use std::sync::{Arc, LazyLock, Mutex};
 use super::fdtab::{self, Kind};
 use super::shared_files::{Queue, Transaction};
 use super::wait::ReapAlias;
-use crate::errno::{self, EBADF, EEXIST, EINVAL, ENOENT, EPERM};
+use crate::errno::{self, EBADF, EEXIST, EINVAL, ELOOP, ENOENT, EPERM};
 
 mod ctl;
 mod edges;
 mod fork_state;
 mod interest;
+mod nesting;
 mod waiting;
 
 use ctl::control;

@@ -46,3 +46,41 @@ fn an_epoll_is_rebuilt_from_its_saved_state() {
         unsafe { libc::close(fd) };
     }
 }
+
+fn ctl(ep: i32, op: u64, fd: i32) -> i64 {
+    let ev = [EPOLLIN as u64, 0];
+    epoll_ctl([ep as u64, op, fd as u64, ev.as_ptr() as u64, 0, 0])
+}
+
+/// epoll_ctl04 and epoll_ctl05: ELOOP for a chain of more than five epolls,
+/// counted below and above the new link, or for a loop; EINVAL for an epoll
+/// in itself.
+#[test]
+fn epolls_nest_five_deep_without_a_loop() {
+    let _view = crate::vfs::test_view();
+    fdtab::init();
+    let eps: Vec<i32> = (0..6).map(|_| epoll_create1([0; 6]) as i32).collect();
+    let add = |ep: usize, fd: usize| ctl(eps[ep], EPOLL_CTL_ADD, eps[fd]);
+    // 0 watches 1 watches 2, and 3 watches 4 watches 5.
+    for ep in [0, 1, 3, 4] {
+        assert_eq!(add(ep, ep + 1), 0);
+    }
+    assert_eq!(add(2, 3), -(ELOOP as i64));
+    assert_eq!(add(2, 4), 0);
+    assert_eq!(add(5, 0), -(ELOOP as i64));
+    assert_eq!(add(2, 0), -(ELOOP as i64));
+    assert_eq!(add(0, 1), -(EEXIST as i64));
+    // 5 is one shallower without 4 above it.
+    let more = epoll_create1([0; 6]) as i32;
+    assert_eq!(ctl(eps[5], EPOLL_CTL_ADD, more), -(ELOOP as i64));
+    assert_eq!(ctl(eps[2], EPOLL_CTL_DEL, eps[4]), 0);
+    assert_eq!(ctl(eps[5], EPOLL_CTL_ADD, more), 0);
+    let dup = super::super::fs::dup([eps[0] as u64, 0, 0, 0, 0, 0]) as i32;
+    assert!(dup >= 0);
+    for fd in [eps[0], dup] {
+        assert_eq!(ctl(eps[0], EPOLL_CTL_ADD, fd), -(EINVAL as i64));
+    }
+    for fd in eps.into_iter().chain([dup, more]) {
+        assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    }
+}

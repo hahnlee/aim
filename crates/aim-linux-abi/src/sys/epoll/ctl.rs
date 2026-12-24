@@ -60,6 +60,20 @@ pub(super) fn control(
     if exclusive_invalid(op, new.as_ref(), None, epoll) {
         return -(EINVAL as i64);
     }
+    // Held until the interest is in the list, for the next check to see.
+    let mut nesting = None;
+    if let Some(Kind::Epoll(target)) = &kind {
+        // A dup of `epfd`.
+        if target.id == ep.id {
+            return -(EINVAL as i64);
+        }
+        if op == EPOLL_CTL_ADD {
+            nesting = Some(fdtab::lifecycle());
+            if super::nesting::too_deep(&ep, target) {
+                return -(ELOOP as i64);
+            }
+        }
+    }
     // Only the events the fd's Linux `_poll` can report are asked of its
     // knotes (`poll::reportable`): a timerfd's or signalfd's socket is
     // writable, and a kqueue takes no EVFILT_WRITE. Any other fd is also
@@ -135,6 +149,7 @@ pub(super) fn control(
     }
     drop(reaps);
     drop(interest);
+    drop(nesting);
     drop((alias, stale));
     // A wait that began without a FIFO to look at again now has one.
     if new.is_some() && ep.waiting.load(Ordering::SeqCst) > 0 && polled_files(&ep).unwatched {
