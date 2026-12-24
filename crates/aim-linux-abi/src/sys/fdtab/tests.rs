@@ -78,6 +78,36 @@ fn exec_adopts_only_published_descriptors() {
 }
 
 #[test]
+fn a_pin_knows_the_pipe_of_the_fd_as_it_is_now() {
+    use super::super::fs;
+    use crate::sys::poll::PipeEnd;
+    if isolated_kernel_test("sys::fdtab::tests::a_pin_knows_the_pipe_of_the_fd_as_it_is_now") {
+        return;
+    }
+    let _view = crate::vfs::test_view();
+    let mut ends = [0i32; 2];
+    assert_eq!(fs::pipe2([ends.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0);
+    let end = |fd: i32| {
+        // As found, then as noted.
+        let found = pin_guest_io(fd).unwrap().pipe();
+        assert_eq!(pin_guest_io(fd).unwrap().pipe(), found);
+        assert_eq!(pin_guest(fd).unwrap().pipe(), found);
+        found.map(|pipe| (pipe.end, pipe.named))
+    };
+    let [reader, writer] = ends;
+    assert_eq!(end(reader), Some((PipeEnd::Read, false)));
+    assert_eq!(end(writer), Some((PipeEnd::Write, false)));
+    let dup3 = |from: i32, to: i32| fs::dup3([from as u64, to as u64, 0, 0, 0, 0]);
+    assert_eq!(dup3(writer, reader), reader as i64);
+    assert_eq!(end(reader), Some((PipeEnd::Write, false)));
+    let null = std::fs::File::open("/dev/null").unwrap();
+    let null = std::os::fd::IntoRawFd::into_raw_fd(null);
+    publish_guest(null).unwrap();
+    assert_eq!(dup3(null, reader), reader as i64);
+    assert_eq!(end(reader), None);
+}
+
+#[test]
 fn regular_cache_is_invalidated_by_exec_and_owner_installation() {
     if isolated_kernel_test(
         "sys::fdtab::tests::regular_cache_is_invalidated_by_exec_and_owner_installation",
@@ -91,15 +121,15 @@ fn regular_cache_is_invalidated_by_exec_and_owner_installation() {
     let fd = std::fs::File::open(path).unwrap().into_raw_fd();
     publish_guest(fd).unwrap();
     assert!(pin_guest_io(fd).unwrap().regular_access().is_some());
-    assert_ne!(REGULAR_ACCESS[fd as usize].load(Ordering::Relaxed), 0);
+    assert_ne!(PLAIN[fd as usize].load(Ordering::Relaxed), 0);
     adopt_plain();
-    assert_eq!(REGULAR_ACCESS[fd as usize].load(Ordering::Relaxed), 0);
+    assert_eq!(PLAIN[fd as usize].load(Ordering::Relaxed), 0);
     assert!(pin_guest_io(fd).unwrap().regular_access().is_some());
     insert(
         fd,
         Kind::Path(PathDescription::new(super::super::fs::O_PATH, None)),
     );
-    assert_eq!(REGULAR_ACCESS[fd as usize].load(Ordering::Relaxed), 0);
+    assert_eq!(PLAIN[fd as usize].load(Ordering::Relaxed), 0);
     assert!(pin_guest_io(fd).unwrap().regular_access().is_none());
     let mut byte = 0u8;
     assert_eq!(

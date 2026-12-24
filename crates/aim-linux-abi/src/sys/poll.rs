@@ -20,8 +20,8 @@ mod room;
 
 use hangups::Hangups;
 pub(super) use mask::WaitMask;
-use pipes::{Pipe, hung_up, missed_revents, peers, pipe_revents, unwatched};
-pub(super) use pipes::{PipeEnd, Recheck, fifo_end, pipe, raise_sigpipe};
+pub(super) use pipes::{Pipe, PipeEnd, Recheck, fifo_end, pipe, pipe_of, raise_sigpipe};
+use pipes::{hung_up, missed_revents, peers, pipe_revents, unwatched};
 
 const POLLIN: i16 = 0x1;
 const POLLPRI: i16 = 0x2;
@@ -518,7 +518,7 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             |watch| watch.observation.data().as_raw_fd(),
         );
         let kind = pin.as_ref().and_then(|pin| pin.kind());
-        let pipe = pin.as_ref().and_then(|_| self::pipe(fd, kind));
+        let pipe = pin.as_ref().and_then(|pin| pin.pipe());
         entry.events = asked_events(kind, pipe, entry.events);
         let socket = matches!(
             pin.as_ref().and_then(|pin| pin.kind()),
@@ -792,7 +792,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             if ev & POLLIN != 0 {
                 super::binder::poll(host_fd);
             }
-            let pipe = pipe(host_fd, pin.kind());
+            let pipe = pin.pipe();
             ev = to_host(asked_events(pin.kind(), pipe, ev));
             host.push(libc::pollfd {
                 fd: host_fd,
