@@ -120,11 +120,27 @@ static void others_are_refused(void) {
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+// Names no file system has a handler for (`xattr_resolve_name`).
+static void unknown_names(void) {
+  char file[512], v[8];
+  snprintf(file, sizeof file, "%s/names", base);
+  close(open(file, O_RDWR | O_CREAT, 0600));
+  const char* names[] = {"foo.k", "k", "system.k", "user.", "security."};
+  for (int i = 0; i < 5; i++) {
+    int error = i < 3 ? EOPNOTSUPP : EINVAL;
+    CHECK(setxattr(file, names[i], "v", 1, 0) == -1 && errno == error);
+    CHECK(getxattr(file, names[i], v, sizeof v) == -1 && errno == error);
+    CHECK(removexattr(file, names[i]) == -1 && errno == error);
+  }
+  unlink(file);
+}
+
 int main(int argc, char** argv) {
   snprintf(base, sizeof base, "%s/xattr-%d", argc > 1 ? argv[1] : "/data/local/tmp", getpid());
   mkdir(base, 0755);
   RUN(owner_reads_and_writes);
   RUN(path_descriptors_are_refused);
   RUN(others_are_refused);
+  RUN(unknown_names);
   DONE();
 }

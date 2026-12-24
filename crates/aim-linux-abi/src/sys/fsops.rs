@@ -176,7 +176,8 @@ pub fn utimensat(a: [u64; 6]) -> i64 {
                 tv_nsec: match t[i * 2 + 1] {
                     UTIME_NOW => libc::UTIME_NOW,
                     UTIME_OMIT => libc::UTIME_OMIT,
-                    n => n,
+                    n @ 0..=999_999_999 => n,
+                    _ => return -(EINVAL as i64),
                 },
             };
         }

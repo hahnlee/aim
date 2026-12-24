@@ -89,6 +89,9 @@ static void madvise_dontneed(void) {
   munmap(f, PG);
   close(fd);
   CHECK(madvise(a + 1, PG, MADV_DONTNEED) == -1 && errno == EINVAL);
+  // Unknown advice, which a program tries before it trusts MADV_WIPEONFORK.
+  CHECK(madvise(a, PG, -1) == -1 && errno == EINVAL);
+  CHECK(madvise(a, PG, MADV_NORMAL) == 0 && madvise(a, PG, MADV_COLD) == 0);
 }
 
 static void mincore_msync_mlock(void) {

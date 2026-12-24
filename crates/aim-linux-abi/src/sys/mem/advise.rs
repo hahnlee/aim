@@ -226,7 +226,13 @@ pub fn madvise(mut a: [u64; 6]) -> i64 {
             unsafe { libc::madvise(addr as *mut _, len as usize, libc::MADV_FREE) };
             0
         }
-        _ => 0,
+        // Hints: MADV_NORMAL..=MADV_SEQUENTIAL, MADV_DONTFORK..=MADV_DODUMP and
+        // MADV_COLD..=MADV_COLLAPSE.
+        0..=2 | 10..=17 | 20..=25 => 0,
+        // MADV_WIPEONFORK and MADV_KEEPONFORK are refused, as before Linux
+        // 4.14: a program that trusts a wipe it does not get repeats its
+        // parent's random state (#3610).
+        _ => -(EINVAL as i64),
     }
 }
 
