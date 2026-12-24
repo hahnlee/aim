@@ -265,6 +265,19 @@ flowchart TD
   child needed 13 to 17 ms to attach and the second start came after 16 to
   37 ms, so either can win. One working process remains, and the image is
   not changed for it.
+* **Shared lock held by a killed process** — A boot could stop here with
+  SystemServer, Zygote and children of init spinning (#3425). The
+  [cgroup control table](../crates/aim-storage/src/kernfs/table.rs) is locked
+  in shared memory, and a waiter judged the holder by `kill(pid, 0)`, which
+  succeeds on a Darwin zombie. A process killed while it held the lock kept
+  it until its parent reaped it, and a parent waiting for the same lock never
+  did. Android kills processes in this phase, the dropped NetworkStack among
+  them. These locks are now a
+  [ProcessLock](../crates/aim-storage/src/kernfs/inode_lock.rs), which takes
+  a zombie and a reused pid for gone (#3427); a new shared lock must be one
+  too. Killing children that write `cgroup.procs` while their parent writes
+  it stopped the guest after 26 rounds before that change, and not in 600
+  with it.
 * **Display** — The host listener, GPU handshake, SurfaceFlinger startup,
   boot animation exit and first presented app frame have different owners.
   Measure presentation separately. A sysctl write such as
