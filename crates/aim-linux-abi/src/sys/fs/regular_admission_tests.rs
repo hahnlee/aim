@@ -76,6 +76,12 @@ fn open_checks_the_verity_descriptor() {
 
 #[test]
 fn readonly_truncate_uses_writable_inode_admission_and_verity_preserves_data() {
+    // A child another test starts holds the closed writer until its exec, as on Linux.
+    if fdtab::isolated_kernel_test(
+        "sys::fs::regular_admission_tests::readonly_truncate_uses_writable_inode_admission_and_verity_preserves_data",
+    ) {
+        return;
+    }
     let (_guard, root) = vfs::test_view();
     fdtab::install_storage_registrar().unwrap();
     let name = std::ffi::CString::new("/data/readonly-truncate-owner").unwrap();
