@@ -424,16 +424,23 @@ pub(super) fn polled_files(ep: &Epoll) -> Polled {
 }
 
 /// Whether a poll of an epoll finds interests ready that no knote fires
-/// for, a signalfd's among them, and whether it is to be looked at again.
+/// for, a signalfd's and a socket's kept ones among them, and whether it is
+/// to be looked at again.
 pub(in crate::sys) fn polled(ep: &Epoll) -> (bool, bool) {
     let polled = polled_among(ep, true);
     (!polled.ready.is_empty(), polled.unwatched)
 }
 
-/// [`polled_files`], with the signalfds of `ep` when it is `nested`: looked
-/// at by a poll of it, not by a wait on it.
+/// [`polled_files`], with the [`signal_interests`] and [`kept_interests`]
+/// of `ep` when it is `nested`: looked at by a poll of it, not by a wait on
+/// it.
 fn polled_among(ep: &Epoll, nested: bool) -> Polled {
     let mut polled = Polled::default();
+    if nested {
+        for (fd, kept) in kept_interests(ep) {
+            polled.ready.push((fd, kept.events, kept.generation.into()));
+        }
+    }
     for (fd, i) in armed(ep) {
         let (events, at) = match fdtab::get(fd) {
             Some(Kind::Bpf(_)) => match crate::sys::bpf::poll(fd) {
@@ -535,7 +542,7 @@ pub(in crate::sys) fn missing_target(epfd: i32, op: u64) -> i64 {
 }
 
 /// Ends a wait on `epfd`, which looks at its interests again.
-fn wake(epfd: i32) -> i64 {
+pub(super) fn wake(epfd: i32) -> i64 {
     let mut change = kev(-1, libc::EVFILT_USER, libc::EV_ADD | libc::EV_ONESHOT);
     change.fflags = libc::NOTE_TRIGGER;
     apply(epfd, &[change])

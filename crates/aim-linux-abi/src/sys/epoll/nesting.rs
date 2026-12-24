@@ -1,7 +1,12 @@
 //! Epolls that watch epolls: `ep_loop_check` refuses a loop, or a chain of
 //! more than five. Darwin's own check, of a level each kqueue keeps for
 //! good, would let some loops through and refuses some trees with EINVAL.
+//! And the poll of one (`ep_eventpoll_poll`), which Darwin answers from the
+//! knotes that fired since the kqueue was last read.
 
+use super::ctl::{polled, signal_interests, wake};
+use super::interest::apply;
+use super::waiting::ready;
 use super::*;
 
 const MAX_NESTS: usize = 4;
@@ -10,6 +15,55 @@ const MAX_NESTS: usize = 4;
 pub(super) fn too_deep(ep: &Epoll, to: &Epoll) -> bool {
     let below = depth(to, ep);
     below > MAX_NESTS || below + 1 + height(ep, &all()) > MAX_NESTS
+}
+
+/// Whether a poll of `ep`, on `epfd`, finds an interest ready in the calling
+/// thread's context, its kqueue having `fired` or not. What fired is read
+/// and looked at again, which leaves the interests as they were: a knote
+/// whose readiness is gone sleeps, any other fires again. One shared with
+/// another process is taken at its word, as reading it is a transaction,
+/// which a caller may hold on another epoll.
+pub(in crate::sys) fn readable(epfd: i32, ep: &Epoll, fired: bool) -> bool {
+    if polled(ep).0 {
+        return true;
+    }
+    if !fired || ep.group.get().is_some() || crate::sys::shared_files::active() {
+        return fired;
+    }
+    // A read and a write knote for each interest, three for a pty, a wake
+    // and the kernel log's.
+    let room = 2 * ep.interest.lock().unwrap().len() + 3 * ep.ptys.lock().unwrap().len() + 2;
+    let mut kevs: Vec<libc::kevent> = Vec::with_capacity(room);
+    let zero = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: an output array with `room` free entries, of which the kernel
+    // fills the first n.
+    unsafe {
+        let n = libc::kevent(
+            epfd,
+            std::ptr::null(),
+            0,
+            kevs.as_mut_ptr(),
+            room as i32,
+            &zero,
+        );
+        if n < 0 {
+            return true;
+        }
+        kevs.set_len(n as usize);
+    }
+    let (_, rearm, left) = ready(ep, &kevs, 0, &signal_interests(ep), &[], &[], None);
+    // Neither belongs to an interest: they wake the waits on `ep`.
+    if ep.waiting.load(Ordering::SeqCst) > 0
+        && kevs
+            .iter()
+            .any(|k| matches!(k.filter, libc::EVFILT_USER | libc::EVFILT_VNODE))
+    {
+        wake(epfd);
+    }
+    apply(epfd, &rearm) < 0 || left
 }
 
 /// The epolls `ep` watches.
