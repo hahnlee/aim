@@ -70,6 +70,7 @@ mod options;
 mod query_options;
 mod receive;
 mod send;
+pub(super) mod shutdown_wait;
 
 pub(super) use address::{Target, host_target_of_path, with_target};
 use address::{abstract_dir, header, is_abstract};

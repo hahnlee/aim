@@ -359,13 +359,15 @@ pub(super) fn recv(
         cred: None,
         name: None,
     };
+    let datagram = socket.as_ref().filter(|s| s.ty == SockType::Dgram);
+    let wait = datagram.and_then(|s| super::shutdown_wait::Wait::receive(s));
     let shut = socket.as_ref().is_some_and(|s| received_shut(s));
     // A datagram socket shut for receiving is at end of file once its
     // queue is empty, where Darwin's receive waits; a non-blocking one
     // fails with EAGAIN as Darwin's does (`__skb_wait_for_more_packets`,
     // `__unix_dgram_recvmsg`).
     if shut
-        && socket.as_ref().is_some_and(|s| s.ty == SockType::Dgram)
+        && datagram.is_some()
         && flags & L_MSG_DONTWAIT == 0
         // SAFETY: F_GETFL on the pinned socket.
         && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0
@@ -383,6 +385,15 @@ pub(super) fn recv(
         // Taken, which a peeking receive does not.
         get_int(input.fd(), libc::SOL_SOCKET, libc::SO_ERROR);
         r = receive(input, iov, want_name, ctrl_cap, flags);
+    }
+    drop(wait);
+    // Interrupted by a shutdown, which the receive now finds.
+    if matches!(r, Err(-4))
+        && !shut
+        && datagram.is_some_and(|s| received_shut(s))
+        && crate::sys::thread::current().is_some_and(|th| !crate::sys::signal::interrupted(th))
+    {
+        return recv(input, iov, want_name, ctrl_cap, flags);
     }
     // A datagram the guest's buffer faults on is gone (`skb_free_datagram`),
     // where Darwin's receive leaves it queued.

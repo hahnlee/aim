@@ -2,6 +2,7 @@
 
 use super::address::{family_mismatch, linux_addr_of_host, put_addr, record_bound, target_of};
 use super::create::{new_host_socket, setup_unix};
+use super::query_options::RCV_SHUTDOWN;
 use super::send::{had_peer, purge, unix_peer};
 use super::*;
 
@@ -675,6 +676,7 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
                 Some((word | how).wrapping_add(4))
             });
         crate::sys::epoll::wake_kept(&s);
+        super::shutdown_wait::wake(&s, how & RCV_SHUTDOWN != 0);
         if unix {
             return 0;
         }

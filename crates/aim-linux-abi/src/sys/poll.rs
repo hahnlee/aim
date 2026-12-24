@@ -624,6 +624,10 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         }
     }
     let mut mask = WaitMask(user_try!(swap_sigmask(mask)));
+    let sockets = pins
+        .iter()
+        .flatten()
+        .any(|pin| matches!(pin.kind(), Some(super::fdtab::Kind::Sock(_))));
     let t0 = now_ns();
     #[cfg(test)]
     BEFORE_WAIT.with(|hook| {
@@ -644,6 +648,9 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         if let Some(log) = &log {
             log.clear();
         }
+        let wait = sockets
+            .then(super::net::shutdown_wait::Wait::poll)
+            .flatten();
         // Darwin poll waits for a socket's pending error only through a
         // read or write event (filt_soread, filt_sowrite), which
         // `sock_poll` reports whatever was asked, and never reports an
@@ -671,6 +678,9 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             None
         };
         let n = host_poll(&mut host, timeout, &mask, &pins);
+        let shut = n == -(crate::errno::EINTR as i64)
+            && wait.as_ref().is_some_and(|wait| wait.poll_interrupted());
+        drop(wait);
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -683,6 +693,12 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
                 }
                 continue;
             }
+        }
+        if shut {
+            for h in &mut host {
+                h.revents = 0;
+            }
+            continue;
         }
         if n < 0 {
             return mask.finish_error(n);
@@ -834,6 +850,10 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         }
     }
     let mut mask = WaitMask(user_try!(swap_sigmask(mask)));
+    let sockets = pins
+        .iter()
+        .flatten()
+        .any(|pin| matches!(pin.kind(), Some(super::fdtab::Kind::Sock(_))));
     let t0 = now_ns();
     loop {
         let left = if ms < 0 {
@@ -847,6 +867,9 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         if let Some(log) = &log {
             log.clear();
         }
+        let wait = sockets
+            .then(super::net::shutdown_wait::Wait::poll)
+            .flatten();
         // Darwin never reports what a socket polls from state this layer
         // keeps, nor an error a recvmmsg kept, for the sets asked:
         // POLLIN_SET (IN, HUP, ERR) and POLLOUT_SET (OUT, ERR), not
@@ -867,6 +890,9 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             None
         };
         let n = host_poll(&mut host, timeout, &mask, &pins);
+        let shut = n == -(crate::errno::EINTR as i64)
+            && wait.as_ref().is_some_and(|wait| wait.poll_interrupted());
+        drop(wait);
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -879,6 +905,12 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
                 }
                 continue;
             }
+        }
+        if shut {
+            for h in &mut host {
+                h.revents = 0;
+            }
+            continue;
         }
         if n < 0 {
             return mask.finish_error(n);
