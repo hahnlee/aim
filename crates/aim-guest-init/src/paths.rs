@@ -491,6 +491,11 @@ impl Layout {
     pub fn environ_file(&self) -> PathBuf {
         self.runtime.join("environ")
     }
+    /// The `linux-run` options of the host devices a service gets, one
+    /// argument per line: what shells get too.
+    pub fn devices_file(&self) -> PathBuf {
+        self.runtime.join("devices")
+    }
     pub fn apex_info_list(&self) -> PathBuf {
         self.runtime.join("apex").join("apex-info-list.xml")
     }

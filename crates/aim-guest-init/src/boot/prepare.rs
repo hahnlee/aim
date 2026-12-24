@@ -484,6 +484,9 @@ impl Boot {
                 linux_run_options.missing().join(", ")
             ));
         }
+        if options.mode == RunMode::Run {
+            linux_run.write_devices(&layout)?;
+        }
         let launcher: Box<dyn Launcher> = match options.mode {
             RunMode::DryRun => Box::new(DryRunLauncher::new(linux_run.clone())),
             RunMode::Run => Box::new(

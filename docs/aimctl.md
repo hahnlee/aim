@@ -118,7 +118,9 @@ processes (`ps -A`, `kill`), as `adb shell` does on a device. Like adbd's
 shell they inherit init's global environment (`DATA.run/environ`:
 `PATH`, `BOOTCLASSPATH`, `ANDROID_*`, ...), so `app_process` tools such
 as `uiautomator` and `am instrument` run; an interactive shell also gets
-the terminal's `TERM`.
+the terminal's `TERM`. They get init's host devices too
+(`DATA.run/devices`: the GPU and the display), which `screenrecord
+--bugreport` and `app_process` tools that draw need.
 
 If a shell child fails, aimctl reports its host PID, captured kernel birth,
 raw wait status, exit code and signal on stderr before mapping the status to
