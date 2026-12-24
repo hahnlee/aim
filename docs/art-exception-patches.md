@@ -323,8 +323,8 @@ cargo aim build art
   `libartbase.so`, `libdexfile.so`, `libprofile.so`, `libart.so`
   (runtime + JIT compiler, same DT_NEEDED set as the original),
   `libopenjdkjvm.so`, `libadbconnection.so`, `libopenjdkjvmti.so`,
-  `libperfetto_hprof.so`, and `bin/dex2oat64`; `stripped/` holds the same files
-  without debug info, which `image/overlay.toml` puts into the derived image.
+  `libperfetto_hprof.so`, `bin/dex2oat64` and `bin/oatdump`; `stripped/` holds
+  the same files without debug info, which `image/overlay.toml` puts into the derived image.
 - **Status:** runs on the syscall layer (ADR 0012): the image's
   `dalvikvm64` runs Java with and without a boot image, interpreted and with
   the JIT, and `dex2oat64` regenerates the boot image. A full build takes
