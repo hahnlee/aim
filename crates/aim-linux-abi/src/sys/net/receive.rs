@@ -2,7 +2,7 @@
 
 use super::address::{DGRAM_MAGIC, FRAME, linux_addr_of_host, parse_header, put_addr};
 use super::create::{Cred, peer_cred};
-use super::query_options::{RCV_SHUTDOWN, SBI_CC, socket_info};
+use super::query_options::{RCV_SHUTDOWN, queued};
 use super::send::{advance, prefix};
 use super::*;
 
@@ -305,13 +305,22 @@ fn queued_records(fd: i32) -> Result<i32, i64> {
 
 /// Receive exactly the bytes of `iov`, waiting as needed (the rest of a
 /// frame whose start already arrived). Returns what arrived before EOF.
-pub(super) fn recv_exact(fd: i32, mut iov: Vec<libc::iovec>, flags: i32) -> Result<usize, i64> {
+/// The socket is `ended` once it is shut for receiving.
+pub(super) fn recv_exact(
+    fd: i32,
+    mut iov: Vec<libc::iovec>,
+    flags: i32,
+    ended: impl Fn() -> bool,
+) -> Result<usize, i64> {
     let mut got = 0;
     iov.retain(|v| v.iov_len > 0);
     let mut remaining = iov.as_mut_slice();
     while !remaining.is_empty() {
-        match recvmsg_host(fd, remaining, &mut [], false, flags | libc::MSG_WAITALL) {
+        let ended = ended();
+        let flags = flags | libc::MSG_WAITALL | if ended { libc::MSG_DONTWAIT } else { 0 };
+        match recvmsg_host(fd, remaining, &mut [], false, flags) {
             Ok((0, ..)) => break,
+            Err(e) if ended && e == -(EAGAIN as i64) => break,
             Ok((n, ..)) => {
                 got += n;
                 remaining = advance(remaining, n);
@@ -350,10 +359,7 @@ pub(super) fn recv(
     // before what is queued (`__skb_try_recv_datagram`).
     if let Some(s) = socket.as_ref().filter(|s| !s.datagram())
         && s.kept_error.load(Ordering::Relaxed) != 0
-        && (s.ty != SockType::Stream
-            || socket_info(input.fd()).is_some_and(|info| {
-                u32::from_ne_bytes(info[SBI_CC..SBI_CC + 4].try_into().unwrap()) == 0
-            }))
+        && (s.ty != SockType::Stream || queued(input.fd()) == 0)
         && let kept @ 1.. = s.kept_error.swap(0, Ordering::Relaxed)
     {
         return Err(-(kept as i64));
@@ -372,7 +378,9 @@ pub(super) fn recv(
         name: None,
     };
     let datagram = socket.as_ref().filter(|s| s.ty == SockType::Dgram);
-    let wait = datagram.and_then(|s| super::shutdown_wait::Wait::receive(s));
+    let wait = socket
+        .as_ref()
+        .and_then(|s| super::shutdown_wait::Wait::receive(s));
     let shut = socket.as_ref().is_some_and(|s| received_shut(s));
     // A datagram socket shut for receiving is at end of file once its
     // queue is empty, where Darwin's receive waits; a non-blocking one
@@ -383,12 +391,16 @@ pub(super) fn recv(
         && flags & L_MSG_DONTWAIT == 0
         // SAFETY: F_GETFL on the pinned socket.
         && unsafe { libc::fcntl(input.fd(), libc::F_GETFL) } & libc::O_NONBLOCK == 0
-        && socket_info(input.fd()).is_some_and(|info| {
-            u32::from_ne_bytes(info[SBI_CC..SBI_CC + 4].try_into().unwrap()) == 0
-        })
+        && queued(input.fd()) == 0
     {
         return Ok(end());
     }
+    // A connection's receive then waits for no more than is queued.
+    let flags = if shut && datagram.is_none() {
+        flags | L_MSG_DONTWAIT
+    } else {
+        flags
+    };
     let mut r = receive(input, iov, want_name, ctrl_cap, flags);
     // An AF_UNIX datagram peer's close, which Darwin's receive returns as
     // its ECONNRESET socket error, is none: the receive goes on.
@@ -402,7 +414,9 @@ pub(super) fn recv(
     // Interrupted by a shutdown or an error, which the receive now finds.
     if matches!(r, Err(-4))
         && !shut
-        && datagram.is_some_and(|s| received_shut(s) || s.keeps_error())
+        && socket
+            .as_ref()
+            .is_some_and(|s| received_shut(s) || s.keeps_error())
         && crate::sys::thread::current().is_some_and(|th| !crate::sys::signal::interrupted(th))
     {
         return recv(input, iov, want_name, ctrl_cap, flags);
@@ -426,6 +440,7 @@ pub(super) fn recv(
     }
     let r = match r {
         Err(-107) if shut && socket.as_ref().is_some_and(|s| s.tcp()) => Ok(end()),
+        Err(error) if shut && datagram.is_none() && error == -(EAGAIN as i64) => Ok(end()),
         Err(-107)
             if socket
                 .as_ref()
@@ -451,8 +466,9 @@ pub(super) fn recv(
     Ok(r)
 }
 
-/// Whether `s` has a receive shutdown recorded where Darwin's failed
-/// ([`kept`]): `tcp_recvmsg` then reads end of file before it fails an
+/// Whether `s` has a receive shutdown recorded where Darwin's failed or
+/// would have dropped what is queued, which a connection is still read
+/// before its end ([`kept`]): `tcp_recvmsg` then reads end of file before it fails an
 /// unconnected socket with ENOTCONN, as a datagram socket's receive does
 /// once its queue is empty. An AF_UNIX stream socket not connected fails
 /// with EINVAL first (`unix_stream_read_generic`), whose Darwin
@@ -573,6 +589,7 @@ pub(super) fn receive(
         }
         SockType::SeqPacket => {
             let _g = s.recv.lock().unwrap();
+            let ended = || received_shut(&s);
             let peek = flags & L_MSG_PEEK != 0;
             let dontwait = flags & L_MSG_DONTWAIT != 0;
             let mut hdr = [0u8; FRAME];
@@ -599,13 +616,13 @@ pub(super) fn receive(
             let peekf = if peek { libc::MSG_PEEK } else { 0 };
             if got < FRAME {
                 if peek {
-                    got = recv_exact(fd, vec![v[0]], libc::MSG_PEEK)?;
+                    got = recv_exact(fd, vec![v[0]], libc::MSG_PEEK, ended)?;
                 } else {
                     let rest = libc::iovec {
                         iov_base: hdr[got..].as_mut_ptr().cast(),
                         iov_len: FRAME - got,
                     };
-                    got += recv_exact(fd, vec![rest], 0)?;
+                    got += recv_exact(fd, vec![rest], 0, ended)?;
                 }
                 if got < FRAME {
                     drop(hctrl);
@@ -630,6 +647,7 @@ pub(super) fn receive(
                         iov_len: buf.len(),
                     }],
                     peekf,
+                    ended,
                 )?;
                 let mut w = 0;
                 for p in prefix(iov, n.saturating_sub(FRAME)) {
@@ -646,7 +664,7 @@ pub(super) fn receive(
                     w += p.iov_len;
                 }
             } else {
-                recv_exact(fd, prefix(iov, copy), 0)?;
+                recv_exact(fd, prefix(iov, copy), 0, ended)?;
                 let mut left = len - copy;
                 let mut scratch = [0u8; 4096];
                 while left > 0 {
@@ -658,6 +676,7 @@ pub(super) fn receive(
                             iov_len: k,
                         }],
                         0,
+                        ended,
                     )?;
                     if n == 0 {
                         break;

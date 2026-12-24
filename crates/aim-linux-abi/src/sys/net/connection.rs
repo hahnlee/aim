@@ -3,7 +3,7 @@
 use super::address::{family_mismatch, linux_addr_of_host, put_addr, record_bound, target_of};
 use super::create::{new_host_socket, setup_unix};
 use super::peer;
-use super::query_options::RCV_SHUTDOWN;
+use super::query_options::{RCV_SHUTDOWN, SEND_SHUTDOWN, queued};
 use super::send::had_peer;
 use super::*;
 
@@ -721,8 +721,27 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
     let changed = any_sock(&input)
         .filter(|s| s.connection())
         .and_then(|s| peer::receive_shutdown(&s, input.fd(), how));
-    // SAFETY: SHUT_RD/WR/RDWR agree.
-    let r = errno::check(unsafe { libc::shutdown(input.fd(), a[1] as i32) } as i64);
+    // Darwin's receive shutdown drops what is queued, which Linux's leaves to
+    // be read: it is recorded instead, and so is what follows it.
+    let recorded = any_sock(&input).filter(|s| {
+        (s.connection() || s.tcp())
+            && (received_shut(s) || how & RCV_SHUTDOWN != 0 && queued(input.fd()) != 0)
+    });
+    let r = if recorded.is_some() && how & SEND_SHUTDOWN == 0 {
+        0
+    } else {
+        let how = if recorded.is_some() {
+            libc::SHUT_WR
+        } else {
+            a[1] as i32 // SHUT_RD/WR/RDWR agree.
+        };
+        // SAFETY: of the pinned socket.
+        errno::check(unsafe { libc::shutdown(input.fd(), how) } as i64)
+    };
+    if let Some(s) = recorded.filter(|_| r == 0) {
+        peer::record(&s, how);
+        super::shutdown_wait::changed(&s, peer::shared(input.fd()));
+    }
     if let Some(peer) = changed {
         peer.wake();
     }

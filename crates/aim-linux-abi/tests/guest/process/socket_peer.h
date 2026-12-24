@@ -1,5 +1,6 @@
 // What a change of an AF_UNIX socket in one process does to its peer, and to
 // those that wait for it, in another.
+#include <netinet/in.h>
 #include <sys/un.h>
 
 static volatile sig_atomic_t broken_pipes;
@@ -173,6 +174,88 @@ static void ended_waits(void) {
   close(epoll), close(fd);
 }
 
+static void tcp_pair(int s[2]) {
+  struct sockaddr_in name = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t length = sizeof(name);
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(bind(listener, (struct sockaddr*)&name, length) == 0 && listen(listener, 1) == 0 &&
+            getsockname(listener, (struct sockaddr*)&name, &length) == 0,
+        "listen");
+  s[0] = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(connect(s[0], (struct sockaddr*)&name, length) == 0, "connect");
+  s[1] = accept(listener, NULL, NULL);
+  close(listener);
+}
+
+static void connected_pair(int family, int type, int s[2]) {
+  if (family == AF_INET) return tcp_pair(s);
+  CHECK(socketpair(family, type, 0, s) == 0, "pair");
+}
+
+static void shut_both(int fd) { CHECK(shutdown(fd, SHUT_RDWR) == 0, "shutdown"); }
+
+static unsigned epolled(int fd) {
+  int epoll = epoll_create1(0);
+  struct epoll_event event = {.events = EPOLLIN | EPOLLRDHUP};
+  CHECK(epoll_ctl(epoll, EPOLL_CTL_ADD, fd, &event) == 0, "watch");
+  int n = epoll_wait(epoll, &event, 1, 0);
+  close(epoll);
+  return n == 1 ? event.events : 0;
+}
+
+// What a connection holds at its shutdown is still read before the end.
+static void queued_before_shutdown(int family, int type) {
+  for (int both = 0; both < 2; both++) {
+    short half = POLLIN | POLLRDHUP, events = both ? half | POLLHUP : half;
+    int s[2];
+    connected_pair(family, type, s);
+    CHECK(write(s[0], "abc", 3) == 3, "write");
+    struct pollfd p = {s[1], POLLIN | POLLRDHUP, 0};
+    CHECK(poll(&p, 1, 5000) == 1 && p.revents == POLLIN, "events %#x", p.revents);
+    finish(change_in_child(s[1], both ? shut_both : shut_receive, 0));
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == events, "events %#x, queued", p.revents);
+    CHECK(epolled(s[1]) == (unsigned)events, "epoll events %#x, queued", epolled(s[1]));
+    char bytes[8];
+    CHECK(recv(s[1], bytes, 8, MSG_PEEK) == 3, "peek");
+    CHECK(read(s[1], bytes, 8) == 3 && memcmp(bytes, "abc", 3) == 0, "read");
+    CHECK(read(s[1], bytes, 8) == 0, "the end: %d", errno);
+    CHECK(recv(s[1], bytes, 8, MSG_DONTWAIT) == 0, "without waiting: %d", errno);
+    CHECK(recv(s[1], bytes, 8, MSG_WAITALL) == 0, "waiting for all: %d", errno);
+    CHECK(poll(&p, 1, 0) == 1 && p.revents == events, "events %#x, empty", p.revents);
+    CHECK(epolled(s[1]) == (unsigned)events, "epoll events %#x, empty", epolled(s[1]));
+    if (!both) {
+      CHECK(write(s[1], "y", 1) == 1 && read(s[0], bytes, 8) == 1, "the other direction");
+      CHECK(shutdown(s[1], SHUT_WR) == 0, "shut the rest");
+      CHECK(poll(&p, 1, 0) == 1 && p.revents == (half | POLLHUP), "events %#x", p.revents);
+      CHECK(epolled(s[1]) == (EPOLLIN | EPOLLRDHUP | EPOLLHUP), "epoll of both");
+    }
+    CHECK(read(s[0], bytes, 8) == 0, "the peer's end: %d", errno);
+    close(s[0]), close(s[1]);
+  }
+  if (type != SOCK_STREAM) return;
+
+  // A receive that waits for more than is queued.
+  int s[2];
+  connected_pair(family, type, s);
+  CHECK(write(s[0], "abc", 3) == 3, "write");
+  pid_t child = change_in_child(s[1], shut_receive, 1);
+  char bytes[8];
+  CHECK(recv(s[1], bytes, 8, MSG_WAITALL) == 3, "cut short: %d", errno);
+  CHECK(recv(s[1], bytes, 8, MSG_WAITALL) == 0, "the end: %d", errno);
+  finish(child);
+  close(s[0]), close(s[1]);
+
+  // Shut for sending first.
+  connected_pair(family, type, s);
+  CHECK(write(s[0], "abc", 3) == 3 && shutdown(s[1], SHUT_WR) == 0, "write");
+  struct pollfd p = {s[1], POLLIN | POLLRDHUP, 0};
+  CHECK(poll(&p, 1, 5000) == 1 && p.revents == POLLIN, "events %#x", p.revents);
+  CHECK(shutdown(s[1], SHUT_RD) == 0, "shutdown");
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == (POLLIN | POLLRDHUP | POLLHUP), "events %#x", p.revents);
+  CHECK(read(s[1], bytes, 8) == 3 && read(s[1], bytes, 8) == 0, "read");
+  close(s[0]), close(s[1]);
+}
+
 static void socket_peer_change(void) {
   struct sigaction broken = {.sa_handler = count_broken_pipe};
   sigaction(SIGPIPE, &broken, NULL);
@@ -181,6 +264,9 @@ static void socket_peer_change(void) {
   refused_connections(SOCK_SEQPACKET);
   refused_writes(SOCK_STREAM);
   refused_writes(SOCK_SEQPACKET);
+  queued_before_shutdown(AF_UNIX, SOCK_STREAM);
+  queued_before_shutdown(AF_UNIX, SOCK_SEQPACKET);
+  queued_before_shutdown(AF_INET, SOCK_STREAM);
   reset_datagrams();
   ended_waits();
   puts("ok socket_peer_change");

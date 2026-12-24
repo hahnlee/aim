@@ -57,6 +57,7 @@ fn incoming_control_closes_rights_after_rest_read_error_and_truncation() {
                 iov_len: 1,
             }],
             0,
+            || false,
         )?;
         Ok(())
     })();
