@@ -264,7 +264,6 @@ pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Resul
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
-    use std::os::fd::{FromRawFd, OwnedFd};
     use std::sync::atomic::{AtomicU64, Ordering};
     #[test]
     fn shared_stripe_grows_and_ignores_uncommitted_copy() {
@@ -350,13 +349,8 @@ mod tests {
     }
     #[test]
     fn actual_allocation_receipt_records_do_not_retain_socket_or_accept_foreign_generation() {
-        let mut sockets = [0; 2];
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sockets.as_mut_ptr()) },
-            0
-        );
-        let source = unsafe { OwnedFd::from_raw_fd(sockets[0]) };
-        let peer = unsafe { OwnedFd::from_raw_fd(sockets[1]) };
+        // Close-on-exec: a child of another test would keep the source open.
+        let (source, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "aim-socket-receipt-{}-{}",

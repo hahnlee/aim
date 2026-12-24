@@ -673,6 +673,14 @@ mod tests {
         assert!(!text.contains("VmFlags") && !text.contains("Size:"));
     }
 
+    /// Keeps `pages` touched pages from `start` referenced: under load Darwin
+    /// ages the others' reference bits away between two reads.
+    fn wire(start: u64, pages: usize) {
+        // SAFETY: the caller's live mapping, whose removal unwires it.
+        let r = unsafe { libc::mlock(start as *const _, pages * PAGE as usize) };
+        assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    }
+
     #[test]
     fn large_sparse_scan_preserves_mapping_order_and_counts() {
         // More batches than workers, with the largest batch last in address order.
@@ -698,6 +706,7 @@ mod tests {
                 // SAFETY: each range has at least six writable pages.
                 unsafe { *((start + j as u64 * PAGE) as *mut u8) = 1 };
             }
+            wire(start, i + 1);
             let u = usage(SM_PRIVATE, 1, i as u64 + 1, i as u64 + 1);
             ranges.push(vma(start, pages as u64, 3, false, "", u));
             start += pages as u64 * PAGE;
@@ -763,6 +772,8 @@ mod tests {
         assert_eq!(referenced(start, end, 0, &mut scratch), 0);
         // SAFETY: the last byte of the mapping made above.
         unsafe { *p.cast::<u8>().add(len - 1) = 1 };
+        wire(start, 32);
+        wire(end - PAGE, 1);
         let mut full = vec![0; pages];
         // SAFETY: one output byte per page of this live mapping.
         assert_eq!(unsafe { libc::mincore(p, len, full.as_mut_ptr()) }, 0);

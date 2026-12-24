@@ -176,18 +176,17 @@ impl Table {
     /// allocators could else judge the same owner, and the later one take
     /// the record from a new owner with that PID.
     fn allocate(&self, owner: ProcessIdentity, end: i32) -> io::Result<i32> {
-        let cursor = self.cursor().load(SeqCst);
-        let mut tid = cursor.clamp(FIRST as u64, (end - 1) as u64) as i32;
         for _ in FIRST..end {
-            let next = if tid + 1 == end { FIRST } else { tid + 1 };
+            // Each allocator tries IDs of its own. One that followed another
+            // through the same IDs could find each taken until just after.
+            let clamp = |cursor: u64| cursor.clamp(FIRST as u64, (end - 1) as u64) as i32;
+            let tid = clamp(self.cursor().update(SeqCst, SeqCst, |cursor| {
+                let next = clamp(cursor) + 1;
+                (if next == end { FIRST } else { next }) as u64
+            }));
             if self.take(tid, owner)? {
-                // Another allocator that moved the cursor went at least as far.
-                let _ = self
-                    .cursor()
-                    .compare_exchange(cursor, next as u64, SeqCst, SeqCst);
                 return Ok(tid);
             }
-            tid = next;
         }
         // clone(2): the namespace's available task IDs have been exhausted.
         Err(io::Error::from_raw_os_error(libc::EAGAIN))

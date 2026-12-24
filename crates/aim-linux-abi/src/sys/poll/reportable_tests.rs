@@ -109,11 +109,14 @@ fn connected_to(kind: u64, port: u16) -> (i64, i64) {
 
 /// A guest socket of `kind` connected to a closed loopback port.
 fn refused(kind: u64) -> (i64, i64) {
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Free in the protocol asked for: a port UDP has free may be TCP's.
+    let any = "127.0.0.1:0";
+    let address = if kind == 1 {
+        std::net::TcpListener::bind(any).unwrap().local_addr()
+    } else {
+        std::net::UdpSocket::bind(any).unwrap().local_addr()
+    };
+    let port = address.unwrap().port();
     connected_to(kind, port)
 }
 
