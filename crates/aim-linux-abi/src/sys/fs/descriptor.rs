@@ -149,7 +149,7 @@ const F_OFD_SETLK: u64 = 37;
 
 const F_OFD_SETLKW: u64 = 38;
 
-pub(super) const F_DUPFD_CLOEXEC: u64 = 1030;
+pub(in crate::sys) const F_DUPFD_CLOEXEC: u64 = 1030;
 
 const F_SETPIPE_SZ: u64 = 1031;
 

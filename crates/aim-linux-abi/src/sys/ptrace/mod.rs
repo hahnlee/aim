@@ -114,6 +114,17 @@ fn hung_up(fd: i32) -> bool {
 }
 
 fn call_with_fds(pid: i32, req: &[u8], pass: &[i32]) -> Result<(i64, Vec<u8>), i64> {
+    converse(pid, req, pass, |_, result, rest| (result, rest))
+}
+
+/// [`call_with_fds`], with `finish` taking the reply while the connection
+/// is still this request's: what follows the reply is there to read.
+fn converse<T>(
+    pid: i32,
+    req: &[u8],
+    pass: &[i32],
+    finish: impl FnOnce(i32, i64, Vec<u8>) -> T,
+) -> Result<T, i64> {
     use std::os::fd::BorrowedFd;
     let mut conns = CONNS.lock().unwrap_or_else(|e| e.into_inner());
     // A new process of a reaped one's pid has a new socket.
@@ -151,7 +162,7 @@ fn call_with_fds(pid: i32, req: &[u8], pass: &[i32]) -> Result<(i64, Vec<u8>), i
     };
     let mut r = Reader::new(&b);
     let result = r.i64();
-    Ok((result, b[8.min(b.len())..].to_vec()))
+    Ok(finish(fd, result, b[8.min(b.len())..].to_vec()))
 }
 
 pub(super) fn file_install(
@@ -897,6 +908,21 @@ pub fn remote_fd_link(pid: i32, fd: i32) -> Option<String> {
     }
     let b = call_result(pid, &request(agent::FD_LINK, |w| w.i32(fd))).ok()?;
     Some(Reader::new(&b).str())
+}
+
+/// Process `pid`'s descriptor `fd`, opened here (`pidfd_getfd`).
+pub(super) fn get_file(pid: i32, fd: i32) -> Result<i32, i64> {
+    if !cred::may_ptrace(pid, false) {
+        return Err(-(EPERM as i64));
+    }
+    let req = request(agent::GET_FILE, |w| {
+        w.i32(fd);
+        w.bool(cred::capable(CAP_SYS_PTRACE));
+    });
+    converse(pid, &req, &[], |connection, result, _| match result {
+        0 => crate::sys::net::receive_handover(connection),
+        error => Err(error),
+    })?
 }
 
 /// Another process's `/proc/<pid>/fdinfo/<fd>`.

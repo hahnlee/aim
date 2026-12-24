@@ -707,6 +707,12 @@ fn zombie_pidfds() {
     check("t_pidfd_zombie", &[]);
 }
 
+/// Another process's files opened through its pidfd (#3577).
+#[test]
+fn files_of_a_pidfd() {
+    check("t_pidfd_getfd", &[]);
+}
+
 /// The timeouts of accept and connect (#3568).
 #[test]
 fn socket_timeouts() {

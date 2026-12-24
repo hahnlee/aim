@@ -692,6 +692,24 @@ pub fn pidfd_open(a: [u64; 6]) -> i64 {
     open_pidfd(pid, flags & PIDFD_NONBLOCK != 0)
 }
 
+pub fn pidfd_getfd(a: [u64; 6]) -> i64 {
+    let (pidfd, fd, flags) = (a[0] as i32, a[1] as i32, a[2] as u32);
+    if flags != 0 {
+        return -(EINVAL as i64);
+    }
+    let Some(pidfd) = pidfd_of(pidfd) else {
+        return -(EBADF as i64);
+    };
+    if pidfd.reaped() {
+        return -(ESRCH as i64);
+    }
+    // SAFETY: trivial.
+    if pidfd.pid == unsafe { libc::getpid() } {
+        return super::fs::fcntl([fd as u64, super::fs::F_DUPFD_CLOEXEC, 0, 0, 0, 0]);
+    }
+    super::ptrace::get_file(pidfd.pid, fd).map_or_else(|error| error, i64::from)
+}
+
 /// Send Linux signal `sig` to host process `pid`, with the guest's siginfo
 /// at `info` if any. A pid the Mac reused after the process exited is no
 /// longer in the namespace.

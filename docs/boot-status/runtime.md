@@ -48,7 +48,8 @@ signalfd, epoll, inotify (without the file handle), pidfd and BPF objects. The
 `lock:` lines are missing (#3438). Files of an anonymous inode have mode 0600 and
 no type, whatever backs them here, and a socket that whoever starts the guest
 passes it gets its inode at the start (#3498): fstat failed on both a signalfd
-and such a socket.
+and such a socket. pidfd_getfd takes a file from the other process's
+ptrace agent, as SCM_RIGHTS carries it (#3577).
 
 waitid reports only the events it is asked for (#3555). Darwin's own reports and
 consumes a stop whatever its options, so that a WEXITED wait ended when the child

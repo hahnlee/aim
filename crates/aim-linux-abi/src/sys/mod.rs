@@ -475,6 +475,7 @@ fn handle(ctx: &mut GuestContext, nr: u64, a: [u64; 6]) -> i64 {
         260 => wait::wait4(a),
         424 => wait::pidfd_send_signal(a),
         434 => wait::pidfd_open(a),
+        438 => wait::pidfd_getfd(a),
         // identity
         174..=177 => cred::getuid(nr),
         143 | 145 => cred::setreid(nr, a),
