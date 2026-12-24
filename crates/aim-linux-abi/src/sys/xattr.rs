@@ -54,6 +54,23 @@ fn target_stat(t: &Target) -> Result<libc::stat, i64> {
     }
 }
 
+/// `xattr_resolve_name`: whether a file system has a handler for `name`.
+fn known(name: &[u8]) -> Result<(), i64> {
+    if [&b"user."[..], b"trusted.", b"security."].contains(&name) {
+        return Err(-(EINVAL as i64));
+    }
+    let has = [
+        &b"user."[..],
+        b"trusted.",
+        b"security.",
+        b"system.posix_acl_",
+    ];
+    if !has.iter().any(|prefix| name.starts_with(prefix)) {
+        return Err(-(errno::EOPNOTSUPP as i64));
+    }
+    Ok(())
+}
+
 /// `xattr_permission` (fs/xattr.c): an immutable or append-only inode's
 /// attributes are not written; `trusted.*` needs CAP_SYS_ADMIN;
 /// `user.*` is only on regular files and directories, a sticky
@@ -74,8 +91,9 @@ fn permission(t: &Target, name: &[u8], write: bool) -> Result<(), i64> {
         };
     }
     if !name.starts_with(b"user.") {
-        return Ok(());
+        return known(name);
     }
+    known(name)?;
     let st = target_stat(t)?;
     let kind = st.st_mode & libc::S_IFMT;
     if kind != libc::S_IFREG && kind != libc::S_IFDIR {

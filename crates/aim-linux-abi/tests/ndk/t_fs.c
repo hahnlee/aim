@@ -220,6 +220,12 @@ static void at_calls(void) {
   CHECK(fstatat(dfd, "at/f", &st, 0) == 0 && st.st_mtim.tv_sec == 1000000000);
   struct timespec omit[2] = {{0, UTIME_NOW}, {0, UTIME_OMIT}};
   CHECK(utimensat(dfd, "at/f", omit, 0) == 0);
+  // Darwin's own UTIME_NOW and UTIME_OMIT are no times.
+  long invalid[] = {-1, -2, 1000000000};
+  for (int i = 0; i < 3; i++) {
+    struct timespec bad[2] = {{0, UTIME_OMIT}, {0, invalid[i]}};
+    CHECK(utimensat(dfd, "at/f", bad, 0) == -1 && errno == EINVAL);
+  }
   CHECK(fstatat(dfd, "at/f", &st, 0) == 0 && st.st_mtim.tv_sec == 1000000000 && st.st_atim.tv_sec > 1000000000);
   CHECK(unlinkat(dfd, "at", 0) == -1 && errno == EISDIR);
   CHECK(unlinkat(dfd, "at/f", 1) == -1 && errno == EINVAL);
