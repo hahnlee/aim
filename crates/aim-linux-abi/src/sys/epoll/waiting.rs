@@ -1,7 +1,7 @@
 //! `epoll_wait` and its variants.
 
 use super::ctl::{
-    bits, kept_bits, kept_interests, needs_peer, poll_ms, polled_maps, signal_interests,
+    bits, kept_bits, kept_interests, needs_peer, poll_ms, polled_files, signal_interests,
 };
 use super::interest::{apply, changes, guest_event, kev, pty_changes};
 use super::*;
@@ -51,7 +51,7 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
         limit,
         &signal_interests(&ep),
         &kept_interests(&ep),
-        &polled_maps(&ep),
+        &polled_files(&ep),
         Some(&mut edges),
     );
     let result = apply(epfd, &rearm);
@@ -190,8 +190,8 @@ pub(super) fn wait(
         // changed them, or reported or disabled one, since the last wait.
         let signals = signal_interests(&ep);
         let kept = kept_interests(&ep);
-        let maps = polled_maps(&ep);
-        let wait = if kept.is_empty() && maps.is_empty() {
+        let polled = polled_files(&ep);
+        let wait = if kept.is_empty() && polled.is_empty() {
             left
         } else {
             Some(zero)
@@ -242,7 +242,7 @@ pub(super) fn wait(
             mask == 0
                 && polling.is_none()
                 && kept.is_empty()
-                && maps.is_empty()
+                && polled.is_empty()
                 && wait.is_none_or(|t| t.tv_sec != 0 || t.tv_nsec != 0)
                 && crate::sys::fork::native::enabled()
         });
@@ -304,7 +304,7 @@ pub(super) fn wait(
         {
             // Never discard a retrieved edge or one-shot event.
             if n < 0 && err == errno::EINTR {
-                drop((kevs, signals, kept, maps));
+                drop((kevs, signals, kept, polled));
                 ep = th.fork_wait.hold_resources(th, ep);
                 if !crate::sys::signal::interrupted(th) {
                     kevs = Vec::with_capacity(fetch);
@@ -350,7 +350,7 @@ pub(super) fn wait(
             maxevents as usize,
             &signals,
             &kept,
-            &maps,
+            &polled,
             txn.as_ref().map(|_| &mut edges),
         );
         let result = apply(epfd, &rearm);
@@ -392,7 +392,7 @@ pub(super) fn wait(
         // unconnected socket another waiter reported or a change removed
         // since it was found: wait on.
         if !found.is_empty()
-            || !woke && kept.is_empty() && maps.is_empty()
+            || !woke && kept.is_empty() && polled.is_empty()
             || left.is_some_and(|t| t.tv_sec == 0 && t.tv_nsec == 0)
         {
             break found;
@@ -418,7 +418,7 @@ fn now_ns() -> i64 {
 /// would otherwise not fire again), and the one-shot ones whose readiness
 /// was stale, which `ep_item_poll` leaves armed. The `signals` interests
 /// are read as the waiter reads them, whether their socket fired or not,
-/// the `unconnected` ones as `tcp_poll` reports them, and the `maps` as
+/// the `unconnected` ones as `tcp_poll` reports them, and the `polled` ones as
 /// their poll does.
 fn ready(
     ep: &Epoll,
@@ -426,7 +426,7 @@ fn ready(
     limit: usize,
     signals: &[(i32, Arc<crate::sys::signalfd::SignalFd>, u64)],
     kept: &[(i32, crate::sys::net::Kept)],
-    maps: &[(i32, u32)],
+    polled: &[(i32, u32, u32)],
     mut edges: Option<&mut Vec<(i32, i16)>>,
 ) -> (Vec<(i32, u32, u64)>, Vec<libc::kevent>) {
     let mut out: Vec<(i32, u32, u64)> = Vec::with_capacity(kevs.len().min(limit));
@@ -594,15 +594,15 @@ fn ready(
         }
         out.push((fd, b, i.data));
     }
-    for &(fd, b) in maps {
+    for &(fd, b, at) in polled {
         let Some(i) = interest.get_mut(&fd) else {
             continue;
         };
         // Read again under the lock: another waiter may have reported it.
-        if i.disabled || i.edge_reported(0) || out.len() == limit {
+        if i.disabled || i.edge_reported(at) || out.len() == limit {
             continue;
         }
-        i.reported = Some(0);
+        i.reported = Some(at);
         // Its knotes stay disabled ([`changes`]).
         if i.events & EPOLLONESHOT != 0 {
             i.disabled = true;

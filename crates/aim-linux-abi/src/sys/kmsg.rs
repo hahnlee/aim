@@ -11,15 +11,19 @@
 //! file offset, shared across dup, fork and SCM_RIGHTS as Linux shares the
 //! open file's. The ring holds `LOG_BUF_LEN` bytes of records; older ones
 //! are dropped and their blocks punched out. Changes are made under an
-//! exclusive flock of the layer's own description. A blocking read waits
-//! on the file's vnode events.
+//! exclusive flock of a description opened for the change, which excludes
+//! this process's other threads and its fork children too. A blocking read
+//! waits on the file's vnode events, and so do poll and epoll, which then
+//! ask for the readiness again ([`poll`]).
 //!
 //! `/proc/kmsg` is a control in the runtime `/proc`; reads
-//! of a description of it take the shared syslog position. poll on either
-//! reports a regular file's readiness (#1944).
+//! of a description of it take the shared syslog position.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use aim_storage::private_fd::PrivateFile;
 
 use super::fdtab::{self, Kind};
 use crate::errno::{EAGAIN, EINTR, EINVAL, EIO, EPERM, Errno};
@@ -254,19 +258,14 @@ impl Record {
 /// The ring file, open on a description of the layer's own.
 struct Ring {
     file: OwnedFd,
+    path: PathBuf,
 }
 
 /// Holds the ring's flock for one change.
-struct Locked<'a> {
-    ring: &'a Ring,
+struct Locked {
+    /// The locked description, which unlocks as it closes.
+    file: PrivateFile,
     header: Header,
-}
-
-impl Drop for Locked<'_> {
-    fn drop(&mut self) {
-        // SAFETY: unlocking our own description.
-        unsafe { libc::flock(self.ring.file.as_raw_fd(), libc::LOCK_UN) };
-    }
 }
 
 impl Ring {
@@ -280,11 +279,19 @@ impl Ring {
         }
         Ok(Ring {
             file: unsafe { OwnedFd::from_raw_fd(fdtab::hide(fd)) },
+            path: host,
         })
     }
 
-    fn lock(&self) -> Result<Locked<'_>, Errno> {
-        let fd = self.file.as_raw_fd();
+    fn lock(&self) -> Result<Locked, Errno> {
+        let file = PrivateFile::allocate(|| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+        })
+        .map_err(|e| crate::errno::from_darwin(e.raw_os_error().unwrap_or(libc::EIO)))?;
+        let fd = file.as_raw_fd();
         // SAFETY: flock of our own description.
         while unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
             let error = crate::errno::last();
@@ -293,7 +300,7 @@ impl Ring {
             }
         }
         let mut locked = Locked {
-            ring: self,
+            file,
             header: Header::empty(),
         };
         let mut bytes = [0u8; HEADER as usize];
@@ -353,56 +360,25 @@ impl Ring {
         Ok(out)
     }
 
-    /// Waits for the ring to change after `seen`, the end the caller found.
-    fn wait(&self, seen: impl Fn(&Header) -> bool) -> Result<(), Errno> {
-        // SAFETY: a new kqueue of our own.
-        let kq = unsafe { libc::kqueue() };
-        if kq < 0 {
-            return Err(crate::errno::last());
-        }
-        let kq = unsafe { OwnedFd::from_raw_fd(kq) };
-        let change = libc::kevent {
+    /// The knote that fires, edge-triggered, for each change of the ring.
+    fn change(&self) -> libc::kevent {
+        libc::kevent {
             ident: self.file.as_raw_fd() as usize,
             filter: libc::EVFILT_VNODE,
             flags: libc::EV_ADD | libc::EV_CLEAR,
             fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND,
             data: 0,
             udata: std::ptr::null_mut(),
-        };
-        // SAFETY: one change, no events.
-        if unsafe {
-            libc::kevent(
-                kq.as_raw_fd(),
-                &change,
-                1,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null(),
-            )
-        } < 0
-        {
-            return Err(crate::errno::last());
         }
-        loop {
-            if !seen(&self.lock()?.header) {
-                return Ok(());
-            }
-            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
-            // SAFETY: one event into a local.
-            if unsafe {
-                libc::kevent(
-                    kq.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    &mut event,
-                    1,
-                    std::ptr::null(),
-                )
-            } < 0
-            {
-                return Err(crate::errno::last());
-            }
+    }
+
+    /// Waits for the ring to change after `seen`, the end the caller found.
+    fn wait(&self, seen: impl Fn(&Header) -> bool) -> Result<(), Errno> {
+        let watch = Watch::new(self)?;
+        while seen(&self.lock()?.header) {
+            watch.take(std::ptr::null())?;
         }
+        Ok(())
     }
 
     /// `vprintk_store` of one record, the oldest dropped to make room.
@@ -455,18 +431,12 @@ impl Ring {
     }
 }
 
-impl Locked<'_> {
+impl Locked {
     fn store(&self) -> Result<(), Errno> {
         let bytes = self.header.encode();
         // SAFETY: writing our own header.
-        if unsafe {
-            libc::pwrite(
-                self.ring.file.as_raw_fd(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                0,
-            )
-        } != bytes.len() as isize
+        if unsafe { libc::pwrite(self.file.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), 0) }
+            != bytes.len() as isize
         {
             return Err(crate::errno::last());
         }
@@ -483,6 +453,94 @@ impl Locked<'_> {
             (h.clear_seq, h.clear_off) = (h.first_seq, h.first_off);
         }
     }
+}
+
+/// A kqueue readable once the ring changed since the last [`Watch::take`].
+pub struct Watch(OwnedFd);
+
+impl Watch {
+    fn new(ring: &Ring) -> Result<Watch, Errno> {
+        // SAFETY: a new kqueue of our own.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Err(crate::errno::last());
+        }
+        let watch = Watch(unsafe { OwnedFd::from_raw_fd(kq) });
+        // SAFETY: one change, no events.
+        if unsafe {
+            libc::kevent(
+                kq,
+                &ring.change(),
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        } < 0
+        {
+            return Err(crate::errno::last());
+        }
+        Ok(watch)
+    }
+
+    pub fn open() -> Result<Watch, Errno> {
+        with_ring(Watch::new)
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.0.as_raw_fd()
+    }
+
+    /// Consume a change, waiting for one for `timeout` (null: forever).
+    fn take(&self, timeout: *const libc::timespec) -> Result<(), Errno> {
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        // SAFETY: one event into a local.
+        if unsafe { libc::kevent(self.fd(), std::ptr::null(), 0, &mut event, 1, timeout) } < 0 {
+            return Err(crate::errno::last());
+        }
+        Ok(())
+    }
+
+    /// Consume the changes so far.
+    pub fn clear(&self) {
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // Nothing to consume is no failure, and one leaves the kqueue
+        // readable: the poll asks again.
+        let _ = self.take(&zero);
+    }
+}
+
+/// The knote for an epoll that asks [`poll`] on each wait.
+pub fn change() -> Option<libc::kevent> {
+    with_ring(|ring| Ok(ring.change())).ok()
+}
+
+/// `devkmsg_poll` or `kmsg_poll` of description `fd`: the epoll bits, and
+/// the next record's number, which tells one wakeup from the next.
+pub fn poll(fd: i32, open: &Open) -> (u32, u32) {
+    const READABLE: u32 = 0x1 | 0x40; // EPOLLIN | EPOLLRDNORM
+    const LOST: u32 = 0x8 | 0x2; // EPOLLERR | EPOLLPRI
+    let state = with_ring(|ring| {
+        let h = ring.lock()?.header;
+        let events = match open {
+            Open::Dev(_) => {
+                // SAFETY: the description's own offset.
+                let off = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) } as u64;
+                match off {
+                    _ if off >= h.end => 0,
+                    _ if off < h.first_off => READABLE | LOST,
+                    _ => READABLE,
+                }
+            }
+            Open::Proc if h.syslog_seq.max(h.first_seq) == h.next_seq => 0,
+            Open::Proc => READABLE,
+        };
+        Ok((events, h.next_seq as u32))
+    });
+    state.unwrap_or((0x8, 0)) // EPOLLERR
 }
 
 static RING: OnceLock<Result<Ring, Errno>> = OnceLock::new();

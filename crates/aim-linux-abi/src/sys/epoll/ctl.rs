@@ -30,10 +30,11 @@ pub(super) fn control(
     let kind = fdtab::get(fd);
     // Only map descriptors implement bpf_map_poll.
     let map = matches!(kind, Some(Kind::Bpf(_))) && crate::sys::bpf::poll(fd).is_some();
+    let polled = map || matches!(kind, Some(Kind::Kmsg(_)));
     if matches!(kind.as_ref(), Some(crate::sys::fdtab::Kind::ProcMem(_)))
-        || crate::sys::control::shared(kind.as_ref())
-        || !map && matches!(kind, Some(Kind::Bpf(_)))
-        || !map && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
+        || !polled && crate::sys::control::shared(kind.as_ref())
+        || !polled && matches!(kind, Some(Kind::Bpf(_)))
+        || !polled && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
     {
         return -(EPERM as i64);
     }
@@ -337,29 +338,32 @@ pub(super) fn kept_interests(ep: &Epoll) -> Vec<(i32, crate::sys::net::Kept)> {
         .collect()
 }
 
-/// The armed interests of `ep` in a bpf map with events its
-/// poll ([`crate::sys::bpf::poll`]) reports now, which no knote fires for:
-/// read on each wait, as `ep_send_events` polls a level-triggered item
-/// again, and once for an edge-triggered one after its change, as no
-/// producer runs to wake it again.
-pub(super) fn polled_maps(ep: &Epoll) -> Vec<(i32, u32)> {
+/// The armed interests of `ep` in a bpf map or the kernel log with events
+/// its poll ([`crate::sys::bpf::poll`], [`crate::sys::kmsg::poll`]) reports
+/// now, which no knote fires for, and what they are reported at: read on
+/// each wait, as `ep_send_events` polls a level-triggered item again. An
+/// edge-triggered one is reported once after its change, and again for
+/// each further record of the log; no producer of a map runs to wake it.
+pub(super) fn polled_files(ep: &Epoll) -> Vec<(i32, u32, u32)> {
     let interests: Vec<(i32, Interest)> = ep
         .interest
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, i)| !i.disabled && !i.edge_reported(0))
+        .filter(|(_, i)| !i.disabled)
         .map(|(fd, i)| (*fd, *i))
         .collect();
     interests
         .into_iter()
         .filter_map(|(fd, i)| {
-            if !matches!(fdtab::get(fd), Some(Kind::Bpf(_))) {
-                return None;
-            }
-            let events = crate::sys::bpf::poll(fd)? & (i.events | EPOLLERR | EPOLLHUP);
+            let (events, at) = match fdtab::get(fd)? {
+                Kind::Bpf(_) => (crate::sys::bpf::poll(fd)?, 0),
+                Kind::Kmsg(open) => crate::sys::kmsg::poll(fd, &open),
+                _ => return None,
+            };
+            let events = events & (i.events | EPOLLERR | EPOLLHUP);
             // An fd closed since, whose knote is gone, reports nothing.
-            (events != 0 && i.current(fd)).then_some((fd, events))
+            (events != 0 && !i.edge_reported(at) && i.current(fd)).then_some((fd, events, at))
         })
         .collect()
 }
