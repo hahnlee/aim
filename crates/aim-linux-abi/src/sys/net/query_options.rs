@@ -61,6 +61,14 @@ pub(super) fn socket_info_of(pid: i32, fd: i32) -> Option<[u8; SOCKET_FDINFO]> {
     (n as usize == SOCKET_FDINFO).then_some(info)
 }
 
+/// The bytes queued to receive on host socket `fd` (`soi_rcv.sbi_cc`), 0 for
+/// any other fd.
+pub(super) fn queued(fd: i32) -> u32 {
+    socket_info(fd).map_or(0, |info| {
+        u32::from_ne_bytes(info[SBI_CC..SBI_CC + 4].try_into().unwrap())
+    })
+}
+
 /// A socket's pending error as Linux sees it.
 pub(in crate::sys) enum Pending {
     /// `sk_err`, which `sock_poll` reports as EPOLLERR and the next
@@ -159,8 +167,8 @@ pub(in crate::sys) struct Kept {
 }
 
 /// [`Kept`] of `s` on host socket `fd`, if any: an unconnected socket's
-/// readiness, the shutdowns recorded where Darwin's failed with ENOTCONN
-/// (`RCV_SHUTDOWN` readable, both hung up), and the error a recvmmsg kept
+/// readiness, the shutdowns recorded where Darwin's failed with ENOTCONN or
+/// would have dropped queued data (`RCV_SHUTDOWN` readable, both hung up), and the error a recvmmsg kept
 /// (EPOLLERR, for no wakeup: only a level-triggered interest reports it
 /// alone, as `ep_send_events` keeps one on the ready list).
 pub(in crate::sys) fn kept(s: &Sock, fd: i32) -> Option<Kept> {
@@ -182,9 +190,12 @@ pub(in crate::sys) fn kept(s: &Sock, fd: i32) -> Option<Kept> {
         events |= IN;
     }
     if generation & 3 == 3
-        || generation & SEND_SHUTDOWN != 0
-            && s.connection()
-            && shut_directions(fd).is_some_and(|shut| shut.hangup())
+        || generation & 3 != 0
+            && s.ty != SockType::Dgram
+            && shut_directions(fd).is_some_and(|shut| {
+                (shut.receive || generation & RCV_SHUTDOWN != 0)
+                    && (shut.send || generation & SEND_SHUTDOWN != 0)
+            })
     {
         events |= HUP;
     }

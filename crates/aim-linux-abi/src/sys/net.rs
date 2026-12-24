@@ -597,6 +597,7 @@ pub(super) fn read_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i6
         && s.ty != SockType::Dgram
         && !o.icmp4.load(Ordering::Relaxed)
         && !o.link_udp.load(Ordering::Relaxed)
+        && !received_shut(&s)
     {
         // A raw socket's read is `raw_recvmsg`'s.
         if s.datagram()
@@ -607,11 +608,6 @@ pub(super) fn read_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i6
         // SAFETY: the guest's iovec buffers.
         let r =
             errno::check(unsafe { libc::readv(input.fd(), iov.as_ptr(), iov.len() as i32) } as i64);
-        let r = if r == -107 && s.tcp() && received_shut(&s) {
-            0
-        } else {
-            r
-        };
         traffic::account(&s, input.fd(), false, r, None);
         return Some(r);
     }

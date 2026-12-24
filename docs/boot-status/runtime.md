@@ -191,7 +191,9 @@ ECONNREFUSED (#2937);
 edge-triggered once per
 change, a shutdown included: its shutdown is recorded, as `inet_shutdown` (with
 ENOTCONN, an unconnected UDP socket's too, #2921) and `unix_shutdown` (with success, in any state Darwin's fails in:
-unconnected, listening, its peer closed) do, so SHUT_RD adds IN|RDHUP. A send
+unconnected, listening, its peer closed) do, so SHUT_RD adds IN|RDHUP. A connected
+AF_UNIX or TCP socket's SHUT_RD is recorded too while anything is queued,
+which Darwin's would drop (`sorflush`): it is read first, then the end (#3535). A send
 with MSG_DONTWAIT on a blocking stream socket is EAGAIN when there is no room:
 Darwin's flag only keeps it from waiting for another thread's send, so it
 blocked, and its MSG_NBIO is used instead. What
