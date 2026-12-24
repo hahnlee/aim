@@ -20,6 +20,8 @@
 //! Timers and sleeps keep their deadlines on their own clock
 //! ([`Deadline`]).
 
+pub(super) mod set;
+
 use aim_hostcall::clock::{boottime_ns, monotonic_ns};
 
 use super::park::write_timespec;
