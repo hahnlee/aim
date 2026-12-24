@@ -32,6 +32,7 @@ mod edges;
 mod fork_state;
 mod interest;
 mod nesting;
+mod peers;
 mod waiting;
 
 use ctl::control;
@@ -46,7 +47,8 @@ pub use fork_state::after_fork_child;
 use fork_state::rebuild;
 pub(super) use fork_state::{discard_reap_aliases, load, save};
 use interest::Interest;
-pub(super) use nesting::readable;
+pub(super) use nesting::{peek, readable};
+pub(super) use peers::Peers;
 pub(super) use waiting::{Delivery, take};
 pub use waiting::{epoll_pwait, epoll_pwait2};
 

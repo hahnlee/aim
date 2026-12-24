@@ -78,6 +78,10 @@ may be waiting for this process: if it is taken, the interests are polled
 instead, and an edge is reported unlooked at. A look that finds something would
 queue an edge-triggered interest in the epoll again, so for one the interests
 are polled first and the epoll is read only if none is ready.
+An interest in an fd that only another process sharing the epoll still has open
+is found ready by asking that process, which also wakes the poll, select or
+outer epoll_wait (#3551); an edge-triggered interest in such an epoll is
+reported again only once it was seen not ready.
 What is ready is reported before a signal, also when the signal ends the look
 at it. Waits read the mask when they look, as a blocked read does whenever a
 signal is sent to the process. Fork and host exec give each process its own

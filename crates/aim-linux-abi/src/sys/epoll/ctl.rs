@@ -153,7 +153,7 @@ pub(super) fn control(
     drop(nesting);
     drop((alias, stale));
     // A wait that began without a FIFO to look at again now has one.
-    if new.is_some() && ep.waiting.load(Ordering::SeqCst) > 0 && polled_files(&ep).unwatched {
+    if new.is_some() && ep.waiting.load(Ordering::SeqCst) > 0 && polled_files(&ep, None).unwatched {
         wake(epfd);
     }
     trace_ctl(epfd, op, fd, new.or(old));
@@ -405,6 +405,9 @@ pub(super) struct Polled {
     /// Whether a named FIFO's end, whose hangup wakes no wait, is watched,
     /// or a socket whose full peer's next read wakes none.
     pub(super) unwatched: bool,
+    /// Whether an epoll among the interests has some to ask another process
+    /// about ([`super::Peers`]).
+    pub(super) peers: bool,
     /// The [`crate::sys::signalfd::notified`] count a signalfd was found
     /// readable at, 0 for none.
     notified: u64,
@@ -420,22 +423,23 @@ pub(super) struct Polled {
 /// one is reported once after its change, and again for each further record
 /// of the log, hangup of the FIFO or signal sent; no producer of a map runs
 /// to wake it. The signalfds of `ep` itself are [`signal_interests`].
-pub(super) fn polled_files(ep: &Epoll) -> Polled {
-    polled_among(ep, false)
+/// `asked` are the epolls other processes find ready, if they were asked.
+pub(super) fn polled_files(ep: &Epoll, asked: Option<&[u64]>) -> Polled {
+    polled_among(ep, false, asked)
 }
 
 /// Whether a poll of an epoll finds interests ready that no knote fires
 /// for, a signalfd's and a socket's kept ones among them, and whether it is
 /// to be looked at again.
-pub(in crate::sys) fn polled(ep: &Epoll) -> (bool, bool) {
-    let polled = polled_among(ep, true);
+pub(in crate::sys) fn polled(ep: &Epoll, asked: Option<&[u64]>) -> (bool, bool) {
+    let polled = polled_among(ep, true, asked);
     (!polled.ready.is_empty(), polled.unwatched)
 }
 
 /// [`polled_files`], with the [`signal_interests`] and [`kept_interests`]
 /// of `ep` when it is `nested`: looked at by a poll of it, not by a wait on
 /// it.
-fn polled_among(ep: &Epoll, nested: bool) -> Polled {
+fn polled_among(ep: &Epoll, nested: bool, asked: Option<&[u64]>) -> Polled {
     let mut polled = Polled::default();
     if nested {
         for (fd, kept) in kept_interests(ep) {
@@ -463,15 +467,22 @@ fn polled_among(ep: &Epoll, nested: bool) -> Polled {
                 (EPOLLIN, notified)
             }
             Some(Kind::Epoll(child)) => {
-                let child = polled_among(&child, true);
+                let asks = super::peers::asks(&child);
+                let found = asked.is_some_and(|ready| ready.contains(&child.id));
+                let child = polled_among(&child, true, asked);
+                polled.peers |= asks || child.peers;
                 polled.unwatched |= child.unwatched;
                 polled.notified = polled.notified.max(child.notified);
-                if child.ready.is_empty() && i.reported.is_some_and(|at| at != 0) {
-                    // The signal it was reported for may be another
-                    // thread's: only a newer one is another edge.
+                let ready = found || !child.ready.is_empty();
+                // The signal it was reported for may be another thread's:
+                // only a newer one is another edge. Nor is what a process
+                // not asked may still find ready gone.
+                if !ready
+                    && (i.reported.is_some_and(|at| at != 0)
+                        || asked.is_none() && (asks || child.peers))
+                {
                     continue;
                 }
-                let ready = !child.ready.is_empty();
                 (
                     if ready { EPOLLIN | EPOLLRDNORM } else { 0 },
                     child.notified,

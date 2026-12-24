@@ -7,7 +7,7 @@
 //! knotes that fired since the kqueue was last read.
 
 use super::ctl::{armed, polled, signal_interests, wake};
-use super::interest::{apply, kev};
+use super::interest::{apply, fired, kev};
 use super::waiting::ready;
 use super::*;
 use crate::sys::shared_files;
@@ -76,16 +76,26 @@ fn add(kq: i32, change: &libc::kevent) -> Result<(), errno::Errno> {
 /// Whether a poll of `ep`, on `epfd`, finds an interest ready in the calling
 /// thread's context, its kqueue having `fired` or not. What fired is read
 /// and looked at again, which leaves the interests as they were: a knote
-/// whose readiness is gone sleeps, any other fires again.
-pub(in crate::sys) fn readable(epfd: i32, ep: &Epoll, fired: bool) -> bool {
-    polled(ep).0 || fired && look(epfd, ep, None).unwrap_or(true)
+/// whose readiness is gone sleeps, any other fires again. `asked` are the
+/// epolls other processes find ready.
+pub(in crate::sys) fn readable(epfd: i32, ep: &Epoll, fired: bool, asked: &[u64]) -> bool {
+    asked.contains(&ep.id)
+        || polled(ep, Some(asked)).0
+        || fired && look(epfd, ep, None).unwrap_or(true)
+}
+
+/// [`readable`] of a shared epoll, for the process in whose transaction it
+/// is.
+pub(in crate::sys) fn peek(epfd: i32) -> Result<bool, errno::Errno> {
+    let ep = epoll_of(epfd).map_err(|e| -e as i32)?;
+    Ok(polled(&ep, None).0 || read(epfd, &ep, Some(&mut Held::default()))?)
 }
 
 /// [`readable`] of an epoll that fired, looked at through the interest `i`
 /// of another in `held`. The look queues an edge of `i` again if it finds
 /// something, so an edge-triggered `i` only takes it to find nothing.
 pub(super) fn watched_readable(epfd: i32, ep: &Epoll, i: &Interest, held: Option<&Held>) -> bool {
-    if polled(ep).0 {
+    if polled(ep, None).0 {
         return true;
     }
     if i.events & EPOLLET != 0 {
@@ -150,39 +160,16 @@ fn look(epfd: i32, ep: &Epoll, held: Option<&Held>) -> Result<bool, errno::Errno
     if let Some(held) = held {
         inner.get_or_insert_default().table |= held.table;
     }
+    read(epfd, ep, inner.as_mut())
+}
+
+/// [`look`] in the transactions `held`.
+fn read(epfd: i32, ep: &Epoll, held: Option<&mut Held>) -> Result<bool, errno::Errno> {
     // A read and a write knote for each interest, three for a pty, a wake
     // and the kernel log's.
     let room = 2 * ep.interest.lock().unwrap().len() + 3 * ep.ptys.lock().unwrap().len() + 2;
-    let mut kevs: Vec<libc::kevent> = Vec::with_capacity(room);
-    let zero = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: an output array with `room` free entries, of which the kernel
-    // fills the first n.
-    unsafe {
-        let n = libc::kevent(
-            epfd,
-            std::ptr::null(),
-            0,
-            kevs.as_mut_ptr(),
-            room as i32,
-            &zero,
-        );
-        if n < 0 {
-            return Err(errno::last());
-        }
-        kevs.set_len(n as usize);
-    }
-    let (_, rearm, left) = ready(
-        ep,
-        &kevs,
-        0,
-        &signal_interests(ep),
-        &[],
-        &[],
-        inner.as_mut(),
-    );
+    let kevs = fired(epfd, room)?;
+    let (_, rearm, left) = ready(ep, &kevs, 0, &signal_interests(ep), &[], &[], held);
     // Neither belongs to an interest: they wake the waits on `ep`.
     if ep.waiting.load(Ordering::SeqCst) > 0
         && kevs

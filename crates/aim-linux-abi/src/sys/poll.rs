@@ -9,6 +9,7 @@
 
 use crate::errno::{self, EBADF, EINVAL};
 use crate::sys::blocking;
+use crate::sys::epoll::Peers;
 use std::os::fd::AsRawFd;
 
 pub(super) mod devices;
@@ -19,7 +20,7 @@ mod room;
 
 use hangups::Hangups;
 pub(super) use mask::WaitMask;
-use pipes::{Pipe, hung_up, missed_revents, pipe_revents, unwatched};
+use pipes::{Pipe, hung_up, missed_revents, peers, pipe_revents, unwatched};
 pub(super) use pipes::{PipeEnd, Recheck, fifo_end, pipe, raise_sigpipe};
 
 const POLLIN: i16 = 0x1;
@@ -617,6 +618,14 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             log.clear();
         }
         writers.ask(&mut host, &pins);
+        let polled = host.len();
+        let Peers {
+            ready: asked,
+            wakes,
+        } = user_try!(peers(&pins, &mut host, left != 0));
+        if !asked.is_empty() {
+            recheck.get_or_insert_with(Recheck::new);
+        }
         let wait = sockets
             .then(super::net::shutdown_wait::Wait::poll)
             .flatten();
@@ -651,6 +660,8 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             None
         };
         let n = host_poll(&mut host, timeout, &mask, &pins);
+        host.truncate(polled);
+        drop(wakes);
         let shut = n == -(crate::errno::EINTR as i64)
             && wait.as_ref().is_some_and(|wait| wait.poll_interrupted());
         drop(wait);
@@ -712,7 +723,7 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             if let Some(end) = pipe.filter(|_| h.revents & POLLHUP != 0) {
                 h.revents = pipe_revents(end.end, h.fd, h.revents);
             }
-            missed_revents(pin.as_ref(), *pipe, h);
+            missed_revents(pin.as_ref(), *pipe, h, &asked);
             g.revents = guest_revents(g.fd, pin.as_ref(), h, g.events);
             if g.revents != 0 {
                 ready += 1;
@@ -848,6 +859,14 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             log.clear();
         }
         writers.ask(&mut host, &pins);
+        let polled = host.len();
+        let Peers {
+            ready: asked,
+            wakes,
+        } = user_try!(peers(&pins, &mut host, left != 0));
+        if !asked.is_empty() {
+            recheck.get_or_insert_with(Recheck::new);
+        }
         let wait = sockets
             .then(super::net::shutdown_wait::Wait::poll)
             .flatten();
@@ -875,6 +894,8 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             None
         };
         let n = host_poll(&mut host, timeout, &mask, &pins);
+        host.truncate(polled);
+        drop(wakes);
         let shut = n == -(crate::errno::EINTR as i64)
             && wait.as_ref().is_some_and(|wait| wait.poll_interrupted());
         drop(wait);
@@ -919,7 +940,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             if let Some(end) = pipe.filter(|_| descriptor.revents & POLLHUP != 0) {
                 descriptor.revents = pipe_revents(end.end, descriptor.fd, descriptor.revents);
             }
-            missed_revents(pin.as_ref(), *pipe, descriptor);
+            missed_revents(pin.as_ref(), *pipe, descriptor, &asked);
             inotify_revents(descriptor);
         }
         if host.iter().any(|p| p.revents & POLLNVAL != 0) {

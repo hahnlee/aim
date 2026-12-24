@@ -4,7 +4,8 @@ use super::ctl::{
     WRITABLE, bits, kept_bits, kept_interests, needs_peer, poll_ms, polled_files, signal_interests,
     watched_signals,
 };
-use super::interest::{apply, changes, guest_event, kev, pty_changes};
+use super::interest::{apply, changes, fired, guest_event, kev, pty_changes};
+use super::peers::children;
 use super::*;
 use crate::sys::blocking;
 
@@ -25,27 +26,7 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
     if count == 0 {
         return Ok(Vec::new());
     }
-    let mut kevs = Vec::with_capacity(count);
-    let zero = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: kevs has room for count events, and the timeout is immediate.
-    let n = unsafe {
-        libc::kevent(
-            epfd,
-            std::ptr::null(),
-            0,
-            kevs.as_mut_ptr(),
-            count as i32,
-            &zero,
-        )
-    };
-    if n < 0 {
-        return Err(errno::last());
-    }
-    // SAFETY: kevent initialized the returned prefix.
-    unsafe { kevs.set_len(n as usize) };
+    let kevs = fired(epfd, count)?;
     let mut held = Held::default();
     let (found, rearm, _) = ready(
         &ep,
@@ -53,7 +34,7 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
         limit,
         &signal_interests(&ep),
         &kept_interests(&ep),
-        &polled_files(&ep).ready,
+        &polled_files(&ep, None).ready,
         Some(&mut held),
     );
     let result = apply(epfd, &rearm);
@@ -213,7 +194,18 @@ pub(super) fn wait(
         // changed them, or reported or disabled one, since the last wait.
         let signals = signal_interests(&ep);
         let kept = kept_interests(&ep);
-        let mut polled = polled_files(&ep);
+        let mut polled = polled_files(&ep, None);
+        let mut asked = None;
+        let mut wakes = Vec::new();
+        if polled.peers {
+            let sleeps = poll_ms(left) != 0;
+            let peers = user_try!(Peers::ask(&children(&ep), sleeps));
+            polled = polled_files(&ep, Some(&peers.ready));
+            // One found ready but not reported, at an edge, has no wake.
+            polled.unwatched |= !peers.ready.is_empty();
+            asked = Some(peers.ready);
+            wakes = peers.wakes;
+        }
         let mut wait = if kept.is_empty() && polled.ready.is_empty() {
             left
         } else {
@@ -257,7 +249,6 @@ pub(super) fn wait(
         // before sleeping. Zero-time queries take ready events directly.
         let peers = ep.remote.load(Ordering::Acquire)
             && user_try!(ep.group.get().map(|q| q.has_peers()).transpose()).unwrap_or(false);
-        let mut wakes = Vec::new();
         let mut ms = poll_ms(wait);
         if peers
             && ms != 0
@@ -285,7 +276,7 @@ pub(super) fn wait(
         // Wait for readability without consuming edges. Competing members
         // must take the table transaction before reading their local kqueue.
         let shared = ep.group.get().is_some() || crate::sys::shared_files::active();
-        let (n, woke) = if !shared && polling.is_none() {
+        let (n, woke) = if !shared && polling.is_none() && wakes.is_empty() {
             let n = if ms == 0 {
                 fetch_events(wait.as_ref())
             } else {
@@ -340,7 +331,7 @@ pub(super) fn wait(
                 drop((kevs, signals, kept, polled));
                 ep = th.fork_wait.hold_resources(th, ep);
                 if !crate::sys::signal::interrupted(th)
-                    || again.is_some() && !polled_files(&ep).ready.is_empty()
+                    || again.is_some() && !polled_files(&ep, asked.as_deref()).ready.is_empty()
                 {
                     kevs = Vec::with_capacity(fetch);
                     continue;
@@ -352,7 +343,9 @@ pub(super) fn wait(
         if n < 0 {
             // ep_poll looks at the files again before a signal, which also
             // ends a look at what was found ready before it.
-            if err == errno::EINTR && !(kept.is_empty() && polled_files(&ep).ready.is_empty()) {
+            if err == errno::EINTR
+                && !(kept.is_empty() && polled_files(&ep, asked.as_deref()).ready.is_empty())
+            {
                 continue;
             }
             // The wait's mask blocks what interrupted the host call.
@@ -376,21 +369,16 @@ pub(super) fn wait(
                 break found;
             }
         }
-        let n = if shared && woke {
-            let n = fetch_events(Some(&zero));
-            if n < 0 {
-                return -(errno::last() as i64);
-            }
-            n
+        if shared && woke {
+            kevs = user_try!(fired(epfd, fetch));
         } else {
-            n
-        };
-        // SAFETY: the kernel filled n entries.
-        unsafe { kevs.set_len(n as usize) };
+            // SAFETY: the kernel filled n entries.
+            unsafe { kevs.set_len(n as usize) };
+        }
         // The signal that woke the wait may also have fired the knote of
         // the epoll that watches it: one edge.
         if nested && woke {
-            polled = polled_files(&ep);
+            polled = polled_files(&ep, asked.as_deref());
         }
         let mut held = txn.as_ref().map(Held::in_transaction);
         let (mut found, rearm, _) = ready(

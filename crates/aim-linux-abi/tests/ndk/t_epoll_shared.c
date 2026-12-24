@@ -10,6 +10,7 @@
 #include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "check.h"
@@ -239,6 +240,108 @@ static void looks_at_once(int files) {
 static void looks_of_fork_children(void) { looks_at_once(0); }
 static void looks_with_a_shared_table(void) { looks_at_once(CLONE_FILES); }
 
+// A process that alone has the eventfd: 'w' raises it, 'l' does so after
+// 100 ms, 'r' takes it.
+static void owner(struct peer *p, int efd) {
+  CHECK(pipe(p->ask) == 0 && pipe(p->done) == 0);
+  p->pid = fork();
+  if (p->pid == 0) {
+    char c;
+    while (read(p->ask[0], &c, 1) == 1 && c != 'q') {
+      if (c == 'l') {
+        write(p->done[1], &c, 1);
+        usleep(100000);
+      }
+      if (c == 'r') {
+        take_event(efd);
+      } else {
+        raise_event(efd);
+      }
+      if (c != 'l') write(p->done[1], &c, 1);
+    }
+    _exit(0);
+  }
+  CHECK(p->pid > 0);
+}
+
+static void tell(struct peer *p, char what) {
+  char c = 0;
+  CHECK(write(p->ask[1], &what, 1) == 1 && read(p->done[0], &c, 1) == 1 && c == what);
+}
+
+static int waits_in(int how, int inner, int middle, int outer, int ms) {
+  struct pollfd p = {.fd = how == 0 ? inner : outer, .events = POLLIN};
+  struct timeval t = {ms / 1000, ms % 1000 * 1000};
+  fd_set r;
+  FD_ZERO(&r);
+  FD_SET(inner, &r);
+  switch (how) {
+    case 0:
+    case 1:
+      return poll(&p, 1, ms);
+    case 2:
+      return select(inner + 1, &r, NULL, NULL, &t);
+    case 3:
+      return waits(middle, ms);
+    default:
+      return waits(outer, ms);
+  }
+}
+
+static int64_t clock_ms(clockid_t clock) {
+  struct timespec t;
+  clock_gettime(clock, &t);
+  return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+// Interests in an fd that only another process still has open are polled as
+// any other.
+static void kept_by_another_process(void) {
+  int efd = eventfd(0, EFD_NONBLOCK), inner = epoll_create1(0);
+  int middle = epoll_create1(0), outer = epoll_create1(0), edge = epoll_create1(0);
+  watch(inner, efd, EPOLLIN);
+  struct peer p;
+  owner(&p, efd);
+  close(efd);
+  watch(middle, inner, EPOLLIN);
+  watch(outer, middle, EPOLLIN);
+  watch(edge, inner, EPOLLIN | EPOLLET);
+  for (int how = 0; how < 5; how++) {
+    CHECK(waits_in(how, inner, middle, outer, 0) == 0);
+    // Nothing comes: it sleeps.
+    int64_t start = clock_ms(CLOCK_MONOTONIC), cpu = clock_ms(CLOCK_THREAD_CPUTIME_ID);
+    CHECK(waits_in(how, inner, middle, outer, 100) == 0);
+    CHECK(clock_ms(CLOCK_MONOTONIC) - start >= 99);
+    CHECK(clock_ms(CLOCK_THREAD_CPUTIME_ID) - cpu < 20);
+    tell(&p, 'l');
+    start = clock_ms(CLOCK_MONOTONIC);
+    CHECK(waits_in(how, inner, middle, outer, 5000) == 1);
+    CHECK(clock_ms(CLOCK_MONOTONIC) - start >= 50);
+    for (int look = 0; look < 5; look++) {
+      CHECK(waits_in(look, inner, middle, outer, 0) == 1);
+      CHECK(waits_in(look, inner, middle, outer, 100) == 1);
+    }
+    CHECK(waits(inner, 0) == 1);
+    // An edge, once, and again once it was gone.
+    CHECK(waits(edge, 0) == 1);
+    cpu = clock_ms(CLOCK_THREAD_CPUTIME_ID);
+    CHECK(waits(edge, 100) == 0);
+    CHECK(clock_ms(CLOCK_THREAD_CPUTIME_ID) - cpu < 20);
+    tell(&p, 'r');
+    for (int look = 0; look < 5; look++) CHECK(waits_in(look, inner, middle, outer, 0) == 0);
+    CHECK(waits(edge, 0) == 0);
+  }
+  tell(&p, 'l');
+  CHECK(waits(edge, -1) == 1);
+  // The interest goes with the last process that has the fd.
+  end(&p);
+  CHECK(polls(inner) == 0 && polls(outer) == 0 && waits(outer, 20) == 0);
+  close(edge);
+  close(outer);
+  close(middle);
+  close(inner);
+}
+
 int main(void) {
   RUN(consumed_by_a_fork_child);
   RUN(consumed_with_a_shared_table);
@@ -246,5 +349,6 @@ int main(void) {
   RUN(edge_triggered_shared_epoll);
   RUN(looks_of_fork_children);
   RUN(looks_with_a_shared_table);
+  RUN(kept_by_another_process);
   DONE();
 }

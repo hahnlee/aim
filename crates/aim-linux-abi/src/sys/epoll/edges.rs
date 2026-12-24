@@ -1,7 +1,7 @@
 //! Edge-triggered receipts, consumed once among the processes that share a
 //! queue.
 
-use super::interest::{apply, changes, guest_event, kev};
+use super::interest::{apply, changes, fired, guest_event, kev};
 use super::*;
 
 pub(in crate::sys) type ClearedEdges = Vec<(i32, Vec<(i32, i16)>)>;
@@ -148,27 +148,10 @@ pub(in crate::sys) fn consume_edges(epfd: i32, edges: &[(i32, i16)]) -> i64 {
 }
 
 fn sweep(epfd: i32, count: usize, mut consume: impl FnMut((i32, i16)) -> bool) -> i64 {
-    let mut pending = Vec::with_capacity(count);
-    let zero = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
+    let pending = match fired(epfd, count) {
+        Ok(pending) => pending,
+        Err(error) => return -(error as i64),
     };
-    // SAFETY: nonblocking read into space for all registered filters.
-    let n = unsafe {
-        libc::kevent(
-            epfd,
-            std::ptr::null(),
-            0,
-            pending.as_mut_ptr(),
-            count as i32,
-            &zero,
-        )
-    };
-    if n < 0 {
-        return -(errno::last() as i64);
-    }
-    // SAFETY: kevent initialized n entries.
-    unsafe { pending.set_len(n as usize) };
     let mut rearm = Vec::new();
     for k in pending {
         let k = guest_event(k);

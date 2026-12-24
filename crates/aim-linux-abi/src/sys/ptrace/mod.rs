@@ -312,6 +312,16 @@ impl Drop for EpollWake {
     }
 }
 
+/// Whether process `pid` finds the epoll of `group` ready, which this one
+/// holds the transaction of.
+pub(super) fn epoll_peek(pid: i32, group: u64) -> Result<bool, i32> {
+    let req = request(agent::EPOLL_PEEK, |w| w.u64(group));
+    match call(pid, &req) {
+        Ok((result, _)) if result >= 0 => Ok(result != 0),
+        Ok((error, _)) | Err(error) => Err(-error as i32),
+    }
+}
+
 pub(super) fn epoll_take(
     pid: i32,
     group: u64,
