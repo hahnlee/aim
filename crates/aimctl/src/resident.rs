@@ -440,6 +440,9 @@ impl DataBinding {
             {
                 return Err("DATA attachment has a foreign mount or shadow".into());
             }
+            if !attachment.mounts.is_empty() {
+                aim_storage::data::compact(&files.data, &self.image);
+            }
             aim_storage::disk::detach_until(&attachment.device, deadline)?;
         }
         if !aim_storage::disk::attachments_of(&self.image)?.is_empty()

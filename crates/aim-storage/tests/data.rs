@@ -187,8 +187,23 @@ fn names_that_differ_only_in_case_coexist() {
 #[test]
 fn deleted_data_returns_to_the_host_at_stop() {
     let dir = dir("reclaim");
-    let image = DataImage::attach(&dir, None).unwrap();
-    let empty = data::usage(&dir).unwrap().allocated;
+    deleted_data_returns(&dir, |image| image.detach().unwrap());
+}
+
+/// As `aimctl` does once guest-init has exited.
+#[test]
+fn deleted_data_returns_to_the_host_when_the_owner_detaches() {
+    let dir = dir("reclaim-owner");
+    deleted_data_returns(&dir, |mut image| {
+        image.handoff_detach().unwrap();
+        drop(image);
+        data::detach_existing(&dir).unwrap();
+    });
+}
+
+fn deleted_data_returns(dir: &Fixture, stop: impl FnOnce(DataImage)) {
+    let image = DataImage::attach(dir, None).unwrap();
+    let empty = data::usage(dir).unwrap().allocated;
     let mut file = fs::File::create(dir.join("big")).unwrap();
     // Incompressible, so the volume really stores 1 GiB.
     let mut block = vec![0u8; 1 << 20];
@@ -204,26 +219,19 @@ fn deleted_data_returns_to_the_host_at_stop() {
     }
     file.sync_all().unwrap();
     drop(file);
-    let written = data::usage(&dir).unwrap();
+    let written = data::usage(dir).unwrap();
     eprintln!("empty {empty}, written {written:?}");
     assert!(written.allocated >= empty + (1 << 30) - (64 << 20));
     fs::remove_file(dir.join("big")).unwrap();
-    image.detach().unwrap();
-    let mut stopped = data::usage(&dir).unwrap().allocated;
+    stop(image);
+    let stopped = data::usage(dir).unwrap().allocated;
     eprintln!("after delete and stop {stopped}");
-    // APFS does not always TRIM at the unmount after compaction (once in 20
-    // to 30 stops); the space then returns at a later stop (#771).
-    if stopped >= empty + (64 << 20) {
-        DataImage::attach(&dir, None).unwrap().detach().unwrap();
-        stopped = data::usage(&dir).unwrap().allocated;
-        eprintln!("after a second stop {stopped}");
-    }
     assert!(
         stopped < empty + (64 << 20),
         "the image kept {} MiB of the deleted GiB",
         (stopped - empty) >> 20
     );
-    data::remove(&dir).unwrap();
+    data::remove(dir).unwrap();
 }
 
 #[test]

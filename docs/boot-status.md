@@ -21,8 +21,6 @@ Known problems:
 
 - ActivityManager can drop the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
 - [Log drops](https://github.com/hahnlee/aim/issues/3108) affect measurements.
-- The data image can keep [space the guest freed](https://github.com/hahnlee/aim/issues/3245)
-  after a stop.
 
 ## How the runtime works now
 
