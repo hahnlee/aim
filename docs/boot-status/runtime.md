@@ -205,7 +205,11 @@ AF_UNIX or TCP socket's SHUT_RD is recorded too while anything is queued,
 which Darwin's would drop (`sorflush`): it is read first, then the end (#3535). A send
 with MSG_DONTWAIT on a blocking stream socket is EAGAIN when there is no room:
 Darwin's flag only keeps it from waiting for another thread's send, so it
-blocked, and its MSG_NBIO is used instead. An AF_UNIX stream now has
+blocked, and its MSG_NBIO is used instead. An AF_UNIX socket bound
+by family alone, or with SO_PASSCRED at its connect or first datagram send, gets
+an abstract name of five hexadecimal digits (`unix_autobind`, #3546), and an
+abstract peer's name from recvfrom or accept starts with its NUL, so it can be
+answered. An AF_UNIX stream now has
 Linux's 212,992-byte buffers too: Darwin's 8 KiB ones blocked a writer nobody
 reads from where Linux takes 64 KiB, and carried 1 GiB in 0.4 s where it now
 takes 0.05 s. A seqpacket record is a frame on a Darwin stream, which took part

@@ -382,6 +382,12 @@ pub(super) fn send(
     {
         return refused(s);
     }
+    if unix_dgram.is_some() {
+        let r = super::connection::autobind_passcred(input);
+        if r < 0 {
+            return r;
+        }
+    }
     // One past RECEIVE_ROOM, which only SO_SNDBUFFORCE allows, may never
     // find room.
     let waits = unix_dgram.is_some() && FRAME + iov_len(iov) <= RECEIVE_ROOM as usize

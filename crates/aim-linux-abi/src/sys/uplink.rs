@@ -20,6 +20,7 @@
 
 use std::net::Ipv6Addr;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 pub use aim_uplink::{Lease, Uplink, Uplink6, host_index};
 use aim_uplink::{dns_servers, dns6_servers, simulate, uplink, uplink6};
@@ -164,15 +165,23 @@ static WATCHER: AtomicI32 = AtomicI32::new(OFF);
 pub(super) struct Paused(i32);
 
 impl Paused {
+    /// Claims the idle watcher, giving one that starts or refreshes time to
+    /// finish.
     pub(super) fn hold() -> Option<Self> {
-        let fd = WATCHER.load(SeqCst);
-        if fd == OFF {
-            return Some(Self(OFF));
+        let until = Instant::now() + Duration::from_millis(100);
+        loop {
+            let fd = WATCHER.load(SeqCst);
+            if fd == OFF {
+                return Some(Self(OFF));
+            }
+            if fd >= -1 && WATCHER.compare_exchange(fd, HELD, SeqCst, SeqCst).is_ok() {
+                return Some(Self(fd));
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_micros(50));
         }
-        if fd >= -1 && WATCHER.compare_exchange(fd, HELD, SeqCst, SeqCst).is_ok() {
-            return Some(Self(fd));
-        }
-        None
     }
 
     pub(super) fn count(&self) -> i32 {
@@ -232,7 +241,7 @@ fn start(changed: fn()) -> std::io::Result<()> {
             WATCHER.store(s, SeqCst);
             aim_uplink::watch(s, || {
                 while WATCHER.compare_exchange(s, BUSY, SeqCst, SeqCst).is_err() {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    std::thread::sleep(Duration::from_micros(50));
                 }
                 changed();
                 WATCHER.store(s, SeqCst);
@@ -250,6 +259,24 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+
+    #[test]
+    fn a_fork_waits_for_a_busy_watcher() {
+        if crate::sys::fdtab::isolated_kernel_test(
+            "sys::uplink::tests::a_fork_waits_for_a_busy_watcher",
+        ) {
+            return;
+        }
+        WATCHER.store(BUSY, SeqCst);
+        assert!(Paused::hold().is_none());
+        let refresh = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            WATCHER.store(-1, SeqCst);
+        });
+        let held = Paused::hold();
+        assert_eq!(held.map(|held| held.count()), Some(1));
+        refresh.join().unwrap();
+    }
 
     #[test]
     fn the_test_hook_gives_the_mac_ipv6() {

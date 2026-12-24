@@ -676,6 +676,12 @@ fn socket_buffer_sizes() {
     check("t_sockbuf", &[]);
 }
 
+/// Names Linux gives AF_UNIX sockets that have none (#3546).
+#[test]
+fn unix_autobind() {
+    check("t_autobind", &[]);
+}
+
 /// Signals that arrive while a thread enters a blocking call (#3451).
 #[test]
 fn signals_before_a_wait() {
