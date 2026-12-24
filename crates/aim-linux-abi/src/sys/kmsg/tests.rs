@@ -43,7 +43,22 @@ fn headers_round_trip() {
     assert_eq!(Header::decode(&[]), None);
 }
 
-fn ring(tag: &str) -> Ring {
+struct TestRing(Ring);
+
+impl std::ops::Deref for TestRing {
+    type Target = Ring;
+    fn deref(&self) -> &Ring {
+        &self.0
+    }
+}
+
+impl Drop for TestRing {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0.path).unwrap();
+    }
+}
+
+fn ring(tag: &str) -> TestRing {
     let path = std::env::temp_dir().join(format!("aim-kmsg-{tag}-{}", std::process::id()));
     std::fs::write(&path, b"").unwrap();
     let file = std::fs::OpenOptions::new()
@@ -51,8 +66,10 @@ fn ring(tag: &str) -> Ring {
         .write(true)
         .open(&path)
         .unwrap();
-    std::fs::remove_file(&path).unwrap();
-    Ring { file: file.into() }
+    TestRing(Ring {
+        file: file.into(),
+        path,
+    })
 }
 
 #[test]

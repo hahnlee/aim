@@ -69,13 +69,15 @@ fn from_host(h: i16, asked: i16) -> i16 {
 /// which Darwin poll reports POLLNVAL for when asked a write event, and
 /// Linux reports only readable (`ep_eventpoll_poll`, `inotify_poll`,
 /// `pidfd_poll`, which adds POLLHUP once the process is reaped: the
-/// pidfd's reap watch, [`super::wait::ReapWatch`]).
+/// pidfd's reap watch, [`super::wait::ReapWatch`]); the kernel log is never
+/// writable (`devkmsg_poll`, `kmsg_poll`).
 pub(super) fn reportable(kind: Option<&super::fdtab::Kind>) -> Option<i16> {
     use super::fdtab::Kind;
     match kind {
         Some(Kind::Signal(_) | Kind::Timer(_) | Kind::SyncFile) => Some(POLLIN),
         Some(Kind::Event(_)) => Some(POLLIN | POLLOUT),
         Some(Kind::Epoll(_) | Kind::Inotify(_) | Kind::PidFd(_)) => Some(POLLIN | POLLRDNORM),
+        Some(Kind::Kmsg(_)) => Some(POLLIN | POLLRDNORM | POLLPRI),
         _ => None,
     }
 }
@@ -128,6 +130,25 @@ fn watch_signals(
         });
     }
     Ok(polling)
+}
+
+/// A watch of the kernel log if any of `pins` is a description of it, whose
+/// readiness [`host_poll`] asks for on each pass, added to `host`.
+fn watch_log(
+    pins: &[Option<super::fdtab::Pinned>],
+    host: &mut Vec<libc::pollfd>,
+) -> Result<Option<super::kmsg::Watch>, crate::errno::Errno> {
+    let log = |pin: &super::fdtab::Pinned| matches!(pin.kind(), Some(super::fdtab::Kind::Kmsg(_)));
+    if !pins.iter().flatten().any(log) {
+        return Ok(None);
+    }
+    let watch = super::kmsg::Watch::open()?;
+    host.push(libc::pollfd {
+        fd: watch.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    Ok(Some(watch))
 }
 
 /// A signalfd's host revents as the polling thread reads it now: its socket
@@ -390,6 +411,12 @@ fn host_poll(
             p.fd = -1;
             continue;
         }
+        if let Some(super::fdtab::Kind::Kmsg(open)) = pin.as_ref().and_then(|p| p.kind()) {
+            let events = super::kmsg::poll(p.fd, open).0 as i16;
+            controls.push((i, p.fd, events & (p.events | POLLERR)));
+            p.fd = -1;
+            continue;
+        }
         if matches!(
             pin.as_ref().and_then(|p| p.kind()),
             Some(
@@ -587,6 +614,10 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         Ok(polling) => polling,
         Err(error) => return -(error as i64),
     };
+    let log = match watch_log(&pins, &mut host) {
+        Ok(log) => log,
+        Err(error) => return -(error as i64),
+    };
     if pins.iter().flatten().any(super::close_effects::observes) {
         if let Err(error) = super::close_effects::observe_socket() {
             return -(error as i64);
@@ -609,6 +640,9 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         };
         if let Some(polling) = &polling {
             polling.sync();
+        }
+        if let Some(log) = &log {
+            log.clear();
         }
         // Darwin poll waits for a socket's pending error only through a
         // read or write event (filt_soread, filt_sowrite), which
@@ -790,6 +824,10 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         Ok(polling) => polling,
         Err(error) => return -(error as i64),
     };
+    let log = match watch_log(&pins, &mut host) {
+        Ok(log) => log,
+        Err(error) => return -(error as i64),
+    };
     if pins.iter().flatten().any(super::close_effects::observes) {
         if let Err(error) = super::close_effects::observe_socket() {
             return -(error as i64);
@@ -805,6 +843,9 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         };
         if let Some(polling) = &polling {
             polling.sync();
+        }
+        if let Some(log) = &log {
+            log.clear();
         }
         // Darwin never reports what a socket polls from state this layer
         // keeps, nor an error a recvmmsg kept, for the sets asked:

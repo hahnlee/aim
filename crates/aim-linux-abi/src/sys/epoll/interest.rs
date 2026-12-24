@@ -17,7 +17,7 @@ pub(super) struct Interest {
     /// interest in an unconnected TCP socket was reported at since its
     /// last change: only a `shutdown` queues it again (`sk_state_change`)
     /// until the socket leaves `TCP_CLOSE`. Some(0) once an edge-triggered
-    /// interest in a bpf map was reported ([`polled_maps`]).
+    /// interest in a bpf map or the kernel log was ([`polled_files`]).
     pub(super) reported: Option<u32>,
 }
 
@@ -288,7 +288,7 @@ pub(super) fn changes(
     old: Option<&Interest>,
     new: Option<&Interest>,
 ) -> Vec<libc::kevent> {
-    // Shared memory descriptors cannot carry knotes. polled_maps checks
+    // Shared memory descriptors cannot carry knotes. polled_files checks
     // the live map on each wait and Interest::current rejects reused slots.
     let kind = fdtab::get(fd);
     if let Some(Kind::Event(e)) = &kind
@@ -298,6 +298,14 @@ pub(super) fn changes(
     }
     if matches!(kind, Some(Kind::Bpf(_))) {
         return Vec::new();
+    }
+    // The kernel log's too, woken by one knote on its ring for all of the
+    // epoll's interests, which stays: a wake with nothing ready waits on.
+    if matches!(kind, Some(Kind::Kmsg(_))) {
+        return new
+            .and_then(|_| crate::sys::kmsg::change())
+            .into_iter()
+            .collect();
     }
     let mut v = Vec::new();
     for (filter, want) in [
