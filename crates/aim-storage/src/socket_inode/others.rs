@@ -2,7 +2,7 @@
 //! bound where it sends or connects to.
 use super::{
     Table,
-    sweep::{DGRAM, entries, is_groups, list, stripe, unix_sockets},
+    sweep::{DGRAM, STREAM, entries, is_groups, list, stripe, unix_sockets},
 };
 use crate::{
     kernfs::InodeState,
@@ -61,12 +61,22 @@ pub fn holders(
 /// once it is closed.
 pub fn queued(cookie: u64) -> io::Result<Option<u32>> {
     let mut queued = None;
-    list(DGRAM, |address, listed| {
+    list(DGRAM, |address, listed, _| {
         if address == cookie {
             queued = Some(listed.queued);
         }
     })?;
     Ok(queued)
+}
+
+/// Whether an AF_UNIX listener bound to a file then named `name` has its queue
+/// full.
+pub fn full(name: &[u8]) -> io::Result<bool> {
+    let mut full = false;
+    list(STREAM, |_, listed, path| {
+        full |= listed.full && path.rsplit(|&byte| byte == b'/').next() == Some(name);
+    })?;
+    Ok(full)
 }
 
 /// Whether the AF_UNIX socket at address `from` is connected to the one at
@@ -170,6 +180,13 @@ mod tests {
             .send_to(b"abc", &moved)
             .unwrap();
         assert!(queued(receipt.identity.cookie).unwrap() > Some(2));
+
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(!full(b"bound").unwrap());
+        // SAFETY: of the listener's descriptor.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 1) }, 0);
+        let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        assert!(full(b"bound").unwrap());
 
         // Once none refuses, none is looked for.
         Table::lock(&dir, receipt).unwrap().remove().unwrap();

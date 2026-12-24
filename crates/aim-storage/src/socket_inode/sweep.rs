@@ -188,9 +188,11 @@ pub(super) struct Listed {
     pub(super) peer: u64,
     /// The bytes queued to receive.
     pub(super) queued: u32,
+    /// Listening, with as many connections to accept as it takes.
+    pub(super) full: bool,
 }
 
-const STREAM: &CStr = c"net.local.stream.pcblist64";
+pub(super) const STREAM: &CStr = c"net.local.stream.pcblist64";
 pub(super) const DGRAM: &CStr = c"net.local.dgram.pcblist64";
 
 /// The system's AF_UNIX sockets by address, and the count of those made.
@@ -198,25 +200,30 @@ pub(super) fn unix_sockets() -> io::Result<(HashMap<u64, Listed>, u64)> {
     let mut sockets = HashMap::new();
     let mut made = 0;
     for name in [STREAM, DGRAM] {
-        made = list(name, |address, listed| {
+        made = list(name, |address, listed, _| {
             sockets.insert(address, listed);
         })?;
     }
     Ok((sockets, made))
 }
 
-/// Calls `each` with the AF_UNIX sockets of list `name` and their addresses.
-/// The count of all those made.
-pub(super) fn list(name: &CStr, mut each: impl FnMut(u64, Listed)) -> io::Result<u64> {
+/// Calls `each` with the addresses of the AF_UNIX sockets of list `name`, the
+/// sockets and the paths they were bound with. The count of all those made.
+pub(super) fn list(name: &CStr, mut each: impl FnMut(u64, Listed, &[u8])) -> io::Result<u64> {
     /// sizeof(struct xunpgen), around the list, and offsetof(.xug_gen).
     const XUNPGEN: usize = 24;
     const XUG_GEN: usize = 8;
     /// offsetof(struct xunpcb64, xu_unpp), (.xunp_socket), (.xunp_conn),
-    /// (.xunp_gencnt) and (.xu_socket.so_rcv.sb_cc).
+    /// (.xunp_gencnt), (.xu_addr.sun_path), (.xu_socket.so_options),
+    /// (.so_qlen), (.so_qlimit) and (.so_rcv.sb_cc).
     const PCB: usize = 4;
     const SOCKET: usize = 28;
     const PEER: usize = 52;
     const GENCNT: usize = 92;
+    const PATH: usize = 106;
+    const OPTIONS: usize = 630;
+    const QLEN: usize = 652;
+    const QLIMIT: usize = 656;
     const QUEUED: usize = 672;
     let list = sysctl(name)?;
     let mut at = XUNPGEN;
@@ -228,13 +235,18 @@ pub(super) fn list(name: &CStr, mut each: impl FnMut(u64, Listed)) -> io::Result
         if len < QUEUED + 8 {
             return Err(malformed());
         }
+        let short = |field: usize| i16::from_ne_bytes([list[at + field], list[at + field + 1]]);
+        let path = &list[at + PATH..at + PATH + 104];
+        let path = path.split(|&byte| byte == 0).next().unwrap_or_default();
         let listed = Listed {
+            full: i32::from(short(OPTIONS)) & libc::SO_ACCEPTCONN != 0
+                && short(QLEN) >= short(QLIMIT),
             generation: word(&list, at + GENCNT)?,
             pcb: word(&list, at + PCB)?,
             peer: word(&list, at + PEER)?,
             queued: word(&list, at + QUEUED)? as u32,
         };
-        each(word(&list, at + SOCKET)?, listed);
+        each(word(&list, at + SOCKET)?, listed, path);
         at += len;
     }
 }
@@ -300,7 +312,7 @@ mod tests {
     #[test]
     fn a_sweep_removes_what_no_process_holds() {
         let dir = directory("held");
-        let (open, closed) = UnixStream::pair().unwrap();
+        let (open, _peer) = UnixStream::pair().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let connect = || TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (reset, gone) = (connect(), connect());
@@ -327,12 +339,11 @@ mod tests {
         let held = [&reset.as_fd(), &listener.as_fd()].map(|fd| inet(&dir, fd.as_raw_fd()));
         let live = [unix(open.as_raw_fd()), held[0].0, held[1].0];
         let (receipt, slot) = inet(&dir, gone.as_raw_fd());
-        let dead = [unix(closed.as_raw_fd()), receipt];
-        drop((closed, gone, slot));
+        drop((gone, slot));
         sweep(&dir).unwrap();
-        assert!(!recorded(&dir, earlier) && !recorded(&dir, dead[0]));
+        assert!(!recorded(&dir, earlier));
         assert!(
-            recorded(&dir, dead[1]),
+            recorded(&dir, receipt),
             "an INET socket may be in a message"
         );
         // Received after all.
@@ -341,15 +352,24 @@ mod tests {
                 .unwrap()
                 .state(&Default::default())
         };
-        state(dead[1]).unwrap();
+        state(receipt).unwrap();
         sweep(&dir).unwrap();
-        assert!(recorded(&dir, dead[1]));
+        assert!(recorded(&dir, receipt));
         sweep(&dir).unwrap();
-        assert!(!recorded(&dir, dead[1]));
-        let mut table = Table::lock(&dir, dead[1]).unwrap();
+        assert!(!recorded(&dir, receipt));
+        let mut table = Table::lock(&dir, receipt).unwrap();
         assert_eq!(table.groups().unwrap_err().kind(), io::ErrorKind::NotFound);
         drop(table);
         assert!(live.iter().all(|&receipt| recorded(&dir, receipt)));
+        // Another test's socket can have a closed one's address at once.
+        let removed = (0..10).any(|_| {
+            let (closed, _peer) = UnixStream::pair().unwrap();
+            let receipt = unix(closed.as_raw_fd());
+            drop(closed);
+            sweep(&dir).unwrap();
+            !recorded(&dir, receipt)
+        });
+        assert!(removed);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

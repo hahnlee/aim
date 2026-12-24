@@ -69,6 +69,24 @@ impl Deadline {
         due
     }
 
+    /// Sleeps for `time`, but not past the end: whether there is time left, or
+    /// EINTR.
+    pub(super) fn sleep(&self, time: Duration) -> Result<bool, errno::Errno> {
+        let start = Instant::now();
+        let left = |end: Instant| end.saturating_duration_since(Instant::now());
+        loop {
+            let rest = left(start + time).min(self.0.map_or(time, left));
+            if rest.is_zero() {
+                return Ok(self.0.is_none_or(|end| !left(end).is_zero()));
+            }
+            // SAFETY: no pollfds.
+            let n = unsafe { blocking::poll(std::ptr::null_mut(), 0, rest.as_nanos() as i64) };
+            if n < 0 && self.interrupted() {
+                return Err(errno::EINTR);
+            }
+        }
+    }
+
     /// [`poll`](Self::poll), past the host's own signals.
     pub(super) fn wait(&self, fd: i32, events: i16) -> Result<bool, errno::Errno> {
         loop {

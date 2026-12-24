@@ -70,18 +70,34 @@ pub(super) fn record(state: &SocketState, how: u32) {
         });
 }
 
-/// The host file of an AF_UNIX address.
-pub(super) fn file(target: &Target) -> Option<[u8; 16]> {
+/// The host path of an AF_UNIX address: a directory, or none, and the rest.
+fn path(target: &Target) -> Option<(&Path, &[u8])> {
     match target {
         Target::Host(address) => {
             let path = address.get(2..)?.split(|&byte| byte == 0).next()?;
-            socket_inode::file(Path::new(std::ffi::OsStr::from_bytes(path)))
+            Some((Path::new(""), path))
         }
-        Target::UnixAt { dir, name } => {
-            socket_inode::file(&dir.join(std::ffi::OsStr::from_bytes(name)))
-        }
+        Target::UnixAt { dir, name } => Some((dir, name)),
         Target::Unnamed => None,
     }
+}
+
+/// The host file of an AF_UNIX address.
+pub(super) fn file(target: &Target) -> Option<[u8; 16]> {
+    let (dir, name) = path(target)?;
+    socket_inode::file(&dir.join(std::ffi::OsStr::from_bytes(name)))
+}
+
+/// Whether the AF_UNIX listener at `target` has its queue full, for which
+/// Darwin refuses connections as if nobody listened.
+pub(super) fn full(target: &Target) -> bool {
+    let name = path(target).and_then(|(_, path)| path.rsplit(|&byte| byte == b'/').next());
+    name.is_some_and(|name| {
+        socket_inode::full(name).unwrap_or_else(|error| {
+            crate::diag!("[linux-abi] no queue of a listener: {error}");
+            false
+        })
+    })
 }
 
 /// From here on the socket's file refuses what is sent or connected to it.
