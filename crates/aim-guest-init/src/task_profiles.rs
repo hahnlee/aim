@@ -77,13 +77,12 @@ impl TaskProfiles {
 
     /// `SetProcessProfiles`: the groups the profiles `names` join, in order,
     /// and what of them cannot be applied, which stops none of the others.
-    pub fn resolve(&self, names: &[String], map: &PathMap) -> (Vec<Join>, Vec<String>) {
+    pub fn resolve(&self, names: &[String], map: &PathMap) -> Vec<Result<Join, String>> {
         let mut joins = Vec::new();
-        let mut failed = Vec::new();
         for name in names {
-            self.resolve_one(name, map, &mut Vec::new(), &mut joins, &mut failed);
+            self.resolve_one(name, map, &mut Vec::new(), &mut joins);
         }
-        (joins, failed)
+        joins
     }
 
     fn resolve_one<'a>(
@@ -91,39 +90,42 @@ impl TaskProfiles {
         name: &'a str,
         map: &PathMap,
         within: &mut Vec<&'a str>,
-        joins: &mut Vec<Join>,
-        failed: &mut Vec<String>,
+        joins: &mut Vec<Result<Join, String>>,
     ) {
         if let Some(names) = self.aggregates.get(name) {
             if within.contains(&name) {
-                failed.push(format!("aggregate task profile {name} contains itself"));
+                joins.push(Err(format!(
+                    "aggregate task profile {name} contains itself"
+                )));
                 return;
             }
             within.push(name);
             for name in names {
-                self.resolve_one(name, map, within, joins, failed);
+                self.resolve_one(name, map, within, joins);
             }
             within.pop();
             return;
         }
         let Some(actions) = self.profiles.get(name) else {
-            failed.push(format!("no task profile {name}"));
+            joins.push(Err(format!("no task profile {name}")));
             return;
         };
         for action in actions {
             match action {
                 Action::JoinCgroup { controller, path } => match hierarchy(map, controller) {
-                    Some((controller, root)) => joins.push(Join {
+                    Some((controller, root)) => joins.push(Ok(Join {
                         controller,
                         group: root.join(path.trim_start_matches('/')),
                         root,
-                    }),
-                    None => failed.push(format!(
+                    })),
+                    None => joins.push(Err(format!(
                         "task profile {name}: controller {controller} is not mounted"
-                    )),
+                    ))),
                 },
                 Action::Other(action) => {
-                    failed.push(format!("task profile {name}: {action} is not supported"));
+                    joins.push(Err(format!(
+                        "task profile {name}: {action} is not supported"
+                    )));
                 }
             }
         }
@@ -188,35 +190,38 @@ mod tests {
         }
     }
 
+    fn failure(text: &str) -> Result<Join, String> {
+        Err(text.into())
+    }
+
     #[test]
     fn a_failed_profile_stops_none_of_the_others() {
         let names = ["Missing", "Memory", "Low"].map(String::from);
-        let (joins, failed) = profiles().resolve(&names, &map());
         assert_eq!(
-            joins,
-            [join(Controller::Cpuset, "cpuset/system-background")]
-        );
-        assert_eq!(
-            failed,
+            profiles().resolve(&names, &map()),
             [
-                "no task profile Missing",
-                "task profile Memory: controller memory is not mounted"
+                failure("no task profile Missing"),
+                failure("task profile Memory: controller memory is not mounted"),
+                Ok(join(Controller::Cpuset, "cpuset/system-background")),
             ]
         );
     }
 
     #[test]
     fn aggregates_apply_their_profiles_in_order() {
-        let low = join(Controller::Cpuset, "cpuset/system-background");
-        let (joins, failed) = profiles().resolve(&["Nested".into()], &map());
-        assert_eq!(joins, [low.clone(), join(Controller::Blkio, "blkio")]);
+        let low = Ok(join(Controller::Cpuset, "cpuset/system-background"));
         assert_eq!(
-            failed,
-            ["task profile Slack: SetTimerSlack is not supported"]
+            profiles().resolve(&["Nested".into()], &map()),
+            [
+                failure("task profile Slack: SetTimerSlack is not supported"),
+                low.clone(),
+                Ok(join(Controller::Blkio, "blkio")),
+            ]
         );
-        let (joins, failed) = profiles().resolve(&["Loop".into()], &map());
-        assert_eq!(joins, [low]);
-        assert_eq!(failed, ["aggregate task profile Loop contains itself"]);
+        assert_eq!(
+            profiles().resolve(&["Loop".into()], &map()),
+            [failure("aggregate task profile Loop contains itself"), low]
+        );
     }
 
     #[test]
@@ -225,9 +230,6 @@ mod tests {
         profiles
             .add(br#"{ "Profiles": [ { "Name": "Low", "Actions": [] } ] }"#)
             .unwrap();
-        assert_eq!(
-            profiles.resolve(&["Low".into()], &map()),
-            (Vec::new(), Vec::new())
-        );
+        assert_eq!(profiles.resolve(&["Low".into()], &map()), []);
     }
 }
