@@ -69,14 +69,7 @@ pub fn pts_guest(host: &str) -> Option<String> {
 
 /// Whether directory `fd` is the guest's `/dev/pts`.
 pub(super) fn is_pts_dir(fd: i32) -> bool {
-    let (host, _) = crate::vfs::lookup("/dev/pts");
-    let Ok(path) = std::ffi::CString::new(host.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    let (mut a, mut b): (libc::stat, libc::stat) = unsafe { std::mem::zeroed() };
-    // SAFETY: stats into local buffers.
-    let both = unsafe { libc::fstat(fd, &mut a) == 0 && libc::stat(path.as_ptr(), &mut b) == 0 };
-    both && (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    super::dir::is_host_dir(fd, &crate::vfs::lookup("/dev/pts").0)
 }
 
 /// devpts' entries for the guest's pairs: each index, a character device

@@ -115,12 +115,13 @@ fn read_once(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> i64 {
     special_read_kernel(pin, iov).unwrap_or_else(|| {
         // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
         let fd = pin.descriptor().as_raw_fd();
-        errno::check(unsafe {
+        let result = errno::check(unsafe {
             match iov {
                 [buf] => libc::read(fd, buf.iov_base, buf.iov_len),
                 _ => libc::readv(fd, iov.as_ptr(), iov.len() as i32),
             }
-        } as i64)
+        } as i64);
+        crate::sys::dma_heap::refused(fd, result)
     })
 }
 
@@ -170,15 +171,13 @@ pub(super) fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
             Ok(iov) => iov,
             Err(error) => return error,
         };
-        attrs::written(
-            actual,
-            errno::check(unsafe {
-                match &iov[..] {
-                    [buf] => libc::write(actual, buf.iov_base, buf.iov_len),
-                    _ => libc::writev(actual, iov.as_ptr(), iov.len() as i32),
-                }
-            } as i64),
-        )
+        let result = errno::check(unsafe {
+            match &iov[..] {
+                [buf] => libc::write(actual, buf.iov_base, buf.iov_len),
+                _ => libc::writev(actual, iov.as_ptr(), iov.len() as i32),
+            }
+        } as i64);
+        attrs::written(actual, crate::sys::dma_heap::refused(actual, result))
     }))
 }
 

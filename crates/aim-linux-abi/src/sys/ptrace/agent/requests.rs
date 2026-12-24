@@ -387,6 +387,10 @@ pub(super) fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {
             Some(l) => reply(0, |w| w.str(&l)),
             None => err(ENOENT),
         },
+        FDINFO => match procfs::fdinfo(r.i32()) {
+            Some(text) => reply(0, |w| w.str(&text)),
+            None => err(ENOENT),
+        },
         _ => err(EINVAL),
     }
 }

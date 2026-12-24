@@ -880,3 +880,12 @@ pub fn remote_fd_link(pid: i32, fd: i32) -> Option<String> {
     let b = call_result(pid, &request(agent::FD_LINK, |w| w.i32(fd))).ok()?;
     Some(Reader::new(&b).str())
 }
+
+/// Another process's `/proc/<pid>/fdinfo/<fd>`.
+pub fn remote_fdinfo(pid: i32, fd: i32) -> Option<String> {
+    if !cred::may_ptrace(pid, true) {
+        return None;
+    }
+    let b = call_result(pid, &request(agent::FDINFO, |w| w.i32(fd))).ok()?;
+    Some(Reader::new(&b).str())
+}

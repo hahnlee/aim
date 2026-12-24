@@ -12,6 +12,7 @@ use super::fdtab::{self, Kind};
 use crate::errno::{self, EINVAL, ENOTDIR};
 
 // Linux (and Darwin) d_type values.
+pub const DT_CHR: u8 = 2;
 pub const DT_DIR: u8 = 4;
 pub const DT_REG: u8 = 8;
 pub const DT_LNK: u8 = 10;
@@ -145,6 +146,17 @@ fn read_host_entries(fd: i32) -> Result<Vec<Entry>, i64> {
     }
 }
 
+/// Whether directory `fd` is the host's `path`.
+pub(super) fn is_host_dir(fd: i32, path: &std::path::Path) -> bool {
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    let (mut a, mut b): (libc::stat, libc::stat) = unsafe { std::mem::zeroed() };
+    // SAFETY: stats into local buffers.
+    let both = unsafe { libc::fstat(fd, &mut a) == 0 && libc::stat(path.as_ptr(), &mut b) == 0 };
+    both && (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+}
+
 fn stream_of(fd: i32) -> Result<Arc<Mutex<DirStream>>, i64> {
     if let Some(Kind::Dir(d)) = fdtab::get(fd) {
         return Ok(d);
@@ -227,6 +239,9 @@ pub fn getdents64(a: [u64; 6]) -> i64 {
                         Ok(pts) => e.extend(pts),
                         Err(error) => return -(error as i64),
                     }
+                }
+                if is_host_dir(fd, &crate::vfs::lookup(super::dma_heap::DIR).0) {
+                    e.push(super::dma_heap::entry());
                 }
                 if let Err(error) = super::fscrypt::list(fd, &mut e) {
                     return -(error as i64);

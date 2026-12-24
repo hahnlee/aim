@@ -50,6 +50,7 @@ impl Guest {
             "data/local/tmp",
             "dev/socket",
             "dev/pts",
+            "dev/dma_heap",
             "tmp",
             "kernfs/proc",
             "kernfs/sys",
@@ -514,6 +515,11 @@ fn clocks() {
 #[test]
 fn ashmem() {
     check("t_ashmem", &[]);
+}
+
+#[test]
+fn dma_buf() {
+    check("t_dmabuf", &[]);
 }
 
 #[test]

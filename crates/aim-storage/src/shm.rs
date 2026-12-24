@@ -25,12 +25,16 @@ pub fn create(prefix: &str, len: u64) -> io::Result<File> {
 }
 #[repr(C)]
 struct Info {
-    file: [u64; 3],
+    open_flags: u32,
+    status: u32,
+    offset: i64,
+    kind: i32,
+    guard_flags: u32,
     stat: libc::vinfo_stat,
     address: u64,
     name: [u8; 1024],
 }
-pub fn name(fd: i32) -> Option<String> {
+fn info(fd: i32) -> Option<Info> {
     let mut info: Info = unsafe { std::mem::zeroed() };
     let size = size_of::<Info>() as i32;
     if unsafe { libc::proc_pidfdinfo(libc::getpid(), fd, 5, (&mut info as *mut Info).cast(), size) }
@@ -38,6 +42,15 @@ pub fn name(fd: i32) -> Option<String> {
     {
         return None;
     }
+    Some(info)
+}
+/// Whether another descriptor, of any process, refers to `fd`'s open file.
+pub fn shared(fd: i32) -> Option<bool> {
+    const PROC_FP_SHARED: u32 = 1;
+    Some(info(fd)?.status & PROC_FP_SHARED != 0)
+}
+pub fn name(fd: i32) -> Option<String> {
+    let info = info(fd)?;
     let name = std::ffi::CStr::from_bytes_until_nul(&info.name)
         .ok()?
         .to_str()

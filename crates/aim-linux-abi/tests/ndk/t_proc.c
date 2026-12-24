@@ -331,6 +331,69 @@ static void vm_totals(void) {
   CHECK(status_kb(getpid(), "VmPeak") == peak);
 }
 
+// The common lines of /proc/<pid>/fdinfo/<fd>: 0 if they are `pos`, `flags`,
+// a mount of mountinfo when `mounted`, and the inode of `fd`.
+static int fdinfo_differs(pid_t pid, int fd, long pos, unsigned flags, int mounted) {
+  char path[64], line[16];
+  static char text[1 << 16];
+  snprintf(path, sizeof path, "/proc/%d/fdinfo/%d", pid, fd);
+  long at;
+  unsigned got;
+  int mount;
+  unsigned long ino;
+  struct stat st;
+  if (slurp(path, text, sizeof text) <= 0) return 1;
+  if (sscanf(text, "pos:\t%ld\nflags:\t0%o\nmnt_id:\t%d\nino:\t%lu\n", &at, &got, &mount, &ino) != 4)
+    return 2;
+  if (at != pos || got != flags) return 3;
+  if (fstat(fd, &st) != 0 || ino != st.st_ino) return 4;
+  snprintf(line, sizeof line, "\n%d ", mount);
+  text[0] = '\n';
+  if (slurp("/proc/self/mountinfo", text + 1, sizeof text - 1) <= 0) return 5;
+  return (strstr(text, line) != NULL) != mounted ? 6 : 0;
+}
+
+static void fdinfo(void) {
+  int file = open("/data/local/tmp/fdinfo", O_RDWR | O_CREAT | O_CLOEXEC, 0600), p[2];
+  CHECK(file >= 0 && write(file, "0123456789", 10) == 10 && lseek(file, 4, SEEK_SET) == 4);
+  CHECK(pipe(p) == 0);
+  int flags = fcntl(file, F_GETFL) | O_CLOEXEC;
+  CHECK(fdinfo_differs(getpid(), file, 4, flags, 1) == 0);
+  CHECK(fdinfo_differs(getpid(), p[1], 0, fcntl(p[1], F_GETFL), 0) == 0);
+  struct stat st;
+  CHECK(stat("/proc/self/fdinfo", &st) == 0 && st.st_mode == (S_IFDIR | 0555));
+  CHECK(access("/proc/self/fdinfo/9999", F_OK) == -1 && errno == ENOENT);
+  char name[16];
+  snprintf(name, sizeof name, "%d", file);
+  DIR* d = opendir("/proc/thread-self/fdinfo");
+  CHECK(d != NULL);
+  int found = 0;
+  for (struct dirent* e; (e = readdir(d)) != NULL;)
+    found += !strcmp(e->d_name, name) && e->d_type == DT_REG;
+  closedir(d);
+  CHECK(found == 1);
+  // Another process's, and one it may not read.
+  pid_t parent = getpid();
+  FORK_OR_SKIP(child);
+  if (child == 0) {
+    int differs = fdinfo_differs(parent, file, 4, flags, 1);
+    if (differs) _exit(differs);
+    snprintf(big, sizeof big, "/proc/%d/fdinfo/%d", parent, file);
+    // In the group that sees every process.
+    if (setresgid(3009, 3009, 3009) != 0 || setresuid(10001, 10001, 10001) != 0) _exit(10);
+    if (open(big, O_RDONLY) != -1 || errno != EACCES) _exit(11);
+    *strrchr(big, '/') = 0;
+    _exit(open(big, O_RDONLY | O_DIRECTORY) == -1 && errno == EACCES ? 0 : 12);
+  }
+  int status;
+  CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status));
+  CHECK(WEXITSTATUS(status) == 0);
+  close(file);
+  close(p[0]);
+  close(p[1]);
+  unlink("/data/local/tmp/fdinfo");
+}
+
 // Reopening /proc/self/fd/N opens the file itself, which may_open checks
 // for the new open's access: an inherited descriptor gives no more.
 static void fd_reopen_checks_the_file(void) {
@@ -804,6 +867,7 @@ int main(int argc, char** argv) {
   RUN(smaps);
   RUN(setproctitle_area);
   RUN(fds_and_links);
+  RUN(fdinfo);
   RUN(fd_reopen_checks_the_file);
   RUN(vm_totals);
   RUN(system_files);
