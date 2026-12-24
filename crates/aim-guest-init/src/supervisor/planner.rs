@@ -123,10 +123,6 @@ impl Planner {
             rlimits.retain(|l| l.resource != limit.resource);
             rlimits.push(*limit);
         }
-        let (cgroups, failed) = self.task_profiles.resolve(&def.task_profiles, &self.map);
-        for failure in failed {
-            eprintln!("service '{}': {failure}", def.name);
-        }
         let file_stem = sanitize(&def.name);
         let identity = Identity {
             service: def.name.clone(),
@@ -164,7 +160,7 @@ impl Planner {
             sockets,
             files,
             identity,
-            cgroups,
+            cgroups: self.task_profiles.resolve(&def.task_profiles, &self.map),
             identity_file: self
                 .layout
                 .identity_dir()

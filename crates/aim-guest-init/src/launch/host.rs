@@ -324,18 +324,18 @@ impl Launcher for HostLauncher {
                 }
                 let start = (process.start_seconds, process.start_microseconds);
                 for join in &spec.cgroups {
+                    let placed = join.clone().and_then(|join| {
+                        aim_storage::cgroup_v1::place(
+                            join.controller,
+                            &join.root,
+                            &join.group,
+                            (process.host_pid, start),
+                        )
+                        .map_err(|error| format!("join {}: {error}", join.group.display()))
+                    });
                     // init reports a profile that fails and runs the service.
-                    if let Err(error) = aim_storage::cgroup_v1::place(
-                        join.controller,
-                        &join.root,
-                        &join.group,
-                        (process.host_pid, start),
-                    ) {
-                        eprintln!(
-                            "service '{}': join {}: {error}",
-                            spec.service,
-                            join.group.display()
-                        );
+                    if let Err(error) = placed {
+                        eprintln!("service '{}': {error}", spec.service);
                     }
                 }
                 if unsafe { libc::kill(pid as i32, libc::SIGCONT) } != 0 {

@@ -74,8 +74,9 @@ pub struct LaunchSpec {
     pub sockets: Vec<SocketSpec>,
     pub files: Vec<FileSpec>,
     pub identity: Identity,
-    /// The groups `task_profiles` puts the process in, in order.
-    pub cgroups: Vec<crate::task_profiles::Join>,
+    /// The groups `task_profiles` puts the process in, in order, and what
+    /// of it cannot be applied.
+    pub cgroups: Vec<Result<crate::task_profiles::Join, String>>,
     pub identity_file: PathBuf,
     pub log_file: PathBuf,
 }
