@@ -48,6 +48,8 @@ use aim_service_aidl::{
 };
 
 use self::bridge::{Bridge, Config, Setting};
+use crate::dump::DUMP_TRANSACTION;
+use crate::java;
 use crate::settings::Settings;
 use crate::shell::{SHELL_COMMAND_TRANSACTION, ShellCommand};
 use crate::system::System;
@@ -151,9 +153,6 @@ const ENTER_CAR_MODE_PRIORITIZED: &str = "android.permission.ENTER_CAR_MODE_PRIO
 const INTERACT_ACROSS_USERS: &str = "android.permission.INTERACT_ACROSS_USERS";
 const TOGGLE_AUTOMOTIVE_PROJECTION: &str = "android.permission.TOGGLE_AUTOMOTIVE_PROJECTION";
 const READ_PROJECTION_STATE: &str = "android.permission.READ_PROJECTION_STATE";
-const DUMP: &str = "android.permission.DUMP";
-/// `IBinder.DUMP_TRANSACTION`.
-const DUMP_TRANSACTION: u32 = u32::from_be_bytes(*b"_DMP");
 /// `UserHandle.USER_SYSTEM`, `USER_ALL` and `PER_USER_RANGE`.
 const USER_SYSTEM: i32 = 0;
 const USER_ALL: i32 = -1;
@@ -530,7 +529,7 @@ impl UiModeManagerService {
 
     fn secure_float(&self, name: &str, default: f32, user: i32) -> f32 {
         self.secure(name, user)
-            .and_then(|v| crate::thermal::java_float_parse(&v))
+            .and_then(|v| java::parse_float(&v).ok())
             .unwrap_or(default)
     }
 
@@ -848,17 +847,6 @@ impl UiModeManagerService {
         }
         Ok(Some(reply))
     }
-}
-
-/// An exception as its `toString` prints it.
-fn java_exception(e: &Exception) -> String {
-    let class = match e.code {
-        aim_binder_host::parcel::EX_SECURITY => "java.lang.SecurityException",
-        aim_binder_host::parcel::EX_ILLEGAL_ARGUMENT => "java.lang.IllegalArgumentException",
-        EX_NULL_POINTER => "java.lang.NullPointerException",
-        _ => "java.lang.IllegalStateException",
-    };
-    format!("{class}: {}", e.message)
 }
 
 impl Service for UiModeManagerService {

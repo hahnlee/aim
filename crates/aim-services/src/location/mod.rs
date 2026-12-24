@@ -16,6 +16,7 @@ pub mod env;
 mod fudger;
 mod geofence;
 mod gnss;
+mod log;
 mod mac;
 pub mod parcels;
 mod provider;
@@ -37,9 +38,12 @@ use aim_service_aidl::{
     com_android_internal_os_iresultreceiver as result_receiver,
 };
 
+use crate::dump::DUMP_TRANSACTION;
 use crate::settings::Settings;
+use crate::shell::{SHELL_COMMAND_TRANSACTION, ShellCommand};
 use crate::system::System;
 use env::{Env, Identity, PERMISSION_FINE, SYSTEM_UID};
+use log::Event;
 use parcels::{
     ACCURACY_FINE, LastLocationRequest, Location, POWER_USAGE_HIGH, POWER_USAGE_LOW,
     ProviderProperties,
@@ -86,8 +90,6 @@ const EXTRA_LOCATION_ENABLED: &str = "android.location.extra.LOCATION_ENABLED";
 /// `Settings.Secure.LOCATION_MODE_ON` and `_OFF`.
 const LOCATION_MODE_ON: &str = "3";
 const LOCATION_MODE_OFF: &str = "0";
-/// `IBinder.DUMP_TRANSACTION`.
-const DUMP_TRANSACTION: u32 = u32::from_be_bytes(*b"_DMP");
 /// The key of the geofence manager's fused request.
 const GEOFENCE_KEY: Key = Key::Internal(0);
 
@@ -349,7 +351,7 @@ impl LocationManagerService {
                         .as_ref()
                         .is_some_and(|(_, due)| *due <= env.now_ms())
                     {
-                        m.delayed_due(effects);
+                        m.delayed_due(env, effects);
                     }
                 }
                 Some(key) => m.expire(env, key, effects),
@@ -486,6 +488,7 @@ impl LocationManagerService {
             bridge.invalidate_location_enabled_cache();
         }
         let enabled = self.env.location_enabled(user);
+        self.env.log(Event::LocationEnabled { user, enabled });
         let env = self.env.clone();
         self.fg.post(move || {
             env.broadcast(
@@ -864,7 +867,7 @@ impl Service for LocationManagerService {
     }
 
     fn accepts_fds(&self) -> bool {
-        // A dump's fd.
+        // A dump's fd, a shell command's streams.
         true
     }
 }

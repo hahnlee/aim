@@ -16,6 +16,7 @@ use aim_service_aidl::{
     com_android_internal_compat_iplatformcompat as compat,
 };
 
+use super::log::{Event, EventLog, ProviderEvent};
 use super::parcels::{Intent, Location, PackageTagsList, Value, write_bundle};
 use crate::settings::Settings;
 use crate::system::{MODE_ALLOWED, System};
@@ -112,14 +113,28 @@ impl PartialEq for Identity {
 }
 
 impl std::fmt::Display for Identity {
-    /// `CallerIdentity.toString` without the listener id's hash.
+    /// `CallerIdentity.toString`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.uid, self.package)?;
         if let Some(tag) = &self.attribution_tag {
             let tag = tag.strip_prefix(self.package.as_str()).unwrap_or(tag);
             write!(f, "[{tag}]")?;
         }
+        if let Some(id) = &self.listener_id {
+            write!(f, "/{:08X}", crate::bundle::java_hash(id))?;
+        }
         Ok(())
+    }
+}
+
+/// The flags a client's `toString` shows: in the background, without the
+/// permission.
+pub fn client_flags(foreground: bool, permitted: bool) -> &'static str {
+    match (foreground, permitted) {
+        (true, true) => "",
+        (false, true) => " {bg}",
+        (true, false) => " {na}",
+        (false, false) => " {bg, na}",
     }
 }
 
@@ -174,6 +189,7 @@ pub struct Env {
     /// without it.
     pub users: Mutex<Option<Users>>,
     pub power: Mutex<Power>,
+    pub log: Mutex<EventLog>,
 }
 
 impl Env {
@@ -189,6 +205,7 @@ impl Env {
             system_config: Mutex::new(SystemConfig::default()),
             users: Mutex::new(None),
             power: Mutex::new(Power::default()),
+            log: Mutex::new(EventLog::default()),
         }
     }
 
@@ -211,6 +228,17 @@ impl Env {
             attribution_tag: Some(tag.into()),
             listener_id: None,
         }
+    }
+
+    pub fn log(&self, event: Event) {
+        self.log.lock().unwrap().add(self.now_ms(), event);
+    }
+
+    pub fn log_provider(&self, provider: &str, event: ProviderEvent) {
+        self.log(Event::Provider {
+            provider: provider.into(),
+            event,
+        });
     }
 
     // ---- permissions and app ops ----
@@ -403,6 +431,16 @@ impl Env {
 
     // ---- users and apps ----
 
+    /// `UserManager.hasUserRestrictionForUser(DISALLOW_SHARE_LOCATION, user)`.
+    pub fn share_location_disallowed(&self, user: i32) -> bool {
+        self.system
+            .has_user_restriction("no_share_location", user)
+            .unwrap_or_else(|e| {
+                eprintln!("location: hasUserRestriction: {}", e.message);
+                false
+            })
+    }
+
     /// `ActivityManagerInternal.getCurrentUserId()`.
     pub fn current_user(&self) -> i32 {
         if let Some(users) = &*self.users.lock().unwrap() {
@@ -539,8 +577,8 @@ impl Env {
         set
     }
 
-    /// `SettingsHelper.isLocationPackageBlacklisted(userId, package)`.
-    pub fn package_blacklisted(&self, user: i32, package: &str) -> bool {
+    /// The package prefixes `user` denies and allows location.
+    pub fn package_lists(&self, user: i32) -> (Vec<String>, Vec<String>) {
         let list = |name| -> Vec<String> {
             self.settings
                 .secure(name, user)
@@ -550,16 +588,14 @@ impl Env {
                 .unwrap_or_default()
         };
         let deny = list(LOCATION_PACKAGE_DENYLIST);
-        if deny.is_empty() {
-            return false;
-        }
-        if list(LOCATION_PACKAGE_ALLOWLIST)
-            .iter()
-            .any(|p| package.starts_with(p.as_str()))
-        {
-            return false;
-        }
-        deny.iter().any(|p| package.starts_with(p.as_str()))
+        (deny, list(LOCATION_PACKAGE_ALLOWLIST))
+    }
+
+    /// `SettingsHelper.isLocationPackageBlacklisted(userId, package)`.
+    pub fn package_blacklisted(&self, user: i32, package: &str) -> bool {
+        let (deny, allow) = self.package_lists(user);
+        let named = |list: &[String]| list.iter().any(|p| package.starts_with(p.as_str()));
+        named(&deny) && !named(&allow)
     }
 
     /// `SettingsHelper.getIgnoreSettingsAllowlist()`.
