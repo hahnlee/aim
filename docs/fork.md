@@ -23,6 +23,26 @@ libxpc marks the requests of a fork child. `xpc_add_bundle` and
 `xpc_init_services` do not open it. We found no public or private API that
 attaches a fork child to such a domain.
 
+So the image starts apps as fresh processes: `ro.vendor.aim.fork.zygote=spawn`
+makes guest-init run zygote with `--spawn-forks`, and its forks, SystemServer
+included, are spawned. What they fork themselves is native again, as are other
+services' forks. A cold start of Settings takes about 11 ms more for it
+(TotalTime, medians of 16 starts in three alternating boots each: 104, 102
+and 100 ms with native fork, 113, 113 and 120 ms with spawn), and a boot
+0.1 s (`boot_progress_enable_screen` after `aimctl start`, medians of five
+alternating boots: 1.40 and 1.50 s).
+
+A relay would keep native fork ([#3404](https://github.com/hahnlee/aim/issues/3404)).
+In a test program, a fork child of a parent with several threads compiled a
+shader and made a pipeline when its `xpc_connection_create` for
+`com.apple.MTLCompilerService` was interposed with a connection to an exec'd
+helper that forwards the messages and libobjc's abort was disabled (a
+`__DATA,__objc_fork_ok` section in an executable with Objective-C code does
+that as well as the environment variable). It is not used:
+it intercepts a name in the runtime (AGENTS.md), and only simulator-only
+private functions (`xpc_endpoint_create_mach_port_4sim`) hand the child an
+endpoint.
+
 Earlier Darwin fork builds also held the layer's locks across fork,
 used `__objc_fork_ok`, re-aliased the stub islands and waited for exiting
 threads. The spawn path starts with fresh host runtime state.
@@ -35,8 +55,7 @@ In a disposable Settings boot with the proxy, `vmmap` showed no
 `Metal.framework` in zygote64, system_server, SurfaceFlinger or Settings.
 The latter three mapped the proxy. That early run used spawned children.
 Vulkan forwards guest pointers to MoltenVK in process, so a Darwin fork
-child has none: its driver fails to open with `ENODEV`
-([#3404](https://github.com/hahnlee/aim/issues/3404)). Loading MoltenVK there
+child has none: its driver fails to open with `ENODEV`. Loading MoltenVK there
 ended Messages and GMS UI processes: libobjc aborts a child that
 initializes a class first when the parent had several threads.
 
@@ -104,7 +123,8 @@ launches acknowledged readiness. This measures neither ART nor app launch.
 ### Android zygote study
 
 Standard boots (`cargo aim boot`, `aimctl start`) use native fork when
-eligible. Guest-init starts one GPU daemon, waits for readiness and passes
+eligible, except for zygote's own forks since #3404; this section measured
+native ones. Guest-init starts one GPU daemon, waits for readiness and passes
 a private client directory to services. The runner requires a path map,
 Binder, a Unix socket and the proxy library layout. The daemon owns Metal
 and exits when guest-init closes its control pipe after service teardown.

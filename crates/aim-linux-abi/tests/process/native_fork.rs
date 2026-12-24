@@ -71,6 +71,21 @@ fn native_fork_waiters() {
     );
 }
 
+/// `--spawn-forks` applies to the program's own forks, not its children's.
+#[test]
+fn spawn_forks_are_fresh_processes() {
+    let Some(root) = root() else { return };
+    let out = linux_run(root, &["--spawn-forks", PROGRAM, "fork_memory"], |_| {});
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("ok fork_memory")
+            && log.contains("reason=spawn-forks")
+            && !log.contains("[native-fork] ready"),
+        "{log}"
+    );
+}
+
 #[test]
 fn native_fork_binder_pty() {
     use std::os::unix::net::UnixListener;

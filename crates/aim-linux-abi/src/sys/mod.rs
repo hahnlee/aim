@@ -57,7 +57,7 @@ mod fd_visibility;
 pub(crate) mod fdtab;
 mod fileattr;
 mod fork;
-pub use fork::native::enable_native_fork;
+pub use fork::native::{enable_native_fork, spawn_forks};
 mod fown;
 mod fs;
 pub(crate) use fs::IMAGE;

@@ -19,7 +19,7 @@ Each service is one host process, started in a new process group with
 linux-run [--cache <dir>] --root <image> --path-map <runtime>/path-map \
           --identity-text <credentials> --by-pid <runtime>/identity/by-pid --inherit-env \
           --binder <name> [--seclabel <label>] [--gpu <dir>] \
-          [--vulkan <dir>] [--display <socket>] [--trace] <program> <args...>
+          [--vulkan <dir>] [--display <socket>] [--spawn-forks] [--trace] <program> <args...>
 ```
 
 - `<program>` and `<args>` are the guest argv after init's `${prop}`
@@ -44,6 +44,10 @@ linux-run [--cache <dir>] --root <image> --path-map <runtime>/path-map \
   the GLES driver (`docs/gles-driver.md`), MoltenVK behind the Vulkan
   driver (`docs/vulkan-driver.md`) and the display server behind the
   composer (`docs/composer.md`).
+- `--spawn-forks` is given to a service whose image property
+  `ro.vendor.aim.fork.<service>` is `spawn`: its own forks are fresh
+  processes, which can use Metal ([fork.md](fork.md)). The image sets it for
+  zygote.
 - stdin, stdout and stderr are `/dev/null`, as init gives a service
   without `stdio_to_kmsg` (zygote refuses to fork while it holds any other
   file). guest-init opens `<runtime>/logs/<service>.log` as stderr and

@@ -164,6 +164,23 @@ impl Fixture {
 }
 
 #[test]
+fn the_image_selects_how_a_service_forks() {
+    let mut f = fixture("sv-fork");
+    let forks = |f: &mut Fixture| {
+        let StartOutcome::Started { spec, .. } = f.start("svc").unwrap() else {
+            panic!()
+        };
+        let command = f.launcher.linux_run.command_line(&spec);
+        command.contains(&"--spawn-forks".to_string())
+    };
+    assert!(!forks(&mut f));
+    let mut f = fixture("sv-fork-spawn");
+    f.props
+        .insert("ro.vendor.aim.fork.svc".into(), "spawn".into());
+    assert!(forks(&mut f));
+}
+
+#[test]
 fn start_and_stop_publish_init_svc() {
     let mut f = fixture("sv-start");
     let StartOutcome::Started { pid, spec } = f.start("svc").unwrap() else {

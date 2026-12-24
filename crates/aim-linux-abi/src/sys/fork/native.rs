@@ -55,6 +55,14 @@ pub fn enable_native_fork() {
     ENABLED.store(true, Ordering::Relaxed);
 }
 
+static SPAWN_FORKS: AtomicBool = AtomicBool::new(false);
+
+/// Makes this process's own forks fresh processes, which Metal needs
+/// (docs/fork.md); its children fork as any process does.
+pub fn spawn_forks() {
+    SPAWN_FORKS.store(true, Ordering::Relaxed);
+}
+
 pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
 }
@@ -85,6 +93,9 @@ pub(super) struct Prepared {
 pub(super) fn prepare(flags: u64, setup: &ChildSetup) -> Result<Prepared, &'static str> {
     if !enabled() {
         return Err("disabled");
+    }
+    if SPAWN_FORKS.load(Ordering::Relaxed) {
+        return Err("spawn-forks");
     }
     let untraced = flags & thread::CLONE_UNTRACED != 0;
     let flags =

@@ -74,6 +74,9 @@ pub struct LaunchSpec {
     pub sockets: Vec<SocketSpec>,
     pub files: Vec<FileSpec>,
     pub identity: Identity,
+    /// `ro.vendor.aim.fork.<service>` is `spawn`: the service's forks are
+    /// fresh processes (docs/fork.md).
+    pub spawn_forks: bool,
     /// The groups `task_profiles` puts the process in, in order, and what
     /// of it cannot be applied.
     pub cgroups: Vec<Result<crate::task_profiles::Join, String>>,
@@ -101,6 +104,7 @@ pub struct LinuxRunOptions {
     pub gpu: bool,
     pub vulkan: bool,
     pub display: bool,
+    pub spawn_forks: bool,
     /// `--stdio-null`: the service's stdio is /dev/null, as init gives it,
     /// and only the layer's messages reach the log.
     pub stdio_null: bool,
@@ -119,6 +123,7 @@ impl LinuxRunOptions {
         gpu: true,
         vulkan: true,
         display: true,
+        spawn_forks: true,
         stdio_null: true,
     };
 
@@ -165,6 +170,7 @@ impl LinuxRunOptions {
             gpu: usage.contains("--gpu"),
             vulkan: usage.contains("--vulkan"),
             display: usage.contains("--display"),
+            spawn_forks: usage.contains("--spawn-forks"),
             stdio_null: usage.contains("--stdio-null"),
         })
     }
@@ -268,6 +274,9 @@ impl LinuxRun {
                 out.push(flag.to_string());
                 out.push(value.display().to_string());
             }
+        }
+        if self.options.spawn_forks && spec.spawn_forks {
+            out.push("--spawn-forks".to_string());
         }
         if self.options.stdio_null {
             out.push("--stdio-null".to_string());
