@@ -1,5 +1,11 @@
 use super::*;
 
+/// The shared view names the runtime directory, which holds the objects:
+/// made by another test meanwhile, it would move them.
+fn objects_stay() {
+    drop(vfs::test_view());
+}
+
 #[test]
 fn returned_objects_are_guest_owned_cloexec_and_reopened_with_fresh_visibility() {
     if fdtab::isolated_kernel_test(
@@ -455,6 +461,7 @@ fn elem(fd: i64, cmd: u64, key: *const u8, value: *mut u8, flags: u64) -> i64 {
 
 #[test]
 fn a_hash_map_updates_looks_up_iterates_and_deletes() {
+    objects_stay();
     let mut create = [0u32; 24];
     create[..5].copy_from_slice(&[HASH, 8, 4, 4, 0]);
     let fd = call(MAP_CREATE, &mut create);
@@ -545,6 +552,7 @@ fn a_hash_map_updates_looks_up_iterates_and_deletes() {
 /// is mapped not at all.
 #[test]
 fn a_map_whose_header_overruns_its_file_is_not_mapped() {
+    objects_stay();
     let mut create = [0u32; 24];
     create[..5].copy_from_slice(&[ARRAY, 4, 8, 2, 0]);
     let fd = call(MAP_CREATE, &mut create);
@@ -567,6 +575,7 @@ fn a_map_whose_header_overruns_its_file_is_not_mapped() {
 /// change; another map EPOLLERR; a program not pollable.
 #[test]
 fn epoll_polls_maps_as_bpf_map_poll() {
+    objects_stay();
     use super::super::epoll::{epoll_create1, epoll_ctl, epoll_pwait};
     let mut ring = [0u32; 24];
     ring[..5].copy_from_slice(&[RINGBUF, 0, 0, PAGE as u32, 0]);
@@ -623,6 +632,7 @@ fn epoll_polls_maps_as_bpf_map_poll() {
 
 #[test]
 fn ring_buffers_reject_key_snapshots() {
+    objects_stay();
     let mut create = [0u32; 24];
     create[..5].copy_from_slice(&[RINGBUF, 0, 0, 16384, 0]);
     let fd = call(MAP_CREATE, &mut create);
@@ -640,6 +650,7 @@ fn ring_buffers_reject_key_snapshots() {
 
 #[test]
 fn arrays_have_every_index_and_no_deletes() {
+    objects_stay();
     let mut create = [0u32; 24];
     create[..5].copy_from_slice(&[PERCPU_ARRAY, 4, 8, 2, 0]);
     let fd = call(MAP_CREATE, &mut create);
@@ -675,6 +686,7 @@ fn arrays_have_every_index_and_no_deletes() {
 /// as the map was made, and it stays an object's fd as a plain fd.
 #[test]
 fn object_fds_reach_no_file() {
+    objects_stay();
     use super::super::{fs, fsops, mem};
     const ESPIPE: i64 = 29;
     let mut create = [0u32; 24];
@@ -729,6 +741,7 @@ fn object_fds_reach_no_file() {
 /// VM_MAYWRITE).
 #[test]
 fn mmap_maps_only_mappable_data() {
+    objects_stay();
     use super::super::mem;
     let page = PAGE as u64;
     let context: crate::context::GuestContext = unsafe { std::mem::zeroed() };
