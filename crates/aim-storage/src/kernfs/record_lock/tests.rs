@@ -261,6 +261,44 @@ fn a_cycle_of_waiters_is_a_deadlock_but_a_released_lock_is_no_link() {
 }
 
 #[test]
+fn a_waiter_that_has_not_looked_again_is_no_link_to_who_let_go() {
+    let mut fixture = Fixture::new("stale");
+    let (waiter, blocker, other) = (fixture.owner(), fixture.owner(), fixture.owner());
+    let locks = fixture.state.record_locks_of(1, 42);
+    for (index, owner) in [blocker, waiter, other].into_iter().enumerate() {
+        assert_eq!(set(&locks, owner, range(WRITE, index as i64, 1)), 0);
+    }
+    let (hold, held) = (AtomicBool::new(false), AtomicBool::new(false));
+    let look = || {
+        while hold.load(SeqCst) {
+            held.store(true, SeqCst);
+            thread::yield_now();
+        }
+        false
+    };
+    thread::scope(|scope| {
+        let waiting =
+            scope.spawn(|| code(locks.set(waiter, range(WRITE, 0, 1), none, Some(&look))));
+        until(|| {
+            let waits = &locks.table.waits;
+            waits.iter().any(|wait| wait.program.load(Relaxed) != 0)
+        });
+        hold.store(true, SeqCst);
+        until(|| held.load(SeqCst));
+        // Another's lock goes first, then the one waited for.
+        assert_eq!(set(&locks, other, range(UNLOCK, 2, 1)), 0);
+        assert_eq!(set(&locks, blocker, range(UNLOCK, 0, 1)), 0);
+        let asked = AtomicBool::new(false);
+        let once = || asked.swap(true, SeqCst);
+        let result = locks.set(blocker, range(WRITE, 1, 1), none, Some(&once));
+        hold.store(false, SeqCst);
+        assert_eq!(code(result), libc::EINTR);
+        until(|| waiting.is_finished());
+        assert_eq!(waiting.join().unwrap(), 0);
+    });
+}
+
+#[test]
 fn locks_of_descriptions_and_processes_conflict() {
     let mut fixture = Fixture::new("description");
     let owner = fixture.owner();
