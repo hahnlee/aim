@@ -391,6 +391,16 @@ impl PidFd {
         }
     }
 
+    /// Its lines of `fdinfo` (`pidfd_show_fdinfo`): -1 once reaped.
+    pub(super) fn fdinfo(&self) -> String {
+        let pid = if self.reaped() {
+            -1
+        } else {
+            super::pidns::guest_pid(self.pid).unwrap_or(0)
+        };
+        format!("Pid:\t{pid}\nNSpid:\t{pid}\n")
+    }
+
     /// Fork: the open file (its kqueues are made again in the child).
     pub(super) fn save(&self, w: &mut super::fork_state::Writer) {
         w.u64(self.id);

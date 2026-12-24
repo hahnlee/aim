@@ -70,6 +70,17 @@ impl Base {
         }) as u64
     }
 
+    /// The clock's id, or the one's that wakes the device with it.
+    pub fn id(self, alarm: bool) -> u64 {
+        match (self, alarm) {
+            (Base::Realtime, false) => REALTIME,
+            (Base::Realtime, true) => REALTIME_ALARM,
+            (Base::Monotonic, _) => MONOTONIC,
+            (Base::Boottime, false) => BOOTTIME,
+            (Base::Boottime, true) => BOOTTIME_ALARM,
+        }
+    }
+
     /// Whether the clock runs on while the Mac sleeps.
     pub fn counts_sleep(self) -> bool {
         self != Base::Monotonic
@@ -128,7 +139,6 @@ impl Deadline {
 /// clock without CAP_WAKE_ALARM. POSIX CPU timers use TimerClock instead;
 /// timerfd also refuses TAI (its caller checks).
 pub fn timer_base(id: u64) -> Result<Base, i64> {
-    let alarm = matches!(id, REALTIME_ALARM | BOOTTIME_ALARM);
     let base = match id {
         REALTIME | REALTIME_ALARM | TAI => Base::Realtime,
         MONOTONIC => Base::Monotonic,
@@ -137,10 +147,14 @@ pub fn timer_base(id: u64) -> Result<Base, i64> {
         MONOTONIC_RAW | REALTIME_COARSE | MONOTONIC_COARSE => return Err(-EOPNOTSUPP),
         _ => return Err(-(EINVAL as i64)),
     };
-    if alarm && !super::cred::capable(CAP_WAKE_ALARM) {
+    if is_alarm(id) && !super::cred::capable(CAP_WAKE_ALARM) {
         return Err(-(EPERM as i64));
     }
     Ok(base)
+}
+
+pub fn is_alarm(id: u64) -> bool {
+    matches!(id, REALTIME_ALARM | BOOTTIME_ALARM)
 }
 
 /// Darwin's commpage (xnu `osfmk/arm/cpu_capabilities.h`), mapped read-only

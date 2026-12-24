@@ -187,6 +187,25 @@ pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
     *owner = Some(receipt);
     Ok(())
 }
+/// The sockets that whoever started this process from outside passed it
+/// enter the guest here, as this process's own.
+pub(crate) fn allocate_inherited() -> Result<(), Errno> {
+    let mut entered: Vec<aim_storage::socket_inode::Receipt> = Vec::new();
+    for (fd, kind) in fdtab::fds_where(|kind| matches!(kind, Kind::Sock(_))) {
+        let Kind::Sock(socket) = kind else { continue };
+        if socket.inode_allocation.lock().unwrap().is_some() {
+            continue;
+        }
+        // Two descriptors of one socket share its inode.
+        if let Some(receipt) = entered.iter().find(|r| r.validate(fd).is_ok()) {
+            install(fd, *receipt)?;
+            continue;
+        }
+        allocated(fd)?;
+        entered.extend(*socket.inode_allocation.lock().unwrap());
+    }
+    Ok(())
+}
 pub(crate) fn is_socket(fd: i32) -> Result<bool, Errno> {
     if super::hidden_socket(fd) || super::super::fuse_device::is_typed(fd) {
         return Ok(false);

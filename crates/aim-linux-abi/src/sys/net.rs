@@ -54,6 +54,7 @@ pub(super) use proc_table::{
     Info as SocketInfo, SocketMetadata, TcpMetrics, UnixMetadata, metadata as proc_metadata,
     socket_identity as proc_socket_identity, table as proc_table, unix_metadata,
 };
+pub(crate) use socket_inode::allocate_inherited;
 pub(crate) use socket_inode::install as install_socket_receipt;
 pub(crate) use socket_inode::is_socket as is_socket_inode;
 pub(crate) use socket_inode::stat as socket_inode_stat;

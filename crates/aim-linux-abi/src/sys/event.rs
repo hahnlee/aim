@@ -157,6 +157,10 @@ struct TimerState {
     cancel_on_set: bool,
     /// The wall clock was set since; the next read fails with ECANCELED.
     canceled: bool,
+    /// Its clock is the one of [`TimerFd::base`] that wakes the device.
+    alarm: bool,
+    /// The last setting's flags.
+    flags: u64,
 }
 
 pub struct TimerFd {
@@ -504,8 +508,25 @@ impl TimerFd {
                 token: false,
                 cancel_on_set: false,
                 canceled: false,
+                alarm: false,
+                flags: 0,
             }),
         }
+    }
+
+    /// Its lines of `fdinfo` (`timerfd_show`).
+    pub(super) fn fdinfo(&self) -> Option<String> {
+        let s = self.locked().ok()?;
+        let now = s.clock.now();
+        let ([interval, interval_ns], [value, value_ns]) =
+            (ts_of(s.interval), ts_of(s.next.saturating_sub(now)));
+        Some(format!(
+            "clockid: {}\nticks: {}\nsettime flags: 0{:o}\n\
+             it_value: ({value}, {value_ns})\nit_interval: ({interval}, {interval_ns})\n",
+            self.base.id(s.alarm),
+            (s.next != 0 && s.next <= now) as u8,
+            s.flags,
+        ))
     }
 
     /// Expirations by `now` on the timer's clock since the last read,
@@ -570,7 +591,9 @@ pub fn timerfd_create(a: [u64; 6]) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let t = Arc::new(TimerFd::new(peer, base, -1));
+    let mut t = TimerFd::new(peer, base, -1);
+    t.state.get_mut().unwrap().alarm = clock::is_alarm(clock);
+    let t = Arc::new(t);
     register(&t);
     fdtab::insert(fd, Kind::Timer(t));
     if let Err(error) = fdtab::publish_guest(fd) {
@@ -603,10 +626,12 @@ fn ts_of(ns: u64) -> [i64; 2] {
 
 /// `struct itimerspec` { it_interval, it_value } of the timer now.
 fn current(s: &TimerState, now: u64) -> [i64; 4] {
-    let left = if s.next == 0 {
-        0
-    } else {
-        s.next.saturating_sub(now).max(1)
+    // A periodic timer runs on without a read.
+    let left = match s.next.checked_sub(now) {
+        _ if s.next == 0 => 0,
+        Some(left) if left > 0 => left,
+        _ if s.interval == 0 => 0,
+        _ => s.interval - (now - s.next) % s.interval,
     };
     let i = ts_of(s.interval);
     let v = ts_of(left);
@@ -638,6 +663,7 @@ pub fn timerfd_settime(a: [u64; 6]) -> i64 {
     // `timerfd_setup_cancel`.
     s.cancel_on_set = absolute_realtime && flags & TFD_TIMER_CANCEL_ON_SET != 0;
     s.canceled = false;
+    s.flags = flags;
     s.interval = interval;
     s.clock = t.base.timer(absolute);
     s.next = if value == 0 {

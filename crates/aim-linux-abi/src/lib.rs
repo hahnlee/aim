@@ -210,6 +210,12 @@ pub fn run(mut opts: RunOptions) -> String {
         sys::enter_pid_namespace(&by_pid);
     }
     sys::cred::init(opts.identity, Some(by_pid));
+    // Sockets of the host's own come without an inode.
+    if opts.execfn.is_none()
+        && let Err(error) = sys::allocate_inherited_sockets()
+    {
+        return format!("inherited sockets: errno {error}");
+    }
     if let Err(error) = sys::initialize_task_ids() {
         return format!("task namespace: {error}");
     }

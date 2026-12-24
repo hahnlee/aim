@@ -49,6 +49,7 @@ const IN_MOVE_SELF: u32 = 0x800;
 const IN_Q_OVERFLOW: u32 = 0x4000;
 const IN_IGNORED: u32 = 0x8000;
 const IN_ISDIR: u32 = 0x4000_0000;
+const IN_EXCL_UNLINK: u32 = 0x0400_0000;
 const IN_ONESHOT: u32 = 0x8000_0000;
 const IN_ONLYDIR: u32 = 0x0100_0000;
 const IN_DONT_FOLLOW: u32 = 0x0200_0000;
@@ -188,6 +189,26 @@ pub struct Inotify {
     pub(super) id: u64,
     pub(super) group: std::sync::OnceLock<Arc<super::shared_files::Queue>>,
     state: Mutex<State>,
+}
+
+impl Inotify {
+    /// Its lines of `fdinfo` (`inotify_show_fdinfo`), without file handles.
+    pub(super) fn fdinfo(&self) -> String {
+        let state = self.state.lock().unwrap();
+        let mut watches: Vec<_> = state.watches.iter().collect();
+        watches.sort_unstable_by_key(|(wd, _)| **wd);
+        watches
+            .into_iter()
+            .map(|(wd, watch)| {
+                let (dev, ino) = watch.dev_ino;
+                format!(
+                    "inotify wd:{wd:x} ino:{ino:x} sdev:{:x} mask:{:x} ignored_mask:0\n",
+                    super::fs::kernel_dev(dev as i32),
+                    watch.mask & (IN_ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT)
+                )
+            })
+            .collect()
+    }
 }
 
 fn snapshot(host: &CString) -> Snapshot {

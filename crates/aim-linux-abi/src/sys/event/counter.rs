@@ -99,6 +99,17 @@ impl EventFd {
         unsafe { &*(self.address as *const State) }
     }
 
+    /// Its lines of `fdinfo` (`eventfd_show_fdinfo`). Its inode stands in for
+    /// Linux's counter of eventfds: one number per eventfd.
+    pub(in crate::sys) fn fdinfo(&self, inode: u64) -> String {
+        format!(
+            "eventfd-count: {:16x}\neventfd-id: {}\neventfd-semaphore: {}\n",
+            self.state().count.load(SeqCst),
+            inode & i32::MAX as u64,
+            self.semaphore as u8
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn waiting(&self) -> bool {
         self.state().waiters.load(SeqCst) != 0

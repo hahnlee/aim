@@ -43,6 +43,13 @@ signals (setitimer, POSIX timers) that it has no handler for, as it drops
 `kill`s and rt_(tg)sigqueueinfo of itself (#2774, #2805): bionic's abort() in
 a standalone guest, its namespace's init, ends in `_exit(127)` as on Linux.
 
+`/proc/<pid>/fdinfo` has the lines of the file's kind (#3496): eventfd, timerfd,
+signalfd, epoll, inotify (without the file handle), pidfd and BPF objects. The
+`lock:` lines are missing (#3438). Files of an anonymous inode have mode 0600 and
+no type, whatever backs them here, and a socket that whoever starts the guest
+passes it gets its inode at the start (#3498): fstat failed on both a signalfd
+and such a socket.
+
 waitid reports only the events it is asked for (#3555). Darwin's own reports and
 consumes a stop whatever its options, so that a WEXITED wait ended when the child
 stopped, and names another process for a continued child. A wait that takes an

@@ -437,14 +437,12 @@ pub fn socketpair(a: [u64; 6]) -> i64 {
     crate::sys::shared_files::pair(txn, fds, sv)
 }
 
-/// Whether `fd` is a file the layer keeps as a host socket that is no
-/// socket to the guest (eventfd, timerfd, evdev, sync_file, binder):
-/// socket calls on it fail with ENOTSOCK, as on Linux.
+/// Whether `fd` is a file of a kind that is no socket to the guest, though
+/// the layer may keep it as a host socket (timerfd, signalfd, evdev,
+/// sync_file, binder): socket calls on it fail with ENOTSOCK, as on Linux.
+/// On an O_PATH descriptor they are EBADF.
 pub fn hidden_socket(fd: i32) -> bool {
-    matches!(
-        fdtab::get(fd),
-        Some(Kind::Event(_) | Kind::Timer(_) | Kind::Evdev(_) | Kind::SyncFile | Kind::Binder(_))
-    )
+    fdtab::get(fd).is_some_and(|kind| !matches!(kind, Kind::Sock(_) | Kind::Path(_)))
 }
 
 pub(super) fn is_socket(fd: i32) -> Result<(), i64> {

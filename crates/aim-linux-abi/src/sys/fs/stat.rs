@@ -36,6 +36,17 @@ fn linux_dev(d: i32) -> u64 {
     (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & !0xff) << 12) | ((major & !0xfff) << 32)
 }
 
+/// The device as the kernel's own dev_t, which `fdinfo` shows.
+pub(in crate::sys) fn kernel_dev(d: i32) -> u32 {
+    let d = d as u32;
+    (d >> 24) << 20 | d & 0xf_ffff
+}
+
+/// The file position of `fd`; 0 for a file without one.
+pub(in crate::sys) fn position(fd: i32) -> i64 {
+    super::lseek([fd as u64, 0, libc::SEEK_CUR as u64, 0, 0, 0]).max(0)
+}
+
 pub(super) fn put_user_struct<T>(value: &T, out: u64) -> i64 {
     let bytes = unsafe {
         std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
@@ -213,6 +224,10 @@ fn stat_host_fd(fd: i32) -> Result<libc::stat, i64> {
         }
         _ => {
             (st.st_uid, st.st_gid) = attrs::ids(attrs::EFFECTIVE);
+            // An anonymous inode has no type, whatever backs it here.
+            if fdtab::anon_name(fd).is_some_and(|name| name.starts_with("anon_inode:")) {
+                st.st_mode = 0o600;
+            }
         }
     }
     Ok(st)
