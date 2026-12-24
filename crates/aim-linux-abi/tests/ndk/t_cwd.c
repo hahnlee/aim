@@ -1,8 +1,10 @@
 // The working directory is a directory, not a path: it follows a rename,
-// goes with a removal, and passes to children and programs.
+// goes with a removal, and passes to children and programs. And the paths of
+// deleted open files.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -55,7 +57,11 @@ static void passed_on(void) {
       }
       _exit(!is(path("c")));
     }
-    CHECK(rename(path("a"), path("c")) == 0 && write(go[1], "gg", 2) == 2);
+    CHECK(rename(path("a"), path("c")) == 0);
+    snprintf(here, sizeof here, "/proc/%d/cwd", pid);
+    memset(link_, 0, sizeof link_);
+    CHECK(readlink(here, link_, sizeof link_ - 1) > 0 && !strcmp(link_, path("c")));
+    CHECK(write(go[1], "gg", 2) == 2);
     CHECK(waitpid(pid, &status, 0) == pid && status == 0);
     CHECK(rename(path("c"), path("a")) == 0);
     close(go[0]);
@@ -82,6 +88,49 @@ static void by_descriptor(void) {
   close(ref);
 }
 
+// Whether descriptor `fd`'s link says `want`, with " (deleted)" if `gone_`.
+static int linked(int fd, const char *want, int gone_) {
+  char name[32], all[256];
+  snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+  snprintf(all, sizeof all, "%s%s", want, gone_ ? " (deleted)" : "");
+  memset(link_, 0, sizeof link_);
+  return readlink(name, link_, sizeof link_ - 1) > 0 && !strcmp(link_, all);
+}
+
+static int mapped(const char *want, int gone_) {
+  char line[512], all[256];
+  int found = 0;
+  snprintf(all, sizeof all, " %s%s\n", want, gone_ ? " (deleted)" : "");
+  FILE *maps = fopen("/proc/self/maps", "r");
+  while (fgets(line, sizeof line, maps)) {
+    size_t n = strlen(line), m = strlen(all);
+    found |= n > m && !strcmp(line + n - m, all);
+  }
+  fclose(maps);
+  return found;
+}
+
+static void deleted_files(void) {
+  int fd = open(path("f"), O_CREAT | O_RDWR, 0644);
+  CHECK(write(fd, "x", 1) == 1);
+  void *map = mmap(0, 1, PROT_READ, MAP_SHARED, fd, 0);
+  CHECK(map != MAP_FAILED && linked(fd, path("f"), 0) && mapped(path("f"), 0));
+  CHECK(link(path("f"), path("g")) == 0 && unlink(path("f")) == 0);
+  // Linux would show the first name as deleted: the file still has one here.
+  CHECK(linked(fd, path("g"), 0));
+  CHECK(unlink(path("g")) == 0);
+  CHECK(linked(fd, path("g"), 1) && mapped(path("g"), 1));
+  CHECK(munmap(map, 1) == 0 && close(fd) == 0);
+
+  int dir = open(path("d"), O_RDONLY);
+  CHECK(dir == -1 && mkdir(path("d"), 0755) == 0);
+  dir = open(path("d"), O_RDONLY);
+  CHECK(linked(dir, path("d"), 0));
+  CHECK(rmdir(path("d")) == 0 && linked(dir, path("d"), 1));
+  CHECK(mkdir(path("d"), 0755) == 0 && linked(dir, path("d"), 1));
+  CHECK(rmdir(path("d")) == 0 && close(dir) == 0);
+}
+
 static void removed(void) {
   snprintf(gone, sizeof gone, "%s (deleted)", path("a"));
   CHECK(rmdir(path("a")) == 0);
@@ -106,6 +155,7 @@ int main(int argc, char **argv) {
   RUN(passed_on);
   RUN(by_descriptor);
   RUN(removed);
+  RUN(deleted_files);
   rmdir(base);
   DONE();
 }

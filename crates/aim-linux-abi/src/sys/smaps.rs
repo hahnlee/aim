@@ -471,6 +471,7 @@ mod tests {
             shared,
             offset: 0,
             file: None,
+            deleted: false,
             usage,
         };
         Vma {

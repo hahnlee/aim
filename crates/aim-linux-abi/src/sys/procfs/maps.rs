@@ -157,7 +157,17 @@ fn describe_regions(
         let guest_file = r.file.as_ref().and_then(|(path, st)| {
             crate::xrt::original_guest_path_for(st)
                 .or_else(|| paths.as_ref().and_then(|view| view.guest_path(path)))
-                .map(|n| (n, st.dev, st.ino))
+                .map(|n| {
+                    (
+                        if r.deleted {
+                            n + super::process::DELETED
+                        } else {
+                            n
+                        },
+                        st.dev,
+                        st.ino,
+                    )
+                })
         });
         if let Some((n, d, i)) = guest_file {
             // A fork child's copy of a private file mapping reports
@@ -208,6 +218,7 @@ fn describe_regions(
                 shared: r.shared,
                 offset: r.offset,
                 file: r.file.clone(),
+                deleted: r.deleted,
                 usage: r.usage.share((end - start) / crate::sys::mem::PAGE, pages),
             };
             let name = match n {

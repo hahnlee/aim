@@ -51,6 +51,14 @@ passes it gets its inode at the start (#3498): fstat failed on both a signalfd
 and such a socket. pidfd_getfd takes a file from the other process's
 ptrace agent, as SCM_RIGHTS carries it (#3577).
 
+The working directory is the host process's own (#3591): it follows a rename,
+is ENOENT once removed, and passes through fork and exec; only `/` and
+directories the layer makes up are kept by path. The links of `/proc/<pid>/fd`
+and `cwd` and the paths in `maps` say ` (deleted)` (#3593), and name a directory
+inside a locked fscrypt directory as it is locked now (#2863). A file that keeps
+another hard link shows that name. A lookup from the descriptor of a removed
+directory still goes by its path, and `.` in it is ENOENT (#3594).
+
 SCM_RIGHTS passes an eventfd, timerfd or signalfd with all the host descriptors
 that make it up, followed by a table of them (#3580); before, the receiver got a
 bare pipe or socket. They cannot go inside a socket: Darwin's `unp_gc` empties a

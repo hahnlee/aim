@@ -3,6 +3,9 @@
 use super::nodes::comm_name;
 use super::*;
 
+/// What d_path adds to the path of a file that has no name any more.
+pub(super) const DELETED: &str = " (deleted)";
+
 /// Guest path of an open host fd.
 pub fn fd_guest_path(fd: i32) -> Result<String, Errno> {
     fd_guest_path_known(fd, None)
@@ -46,7 +49,10 @@ fn backing_path(fd: i32, key: Option<&FileStat>, known: Option<&Path>) -> Result
     let host = match known {
         Some(host) => host,
         None => {
-            path = crate::xrt::fd_path(fd).ok_or_else(errno::last)?;
+            // F_GETPATH does not name a file whose last-used name is gone.
+            path = crate::xrt::fd_path(fd)
+                .or_else(|| vfs::last_path(fd))
+                .ok_or(ENOENT)?;
             &path
         }
     };
@@ -57,8 +63,11 @@ fn backing_path(fd: i32, key: Option<&FileStat>, known: Option<&Path>) -> Result
     )
 }
 
-/// Target of `/proc/self/fd/N`.
+/// Target of `/proc/self/fd/N`; of `/proc/self/cwd` for AT_FDCWD.
 pub(in crate::sys) fn fd_link(fd: i32) -> Option<String> {
+    if fd == vfs::LINUX_AT_FDCWD {
+        return Some(vfs::cwd_link());
+    }
     if !fdtab::visible(fd) {
         return None;
     }
@@ -95,8 +104,25 @@ pub(in crate::sys) fn fd_link(fd: i32) -> Option<String> {
         libc::S_IFIFO => return Some(format!("pipe:[{}]", st.st_ino)),
         _ => {}
     }
-    let path = backing_path(fd, Some(&key), None).ok()?;
-    crate::sys::tmpfile::fd_link(&path, &st).or(Some(path))
+    let mut path = backing_path(fd, Some(&key), None).ok()?;
+    if let Some(link) = crate::sys::tmpfile::fd_link(&path, &st) {
+        return Some(link);
+    }
+    let deleted = match st.st_mode & libc::S_IFMT {
+        // A directory keeps its link count, and a locked one, or a link in
+        // it, shows the name it has without the key; other files are open
+        // from when it was there.
+        libc::S_IFDIR => crate::xrt::fd_path(fd)
+            .is_some_and(|host| vfs::removed(&host, st.st_dev as u64, st.st_ino)),
+        _ => st.st_nlink == 0,
+    };
+    if deleted {
+        return Some(path + DELETED);
+    }
+    if matches!(st.st_mode & libc::S_IFMT, libc::S_IFDIR | libc::S_IFLNK) {
+        path = vfs::visible(path.clone()).unwrap_or(path);
+    }
+    Some(path)
 }
 
 // ---- process information ---------------------------------------------------
