@@ -18,6 +18,8 @@
 //! (`SCM_RIGHTS`, binder): what is sent is a carrier with the pidfd's
 //! process, which the receiver replaces with a pidfd of its own ([`adopt`]).
 
+mod reap_watch;
+
 use super::fdtab::{self, Kind};
 use aim_storage::process_namespace::ProcessIdentity;
 use std::collections::VecDeque;
@@ -26,6 +28,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::errno::{self, EAGAIN, EBADF, EINVAL, ESRCH};
 use crate::sys::blocking;
+use reap_watch::ReapWatch;
 
 const LINUX_SIGCHLD: i32 = 17;
 
@@ -446,11 +449,6 @@ pub fn waitid(a: [u64; 6]) -> i64 {
 const PIDFD_NONBLOCK: u64 = 0o4000;
 /// `EVFILT_USER` ident of the "already exited" filter.
 const PIDFD_EXITED: usize = 0x7069_6466_ffff_ffff;
-/// `EVFILT_USER` ident of a reap watch's "reaped here" filter.
-const REAPED: usize = 0;
-/// `NOTE_REAP` (`<sys/event.h>`): deprecated, but xnu still posts it to
-/// the process's knotes when its parent reaps it.
-const NOTE_REAP: u32 = 0x1000_0000;
 
 /// A pidfd's open file, which every fd referring to it shares (dups, and
 /// a fork child's copies), as [`fdtab`] keeps an open file's state. Its
@@ -504,10 +502,7 @@ impl PidFd {
     /// Make the reap watch readable if the process was reaped.
     fn notice_reap(&self) {
         if let Some(reap) = self.reap.lock().unwrap().as_ref().filter(|_| self.reaped()) {
-            apply(
-                reap.0,
-                &[kev(REAPED, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER)],
-            );
+            reap.trigger();
         }
     }
 
@@ -567,58 +562,6 @@ pub(super) fn adopt(fd: i32) -> Result<bool, errno::Errno> {
     }
     fdtab::insert(fd, Kind::PidFd(pidfd));
     Ok(true)
-}
-
-/// A hidden kqueue that polls readable once a pidfd's process is reaped,
-/// as `pidfd_poll`'s EPOLLHUP; the pidfd itself is readable from the exit.
-/// Its `NOTE_REAP` filter sees the reap by whichever process does it, but
-/// Darwin attaches none to a zombie: a "reaped here" user filter, which
-/// this process triggers as it reaps the pid or finds it reaped, covers a
-/// process that was a zombie when watched.
-struct ReapWatch(i32);
-
-impl ReapWatch {
-    // Darwin already discarded the kqueue. Release only its reservation,
-    // before the child can reuse the number for another private descriptor.
-    fn discard(self) {
-        fdtab::unhide(self.0);
-        super::fd_visibility::private_closed(self.0);
-        std::mem::forget(self);
-    }
-
-    fn new(pid: i32) -> Result<Self, i64> {
-        // SAFETY: plain kqueue creation.
-        let kq = unsafe { libc::kqueue() };
-        if kq < 0 {
-            return Err(-(errno::last() as i64));
-        }
-        let watch = Self(fdtab::hide(kq));
-        fdtab::set_flags(watch.0, false, true);
-        let r = apply(
-            watch.0,
-            &[
-                kev(REAPED, libc::EVFILT_USER, libc::EV_ADD, 0),
-                kev(pid as usize, libc::EVFILT_PROC, libc::EV_ADD, NOTE_REAP),
-            ],
-        );
-        // A process filter fails for a zombie or a process gone (ESRCH),
-        // or one this process may not watch: as for the pidfd's own
-        // (`new_pidfd_kqueue`), the pidfd stays, with only the "reaped
-        // here" filter.
-        match r[..] {
-            [0, _] => Ok(watch),
-            [e, _] => Err(-(errno::from_darwin(e as i32) as i64)),
-            _ => Err(-(EINVAL as i64)),
-        }
-    }
-}
-
-impl Drop for ReapWatch {
-    fn drop(&mut self) {
-        if let Err(error) = fdtab::close_fork_private(self.0) {
-            crate::diag!("pidfd reap watch close: errno {error}");
-        }
-    }
 }
 
 fn kev(ident: usize, filter: i16, flags: u16, fflags: u32) -> libc::kevent {
@@ -761,7 +704,7 @@ pub(super) fn pidfd_reaped(fd: i32) -> bool {
 /// Pidfd `fd`'s open file, which keeps its reap watch, and the watch's fd.
 pub(super) fn reap_watch(fd: i32) -> Option<(Arc<PidFd>, i32)> {
     let pidfd = pidfd_of(fd)?;
-    let watch = pidfd.reap.lock().unwrap().as_ref()?.0;
+    let watch = pidfd.reap.lock().unwrap().as_ref()?.fd();
     Some((pidfd, watch))
 }
 
@@ -787,8 +730,7 @@ impl ReapAlias {
         if alias < 0 {
             return Some(Err(errno::last()));
         }
-        let watch = ReapWatch(fdtab::hide(alias));
-        fdtab::set_flags(watch.0, false, true);
+        let watch = ReapWatch::of(alias);
         Some(Ok(Self {
             pidfd: Arc::downgrade(&pidfd),
             watch,
@@ -796,7 +738,7 @@ impl ReapAlias {
     }
 
     pub(super) fn fd(&self) -> i32 {
-        self.watch.0
+        self.watch.fd()
     }
 
     /// Whether `fd` still refers to the pidfd this alias watches.

@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::{self, Read},
     os::fd::AsFd,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const SIZE: usize = 1020;
@@ -90,6 +90,18 @@ pub fn publish(dir: &Path, pid: i32, text: &str) -> io::Result<()> {
     }
     Ok(())
 }
+fn reap_marker_path(dir: &Path, pid: i32) -> PathBuf {
+    dir.join(format!("{pid}.reap"))
+}
+/// A file that whoever reaps `pid` deletes ([`forget`]): Darwin tells no
+/// other process of the reap of one that was a zombie when it asked.
+pub fn reap_marker(dir: &Path, pid: i32) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(reap_marker_path(dir, pid))
+}
 pub fn forget(dir: &Path, pid: i32) -> io::Result<()> {
     if pid <= 0 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -102,7 +114,8 @@ pub fn forget(dir: &Path, pid: i32) -> io::Result<()> {
                 return Ok(());
             }
             unlink(&dir.join(pid.to_string()))?;
-            retire(&mut table, pid)
+            retire(&mut table, pid)?;
+            unlink(&reap_marker_path(dir, pid))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => unlink(&dir.join(pid.to_string())),
         Err(e) => Err(e),

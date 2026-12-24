@@ -101,7 +101,9 @@ Darwin ulock, including across fork. An epoll, inotify or pidfd (each a
 kqueue) is POLLIN|POLLRDNORM, so a write event asked of one is not ready instead
 of POLLNVAL/EBADF, and epoll_ctl accepts EPOLLOUT on it; a pidfd adds POLLHUP
 once its process is reaped (#2699), which a hidden reap-watch kqueue
-(`NOTE_REAP`, or this process's own reap of a zombie) reports to an interest or
+(`NOTE_REAP`; for a zombie, which Darwin attaches none to, the reaper's deletion
+of `by-pid/<pid>.reap`, a file the watch made, or its parent's exit, #2793)
+reports to an interest or
 poll with no events and as a second edge to an edge-triggered one (#2711).
 epoll_ctl accepts a bpf map fd (#3054): a ring buffer reports EPOLLIN while
 its producer position is ahead of its consumer's, another map EPOLLERR, read on

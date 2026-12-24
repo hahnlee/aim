@@ -689,6 +689,12 @@ fn shared_epolls() {
     check("t_epoll_shared", &[]);
 }
 
+/// Pidfds of a zombie that another process reaps (#2793).
+#[test]
+fn zombie_pidfds() {
+    check("t_pidfd_zombie", &[]);
+}
+
 /// Signals that arrive while a thread enters a blocking call (#3451).
 #[test]
 fn signals_before_a_wait() {
