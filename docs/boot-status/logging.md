@@ -48,8 +48,14 @@ guest-init tree CPU time was 8.265 versus 8.378 seconds. The measured
 logd.writer CPU time to screen enable was similar (315 versus 313 ms).
 All Settings cold starts succeeded after log collection, but took longer
 in all four pairs (median 198 versus 161 ms). The small sample and
-overlapping boot times limit attribution. Both builds still reported
-liblog drops after screen enable (#3108).
+overlapping boot times limit attribution.
+
+liblog counts a record as dropped when its write fails. Two causes were not
+a full queue (#3108). Darwin's `MSG_DONTWAIT` fails with EAGAIN while another
+thread is inside a call on the same socket, so datagram sends omit it (they
+never wait for room), and a receive that finds data queued tries again. The
+key issuer answers and closes at once, after which Darwin refuses a socket
+timeout with EINVAL; that no longer fails the sender.
 
 An isolated logdw experiment uses the image's liblog and a private socket.
 Run `cargo test --release -p aim-linux-abi --test ndk native_log_ingress -- --ignored --nocapture`.

@@ -19,8 +19,7 @@ checks. CTS results are in [cts.md](cts.md#results-2026-12-24).
 
 Known problems:
 
-- ActivityManager can drop the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
-- [Log drops](https://github.com/hahnlee/aim/issues/3108) affect measurements.
+- The Dialer crashes at boot without [carrier configuration](https://github.com/hahnlee/aim/issues/1923).
 
 ## How the runtime works now
 

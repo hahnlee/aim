@@ -184,11 +184,23 @@ pub(super) fn recvmsg_host(
         m.msg_control = ctrl.as_mut_ptr().cast();
         m.msg_controllen = ctrl.len() as u32;
     }
-    // SAFETY: a msghdr over live buffers.
-    let r = unsafe { libc::recvmsg(fd, &mut m, flags) };
-    if r < 0 {
-        return Err(-(errno::last() as i64));
-    }
+    let r = loop {
+        // SAFETY: a msghdr over live buffers.
+        let r = unsafe { libc::recvmsg(fd, &mut m, flags) };
+        if r >= 0 {
+            break r;
+        }
+        let error = errno::last();
+        // Darwin's MSG_DONTWAIT also fails while another thread is inside a
+        // receive on the socket, whatever is queued. Linux takes turns.
+        if error != EAGAIN
+            || flags & libc::MSG_DONTWAIT == 0
+            || flags & libc::MSG_OOB != 0
+            || get_int(fd, libc::SOL_SOCKET, libc::SO_NREAD).unwrap_or(0) <= 0
+        {
+            return Err(-(error as i64));
+        }
+    };
     if m.msg_flags & libc::MSG_CTRUNC != 0 || ctrl.is_empty() {
         // Kernel receive may have discarded queued carrier descriptors.
         crate::sys::close_effects::note_socket_close();
