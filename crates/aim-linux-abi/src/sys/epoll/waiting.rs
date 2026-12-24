@@ -46,7 +46,7 @@ pub(in crate::sys) fn take(epfd: i32, limit: usize) -> Result<Vec<Delivery>, i32
     // SAFETY: kevent initialized the returned prefix.
     unsafe { kevs.set_len(n as usize) };
     let mut edges = Vec::new();
-    let (found, rearm) = ready(
+    let (found, rearm, _) = ready(
         &ep,
         &kevs,
         limit,
@@ -344,8 +344,9 @@ pub(super) fn wait(
             th.fork_wait.cancel_poll();
         }
         if n < 0 {
-            // ep_poll looks at the files again before a signal.
-            if err == errno::EINTR && again.is_some() && !polled_files(&ep).ready.is_empty() {
+            // ep_poll looks at the files again before a signal, which also
+            // ends a look at what was found ready before it.
+            if err == errno::EINTR && !(kept.is_empty() && polled_files(&ep).ready.is_empty()) {
                 continue;
             }
             return -(err as i64);
@@ -382,7 +383,7 @@ pub(super) fn wait(
             polled = polled_files(&ep);
         }
         let mut edges = Vec::new();
-        let (mut found, rearm) = ready(
+        let (mut found, rearm, _) = ready(
             &ep,
             &kevs,
             maxevents as usize,
@@ -457,8 +458,8 @@ fn now_ns() -> i64 {
 /// was stale, which `ep_item_poll` leaves armed. The `signals` interests
 /// are read as the waiter reads them, whether their socket fired or not,
 /// the `unconnected` ones as `tcp_poll` reports them, and the `polled` ones as
-/// their poll does.
-fn ready(
+/// their poll does. The last value is whether any was left past `limit`.
+pub(super) fn ready(
     ep: &Epoll,
     kevs: &[libc::kevent],
     limit: usize,
@@ -466,7 +467,9 @@ fn ready(
     kept: &[(i32, crate::sys::net::Kept)],
     polled: &[(i32, u32, u64)],
     mut edges: Option<&mut Vec<(i32, i16)>>,
-) -> (Vec<(i32, u32, u64)>, Vec<libc::kevent>) {
+) -> (Vec<(i32, u32, u64)>, Vec<libc::kevent>, bool) {
+    let idle = idle_epolls(ep, kevs);
+    let mut left = false;
     let mut out: Vec<(i32, u32, u64)> = Vec::with_capacity(kevs.len().min(limit));
     let mut rearm = Vec::new();
     let mut rearmed = Vec::new();
@@ -517,7 +520,7 @@ fn ready(
         if b & EPOLLIN != 0 && crate::sys::inotify::readable(fd) == Some(false) {
             b &= !(EPOLLIN | EPOLLRDNORM);
         }
-        if signals.iter().any(|signal| signal.0 == fd) {
+        if signals.iter().any(|signal| signal.0 == fd) || idle.contains(&fd) {
             b = 0;
         }
         if k.filter == libc::EVFILT_WRITE
@@ -562,6 +565,7 @@ fn ready(
             continue;
         }
         if out.len() == limit {
+            left = true;
             if !rearmed.contains(&fd) {
                 rearmed.push(fd);
                 rearm.extend(changes(
@@ -714,6 +718,7 @@ fn ready(
             continue;
         }
         if out.len() == limit {
+            left = true;
             rearm.extend(pty_changes(&pty.watch, pty.tag, None, Some(&pty.interest)));
             continue;
         }
@@ -733,7 +738,25 @@ fn ready(
     }
     drop(ptys);
     drop(retired);
-    (out, rearm)
+    (out, rearm, left)
+}
+
+/// The epolls among `kevs` with nothing ready for the calling thread. Not
+/// looked at for an edge-triggered interest, which the look would queue
+/// again. Before `ready`'s locks, as a look closes what it retires.
+fn idle_epolls(ep: &Epoll, kevs: &[libc::kevent]) -> Vec<i32> {
+    kevs.iter()
+        .filter(|k| k.filter == libc::EVFILT_READ && k.udata.is_null())
+        .map(|k| k.ident as i32)
+        .filter(|&fd| match fdtab::get(fd) {
+            Some(Kind::Epoll(child)) => {
+                let interest = ep.interest.lock().unwrap().get(&fd).copied();
+                interest.is_some_and(|i| i.events & EPOLLET == 0)
+                    && !super::nesting::readable(fd, &child, true)
+            }
+            _ => false,
+        })
+        .collect()
 }
 
 pub fn epoll_pwait(a: [u64; 6]) -> i64 {

@@ -142,6 +142,42 @@ fn a_fifo_reader_without_writers_hangs_up() {
     close(&[once, edge, fd]);
 }
 
+/// A poll of an epoll takes no wakeup from the wait on it: one that began
+/// before the FIFO, whose hangup no knote fires for, still sees it.
+#[test]
+fn a_poll_of_an_epoll_leaves_its_waiters_wakeup() {
+    let (_view, dir) = crate::vfs::test_view();
+    let fifo = Fifo::new(dir, "epoll-waiter");
+    let (fd, writer) = fifo.ends();
+    close(&[writer]);
+    assert_eq!(awaited(fd, 0), (1, POLLHUP));
+    let ep = epoll::epoll_create1([0; 6]);
+    for _ in 0..30 {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| waited(ep, 5000));
+            let poller = scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    polled(ep, POLLIN);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            let interest = [0x1u64, 0];
+            let ctl = |op: u64| {
+                epoll::epoll_ctl([ep as u64, op, fd as u64, interest.as_ptr() as u64, 0, 0])
+            };
+            let start = Instant::now();
+            assert_eq!(ctl(1), 0);
+            assert_eq!(waiter.join().unwrap(), (1, EPOLLHUP));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            poller.join().unwrap();
+            assert_eq!(ctl(2), 0);
+        });
+    }
+    close(&[ep, fd]);
+}
+
 /// A blocking reader's poll after its end, linked or not.
 #[test]
 fn a_blocking_fifo_reader_ends_and_hangs_up() {

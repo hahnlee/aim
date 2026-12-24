@@ -674,7 +674,10 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             continue;
         }
         // do_poll and do_select look at the files again before a signal.
-        if n < 0 && !(n == -(crate::errno::EINTR as i64) && hung_up(&host, &pipes)) {
+        if n < 0
+            && !(n == -(crate::errno::EINTR as i64)
+                && (invalid || errored || hung_up(&host, &pipes)))
+        {
             return mask.finish_error(n);
         }
         if let Some(hangups) = &hangups {
@@ -895,7 +898,8 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             continue;
         }
         // do_poll and do_select look at the files again before a signal.
-        if n < 0 && !(n == -(crate::errno::EINTR as i64) && hung_up(&host, &pipes)) {
+        if n < 0 && !(n == -(crate::errno::EINTR as i64) && (unconnected || hung_up(&host, &pipes)))
+        {
             return mask.finish_error(n);
         }
         for descriptor in &mut host {

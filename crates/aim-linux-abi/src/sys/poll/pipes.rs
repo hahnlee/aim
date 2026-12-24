@@ -181,13 +181,16 @@ pub(super) fn unwatched(
     writers.any()
         || pipes.iter().flatten().any(|pipe| pipe.unwatched())
         || pins.iter().flatten().any(|pin| match pin.kind() {
-            Some(crate::sys::fdtab::Kind::Epoll(ep)) => crate::sys::epoll::polled(ep).1,
+            Some(crate::sys::fdtab::Kind::Epoll(ep)) => {
+                let (ready, unwatched) = crate::sys::epoll::polled(ep);
+                ready || unwatched
+            }
             _ => false,
         })
 }
 
 /// Add to `h`, a host poll of `pin`, the events Darwin's poll misses
-/// ([`unwatched`]).
+/// ([`unwatched`]), and take an epoll's back that are gone.
 pub(super) fn missed_revents(
     pin: Option<&crate::sys::fdtab::Pinned>,
     pipe: Option<Pipe>,
@@ -197,9 +200,14 @@ pub(super) fn missed_revents(
         h.revents |= pipe.widowed(h.fd);
     }
     if let Some(crate::sys::fdtab::Kind::Epoll(ep)) = pin.and_then(|pin| pin.kind())
-        && crate::sys::epoll::polled(ep).0
+        && h.events & (POLLIN | POLLRDNORM) != 0
     {
-        h.revents |= POLLIN | POLLRDNORM;
+        let read = POLLIN | POLLRDNORM;
+        let fired = h.revents & read != 0;
+        h.revents &= !read;
+        if crate::sys::epoll::readable(h.fd, ep, fired) {
+            h.revents |= read;
+        }
     }
 }
 
