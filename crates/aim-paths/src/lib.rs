@@ -101,8 +101,8 @@ pub fn ndk_wrappers() -> PathBuf {
     out().join("ndk")
 }
 
-/// A host program the `host/<name>` node publishes in cargo's release
-/// directory, which the tests' own (debug or release) builds do not make.
+/// A host program the `host/<name>` node publishes. Cargo itself builds
+/// elsewhere (`.cargo/config.toml`), so the tests' builds do not replace it.
 pub fn host_bin(name: &str) -> PathBuf {
     root().join("target/release").join(name)
 }
