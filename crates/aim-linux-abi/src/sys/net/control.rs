@@ -1,11 +1,14 @@
 //! Control messages (`SCM_RIGHTS`, `SCM_CREDENTIALS` and the rest) in both
 //! directions.
 
+use std::os::fd::{FromRawFd, OwnedFd};
+
 use super::create::Cred;
 use super::options::{
     L_IP_TOS, L_IP_TTL, L_SO_TIMESTAMP_NEW, L_SO_TIMESTAMP_OLD, L_SO_TIMESTAMPNS_NEW,
     L_SO_TIMESTAMPNS_OLD, STAMP, STAMP_NEW, STAMP_NS,
 };
+use super::parts::{self, Parts};
 use super::*;
 
 // ---- control messages -------------------------------------------------------
@@ -20,6 +23,7 @@ pub(super) struct HostControl {
     _exports: Vec<fdtab::ExportedFd>,
     _regular: Vec<regular_scm::Export>,
     _sockets: Vec<socket_scm::Export>,
+    _parts: Parts,
 }
 
 pub(super) fn control_to_host(ptr: u64, len: usize) -> Result<HostControl, i64> {
@@ -29,6 +33,9 @@ pub(super) fn control_to_host(ptr: u64, len: usize) -> Result<HostControl, i64> 
     let mut exports = Vec::new();
     let mut regular = Vec::new();
     let mut sockets = Vec::new();
+    let mut parts = Parts::default();
+    // The last SCM_RIGHTS in `out`.
+    let mut rights = None;
     let mut off = 0usize;
     while off + 16 <= len {
         // SAFETY: inside the guest control buffer.
@@ -48,6 +55,7 @@ pub(super) fn control_to_host(ptr: u64, len: usize) -> Result<HostControl, i64> 
         if level == L_SOL_SOCKET && ty == L_SCM_RIGHTS && clen >= 20 {
             let n = clen - 16;
             let hlen = 12 + n;
+            rights = Some(out.len());
             out.extend_from_slice(&(hlen as u32).to_le_bytes());
             out.extend_from_slice(&libc::SOL_SOCKET.to_le_bytes());
             out.extend_from_slice(&libc::SCM_RIGHTS.to_le_bytes());
@@ -61,17 +69,22 @@ pub(super) fn control_to_host(ptr: u64, len: usize) -> Result<HostControl, i64> 
                     fdtab::ScmExport::Regular(source) => {
                         let exported =
                             regular_scm::export(source).map_err(|error| -(error as i64))?;
+                        parts.add(fd, None).map_err(|error| -(error as i64))?;
                         out.extend_from_slice(&exported.fd().to_ne_bytes());
                         regular.push(exported);
                     }
                     fdtab::ScmExport::Socket(source) => {
                         let exported =
                             socket_scm::export(source).map_err(|error| -(error as i64))?;
+                        parts.add(fd, None).map_err(|error| -(error as i64))?;
                         out.extend_from_slice(&exported.fd().to_ne_bytes());
                         sockets.push(exported);
                     }
                     fdtab::ScmExport::Other(exported) => {
-                        out.extend_from_slice(&exported.fd.to_ne_bytes());
+                        let sent = parts
+                            .add(exported.fd, exported.kind())
+                            .map_err(|error| -(error as i64))?;
+                        out.extend_from_slice(&sent.to_ne_bytes());
                         exports.push(exported);
                     }
                 }
@@ -89,11 +102,23 @@ pub(super) fn control_to_host(ptr: u64, len: usize) -> Result<HostControl, i64> 
         }
         off += (clen + 7) & !7;
     }
+    if let Some(at) = rights {
+        let trailer = parts.trailer().map_err(|error| -(error as i64))?;
+        if !trailer.is_empty() {
+            // Nothing follows the last one's descriptors in `out`.
+            for fd in trailer {
+                out.extend_from_slice(&fd.to_ne_bytes());
+            }
+            let length = (out.len() - at) as u32;
+            out[at..at + 4].copy_from_slice(&length.to_le_bytes());
+        }
+    }
     Ok(HostControl {
         bytes: out,
         _exports: exports,
         _regular: regular,
         _sockets: sockets,
+        _parts: parts,
     })
 }
 
@@ -127,6 +152,12 @@ impl IncomingControl {
             }
             off += (len + 3) & !3;
         }
+    }
+    /// Descriptor `fd`, no longer the guest's to get.
+    pub(super) fn take(&mut self, fd: i32) -> OwnedFd {
+        self.owned.retain(|entry| entry.0 != fd);
+        // SAFETY: a received descriptor that nothing else owns now.
+        unsafe { OwnedFd::from_raw_fd(fd) }
     }
     fn publish(&mut self, fd: i32) -> Result<(), i64> {
         fdtab::publish_guest(fd).map_err(|e| -(e as i64))?;
@@ -263,7 +294,7 @@ pub(super) fn control_to_guest(
     }
     // ip_cmsg_recv_offset's come after the socket's.
     msgs.extend(ip);
-    let received: Vec<i32> = msgs
+    let mut received: Vec<i32> = msgs
         .iter()
         .filter(|(level, ty, _)| (*level, *ty) == (L_SOL_SOCKET, L_SCM_RIGHTS))
         .flat_map(|(_, _, data)| {
@@ -271,10 +302,23 @@ pub(super) fn control_to_guest(
                 .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         })
         .collect();
-    for &fd in &received {
+    let (guests, whole) = parts::assemble(host, &received).map_err(|error| -(error as i64))?;
+    if guests < received.len() {
+        // The parts are at the end of the last message that has any.
+        let extra = (received.len() - guests) * 4;
+        let rights = msgs
+            .iter_mut()
+            .rfind(|(level, ty, _)| (*level, *ty) == (L_SOL_SOCKET, L_SCM_RIGHTS));
+        let data = &mut rights.unwrap().2;
+        data.truncate(data.len().saturating_sub(extra));
+        received.truncate(guests);
+    }
+    for &fd in &whole {
         if let Err(error) = adopt_received_descriptor(fd) {
             return Err(-(error as i64));
         }
+    }
+    for &fd in &received {
         let previous = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         if previous < 0 {
             return Err(-(errno::last() as i64));

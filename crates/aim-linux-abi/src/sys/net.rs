@@ -75,6 +75,7 @@ mod listener;
 mod message;
 mod multicast;
 mod options;
+mod parts;
 mod peer;
 mod query_options;
 mod receive;

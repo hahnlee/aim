@@ -108,7 +108,7 @@ fn recv_ping(
         iov_base: pkt.as_mut_ptr().cast(),
         iov_len: pkt.len(),
     }];
-    let mut ctrl = IncomingControl::buffer(if ctrl_cap > 0 { ctrl_cap + 64 } else { 0 });
+    let mut ctrl = IncomingControl::buffer(parts::room(ctrl_cap));
     let (n, _, cl, name) = recvmsg_host(fd, &mut v, &mut ctrl, true, hflags)?;
     ctrl.truncate(cl);
     if n >= 20 && ctrl_cap > 0 {
@@ -515,7 +515,7 @@ pub(super) fn receive(
         return r;
     }
     let s = sock(&input);
-    let mut hctrl = IncomingControl::buffer(if ctrl_cap > 0 { ctrl_cap + 64 } else { 0 });
+    let mut hctrl = IncomingControl::buffer(parts::room(ctrl_cap));
     let hflags = host_recv_flags(flags);
     let cap = iov_len(iov);
     let Some(s) = s else {

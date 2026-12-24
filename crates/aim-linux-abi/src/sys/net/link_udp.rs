@@ -310,7 +310,7 @@ pub(super) fn recv(
         iov_base: data.as_mut_ptr().cast(),
         iov_len: data.len(),
     }];
-    let mut ctrl = IncomingControl::buffer(if ctrl_cap > 0 { ctrl_cap + 64 } else { 0 });
+    let mut ctrl = IncomingControl::buffer(parts::room(ctrl_cap));
     let (n, _, cl, _) = recvmsg_host(fd, &mut vector, &mut ctrl, false, host_recv_flags(flags))?;
     if n < 16 {
         return Err(-(EIO as i64));

@@ -51,6 +51,13 @@ passes it gets its inode at the start (#3498): fstat failed on both a signalfd
 and such a socket. pidfd_getfd takes a file from the other process's
 ptrace agent, as SCM_RIGHTS carries it (#3577).
 
+SCM_RIGHTS passes an eventfd, timerfd or signalfd with all the host descriptors
+that make it up, followed by a table of them (#3580); before, the receiver got a
+bare pipe or socket. They cannot go inside a socket: Darwin's `unp_gc` empties a
+socket in flight whose other descriptors were closed, a timerfd's too, which the
+receiver then gives new ones. epoll and inotify do not pass (#2838), and binder
+still passes one descriptor.
+
 waitid reports only the events it is asked for (#3555). Darwin's own reports and
 consumes a stop whatever its options, so that a WEXITED wait ended when the child
 stopped, and names another process for a continued child. A wait that takes an

@@ -80,6 +80,8 @@ pub(super) fn path(fd: i32) -> Result<Option<PathBuf>, Errno> {
 // The Darwin shared-memory object is the open description. Its last
 // descriptor releases it, including after fork, exec or SCM_RIGHTS.
 pub(super) const PROC_MEM: u64 = u64::from_le_bytes(*b"AIMmem01");
+/// The table of `net::parts`.
+pub(super) const PARTS: u64 = u64::from_le_bytes(*b"AIMprt01");
 pub(super) const PIDFD: u64 = u64::from_le_bytes(*b"AIMpfd01");
 const SNAPSHOT: u64 = u64::from_le_bytes(*b"AIMprc03");
 

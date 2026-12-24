@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -20,7 +21,7 @@ static int getfd(int pidfd, int fd, unsigned flags) {
 }
 
 // A child that opens files of each kind and tells their numbers.
-enum { FILE_, SOCKET, MEMFD, PIPE, PATH, PIDFD, KINDS };
+enum { FILE_, SOCKET, MEMFD, EVENT, PIPE, PATH, PIDFD, KINDS };
 static int fds[KINDS], ask[2], pidfd;
 static pid_t child;
 
@@ -40,6 +41,7 @@ static void make(void) {
     fds[SOCKET] = pair[0];
     fds[MEMFD] = memfd_create("getfd", 0);
     ftruncate(fds[MEMFD], 4096);
+    fds[EVENT] = eventfd(5, 0);
     pipe(ends);
     write(ends[1], "pipe", 4);
     fds[PIPE] = ends[0];
@@ -90,6 +92,11 @@ static void each_kind(void) {
         CHECK(st.st_size == 4096);
         CHECK(fcntl(fd, F_GET_SEALS) == F_SEAL_SEAL);
         break;
+      case EVENT: {
+        uint64_t n;
+        CHECK(read(fd, &n, 8) == 8 && n == 5);
+        break;
+      }
       case PIPE:
         CHECK(read(fd, b, sizeof b) == 4 && memcmp(b, "pipe", 4) == 0);
         break;
