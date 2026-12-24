@@ -453,7 +453,34 @@ pub fn accept4(a: [u64; 6]) -> i64 {
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
     let mut input = input;
+    let unix = sock(&input);
     let nfd = loop {
+        let wait = unix
+            .as_deref()
+            .and_then(super::shutdown_wait::Wait::receive);
+        // An AF_UNIX listener shut for receiving still gives the
+        // connections queued (`unix_accept`).
+        if unix.as_deref().is_some_and(received_shut) {
+            let mut queued = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd, no wait; F_GETFL on the pinned socket.
+            let (n, status) = unsafe {
+                (
+                    libc::poll(&mut queued, 1, 0),
+                    libc::fcntl(fd, libc::F_GETFL),
+                )
+            };
+            if n == 0 {
+                return -(if status & libc::O_NONBLOCK != 0 {
+                    EAGAIN
+                } else {
+                    EINVAL
+                } as i64);
+            }
+        }
         let peer = crate::sys::thread::current().filter(|_| crate::sys::fork::native::enabled());
         if let Some(th) = peer {
             th.fork_wait.start_poll();
@@ -466,7 +493,16 @@ pub fn accept4(a: [u64; 6]) -> i64 {
                 &mut len,
             )
         };
-        let err = errno::last();
+        let mut err = errno::last();
+        drop(wait);
+        // Darwin's answers for a listener that was disconnected.
+        if nfd < 0
+            && matches!(err, errno::ECONNABORTED | EAGAIN)
+            && unix.is_none()
+            && super::listener::disconnected(fd)
+        {
+            err = EINVAL;
+        }
         if let Some(th) = peer
             && th.fork_wait.end_poll()
         {
@@ -482,6 +518,13 @@ pub fn accept4(a: [u64; 6]) -> i64 {
             }
         }
         if nfd < 0 {
+            if err == errno::EINTR
+                && unix.as_deref().is_some_and(received_shut)
+                && crate::sys::thread::current()
+                    .is_some_and(|th| !crate::sys::signal::interrupted(th))
+            {
+                continue;
+            }
             return -(err as i64);
         }
         break nfd;
@@ -657,6 +700,19 @@ pub fn shutdown(a: [u64; 6]) -> i64 {
     };
     if a[1] > 2 {
         return -(EINVAL as i64);
+    }
+    if let Some(s) = any_sock(&input).filter(|s| s.tcp() && s.listening.load(Ordering::Relaxed)) {
+        // `inet_shutdown` of a `TCP_LISTEN` socket: a send shutdown alone
+        // does nothing.
+        if a[1] == libc::SHUT_WR as u64 {
+            return 0;
+        }
+        let r = super::listener::disconnect(&s, input.fd());
+        if r == 0 {
+            crate::sys::epoll::wake_kept(&s);
+            super::shutdown_wait::wake(&s, false);
+        }
+        return r;
     }
     // SAFETY: SHUT_RD/WR/RDWR agree.
     let r = errno::check(unsafe { libc::shutdown(input.fd(), a[1] as i32) } as i64);

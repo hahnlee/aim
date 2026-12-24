@@ -750,6 +750,75 @@ static void shutdown_wakes_receive_and_poll(void) {
   }
 }
 
+static void* accepter(void* arg) {
+  struct blocked* b = arg;
+  b->result = accept(b->fd, NULL, NULL) < 0 ? -errno : 1;
+  return NULL;
+}
+
+// A receive shutdown disconnects a TCP listener (inet_shutdown): accept
+// fails with EINVAL, connects are refused and the queue is reset. An
+// AF_UNIX one stays a listener whose accept ends once its queue is empty.
+static void shutdown_ends_accept(void) {
+  for (int unix_ = 0; unix_ < 2; unix_++) {
+    struct sockaddr_storage a = {0};
+    socklen_t al;
+    if (unix_) al = path_addr((struct sockaddr_un*)&a, "stop");
+    else *(struct sockaddr_in*)&a = (struct sockaddr_in){.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}, al = sizeof(struct sockaddr_in);
+    int l = socket(a.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0), c = socket(a.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    CHECK(bind(l, (struct sockaddr*)&a, al) == 0 && listen(l, 4) == 0);
+    if (!unix_) CHECK(getsockname(l, (struct sockaddr*)&a, &al) == 0);
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event e = {.events = EPOLLIN};
+    CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, l, &e) == 0);
+    struct blocked b = {.fd = l, .result = -2}, p = {.how = POLL, .fd = l, .result = -2};
+    struct waiter w = {.ep = ep};
+    pthread_t t[3];
+    CHECK(shutdown(l, SHUT_WR) == 0);
+    CHECK(pthread_create(&t[0], NULL, accepter, &b) == 0);
+    CHECK(pthread_create(&t[1], NULL, block, &p) == 0);
+    CHECK(pthread_create(&t[2], NULL, epoll_waiter, &w) == 0);
+    usleep(50000);
+    CHECK(__atomic_load_n(&b.result, __ATOMIC_SEQ_CST) == -2 && __atomic_load_n(&p.result, __ATOMIC_SEQ_CST) == -2);
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    CHECK(shutdown(l, SHUT_RDWR) == 0);
+    for (int i = 0; i < 3; i++) CHECK(pthread_join(t[i], NULL) == 0);
+    CHECK(ms_since(&start) < 1000 && b.result == -EINVAL);
+    CHECK(p.result == 1 && p.revents == (unix_ ? POLLIN | POLLHUP : POLLHUP));
+    CHECK(w.result == 1 && w.event.events == (unix_ ? EPOLLIN | EPOLLHUP : EPOLLHUP));
+    CHECK(accept(l, NULL, NULL) == -1 && errno == EINVAL);
+    CHECK(fcntl(l, F_SETFL, O_NONBLOCK) == 0);
+    CHECK(accept(l, NULL, NULL) == -1 && errno == (unix_ ? EAGAIN : EINVAL));
+    int on = -1;
+    socklen_t ol = sizeof on;
+    CHECK(getsockopt(l, SOL_SOCKET, SO_ACCEPTCONN, &on, &ol) == 0 && on == unix_);
+    if (!unix_) {
+      CHECK(connect(c, (struct sockaddr*)&a, al) == -1 && errno == ECONNREFUSED);
+      CHECK(shutdown(l, SHUT_RDWR) == -1 && errno == ENOTCONN);
+    }
+    close(ep);
+    close(c);
+    close(l);
+
+    // A connection queued already.
+    l = socket(a.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0), c = socket(a.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (unix_) al = path_addr((struct sockaddr_un*)&a, "stop2");
+    else ((struct sockaddr_in*)&a)->sin_port = 0;
+    CHECK(bind(l, (struct sockaddr*)&a, al) == 0 && listen(l, 4) == 0);
+    CHECK(getsockname(l, (struct sockaddr*)&a, &al) == 0 && connect(c, (struct sockaddr*)&a, al) == 0);
+    usleep(20000);
+    CHECK(shutdown(l, SHUT_RD) == 0);
+    int s = accept(l, NULL, NULL);
+    char byte;
+    if (unix_) CHECK(s >= 0 && write(s, "x", 1) == 1 && read(c, &byte, 1) == 1);
+    else CHECK(s == -1 && errno == EINVAL && read(c, &byte, 1) == -1 && errno == ECONNRESET);
+    if (s >= 0) close(s);
+    close(c);
+    close(l);
+  }
+}
+
 static void options(void) {
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
   int sz = 65536;
@@ -903,6 +972,7 @@ int main(int argc, char** argv) {
   RUN(send_after_shutdown);
   RUN(shutdown_wakes_epoll);
   RUN(shutdown_wakes_receive_and_poll);
+  RUN(shutdown_ends_accept);
   RUN(options);
   RUN(inet_loopback);
   RUN(inet_connect_again);
