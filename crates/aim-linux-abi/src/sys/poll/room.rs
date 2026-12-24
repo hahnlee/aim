@@ -1,6 +1,5 @@
 //! AF_UNIX datagram sockets polled for writing, whose peer may be full.
 
-use super::*;
 use crate::sys::fdtab::{Kind, Pinned};
 
 /// Those of a poll set, as their index and the host events asked.

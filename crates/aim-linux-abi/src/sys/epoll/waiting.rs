@@ -2,6 +2,7 @@
 
 use super::ctl::{
     WRITABLE, bits, kept_bits, kept_interests, needs_peer, poll_ms, polled_files, signal_interests,
+    watched_signals,
 };
 use super::interest::{apply, changes, guest_event, kev, pty_changes};
 use super::*;
@@ -208,7 +209,7 @@ pub(super) fn wait(
         // changed them, or reported or disabled one, since the last wait.
         let signals = signal_interests(&ep);
         let kept = kept_interests(&ep);
-        let polled = polled_files(&ep);
+        let mut polled = polled_files(&ep);
         let mut wait = if kept.is_empty() && polled.ready.is_empty() {
             left
         } else {
@@ -223,13 +224,11 @@ pub(super) fn wait(
             });
             ms
         });
-        let polling = if signals.is_empty() {
+        let watched = watched_signals(&ep);
+        let nested = watched.len() > signals.len();
+        let polling = if watched.is_empty() {
             None
         } else {
-            let watched = signals
-                .iter()
-                .map(|(_, description, seen)| (Arc::clone(description), *seen))
-                .collect();
             match crate::sys::signalfd::Polling::begin(watched) {
                 Ok(polling) => polling,
                 Err(error) => return -(error as i64),
@@ -377,6 +376,11 @@ pub(super) fn wait(
         };
         // SAFETY: the kernel filled n entries.
         unsafe { kevs.set_len(n as usize) };
+        // The signal that woke the wait may also have fired the knote of
+        // the epoll that watches it: one edge.
+        if nested && woke {
+            polled = polled_files(&ep);
+        }
         let mut edges = Vec::new();
         let (mut found, rearm) = ready(
             &ep,
@@ -460,7 +464,7 @@ fn ready(
     limit: usize,
     signals: &[(i32, Arc<crate::sys::signalfd::SignalFd>, u64)],
     kept: &[(i32, crate::sys::net::Kept)],
-    polled: &[(i32, u32, u32)],
+    polled: &[(i32, u32, u64)],
     mut edges: Option<&mut Vec<(i32, i16)>>,
 ) -> (Vec<(i32, u32, u64)>, Vec<libc::kevent>) {
     let mut out: Vec<(i32, u32, u64)> = Vec::with_capacity(kevs.len().min(limit));
@@ -630,10 +634,10 @@ fn ready(
             continue;
         }
         // Read again under the lock: another waiter may have reported it.
-        if b == 0 || i.disabled || i.edge_reported(kept.generation) || out.len() == limit {
+        if b == 0 || i.disabled || i.edge_reported(kept.generation.into()) || out.len() == limit {
             continue;
         }
-        i.reported = Some(kept.generation);
+        i.reported = Some(kept.generation.into());
         if i.events & EPOLLONESHOT != 0 {
             i.disabled = true;
             rearm.extend(changes(fd, None, None, Some(&*i)));

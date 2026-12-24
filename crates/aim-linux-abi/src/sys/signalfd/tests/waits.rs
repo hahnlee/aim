@@ -210,6 +210,116 @@ fn a_directed_signal_wakes_the_waiting_thread() {
     }
 }
 
+/// `ep_eventpoll_poll` runs `signalfd_poll` in the context of the thread
+/// that polls the epoll, or waits on one that watches it, at any depth.
+#[test]
+fn a_nested_signalfd_is_read_as_the_waiter() {
+    if isolated("waits::a_nested_signalfd_is_read_as_the_waiter") {
+        return;
+    }
+    let _view = crate::vfs::test_view();
+    context();
+    let mask = 1u64 << 34;
+    block(mask);
+    let fd = create(mask, NONBLOCK);
+    let inner = epoll_with(fd, 0x1);
+    let outer = epoll_with(inner, 0x1);
+    let outermost = epoll_with(outer, 0x1);
+    let all = |ms| {
+        [
+            polled(inner, ms),
+            selected(inner, ms),
+            epoll_for(outer, ms),
+            polled(outer, ms),
+            epoll_for(outermost, ms),
+        ]
+    };
+    let (queued, done) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let other = std::thread::spawn(move || {
+        context();
+        block(mask);
+        queue(35, 1, true);
+        queued.0.send(()).unwrap();
+        done.1.recv().unwrap();
+        // It is this thread's to see.
+        assert_eq!((polled(inner, 0), epoll_for(outermost, 0)), (1, 1));
+        let mut bytes = [0u8; RECORD];
+        assert_eq!((receive(fd, &mut bytes), value(&bytes)), (128, 1));
+    });
+    queued.1.recv().unwrap();
+    assert_eq!(all(0), [0; 5]);
+    sleeps(500, 0, || all(100).iter().sum());
+    let mut bytes = [0u8; RECORD];
+    queue(35, 2, true);
+    assert_eq!(all(0), [1; 5]);
+    // A wait for nothing the inner epoll reports sleeps on.
+    assert_eq!(poll_events(inner, libc::POLLOUT), (0, 0));
+    assert_eq!((receive(fd, &mut bytes), value(&bytes)), (128, 2));
+    assert_eq!(all(0), [0; 5]);
+    done.0.send(()).unwrap();
+    other.join().unwrap();
+    let tid = sys::thread::gettid() as u64;
+    let waits: [(fn(i64, i64) -> i64, i64); 5] = [
+        (polled, inner),
+        (selected, inner),
+        (epoll_for, outer),
+        (polled, outer),
+        (epoll_for, outermost),
+    ];
+    for (wait, target) in waits {
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            directed(tid, 35, 4);
+        });
+        sleeps(50, 1, || wait(target, 5000));
+        sender.join().unwrap();
+        assert_eq!((receive(fd, &mut bytes), value(&bytes)), (128, 4));
+    }
+    for fd in [fd, inner, outer, outermost] {
+        assert_eq!(fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    }
+}
+
+/// An edge-triggered interest in an epoll reports a signalfd it watches
+/// once for each signal sent, whichever queue holds it.
+#[test]
+fn epoll_edges_on_a_nested_signalfd() {
+    if isolated("waits::epoll_edges_on_a_nested_signalfd") {
+        return;
+    }
+    let _view = crate::vfs::test_view();
+    context();
+    let mask = 1u64 << 34;
+    block(mask | 1 << 35);
+    let fd = create(mask, NONBLOCK);
+    let inner = epoll_with(fd, 0x1);
+    let edge = epoll_with(inner, 0x1 | 1 << 31);
+    let mut bytes = [0u8; RECORD];
+    for thread in [true, false] {
+        queue(35, 1, thread);
+        assert_eq!((epoll_for(edge, 0), epoll_for(edge, 0)), (1, 0));
+        sleeps(100, 0, || epoll_for(edge, 100));
+        queue(36, 1, false);
+        assert_eq!((epoll_for(edge, 0), epoll_for(edge, 0)), (1, 0));
+        assert_eq!((receive(fd, &mut bytes), value(&bytes)), (128, 1));
+    }
+    // Blocked, where the token and the inner epoll both wake the wait.
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        queue(35, 2, false);
+    });
+    assert_eq!(epoll_for(edge, 5000), 1);
+    sender.join().unwrap();
+    sleeps(100, 0, || epoll_for(edge, 100));
+    // An inner edge its own wait took is not readable to a poll.
+    let taken = epoll_with(fd, 0x1 | 1 << 31);
+    assert_eq!((polled(taken, 0), epoll_for(taken, 0)), (1, 1));
+    sleeps(100, 0, || polled(taken, 100));
+    for fd in [fd, inner, edge, taken] {
+        assert_eq!(fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    }
+}
+
 /// Edge-triggered and one-shot epoll on this thread's own signal: it
 /// is reported again only after a newer wakeup (`ep_poll_callback`),
 /// or once.

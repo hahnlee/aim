@@ -102,8 +102,9 @@ fn asked_events(kind: Option<&super::fdtab::Kind>, pipe: Option<Pipe>, asked: i1
 }
 
 /// Register the calling thread as a poller of the signalfds among `pins`
-/// polled for POLLIN, the only event they report, whose readiness counts
-/// its own pending signals, and add its wake token to `host`.
+/// polled for POLLIN, the only event they report, and of those the epolls
+/// among them watch, whose readiness counts its own pending signals, and
+/// add its wake token to `host`.
 fn watch_signals(
     pins: &[Option<super::fdtab::Pinned>],
     host: &mut Vec<libc::pollfd>,
@@ -111,10 +112,14 @@ fn watch_signals(
     let watched: Vec<_> = pins
         .iter()
         .zip(host.iter())
-        .filter(|(_, h)| h.events & POLLIN != 0)
-        .filter_map(|(pin, _)| match pin.as_ref()?.kind() {
-            Some(super::fdtab::Kind::Signal(description)) => Some((description.clone(), 0)),
-            _ => None,
+        .flat_map(|(pin, h)| match pin.as_ref().and_then(|pin| pin.kind()) {
+            Some(super::fdtab::Kind::Signal(description)) if h.events & POLLIN != 0 => {
+                vec![(description.clone(), 0)]
+            }
+            Some(super::fdtab::Kind::Epoll(ep)) if h.events & (POLLIN | POLLRDNORM) != 0 => {
+                super::epoll::watched_signals(ep)
+            }
+            _ => Vec::new(),
         })
         .collect();
     if watched.is_empty() {

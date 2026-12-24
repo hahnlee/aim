@@ -50,8 +50,11 @@ signal pending for the process or for the polling (epoll: waiting) thread itself
 as `signalfd_poll`; a signal pending on another thread neither makes it readable
 nor wakes the wait. Edge-triggered epoll reports it again after a newer signal
 or mask change, not after a read.
-A poll of an epoll fd, or a nested epoll, sees only the process's signals. Waits
-read the mask when they look, as a blocked read does whenever a signal is sent
+A poll or select of an epoll fd, or an epoll watching one, reads the signalfds
+in it the same way, at any depth, as `ep_eventpoll_poll` polls its items for the
+thread that asks (#2687): a kqueue is readable by the signalfd's socket alone,
+which holds only the process's signals, so such a wait also watches its thread's
+wake token. Waits read the mask when they look, as a blocked read does whenever a signal is sent
 to the process. Fork and host exec give each process its own readiness under the
 same fds. Each process maps the same anonymous POSIX shared memory object
 and reads or updates its atomic 64-bit mask without file I/O. The final
