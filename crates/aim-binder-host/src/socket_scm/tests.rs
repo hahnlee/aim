@@ -916,3 +916,29 @@ fn death_proof(preauth: bool) {
         "last queued carrier SIGKILL did not wake real blocking peer without an extra DRAIN"
     );
 }
+/// A client that is gone leaves neither its socket nor its thread behind.
+#[test]
+fn socket_scm_service_forgets_a_client_that_closed() {
+    let service = Service::start().unwrap();
+    let connect = || {
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&service.endpoint().path));
+        let stream = UnixStream::connect(path).unwrap();
+        authenticate(stream.as_raw_fd(), service.endpoint()).unwrap();
+        stream
+    };
+    let live = connect();
+    for _ in 0..16 {
+        drop(connect());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while service.streams.lock().unwrap().len() > 1 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    // A worker finishes just after its client is forgotten.
+    while service.workers.lock().unwrap().len() > 2 {
+        assert!(std::time::Instant::now() < deadline);
+        drop(connect());
+    }
+    drop((live, service));
+}

@@ -159,29 +159,31 @@ pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
     let (copy, owner) = capture(fd)?;
     let socket = owner.ok_or(61)?;
     let receipt = aim_storage::socket_inode::Receipt::mint(copy.as_raw_fd()).map_err(io_error)?;
-    let mut table = lock(receipt)?;
     let identity = super::super::cred::current();
-    write(
-        &mut table,
-        Attr {
-            uid: Some(identity.uid[3]),
-            gid: Some(identity.gid[3]),
-            mode: Some(0o777),
-        },
-    )?;
-    if let Family::Inet(options) = &socket.family {
-        // Allocation receipt identity carries socket cgroup ownership across
-        // SCM_RIGHTS/binder adoption; never reconstruct it from the receiver.
-        if let Err(e) = table.publish_groups(&options.bpf_groups.lock().unwrap().join("\n")) {
-            table.remove().map_err(io_error)?;
-            return Err(io_error(e));
-        }
-    }
+    let record = aim_storage::socket_inode::Record {
+        uid: identity.uid[3],
+        gid: identity.gid[3],
+        mode: 0o777,
+    };
+    // Allocation receipt identity carries socket cgroup ownership across
+    // SCM_RIGHTS/binder adoption; never reconstruct it from the receiver.
+    let groups = match &socket.family {
+        Family::Inet(options) => Some(options.bpf_groups.lock().unwrap().join("\n")),
+        _ => None,
+    };
     let mut owner = socket.inode_allocation.lock().unwrap();
     if owner.is_some() {
         return Err(EIO);
     }
-    share(&socket, &mut table)?;
+    let slot = Locked::allocate(
+        &directory(),
+        receipt,
+        record,
+        groups.as_deref(),
+        Some(&socket.state.own),
+    )
+    .map_err(io_error)?;
+    let _ = socket.state.shared.set(slot);
     *owner = Some(receipt);
     Ok(())
 }

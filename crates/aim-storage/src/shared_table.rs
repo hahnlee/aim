@@ -34,6 +34,29 @@ impl<const N: usize> MemoryStripe<N> {
         })
     }
 
+    /// Removes the records `keep` refuses, by position and bytes.
+    pub(crate) fn retain(
+        &mut self,
+        mut keep: impl FnMut(usize, &[u8; N]) -> bool,
+    ) -> io::Result<()> {
+        let base = self.0.data();
+        for i in 0..self.0.len() / Self::STRIDE {
+            // SAFETY: as for `find`.
+            let selector = unsafe { &*base.cast::<AtomicU64>().add(i) };
+            let bank = match selector.load(Ordering::Acquire) as u32 {
+                0 => break,
+                3 => continue,
+                n @ (1 | 2) => n as usize - 1,
+                _ => return Err(io::Error::from_raw_os_error(libc::EIO)),
+            };
+            let bytes = unsafe { &*base.add(Self::DATA).cast::<[u8; N]>().add(2 * i + bank) };
+            if !keep(i, bytes) {
+                selector.store(3, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
     // The low word is the selector, the high word the record's first four
     // bytes. Publishing them together prevents stale hits after a crash.
     pub(crate) fn find<T>(

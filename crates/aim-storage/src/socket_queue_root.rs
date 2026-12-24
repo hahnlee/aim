@@ -185,13 +185,13 @@ impl SocketQueueRoot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::{Read, Write},
         os::fd::{AsFd, FromRawFd},
     };
-    fn send(socket: &UnixStream, fd: BorrowedFd<'_>) {
+    pub(crate) fn send(socket: &UnixStream, fd: BorrowedFd<'_>) {
         let mut control = [0usize; 4];
         let byte = [1u8];
         let mut iov = libc::iovec {

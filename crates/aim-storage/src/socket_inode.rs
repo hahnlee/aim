@@ -1,7 +1,13 @@
 //! Socket inode allocation shared by native init and the Linux syscall owner.
 use crate::shared_table::{Kind, MemoryStripe, Records};
 use crate::socket_state::{Slot, SocketState};
-use std::{io, os::fd::RawFd, path::Path};
+use std::{io, os::fd::RawFd, path::Path, sync::atomic::Ordering::Relaxed};
+
+mod sweep;
+pub(crate) use sweep::Sweep;
+
+/// sizeof(struct socket_fdinfo).
+const INFO: usize = 792;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub inode: u64,
@@ -15,16 +21,23 @@ pub fn sole_reference(fd: RawFd, receipt: Receipt) -> bool {
     socket_info(fd).is_ok_and(|(identity, shared)| identity == receipt.identity && !shared)
 }
 fn socket_info(fd: RawFd) -> io::Result<(Identity, bool)> {
-    let mut bytes = [0u8; 792];
-    let size =
-        unsafe { libc::proc_pidfdinfo(libc::getpid(), fd, 3, bytes.as_mut_ptr().cast(), 792) };
+    let mut bytes = [0u8; INFO];
+    let size = unsafe {
+        libc::proc_pidfdinfo(
+            libc::getpid(),
+            fd,
+            3,
+            bytes.as_mut_ptr().cast(),
+            INFO as i32,
+        )
+    };
     if size < 0 {
         return Err(io::Error::last_os_error());
     }
-    if size != 792 {
+    if size != INFO as i32 {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
-    let cookie = u64::from_ne_bytes(bytes[160..168].try_into().unwrap());
+    let cookie = cookie(&bytes);
     if cookie == 0 {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
@@ -38,6 +51,18 @@ fn socket_info(fd: RawFd) -> io::Result<(Identity, bool)> {
         },
         shared,
     ))
+}
+/// Nanoseconds, for every process.
+fn now() -> u64 {
+    // SAFETY: an all-zero timespec is valid.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: the clock into a local.
+    unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+/// `soi_so`.
+fn cookie(info: &[u8; INFO]) -> u64 {
+    u64::from_ne_bytes(info[160..168].try_into().unwrap())
 }
 /// A trusted allocation receipt travels with the actual socket capability.
 /// The opaque Darwin address cookie alone is never an adoption credential.
@@ -138,6 +163,40 @@ pub struct Table {
     receipt: Receipt,
 }
 impl Table {
+    /// Records a new socket, an INET one with its cgroups, and the state it
+    /// starts with, if known.
+    pub fn allocate(
+        dir: &Path,
+        receipt: Receipt,
+        record: Record,
+        groups: Option<&str>,
+        state: Option<&SocketState>,
+    ) -> io::Result<Slot> {
+        let mut table = Self::lock(dir, receipt)?;
+        table.write(record)?;
+        if let Some(groups) = groups
+            && let Err(error) = table.publish_groups(groups)
+        {
+            table.remove()?;
+            return Err(error);
+        }
+        let slot = table.slot()?;
+        if let Some(state) = state {
+            slot.fill(state);
+        }
+        drop(table);
+        // The socket is allocated even if the others' records stay.
+        if sweep::due(&slot)
+            && let Err(error) = sweep::sweep(dir)
+        {
+            eprintln!("socket inode sweep failed: {error}");
+        }
+        Ok(slot)
+    }
+    /// When the record was last written.
+    fn written(bytes: &[u8; BLOCK]) -> u64 {
+        u64::from_le_bytes(bytes[60..68].try_into().unwrap())
+    }
     pub fn lock(dir: &Path, receipt: Receipt) -> io::Result<Self> {
         let records = match Records::open(dir, Kind::Sockets, true) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -167,6 +226,7 @@ impl Table {
     /// the socket has filled it yet.
     pub fn state(&mut self, state: &SocketState) -> io::Result<Slot> {
         let slot = self.slot()?;
+        slot.suspect.store(false, Relaxed);
         slot.fill(state);
         Ok(slot)
     }
@@ -259,6 +319,7 @@ impl Table {
         let bytes = update.map(|record| {
             let mut bytes = [0; BLOCK];
             bytes[..60].copy_from_slice(&encode(receipt, record));
+            bytes[60..68].copy_from_slice(&now().to_le_bytes());
             bytes
         });
         self.stripe.access(bytes.as_ref(), remove, |bytes| {
@@ -273,12 +334,12 @@ impl Table {
 /// Binding a pathname with another owner does not change this sockfs inode.
 pub fn allocated(runtime: &Path, fd: RawFd, fsuid: u32, fsgid: u32) -> io::Result<Receipt> {
     let receipt = Receipt::mint(fd)?;
-    let dir = runtime;
-    Table::lock(&dir, receipt)?.write(Record {
+    let record = Record {
         uid: fsuid,
         gid: fsgid,
         mode: 0o777,
-    })?;
+    };
+    Table::allocate(runtime, receipt, record, None, None)?;
     Ok(receipt)
 }
 
