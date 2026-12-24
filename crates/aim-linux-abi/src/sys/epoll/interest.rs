@@ -17,8 +17,10 @@ pub(super) struct Interest {
     /// interest in an unconnected TCP socket was reported at since its
     /// last change: only a `shutdown` queues it again (`sk_state_change`)
     /// until the socket leaves `TCP_CLOSE`. Some(0) once an edge-triggered
-    /// interest in a bpf map or the kernel log was ([`polled_files`]).
-    pub(super) reported: Option<u32>,
+    /// interest in a bpf map or the kernel log was ([`polled_files`]). In an
+    /// epoll, the [`crate::sys::signalfd::notified`] count one of its
+    /// signalfds was reported at.
+    pub(super) reported: Option<u64>,
     /// An AF_UNIX datagram socket's, found full at its peer
     /// ([`crate::sys::net::full`]), but for an edge: its EVFILT_WRITE knote
     /// is disabled if it fires, and added again once there is room.
@@ -32,7 +34,7 @@ impl Interest {
 
     /// Whether an edge-triggered interest in an unconnected socket was
     /// reported at its `shutdown`s already.
-    pub(super) fn edge_reported(&self, shutdown: u32) -> bool {
+    pub(super) fn edge_reported(&self, shutdown: u64) -> bool {
         self.events & EPOLLET != 0 && self.reported == Some(shutdown)
     }
     pub(super) fn wants_read(&self) -> bool {

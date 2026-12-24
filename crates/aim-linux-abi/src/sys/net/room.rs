@@ -5,7 +5,7 @@
 //! connected back. A refused send is remembered here with what the queue
 //! held, and polled until the peer has read from it.
 
-use super::query_options::{SBI_CC, SOCKET_FDINFO, SOI_PCB, socket_info_of};
+use super::query_options::{SBI_CC, SOI_PCB, socket_info_of};
 use super::send::unix_peer;
 use super::*;
 use std::sync::atomic::AtomicU32;

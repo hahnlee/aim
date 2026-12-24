@@ -12,8 +12,8 @@
 //! - A signalfd's socket shows only the process's pending signals. An
 //!   epoll_wait reads each signalfd in its interest list as the waiter
 //!   (`ep_item_poll` runs `signalfd_poll` in the waiter's context), waiting
-//!   on the kqueue and its thread's wake token together. A poll of the
-//!   epoll fd, or an epoll watching it, sees only the socket.
+//!   on the kqueue and its thread's wake token together. So does a poll of
+//!   the epoll fd, or a wait on an epoll watching it (`ep_eventpoll_poll`).
 //! - The interest list is kept here too: Darwin does not inherit kqueues
 //!   across fork, so a fork child rebuilds each one on the same fd number.
 //!   Closing an fd drops its knotes and invalidates its saved interests.
@@ -34,7 +34,9 @@ mod interest;
 mod waiting;
 
 use ctl::control;
-pub(super) use ctl::{missing_target, observes_sockets, polled, wake_full, wake_kept};
+pub(super) use ctl::{
+    missing_target, observes_sockets, polled, wake_full, wake_kept, watched_signals,
+};
 pub(super) use edges::{
     consume_edges, load_edges, remote, restore_edges, save_edges, save_edges_for,
 };

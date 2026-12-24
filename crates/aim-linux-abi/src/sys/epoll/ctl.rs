@@ -314,6 +314,42 @@ pub(super) fn signal_interests(ep: &Epoll) -> Vec<(i32, Arc<crate::sys::signalfd
         .collect()
 }
 
+/// The signalfds a poll of `ep` looks at in the calling thread's context,
+/// its own and those of the epolls it watches (`ep_eventpoll_poll`), each
+/// with the count it was last reported at along an edge-triggered interest.
+pub(in crate::sys) fn watched_signals(
+    ep: &Epoll,
+) -> Vec<(Arc<crate::sys::signalfd::SignalFd>, u64)> {
+    let mut watched: Vec<_> = signal_interests(ep)
+        .into_iter()
+        .map(|(_, description, seen)| (description, seen))
+        .collect();
+    for (fd, i) in armed(ep) {
+        if i.events & (EPOLLIN | EPOLLRDNORM) != 0
+            && let Some(Kind::Epoll(child)) = fdtab::get(fd)
+        {
+            let reported = i.reported.filter(|_| i.events & EPOLLET != 0).unwrap_or(0);
+            watched.extend(
+                watched_signals(&child)
+                    .into_iter()
+                    .map(|(description, seen)| (description, seen.max(reported))),
+            );
+        }
+    }
+    watched
+}
+
+/// The interests of `ep` that are neither disabled nor in a closed fd.
+fn armed(ep: &Epoll) -> Vec<(i32, Interest)> {
+    ep.interest
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(fd, i)| !i.disabled && i.current(**fd))
+        .map(|(fd, i)| (*fd, *i))
+        .collect()
+}
+
 /// What interest `i` reports of `kept`: no EPOLLERR of a kept error to
 /// an edge-triggered one, which no wakeup queued.
 pub(super) fn kept_bits(kept: &crate::sys::net::Kept, i: &Interest) -> u32 {
@@ -329,22 +365,15 @@ pub(super) fn kept_bits(kept: &crate::sys::net::Kept, i: &Interest) -> u32 {
 /// ([`crate::sys::net::kept`]), which no knote fires for, that are to be
 /// reported.
 pub(super) fn kept_interests(ep: &Epoll) -> Vec<(i32, crate::sys::net::Kept)> {
-    let interests: Vec<(i32, Interest)> = ep
-        .interest
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(fd, i)| !i.disabled && i.current(**fd))
-        .map(|(fd, i)| (*fd, *i))
-        .collect();
-    interests
+    armed(ep)
         .into_iter()
         .filter_map(|(fd, i)| {
             let kept = match fdtab::get(fd) {
                 Some(Kind::Sock(s)) => crate::sys::net::kept(&s, fd)?,
                 _ => return None,
             };
-            (kept_bits(&kept, &i) != 0 && !i.edge_reported(kept.generation)).then_some((fd, kept))
+            (kept_bits(&kept, &i) != 0 && !i.edge_reported(kept.generation.into()))
+                .then_some((fd, kept))
         })
         .collect()
 }
@@ -356,56 +385,74 @@ pub(super) const WRITABLE: u32 = EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
 #[derive(Default)]
 pub(super) struct Polled {
     /// The interests to report, as (fd, events, what they are reported at).
-    pub(super) ready: Vec<(i32, u32, u32)>,
+    pub(super) ready: Vec<(i32, u32, u64)>,
     /// Whether a named FIFO's end, whose hangup wakes no wait, is watched,
     /// or a socket whose full peer's next read wakes none.
     pub(super) unwatched: bool,
+    /// The [`crate::sys::signalfd::notified`] count a signalfd was found
+    /// readable at, 0 for none.
+    notified: u64,
 }
 
 /// The armed interests of `ep` in a bpf map or the kernel log with events
 /// its poll ([`crate::sys::bpf::poll`], [`crate::sys::kmsg::poll`]) reports
 /// now, in `/dev/random`, in a named FIFO whose other end is gone, in an
-/// AF_UNIX datagram socket whose peer was full, or in an epoll with such interests, which no knote fires for, and what they are reported at: read
-/// on each wait, as `ep_send_events` polls a level-triggered item again. An
-/// edge-triggered one is reported once after its change, and again for
-/// each further record of the log or hangup of the FIFO; no producer of a
-/// map runs to wake it.
+/// AF_UNIX datagram socket whose peer was full, or in an epoll with such
+/// interests or a signalfd readable for the calling thread, which no knote
+/// fires for, and what they are reported at: read on each wait, as
+/// `ep_send_events` polls a level-triggered item again. An edge-triggered
+/// one is reported once after its change, and again for each further record
+/// of the log, hangup of the FIFO or signal sent; no producer of a map runs
+/// to wake it. The signalfds of `ep` itself are [`signal_interests`].
 pub(super) fn polled_files(ep: &Epoll) -> Polled {
-    polled_among(ep, &mut std::collections::HashSet::new())
+    polled_among(ep, false)
 }
 
-/// Whether an epoll has interests only [`polled_files`] finds ready, and
-/// whether it is to be looked at again.
+/// Whether a poll of an epoll finds interests ready that no knote fires
+/// for, a signalfd's among them, and whether it is to be looked at again.
 pub(in crate::sys) fn polled(ep: &Epoll) -> (bool, bool) {
-    let polled = polled_files(ep);
+    let polled = polled_among(ep, true);
     (!polled.ready.is_empty(), polled.unwatched)
 }
 
-fn polled_among(ep: &Epoll, seen: &mut std::collections::HashSet<usize>) -> Polled {
+/// [`polled_files`], with the signalfds of `ep` when it is `nested`: looked
+/// at by a poll of it, not by a wait on it.
+fn polled_among(ep: &Epoll, nested: bool) -> Polled {
     let mut polled = Polled::default();
-    if !seen.insert(ep as *const Epoll as usize) {
-        return polled;
-    }
-    let interests: Vec<(i32, Interest)> = ep
-        .interest
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(_, i)| !i.disabled)
-        .map(|(fd, i)| (*fd, *i))
-        .collect();
-    for (fd, i) in interests {
+    for (fd, i) in armed(ep) {
         let (events, at) = match fdtab::get(fd) {
             Some(Kind::Bpf(_)) => match crate::sys::bpf::poll(fd) {
                 Some(events) => (events, 0),
                 None => continue,
             },
-            Some(Kind::Kmsg(open)) => crate::sys::kmsg::poll(fd, &open),
+            Some(Kind::Kmsg(open)) => {
+                let (events, next) = crate::sys::kmsg::poll(fd, &open);
+                (events, next.into())
+            }
+            Some(Kind::Signal(description)) if nested => {
+                let notified = crate::sys::signalfd::notified();
+                if i.events & EPOLLET != 0 && notified <= i.seen
+                    || !crate::sys::signalfd::ready(&description)
+                {
+                    continue;
+                }
+                polled.notified = notified;
+                (EPOLLIN, notified)
+            }
             Some(Kind::Epoll(child)) => {
-                let child = polled_among(&child, seen);
+                let child = polled_among(&child, true);
                 polled.unwatched |= child.unwatched;
+                polled.notified = polled.notified.max(child.notified);
+                if child.ready.is_empty() && i.reported.is_some_and(|at| at != 0) {
+                    // The signal it was reported for may be another
+                    // thread's: only a newer one is another edge.
+                    continue;
+                }
                 let ready = !child.ready.is_empty();
-                (if ready { EPOLLIN | EPOLLRDNORM } else { 0 }, 0)
+                (
+                    if ready { EPOLLIN | EPOLLRDNORM } else { 0 },
+                    child.notified,
+                )
             }
             kind if let Some(events) = devices::always(fd, kind.as_ref()) => (events as u32, 0),
             Some(Kind::Sock(s)) if i.wants_write() => match crate::sys::net::full(&s, fd) {
@@ -419,17 +466,17 @@ fn polled_among(ep: &Epoll, seen: &mut std::collections::HashSet<usize>) -> Poll
                     }
                     continue;
                 }
-                Some((false, refusal)) => (WRITABLE, refusal),
+                Some((false, refusal)) => (WRITABLE, refusal.into()),
                 None if i.stalled => (WRITABLE, 0),
                 None => continue,
             },
             Some(_) => continue,
             None => match crate::sys::poll::pipe(fd, None).filter(|pipe| pipe.unwatched()) {
-                Some(pipe) if i.current(fd) => {
+                Some(pipe) => {
                     polled.unwatched = true;
                     (pipe.widowed(fd) as u32, 0)
                 }
-                _ => continue,
+                None => continue,
             },
         };
         let events = events & (i.events | EPOLLERR | EPOLLHUP);
