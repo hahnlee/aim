@@ -427,21 +427,31 @@ impl InodeLocks<'_> {
     fn released(&self, process: Option<Process>) -> io::Result<()> {
         let bucket = self.bucket();
         bucket.changes.fetch_add(1, SeqCst);
-        if bucket.sleeping.swap(0, SeqCst) == 0 {
+        if bucket.sleeping.load(SeqCst) == 0 {
             return Ok(());
         }
-        if let Some(process) = process {
-            let _gate = enter(&self.table.gate, &self.table.waiting)?;
-            for wait in &self.table.waits {
-                if wait.program.load(Relaxed) != 0
-                    && wait.bucket.load(Relaxed) == self.bucket as u32
-                    && wait.blocker.load(Relaxed) == process.pid
+        let gate = enter(&self.table.gate, &self.table.waiting)?;
+        // One that waits for another stays a link, so its blocker has to
+        // come here too.
+        let mut linked = false;
+        for wait in &self.table.waits {
+            if wait.program.load(Relaxed) == 0
+                || wait.bucket.load(Relaxed) != self.bucket as u32
+                || wait.blocker.load(Relaxed) == 0
+            {
+                continue;
+            }
+            if process.is_some_and(|process| {
+                wait.blocker.load(Relaxed) == process.pid
                     && wait.blocker_born.load(Relaxed) == process.born
-                {
-                    wait.blocker.store(0, Relaxed);
-                }
+            }) {
+                wait.blocker.store(0, Relaxed);
+            } else {
+                linked = true;
             }
         }
+        bucket.sleeping.store(linked.into(), SeqCst);
+        drop(gate);
         wake_word(&bucket.changes);
         Ok(())
     }
