@@ -41,6 +41,33 @@ static void renamed(void) {
   CHECK(rmdir("sub") == 0 && unlink("file") == 0);
 }
 
+static int same(const struct stat *a, const struct stat *b) {
+  return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_uid == b->st_uid &&
+         a->st_gid == b->st_gid && a->st_mode == b->st_mode;
+}
+
+// Through its links in /proc, a directory is itself, its owner's.
+static void by_link(void) {
+  const char *links[][2] = {{"/proc/self/cwd", "."}, {"/proc/self/root", "/"}};
+  CHECK(chown(".", 1234, 5678) == 0);
+  for (int i = 0; i < 2; i++) {
+    struct stat direct, linked, opened;
+    CHECK(stat(links[i][1], &direct) == 0 && stat(links[i][0], &linked) == 0);
+    CHECK(same(&direct, &linked));
+    int fd = open(links[i][0], O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && fstat(fd, &opened) == 0 && same(&direct, &opened));
+    close(fd);
+    CHECK(open(links[i][0], O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
+    char slashed[32];
+    snprintf(slashed, sizeof slashed, "%s/", links[i][0]);
+    fd = open(slashed, O_RDONLY | O_NOFOLLOW);
+    CHECK(fd >= 0 && fstat(fd, &opened) == 0 && same(&direct, &opened));
+    close(fd);
+    CHECK(lstat(slashed, &linked) == 0 && same(&direct, &linked));
+  }
+  CHECK(chown(".", 0, 0) == 0);
+}
+
 // In a fork child and in a program it executes, as in this one.
 static void passed_on(void) {
   CHECK(is(path("a")));
@@ -152,6 +179,7 @@ int main(int argc, char **argv) {
   strcpy(base, "/data/local/tmp/cwdXXXXXX");
   if (!mkdtemp(base)) return 1;
   RUN(renamed);
+  RUN(by_link);
   RUN(passed_on);
   RUN(by_descriptor);
   RUN(removed);

@@ -47,9 +47,9 @@ const O_DSYNC: u64 = 0o10000;
 
 pub(super) const O_ASYNC: u64 = 0o20000;
 
-pub(super) const O_DIRECTORY: u64 = 0o40000;
+pub(in crate::sys) const O_DIRECTORY: u64 = 0o40000;
 
-pub(super) const O_NOFOLLOW: u64 = 0o100000;
+pub(in crate::sys) const O_NOFOLLOW: u64 = 0o100000;
 
 pub(super) const O_LARGEFILE: u64 = 0o400000;
 
@@ -171,6 +171,9 @@ fn openat_owned(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
     if flags & O_PATH != 0 {
         flags &= O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
     }
+    if flags & (O_CREAT | O_DIRECTORY) == O_CREAT | O_DIRECTORY {
+        return -(EINVAL as i64);
+    }
     // SAFETY: guest path pointer.
     let path = match guest_cstr(a[1]) {
         Ok(path) => path,
@@ -182,6 +185,9 @@ fn openat_owned(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
         return -(error as i64);
     }
     let path = path.as_slice();
+    if vfs::slashed(path) {
+        flags &= !O_NOFOLLOW;
+    }
     if flags & O_TMPFILE != 0 {
         // open(2): O_TMPFILE comes with O_DIRECTORY, without O_CREAT, and
         // with write access.
@@ -251,6 +257,9 @@ fn openat_owned(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
         Ok(r) => r,
         Err(e) => return -(e as i64),
     };
+    if flags & O_CREAT != 0 && vfs::slashed(path) {
+        return -(errno::EISDIR as i64);
+    }
     // An existing file O_CREAT | O_EXCL refuses is EEXIST; the host open
     // says so.
     if flags & O_PATH == 0
@@ -768,6 +777,9 @@ fn check_open(
     }
     if flags & O_PATH != 0 {
         return Ok(stat);
+    }
+    if flags & O_CREAT != 0 && stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        return Err(errno::EISDIR);
     }
     if stat.st_mode & libc::S_IFMT == libc::S_IFLNK && flags & O_NOFOLLOW != 0 {
         return Err(errno::ELOOP);

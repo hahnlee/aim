@@ -392,6 +392,81 @@ static void sizes_and_sync(void) {
   unlink(p("size"));
 }
 
+// A hole that starts and ends inside of blocks.
+static void hole_in_blocks(void) {
+  static char data[3 * 4096], seen[sizeof data];
+  memset(data, 'x', sizeof data);
+  int fd = make("hole", NULL), keep = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
+  off_t holes[][2] = {{0, 5}, {10, 20}, {4000, 200}, {100, 9000}, {4096, 4096}, {9000, 100000}};
+  for (int i = 0; i < 6; i++) {
+    CHECK(pwrite(fd, data, sizeof data, 0) == sizeof data);
+    CHECK(fallocate(fd, keep, holes[i][0], holes[i][1]) == 0);
+    CHECK(lseek(fd, 0, SEEK_END) == sizeof data);
+    CHECK(pread(fd, seen, sizeof seen, 0) == sizeof seen);
+    int wrong = 0;
+    for (off_t at = 0; at < sizeof seen; at++) {
+      int hole = at >= holes[i][0] && at < holes[i][0] + holes[i][1];
+      wrong += seen[at] != (hole ? 0 : 'x');
+    }
+    CHECK(wrong == 0);
+  }
+  close(fd);
+  unlink(p("hole"));
+}
+
+#define FAILS(call, error) CHECK((errno = 0, (call) == -1 && errno == (error)))
+
+// A name that ends in `/` is a directory's, through a symlink too.
+static void trailing_slashes(void) {
+  close(make("file", "x"));
+  mkdir(p("dir"), 0755);
+  symlink("file", p("to-file"));
+  symlink("dir", p("to-dir"));
+  symlink("nowhere", p("to-none"));
+  struct stat st;
+  const char* files[] = {"file/", "to-file/"};
+  for (int i = 0; i < 2; i++) {
+    const char* file = p(files[i]);
+    FAILS(open(file, O_RDONLY), ENOTDIR);
+    FAILS(stat(file, &st), ENOTDIR);
+    FAILS(lstat(file, &st), ENOTDIR);
+    FAILS(access(file, F_OK), ENOTDIR);
+    FAILS(chmod(file, 0600), ENOTDIR);
+    FAILS(truncate(file, 0), ENOTDIR);
+    FAILS(utimensat(AT_FDCWD, file, NULL, 0), ENOTDIR);
+    FAILS(readlink(file, (char[8]){0}, 8), ENOTDIR);
+    FAILS(link(file, p("new")), ENOTDIR);
+    FAILS(unlink(file), ENOTDIR);
+    FAILS(rename(file, p("new")), ENOTDIR);
+  }
+  CHECK(lstat(p("to-dir/"), &st) == 0 && S_ISDIR(st.st_mode));
+  FAILS(readlink(p("to-dir/"), (char[8]){0}, 8), EINVAL);
+  FAILS(rmdir(p("to-dir/")), ENOTDIR);
+  int fd = open(p("to-dir/"), O_RDONLY | O_NOFOLLOW);
+  CHECK(fd >= 0);
+  close(fd);
+  FAILS(stat(p("to-none/"), &st), ENOENT);
+  FAILS(rename(p("file"), p("new/")), ENOTDIR);
+  FAILS(link(p("file"), p("new/")), ENOENT);
+  FAILS(symlink("file", p("new/")), ENOENT);
+  FAILS(symlink("file", p("dir/")), EEXIST);
+  CHECK(rename(p("dir/"), p("moved/")) == 0 && mkdir(p("dir/"), 0755) == 0);
+  // Nor does open make a directory, or a file by a directory's name.
+  FAILS(open(p("new/"), O_RDWR | O_CREAT, 0600), EISDIR);
+  FAILS(open(p("dir/"), O_RDONLY | O_CREAT, 0600), EISDIR);
+  FAILS(open(p("dir"), O_RDONLY | O_CREAT, 0600), EISDIR);
+  FAILS(open(p("dir"), O_RDONLY | O_CREAT | O_EXCL, 0600), EEXIST);
+  FAILS(open(p("dir"), O_RDONLY | O_CREAT | O_DIRECTORY, 0600), EINVAL);
+  FAILS(access(p("new"), F_OK), ENOENT);
+  // A hard link of a symlink is of it, not of what it names.
+  CHECK(link(p("to-none"), p("linked")) == 0);
+  CHECK(lstat(p("linked"), &st) == 0 && st.st_mode == (S_IFLNK | 0777) && st.st_nlink == 2);
+  const char* names[] = {"file", "to-file", "to-dir", "to-none", "linked"};
+  for (int i = 0; i < 5; i++) unlink(p(names[i]));
+  rmdir(p("dir"));
+  rmdir(p("moved"));
+}
+
 // posix_fadvise(2) and readahead(2): what they refuse, and that they take
 // every range and advice they define.
 static void read_ahead(void) {
@@ -860,6 +935,8 @@ int main(int argc, char** argv) {
   RUN(rename2);
   RUN(truncate_setid);
   RUN(sizes_and_sync);
+  RUN(hole_in_blocks);
+  RUN(trailing_slashes);
   RUN(read_ahead);
   RUN(copies);
   RUN(splice_through_a_pipe);

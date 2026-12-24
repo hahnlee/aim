@@ -381,6 +381,10 @@ pub(super) fn apply_attr(a: Attr, st: &mut libc::stat) {
     if let Some(m) = a.mode {
         st.st_mode = (st.st_mode & libc::S_IFMT) | (m as u16 & 0o7777);
     }
+    // A symlink has every permission, whatever the umask it was made under.
+    if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+        st.st_mode |= 0o777;
+    }
 }
 
 /// Whether guest ownership and modes are recorded (under a path map).

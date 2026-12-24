@@ -74,7 +74,7 @@ pub(super) fn renameat2_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 
     let resolved = || {
         let old_path = guest_cstr(a[1]).map_err(|error| -(error as i64))?;
         let new_path = guest_cstr(a[3]).map_err(|error| -(error as i64))?;
-        let old = resolve_metadata(a[0] as i32, &old_path, false, id)?;
+        let old = resolve_entry(a[0] as i32, &old_path, id)?;
         let new = resolve_target(a[2], &new_path, id)?;
         check_writable(&new)?;
         // Neither is `/`, `.` or `..`.
@@ -86,6 +86,17 @@ pub(super) fn renameat2_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 
             ) {
                 return Err(-(crate::errno::EBUSY as i64));
             }
+        }
+        // Only a directory's name may end in `/`.
+        let directory = |r: &Resolved| -> Result<bool, i64> {
+            let stat = crate::sys::fs::stat_resolved(r, false)?;
+            Ok(stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+        };
+        let exchange = flags & RENAME_EXCHANGE != 0;
+        if (vfs::slashed(&old_path) || !exchange && vfs::slashed(&new_path)) && !directory(&old)?
+            || exchange && vfs::slashed(&new_path) && !directory(&new)?
+        {
+            return Err(-(crate::errno::ENOTDIR as i64));
         }
         Ok((old, new))
     };

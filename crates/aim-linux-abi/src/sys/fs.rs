@@ -29,19 +29,19 @@ pub use descriptor::{close_on_exec, close_range, dup, dup3, fcntl, ioctl, pipe2}
 pub use open::openat;
 use open::{AT_EACCESS, EROFS, image_call, resolve_as};
 pub(super) use open::{
-    AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_PATH, O_TRUNC,
-    check_writable, created_mode, open_flags_to_host, openat_as,
+    AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW, O_ACCMODE, O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK,
+    O_PATH, O_TRUNC, check_writable, created_mode, open_flags_to_host, openat_as,
 };
 #[cfg(test)]
-use open::{O_DIRECTORY, O_EXCL, O_NOFOLLOW, open_permissions, openat_host};
+use open::{O_EXCL, open_permissions, openat_host};
 pub(super) use rw::{appends, is_path_fd, read_for_copy};
 pub use rw::{pread64, pwrite64, read, write};
 use stat::attrs_host;
+pub(crate) use stat::stat_resolved;
 pub use stat::{fstat, fstatfs, newfstatat, statfs, statx};
 pub(super) use stat::{kernel_dev, position};
 pub(super) use stat::{
-    kernel_fs_magic, resolved_parent, stat_at, stat_fd, stat_fd_kernel, stat_resolved,
-    stat_resolved_parent,
+    kernel_fs_magic, resolved_parent, stat_at, stat_fd, stat_fd_kernel, stat_resolved_parent,
 };
 #[cfg(test)]
 use stat::{stat_at_as, stat_fd_guest};
