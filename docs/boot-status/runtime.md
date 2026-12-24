@@ -56,7 +56,8 @@ is ENOENT once removed, and passes through fork and exec; only `/` and
 directories the layer makes up are kept by path. The links of `/proc/<pid>/fd`
 and `cwd` and the paths in `maps` say ` (deleted)` (#3593), and name a directory
 inside a locked fscrypt directory as it is locked now (#2863). A file that keeps
-another hard link shows that name. A lookup from the descriptor of a removed
+another hard link shows that name, and a file on FUSE (`/sdcard`) the path it was
+opened by, also after a rename; its link was a socket's before. A lookup from the descriptor of a removed
 directory still goes by its path, and `.` in it is ENOENT (#3594).
 
 SCM_RIGHTS passes an eventfd, timerfd or signalfd with all the host descriptors

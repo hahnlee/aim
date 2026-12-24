@@ -80,6 +80,10 @@ pub(in crate::sys) fn fd_link(fd: i32) -> Option<String> {
     {
         return fd_guest_path(fd).ok();
     }
+    // Its host file is a connection to the FUSE server.
+    if let Some(file) = crate::sys::fuse_client::get(fd) {
+        return Some(file.guest.clone());
+    }
     if let Some((inode, _)) = crate::sys::net::proc_socket_identity(fd) {
         return Some(format!("socket:[{inode}]"));
     }
