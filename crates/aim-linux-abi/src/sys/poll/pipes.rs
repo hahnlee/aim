@@ -171,12 +171,15 @@ pub(in crate::sys) fn raise_sigpipe(fd: i32) {
 }
 
 /// Whether Darwin's poll misses an event of one of `pins`: a hangup of a
-/// named FIFO's `pipes` end, or of one an epoll watches.
+/// named FIFO's `pipes` end, the read that makes room for one of `writers`,
+/// or either of what an epoll watches.
 pub(super) fn unwatched(
+    writers: &room::Writers,
     pins: &[Option<crate::sys::fdtab::Pinned>],
     pipes: &[Option<Pipe>],
 ) -> bool {
-    pipes.iter().flatten().any(|pipe| pipe.unwatched())
+    writers.any()
+        || pipes.iter().flatten().any(|pipe| pipe.unwatched())
         || pins.iter().flatten().any(|pin| match pin.kind() {
             Some(crate::sys::fdtab::Kind::Epoll(ep)) => crate::sys::epoll::polled(ep).1,
             _ => false,

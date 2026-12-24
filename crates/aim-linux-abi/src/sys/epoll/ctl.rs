@@ -49,6 +49,7 @@ pub(super) fn control(
             disabled: false,
             seen: 0,
             reported: None,
+            stalled: false,
         })
     } else {
         None
@@ -348,19 +349,23 @@ pub(super) fn kept_interests(ep: &Epoll) -> Vec<(i32, crate::sys::net::Kept)> {
         .collect()
 }
 
+/// `unix_writable`.
+pub(super) const WRITABLE: u32 = EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND;
+
 /// What no knote of an epoll fires for ([`polled_files`]).
 #[derive(Default)]
 pub(super) struct Polled {
     /// The interests to report, as (fd, events, what they are reported at).
     pub(super) ready: Vec<(i32, u32, u32)>,
-    /// Whether a named FIFO's end, whose hangup wakes no wait, is watched.
+    /// Whether a named FIFO's end, whose hangup wakes no wait, is watched,
+    /// or a socket whose full peer's next read wakes none.
     pub(super) unwatched: bool,
 }
 
 /// The armed interests of `ep` in a bpf map or the kernel log with events
 /// its poll ([`crate::sys::bpf::poll`], [`crate::sys::kmsg::poll`]) reports
-/// now, in `/dev/random`, in a named FIFO whose other end is gone, or in an epoll with such
-/// interests, which no knote fires for, and what they are reported at: read
+/// now, in `/dev/random`, in a named FIFO whose other end is gone, in an
+/// AF_UNIX datagram socket whose peer was full, or in an epoll with such interests, which no knote fires for, and what they are reported at: read
 /// on each wait, as `ep_send_events` polls a level-triggered item again. An
 /// edge-triggered one is reported once after its change, and again for
 /// each further record of the log or hangup of the FIFO; no producer of a
@@ -370,7 +375,7 @@ pub(super) fn polled_files(ep: &Epoll) -> Polled {
 }
 
 /// Whether an epoll has interests only [`polled_files`] finds ready, and
-/// whether it watches a named FIFO.
+/// whether it is to be looked at again.
 pub(in crate::sys) fn polled(ep: &Epoll) -> (bool, bool) {
     let polled = polled_files(ep);
     (!polled.ready.is_empty(), polled.unwatched)
@@ -403,6 +408,21 @@ fn polled_among(ep: &Epoll, seen: &mut std::collections::HashSet<usize>) -> Poll
                 (if ready { EPOLLIN | EPOLLRDNORM } else { 0 }, 0)
             }
             kind if let Some(events) = devices::always(fd, kind.as_ref()) => (events as u32, 0),
+            Some(Kind::Sock(s)) if i.wants_write() => match crate::sys::net::full(&s, fd) {
+                Some((true, _)) => {
+                    polled.unwatched = true;
+                    // Any but an edge is due once there is room.
+                    if i.events & (EPOLLET | EPOLLONESHOT) != EPOLLET
+                        && let Some(i) = ep.interest.lock().unwrap().get_mut(&fd)
+                    {
+                        i.stalled = true;
+                    }
+                    continue;
+                }
+                Some((false, refusal)) => (WRITABLE, refusal),
+                None if i.stalled => (WRITABLE, 0),
+                None => continue,
+            },
             Some(_) => continue,
             None => match crate::sys::poll::pipe(fd, None).filter(|pipe| pipe.unwatched()) {
                 Some(pipe) if i.current(fd) => {
@@ -457,6 +477,32 @@ fn wake(epfd: i32) -> i64 {
     let mut change = kev(-1, libc::EVFILT_USER, libc::EV_ADD | libc::EV_ONESHOT);
     change.fflags = libc::NOTE_TRIGGER;
     apply(epfd, &[change])
+}
+
+/// Wakes the waits on epolls that watch `sock`, whose peer is full, for
+/// writing: they are to look at it again.
+pub(in crate::sys) fn wake_full(sock: &Arc<crate::sys::net::Sock>) {
+    for (epfd, kind) in fdtab::fds_where(|kind| matches!(kind, Kind::Epoll(_))) {
+        let Kind::Epoll(ep) = kind else { continue };
+        if ep.waiting.load(Ordering::SeqCst) == 0 {
+            continue;
+        }
+        let writers: Vec<i32> = ep
+            .interest
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, i)| !i.disabled && i.wants_write())
+            .map(|(&fd, _)| fd)
+            .collect();
+        if writers
+            .into_iter()
+            .any(|fd| matches!(fdtab::get(fd), Some(Kind::Sock(s)) if Arc::ptr_eq(&s, sock)))
+        {
+            // EBADF: closed since.
+            wake(epfd);
+        }
+    }
 }
 
 /// `sk_state_change` for events of `sock` that no knote fires for

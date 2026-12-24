@@ -302,6 +302,13 @@ fn a_blocked_wait_ends_with_the_fifo_s_other_end() {
 /// files again before it gives up for a signal.
 #[test]
 fn a_fifo_hangup_precedes_a_signal() {
+    // A child a test running in parallel spawns holds the closed end until
+    // its exec, which may follow the signal.
+    if crate::sys::fdtab::isolated_kernel_test(
+        "sys::poll::reportable_tests::fifos::a_fifo_hangup_precedes_a_signal",
+    ) {
+        return;
+    }
     let (_view, dir) = crate::vfs::test_view();
     let fifo = Fifo::new(dir, "signal");
     extern "C" fn ignore(_: i32) {}

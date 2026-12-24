@@ -12,9 +12,13 @@ use std::os::fd::AsRawFd;
 
 pub(super) mod devices;
 mod hangups;
+mod mask;
 mod pipes;
+mod room;
 
 use hangups::Hangups;
+use mask::WaitMask;
+pub use mask::{restore_sigmask, swap_sigmask};
 use pipes::{Pipe, hung_up, missed_revents, pipe_revents, unwatched};
 pub(super) use pipes::{PipeEnd, Recheck, fifo_end, pipe, raise_sigpipe};
 
@@ -257,26 +261,6 @@ fn inotify_revents(host: &mut libc::pollfd) {
     }
 }
 
-/// Install `mask` (a guest sigset pointer, 0 for none) for the duration of a
-/// wait; returns the mask to restore.
-pub fn swap_sigmask(mask: u64) -> Result<Option<u64>, i32> {
-    if mask == 0 {
-        return Ok(None);
-    }
-    let mut old = 0u64;
-    let result = super::signal::rt_sigprocmask([2, mask, &mut old as *mut u64 as u64, 8, 0, 0]);
-    if result < 0 {
-        return Err(-result as i32);
-    }
-    Ok(Some(old))
-}
-
-pub fn restore_sigmask(old: Option<u64>) {
-    if let Some(o) = old {
-        super::signal::rt_sigprocmask([2, &o as *const u64 as u64, 0, 8, 0, 0]);
-    }
-}
-
 /// Milliseconds for a guest timespec (rounded up), -1 for none.
 fn timeout_ms(ts: u64) -> Result<i32, i64> {
     if ts == 0 {
@@ -309,32 +293,6 @@ fn update_timeout(ts: u64, t0: i64) -> Result<(), crate::errno::Errno> {
         user_write!(ts, [i64; 2], [left / 1_000_000_000, left % 1_000_000_000]);
     }
     Ok(())
-}
-
-// Read the guest mask once. A fork carrier can interrupt the host call
-// several times without ending the guest wait.
-struct WaitMask(Option<u64>);
-
-impl WaitMask {
-    fn pending(&self) -> bool {
-        self.0.is_some() && super::thread::current().is_some_and(super::signal::interrupted)
-    }
-
-    fn finish_error(&mut self, n: i64) -> i64 {
-        if n == -(crate::errno::EINTR as i64)
-            && self.pending()
-            && let Some(old) = self.0.take()
-        {
-            super::signal::save_wait_mask(old);
-        }
-        n
-    }
-}
-
-impl Drop for WaitMask {
-    fn drop(&mut self) {
-        restore_sigmask(self.0);
-    }
 }
 
 pub(super) fn poll_events(
@@ -631,7 +589,8 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         .iter()
         .flatten()
         .any(|pin| matches!(pin.kind(), Some(super::fdtab::Kind::Sock(_))));
-    let mut recheck = unwatched(&pins, &pipes).then(Recheck::new);
+    let writers = room::Writers::of(&host, &pins);
+    let mut recheck = unwatched(&writers, &pins, &pipes).then(Recheck::new);
     let t0 = now_ns();
     #[cfg(test)]
     BEFORE_WAIT.with(|hook| {
@@ -652,6 +611,7 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
         if let Some(log) = &log {
             log.clear();
         }
+        writers.ask(&mut host, &pins);
         let wait = sockets
             .then(super::net::shutdown_wait::Wait::poll)
             .flatten();
@@ -864,7 +824,8 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         .iter()
         .flatten()
         .any(|pin| matches!(pin.kind(), Some(super::fdtab::Kind::Sock(_))));
-    let mut recheck = unwatched(&pins, &pipes).then(Recheck::new);
+    let writers = room::Writers::of(&host, &pins);
+    let mut recheck = unwatched(&writers, &pins, &pipes).then(Recheck::new);
     let t0 = now_ns();
     loop {
         let left = if ms < 0 {
@@ -878,6 +839,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         if let Some(log) = &log {
             log.clear();
         }
+        writers.ask(&mut host, &pins);
         let wait = sockets
             .then(super::net::shutdown_wait::Wait::poll)
             .flatten();

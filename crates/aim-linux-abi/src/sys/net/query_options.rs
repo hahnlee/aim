@@ -13,8 +13,10 @@ use super::options::{
 use super::*;
 
 /// sizeof(struct socket_fdinfo), and offsetof its `.psi.soi_state`,
-/// `.psi.soi_error` and `.psi.soi_rcv.sbi_cc`.
-const SOCKET_FDINFO: usize = 792;
+/// `.psi.soi_pcb`, `.psi.soi_error` and `.psi.soi_rcv.sbi_cc`.
+pub(super) const SOCKET_FDINFO: usize = 792;
+
+pub(super) const SOI_PCB: usize = 168;
 
 pub(super) const SO_ACCEPTCONN: i16 = 0x2;
 pub(super) const SOI_OPTIONS: usize = 188;
@@ -38,12 +40,18 @@ pub(super) fn socket_info(fd: i32) -> Option<[u8; SOCKET_FDINFO]> {
     if !matches!(fdtab::get(fd), Some(Kind::Sock(_))) {
         return None;
     }
+    // SAFETY: plain getpid.
+    socket_info_of(unsafe { libc::getpid() }, fd)
+}
+
+/// The PROC_PIDFDSOCKETINFO of host process `pid`'s socket `fd`.
+pub(super) fn socket_info_of(pid: i32, fd: i32) -> Option<[u8; SOCKET_FDINFO]> {
     const PROC_PIDFDSOCKETINFO: i32 = 3;
     let mut info = [0u8; SOCKET_FDINFO];
     // SAFETY: proc_pidfdinfo into a buffer of the struct's size.
     let n = unsafe {
         libc::proc_pidfdinfo(
-            libc::getpid(),
+            pid,
             fd,
             PROC_PIDFDSOCKETINFO,
             info.as_mut_ptr().cast(),
