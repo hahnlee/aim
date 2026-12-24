@@ -210,6 +210,11 @@ pub(crate) fn is_socket(fd: i32) -> Result<bool, Errno> {
     if super::hidden_socket(fd) || super::super::fuse_device::is_typed(fd) {
         return Ok(false);
     }
+    // No call on the guest's descriptor of a known socket: Darwin's close
+    // breaks the socket for all its holders when it finds one under way.
+    if matches!(fdtab::get(fd), Some(Kind::Sock(_))) {
+        return Ok(true);
+    }
     let mut host: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut host) } < 0 {
         return Err(errno::last());
