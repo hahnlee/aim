@@ -231,14 +231,14 @@ fn epoll_reports_wrband_as_linux_poll_does() {
     let ep = watching(tcp, EPOLLOUT | EPOLLWRBAND);
     assert_eq!(waited(ep, 2_000), (1, EPOLLOUT as u64));
     let band = watching(tcp, EPOLLWRBAND);
-    assert_eq!(waited(band, 0).0, 0);
+    assert_eq!(waited(band, 0), (0, 0));
     let mut pipe = [0i32; 2];
     assert_eq!(
         fs::pipe2([pipe.as_mut_ptr() as u64, O_CLOEXEC, 0, 0, 0, 0]),
         0
     );
     let pipe_band = watching(pipe[1] as i64, EPOLLWRBAND);
-    assert_eq!(waited(pipe_band, 0).0, 0);
+    assert_eq!(waited(pipe_band, 0), (0, 0));
     close(&[
         udp,
         pair[0] as i64,

@@ -9,7 +9,7 @@ use std::{
     fs, io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 fn failure(code: i32) -> io::Error {
@@ -44,14 +44,6 @@ pub enum Side {
     Master,
     Slave,
 }
-impl Side {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Master => "master",
-            Self::Slave => "slave",
-        }
-    }
-}
 struct Directory {
     parent: PrivateFd,
     fd: PrivateFd,
@@ -59,14 +51,6 @@ struct Directory {
 }
 impl Drop for Directory {
     fn drop(&mut self) {
-        for name in [c"master", c"slave"] {
-            if unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ENOENT) {
-                    eprintln!("PTY lease cleanup: {error}");
-                }
-            }
-        }
         if unsafe {
             libc::unlinkat(
                 self.parent.as_raw_fd(),
@@ -82,23 +66,22 @@ impl Drop for Directory {
         }
     }
 }
-/// The backing closes before its shared open-description lease.
+/// The backing closes before the lease that counts it. Every endpoint is the
+/// owner's, so the count is too: a lock on a file would also be held by the
+/// copies of a process it is starting.
 pub struct Endpoint {
     backing: PrivateFd,
-    lease: PrivateFd,
+    lease: Arc<()>,
     pub side: Side,
 }
 impl Endpoint {
     pub fn descriptor(&self) -> BorrowedFd<'_> {
         self.backing.as_fd()
     }
-    pub fn lease(&self) -> BorrowedFd<'_> {
-        self.lease.as_fd()
-    }
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             backing: self.backing.try_clone()?,
-            lease: self.lease.try_clone()?,
+            lease: self.lease.clone(),
             side: self.side,
         })
     }
@@ -116,6 +99,8 @@ pub struct Pair {
     state: Mutex<State>,
     slave_name: Vec<u8>,
     directory: Directory,
+    /// By [`Side`].
+    leases: [Arc<()>; 2],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Readiness {
@@ -178,21 +163,6 @@ impl Pair {
             }
         };
         let directory = Directory { parent, fd, name };
-        for side in [Side::Master, Side::Slave] {
-            let name = CString::new(side.name()).unwrap();
-            let _ = descriptor(|| unsafe {
-                libc::openat(
-                    directory.fd.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDWR
-                        | libc::O_CREAT
-                        | libc::O_EXCL
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC,
-                    0o600,
-                )
-            })?;
-        }
         let master = descriptor(|| unsafe {
             libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
         })?;
@@ -227,6 +197,7 @@ impl Pair {
         }
         Ok(Self {
             directory,
+            leases: Default::default(),
             slave_name,
             state: Mutex::new(State {
                 master: Some(master),
@@ -239,27 +210,8 @@ impl Pair {
             }),
         })
     }
-    fn lease_file(&self, side: Side) -> io::Result<PrivateFd> {
-        let name = CString::new(side.name()).unwrap();
-        descriptor(|| unsafe {
-            libc::openat(
-                self.directory.fd.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        })
-    }
-    fn no_endpoints(&self, side: Side) -> io::Result<bool> {
-        let probe = self.lease_file(side)?;
-        if unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(false)
-        } else {
-            Err(error)
-        }
+    fn no_endpoints(&self, side: Side) -> bool {
+        Arc::strong_count(&self.leases[side as usize]) == 1
     }
     pub fn acquire(&self, side: Side) -> io::Result<Endpoint> {
         let mut state = self.state.lock().unwrap();
@@ -268,10 +220,6 @@ impl Pair {
         }
         if side == Side::Slave && state.slave_locked {
             return Err(failure(libc::EIO));
-        }
-        let lease = self.lease_file(side)?;
-        if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } < 0 {
-            return Err(io::Error::last_os_error());
         }
         let backing = match side {
             Side::Master => {
@@ -300,18 +248,18 @@ impl Pair {
         };
         Ok(Endpoint {
             backing,
-            lease,
+            lease: self.leases[side as usize].clone(),
             side,
         })
     }
     fn refresh_locked(&self, state: &mut State) -> io::Result<()> {
-        if state.master_opened && self.no_endpoints(Side::Master)? {
+        if state.master_opened && self.no_endpoints(Side::Master) {
             state.master.take();
             state.slave.take();
             state.slave_closed = true;
             return Ok(());
         }
-        if state.slave_opened && self.no_endpoints(Side::Slave)? {
+        if state.slave_opened && self.no_endpoints(Side::Slave) {
             state.slave_closed = true;
             if let Some(slave) = &state.slave {
                 let mut queued = 0;
@@ -596,109 +544,35 @@ mod tests {
         drop(pair);
         fs::remove_dir(runtime).unwrap();
     }
+    /// The owner starts processes: one forked meanwhile holds copies of its
+    /// descriptors until its exec, and Darwin releases a lock on one up to
+    /// tens of ms after that.
     #[test]
-    #[ignore = "real child exercised by endpoint_lease_survives_fork_exec_until_final_close"]
-    fn inherited_endpoint_child() {
-        use std::io::{BufRead, Write};
-        let mut input = io::stdin().lock();
-        let mut line = String::new();
-        input.read_line(&mut line).unwrap();
-        let fds = line
-            .trim()
-            .split(',')
-            .map(str::parse::<i32>)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(fds.len(), 2);
-        for fd in &fds {
-            assert!(unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0);
-        }
-        println!("PTY_ENDPOINT_INHERITED");
-        io::stdout().flush().unwrap();
-        line.clear();
-        input.read_line(&mut line).unwrap();
-        let output = [b'x'; 268];
-        assert_eq!(
-            unsafe { libc::write(fds[0], output.as_ptr().cast(), output.len()) },
-            268
-        );
-        for fd in fds {
-            assert_eq!(unsafe { libc::close(fd) }, 0);
-        }
-    }
-    #[test]
-    fn endpoint_lease_survives_fork_exec_until_final_close() {
-        if isolated("pty_owner::tests::endpoint_lease_survives_fork_exec_until_final_close") {
+    fn a_forked_child_of_the_owner_does_not_keep_the_slave_open() {
+        if isolated("pty_owner::tests::a_forked_child_of_the_owner_does_not_keep_the_slave_open") {
             return;
         }
-        use std::{
-            io::{BufRead, Write},
-            os::unix::process::CommandExt,
-            process::{Command, Stdio},
-        };
         let runtime = runtime();
         let pair = Pair::allocate(&runtime).unwrap();
         let master = pair.acquire(Side::Master).unwrap();
         let slave = pair.acquire(Side::Slave).unwrap();
-        let backing = slave.descriptor().as_raw_fd();
-        let lease = slave.lease().as_raw_fd();
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "pty_owner::tests::inherited_endpoint_child",
-                "--ignored",
-                "--nocapture",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        unsafe {
-            command.pre_exec(move || {
-                for fd in [backing, lease] {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        struct Child(std::process::Child);
-        impl Drop for Child {
-            fn drop(&mut self) {
-                if self.0.try_wait().ok().flatten().is_none() {
-                    let _ = self.0.kill();
-                }
-                let _ = self.0.wait();
-            }
-        }
-        let mut child = Child(command.spawn().unwrap());
-        let mut input = child.0.stdin.take().unwrap();
-        writeln!(input, "{backing},{lease}").unwrap();
-        let mut output = io::BufReader::new(child.0.stdout.take().unwrap());
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert!(output.read_line(&mut line).unwrap() > 0);
-            if line.trim() == "PTY_ENDPOINT_INHERITED" {
-                break;
+        // SAFETY: the child only waits for its end.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0);
+        if child == 0 {
+            unsafe {
+                libc::pause();
+                libc::_exit(0);
             }
         }
         drop(slave);
-        assert!(
-            !pair.master_readiness().unwrap().hangup,
-            "actual inherited lease keeps peer open after parent closes"
-        );
-        writeln!(input, "close").unwrap();
-        drop(input);
-        assert!(child.0.wait().unwrap().success());
-        assert!(pair.master_readiness().unwrap().hangup);
-        let mut received = [0; 268];
-        assert_eq!(pair.read_master(&mut received).unwrap(), 268);
-        assert!(received.iter().all(|byte| *byte == b'x'));
-        assert_eq!(
-            pair.read_master(&mut received).unwrap_err().raw_os_error(),
-            Some(libc::EIO)
-        );
+        let hangup = pair.master_readiness().unwrap().hangup;
+        // SAFETY: our own child.
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, std::ptr::null_mut(), 0);
+        }
+        assert!(hangup);
         drop(master);
         drop(pair);
         fs::remove_dir(runtime).unwrap();

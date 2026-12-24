@@ -346,6 +346,7 @@ mod tests {
         let r = ioctl(other, SYNC_IOC_FILE_INFO, &mut d as *mut MergeData as u64);
         assert_eq!(r, None);
         fdtab::withdraw_guest(other).unwrap();
+        fdtab::on_close(other);
         drop((s, t));
         for fd in [a, b, m] {
             close(fd);

@@ -23,6 +23,7 @@ fn mkdir_existing_fuse_dentries_match_linux_namei() {
     fs::write(lower.join("0/file"), b"").unwrap();
     std::os::unix::fs::symlink("absent", lower.join("0/link")).unwrap();
     let mount = "/mnt/fuse-mkdir";
+    fs::create_dir_all(root.join("root").join(&mount[1..])).unwrap();
     let options =
         crate::sys::fuse_mount::parse(b"fd=17,rootmode=40000,user_id=0,group_id=0,allow_other")
             .unwrap();

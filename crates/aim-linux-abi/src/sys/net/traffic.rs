@@ -306,6 +306,9 @@ mod tests {
     }
 
     fn maps() -> Maps {
+        // It names the directory the maps are looked up in: made by another
+        // test meanwhile, it would move them.
+        drop(crate::vfs::test_view());
         Maps {
             cookie_tag: map(1, 8, 8, 16),
             uid_counterset: map(1, 4, 1, 16),

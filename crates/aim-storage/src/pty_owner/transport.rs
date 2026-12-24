@@ -1,4 +1,4 @@
-//! Event-driven PTY description capabilities. No-senders retires the actual OFD lease.
+//! Event-driven PTY description capabilities. No-senders retires the endpoint.
 use super::{Endpoint, Pair, Readiness, Side};
 use crate::{
     posix_control::{SendRight, authenticate_actor, task},

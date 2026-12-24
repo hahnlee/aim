@@ -224,6 +224,13 @@ including a worker forking while the leader waits for Binder work.
 It also checks that two children read the same inherited file at successive
 offsets and that the parent observes both advances.
 
+The PTY owner counts a pair's endpoints in its own memory. A lock on a file
+would not do: a process the owner is starting holds copies of its
+descriptors until its exec, and Darwin releases an exec'd process's locks
+late (up to 58 ms after the process was reaped, in 0.7 % of 5,800 rounds of
+a C probe under load). The last close of a slave could then be taken for a
+live one, and its hangup lost.
+
 The caller asks [guest peers](https://github.com/hahnlee/aim/issues/3131)
 to pause at supported waits or on syscall return. The Rust trampoline
 also checks before dispatch so a peer can pause before [contending for
