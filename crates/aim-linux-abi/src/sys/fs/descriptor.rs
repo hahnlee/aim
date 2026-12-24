@@ -1,6 +1,6 @@
 //! `dup`, `pipe2`, record locks, `fcntl`, `ioctl` and `close_range`.
 
-use super::open::{EPERM, O_ASYNC, open_flags_from_host};
+use super::open::{EPERM, O_ASYNC, O_LARGEFILE, open_flags_from_host};
 use super::stat::put_user_struct;
 use super::*;
 
@@ -177,6 +177,40 @@ fn pipe_capacity(fd: i32) -> Option<i64> {
     })
 }
 
+/// Whether an open made the description, which gives it O_LARGEFILE
+/// (`force_o_largefile`), as memfd_create does. Pipes, sockets and anonymous
+/// inodes have none.
+fn opened(pin: &fdtab::Pinned) -> bool {
+    match pin.kind() {
+        Some(
+            Kind::Event(_)
+            | Kind::Timer(_)
+            | Kind::Signal(_)
+            | Kind::Sock(_)
+            | Kind::Epoll(_)
+            | Kind::Inotify(_)
+            | Kind::PidFd(_)
+            | Kind::SyncFile
+            | Kind::Bpf(_),
+        ) => false,
+        Some(_) => true,
+        None if pin.regular_access().is_some() => true,
+        None => {
+            use std::os::fd::AsRawFd;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: fstat of the pinned descriptor into a local.
+            let known = unsafe { libc::fstat(pin.descriptor().as_raw_fd(), &mut st) } == 0;
+            // An unnamed pipe has no device or link; shared memory no type.
+            known
+                && match st.st_mode & libc::S_IFMT {
+                    libc::S_IFIFO => st.st_nlink != 0 || st.st_dev != 0,
+                    0 | libc::S_IFSOCK => false,
+                    _ => true,
+                }
+        }
+    }
+}
+
 fn lock(fd: i32, cmd: u64, arg: u64) -> i64 {
     use crate::sys::posix_locks::{Command, LinuxFlock, dispatch};
     let command = match cmd {
@@ -292,7 +326,7 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
         return crate::sys::control::flags(fd, (cmd == F_SETFL).then(|| open_flags_to_host(arg)))
             .map(|flags| {
                 if cmd == F_GETFL {
-                    open_flags_from_host(flags) as i64
+                    (open_flags_from_host(flags) | O_LARGEFILE) as i64
                 } else {
                     0
                 }
@@ -359,6 +393,9 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
                     -(errno::last() as i64)
                 } else {
                     let mut flags = open_flags_from_host(r);
+                    if flags & O_PATH == 0 && opened(&pin) {
+                        flags |= O_LARGEFILE;
+                    }
                     if matches!(fdtab::get(fd), Some(Kind::Event(_))) {
                         flags = (flags & !O_ACCMODE) | 2;
                     }
@@ -366,7 +403,7 @@ pub fn fcntl(a: [u64; 6]) -> i64 {
                         flags = (flags & !O_ACCMODE) | (description.flags & O_ACCMODE);
                     }
                     if let Some(o) = memfd::native::get(fd) {
-                        flags = (flags & !O_ACCMODE) | o.access() as u64 | 0x8000;
+                        flags = (flags & !O_ACCMODE) | o.access() as u64;
                     }
                     if let Some(Kind::ProcMem(open)) = fdtab::get(fd) {
                         flags = (flags & !O_ACCMODE) | open.mode as u64;
