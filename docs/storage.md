@@ -134,18 +134,25 @@ Measured on macOS 27 (26A428), M2 Pro:
 | --- | --- |
 | Sparse bundle, 1 MiB or 8 MiB bands | keeps all of it: APFS's TRIM frees no band, and `hdiutil compact` returned 3 MB |
 | ASIF | APFS TRIMs, and ASIF punches the TRIMmed chunks out of its file, but only once about 2 GiB are free: 1.75 GiB freed stay, 2 GiB are returned at unmount |
-| ASIF with compaction at stop | 1 MB left (`tests/data.rs`, `deleted_data_returns_to_the_host_at_stop`) |
+| ASIF with compaction at stop | none: the file is back at an empty image's size (`tests/data.rs`, `deleted_data_returns_to_the_host_at_stop`) |
 
 APFS TRIMs once about a 32nd of its container has been freed (64 GB:
 1.75 GiB freed stay, 2 GiB return; 16 GB: 300 MB stay, 700 MB return; a
 494 GB container kept 18 GiB freed through an unmount). Hence ASIF rather
 than a sparse bundle, and at stop, when the image's file holds more than
 512 MiB beyond what its volume uses (`ATTR_VOL_SPACEUSED`; statfs's used
-blocks count the host's use too), guest-init allocates a 24th of the
+blocks count the host's use too), the stop (`data::compact`, which `aimctl`
+runs once guest-init has exited) allocates a 24th of the
 container in the volume without writing it (`F_PREALLOCATE`), unlinks the
 file while it is open, closes it and runs `F_FULLFSYNC` on the volume:
-APFS then TRIMs all free space at unmount, and the file shrinks to what
-the guest's files use. Nothing is written and it takes milliseconds; it
+APFS then TRIMs all free space, and the file shrinks to what the guest's
+files use. The TRIM runs in the background: the extents freed last go at
+once, the rest with a scan 1 to 2 s later, and an unmount before that drops
+it. So the stop waits until the file has kept its size for 2.5 s, 10 s at
+most (measured on macOS 27.0.1, M6, 994 GB container: unmounting at once
+kept the deleted 1 GiB in about half of the stops; waiting returned it in
+all, #3245; a real guest's file went from 10.0 to 2.7 GiB in a stop of 5.6 s
+instead of 0.7 s). Nothing is written, and a stop with less to return skips it; it
 needs only free space in the container, which is the Mac's. Without the
 full sync the TRIM waits for the next mount; a preallocation released at
 close counts as nothing freed; and extending the file over its

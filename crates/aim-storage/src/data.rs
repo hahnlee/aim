@@ -17,13 +17,12 @@
 //!   been freed, so at stop, when the file holds more than
 //!   [`RECLAIM_THRESHOLD`] beyond what the volume uses, a 24th of it is
 //!   allocated (not written) and freed again, and a full sync commits
-//!   that: the unmount then TRIMs everything free ("compaction"). The
+//!   that: APFS then TRIMs everything free ("compaction"). It does so in
+//!   the background, 1 to 2 s later, and an unmount before that drops it,
+//!   so the stop waits until the file has shrunk (#3245). The
 //!   container is as large as the Mac's volume, and an allocation in it
 //!   gets no more than the Mac has free: on a Mac with less free than a
-//!   24th of its volume, compaction frees in several rounds. APFS does not
-//!   always TRIM after compaction (measured: once in 20 to 30 stops, one
-//!   round or several); the image then keeps the freed space until a
-//!   later stop (#771; logged).
+//!   24th of its volume, compaction frees in several rounds.
 //! - **One user:** the attaching process holds an exclusive lock on
 //!   `<data>.lock` (the disk image helper locks the image file itself). An
 //!   attachment found at the next start belongs to a process
@@ -46,6 +45,11 @@ pub const RECLAIM_THRESHOLD: u64 = 512 << 20;
 /// file and 2 GiB are returned; of 16 GB, 300 MB stay and 700 MB return);
 /// compaction frees a 24th.
 const TRIM_BATCH_DIVISOR: u64 = 24;
+/// How long APFS's TRIM is waited for after compaction.
+const TRIM_PATIENCE: Duration = Duration::from_secs(10);
+/// The image's file is done shrinking once it kept its size this long: what
+/// was freed last returns at once, the rest with a scan 1 to 2 s later.
+const TRIM_SETTLED: Duration = Duration::from_millis(2500);
 /// How long a busy volume is waited for at detach.
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How long a synced volume is waited for at stop. The security agent
@@ -169,6 +173,10 @@ fn detach_image(dir: &Path, leftover: Leftover) -> Result<(), String> {
             ));
         }
         eprintln!("{}", leftover.note(&image, &attached.device));
+        // A stop's; the next boot does not wait for a crashed one's.
+        if matches!(leftover, Leftover::HandedOff) && !attached.mounts.is_empty() {
+            compact(dir, &image);
+        }
         disk::detach(&attached.device, PATIENCE)?;
     }
     if disk::is_mount_point(dir) {
@@ -464,20 +472,7 @@ impl DataImage {
         let Some(device) = self.device.as_ref() else {
             return Ok(());
         };
-        let compacted = match usage(&self.dir) {
-            Ok(Usage {
-                allocated,
-                used: Some(used),
-            }) if allocated > used + RECLAIM_THRESHOLD => {
-                if let Some(size) = disk::capacity(&self.dir)
-                    && let Err(e) = release_to_trim(&self.dir, size / TRIM_BATCH_DIVISOR)
-                {
-                    eprintln!("aim-storage: compacting {}: {e}", self.image.display());
-                }
-                Some(used)
-            }
-            _ => None,
-        };
+        compact(&self.dir, &self.image);
         let patience = match sync_volume(&self.dir) {
             Ok(()) => SYNCED_PATIENCE,
             Err(e) => {
@@ -487,17 +482,6 @@ impl DataImage {
         };
         disk::detach(device, patience)?;
         self.device = None;
-        if let Some(used) = compacted
-            && let Ok(allocated) = disk::allocated(&self.image)
-            && allocated > used + RECLAIM_THRESHOLD
-        {
-            eprintln!(
-                "aim-storage: {} keeps {} MiB the guest freed: APFS did not TRIM it at \
-                 unmount (#771)",
-                self.image.display(),
-                (allocated - used) >> 20
-            );
-        }
         Ok(())
     }
 }
@@ -510,9 +494,27 @@ impl Drop for DataImage {
     }
 }
 
+/// Returns the space freed in the volume at `dir` to the Mac when its file
+/// `image` holds more than [`RECLAIM_THRESHOLD`] of it. A failure keeps the
+/// space in the image and is reported. For whoever is about to detach it
+/// after its guest has ended.
+pub fn compact(dir: &Path, image: &Path) {
+    if let Ok(Usage {
+        allocated,
+        used: Some(used),
+    }) = usage(dir)
+        && allocated > used + RECLAIM_THRESHOLD
+        && let Some(size) = disk::capacity(dir)
+        && let Err(e) = release_to_trim(dir, size / TRIM_BATCH_DIVISOR)
+            .and_then(|()| wait_for_trim(image, used + RECLAIM_THRESHOLD))
+    {
+        eprintln!("aim-storage: compacting {}: {e}", image.display());
+    }
+}
+
 /// Allocates `total` bytes in the volume at `mount` (without writing
 /// them), frees them and commits that, so that APFS TRIMs all free space
-/// when it unmounts: in one round where the volume has `total` free, else
+/// soon after: in one round where the volume has `total` free, else
 /// in rounds of what it has. Each file is unlinked while open: a
 /// preallocation released at close counts as nothing freed. Without the
 /// full sync the TRIM waits for the next mount.
@@ -554,6 +556,30 @@ fn release_to_trim(mount: &Path, total: u64) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Waits until APFS's TRIM has brought the file `image` to at most `target`
+/// bytes and is done with it.
+fn wait_for_trim(image: &Path, target: u64) -> Result<(), String> {
+    let start = Instant::now();
+    let (mut size, mut since) = (u64::MAX, start);
+    loop {
+        let now = disk::allocated(image).map_err(|e| format!("{}: {e}", image.display()))?;
+        if now != size {
+            (size, since) = (now, Instant::now());
+        }
+        let expired = start.elapsed() >= TRIM_PATIENCE;
+        if size <= target && (expired || since.elapsed() >= TRIM_SETTLED) {
+            return Ok(());
+        }
+        if expired {
+            return Err(format!(
+                "APFS did not TRIM it: the file still holds {} MiB",
+                size >> 20
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Writes everything of the volume at `mount` to its disk and waits for

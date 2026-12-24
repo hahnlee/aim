@@ -74,7 +74,7 @@ pub fn run(named: &[String]) -> Result<(), String> {
     }
     println!(
         "\nA data image returns what the guest deleted when it is detached; \
-         guest-init compacts it at stop above {} reclaimable.",
+         a stop compacts it above {} reclaimable.",
         mib(data::RECLAIM_THRESHOLD)
     );
     Ok(())
