@@ -3,13 +3,14 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lmkd_core::policy::{Level, Memory};
 use lmkd_core::proto::*;
-use lmkd_core::server::{Pressure, Server};
+use lmkd_core::server::{Config, Pressure, Server};
 
 /// The host's memory as the test sets it, with a pipe to announce changes.
 struct Simulated {
@@ -73,7 +74,12 @@ fn start() -> (Host, OwnedFd) {
         now: now.clone(),
         wake: r,
     };
-    let mut server = Server::new(listener, pressure, Duration::from_millis(50));
+    let config = Config {
+        interval: Duration::from_millis(50),
+        settle: Duration::ZERO,
+        proc: proc(),
+    };
+    let mut server = Server::new(listener, pressure, config);
     server.adopt(lmkd);
     std::thread::spawn(move || server.run());
     // A missing packet fails the test instead of hanging it.
@@ -97,6 +103,11 @@ fn start() -> (Host, OwnedFd) {
         _listener_peer: listener_peer,
     };
     (host, client)
+}
+
+/// The tests' process file system: an `oom_score_adj` for each [`App`].
+fn proc() -> PathBuf {
+    std::env::temp_dir().join(format!("lmkd-proc-{}", std::process::id()))
 }
 
 fn send(fd: &OwnedFd, words: &[i32]) {
@@ -142,7 +153,18 @@ struct App(Child);
 
 impl App {
     fn start() -> App {
-        App(Command::new("sleep").arg("60").spawn().unwrap())
+        let app = App(Command::new("sleep").arg("60").spawn().unwrap());
+        std::fs::create_dir_all(app.dir()).unwrap();
+        std::fs::write(app.dir().join("oom_score_adj"), "").unwrap();
+        app
+    }
+
+    fn dir(&self) -> PathBuf {
+        proc().join(self.pid().to_string())
+    }
+
+    fn oom_score_adj(&self) -> String {
+        std::fs::read_to_string(self.dir().join("oom_score_adj")).unwrap()
     }
 
     fn pid(&self) -> i32 {
@@ -162,6 +184,9 @@ impl Drop for App {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        std::fs::remove_dir_all(self.dir()).unwrap();
+        // Goes with the last one.
+        let _ = std::fs::remove_dir(proc());
     }
 }
 
@@ -217,6 +242,10 @@ fn pressure_kills_in_oom_score_adj_order() {
         request(&am, &[LMK_GETKILLCNT, 0, 1000]),
         [LMK_GETKILLCNT, 0]
     );
+
+    for (app, (_, adj)) in apps.iter().zip(prio) {
+        assert_eq!(app.oom_score_adj(), adj.to_string());
+    }
 
     // Warn: the cached processes, highest oom_score_adj first, and the
     // least recently prioritized first within one level.

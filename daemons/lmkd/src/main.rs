@@ -21,12 +21,16 @@ use aim_hostcall::guest;
 use aim_hostcall::memory::level;
 use lmkd_core::policy::{Level, Memory};
 use lmkd_core::proto::{LMK_BOOT_COMPLETED, LMK_UPDATE_PROPS};
-use lmkd_core::server::{Pressure, Server};
+use lmkd_core::server::{Config, Pressure, Server};
 
 /// How often lmkd re-reads the Mac's memory while it is under pressure,
 /// and so the most it kills: one process each time. macOS takes a moment
 /// to lower its level after memory is freed.
 const INTERVAL: Duration = Duration::from_secs(1);
+/// How long a process has been cached before a warn may take it: longer
+/// than ActivityManager waits for an activity to pause or stop, and what
+/// macOS's jetsam gives a process before it counts as idle.
+const SETTLE: Duration = Duration::from_secs(10);
 
 fn main() {
     daemon_log::init("lowmemorykiller");
@@ -114,7 +118,12 @@ fn serve() {
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
     // SAFETY: the socket init passed us, ours from here on.
     let listener = unsafe { OwnedFd::from_raw_fd(fd) };
-    let e = Server::new(listener, Host { watch, page }, INTERVAL).run();
+    let config = Config {
+        interval: INTERVAL,
+        settle: SETTLE,
+        proc: "/proc".into(),
+    };
+    let e = Server::new(listener, Host { watch, page }, config).run();
     log::error!("poll: {e}");
     std::process::exit(1);
 }

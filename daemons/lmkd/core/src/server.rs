@@ -14,6 +14,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::policy::{self, Level, Memory, Procs, Target};
@@ -25,6 +26,17 @@ pub trait Pressure {
     fn fd(&self) -> RawFd;
     /// Drain [`Pressure::fd`] and return the memory now.
     fn read(&mut self) -> Memory;
+}
+
+/// Where and how fast lmkd works; fixed on a device.
+pub struct Config {
+    /// How often the pressure is read again while there is some.
+    pub interval: Duration,
+    /// How long a process has been cached before warn may take it
+    /// ([`policy`]).
+    pub settle: Duration,
+    /// The process file system.
+    pub proc: PathBuf,
 }
 
 /// `MAX_DATA_CONN`.
@@ -44,21 +56,23 @@ pub struct Server<P> {
     targets: Vec<Target>,
     boot_completed: bool,
     interval: Duration,
+    proc: PathBuf,
     level: Level,
     last_check: Option<Instant>,
 }
 
 impl<P: Pressure> Server<P> {
     /// Serve `listener`, a listening `SOCK_SEQPACKET` socket.
-    pub fn new(listener: OwnedFd, pressure: P, interval: Duration) -> Self {
+    pub fn new(listener: OwnedFd, pressure: P, config: Config) -> Self {
         Server {
             listener,
             connections: Vec::new(),
             pressure,
-            procs: Procs::default(),
+            procs: Procs::new(config.settle),
             targets: Vec::new(),
             boot_completed: false,
-            interval,
+            interval: config.interval,
+            proc: config.proc,
             level: Level::Normal,
             last_check: None,
         }
@@ -282,12 +296,21 @@ impl<P: Pressure> Server<P> {
             log::error!("invalid PROCPRIO process type argument {ptype}");
             return;
         }
-        if let Some(s) = status(pid)
+        if let Some(s) = self.status(pid)
             && s.tgid != pid
         {
             log::error!(
                 "attempt to register a task that is not a thread group leader (tid {pid}, tgid {})",
                 s.tgid
+            );
+            return;
+        }
+        let path = self.proc.join(format!("{pid}/oom_score_adj"));
+        if let Err(e) = write(&path, adj) {
+            // Without the file the process is dead.
+            log::warn!(
+                "Failed to write {}: {e}: process {pid} might have been killed",
+                path.display()
             );
             return;
         }
@@ -311,10 +334,10 @@ impl<P: Pressure> Server<P> {
     fn kill(&mut self, min_adj: i32, mem: &Memory) {
         while let Some(v) = self
             .procs
-            .victim(min_adj, |pid| status(pid).map(|s| s.rss_kb))
+            .victim(min_adj, |pid| self.status(pid).map(|s| s.rss_kb))
         {
             self.procs.remove(v.pid);
-            let st = status(v.pid);
+            let st = self.status(v.pid);
             if let Some(s) = &st
                 && s.tgid != v.pid
             {
@@ -332,7 +355,7 @@ impl<P: Pressure> Server<P> {
             }
             self.procs.killed(v.adj);
             let rss_kb = st.map_or(0, |s| s.rss_kb);
-            let name = task_name(v.pid);
+            let name = self.task_name(v.pid);
             log::info!(
                 "Kill '{}' ({}), uid {}, oom_score_adj {} to free {rss_kb}kB rss; reason: {:?} memory pressure",
                 name.as_deref().unwrap_or(""),
@@ -365,6 +388,27 @@ impl<P: Pressure> Server<P> {
             return;
         }
     }
+
+    /// `/proc/<pid>/status`, when there is one.
+    fn status(&self, pid: i32) -> Option<Status> {
+        let text = std::fs::read_to_string(self.proc.join(format!("{pid}/status"))).ok()?;
+        let field = |name: &str| -> Option<i64> {
+            let line = text.lines().find_map(|l| l.strip_prefix(name))?;
+            line.split_whitespace().next()?.parse().ok()
+        };
+        Some(Status {
+            tgid: field("Tgid:")? as i32,
+            // A zombie has no VmRSS.
+            rss_kb: field("VmRSS:").unwrap_or(0),
+        })
+    }
+
+    /// The process's name: its first `cmdline` argument.
+    fn task_name(&self, pid: i32) -> Option<String> {
+        let cmdline = std::fs::read(self.proc.join(format!("{pid}/cmdline"))).ok()?;
+        let name = cmdline.split(|&b| b == 0).next()?;
+        (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+    }
 }
 
 fn send(fd: RawFd, bytes: &[u8]) {
@@ -388,23 +432,9 @@ struct Status {
     rss_kb: i64,
 }
 
-/// `/proc/<pid>/status`, when there is one.
-fn status(pid: i32) -> Option<Status> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let field = |name: &str| -> Option<i64> {
-        let line = text.lines().find_map(|l| l.strip_prefix(name))?;
-        line.split_whitespace().next()?.parse().ok()
-    };
-    Some(Status {
-        tgid: field("Tgid:")? as i32,
-        // A zombie has no VmRSS.
-        rss_kb: field("VmRSS:").unwrap_or(0),
-    })
-}
-
-/// The process's name: its first `cmdline` argument.
-fn task_name(pid: i32) -> Option<String> {
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let name = cmdline.split(|&b| b == 0).next()?;
-    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+/// Writes `adj` to an existing file, as the original's `writefilestring`.
+fn write(path: &Path, adj: i32) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(adj.to_string().as_bytes())
 }

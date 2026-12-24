@@ -53,7 +53,11 @@ signal is pending or SO_SNDTIMEO expires.
 
 lmkd (`daemons/lmkd`) keeps the original's protocol and kill order and
 kills on the Mac's memory pressure, which the host-call module `memory`
-reports (ADR 0012's lmkd row, [host-call.md](../host-call.md)). A thread's
+reports (ADR 0012's lmkd row, [host-call.md](../host-call.md)). At warn a
+process goes once it has been cached for 10 s: ActivityManager gives an app
+it starts oom_score_adj 0, then 905 until the activity before it has paused
+(up to 500 ms on a loaded host), then 0 again, and a kill in between left
+Chrome's page blank until its next start (#322). A thread's
 Linux scheduling sets its host QoS: a nice value of 10 or more or
 SCHED_BATCH runs at utility, 19 or SCHED_IDLE at background.
 QoS application compares the pthread's live requested class and relative

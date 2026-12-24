@@ -18,7 +18,14 @@
 //!   except at perceptible and below, where the heaviest does, to free the
 //!   most with the fewest perceptible victims.
 
+//! - **Not yet:** warn is no emergency, and ActivityManager gives a
+//!   starting app the oom_score_adj of a cached one while the activity
+//!   before it pauses. So warn takes only processes that have been cached
+//!   for the settling time, as macOS's jetsam ages a process before it is
+//!   idle to it. Anything deeper does not wait.
+
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 pub const OOM_SCORE_ADJ_MIN: i32 = -1000;
 pub const OOM_SCORE_ADJ_MAX: i32 = 1000;
@@ -71,22 +78,49 @@ pub struct Proc {
     pub adj: i32,
     /// When it was last prioritized: larger is more recent.
     seq: u64,
+    /// Since when it has been cached; None while it is not.
+    cached: Option<Instant>,
 }
 
 /// The processes ActivityManager registered, and the kills so far.
-#[derive(Default)]
 pub struct Procs {
     procs: HashMap<i32, Proc>,
+    settle: Duration,
     seq: u64,
     kills: HashMap<i32, u32>,
 }
 
 impl Procs {
+    /// None yet; a process counts as cached once it has been for `settle`.
+    pub fn new(settle: Duration) -> Self {
+        Procs {
+            procs: HashMap::new(),
+            settle,
+            seq: 0,
+            kills: HashMap::new(),
+        }
+    }
+
     /// Register `pid`, or give it a new oom_score_adj.
     pub fn set(&mut self, pid: i32, uid: u32, adj: i32) {
         self.seq += 1;
         let seq = self.seq;
-        self.procs.insert(pid, Proc { pid, uid, adj, seq });
+        let cached = (adj >= CACHED_APP_MIN_ADJ).then(|| {
+            self.procs
+                .get(&pid)
+                .and_then(|p| p.cached)
+                .unwrap_or_else(Instant::now)
+        });
+        self.procs.insert(
+            pid,
+            Proc {
+                pid,
+                uid,
+                adj,
+                seq,
+                cached,
+            },
+        );
     }
 
     pub fn remove(&mut self, pid: i32) -> Option<Proc> {
@@ -108,13 +142,13 @@ impl Procs {
     /// The next process to kill at or above `min_adj`, given each one's
     /// resident size in kB (None when unknown).
     pub fn victim(&self, min_adj: i32, rss_kb: impl Fn(i32) -> Option<i64>) -> Option<Proc> {
-        let adj = self
-            .procs
-            .values()
-            .filter(|p| p.adj >= min_adj)
-            .map(|p| p.adj)
-            .max()?;
-        let at = self.procs.values().filter(|p| p.adj == adj);
+        let may_go = |p: &&Proc| {
+            p.adj >= min_adj
+                && (min_adj < CACHED_APP_MIN_ADJ
+                    || p.cached.is_some_and(|t| t.elapsed() >= self.settle))
+        };
+        let adj = self.procs.values().filter(may_go).map(|p| p.adj).max()?;
+        let at = self.procs.values().filter(may_go).filter(|p| p.adj == adj);
         if adj <= PERCEPTIBLE_APP_ADJ {
             // Ties go to the least recently prioritized.
             at.max_by_key(|p| (rss_kb(p.pid).unwrap_or(0), std::cmp::Reverse(p.seq)))
@@ -225,7 +259,7 @@ mod tests {
 
     #[test]
     fn kills_the_highest_adj_then_the_least_recent() {
-        let mut p = Procs::default();
+        let mut p = Procs::new(Duration::ZERO);
         p.set(10, 10010, 900);
         p.set(11, 10011, 950);
         p.set(12, 10012, 900);
@@ -245,7 +279,7 @@ mod tests {
 
     #[test]
     fn a_new_priority_makes_a_process_recent() {
-        let mut p = Procs::default();
+        let mut p = Procs::new(Duration::ZERO);
         p.set(10, 1, 900);
         p.set(11, 1, 900);
         p.set(10, 1, 900);
@@ -257,8 +291,29 @@ mod tests {
     }
 
     #[test]
+    fn warn_spares_what_was_just_cached() {
+        let settle = Duration::from_millis(100);
+        let mut p = Procs::new(settle);
+        p.set(10, 1, 950);
+        // A starting app: the top one, cached while the activity before it
+        // pauses, and the top one again.
+        p.set(11, 1, 0);
+        p.set(11, 1, 905);
+        assert_eq!(p.victim(900, |_| None), None);
+        assert_eq!(p.victim(200, |_| None).map(|v| v.pid), Some(10));
+        std::thread::sleep(settle);
+        p.set(11, 1, 0);
+        p.set(11, 1, 905);
+        // A cached process moving within the cached range stays settled.
+        p.set(10, 1, 900);
+        assert_eq!(p.victim(900, |_| None).map(|v| v.pid), Some(10));
+        p.remove(10);
+        assert_eq!(p.victim(900, |_| None), None);
+    }
+
+    #[test]
     fn perceptible_victims_are_the_heaviest() {
-        let mut p = Procs::default();
+        let mut p = Procs::new(Duration::ZERO);
         p.set(20, 1, 200);
         p.set(21, 1, 200);
         p.set(22, 1, 200);
@@ -270,7 +325,7 @@ mod tests {
 
     #[test]
     fn kill_counts_by_range() {
-        let mut p = Procs::default();
+        let mut p = Procs::new(Duration::ZERO);
         for adj in [900, 950, 950, 200] {
             p.killed(adj);
         }
