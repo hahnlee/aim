@@ -36,6 +36,9 @@ Mac's settings are only read.
   value. Whether an in-Android change should instead stick, or the Mac
   should always win, is open.
 - **The clock.** `CLOCK_REALTIME` is the Mac's; only the zone was wrong.
+  Nothing in the guest can set it: clock_settime, settimeofday and a
+  modifying adjtimex are EPERM for root too, as in a container (#407).
+  Reading adjtimex and clock_adjtime gives the Mac's own `ntp_adjtime`.
 
 ## The language list (#344)
 

@@ -13,6 +13,7 @@
 #include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <sys/timerfd.h>
+#include <sys/timex.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -357,6 +358,49 @@ static void cost(void) {
          (long long)((t2 - t1) / n));
 }
 
+// The wall clock is the host's: every way to set it checks its arguments and
+// then answers EPERM, and reading its discipline needs no privilege.
+static void setting(void) {
+  struct timespec ts = {1700000000, 0}, bad = {0, 1000000000};
+#define SET(id, t) syscall(SYS_clock_settime, id, t)
+  CHECK(SET(CLOCK_REALTIME, &ts) == -1 && errno == EPERM);
+  CHECK(SET(CLOCK_REALTIME, &bad) == -1 && errno == EINVAL);
+  bad = (struct timespec){-1, 0};
+  CHECK(SET(CLOCK_REALTIME, &bad) == -1 && errno == EINVAL);
+  CHECK(SET(CLOCK_REALTIME, (void*)1) == -1 && errno == EFAULT);
+  const clockid_t fixed[] = {CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_REALTIME_COARSE,
+                             CLOCK_PROCESS_CPUTIME_ID, CLOCK_TAI_, 100};
+  for (unsigned i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+    CHECK(SET(fixed[i], &ts) == -1 && errno == EINVAL);
+  }
+  CHECK(SET(CPU_CLOCK(getpid(), 2), &ts) == -1 && errno == EPERM);
+
+  struct timeval tv = {1700000000, 0}, over = {0, 1000001};
+  struct timezone tz = {0, 0};
+  CHECK(syscall(SYS_settimeofday, &tv, NULL) == -1 && errno == EPERM);
+  CHECK(syscall(SYS_settimeofday, NULL, &tz) == -1 && errno == EPERM);
+  CHECK(syscall(SYS_settimeofday, &over, NULL) == -1 && errno == EINVAL);
+  CHECK(syscall(SYS_settimeofday, (void*)1, NULL) == -1 && errno == EFAULT);
+
+  struct timex t;
+  memset(&t, 0, sizeof(t));
+  int state = syscall(SYS_adjtimex, &t);
+  CHECK(state >= TIME_OK && state <= TIME_ERROR && t.tick == 10000 && t.tolerance > 0);
+  int64_t unit = t.status & STA_NANO ? 1 : 1000;
+  int64_t told = t.time.tv_sec * 1000000000LL + t.time.tv_usec * unit;
+  CHECK(llabs(ns_of(CLOCK_REALTIME) - told) < 1000000000);
+  CHECK(syscall(SYS_clock_adjtime, CLOCK_REALTIME, &t) == state);
+  CHECK(syscall(SYS_clock_adjtime, CLOCK_MONOTONIC, &t) == -1 && errno == EOPNOTSUPP);
+  CHECK(syscall(SYS_clock_adjtime, 100, &t) == -1 && errno == EINVAL);
+  t.modes = ADJ_OFFSET_SS_READ;
+  CHECK(syscall(SYS_adjtimex, &t) == state && t.offset == 0);
+  t.modes = ADJ_TICK;
+  CHECK(syscall(SYS_adjtimex, &t) == -1 && errno == EPERM);
+  t.modes = 0x8000;
+  CHECK(syscall(SYS_adjtimex, &t) == -1 && errno == EINVAL);
+  CHECK(syscall(SYS_adjtimex, (void*)1) == -1 && errno == EFAULT);
+}
+
 int main(void) {
   RUN(getres);
   RUN(resolution);
@@ -367,6 +411,7 @@ int main(void) {
   RUN(nanosleep_clocks);
   RUN(timerfd_clocks);
   RUN(alarm_capability);
+  RUN(setting);
   RUN(vdso);
   cost();
   DONE();
