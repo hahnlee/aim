@@ -490,6 +490,8 @@ fn a_unix_datagram_connect_to_another_peer_drops_its_queue() {
     assert_eq!(send(first), 1);
     assert_eq!(connect(fd, &second_name), 0);
     assert_eq!(received(fd, &mut buffer), -11);
+    // An error to the old peer, which was connected back.
+    assert_eq!(send(first), -104);
     assert_eq!(connect(fd, &first_name), 0);
     assert_eq!(send(first), 1);
     let unspec = [0u8; 16];

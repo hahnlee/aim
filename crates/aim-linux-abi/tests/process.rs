@@ -838,6 +838,13 @@ fn every_holder_of_a_socket_shares_its_state() {
     check_with_binder("socket_state_shared");
 }
 
+/// A shutdown or disconnect in one process reaches the socket's peer, those
+/// who send or connect to it and those who wait for it in others.
+#[test]
+fn a_socket_change_reaches_other_processes() {
+    check_with_binder("socket_peer_change");
+}
+
 /// Linux retains blocked default-disposition SIGCHLD for synchronous waits,
 /// including fork+exec exit before the wait and an explicit SIG_DFL reset.
 #[test]

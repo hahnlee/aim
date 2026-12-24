@@ -83,7 +83,7 @@ pub(super) fn sweep(dir: &Path) -> io::Result<()> {
     let current = |entry: &Entry| newest[&entry.cookie] == entry.written;
     let listed = |entry: &Entry| {
         unix.get(&entry.cookie)
-            .is_some_and(|&at| entry.written > time || at <= generation)
+            .is_some_and(|at| entry.written > time || at.generation <= generation)
     };
     let mut dead: HashSet<[u8; 40]> = HashSet::new();
     let mut unlisted = Vec::new();
@@ -97,7 +97,11 @@ pub(super) fn sweep(dir: &Path) -> io::Result<()> {
     let held = if unlisted.is_empty() {
         HashSet::new()
     } else {
-        held_sockets()?
+        let mut held = HashSet::new();
+        held_sockets(|_, cookie| {
+            held.insert(cookie);
+        })?;
+        held
     };
     let mut stripe = stripe(dir)?;
     let mut suspects = HashMap::new();
@@ -131,7 +135,7 @@ pub(super) fn sweep(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn stripe(dir: &Path) -> io::Result<MemoryStripe<BLOCK>> {
+pub(super) fn stripe(dir: &Path) -> io::Result<MemoryStripe<BLOCK>> {
     Records::open(dir, Kind::Sockets, true).map(MemoryStripe)
 }
 
@@ -139,7 +143,7 @@ fn key(bytes: &[u8; BLOCK]) -> [u8; 40] {
     bytes[8..48].try_into().unwrap()
 }
 
-fn is_groups(bytes: &[u8; BLOCK]) -> bool {
+pub(super) fn is_groups(bytes: &[u8; BLOCK]) -> bool {
     &bytes[..8] == b"SOCKCG01"
 }
 
@@ -182,14 +186,25 @@ fn malformed() -> io::Error {
     io::Error::from_raw_os_error(libc::EIO)
 }
 
-/// The addresses of the system's AF_UNIX sockets with the count of those made
-/// up to each, and up to now.
-fn unix_sockets() -> io::Result<(HashMap<u64, u64>, u64)> {
+/// What Darwin lists of an AF_UNIX socket.
+pub(super) struct Listed {
+    /// The count of those made up to it.
+    generation: u64,
+    /// Its protocol control block, and the one it is connected to or 0.
+    pub(super) pcb: u64,
+    pub(super) peer: u64,
+}
+
+/// The system's AF_UNIX sockets by address, and the count of those made.
+pub(super) fn unix_sockets() -> io::Result<(HashMap<u64, Listed>, u64)> {
     /// sizeof(struct xunpgen), around the list, and offsetof(.xug_gen).
     const XUNPGEN: usize = 24;
     const XUG_GEN: usize = 8;
-    /// offsetof(struct xunpcb64, xunp_socket) and (.xunp_gencnt).
+    /// offsetof(struct xunpcb64, xu_unpp), (.xunp_socket), (.xunp_conn) and
+    /// (.xunp_gencnt).
+    const PCB: usize = 4;
     const SOCKET: usize = 28;
+    const PEER: usize = 52;
     const GENCNT: usize = 92;
     let mut sockets = HashMap::new();
     let mut made = 0;
@@ -205,7 +220,12 @@ fn unix_sockets() -> io::Result<(HashMap<u64, u64>, u64)> {
             if len < GENCNT + 8 {
                 return Err(malformed());
             }
-            sockets.insert(word(&list, at + SOCKET)?, word(&list, at + GENCNT)?);
+            let listed = Listed {
+                generation: word(&list, at + GENCNT)?,
+                pcb: word(&list, at + PCB)?,
+                peer: word(&list, at + PEER)?,
+            };
+            sockets.insert(word(&list, at + SOCKET)?, listed);
             at += len;
         }
     }
@@ -237,9 +257,9 @@ fn sysctl(name: &CStr) -> io::Result<Vec<u8>> {
     }
 }
 
-/// The addresses of the sockets that this user's processes hold as
-/// descriptors or, in a Binder transaction, as fileports.
-fn held_sockets() -> io::Result<HashSet<u64>> {
+/// Calls `held` with each process of this user and the address of each socket
+/// it holds as a descriptor or, in a Binder transaction, as a fileport.
+pub(super) fn held_sockets(mut held: impl FnMut(i32, u64)) -> io::Result<()> {
     const PROC_UID_ONLY: u32 = 4;
     const PROC_PIDLISTFILEPORTS: i32 = 14;
     const PROC_PIDFDSOCKETINFO: i32 = 3;
@@ -253,7 +273,6 @@ fn held_sockets() -> io::Result<HashSet<u64>> {
             size: i32,
         ) -> i32;
     }
-    let mut held = HashSet::new();
     let pids: Vec<i32> = listed(|buffer, size| unsafe {
         libc::proc_listpids(PROC_UID_ONLY, libc::geteuid(), buffer, size)
     })?;
@@ -283,11 +302,11 @@ fn held_sockets() -> io::Result<HashSet<u64>> {
             };
             // Closed since, unless it was read.
             if read == size {
-                held.insert(super::cookie(&info));
+                held(pid, super::cookie(&info));
             }
         }
     }
-    Ok(held)
+    Ok(())
 }
 
 /// What `list` writes to a buffer of the given size, in bytes; nothing for a
@@ -417,7 +436,7 @@ mod tests {
         let region = InodeState::open(&dir).unwrap();
         let last = region.socket_sweep();
         last.generation.store(
-            unix_sockets().unwrap().0[&live.identity.cookie] - 1,
+            unix_sockets().unwrap().0[&live.identity.cookie].generation - 1,
             Relaxed,
         );
         sweep(&dir).unwrap();

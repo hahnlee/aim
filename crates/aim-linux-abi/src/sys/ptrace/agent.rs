@@ -348,6 +348,10 @@ extern "C" fn rung(_: *mut libc::c_void) {
 
 pub(crate) fn answer_request() {
     signals::take_posted();
+    // Not for the agent, whose peer rings until it listens.
+    if crate::sys::net::changed_elsewhere() {
+        return;
+    }
     let mut listening = lock(&LISTENING);
     if *listening {
         return;

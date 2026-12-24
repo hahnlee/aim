@@ -191,16 +191,29 @@ ECONNREFUSED (#2937);
 edge-triggered once per
 change, a shutdown included: its shutdown is recorded, as `inet_shutdown` (with
 ENOTCONN, an unconnected UDP socket's too, #2921) and `unix_shutdown` (with success, in any state Darwin's fails in:
-unconnected, listening, its peer closed) do, so SHUT_RD adds IN|RDHUP; a
-waiter already blocked in another process is not woken by it (#3530). What
+unconnected, listening, its peer closed) do, so SHUT_RD adds IN|RDHUP. A send
+with MSG_DONTWAIT on a blocking stream socket is EAGAIN when there is no room:
+Darwin's flag only keeps it from waiting for another thread's send, so it
+blocked, and its MSG_NBIO is used instead. What
 Linux keeps in the `struct sock` and Darwin has no place for (the recorded
 shutdown, a kept error, a closed datagram peer, SO_PASSCRED, SO_MARK, the bound
 device, port 0, the names) is one record beside the socket's inode record, which
 a fork child, an execed program and a receiver over SCM_RIGHTS or binder read
 and change like its creator. Each process used to keep its own: a fork child
 got a copy, and the others rebuilt a default one from the host socket, which
-knows none of it (#2931). A socket still finds only its own record, not its
-peer's (#3530). A record goes with the close of the socket's last descriptor;
+knows none of it (#2931). A change also
+reaches other sockets and processes (#3530), which each process used to apply
+only to itself: Darwin tells a peer nothing of a receive shutdown (a blocked
+writer stayed blocked), and nothing of what is only recorded. The peer's record
+is found by its host address, so SHUT_RD shuts a connected AF_UNIX peer for
+sending (EPIPE, and a hangup once both ways are shut), and a disconnect that
+drops queued datagrams is ECONNRESET to the old peer if it is connected back. A
+socket bound to a file keeps the file's device and inode, so sending to a
+receiver shut for receiving is EPIPE and connecting to such a listener is
+ECONNREFUSED; that is looked up only while such a socket exists, none after a
+boot. Waits elsewhere are ended by asking the other holders' signal routers to
+look (SIGINFO, as ptrace does); finding the holders takes 2 to 11 ms and
+happened four times in a boot. A record goes with the close of the socket's last descriptor;
 those of a process that exits or is killed with sockets open stayed until the
 guest stopped, slowing each lookup, until `socket()` failed with ENOSPC at
 131,072 (#3531). Each time the records double, past 512, the process that made

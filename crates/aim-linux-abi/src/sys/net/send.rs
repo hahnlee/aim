@@ -4,17 +4,21 @@ use super::address::{DGRAM_MAGIC, FRAME, family_mismatch, target_of};
 use super::connection::on_link;
 use super::control::{HostControl, control_to_host};
 use super::create::own_cred;
-use super::query_options::{SBI_CC, SOI_STATE, UNSI_CONN_PCB, socket_info};
+use super::query_options::{SBI_CC, SEND_SHUTDOWN, SOI_STATE, socket_info};
 use super::*;
 
 // ---- send / receive --------------------------------------------------------
+
+/// `MSG_NBIO`: a send that does not wait for room. Darwin's MSG_DONTWAIT only
+/// does not wait for another thread's send.
+const MSG_NBIO: i32 = 0x20000;
 
 fn host_send_flags(f: u64) -> i32 {
     let mut h = 0;
     for (l, d) in [
         (L_MSG_OOB, libc::MSG_OOB),
         (L_MSG_DONTROUTE, libc::MSG_DONTROUTE),
-        (L_MSG_DONTWAIT, libc::MSG_DONTWAIT),
+        (L_MSG_DONTWAIT, MSG_NBIO),
         (L_MSG_EOR, libc::MSG_EOR),
     ] {
         if f & l != 0 {
@@ -56,29 +60,21 @@ pub(super) fn linux_msg_flags(h: i32) -> i32 {
     f
 }
 
-/// The peer AF_UNIX socket `fd` is connected to (its `unsi_conn_pcb`), 0
-/// for none.
-pub(super) fn unix_peer(fd: i32) -> u64 {
-    socket_info(fd).map_or(0, |info| {
-        u64::from_ne_bytes(info[UNSI_CONN_PCB..UNSI_CONN_PCB + 8].try_into().unwrap())
-    })
-}
-
 /// Whether AF_UNIX datagram socket `s`, host socket `fd`, has a peer, as
 /// Linux's `unix_peer` holds it: one connected, or one that closed, which
 /// Darwin disconnects from (its pending ECONNRESET, taken now, or one
 /// taken before).
 pub(super) fn had_peer(s: &Sock, fd: i32) -> bool {
     pending_error(fd);
-    unix_peer(fd) != 0 || s.peer_gone.load(Ordering::Relaxed)
+    super::peer::address(fd) != 0 || s.peer_gone.load(Ordering::Relaxed)
 }
 
-/// `unix_dgram_disconnected`: drop what AF_UNIX datagram socket `input`
-/// had queued (`skb_queue_purge`). Each datagram holds at least a byte of
+/// Drops what AF_UNIX datagram socket `input` had queued
+/// (`skb_queue_purge`): whether there was anything. Each datagram holds at least a byte of
 /// the queue, so its bytes as of now bound the receives, however many more
 /// arrive meanwhile. A pending ECONNRESET, its peer's close, would end the
 /// receives first: it is taken.
-pub(super) fn purge(input: &SocketInput) {
+pub(super) fn purge(input: &SocketInput) -> bool {
     pending_error(input.fd());
     let queued = socket_info(input.fd()).map_or(0, |info| {
         u32::from_ne_bytes(info[SBI_CC..SBI_CC + 4].try_into().unwrap())
@@ -88,6 +84,7 @@ pub(super) fn purge(input: &SocketInput) {
             break;
         }
     }
+    queued != 0
 }
 
 /// `sk_stream_wait_connect` for a TCP send on host socket `fd` that
@@ -237,10 +234,10 @@ pub(super) fn stream_error(s: &Sock, fd: i32, r: i64, flags: u64) -> i64 {
 }
 
 /// Whether a send on `s` finds it shut for sending (`SEND_SHUTDOWN`) where
-/// Darwin's shutdown failed and only the record tells ([`shutdown`]). A
+/// only the record tells: Darwin's shutdown failed ([`shutdown`]), or an
+/// AF_UNIX peer is shut for receiving. A
 /// socket with nowhere to send to fails for that first.
 pub(super) fn send_shut(s: &Sock, fd: i32, addressed: bool) -> bool {
-    const SEND_SHUTDOWN: u32 = 2;
     if s.shutdown.load(Ordering::Relaxed) & SEND_SHUTDOWN == 0 {
         return false;
     }
@@ -479,6 +476,9 @@ fn transmit(
 ) -> i64 {
     let fd = input.fd();
     let addressed = name.is_some_and(|n| n.0 != 0);
+    let wait = any_sock(input)
+        .filter(|s| s.connection())
+        .and_then(|s| super::shutdown_wait::Wait::send(&s));
     if let Some(s) = any_sock(input).filter(|s| send_shut(s, fd, addressed)) {
         return failed_send(Some(&s), fd, -32, flags);
     }
@@ -502,15 +502,16 @@ fn transmit(
         },
         _ => HostControl::default(),
     };
+    // `unix_dgram_sendmsg` to a receiver shut for receiving, which Darwin
+    // knows of only a connected one.
+    if let Some(s) = s.as_ref().filter(|s| s.unix_datagram())
+        && super::peer::refuses(s, fd, target.as_ref())
+    {
+        return -(errno::EPIPE as i64);
+    }
     let mut hflags = host_send_flags(flags);
     let total = iov_len(iov);
     let ty = s.as_ref().map(|s| s.ty);
-    // A datagram send never waits for room in Darwin, but its MSG_DONTWAIT
-    // fails with EAGAIN while another thread is inside a send on the
-    // socket. Linux takes turns (#3108).
-    if any_sock(input).is_some_and(|s| s.ty == SockType::Dgram) {
-        hflags &= !libc::MSG_DONTWAIT;
-    }
     let mut full = smallvec::SmallVec::<[libc::iovec; 8]>::new();
     let mut hdr = [0u8; FRAME];
     match ty {
@@ -560,10 +561,17 @@ fn transmit(
     if r == -(libc::ENOENT as i64) && abstract_target {
         return -111;
     }
+    // By the peer's shutdown for receiving.
+    let interrupted = || {
+        any_sock(input)
+            .zip(wait.as_ref())
+            .is_some_and(|(s, wait)| wait.send_interrupted(&s))
+    };
     if r < 0 {
         // Darwin's EINVAL from a datagram receiver shut for receiving.
         let r = match r {
             -22 if ty == Some(SockType::Dgram) && control.bytes.is_empty() => -32,
+            r if r == -(errno::EINTR as i64) && interrupted() => -32,
             r => r,
         };
         return failed_send(any_sock(input).as_deref(), fd, r, flags);
@@ -584,7 +592,12 @@ fn transmit(
                     continue;
                 }
                 if n < 0 {
-                    return n;
+                    let n = if n == -(errno::EINTR as i64) && interrupted() {
+                        -32
+                    } else {
+                        n
+                    };
+                    return failed_send(any_sock(input).as_deref(), fd, n, flags);
                 }
                 remaining = advance(remaining, n as usize);
                 sent += n as usize;

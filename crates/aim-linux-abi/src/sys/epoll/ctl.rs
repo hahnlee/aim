@@ -576,12 +576,12 @@ pub(in crate::sys) fn wake_full(sock: &Arc<crate::sys::net::Sock>) {
 
 /// `sk_state_change` for events of `sock` that no knote fires for
 /// ([`crate::sys::net::kept`]): wakes the epolls that have some to report.
-pub(in crate::sys) fn wake_kept(sock: &Arc<crate::sys::net::Sock>) {
+pub(in crate::sys) fn wake_kept(sock: &aim_storage::socket_state::SocketState) {
     for (epfd, kind) in fdtab::fds_where(|kind| matches!(kind, Kind::Epoll(_))) {
         let Kind::Epoll(ep) = kind else { continue };
         let reports = kept_interests(&ep)
             .iter()
-            .any(|(fd, _)| matches!(fdtab::get(*fd), Some(Kind::Sock(s)) if s.same(sock)));
+            .any(|(fd, _)| matches!(fdtab::get(*fd), Some(Kind::Sock(s)) if s.is(sock)));
         if reports {
             // EBADF: closed since.
             wake(epfd);
