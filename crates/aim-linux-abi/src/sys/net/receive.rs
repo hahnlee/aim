@@ -171,18 +171,8 @@ pub(super) fn recvmsg_host(
     iov: &mut [libc::iovec],
     ctrl: &mut [u8],
     name: bool,
-    mut flags: i32,
+    flags: i32,
 ) -> Result<HostRecv, i64> {
-    // A receive that may not wait takes what is queued (`sock_rcvtimeo` of 0),
-    // where Darwin's MSG_WAITALL waits despite MSG_DONTWAIT and fails with
-    // EAGAIN despite the data on an O_NONBLOCK socket.
-    if flags & libc::MSG_WAITALL != 0
-        && (flags & libc::MSG_DONTWAIT != 0
-            // SAFETY: F_GETFL on the pinned socket.
-            || unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK != 0)
-    {
-        flags &= !libc::MSG_WAITALL;
-    }
     let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
     if name {
@@ -250,12 +240,14 @@ pub(in crate::sys) fn fionread(fd: i32) -> Option<Result<i32, i64>> {
     }
 }
 
-/// The first queued datagram's payload: Darwin's SO_NREAD (the first
-/// record's data), less the header of a framed one.
+/// The data of the first record queued.
+fn record_length(fd: i32) -> Result<i32, i64> {
+    get_int(fd, libc::SOL_SOCKET, libc::SO_NREAD).ok_or_else(|| -(errno::last() as i64))
+}
+
+/// The first queued datagram's payload: less the header of a framed one.
 fn next_datagram(fd: i32) -> Result<i32, i64> {
-    let Some(n) = get_int(fd, libc::SOL_SOCKET, libc::SO_NREAD) else {
-        return Err(-(errno::last() as i64));
-    };
+    let n = record_length(fd)?;
     if (n as usize) < FRAME {
         return Ok(n);
     }
@@ -328,10 +320,18 @@ pub(super) fn recv_exact(
     let mut remaining = iov.as_mut_slice();
     while !remaining.is_empty() {
         let ended = ended();
-        let flags = flags | if ended { libc::MSG_DONTWAIT } else { 0 };
+        // Darwin's MSG_WAITALL waits despite MSG_DONTWAIT.
+        let flags = flags
+            | if ended {
+                libc::MSG_DONTWAIT
+            } else {
+                libc::MSG_WAITALL
+            };
         match recvmsg_host(fd, remaining, &mut [], false, flags) {
             Ok((0, ..)) => break,
             Err(e) if ended && e == -(EAGAIN as i64) => break,
+            // Another peek would read the same again.
+            Ok((n, ..)) if ended && flags & libc::MSG_PEEK != 0 => return Ok(n),
             Ok((n, ..)) => {
                 got += n;
                 remaining = advance(remaining, n);
@@ -346,6 +346,26 @@ pub(super) fn recv_exact(
         }
     }
     Ok(got)
+}
+
+/// [`recvmsg_host`] on a stream. Linux's MSG_WAITALL returns what is queued
+/// once it may not wait, or no longer (`sock_rcvtimeo`, a signal), where
+/// Darwin's waits despite MSG_DONTWAIT, and else fails and leaves it queued.
+fn recvmsg_stream(
+    fd: i32,
+    iov: &mut [libc::iovec],
+    ctrl: &mut [u8],
+    name: bool,
+    flags: i32,
+) -> Result<HostRecv, i64> {
+    let queued = flags & !libc::MSG_WAITALL | libc::MSG_DONTWAIT;
+    if flags & libc::MSG_WAITALL == 0 || flags & libc::MSG_DONTWAIT != 0 {
+        return recvmsg_host(fd, iov, ctrl, name, flags & !libc::MSG_WAITALL);
+    }
+    match recvmsg_host(fd, iov, ctrl, name, flags) {
+        Err(error @ (-11 | -4)) => recvmsg_host(fd, iov, ctrl, name, queued).map_err(|_| error),
+        r => r,
+    }
 }
 
 pub(super) fn recv(
@@ -528,12 +548,28 @@ pub(super) fn receive(
     let mut hctrl = IncomingControl::buffer(parts::room(ctrl_cap));
     let hflags = host_recv_flags(flags);
     let cap = iov_len(iov);
+    // MSG_TRUNC asks for the length of the datagram, which Darwin gives of the
+    // first one queued.
+    let first_queued = |length: fn(i32) -> Result<i32, i64>| -> Result<i64, i64> {
+        let mut byte = 0u8;
+        let mut none = [libc::iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        }];
+        recvmsg_host(fd, &mut none, &mut [], false, hflags | libc::MSG_PEEK)?;
+        Ok(length(fd)? as i64)
+    };
     let Some(s) = s else {
+        let whole = if flags & L_MSG_TRUNC != 0 && any_sock(&input).is_some_and(|s| s.datagram()) {
+            Some(first_queued(record_length)?)
+        } else {
+            None
+        };
         let mut v = iov.to_vec();
-        let (n, f, cl, name) = recvmsg_host(fd, &mut v, &mut hctrl, want_name, hflags)?;
+        let (n, f, cl, name) = recvmsg_stream(fd, &mut v, &mut hctrl, want_name, hflags)?;
         hctrl.truncate(cl);
         return Ok(Received {
-            n: n as i64,
+            n: whole.unwrap_or(n as i64),
             flags: f,
             ctrl: hctrl,
             cred: None,
@@ -544,7 +580,7 @@ pub(super) fn receive(
     match s.ty {
         SockType::Stream | SockType::Raw => {
             let mut v = iov.to_vec();
-            let (n, f, cl, name) = recvmsg_host(fd, &mut v, &mut hctrl, want_name, hflags)?;
+            let (n, f, cl, name) = recvmsg_stream(fd, &mut v, &mut hctrl, want_name, hflags)?;
             hctrl.truncate(cl);
             Ok(Received {
                 n: n as i64,
@@ -566,12 +602,17 @@ pub(super) fn receive(
                 iov_len: FRAME,
             });
             v.extend_from_slice(iov);
+            let whole = if flags & L_MSG_TRUNC != 0 {
+                Some(first_queued(next_datagram)?)
+            } else {
+                None
+            };
             let (n, f, cl, name) = recvmsg_host(fd, &mut v, &mut hctrl, want_name, hflags)?;
             hctrl.truncate(cl);
             let (magic, c) = parse_header(&hdr);
             if n >= FRAME && magic == DGRAM_MAGIC {
                 return Ok(Received {
-                    n: (n - FRAME) as i64,
+                    n: whole.unwrap_or((n - FRAME) as i64),
                     flags: f,
                     ctrl: hctrl,
                     cred: passcred.then_some(c),
@@ -601,7 +642,7 @@ pub(super) fn receive(
                 w += p.iov_len;
             }
             Ok(Received {
-                n: w as i64,
+                n: whole.unwrap_or(w as i64),
                 flags: f | if data.len() > cap { libc::MSG_TRUNC } else { 0 },
                 ctrl: hctrl,
                 cred: if passcred { peer_cred(fd) } else { None },
