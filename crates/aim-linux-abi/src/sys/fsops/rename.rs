@@ -1,10 +1,7 @@
 //! `renameat2` and what it may replace.
 
 use super::create::{devpts_entry, devpts_remove, directory_permits};
-use super::links::{
-    RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, crosses_data, host_path, in_bpffs,
-    may_delete,
-};
+use super::links::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, host_path, may_delete};
 use super::*;
 
 /// `vfs_rename`'s checks: `old` leaves its directory and `new` is made in,
@@ -102,14 +99,8 @@ pub(super) fn renameat2_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 
         (true, true) => return devpts_remove(&old, false).unwrap(),
         _ => return -EXDEV,
     }
-    // So is bpffs.
-    if in_bpffs(&old.guest) != in_bpffs(&new.guest) {
+    if !vfs::same_mount(&old.guest, &new.guest) {
         return -EXDEV;
-    }
-    match crosses_data(host_path(&old), host_path(&new)) {
-        Ok(false) => {}
-        Ok(true) => return -EXDEV,
-        Err(error) => return -(error as i64),
     }
     match (vfs::fuse_route(&old.guest), vfs::fuse_route(&new.guest)) {
         (Some(old), Some(new)) => {

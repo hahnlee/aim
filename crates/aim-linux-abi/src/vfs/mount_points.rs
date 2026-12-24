@@ -385,6 +385,32 @@ pub fn is_mountpoint(guest: &str) -> bool {
     })
 }
 
+/// Whether the names `a` and `b` are in directories of one mount.
+pub fn same_mount(a: &str, b: &str) -> bool {
+    let mounts = vfs().mounts.read();
+    let of = |name: &str| {
+        let directory = name.rsplit_once('/').map_or("", |(directory, _)| directory);
+        holder_index(&mounts, if directory.is_empty() { "/" } else { directory })
+            .map(|(index, _)| index)
+    };
+    of(a) == of(b)
+}
+
+/// Whether file `fd`, open at `host`, is in the mount that `name` is in.
+pub fn opened_in_mount(fd: i32, host: &Path, name: &str) -> bool {
+    if crate::sys::fdtab::path_mount(fd).is_some() {
+        return guest_path_of_opened(fd, host).is_some_and(|opened| same_mount(&opened, name));
+    }
+    // A plain descriptor does not say which mount it came through: any that
+    // reaches the file will do.
+    let mounts = vfs().mounts.read();
+    let root = match holder(&mounts, name) {
+        Some((mount, _)) => &mount.host,
+        None => root(),
+    };
+    super::host_path::canonical_host(root).is_some_and(|root| host.starts_with(root))
+}
+
 /// The host paths the guest writes to: the path map's writable entries,
 /// or the root without a path map. None before [`init`].
 pub fn writable_hosts() -> Option<Vec<PathBuf>> {

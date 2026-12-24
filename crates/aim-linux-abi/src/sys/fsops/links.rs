@@ -311,26 +311,17 @@ pub(super) fn linkat_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
         Some(r) if flags & AT_SYMLINK_FOLLOW != 0 => tmpfile::proc_fd(&r.guest),
         Some(_) => None,
     };
-    // bpffs is its own mount: a pin neither leaves it nor a file enters
-    // it. A bpf object (an anon inode) is on no mount a name is on. Both
-    // after an existing new name's EEXIST.
+    // A bpf object (an anon inode) is on no mount a name is on. All this
+    // after a missing old name's ENOENT and an existing new one's EEXIST.
     let crosses = match (fd, &old) {
-        (Some(fd), _) => crate::sys::bpf::is_object(fd) || fd_in_bpffs(fd) != in_bpffs(&new.guest),
-        (None, Some(old)) => in_bpffs(&old.guest) != in_bpffs(&new.guest),
+        (Some(fd), _) => {
+            crate::sys::bpf::is_object(fd)
+                || crate::xrt::fd_path(fd)
+                    .is_some_and(|host| !vfs::opened_in_mount(fd, &host, &new.guest))
+        }
+        (None, Some(old)) => !attrs::absent(&old.host) && !vfs::same_mount(&old.guest, &new.guest),
         (None, None) => unreachable!(),
     };
-    // So are /metadata and /cache. A missing old name stays ENOENT.
-    let old_host = match (fd, &old) {
-        (Some(fd), _) => crate::xrt::fd_path(fd),
-        (None, Some(old)) if attrs::absent(&old.host) => None,
-        (None, Some(old)) => Some(host_path(old).to_path_buf()),
-        (None, None) => unreachable!(),
-    };
-    let crosses = crosses
-        || match old_host.map_or(Ok(false), |old| crosses_data(&old, host_path(&new))) {
-            Ok(crosses) => crosses,
-            Err(error) => return -(error as i64),
-        };
     if crosses {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: host path, local buffer.
@@ -376,30 +367,4 @@ pub(super) const RENAME_WHITEOUT: u64 = 4;
 
 pub(super) fn host_path(resolved: &Resolved) -> &std::path::Path {
     std::path::Path::new(std::ffi::OsStr::from_bytes(resolved.host.as_bytes()))
-}
-
-/// Whether `old` and `new` are on different guest filesystems of the host's
-/// data volume.
-pub(super) fn crosses_data(
-    old: &std::path::Path,
-    new: &std::path::Path,
-) -> Result<bool, crate::errno::Errno> {
-    Ok(crate::sys::regular_file::sibling(old)? != crate::sys::regular_file::sibling(new)?)
-}
-
-/// Whether guest path `guest` is in a bpffs mount.
-pub(super) fn in_bpffs(guest: &str) -> bool {
-    vfs::fstype(guest).as_deref() == Some("bpf")
-}
-
-/// Whether open file `fd` is in a bpffs mount.
-fn fd_in_bpffs(fd: i32) -> bool {
-    let mut buf = [0u8; libc::PATH_MAX as usize];
-    // SAFETY: F_GETPATH writes at most PATH_MAX bytes.
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let host = std::path::Path::new(std::ffi::OsStr::from_bytes(&buf[..len]));
-    vfs::guest_path_of_host(host).is_some_and(|guest| in_bpffs(&guest))
 }
