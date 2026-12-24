@@ -7,6 +7,18 @@ fn socket_names_fit_and_end_in_nul() {
     assert_eq!(a.sun_path[10], 0);
 }
 
+/// A fork that counted the agents must not meet a new one (#3564).
+#[test]
+fn a_fork_and_the_start_of_the_agent_exclude_each_other() {
+    let starting = Starting::begin().unwrap();
+    assert!(IdleAgents::hold(0).is_none());
+    drop(starting);
+    let held = IdleAgents::hold(0).unwrap();
+    assert!(Starting::begin().is_none());
+    drop(held);
+    assert!(Starting::begin().is_some());
+}
+
 #[test]
 fn exited_thread_keeps_its_route_until_wait_delivers() {
     use std::os::fd::AsRawFd;
