@@ -163,8 +163,18 @@ impl Pair {
             }
         };
         let directory = Directory { parent, fd, name };
-        let master = descriptor(|| unsafe {
-            libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        // XNU's EREDRIVEOPEN, "redrive open", which it returns to the process
+        // when openers keep racing for the next minor.
+        const EREDRIVEOPEN: i32 = -6;
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let master = descriptor(|| {
+            loop {
+                let fd = unsafe { libc::posix_openpt(flags) };
+                let error = io::Error::last_os_error();
+                if fd >= 0 || error.raw_os_error() != Some(EREDRIVEOPEN) {
+                    return fd;
+                }
+            }
         })?;
         if unsafe { libc::grantpt(master.as_raw_fd()) } < 0
             || unsafe { libc::unlockpt(master.as_raw_fd()) } < 0
@@ -335,7 +345,7 @@ impl Pair {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::DirBuilderExt, path::PathBuf};
+    use std::path::PathBuf;
     pub(super) fn isolated(name: &str) -> bool {
         if std::env::args().any(|arg| arg == "pty-owner-kernel-fixture") {
             return false;
@@ -397,15 +407,31 @@ mod tests {
         );
         true
     }
-    static NEXT_RUNTIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    fn runtime() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "aim-pty-owner-{}-{}",
-            std::process::id(),
-            NEXT_RUNTIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        fs::canonicalize(path).unwrap()
+    /// A test's runtime directory by its canonical path, removed after
+    /// the test.
+    pub(super) struct Runtime {
+        path: PathBuf,
+        _root: aim_paths::Scratch,
+    }
+    impl std::ops::Deref for Runtime {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+    impl AsRef<std::path::Path> for Runtime {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+    pub(super) fn runtime() -> Runtime {
+        // A unique name: an earlier run with this pid may have left one.
+        let root = aim_paths::Scratch::new("aim-pty-owner");
+        fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        Runtime {
+            path: fs::canonicalize(&root).unwrap(),
+            _root: root,
+        }
     }
     #[test]
     fn kernel_root_rejects_symlink_and_public_directory() {
