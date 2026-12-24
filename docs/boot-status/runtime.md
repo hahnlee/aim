@@ -345,7 +345,8 @@ A futex wake across processes returns how many it woke, in the order they
 waited, and a bitset wake reaches only the waiters with its bits; a waiter
 that was killed does not count (#3554). A requeue moves waiters of other
 processes too. A non-private operation on memory that cannot be read returns
-EFAULT. Each shared wait or wake looks up its word's
+EFAULT. A timeout in shared memory fires on time, by the runtime's precise
+timers (#3557). Each shared wait or wake looks up its word's
 backing object, which takes about 1 µs.
 
 Syscall user-memory copies and futex atomics initialize host fault recovery before direct arm64 accesses, including calls without guest context setup; exception-table fixups retry pager-owned faults and return EFAULT for invalid or concurrently revoked mappings (#495; host-buffer and fault-recovery unit checks, 2026-10-28).

@@ -254,6 +254,9 @@ pub(super) fn watch_timer(fd: i32) -> Result<(), i32> {
 
 const CLOCK_CHANGE: u64 = 1 << 61;
 
+/// With an address in `udata`: the word a shared futex waiter sleeps on.
+const WORD_EXPIRY: u64 = 1 << 60;
+
 pub(super) fn watch_clock(fd: i32) -> Result<(), i32> {
     watch_change(fd, CLOCK_CHANGE, libc::EVFILT_VNODE, libc::NOTE_WRITE)
 }
@@ -316,6 +319,12 @@ fn arm(tid: i32, deadline: Deadline) -> Option<(i32, u64)> {
     arm_event(id, tid as u32 as u64, deadline).map(|kq| (kq, id))
 }
 
+/// Wake the shared futex waiter on `word` at `deadline`.
+pub(super) fn arm_word(word: &'static AtomicU32, deadline: Deadline) -> Option<(i32, u64)> {
+    let id = timer_id();
+    arm_event(id, WORD_EXPIRY | word.as_ptr() as u64, deadline).map(|kq| (kq, id))
+}
+
 pub fn disarm((kq, id): (i32, u64)) {
     kevent(kq, &timer_event(id, libc::EV_DELETE, 0, 0, 0));
 }
@@ -366,6 +375,8 @@ fn timer_loop(kq: i32) {
                 super::ptimer::expired(ev.ident);
             } else if ev.udata == TIMERFD_EXPIRY {
                 super::event::timerfd_expired();
+            } else if ev.udata & WORD_EXPIRY != 0 {
+                super::futex::word_expired(ev.udata & !WORD_EXPIRY);
             } else {
                 super::thread::unpark(ev.udata as i32);
             }

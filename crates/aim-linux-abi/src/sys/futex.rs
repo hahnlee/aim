@@ -521,7 +521,8 @@ fn mapping_is_shared(addr: u64) -> bool {
         )
     };
     const VM_INHERIT_SHARE: i32 = 0;
-    kr == 0 && a <= addr && info[2] == VM_INHERIT_SHARE
+    // The main stack's string pages are shared only with readers of argv.
+    kr == 0 && a <= addr && info[2] == VM_INHERIT_SHARE && !super::procrec::is_strings(addr)
 }
 
 /// Wait on a word in shared memory, in the table of all processes.
@@ -560,7 +561,7 @@ fn table_error(e: std::io::Error) -> i64 {
 /// the waiter checks the attention flag after arming, so a signal that
 /// comes before the kernel wait is seen there or reaches it. The wait is
 /// one kernel wait, so no wake is lost to a gap between waits.
-fn sleep(waiter: &shared::Waiter<'_>, deadline: Option<Deadline>) -> i64 {
+fn sleep(waiter: &shared::Waiter<'static>, deadline: Option<Deadline>) -> i64 {
     let word = waiter.word();
     let th = thread::current();
     // SAFETY: this thread's own port.
@@ -585,6 +586,8 @@ fn sleep(waiter: &shared::Waiter<'_>, deadline: Option<Deadline>) -> i64 {
             std::thread::yield_now();
         }
     };
+    // On time, which the kernel wait's own timeout below may not be.
+    let timer = deadline.and_then(|d| park::arm_word(word, d));
     let wait = || loop {
         let Some(waiting) = waiter.waits() else {
             return 0;
@@ -633,7 +636,18 @@ fn sleep(waiter: &shared::Waiter<'_>, deadline: Option<Deadline>) -> i64 {
             e => return -(crate::errno::from_darwin(e) as i64),
         }
     };
-    signal::interruptible(&wake, wait).unwrap_or(-(EINTR as i64))
+    let r = signal::interruptible(&wake, wait).unwrap_or(-(EINTR as i64));
+    if let Some(timer) = timer {
+        park::disarm(timer);
+    }
+    r
+}
+
+/// The deadline of a waiter on `word` in the shared table passed. A wake of
+/// a later waiter there is spurious, and it sleeps on.
+pub(super) fn word_expired(word: u64) {
+    // SAFETY: the table stays mapped.
+    unsafe { __ulock_wake(UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, word as *mut _, 0) };
 }
 
 /// Wake up to `n` waiters whose bitsets match; returns how many were.
