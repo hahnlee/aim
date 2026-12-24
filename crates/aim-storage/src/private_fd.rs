@@ -149,7 +149,7 @@ impl PrivateFile {
     pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         self.borrowed_file().metadata()
     }
-    pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
+    pub fn set_len(&self, len: u64) -> io::Result<()> {
         self.borrowed_file().set_len(len)
     }
     pub fn sync_all(&self) -> io::Result<()> {

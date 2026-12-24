@@ -387,8 +387,12 @@ pub fn poke(tid: i32) {
 }
 
 fn host_self(sig: i32) -> i64 {
-    // SAFETY: stopping or killing our own process.
-    unsafe { libc::kill(libc::getpid(), to_host(sig)) };
+    if sig == SIGSTOP {
+        crate::sys::ptrace::stop_self();
+    } else {
+        // SAFETY: killing our own process.
+        unsafe { libc::kill(libc::getpid(), to_host(sig)) };
+    }
     0
 }
 

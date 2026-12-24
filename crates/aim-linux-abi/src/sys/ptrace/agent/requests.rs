@@ -2,16 +2,6 @@
 
 use super::*;
 
-/// Wait until every signal a peer sent before this process began to end
-/// is answered. A signal's default action can end this process while its
-/// agent replies, and Linux's kill still returns 0 to the sender then, not
-/// the ESRCH a lost reply reads. A reply lost after this (a request taken
-/// as the process ends) is the caller's to read as delivery
-/// ([`crate::sys::ptrace::remote_signal`]).
-pub(in crate::sys::ptrace) fn signals_answered() {
-    SIGNALS.end();
-}
-
 // ---- requests -----------------------------------------------------------------
 
 pub(super) fn handle(op: u32, r: &mut Reader, peer: i32) -> Vec<u8> {

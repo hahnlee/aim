@@ -59,6 +59,9 @@ pub(in crate::sys) fn signal_process(p: i32, sig: i32, h: i32) -> i64 {
     if sig != 0 && (h == 0 || SYNCHRONOUS & bit(sig) != 0 || sig == SIGIO && agent()) {
         return crate::sys::ptrace::remote_signal(p, 0, &sender(sig, sigframe::SI_USER));
     }
+    if sig == SIGSTOP {
+        return crate::sys::ptrace::raise(p, sig);
+    }
     // SAFETY: plain kill of a process of the namespace.
     crate::errno::check(unsafe { libc::kill(p, h) } as i64)
 }

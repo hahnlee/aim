@@ -839,7 +839,7 @@ int main(int argc, char** argv) {
       {"empty_rights", empty_rights}, {"own_files_thread", own_files_thread},
       {"permissions", permissions}, {"peer_ids", peer_ids},
       {"peer_thread_signals", peer_thread_signals},
-      {"peer_fatal_rt", peer_fatal_rt}, {"peer_zombie_signal", peer_zombie_signal}, {"peer_thread_stop_kill", peer_thread_stop_kill}, {"wait_signal_status", wait_signal_status},
+      {"peer_fatal_rt", peer_fatal_rt}, {"peer_zombie_signal", peer_zombie_signal}, {"peer_thread_stop_kill", peer_thread_stop_kill}, {"peer_stopped_signals", peer_stopped_signals}, {"wait_signal_status", wait_signal_status},
       {"sigchld_after_reap", sigchld_after_reap},
       {"entry_rewrites", entry_rewrites}, {"other_procs", other_procs},
       {"bench", bench},             {"ns_init_exit", ns_init_exit},

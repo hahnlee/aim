@@ -19,6 +19,7 @@
 //! an untraced one does (#594).
 
 mod agent;
+mod signals;
 mod tracee;
 
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ use crate::sys::{cred, pidns, thread};
 
 pub(crate) use agent::answer_request;
 pub use agent::{fork_restore, fork_save, socket_path, start};
+pub(in crate::sys) use signals::{posted_path, raise, remote_signal, stop_self};
 pub(in crate::sys) use tracee::thread_ended;
 pub use tracee::{
     born_traced, clone_event, clone_stop, forget, tracer_of, trap_pending, trap_stop,
@@ -788,43 +790,8 @@ fn scatter(mut data: &[u8], local: &[libc::iovec]) -> Result<(), i32> {
 /// The process ends with wait status `status`: once the signals peers sent
 /// it are answered, as `tracee::process_ending` ends its traced threads.
 pub fn process_ending(status: i32) {
-    agent::signals_answered();
+    signals::answered();
     tracee::process_ending(status);
-}
-
-/// Queue `info` for thread `tid` (0: the process) of another process `pid`,
-/// whose permission the caller checked.
-pub fn remote_signal(pid: i32, tid: i32, info: &crate::sys::sigframe::Siginfo) -> i64 {
-    let req = request(agent::SIGNAL, |w| {
-        w.i32(tid);
-        w.i32(info.signo);
-        w.i32(info.code);
-        for &f in &info.fields {
-            w.u64(f);
-        }
-    });
-    // A process that is ending, or ended and is not reaped, keeps its pid,
-    // and a signal to it succeeds (Linux's kill of a zombie): its agent is
-    // gone, or went before it replied. Its other threads are released at
-    // exit (`release_task`), so one sent to them fails.
-    let zombie = |e: i64| e == -(ESRCH as i64) && (tid == 0 || tid == pid) && pidns::ending(pid);
-    match call(pid, &req) {
-        Ok((r, rest)) => match Reader::new(&rest).i32() {
-            0 => r,
-            // SIGKILL or SIGSTOP, which the target cannot raise and still
-            // reply: pending before this returns, as Linux has it.
-            // SAFETY: plain kill of a process of the namespace.
-            raise => match crate::errno::check(unsafe {
-                libc::kill(pid, crate::sys::signal::to_host(raise))
-            } as i64)
-            {
-                e if zombie(e) => 0,
-                e => e,
-            },
-        },
-        Err(e) if zombie(e) => 0,
-        Err(e) => e,
-    }
 }
 
 /// Another process's `/proc/<pid>/maps`, for a caller that may read it
