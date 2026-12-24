@@ -70,7 +70,8 @@ pub(crate) use namespace::publish_process_namespace;
 #[cfg(test)]
 use namespace::refresh_namespace_after;
 pub use namespace::{mount_namespace_id, private_mount_namespace};
-pub use resolve::{Resolved, resolve, resolve_checked, resolve_checked_new};
+pub(crate) use resolve::slashed;
+pub use resolve::{Resolved, resolve, resolve_checked, resolve_checked_entry, resolve_checked_new};
 pub(crate) use resolve::{canonical_image_path, host_name, resolve_for_open, resolve_for_stat};
 #[cfg(test)]
 use resolve::{host_cstring, image_node, image_walk, link_target};

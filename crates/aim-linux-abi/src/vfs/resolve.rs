@@ -179,7 +179,40 @@ pub(super) fn link_target(host: &Path, area: Area) -> ImageNode {
 
 /// Resolve a guest path relative to a Linux dirfd into a host path.
 pub fn resolve(dirfd: i32, path: &[u8], follow_last: bool) -> Result<Resolved, Errno> {
-    resolve_inner(dirfd, path, follow_last, false, false, None, |_, _| Ok(()))
+    let follow = follow_last || slashed(path);
+    let resolved = resolve_inner(dirfd, path, follow, false, false, None, |_, _| Ok(()))?;
+    directory_if_slashed(path, &resolved, None)?;
+    Ok(resolved)
+}
+
+/// Whether `path` ends in `/`: its last component is a directory's, a
+/// symlink's to one too (`LOOKUP_FOLLOW | LOOKUP_DIRECTORY`).
+pub(crate) fn slashed(path: &[u8]) -> bool {
+    path.ends_with(b"/")
+}
+
+/// ENOTDIR for a [`slashed`] path to something else, by its host stat if the
+/// walk took one.
+fn directory_if_slashed(
+    path: &[u8],
+    resolved: &Resolved,
+    stat: Option<&libc::stat>,
+) -> Result<(), Errno> {
+    if !slashed(path) {
+        return Ok(());
+    }
+    let mode = match stat {
+        Some(stat) => stat.st_mode,
+        None => {
+            crate::sys::fs::stat_resolved(resolved, true)
+                .map_err(|error| -error as Errno)?
+                .st_mode
+        }
+    };
+    if mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(errno::ENOTDIR);
+    }
+    Ok(())
 }
 
 /// Resolve from the actual cwd/dirfd and check each searched directory, including
@@ -192,7 +225,21 @@ pub fn resolve_checked(
     follow_last: bool,
     check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
 ) -> Result<Resolved, Errno> {
-    resolve_inner(dirfd, path, follow_last, true, false, None, check)
+    let follow = follow_last || slashed(path);
+    let resolved = resolve_inner(dirfd, path, follow, true, false, None, check)?;
+    directory_if_slashed(path, &resolved, None)?;
+    Ok(resolved)
+}
+
+/// [`resolve_checked`] of an entry to be removed or renamed, whose directory
+/// alone is looked up (`filename_parentat`): what a trailing `/` means is the
+/// caller's.
+pub fn resolve_checked_entry(
+    dirfd: i32,
+    path: &[u8],
+    check: impl FnMut(&str, Option<&libc::stat>) -> Result<(), Errno>,
+) -> Result<Resolved, Errno> {
+    resolve_inner(dirfd, path, false, true, false, None, check)
 }
 
 /// The last non-link lstat on a writable mount, for an immediate metadata
@@ -219,12 +266,13 @@ pub(crate) fn resolve_for_open(
     let resolved = resolve_inner(
         dirfd,
         path,
-        follow_last,
+        follow_last || slashed(path),
         true,
         false,
         Some((&mut stat, before)),
         check,
     )?;
+    directory_if_slashed(path, &resolved, stat.as_ref())?;
     Ok((resolved, stat))
 }
 

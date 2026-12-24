@@ -19,6 +19,23 @@ pub(super) fn resolve_metadata(
     Ok(resolved)
 }
 
+/// The entry a rename moves (`vfs::resolve_checked_entry`).
+pub(super) fn resolve_entry(
+    dirfd: i32,
+    path: &[u8],
+    id: &crate::sys::cred::Identity,
+) -> Result<Resolved, i64> {
+    if !path.starts_with(b"/") && crate::sys::fdtab::is_hidden(dirfd) {
+        return Err(-(crate::errno::EBADF as i64));
+    }
+    let resolved = vfs::resolve_checked_entry(dirfd, path, |directory, known| {
+        attrs::search(directory, id, attrs::FS, known)
+    })
+    .map_err(|error| -(error as i64))?;
+    check_writable(&resolved)?;
+    Ok(resolved)
+}
+
 pub(in crate::sys) struct MetadataFd(Option<OwnedFd>);
 
 impl AsRawFd for MetadataFd {

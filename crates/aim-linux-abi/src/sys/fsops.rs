@@ -34,7 +34,7 @@ pub use links::{linkat, symlinkat, unlinkat};
 use links::{linkat_as, sticky_permits, symlinkat_as, unlinkat_as};
 #[cfg(test)]
 use metadata::private_metadata_fd;
-use metadata::{character_mutation, metadata_stat, resolve_metadata};
+use metadata::{character_mutation, metadata_stat, resolve_entry, resolve_metadata};
 pub(super) use metadata::{fd_guest, inode_mutation, metadata_fd_copy, writable_fd_metadata};
 #[cfg(test)]
 use mode::{chmod_fd, chmod_fd_private, chmod_mode, fchmodat_as};
@@ -65,11 +65,19 @@ const EFBIG: i64 = 27;
 const ESPIPE: i64 = 29;
 
 /// A name to be created (`filename_create`): an existing one is EEXIST even
-/// on a read-only mount.
-fn resolve_new(dirfd: u64, path: u64, id: &super::cred::Identity) -> Result<Resolved, i64> {
+/// on a read-only mount, and only a `directory`'s may end in `/`.
+fn resolve_new(
+    dirfd: u64,
+    path: u64,
+    directory: bool,
+    id: &super::cred::Identity,
+) -> Result<Resolved, i64> {
     // SAFETY: guest path pointer.
     let p = guest_cstr(path).map_err(|error| -(error as i64))?;
     let r = resolve_target(dirfd, &p, id)?;
+    if !directory && vfs::slashed(&p) && super::fs::stat_resolved(&r, false).is_err() {
+        return Err(-(ENOENT as i64));
+    }
     match check_writable(&r) {
         Err(_) if super::fs::stat_resolved(&r, false).is_ok() => {
             Err(-(crate::errno::EEXIST as i64))

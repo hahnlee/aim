@@ -258,7 +258,7 @@ pub(super) fn stat_at_as(
             Err(-(ENOENT as i64))
         };
     }
-    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0 || vfs::slashed(path);
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // linker64 finds the program through /proc/self/exe, whatever argv[0] is.
     if procfs::is_self_exe(path) && follow {
@@ -316,7 +316,7 @@ pub(in crate::sys) fn resolved_parent(
 
 /// stat of a resolved path (`follow` as it was resolved), with the
 /// guest's ownership view.
-pub(in crate::sys) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::stat, i64> {
+pub(crate) fn stat_resolved(r: &vfs::Resolved, follow: bool) -> Result<libc::stat, i64> {
     stat_resolved_known(r, follow, None)
 }
 

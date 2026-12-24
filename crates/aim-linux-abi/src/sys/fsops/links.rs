@@ -47,7 +47,7 @@ pub(super) fn unlinkat_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
         return -(crate::errno::EBADF as i64);
     }
 
-    let resolved = vfs::resolve_checked(a[0] as i32, path, false, |directory, known| {
+    let resolved = vfs::resolve_checked_entry(a[0] as i32, path, |directory, known| {
         attrs::search(directory, id, attrs::FS, known)
     })
     .map_err(|error| -i64::from(error));
@@ -183,7 +183,7 @@ pub(super) fn symlinkat_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 
     let Ok(t) = std::ffi::CString::new(target) else {
         return -(EINVAL as i64);
     };
-    match resolve_new(a[1], a[2], id) {
+    match resolve_new(a[1], a[2], false, id) {
         Ok(r) => {
             if let Some(result) = devpts_make(&r) {
                 return result;
@@ -275,7 +275,7 @@ pub(super) fn linkat_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
             Err(e) => return e,
         }
     };
-    let new = match resolve_new(a[2], a[3], id) {
+    let new = match resolve_new(a[2], a[3], false, id) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -351,7 +351,14 @@ pub(super) fn linkat_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
             }
             errno::check(
                 crate::sys::inotify::direct::create(&new.host, false, || unsafe {
-                    libc::link(old.host.as_ptr(), new.host.as_ptr())
+                    // Not link(2), which follows a symlink on Darwin.
+                    libc::linkat(
+                        libc::AT_FDCWD,
+                        old.host.as_ptr(),
+                        libc::AT_FDCWD,
+                        new.host.as_ptr(),
+                        0,
+                    )
                 }) as i64,
             )
         }

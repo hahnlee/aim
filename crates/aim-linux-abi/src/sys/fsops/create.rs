@@ -29,7 +29,7 @@ pub fn mkdirat(a: [u64; 6]) -> i64 {
 }
 
 pub(super) fn mkdirat_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
-    match resolve_new(a[0], a[1], id) {
+    match resolve_new(a[0], a[1], true, id) {
         Ok(r) => {
             if let Some(result) = devpts_make(&r) {
                 return result;
@@ -91,7 +91,7 @@ pub fn mknodat(a: [u64; 6]) -> i64 {
 
 pub(super) fn mknodat_as(a: [u64; 6], id: &crate::sys::cred::Identity) -> i64 {
     let mode = a[2] as u32;
-    let r = match resolve_new(a[0], a[1], id) {
+    let r = match resolve_new(a[0], a[1], false, id) {
         Ok(r) => r,
         Err(e) => return e,
     };

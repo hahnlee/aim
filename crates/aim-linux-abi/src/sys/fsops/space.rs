@@ -171,6 +171,42 @@ const FALLOC_FL_KEEP_SIZE: u64 = 1;
 
 const FALLOC_FL_PUNCH_HOLE: u64 = 2;
 
+/// Deallocates the whole blocks of `off..end`, as Darwin does, and zeroes the
+/// parts of blocks at its ends (`ext4_zero_partial_blocks`).
+fn punch_hole(fd: i32, off: i64, end: i64, size: i64) -> i64 {
+    // SAFETY: plain fstatfs.
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut fs) } < 0 {
+        return -(errno::last() as i64);
+    }
+    let block = fs.f_bsize as i64;
+    let last = end / block * block;
+    let first = (off + (-off).rem_euclid(block)).min(end);
+    let zeros = vec![0u8; block as usize];
+    for (from, to) in [(off, first), (last.max(first), end)] {
+        let (mut at, to) = (from, to.min(size));
+        while at < to {
+            // SAFETY: at most a block of zeros.
+            let n = unsafe { libc::pwrite(fd, zeros.as_ptr().cast(), (to - at) as usize, at) };
+            if n < 0 {
+                return -(errno::last() as i64);
+            }
+            at += n as i64;
+        }
+    }
+    if first >= last {
+        return 0;
+    }
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: first,
+        fp_length: last - first,
+    };
+    // SAFETY: F_PUNCHHOLE with a local struct.
+    errno::check(unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &hole) } as i64)
+}
+
 pub fn fallocate(a: [u64; 6]) -> i64 {
     let pinned = match crate::sys::fdtab::pin_guest(a[0] as i32) {
         Ok(fd) => fd,
@@ -250,14 +286,7 @@ pub fn fallocate(a: [u64; 6]) -> i64 {
                 return result;
             }
         }
-        let ph = libc::fpunchhole_t {
-            fp_flags: 0,
-            reserved: 0,
-            fp_offset: off,
-            fp_length: len,
-        };
-        // SAFETY: F_PUNCHHOLE with a local struct.
-        return errno::check(unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &ph) } as i64);
+        return punch_hole(fd, off, off + len, stat.st_size);
     }
     if mode & !FALLOC_FL_KEEP_SIZE != 0 {
         return -EOPNOTSUPP;

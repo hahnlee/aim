@@ -59,7 +59,7 @@ mod fileattr;
 mod fork;
 pub use fork::native::{enable_native_fork, spawn_forks};
 mod fown;
-mod fs;
+pub(crate) mod fs;
 pub(crate) use fs::IMAGE;
 pub(crate) mod fscrypt;
 mod fsops;

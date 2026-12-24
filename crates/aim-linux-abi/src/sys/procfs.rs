@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use super::dir::{self, DirStream, Entry};
 use super::fdtab::{self, Kind};
+use super::fs::{O_DIRECTORY, O_NOFOLLOW, O_PATH};
 use super::vmmap;
 use crate::cache::FileStat;
 use crate::errno::{self, EACCES, ENOENT, Errno};
@@ -505,6 +506,13 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
         }
         Some(Node::Dir(list)) => dir_fd(&canon, list, cloexec),
         Some(Node::Denied(_)) => -(EACCES as i64),
+        Some(Node::Link(_)) if flags & (O_NOFOLLOW | O_PATH) == O_NOFOLLOW => {
+            -(if flags & O_DIRECTORY != 0 {
+                errno::ENOTDIR
+            } else {
+                errno::ELOOP
+            } as i64)
+        }
         Some(Node::Link(t)) => {
             let target = if t.starts_with('/') {
                 t
@@ -544,8 +552,15 @@ pub fn open(guest: &str, flags: u64, host_flags: i32) -> Option<i64> {
                         unsafe { libc::open(c.as_ptr(), host_flags) } as i64
                     ));
                 }
-                // SAFETY: opening the link target.
-                errno::check(unsafe { libc::open(r.host.as_ptr(), host_flags, 0) } as i64)
+                let target = CString::new(r.guest).ok()?;
+                super::fs::openat([
+                    vfs::LINUX_AT_FDCWD as u64,
+                    target.as_ptr() as u64,
+                    flags,
+                    0,
+                    0,
+                    0,
+                ])
             }
         }
         // sysfs creates no files: a missing device attribute stays missing.
@@ -802,18 +817,19 @@ fn stat_known(
             if let Some(r) = stat_known(&target, true, None, usage) {
                 return Some(r);
             }
-            let path = if target == super::process::exe_guest_path() {
-                CString::new(super::process::exe_host_path()).ok()?
-            } else {
-                match vfs::resolve(vfs::LINUX_AT_FDCWD, target.as_bytes(), true) {
-                    Ok(r) => r.host,
-                    Err(e) => return Some(Err(e)),
-                }
-            };
+            if target != super::process::exe_guest_path() {
+                return Some(
+                    vfs::resolve(vfs::LINUX_AT_FDCWD, target.as_bytes(), true).and_then(|r| {
+                        super::fs::stat_resolved(&r, true).map_err(|error| -error as Errno)
+                    }),
+                );
+            }
+            let path = CString::new(super::process::exe_host_path()).ok()?;
             // SAFETY: host path, local buffer.
             if unsafe { libc::stat(path.as_ptr(), &mut st) } < 0 {
                 return Some(Err(errno::last()));
             }
+            super::attrs::apply(super::attrs::Host::Path(&path), || target, &mut st);
             return Some(Ok(st));
         }
         Some(Node::Link(t)) => {
