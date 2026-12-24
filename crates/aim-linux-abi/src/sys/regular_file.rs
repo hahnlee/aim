@@ -196,14 +196,23 @@ pub(super) fn guest_device(dev: i32, host: &[u8]) -> i32 {
 pub(super) fn fd_sibling(fd: i32) -> Result<Option<&'static Path>, Errno> {
     crate::xrt::fd_path(fd).map_or(Ok(None), |host| sibling(&host))
 }
-/// `host` names the opened file.
+/// `host` names the opened file. A reader's open fails if the file's verity
+/// is invalid, before any read (`__fsverity_file_open`).
 pub(super) fn adopt_opened(
     fd: BorrowedFd<'_>,
     host: &Path,
     flags: u64,
     image: Option<libc::stat>,
 ) -> Result<(libc::stat, Option<Arc<Description>>), Errno> {
-    adopt(fd, Some(host), flags, image)
+    let (stat, description) = adopt(fd, Some(host), flags, image)?;
+    if let Some(description) = &description
+        && description.writer.is_none()
+        && let Some(verity) = description.verity()?
+        && verity.descriptor().data_size() != stat.st_size as u64
+    {
+        return Err(errno::EINVAL);
+    }
+    Ok((stat, description))
 }
 fn adopt(
     fd: BorrowedFd<'_>,

@@ -321,15 +321,20 @@ pub fn lookup_in(directory: &Path, identity: Identity) -> Result<Option<Metadata
     // Most files have no proof: an lstat says so without allocating a private
     // descriptor, whose registration serializes with every other one. A
     // proof published after it is one this lookup preceded.
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-        Ok(_) => {}
+    if !has_proof(&path)? {
+        return Ok(None);
     }
     match Metadata::open(&path, &key) {
         Ok(metadata) => Ok(Some(metadata)),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+fn has_proof(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 fn proof_path(directory: &Path, key: &[u8; 36]) -> PathBuf {
@@ -401,7 +406,9 @@ impl Admission {
         self.store.lookup(self.identity())
     }
     pub fn writer_lease(&self) -> Result<WriterLease> {
-        if self.enabled()?.is_some() {
+        // Whether the proof is valid does not matter to a writer
+        // (`__fsverity_file_open`).
+        if has_proof(&self.store.path(self.identity()))? {
             return Err(Error::Linux(1));
         }
         self.admission.writer().map_err(|error| {
