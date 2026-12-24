@@ -173,6 +173,8 @@ Other observed failures include
 a [boot.oat null fault](https://github.com/hahnlee/aim/issues/3135),
 a [SurfaceFlinger restart](https://github.com/hahnlee/aim/issues/3134)
 and [MediaProvider faults](https://github.com/hahnlee/aim/issues/3128).
+None of them came back in 12 restart boots with four cold launches each on
+2026-12-24.
 
 The first fatal signal or exit_group owns the process status. Peers stop
 at guest boundaries. Host _exit ends blocked calls and pure guest loops.

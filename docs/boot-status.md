@@ -15,15 +15,14 @@ about 1.5 and 1.3 s after guest-init starts, headless
 of eight). 271 binder services register. Installing, updating and
 removing an app persists across a restart, and stopping leaves no process
 behind. Settings, Clock, Contacts, Files and Calendar rendered in earlier
-checks. CTS was not run on this build.
+checks. CTS results are in [cts.md](cts.md#results-2026-12-24).
 
 Known problems:
 
 - ActivityManager can drop the first [NetworkStack process](https://github.com/hahnlee/aim/issues/3261).
-- [Log drops](https://github.com/hahnlee/aim/issues/3108) and
-  [launch variation](https://github.com/hahnlee/aim/issues/415) affect measurements.
-- A missing peer acknowledgement can turn a native fork into a
-  [spawn fallback](https://github.com/hahnlee/aim/issues/3175).
+- [Log drops](https://github.com/hahnlee/aim/issues/3108) affect measurements.
+- The data image can keep [space the guest freed](https://github.com/hahnlee/aim/issues/3245)
+  after a stop.
 
 ## How the runtime works now
 

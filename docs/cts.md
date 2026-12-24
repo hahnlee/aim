@@ -123,6 +123,18 @@ pull `/proc/net/tcp` (#1144), and Tradefed then ends the module.
 `aimctl` refuses a data directory whose socket path is too long, so give a
 run a short name.
 
+Three device-side modules, each on a fresh headless guest with
+`--locale en-US`:
+
+| Module | Pass | Fail | Skipped |
+| --- | --- | --- | --- |
+| CtsDomainVerificationDeviceStandaloneTestCases | 76 | 0 | 0 |
+| CtsPackageUninstallTestCases | 14 | 0 | 0 |
+| CtsSuspendAppsTestCases | 31 | 0 | 2 |
+
+A guest takes one Tradefed run: a second one on the same guest found no
+available device.
+
 ## Input status (2026-10-08)
 
 All 386 host/harness pins and all 1,065 device-input pins are present and
