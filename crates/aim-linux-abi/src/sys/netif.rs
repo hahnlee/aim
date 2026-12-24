@@ -741,6 +741,15 @@ pub fn host_index_with(name: &str, uplink: u32) -> Result<u32, Errno> {
     })
 }
 
+/// The guest's index of host interface `index`, 0 for none.
+pub fn guest_index_of(index: u32) -> u32 {
+    match index {
+        0 => 0,
+        index if index == uplink::host_index("lo0") => LO,
+        _ => ETH0,
+    }
+}
+
 // ---- ioctls -----------------------------------------------------------------
 
 const SIOCGIFNAME: u64 = 0x8910;

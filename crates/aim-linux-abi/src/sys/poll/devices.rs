@@ -25,10 +25,14 @@ static DEVICES: std::sync::LazyLock<Vec<(libc::dev_t, i16)>> = std::sync::LazyLo
     .collect()
 });
 
-/// The events host `fd` always has, if it is a directory or such a device.
+/// The events host `fd` always has, if it is a regular file, a directory or
+/// such a device. Darwin adds POLLPRI to a regular file's.
 pub(in crate::sys) fn always(fd: i32, kind: Option<&crate::sys::fdtab::Kind>) -> Option<i16> {
     use crate::sys::fdtab::Kind;
-    if !matches!(kind, None | Some(Kind::Dir(_) | Kind::Random)) {
+    if !matches!(
+        kind,
+        None | Some(Kind::Regular(_) | Kind::Dir(_) | Kind::Random)
+    ) {
         return None;
     }
     // SAFETY: fstat into a local buffer.
@@ -37,7 +41,7 @@ pub(in crate::sys) fn always(fd: i32, kind: Option<&crate::sys::fdtab::Kind>) ->
         return None;
     }
     match st.st_mode & libc::S_IFMT {
-        libc::S_IFDIR => Some(DEFAULT),
+        libc::S_IFREG | libc::S_IFDIR => Some(DEFAULT),
         libc::S_IFCHR => DEVICES
             .iter()
             .find(|(device, _)| *device == st.st_rdev)

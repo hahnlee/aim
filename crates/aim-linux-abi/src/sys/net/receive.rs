@@ -345,6 +345,16 @@ pub(super) fn recv(
     flags: u64,
 ) -> Result<Received, i64> {
     let socket = any_sock(input);
+    // The error queue (`ip_recv_error`), which holds nothing: no error is
+    // queued without IP_RECVERR (#2782). AF_UNIX and netlink have none and
+    // ignore the flag.
+    if flags & L_MSG_ERRQUEUE != 0
+        && socket
+            .as_ref()
+            .is_some_and(|s| matches!(s.family, Family::Inet(_) | Family::Packet(_)))
+    {
+        return Err(-(EAGAIN as i64));
+    }
     // Unconnected datagrams need their source for interface accounting even
     // when the caller did not ask for its address.
     let want_name = want_name
@@ -730,13 +740,9 @@ pub fn recvfrom(mut a: [u64; 6]) -> i64 {
         }];
         match recv(&input, &iov, addr != 0, 0, flags) {
             Ok(r) => {
-                if addr != 0
-                    && let Some(n) = &r.name
-                {
-                    user_try!(put_addr(n, addr, addrlen));
-                } else if addr != 0 && addrlen != 0 {
-                    // SAFETY: guest socklen_t.
-                    user_write!(addrlen, u32, 0);
+                if addr != 0 {
+                    let name = r.name.as_deref().unwrap_or_default();
+                    user_try!(put_addr(name, addr, addrlen));
                 }
                 r.n
             }

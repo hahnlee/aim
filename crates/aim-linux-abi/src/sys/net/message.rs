@@ -21,15 +21,30 @@ pub(super) struct LinuxMsghdr {
 
 const _: () = assert!(std::mem::size_of::<LinuxMsghdr>() == 56);
 
+impl LinuxMsghdr {
+    /// The buffers of a message, checked as `copy_msghdr_from_user` checks
+    /// it.
+    fn iovs(&self) -> Result<smallvec::SmallVec<[libc::iovec; 8]>, i64> {
+        const UIO_MAXIOV: u64 = 1024;
+        if (self.namelen as i32) < 0 {
+            return Err(-(EINVAL as i64));
+        }
+        if self.iovlen > UIO_MAXIOV {
+            return Err(-(errno::from_darwin(libc::EMSGSIZE) as i64));
+        }
+        crate::sys::user_memory::iovs(self.iov, self.iovlen)
+    }
+}
+
 fn sendmsg_one(input: &SocketInput, m: &LinuxMsghdr, flags: u64) -> i64 {
-    let iov = match crate::sys::user_memory::iovs(m.iov, m.iovlen) {
+    let iov = match m.iovs() {
         Ok(v) => v,
         Err(e) => return e,
     };
     send(
         &input,
         &iov,
-        (m.name != 0).then_some((m.name, m.namelen)),
+        (m.name != 0).then_some((m.name, m.namelen.min(SOCKADDR_STORAGE))),
         Some((m.control, m.controllen as usize)),
         flags,
     )
@@ -38,7 +53,7 @@ fn sendmsg_one(input: &SocketInput, m: &LinuxMsghdr, flags: u64) -> i64 {
 pub(super) fn recvmsg_one(input: &SocketInput, mp: u64, flags: u64) -> i64 {
     // SAFETY: guest struct msghdr.
     let mut m = user_read!(mp, LinuxMsghdr);
-    let iov = match crate::sys::user_memory::iovs(m.iov, m.iovlen) {
+    let iov = match m.iovs() {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -129,7 +144,31 @@ pub fn sendmmsg(a: [u64; 6]) -> i64 {
     })
 }
 
+/// recvmmsg(2). The timeout ends the call only after a message, as Linux
+/// looks at it nowhere else, and what is left of it is written back.
 pub fn recvmmsg(a: [u64; 6]) -> i64 {
+    const NS: i64 = 1_000_000_000;
+    let now = || crate::sys::clock::Base::Monotonic.now() as i64;
+    let end = if a[4] == 0 {
+        None
+    } else {
+        let [sec, nsec] = user_read!(a[4], [i64; 2]);
+        if sec < 0 || !(0..NS).contains(&nsec) {
+            return -(EINVAL as i64);
+        }
+        Some(now().saturating_add(sec.saturating_mul(NS).saturating_add(nsec)))
+    };
+    let left = || end.map(|end| (end - now()).max(0));
+    let received = receive_many(a, || left() == Some(0));
+    if received > 0
+        && let Some(left) = left()
+    {
+        user_write!(a[4], [i64; 2], [left / NS, left % NS]);
+    }
+    received
+}
+
+fn receive_many(a: [u64; 6], timed_out: impl Fn() -> bool) -> i64 {
     crate::sys::close_effects::run(|| {
         let input = match SocketInput::capture(a[0] as i32) {
             Ok(input) => input,
@@ -155,6 +194,9 @@ pub fn recvmmsg(a: [u64; 6]) -> i64 {
             user_write!(p + 56, u32, r as u32);
             if flags & L_MSG_WAITFORONE != 0 {
                 flags |= L_MSG_DONTWAIT;
+            }
+            if timed_out() {
+                return i as i64 + 1;
             }
         }
         n as i64

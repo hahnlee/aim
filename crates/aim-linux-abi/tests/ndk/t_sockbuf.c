@@ -1,7 +1,9 @@
 // Socket buffer sizes as socket(7) describes them: SO_SNDBUF/SO_RCVBUF are
 // capped at wmem_max/rmem_max, doubled, at least the kernel's minimum, and
 // reported doubled; the FORCE forms need CAP_NET_ADMIN and skip the cap.
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -92,9 +94,45 @@ static void forced(void) {
   close(s);
 }
 
+// A record is sent whole or not at all, and POLLOUT comes back with 3/4 of
+// the buffer free (unix_writable).
+static void seqpacket_whole_records(void) {
+  static char data[300000];
+  int sv[2], size;
+  socklen_t l = sizeof size;
+  CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0);
+  CHECK(getsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &size, &l) == 0 && size < (int)sizeof data);
+  struct pollfd p = {.fd = sv[0], .events = POLLOUT};
+  int n = 0;
+  while (send(sv[0], data, 30000, MSG_DONTWAIT) == 30000) n++;
+  CHECK(errno == EAGAIN && n > 2);
+  CHECK(poll(&p, 1, 0) == 0);
+  CHECK(send(sv[0], "small", 5, MSG_DONTWAIT) == 5);
+  for (int i = 0; i < n; i++) CHECK(recv(sv[1], data, sizeof data, 0) == 30000);
+  CHECK(recv(sv[1], data, sizeof data, 0) == 5);
+  CHECK(poll(&p, 1, 0) == 1 && p.revents == POLLOUT);
+  // Nearly all of the buffer, with and without something queued.
+  CHECK(send(sv[0], data, size - 100, MSG_DONTWAIT) == size - 100);
+  CHECK(recv(sv[1], data, sizeof data, 0) == size - 100);
+  CHECK(send(sv[0], "small", 5, 0) == 5);
+  CHECK(send(sv[0], data, size - 20000, MSG_DONTWAIT) == size - 20000);
+  CHECK(send(sv[0], data, size - 20000, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  struct timeval t = {.tv_usec = 50000};
+  CHECK(setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t) == 0);
+  CHECK(send(sv[0], data, size - 20000, 0) == -1 && errno == EAGAIN);
+  CHECK(send(sv[0], data, 30000, 0) == -1 && errno == EAGAIN);
+  CHECK(recv(sv[1], data, sizeof data, 0) == 5);
+  CHECK(recv(sv[1], data, sizeof data, 0) == size - 20000);
+  CHECK(recv(sv[1], data, sizeof data, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+  CHECK(send(sv[0], data, size, 0) == -1 && errno == EMSGSIZE);
+  close(sv[0]);
+  close(sv[1]);
+}
+
 int main(void) {
   RUN(doubled_and_capped);
   RUN(unix_datagram_receiver);
   RUN(forced);
+  RUN(seqpacket_whole_records);
   DONE();
 }

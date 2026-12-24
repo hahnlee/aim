@@ -2,7 +2,7 @@
 
 /// Install `mask` (a guest sigset pointer, 0 for none) for the duration of a
 /// wait; returns the mask to restore.
-pub fn swap_sigmask(mask: u64) -> Result<Option<u64>, i32> {
+fn swap_sigmask(mask: u64) -> Result<Option<u64>, i32> {
     if mask == 0 {
         return Ok(None);
     }
@@ -15,7 +15,7 @@ pub fn swap_sigmask(mask: u64) -> Result<Option<u64>, i32> {
     Ok(Some(old))
 }
 
-pub fn restore_sigmask(old: Option<u64>) {
+fn restore_sigmask(old: Option<u64>) {
     if let Some(o) = old {
         crate::sys::signal::rt_sigprocmask([2, &o as *const u64 as u64, 0, 8, 0, 0]);
     }
@@ -23,15 +23,24 @@ pub fn restore_sigmask(old: Option<u64>) {
 
 /// Read the guest mask once. A fork carrier can interrupt the host call
 /// several times without ending the guest wait.
-pub(super) struct WaitMask(pub(super) Option<u64>);
+pub(in crate::sys) struct WaitMask(Option<u64>);
 
 impl WaitMask {
-    pub(super) fn pending(&self) -> bool {
+    pub(in crate::sys) fn install(mask: u64) -> Result<Self, i32> {
+        swap_sigmask(mask).map(Self)
+    }
+
+    pub(in crate::sys) fn installed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Whether a signal the wait's own mask lets through is due.
+    pub(in crate::sys) fn pending(&self) -> bool {
         self.0.is_some()
             && crate::sys::thread::current().is_some_and(crate::sys::signal::interrupted)
     }
 
-    pub(super) fn finish_error(&mut self, n: i64) -> i64 {
+    pub(in crate::sys) fn finish_error(&mut self, n: i64) -> i64 {
         if n == -(crate::errno::EINTR as i64)
             && self.pending()
             && let Some(old) = self.0.take()

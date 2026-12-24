@@ -14,5 +14,7 @@
     <string>Android apps use the Mac's microphone to record audio.</string>
     <key>NSLocationUsageDescription</key>
     <string>Android apps use the Mac's location to provide location services.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Android apps connect to devices on your local network.</string>
 </dict>
 </plist>

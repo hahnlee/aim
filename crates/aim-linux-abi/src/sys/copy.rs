@@ -2,6 +2,7 @@
 //! has no in-kernel pipe splicing; the data and offsets come out as Linux
 //! defines them.
 
+use super::fdtab::{self, Kind};
 use super::fs;
 use crate::errno::{self, EAGAIN, EINVAL};
 
@@ -30,7 +31,7 @@ fn copy(fin: i32, off_in: u64, fout: i32, off_out: u64, len: usize, once: bool) 
         (Err(error), _) | (_, Err(error)) => return error,
     };
     let moved = transfer(fin, &mut from, fout, &mut to, len, once);
-    if moved > 0 {
+    if moved >= 0 {
         for (at, position) in [(off_in, from), (off_out, to)] {
             if let Some(position) = position {
                 user_write!(at, i64, position);
@@ -111,6 +112,9 @@ pub fn splice(a: [u64; 6]) -> i64 {
     if len == 0 {
         return 0;
     }
+    if let Err(error) = check_splice(fin, a[1], fout, a[3]) {
+        return -(error as i64);
+    }
     if let Some(room) = pipe_room(fout, a[5] & SPLICE_F_NONBLOCK != 0) {
         match room {
             Ok(room) => len = len.min(room),
@@ -118,6 +122,42 @@ pub fn splice(a: [u64; 6]) -> i64 {
         }
     }
     copy(fin, a[1], fout, a[3], len, true)
+}
+
+/// `do_splice`'s checks: one end is a pipe, which has no offset; the other
+/// has data to splice (`splice_read`, `splice_write`) and is not appended
+/// to.
+fn check_splice(fin: i32, off_in: u64, fout: i32, off_out: u64) -> Result<(), errno::Errno> {
+    let mut pipes = [false; 2];
+    for (at, (fd, write)) in [(fin, false), (fout, true)].into_iter().enumerate() {
+        if !write && fs::is_directory(fd) {
+            return Err(EINVAL);
+        }
+        fs::check_access(fd, write)?;
+        let kind = fdtab::get(fd);
+        if matches!(
+            kind,
+            Some(
+                Kind::Event(_)
+                    | Kind::Timer(_)
+                    | Kind::Signal(_)
+                    | Kind::Epoll(_)
+                    | Kind::Inotify(_)
+                    | Kind::PidFd(_)
+                    | Kind::Bpf(_)
+            )
+        ) {
+            return Err(EINVAL);
+        }
+        pipes[at] = super::poll::pipe(fd, kind.as_ref()).is_some();
+    }
+    match pipes {
+        [false, false] => Err(EINVAL),
+        [true, _] if off_in != 0 => Err(errno::ESPIPE),
+        [_, true] if off_out != 0 => Err(errno::ESPIPE),
+        [true, _] if fs::appends(fout) => Err(EINVAL),
+        _ => Ok(()),
+    }
 }
 
 /// The room a pipe `fd` has for a write that must not block: Darwin

@@ -362,11 +362,12 @@ pub(super) fn publish_existing(fd: i32) -> Result<(), crate::errno::Errno> {
 }
 fn publish_slot(fd: i32, typed: bool, allocate: bool) -> Result<(), crate::errno::Errno> {
     clear_regular_access(fd);
-    if is_hidden(fd) || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
-        return Err(crate::errno::EBADF);
-    }
+    // Past the limit are the layer's own hidden slots too.
     if allocate && fd as u64 >= super::cred::fd_limit() && !visible(fd) {
         return Err(crate::errno::from_darwin(libc::EMFILE));
+    }
+    if is_hidden(fd) || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return Err(crate::errno::EBADF);
     }
     let typed = typed
         || get(fd).is_some()

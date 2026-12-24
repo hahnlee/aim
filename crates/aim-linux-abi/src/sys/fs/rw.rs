@@ -191,7 +191,7 @@ pub(super) fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
 }
 
 /// Whether the host descriptor is O_APPEND, as F_SETFL leaves it.
-pub(super) fn appends(actual: i32) -> bool {
+pub(in crate::sys) fn appends(actual: i32) -> bool {
     (unsafe { libc::fcntl(actual, libc::F_GETFL) }) & libc::O_APPEND != 0
 }
 
@@ -587,6 +587,10 @@ pub(super) fn check_io_access(pin: &fdtab::Pinned, write: bool) -> Result<(), er
     // Always open for both.
     if matches!(pin.kind(), Some(Kind::Event(_) | Kind::Sock(_))) {
         return Ok(());
+    }
+    if let Some(Kind::Snapshot(open)) = pin.kind() {
+        use std::os::fd::AsRawFd;
+        return crate::sys::control::snapshot_access(open, pin.descriptor().as_raw_fd(), write);
     }
     if let Some(Kind::ProcMem(open)) = pin.kind() {
         let mode = open.mode;

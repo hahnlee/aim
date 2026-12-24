@@ -234,7 +234,7 @@ fn socket_create_attach_replace_detach_and_family_scope() {
     assert_eq!(fdtab::open_fds().len(), before);
     close(socket(1, 1)); // UNIX sockets do not reach this hook
     assert_eq!(socket(0xffff, 2), -97);
-    assert_eq!(socket(2, 5), -93);
+    assert_eq!(socket(2, 5), -94);
     let allow = load(&constant(1));
     assert_eq!(attach_at(target, allow, false), 0);
     assert!(backing(allow as i32).is_some(), "before socket");

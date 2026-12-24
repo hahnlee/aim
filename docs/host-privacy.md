@@ -7,3 +7,7 @@ app permissions still apply.
 
 Change a grant in **System Settings → Privacy & Security** under **Bluetooth**,
 **Camera**, **Microphone** or **Location Services**, using the **AIM Runtime** entry.
+
+macOS also asks for the **local network**, which apps need to reach devices at
+home or in the office. Allowing it has no effect yet (#3540): macOS applies the
+grant to the app bundle of that identity, and `linux-run` is not in one.

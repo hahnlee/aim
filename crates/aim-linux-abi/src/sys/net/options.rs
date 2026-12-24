@@ -44,7 +44,7 @@ pub(super) const L_SO_PEERCRED: u64 = 17;
 
 const L_SO_RCVLOWAT: u64 = 18;
 
-const L_SO_SNDLOWAT: u64 = 19;
+pub(super) const L_SO_SNDLOWAT: u64 = 19;
 
 pub(super) const L_SO_RCVTIMEO: u64 = 20;
 
@@ -189,9 +189,17 @@ fn set_buffer(fd: i32, unix_datagram: bool, opt: u64, v: i32) -> i64 {
     -(error as i64)
 }
 
-/// Darwin (level, option) of a plain int option.
-pub(super) fn int_option(level: u64, opt: u64) -> Option<(i32, i32)> {
+/// Darwin (level, option) of a plain int option. An IPv6 socket takes
+/// IPv4's too, for the IPv4 it sends; Darwin's takes only its own, which
+/// apply to both.
+pub(super) fn int_option(input: &SocketInput, level: u64, opt: u64) -> Option<(i32, i32)> {
+    let v6 = || {
+        any_sock(input)
+            .is_some_and(|s| matches!(&s.family, Family::Inet(o) if o.domain == L_AF_INET6 as u32))
+    };
     Some(match (level, opt) {
+        (IPPROTO_IP, 1) if v6() => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
+        (IPPROTO_IP, 2) if v6() => (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
         (1, L_SO_DEBUG) => (libc::SOL_SOCKET, libc::SO_DEBUG),
         (1, L_SO_REUSEADDR) => (libc::SOL_SOCKET, libc::SO_REUSEADDR),
         (1, L_SO_DONTROUTE) => (libc::SOL_SOCKET, libc::SO_DONTROUTE),
@@ -202,7 +210,6 @@ pub(super) fn int_option(level: u64, opt: u64) -> Option<(i32, i32)> {
         (1, L_SO_OOBINLINE) => (libc::SOL_SOCKET, libc::SO_OOBINLINE),
         (1, L_SO_REUSEPORT) => (libc::SOL_SOCKET, libc::SO_REUSEPORT),
         (1, L_SO_RCVLOWAT) => (libc::SOL_SOCKET, libc::SO_RCVLOWAT),
-        (1, L_SO_SNDLOWAT) => (libc::SOL_SOCKET, libc::SO_SNDLOWAT),
         (1, L_SO_ACCEPTCONN) => (libc::SOL_SOCKET, libc::SO_ACCEPTCONN),
         (IPPROTO_TCP, 1) => (libc::IPPROTO_TCP, libc::TCP_NODELAY),
         (IPPROTO_TCP, 4) => (libc::IPPROTO_TCP, libc::TCP_KEEPALIVE),
@@ -215,6 +222,7 @@ pub(super) fn int_option(level: u64, opt: u64) -> Option<(i32, i32)> {
         (IPPROTO_IP, 13) => (libc::IPPROTO_IP, libc::IP_RECVTOS),
         (IPPROTO_IPV6, 16) => (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS),
         (IPPROTO_IPV6, 26) => (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+        (IPPROTO_IPV6, 67) => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
         _ => return None,
     })
 }
@@ -222,7 +230,9 @@ pub(super) fn int_option(level: u64, opt: u64) -> Option<(i32, i32)> {
 pub(super) fn put_opt(v: &[u8], out: u64, outlen: u64) -> i64 {
     // SAFETY: guest option buffer and socklen_t.
     {
-        let cap = user_read!(outlen, u32) as usize;
+        let Ok(cap) = usize::try_from(user_read!(outlen, i32)) else {
+            return -(EINVAL as i64);
+        };
         let n = cap.min(v.len());
         user_try!(unsafe {
             crate::sys::user_memory::copy_bytes(v.as_ptr() as *const u8, out as *mut u8, n)
@@ -238,6 +248,10 @@ pub fn setsockopt(a: [u64; 6]) -> i64 {
         Err(error) => return error,
     };
     let (fd, level, opt, val, len) = (input.fd(), a[1], a[2], a[3], a[4] as u32);
+    // An AF_UNIX socket has options of SOL_SOCKET only.
+    if level != 1 && sock(&input).is_some() {
+        return -EOPNOTSUPP;
+    }
     let int = || {
         if len < 4 {
             None
@@ -266,12 +280,20 @@ pub fn setsockopt(a: [u64; 6]) -> i64 {
         let r = set_buffer(fd, unix_datagram, opt, v);
         if r == 0 {
             s.note_send_space(fd);
+            if s.framed() {
+                send_whole(fd, s.send_space.load(Ordering::Relaxed) as i32);
+            }
         } else {
             s.send_space.store(old, Ordering::Relaxed);
         }
         return r;
     }
-    if let Some((l, o)) = int_option(level, opt) {
+    if let Some(s) = any_sock(&input)
+        && let Some(r) = super::multicast::setsockopt(fd, &s, level, opt, val, len)
+    {
+        return r;
+    }
+    if let Some((l, o)) = int_option(&input, level, opt) {
         let Some(v) = int() else {
             return -(EINVAL as i64);
         };

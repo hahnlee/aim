@@ -536,7 +536,9 @@ pub(super) fn sys_node(tail: &str) -> Option<Node> {
             ("ostype", dir::DT_REG),
             ("pid_max", dir::DT_REG),
             ("random", dir::DT_DIR),
+            ("tainted", dir::DT_REG),
         ])),
+        "kernel/tainted" => Node::File(b"0\n".to_vec()),
         "kernel/random" => Node::Dir(entries(&[("boot_id", dir::DT_REG), ("uuid", dir::DT_REG)])),
         "kernel/random/boot_id" => {
             let s = match vfs::runtime_dir().map(aim_storage::boot_id::BootId::read) {

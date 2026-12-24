@@ -186,8 +186,6 @@ pub(super) fn family_mismatch(fd: i32, addr: &[u8]) -> bool {
     sa.ss_family as i32 == libc::AF_INET
 }
 
-/// Translate a guest sockaddr. `bind`: the last path component is not
-/// followed. Returns the target and the guest name to remember.
 /// unix(7): binding a path makes a socket file in its directory
 /// (`vfs_mknod`: write and search on the directory), and connecting or
 /// sending to one needs write permission on it (`unix_find_bsd`).
@@ -240,6 +238,30 @@ pub(super) fn record_bound(name: &[u8]) -> Result<(), errno::Errno> {
     )
 }
 
+/// `sin6_scope_id` in a `sockaddr_in6`.
+const SCOPE: std::ops::Range<usize> = 24..28;
+
+/// The scope of a `sockaddr_in6`, the guest's index of an interface, as the
+/// host's. Linux looks at it only where the address needs one
+/// (`__ipv6_addr_needs_scope_id`).
+fn host_scope(sa: &mut [u8]) -> Result<(), errno::Errno> {
+    let index = u32::from_ne_bytes(sa[SCOPE].try_into().unwrap());
+    let link_local = sa[8] == 0xfe && sa[9] & 0xc0 == 0x80;
+    let link_multicast = sa[8] == 0xff && matches!(sa[9] & 0xf, 1 | 2);
+    let host = match index {
+        0 => 0,
+        _ if !link_local && !link_multicast => 0,
+        _ => {
+            let link = crate::sys::netif::by_index(index).ok_or(errno::ENODEV)?;
+            crate::sys::netif::host_index_of(&link.name)?
+        }
+    };
+    sa[SCOPE].copy_from_slice(&host.to_ne_bytes());
+    Ok(())
+}
+
+/// Translate a guest sockaddr. `bind`: the last path component is not
+/// followed. Returns the target and the guest name to remember.
 pub(super) fn target_of(ptr: u64, len: u32, bind: bool) -> Result<(Target, Vec<u8>), i64> {
     if ptr == 0 || !(2..=128).contains(&len) {
         return Err(-(EINVAL as i64));
@@ -298,6 +320,7 @@ pub(super) fn target_of(ptr: u64, len: u32, bind: bool) -> Result<(Target, Vec<u
             h[1] = libc::AF_INET6 as u8;
             // A guest address on eth0 is the Mac's to the host (`nat66`).
             crate::sys::nat66::translate(&mut h, crate::sys::nat66::to_host);
+            host_scope(&mut h).map_err(|error| -(error as i64))?;
             Ok((Target::Host(h), g))
         }
         L_AF_INET | L_AF_INET6 => Err(-(EINVAL as i64)),
@@ -345,6 +368,10 @@ pub(super) fn linux_addr_of_host(sa: &libc::sockaddr_storage, len: u32) -> Optio
         if fam == libc::AF_INET6 {
             // The Mac's address is the guest's own on eth0 (`nat66`).
             crate::sys::nat66::translate(&mut out, crate::sys::nat66::to_guest);
+            if let Some(scope) = out.get_mut(SCOPE) {
+                let index = u32::from_ne_bytes((&*scope).try_into().unwrap());
+                scope.copy_from_slice(&crate::sys::netif::guest_index_of(index).to_ne_bytes());
+            }
         }
         return Some(out);
     }
@@ -373,7 +400,9 @@ pub(super) fn linux_addr_of_host(sa: &libc::sockaddr_storage, len: u32) -> Optio
 pub(super) fn put_addr(addr: &[u8], out: u64, outlen: u64) -> Result<(), i32> {
     // SAFETY: guest socklen_t and buffer of that many bytes.
     {
-        let cap = user_read!(outlen, u32) as usize;
+        let Ok(cap) = usize::try_from(user_read!(outlen, i32)) else {
+            return Err(EINVAL);
+        };
         user_try!(unsafe {
             crate::sys::user_memory::copy_bytes(
                 addr.as_ptr() as *const u8,

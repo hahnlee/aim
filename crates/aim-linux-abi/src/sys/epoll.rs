@@ -19,7 +19,7 @@
 //!   Closing an fd drops its knotes and invalidates its saved interests.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use super::fdtab::{self, Kind};
@@ -147,6 +147,9 @@ pub struct Epoll {
     group: std::sync::OnceLock<Arc<Queue>>,
     remote: AtomicBool,
     turn: AtomicU64,
+    /// The first fd the last wait left out for want of room, with which the
+    /// next one begins, or -1.
+    next: AtomicI32,
     /// The waits in progress.
     waiting: AtomicU64,
     interest: Mutex<HashMap<i32, Interest>>,
@@ -327,6 +330,7 @@ pub(super) fn create(flags: u64, target: Option<i32>) -> i64 {
             group: Default::default(),
             remote: AtomicBool::new(false),
             turn: AtomicU64::new(0),
+            next: AtomicI32::new(-1),
             waiting: AtomicU64::new(0),
             interest: Mutex::new(HashMap::new()),
             reaps: Mutex::new(HashMap::new()),
