@@ -80,6 +80,8 @@ const DARWIN: u32 = 2;
 struct Record {
     owner: Owner,
     flags: u32,
+    /// The guest fd that set O_ASYNC (`fa_fd`), where it is watched here.
+    fd: i32,
 }
 
 use aim_storage::kernfs::ProcessLock;
@@ -88,7 +90,7 @@ use std::{
     sync::{
         OnceLock,
         atomic::{
-            AtomicU32,
+            AtomicU32, AtomicU64,
             Ordering::{Acquire, Release},
         },
     },
@@ -100,6 +102,8 @@ use std::{
 struct Page {
     change: ProcessLock,
     election: ProcessLock,
+    /// Random: tells whether two descriptors are of the same record.
+    id: AtomicU64,
     active: AtomicU32,
     banks: [std::cell::UnsafeCell<Record>; 2],
 }
@@ -111,7 +115,12 @@ fn host(e: std::io::Error) -> Errno {
 impl Shared {
     fn new() -> Result<Self, Errno> {
         let fd = super::shared_object::create(size_of::<Page>())?;
-        Ok(Self(super::fdtab::hide(fd.into_raw_fd()), OnceLock::new()))
+        let shared = Self(super::fdtab::hide(fd.into_raw_fd()), OnceLock::new());
+        let mut id = 0u64;
+        // SAFETY: fills the local.
+        unsafe { libc::arc4random_buf((&raw mut id).cast(), size_of_val(&id)) };
+        shared.page()?.id.store(id, Release);
+        Ok(shared)
     }
     // Caller holds the local State mutex or exclusively owns this descriptor.
     fn page(&self) -> Result<&Page, Errno> {
@@ -209,7 +218,10 @@ impl Fown {
         };
         Fown {
             state: Mutex::new(State {
-                local: Record { owner, flags: 0 },
+                local: Record {
+                    owner,
+                    ..Default::default()
+                },
                 shared: None,
             }),
         }
@@ -280,6 +292,15 @@ impl Fown {
                 r.flags & !DARWIN
             }
         })
+    }
+
+    /// The guest fd that signals name, for a process that takes the file over.
+    pub fn signal_fd(&self) -> i32 {
+        self.record().fd
+    }
+
+    pub fn set_signal_fd(&self, fd: i32) -> Result<(), Errno> {
+        self.update(|r| r.fd = fd)
     }
 
     /// Whether this process signals the event at hand; one of the
@@ -392,6 +413,7 @@ impl Fown {
         w.u32(r.owner.uid);
         w.u32(r.owner.euid);
         w.u32(r.flags);
+        w.i32(r.fd);
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         w.opt(state.shared.as_ref(), |w, shared| {
             w.retain_private(shared.0);
@@ -404,6 +426,16 @@ impl Fown {
     pub(super) fn shared_fd(&self) -> Option<i32> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.shared.as_ref().map(|shared| shared.0)
+    }
+
+    /// Whether both have the same shared record.
+    pub(super) fn same(&self, other: &Fown) -> bool {
+        let id = |fown: &Fown| {
+            let state = fown.state.lock().unwrap_or_else(|e| e.into_inner());
+            let page = state.shared.as_ref()?.page().ok()?;
+            Some(page.id.load(Acquire))
+        };
+        id(self).is_some_and(|own| id(other) == Some(own))
     }
 
     /// The owner whose record inherited descriptor `fd` holds.
@@ -433,6 +465,7 @@ impl Fown {
         let local = Record {
             owner,
             flags: r.u32(),
+            fd: r.i32(),
         };
         Fown {
             state: Mutex::new(State {

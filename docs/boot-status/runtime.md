@@ -56,7 +56,9 @@ that make it up, followed by a table of them (#3580); before, the receiver got a
 bare pipe or socket. They cannot go inside a socket: Darwin's `unp_gc` empties a
 socket in flight whose other descriptors were closed, a timerfd's too, which the
 receiver then gives new ones. epoll and inotify do not pass (#2838), and binder
-still passes one descriptor.
+still passes one descriptor (#3584). The record of an O_ASYNC owner that Darwin
+cannot hold (F_SETSIG, a thread) goes with its file (#2878), so the receiver sees
+the owner and signals it once the sender has closed the file.
 
 waitid reports only the events it is asked for (#3555). Darwin's own reports and
 consumes a stop whatever its options, so that a WEXITED wait ended when the child
@@ -178,8 +180,8 @@ reclaim the election after process death or host exec (#2861). Inherited
 inotify holders register late O_ASYNC changes through their process agents,
 using the setter's descriptor number for si_fd even after dup (#2953). An exec
 that runs linux-run again carries the record and the registration of each fd
-it keeps (an exec in place keeps them anyway); SCM_RIGHTS does not carry them
-yet, so a receiver sees no owner and no F_SETSIG (#2878). An evdev signals its
+it keeps (an exec in place keeps them anyway), and SCM_RIGHTS passes the record
+beside the file (#2878). An evdev signals its
 owner the same way, POLL_IN on events and POLL_HUP when the device goes, and a
 pty POLL_IN on input and POLL_OUT on write space; a pty's O_ASYNC is its
 description's in the pty keeper, and both keep every owner in the layer

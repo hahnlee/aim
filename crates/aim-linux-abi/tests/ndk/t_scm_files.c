@@ -1,5 +1,5 @@
 // eventfd, timerfd and signalfd passed to another process over a socket are
-// the same open files there.
+// the same open files there, and so is the owner of an O_ASYNC file.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -311,6 +311,153 @@ static void a_socket_with_data(void) {
   for (int i = 0; i < 2; i++) close(own[i]), close(data[i]);
 }
 
+static volatile sig_atomic_t got, from, reason;
+static void on_io(int sig, siginfo_t *si, void *ctx) {
+  got++;
+  from = si->si_fd;
+  reason = si->si_code;
+}
+
+static void hear(int sig) {
+  struct sigaction sa = {.sa_sigaction = on_io, .sa_flags = SA_SIGINFO | SA_RESTART};
+  sigaction(sig, &sa, 0);
+  got = 0;
+}
+
+// Waits for `n` signals, and a while longer for one too many.
+static int heard(int n) {
+  for (int i = 0; i < 200 && got < n; i++) usleep(10000);
+  usleep(100000);
+  return got;
+}
+
+// The receiver has a file that sends its owner, the sender, signals.
+static int owned_peer(int sock) {
+  for (int i = 0; i < 2; i++) {
+    int fd = recv_fd(sock, 0);
+    struct f_owner_ex owner;
+    MUST(fcntl(fd, F_GETSIG) == SIGRTMIN + 3);
+    MUST(fcntl(fd, F_GETOWN_EX, &owner) == 0);
+    MUST(owner.type == F_OWNER_TID && owner.pid == getppid());
+    MUST(fcntl(fd, F_GETFL) & O_ASYNC);
+    turn(sock);
+    wait_turn(sock);
+    // A change is the sender's too, which has closed it by the second turn.
+    MUST(fcntl(fd, F_SETSIG, SIGRTMIN + 4) == 0);
+    turn(sock);
+    wait_turn(sock);
+    MUST(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_ASYNC) == 0);
+    turn(sock);
+    wait_turn(sock);
+    close(fd);
+  }
+  return 0;
+}
+
+static void owner_and_peer(void) {
+  hear(SIGRTMIN + 3);
+  hear(SIGRTMIN + 4);
+  start(owned_peer);
+  for (int i = 0; i < 2; i++) {
+    int fds[2];
+    CHECK((i ? pipe(fds) : socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) == 0);
+    struct f_owner_ex owner = {F_OWNER_TID, gettid()};
+    CHECK(fcntl(fds[0], F_SETOWN_EX, &owner) == 0);
+    CHECK(fcntl(fds[0], F_SETSIG, SIGRTMIN + 3) == 0);
+    CHECK(fcntl(fds[0], F_SETFL, O_ASYNC) == 0);
+    send_fd(pair[0], fds[0]);
+    wait_turn(pair[0]);
+    got = 0;
+    CHECK(write(fds[1], "a", 1) == 1);
+    CHECK(heard(1) == 1 && from == fds[0] && reason == POLL_IN);
+    turn(pair[0]);
+    wait_turn(pair[0]);
+    CHECK(fcntl(fds[0], F_GETSIG) == SIGRTMIN + 4);
+    // Only the receiver has it now.
+    int was = fds[0];
+    close(fds[0]);
+    got = 0;
+    CHECK(write(fds[1], "b", 1) == 1);
+    CHECK(heard(1) == 1 && from == was && reason == POLL_IN);
+    turn(pair[0]);
+    wait_turn(pair[0]);
+    got = 0;
+    CHECK(write(fds[1], "c", 1) == 1);
+    CHECK(heard(0) == 0);
+    turn(pair[0]);
+    close(fds[1]);
+  }
+  CHECK(ended() == 0);
+}
+
+// Not in the first process: a namespace's init takes no such signal from
+// another one here.
+static void an_owner(void) {
+  int status = -1, before = failures;
+  fflush(stdout);
+  pid_t pid = fork();
+  if (pid == 0) {
+    owner_and_peer();
+    fflush(stdout);
+    _exit(failures != before);
+  }
+  waitpid(pid, &status, 0);
+  CHECK(status == 0);
+}
+
+// Received by the process that sent it, a file still signals once, as long
+// as one of its descriptors is open.
+static void an_owner_here(void) {
+  int own[2], fds[2];
+  hear(SIGRTMIN + 3);
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, own) == 0 && pipe(fds) == 0);
+  CHECK(fcntl(fds[0], F_SETOWN, getpid()) == 0);
+  CHECK(fcntl(fds[0], F_SETSIG, SIGRTMIN + 3) == 0);
+  CHECK(fcntl(fds[0], F_SETFL, O_ASYNC) == 0);
+  send_fd(own[0], fds[0]);
+  int fd = recv_fd(own[1], 0);
+  CHECK(fcntl(fd, F_GETSIG) == SIGRTMIN + 3);
+  CHECK(write(fds[1], "a", 1) == 1);
+  CHECK(heard(1) == 1);
+  close(fds[0]);
+  CHECK(write(fds[1], "b", 1) == 1);
+  CHECK(heard(2) == 2);
+  close(fd);
+  close(fds[1]);
+  close(own[0]);
+  close(own[1]);
+}
+
+// In flight, with an eventfd, whose owner no signal goes to.
+static void an_owner_in_flight(void) {
+  int own[2], fds[2], event = eventfd(5, 0);
+  uint64_t n;
+  hear(SIGRTMIN + 3);
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, own) == 0 && pipe(fds) == 0);
+  CHECK(fcntl(fds[0], F_SETOWN, getpid()) == 0);
+  CHECK(fcntl(fds[0], F_SETSIG, SIGRTMIN + 3) == 0);
+  CHECK(fcntl(fds[0], F_SETFL, O_ASYNC) == 0);
+  CHECK(fcntl(event, F_SETSIG, SIGRTMIN + 5) == 0);
+  send_fd(own[0], fds[0]);
+  send_fd(own[0], event);
+  int low = event;
+  close(fds[0]);
+  close(event);
+  int fd = recv_fd(own[1], 0);
+  event = recv_fd(own[1], 0);
+  // Nothing else of theirs has taken a number.
+  CHECK(fd == low && event == fds[0]);
+  CHECK(fcntl(event, F_GETSIG) == SIGRTMIN + 5);
+  CHECK(read(event, &n, 8) == 8 && n == 5);
+  CHECK(write(fds[1], "a", 1) == 1);
+  CHECK(heard(1) == 1);
+  close(fd);
+  close(event);
+  close(fds[1]);
+  close(own[0]);
+  close(own[1]);
+}
+
 int main(void) {
   RUN(an_eventfd);
   RUN(a_semaphore_in_flight);
@@ -319,5 +466,8 @@ int main(void) {
   RUN(a_signalfd);
   RUN(passed_on);
   RUN(a_socket_with_data);
+  RUN(an_owner);
+  RUN(an_owner_here);
+  RUN(an_owner_in_flight);
   DONE();
 }

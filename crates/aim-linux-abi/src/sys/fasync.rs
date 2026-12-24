@@ -30,7 +30,7 @@
 //! by the one holder the record's lock elects, and only while every
 //! holder's view says O_ASYNC is set and Darwin does not hold the owner.
 //! An exec that runs linux-run again passes the record's file on its
-//! command line ([`exec_text`]).
+//! command line ([`exec_text`]), and SCM_RIGHTS beside the file ([`record`]).
 //!
 //! An evdev (its socket is the layer's transport), a pty (its O_ASYNC is
 //! the pty keeper's description's) and a host tty (Darwin's F_SETOWN of a
@@ -43,6 +43,7 @@
 //! signalled: Darwin's stand-in for them would raise SIGIO.
 
 use std::collections::HashMap;
+use std::os::fd::{BorrowedFd, IntoRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, Weak};
 
 use super::fdtab;
@@ -623,6 +624,7 @@ fn refresh(fd: i32, guest: i32, file: &Arc<File>) -> Result<(), Errno> {
     if armed.is_some() {
         return Ok(());
     }
+    file.fown.set_signal_fd(guest)?;
     let held = private_kqueue(Some(fd))?;
     let kq = match private_kqueue(None) {
         Ok(kq) => kq,
@@ -924,6 +926,46 @@ pub fn exec_restore(text: &str) -> Result<(), Errno> {
         if let Some(si_fd) = armed {
             refresh(first, si_fd, &file)?;
         }
+    }
+    Ok(())
+}
+
+/// `SCM_RIGHTS`: a descriptor of the owner's record of guest fd `fd`'s file,
+/// for [`receive`]. None: a file not kept here, or whose record was never set.
+pub(super) fn record(fd: i32) -> Result<Option<OwnedFd>, Errno> {
+    let Some(record) = file(fd).and_then(|file| file.fown.shared_fd()) else {
+        return Ok(None);
+    };
+    // SAFETY: the record's descriptor lives as long as the file, held above.
+    let record = unsafe { BorrowedFd::borrow_raw(record) };
+    match record.try_clone_to_owned() {
+        Ok(record) => Ok(Some(record)),
+        Err(error) => Err(errno::from_darwin(
+            error.raw_os_error().unwrap_or(libc::EIO),
+        )),
+    }
+}
+
+/// `fd` is a file received with the owner's `record` of its sender.
+pub(super) fn receive(fd: i32, record: OwnedFd) -> Result<(), Errno> {
+    let fown = Fown::adopt(record.into_raw_fd())?;
+    let source = Source::of(fd, fdtab::get(fd).as_ref())?;
+    let mut table = lock(&FILES);
+    let files = table.get_or_insert_default();
+    // The process may have the file already: it signals once.
+    if let Some(file) = files.values().find(|file| file.fown.same(&fown)).cloned() {
+        files.insert(fd, file);
+        return Ok(());
+    }
+    let file = Arc::new(File {
+        fown,
+        source,
+        armed: Mutex::new(None),
+    });
+    files.insert(fd, file.clone());
+    drop(table);
+    if file.source.fasync.is_some() && !file.fown.darwin() {
+        refresh(fd, file.fown.signal_fd(), &file)?;
     }
     Ok(())
 }

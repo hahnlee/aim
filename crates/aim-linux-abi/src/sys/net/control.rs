@@ -69,20 +69,20 @@ pub(super) fn control_to_host(ptr: u64, len: usize) -> Result<HostControl, i64> 
                     fdtab::ScmExport::Regular(source) => {
                         let exported =
                             regular_scm::export(source).map_err(|error| -(error as i64))?;
-                        parts.add(fd, None).map_err(|error| -(error as i64))?;
+                        parts.add(fd, fd, None).map_err(|error| -(error as i64))?;
                         out.extend_from_slice(&exported.fd().to_ne_bytes());
                         regular.push(exported);
                     }
                     fdtab::ScmExport::Socket(source) => {
                         let exported =
                             socket_scm::export(source).map_err(|error| -(error as i64))?;
-                        parts.add(fd, None).map_err(|error| -(error as i64))?;
+                        parts.add(fd, fd, None).map_err(|error| -(error as i64))?;
                         out.extend_from_slice(&exported.fd().to_ne_bytes());
                         sockets.push(exported);
                     }
                     fdtab::ScmExport::Other(exported) => {
                         let sent = parts
-                            .add(exported.fd, exported.kind())
+                            .add(fd, exported.fd, exported.kind())
                             .map_err(|error| -(error as i64))?;
                         out.extend_from_slice(&sent.to_ne_bytes());
                         exports.push(exported);
@@ -302,7 +302,11 @@ pub(super) fn control_to_guest(
                 .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
         })
         .collect();
-    let (guests, whole) = parts::assemble(host, &received).map_err(|error| -(error as i64))?;
+    let parts::Assembled {
+        guests,
+        whole,
+        owned,
+    } = parts::assemble(host, &received).map_err(|error| -(error as i64))?;
     if guests < received.len() {
         // The parts are at the end of the last message that has any.
         let extra = (received.len() - guests) * 4;
@@ -317,6 +321,9 @@ pub(super) fn control_to_guest(
         if let Err(error) = adopt_received_descriptor(fd) {
             return Err(-(error as i64));
         }
+    }
+    for (fd, record) in owned {
+        crate::sys::fasync::receive(fd, record).map_err(|error| -(error as i64))?;
     }
     for &fd in &received {
         let previous = unsafe { libc::fcntl(fd, libc::F_GETFD) };
