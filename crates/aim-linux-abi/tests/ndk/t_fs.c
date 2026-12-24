@@ -4,6 +4,7 @@
 // argv[1] is a writable directory.
 #include <dirent.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -557,6 +558,62 @@ static void splice_through_a_pipe(void) {
   unlink(p("spliced2"));
 }
 
+// What a non-blocking socket does not take stays in the pipe.
+static void splice_leaves_the_rest_in_the_pipe(void) {
+  for (int tcp = 0; tcp < 2; tcp++) {
+    int sv[2], pp[2];
+    if (tcp) {
+      struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+      socklen_t n = sizeof at;
+      int l = socket(AF_INET, SOCK_STREAM, 0);
+      CHECK(bind(l, (void*)&at, n) == 0 && listen(l, 1) == 0 && getsockname(l, (void*)&at, &n) == 0);
+      sv[1] = socket(AF_INET, SOCK_STREAM, 0);
+      CHECK(connect(sv[1], (void*)&at, n) == 0);
+      sv[0] = accept(l, NULL, NULL);
+      close(l);
+    } else {
+      CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    }
+    CHECK(pipe2(pp, O_NONBLOCK) == 0);
+    for (int i = 0; i < 2; i++) CHECK(fcntl(sv[i], F_SETFL, O_NONBLOCK) == 0);
+    // Byte i is byte i % 4 of the number i / 4.
+#define AT(i) ((unsigned char)((i) / 4 >> (i) % 4 * 8))
+    const size_t size = 16 << 20;
+    size_t in = 0, held = 0, out = 0;
+    int full = 0;
+    alarm(20);
+    while (out < size) {
+      unsigned char page[4096];
+      ssize_t n;
+      while (in < size) {
+        size_t some = size - in < sizeof page ? size - in : sizeof page;
+        for (size_t i = 0; i < some; i++) page[i] = AT(in + i);
+        if ((n = write(pp[1], page, some)) <= 0) break;
+        in += n;
+        held += n;
+      }
+      while (held > 0 && (n = splice(pp[0], NULL, sv[1], NULL, held, SPLICE_F_NONBLOCK)) > 0) held -= n;
+      if (held > 0) {
+        CHECK(errno == EAGAIN);
+        full++;
+      }
+      // Odd amounts, so that the socket's room is never a whole page.
+      unsigned char got[4093];
+      for (int i = 0; i < 7 && (n = read(sv[0], got, sizeof got)) > 0; i++) {
+        for (int j = 0; j < n; j++, out++) CHECK(got[j] == AT(out));
+      }
+    }
+    alarm(0);
+    CHECK(full > 0 && held == 0);
+    // An empty pipe is not the socket's matter: EAGAIN, then its end.
+    CHECK(splice(pp[0], NULL, sv[1], NULL, 1, 0) == -1 && errno == EAGAIN);
+    close(pp[1]);
+    CHECK(splice(pp[0], NULL, sv[1], NULL, 1, 0) == 0);
+    for (int i = 0; i < 2; i++) close(sv[i]);
+    close(pp[0]);
+  }
+}
+
 static void memfd_and_seals(void) {
   int fd = memfd_create("sysio", MFD_CLOEXEC | MFD_ALLOW_SEALING);
   CHECK(fd >= 0);
@@ -806,6 +863,7 @@ int main(int argc, char** argv) {
   RUN(read_ahead);
   RUN(copies);
   RUN(splice_through_a_pipe);
+  RUN(splice_leaves_the_rest_in_the_pipe);
   RUN(memfd_and_seals);
   RUN(tmpfile_and_linkat);
   RUN(inotify_dir);
