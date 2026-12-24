@@ -341,9 +341,9 @@ fn wake(slot: &Slot, word: u32) -> io::Result<bool> {
 #[must_use]
 pub struct Waiter<'a>(&'a Slot);
 
-impl Waiter<'_> {
+impl<'a> Waiter<'a> {
     /// The word to sleep on.
-    pub fn word(&self) -> &AtomicU32 {
+    pub fn word(&self) -> &'a AtomicU32 {
         &self.0.word
     }
 
