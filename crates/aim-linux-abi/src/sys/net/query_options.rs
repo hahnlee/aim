@@ -215,8 +215,16 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
     if let Err(e) = is_socket(fd) {
         return e;
     }
+    if level != 1 && sock(&input).is_some() {
+        return -EOPNOTSUPP;
+    }
     if let Some(s) = any_sock(&input) {
         let int = |v: i32| put_opt(&v.to_le_bytes(), val, len);
+        if let Family::Inet(o) = &s.family
+            && let Some(v) = super::multicast::getsockopt(fd, o, level, opt)
+        {
+            return int(v);
+        }
         match (level, opt, &s.family) {
             (1, L_SO_ACCEPTCONN, _) => return int(s.listening.load(Ordering::Relaxed) as i32),
             (1, L_SO_MARK, Family::Inet(o)) => return int(o.mark.load(Ordering::Relaxed) as i32),
@@ -295,7 +303,7 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
         };
         return put_opt(&(v * 1000).to_le_bytes(), val, len);
     }
-    if let Some((l, o)) = int_option(level, opt) {
+    if let Some((l, o)) = int_option(&input, level, opt) {
         let Some(v) = get_int(fd, l, o) else {
             return -(errno::last() as i64);
         };
@@ -419,6 +427,18 @@ pub fn getsockopt(a: [u64; 6]) -> i64 {
             put_opt(&b, val, len)
         }
         (1, L_SO_PRIORITY) => put_opt(&0i32.to_le_bytes(), val, len),
+        // Fixed in `sk_getsockopt`, and not to be set.
+        (1, L_SO_SNDLOWAT) => put_opt(&1i32.to_le_bytes(), val, len),
+        // `ip_getsockopt` of another protocol's level.
+        _ if level != 1
+            && level != IPPROTO_IP
+            && any_sock(&input).is_some_and(|s| {
+                matches!(&s.family, Family::Inet(o)
+                    if o.domain == L_AF_INET as u32 && level != o.protocol as u64)
+            }) =>
+        {
+            -EOPNOTSUPP
+        }
         _ => -ENOPROTOOPT,
     }
 }

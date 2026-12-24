@@ -374,6 +374,16 @@ fn thread_times(p: i32, tid: i32) -> Option<(u64, u64, char)> {
     Some((ti.pth_user_time, ti.pth_system_time, state))
 }
 
+/// The state of thread `tid` of process `p`, whose Darwin status is
+/// `status`: Darwin tells a live process's (SRUN) of its threads only.
+fn state_of(p: i32, tid: i32, status: u32) -> char {
+    match status {
+        libc::SSTOP => 'T',
+        libc::SZOMB => 'Z',
+        _ => thread_times(p, tid).map_or('S', |(.., state)| state),
+    }
+}
+
 /// `/proc/<p>/stat`, or with `thread` its thread's
 /// `/proc/<p>/task/<tid>/stat`: the thread's id, `comm`, state and CPU
 /// times.
@@ -381,12 +391,7 @@ pub(super) fn stat_line(p: i32, thread: Option<i32>) -> Option<String> {
     let t = task_info(p)?;
     let b = &t.pbsd;
     let ti = &t.ptinfo;
-    let state = match b.pbi_status {
-        2 => 'R',
-        4 => 'T',
-        5 => 'Z',
-        _ => 'S',
-    };
+    let state = state_of(p, thread.unwrap_or(p), b.pbi_status);
     let (boot, _) = boot_time();
     let start = (b.pbi_start_tvsec as i64 - boot).max(0) as u64 * TICKS
         + b.pbi_start_tvusec as u64 * TICKS / 1_000_000;
@@ -397,15 +402,15 @@ pub(super) fn stat_line(p: i32, thread: Option<i32>) -> Option<String> {
         StackInfo::default()
     };
     let rss_pages = ti.pti_resident_size / crate::sys::mem::PAGE;
-    let (id, name, user, system, state) = match thread {
+    let (id, name, user, system) = match thread {
         Some(tid) => {
-            let (user, system, state) = thread_times(p, tid).unwrap_or((0, 0, state));
+            let (user, system, _) = thread_times(p, tid).unwrap_or((0, 0, state));
             let name = thread_comm(p, tid).unwrap_or_else(|| comm(p));
-            (tid, name, user, system, state)
+            (tid, name, user, system)
         }
         None => {
             let [user, system, _] = cpu_times(p)?;
-            (p, comm(p), user, system, state)
+            (p, comm(p), user, system)
         }
     };
     let id = crate::sys::pidns::guest_pid(id).ok()?;
@@ -449,10 +454,11 @@ pub(super) fn vm(p: i32, host: u64) -> [u64; 3] {
 /// and id.
 pub(super) fn status(p: i32, thread: Option<i32>) -> Option<String> {
     let t = task_info(p)?;
-    let state = match t.pbsd.pbi_status {
-        2 => "R (running)",
-        4 => "T (stopped)",
-        5 => "Z (zombie)",
+    let state = match state_of(p, thread.unwrap_or(p), t.pbsd.pbi_status) {
+        'R' => "R (running)",
+        'D' => "D (disk sleep)",
+        'T' => "T (stopped)",
+        'Z' => "Z (zombie)",
         _ => "S (sleeping)",
     };
     let kb = |b: u64| b / 1024;

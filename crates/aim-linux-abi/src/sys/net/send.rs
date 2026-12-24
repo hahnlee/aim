@@ -326,6 +326,13 @@ pub(super) fn prefix(iov: &[libc::iovec], mut n: usize) -> Vec<libc::iovec> {
     out
 }
 
+/// Whether a record for seqpacket socket `s` is past the low-water mark of
+/// [`send_whole`], which `transmit` then raises.
+fn past_low_water(s: &Sock, iov: &[libc::iovec]) -> bool {
+    let space = s.send_space.load(Ordering::Relaxed) as usize;
+    s.framed() && space != 0 && FRAME + iov_len(iov) > space / 4 * 3
+}
+
 /// One Linux sendmsg on `fd`, and its traffic accounted.
 pub(super) fn send(
     input: &SocketInput,
@@ -334,6 +341,22 @@ pub(super) fn send(
     ctrl: Option<(u64, usize)>,
     flags: u64,
 ) -> i64 {
+    let name = name.filter(|n| n.0 != 0);
+    // `tcp_sendmsg` and `unix_seqpacket_sendmsg` use no address, which is
+    // read all the same (`move_addr_to_kernel`).
+    let name = match name {
+        Some((address, length)) if any_sock(input).is_some_and(|s| s.tcp() || s.framed()) => {
+            if length > SOCKADDR_STORAGE {
+                return -(EINVAL as i64);
+            }
+            user_try!(crate::sys::user_memory::read_exact(
+                address,
+                length as usize
+            ));
+            None
+        }
+        name => name,
+    };
     // `sock_alloc_send_pskb` returns `sk_err` first; Darwin's send its own.
     if let Some(s) = any_sock(input)
         && let kept @ 1.. = s.kept_error.swap(0, Ordering::Relaxed)
@@ -346,7 +369,7 @@ pub(super) fn send(
     // ENOTCONN, where Darwin's fails with EDESTADDRREQ. Darwin reports the
     // peer's close as an ECONNRESET socket error, which a send returns.
     let unix_dgram = any_sock(input).filter(|s| s.unix_datagram());
-    let addressed = name.is_some_and(|n| n.0 != 0);
+    let addressed = name.is_some();
     let refused = |s: &Sock| {
         s.peer_gone.store(false, Ordering::Relaxed);
         purge(input);
@@ -360,7 +383,8 @@ pub(super) fn send(
     }
     // One past RECEIVE_ROOM, which only SO_SNDBUFFORCE allows, may never
     // find room.
-    let waits = unix_dgram.is_some() && FRAME + iov_len(iov) <= RECEIVE_ROOM as usize;
+    let waits = unix_dgram.is_some() && FRAME + iov_len(iov) <= RECEIVE_ROOM as usize
+        || any_sock(input).is_some_and(|s| past_low_water(&s, iov));
     let nonblock = || flags & L_MSG_DONTWAIT != 0 || fdtab::nonblocking(input.fd());
     let transmit = || {
         let once = || transmit(input, iov, name, ctrl, flags);
@@ -404,9 +428,7 @@ pub(super) fn send(
         && let Some(s) = any_sock(input)
     {
         // SAFETY: the guest's sockaddr, which the send just read.
-        let name = name
-            .filter(|n| n.0 != 0)
-            .map(|(p, l)| crate::sys::user_memory::read_exact(p, l as usize));
+        let name = name.map(|(p, l)| crate::sys::user_memory::read_exact(p, l as usize));
         let name = user_try!(name.transpose());
         traffic::account(&s, input.fd(), true, r, name.as_deref());
     }
@@ -489,7 +511,10 @@ fn transmit(
     let (target, destination) = match name {
         Some((p, l)) if p != 0 => match target_of(p, l, false) {
             Ok((_, n)) if family_mismatch(fd, &n) => return -EAFNOSUPPORT,
-            Ok((t, n)) => (Some(t), Some(n)),
+            Ok((mut t, n)) => {
+                super::multicast::scope(fd, &mut t);
+                (Some(t), Some(n))
+            }
             Err(e) => return e,
         },
         _ => (None, None),
@@ -518,6 +543,24 @@ fn transmit(
         Some(SockType::SeqPacket) => {
             // The frame marks the record boundary. Darwin rejects MSG_EOR on its stream carrier.
             hflags &= !libc::MSG_EOR;
+            let s = s.as_ref().unwrap();
+            let space = s.send_space.load(Ordering::Relaxed) as usize;
+            // `unix_dgram_sendmsg`.
+            if space != 0 && total > space - 32 {
+                return -(errno::from_darwin(libc::EMSGSIZE) as i64);
+            }
+            if past_low_water(s, iov) {
+                // Darwin caps the mark at the room there is.
+                let need = (FRAME + total) as i32;
+                let mark = || get_int(fd, libc::SOL_SOCKET, libc::SO_SNDLOWAT);
+                if mark().is_some_and(|mark| mark < need) {
+                    set_int(fd, libc::SOL_SOCKET, libc::SO_SNDLOWAT, need);
+                    if mark().is_some_and(|mark| mark < need) {
+                        return -(EAGAIN as i64);
+                    }
+                }
+                hflags |= MSG_NBIO;
+            }
             hdr = header(total as u32, own_cred());
         }
         Some(SockType::Dgram) => hdr = header(DGRAM_MAGIC, own_cred()),
@@ -578,7 +621,8 @@ fn transmit(
     }
     match ty {
         Some(SockType::SeqPacket) => {
-            // A frame must go out whole: finish a partial one, waiting.
+            // A frame must go out whole: finish one that did not, as another
+            // process's send may move the low-water mark meanwhile.
             let want = FRAME + total;
             let mut sent = r as usize;
             let mut remaining = advance(&mut full, sent);

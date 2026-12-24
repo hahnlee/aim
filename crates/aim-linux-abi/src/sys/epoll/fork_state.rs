@@ -94,6 +94,7 @@ pub(in crate::sys) fn load(r: &mut crate::sys::fork_state::Reader) -> Arc<Epoll>
         group: group.map(Into::into).unwrap_or_default(),
         remote,
         turn: AtomicU64::new(0),
+        next: AtomicI32::new(-1),
         waiting: AtomicU64::new(0),
         interest: Mutex::new(interest.into_iter().collect()),
         reaps: Mutex::new(HashMap::new()),

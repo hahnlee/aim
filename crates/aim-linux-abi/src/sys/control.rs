@@ -419,6 +419,11 @@ pub(super) fn snapshot_stat(fd: i32) -> Result<libc::stat, Errno> {
     Ok(st)
 }
 
+pub(super) fn snapshot_access(open: &Snapshot, fd: i32, write: bool) -> Result<(), Errno> {
+    let flags = open.mapping(fd)?.header().flags.load(Relaxed);
+    permits(flags, write).then_some(()).ok_or(errno::EBADF)
+}
+
 pub(super) fn snapshot_write(open: &Snapshot, fd: i32, iov: &[libc::iovec]) -> i64 {
     let map = user_try!(open.mapping(fd));
     let h = map.header();

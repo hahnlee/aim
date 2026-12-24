@@ -17,8 +17,7 @@ mod pipes;
 mod room;
 
 use hangups::Hangups;
-use mask::WaitMask;
-pub use mask::{restore_sigmask, swap_sigmask};
+pub(super) use mask::WaitMask;
 use pipes::{Pipe, hung_up, missed_revents, pipe_revents, unwatched};
 pub(super) use pipes::{PipeEnd, Recheck, fifo_end, pipe, raise_sigpipe};
 
@@ -589,7 +588,7 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
-    let mut mask = WaitMask(user_try!(swap_sigmask(mask)));
+    let mut mask = user_try!(WaitMask::install(mask));
     let sockets = pins
         .iter()
         .flatten()
@@ -827,7 +826,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
             return -(error as i64);
         }
     }
-    let mut mask = WaitMask(user_try!(swap_sigmask(mask)));
+    let mut mask = user_try!(WaitMask::install(mask));
     let sockets = pins
         .iter()
         .flatten()

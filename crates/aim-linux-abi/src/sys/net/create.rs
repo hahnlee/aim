@@ -166,18 +166,30 @@ pub(super) fn new_host_socket(domain: i32, ty: i32) -> Result<i32, i64> {
 }
 
 /// Linux's default buffers (net.core.[rw]mem_default); Darwin's AF_UNIX
-/// defaults (2 KiB datagrams, 8 KiB streams) are too small for logd.
+/// defaults (2 KiB datagrams, 8 KiB streams) are too small for logd, block a
+/// writer Linux would not, and take a stream's data in small pieces.
 const BUFFER: i32 = 212_992;
 
-/// Give a host datagram socket Linux's default buffers.
+/// Give a host AF_UNIX socket Linux's default buffers.
 pub(in crate::sys) fn size_buffers(fd: i32) {
     set_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, BUFFER);
     set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, BUFFER);
 }
 
+/// Sends a record of seqpacket socket `fd` whole or not at all: Darwin's
+/// send takes part of what does not fit only while the low-water mark is
+/// free. With it at 3/4 of the buffer, `size`, POLLOUT is as Linux's too
+/// (`unix_writable`).
+pub(super) fn send_whole(fd: i32, size: i32) {
+    set_int(fd, libc::SOL_SOCKET, libc::SO_SNDLOWAT, size / 4 * 3);
+}
+
 pub(super) fn setup_unix(fd: i32, ty: SockType) {
+    size_buffers(fd);
     if ty != SockType::Stream {
-        size_buffers(fd);
+        if ty == SockType::SeqPacket {
+            send_whole(fd, BUFFER);
+        }
         if ty == SockType::Dgram {
             set_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, BUFFER + RECEIVE_ROOM);
         }
@@ -185,24 +197,74 @@ pub(super) fn setup_unix(fd: i32, ty: SockType) {
     }
 }
 
+/// `unix_create`: SOCK_RAW is SOCK_DGRAM's other name.
 fn unix_type(t: u64) -> Result<(SockType, i32), i64> {
     Ok(match t {
         L_SOCK_STREAM => (SockType::Stream, libc::SOCK_STREAM),
-        L_SOCK_DGRAM => (SockType::Dgram, libc::SOCK_DGRAM),
+        L_SOCK_DGRAM | L_SOCK_RAW => (SockType::Dgram, libc::SOCK_DGRAM),
         L_SOCK_SEQPACKET => (SockType::SeqPacket, libc::SOCK_STREAM),
-        _ => return Err(-EPROTONOSUPPORT),
+        _ => return Err(-ESOCKTNOSUPPORT),
     })
 }
 
+/// What `__sys_socket`, `__sock_create`, `unix_create`, `inet_create` and
+/// `inet6_create` refuse of a socket's arguments.
+fn check_arguments(domain: u64, ty: u64, proto: u64) -> Result<(), i64> {
+    const SOCK_TYPE_MASK: u64 = 0xf;
+    const AF_MAX: i32 = 46;
+    const SOCK_MAX: u64 = 11;
+    const IPPROTO_MAX: i32 = 263;
+    let ty = ty as u32 as u64;
+    if ty & !(SOCK_TYPE_MASK | L_SOCK_NONBLOCK | L_SOCK_CLOEXEC) != 0 {
+        return Err(-(EINVAL as i64));
+    }
+    if !(0..AF_MAX).contains(&(domain as i32)) {
+        return Err(-EAFNOSUPPORT);
+    }
+    let (base, proto) = (ty & SOCK_TYPE_MASK, proto as i32);
+    if base >= SOCK_MAX {
+        return Err(-(EINVAL as i64));
+    }
+    match domain as u16 {
+        L_AF_UNIX => {
+            if proto != 0 && proto != L_AF_UNIX as i32 {
+                return Err(-EPROTONOSUPPORT);
+            }
+            unix_type(base)?;
+        }
+        family @ (L_AF_INET | L_AF_INET6) => {
+            if !(0..IPPROTO_MAX).contains(&proto) {
+                return Err(-(EINVAL as i64));
+            }
+            let icmp = if family == L_AF_INET {
+                libc::IPPROTO_ICMP
+            } else {
+                libc::IPPROTO_ICMPV6
+            };
+            let supported = match base {
+                L_SOCK_STREAM => proto == 0 || proto == libc::IPPROTO_TCP,
+                L_SOCK_DGRAM => proto == 0 || proto == libc::IPPROTO_UDP || proto == icmp,
+                L_SOCK_RAW => proto != 0,
+                _ => return Err(-ESOCKTNOSUPPORT),
+            };
+            if !supported {
+                return Err(-EPROTONOSUPPORT);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn socket(a: [u64; 6]) -> i64 {
+    if let Err(error) = check_arguments(a[0], a[1], a[2]) {
+        return error;
+    }
     let (domain, ty, proto) = (a[0] as u16, a[1], a[2]);
     let (nonblock, cloexec) = (ty & L_SOCK_NONBLOCK != 0, ty & L_SOCK_CLOEXEC != 0);
     let base = ty & 0xf;
     let fd = match domain {
         L_AF_UNIX => {
-            if proto != 0 {
-                return -EPROTONOSUPPORT;
-            }
             let (st, host_ty) = match unix_type(base) {
                 Ok(t) => t,
                 Err(e) => return e,
@@ -219,8 +281,7 @@ pub fn socket(a: [u64; 6]) -> i64 {
             let host_ty = match base {
                 L_SOCK_STREAM => libc::SOCK_STREAM,
                 L_SOCK_DGRAM => libc::SOCK_DGRAM,
-                L_SOCK_RAW => libc::SOCK_RAW,
-                _ => return -EPROTONOSUPPORT,
+                _ => libc::SOCK_RAW,
             };
             let d = if domain == L_AF_INET {
                 libc::AF_INET
@@ -288,7 +349,7 @@ pub fn socket(a: [u64; 6]) -> i64 {
         }
         crate::sys::netlink::L_AF_NETLINK => {
             if base != L_SOCK_RAW && base != L_SOCK_DGRAM {
-                return -94; // ESOCKTNOSUPPORT
+                return -ESOCKTNOSUPPORT;
             }
             let (fd, n) = match crate::sys::netlink::socket(base, proto) {
                 Ok(s) => s,
@@ -330,8 +391,18 @@ pub fn socket(a: [u64; 6]) -> i64 {
 
 pub fn socketpair(a: [u64; 6]) -> i64 {
     let (domain, ty, sv) = (a[0] as u16, a[1], a[3]);
-    if domain != L_AF_UNIX {
-        return -EAFNOSUPPORT;
+    if let Err(error) = check_arguments(a[0], ty, a[2]) {
+        return error;
+    }
+    match domain {
+        L_AF_UNIX => {}
+        // `sock_no_socketpair`.
+        L_AF_INET
+        | L_AF_INET6
+        | L_AF_KEY
+        | crate::sys::netlink::L_AF_NETLINK
+        | crate::sys::packet::L_AF_PACKET => return -EOPNOTSUPP,
+        _ => return -EAFNOSUPPORT,
     }
     let (st, host_ty) = match unix_type(ty & 0xf) {
         Ok(t) => t,

@@ -12,6 +12,10 @@ pub(in crate::sys) fn check_access(fd: i32, write: bool) -> Result<(), errno::Er
     check_io_access(&fdtab::pin_guest_io(fd)?, write)
 }
 
+pub(in crate::sys) fn is_directory(fd: i32) -> bool {
+    stat_fd(fd).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+}
+
 /// `generic_file_rw_checks`, before anything is copied: two regular files,
 /// the input open for reading and the output for writing, not appending.
 pub(in crate::sys) fn check_copy_range(fin: i32, fout: i32) -> Result<(), i64> {

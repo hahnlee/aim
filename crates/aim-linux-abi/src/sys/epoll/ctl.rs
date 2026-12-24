@@ -35,6 +35,7 @@ pub(super) fn control(
     if matches!(kind.as_ref(), Some(crate::sys::fdtab::Kind::ProcMem(_)))
         || !polled && crate::sys::control::shared(kind.as_ref())
         || !polled && matches!(kind, Some(Kind::Bpf(_)))
+        || matches!(kind, Some(Kind::Memory(_) | Kind::Ashmem(_)))
         || !polled && matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
         || devices::always(fd, kind.as_ref()) == Some(devices::DEFAULT)
     {

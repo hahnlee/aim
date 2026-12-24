@@ -196,7 +196,18 @@ AF_UNIX or TCP socket's SHUT_RD is recorded too while anything is queued,
 which Darwin's would drop (`sorflush`): it is read first, then the end (#3535). A send
 with MSG_DONTWAIT on a blocking stream socket is EAGAIN when there is no room:
 Darwin's flag only keeps it from waiting for another thread's send, so it
-blocked, and its MSG_NBIO is used instead. What
+blocked, and its MSG_NBIO is used instead. An AF_UNIX stream now has
+Linux's 212,992-byte buffers too: Darwin's 8 KiB ones blocked a writer nobody
+reads from where Linux takes 64 KiB, and carried 1 GiB in 0.4 s where it now
+takes 0.05 s. A seqpacket record is a frame on a Darwin stream, which took part
+of one that did not fit, so a nonblocking send waited and a signal left half a
+record behind (#3536); its low-water mark (SO_SNDLOWAT) is now 3/4 of the
+buffer, below which Darwin takes all or nothing, and POLLOUT comes at Linux's
+point. epoll_pwait restored the thread's mask before asking whether a signal
+had ended the wait, so one its own mask blocks did; it now keeps the mask as
+ppoll does. LTP's socket, poll, epoll and splice tests found these and a number
+of wrong errnos: of 118, 61 passed before and 86 now, 15 do not apply, and what
+the rest differ in is #3541. What
 Linux keeps in the `struct sock` and Darwin has no place for (the recorded
 shutdown, a kept error, a closed datagram peer, SO_PASSCRED, SO_MARK, the bound
 device, port 0, the names) is one record beside the socket's inode record, which

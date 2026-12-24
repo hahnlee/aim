@@ -69,6 +69,7 @@ mod control;
 mod create;
 mod listener;
 mod message;
+mod multicast;
 mod options;
 mod peer;
 mod query_options;
@@ -83,9 +84,9 @@ use address::{abstract_dir, header, is_abstract};
 use address::{escape, unescape};
 pub use connection::{accept4, bind, connect, getpeername, getsockname, listen, shutdown};
 use control::IncomingControl;
-use create::is_socket;
 pub(super) use create::size_buffers;
 pub use create::{adopt, hidden_socket, socket, socketpair};
+use create::{is_socket, send_whole};
 #[cfg(test)]
 use message::recvmsg_one;
 pub use message::{recvmmsg, recvmsg, sendmmsg, sendmsg};
@@ -122,9 +123,13 @@ const L_SOCK_SEQPACKET: u64 = 5;
 const L_SOCK_NONBLOCK: u64 = 0o4000;
 const L_SOCK_CLOEXEC: u64 = 0o2000000;
 
+/// `sizeof(struct sockaddr_storage)`.
+const SOCKADDR_STORAGE: u32 = 128;
+
 const EAFNOSUPPORT: i64 = 97;
 pub(super) const ENOTSOCK: i64 = 88;
 const EPROTONOSUPPORT: i64 = 93;
+const ESOCKTNOSUPPORT: i64 = 94;
 const ENOPROTOOPT: i64 = 92;
 const EOPNOTSUPP: i64 = 95;
 
@@ -138,6 +143,7 @@ const L_MSG_DONTWAIT: u64 = 0x40;
 const L_MSG_EOR: u64 = 0x80;
 const L_MSG_WAITALL: u64 = 0x100;
 const L_MSG_NOSIGNAL: u64 = 0x4000;
+const L_MSG_ERRQUEUE: u64 = 0x2000;
 const L_MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 
 const L_SOL_SOCKET: i32 = 1;
@@ -436,7 +442,11 @@ impl<'a> SocketInput<'a> {
     fn checked(pin: SocketPin<'a>) -> Result<Self, i64> {
         let input = Self { pin };
         if !input.pin.socket_allowed() {
-            return Err(-ENOTSOCK);
+            // `fdget` finds no O_PATH description.
+            return Err(match input.pin.kind() {
+                Some(Kind::Path(_)) => -(EBADF as i64),
+                _ => -ENOTSOCK,
+            });
         }
         // pin_guest checked S_IFSOCK and excluded typed owners before
         // handing us a stable duplicate. The public fd may already be gone.

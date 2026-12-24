@@ -211,6 +211,14 @@ SKF_NET_OFF). Packet sockets of other processes do not see these frames.
   sockets that joined the group, as Linux does with the flag cleared; a
   socket that keeps it set does not get groups other sockets joined
   (#524).
+- Multicast options and memberships (`net/multicast.rs`) are Darwin's on the
+  host interface behind the guest's, IPv4 ones on an IPv6 socket included,
+  which is what `MulticastSocket` uses. Darwin's IP_ADD_MEMBERSHIP ignores an
+  interface index, so IPv4 groups are joined with its MCAST_JOIN_GROUP.
+- Binding a port below 1024 needs CAP_NET_BIND_SERVICE; Darwin asks it of
+  nobody.
+- macOS denies `linux-run` the local network (EHOSTUNREACH), IPv6 multicast on
+  the loopback included, and a grant does not apply to it yet (#3540).
 
 **netd.** Our netd sets and reads interfaces through the ioctls and
 rtnetlink, as the original's InterfaceController does; networks, routes,

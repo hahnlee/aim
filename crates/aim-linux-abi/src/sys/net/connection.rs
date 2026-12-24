@@ -7,6 +7,11 @@ use super::query_options::{RCV_SHUTDOWN, SEND_SHUTDOWN, queued};
 use super::send::had_peer;
 use super::*;
 
+/// `net.ipv4.ip_unprivileged_port_start`: the kernel's default.
+const UNPRIVILEGED_PORT_START: u16 = 1024;
+
+const CAP_NET_BIND_SERVICE: u32 = 10;
+
 pub fn bind(a: [u64; 6]) -> i64 {
     let input = match SocketInput::capture(a[0] as i32) {
         Ok(input) => input,
@@ -25,6 +30,14 @@ pub fn bind(a: [u64; 6]) -> i64 {
             return -(EINVAL as i64);
         }
         let address = user_try!(crate::sys::user_memory::read_exact(a[1], length as usize));
+        // `inet_port_requires_bind_service`; Darwin gives any user a port of
+        // its wildcard address.
+        let port = u16::from_be_bytes([address[2], address[3]]);
+        if (1..UNPRIVILEGED_PORT_START).contains(&port)
+            && !crate::sys::cred::capable(CAP_NET_BIND_SERVICE)
+        {
+            return -(errno::EACCES as i64);
+        }
         // Fork saves socket state under descriptor lifecycle admission. BPF
         // can take that admission to open a program, so retain only a copy.
         let groups = o.bpf_groups.lock().unwrap().clone();
@@ -137,8 +150,8 @@ pub fn connect(a: [u64; 6]) -> i64 {
         }
     }
     if a[1] != 0 && (2..=128).contains(&a[2]) {
-        // SAFETY: a sockaddr of the checked length, as target_of reads below.
-        let name = unsafe { std::slice::from_raw_parts(a[1] as *const u8, a[2] as usize) };
+        let name = user_try!(crate::sys::user_memory::read_exact(a[1], a[2] as usize));
+        let name = name.as_slice();
         if name[..2] == [0, 0] {
             if let Some(result) = connect_to_router(&input, name) {
                 return result;
@@ -184,6 +197,7 @@ pub fn connect(a: [u64; 6]) -> i64 {
         return -(errno::ECONNREFUSED as i64);
     }
     let zero_port = datagram_to_port_zero(fd, &mut t);
+    super::multicast::scope(fd, &mut t);
     let mut r = with_target(&t, |sa, len| {
         errno::check(unsafe { libc::connect(fd, sa, len) } as i64)
     });

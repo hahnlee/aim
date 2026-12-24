@@ -34,7 +34,7 @@ pub(super) use open::{
 };
 #[cfg(test)]
 use open::{O_DIRECTORY, O_EXCL, O_NOFOLLOW, open_permissions, openat_host};
-pub(super) use rw::{is_path_fd, read_for_copy};
+pub(super) use rw::{appends, is_path_fd, read_for_copy};
 pub use rw::{pread64, pwrite64, read, write};
 use stat::attrs_host;
 pub use stat::{fstat, fstatfs, newfstatat, statfs, statx};
@@ -44,7 +44,7 @@ pub(super) use stat::{
 };
 #[cfg(test)]
 use stat::{stat_at_as, stat_fd_guest};
-pub(super) use vectored::{check_access, check_copy_range};
+pub(super) use vectored::{check_access, check_copy_range, is_directory};
 pub use vectored::{lseek, preadv, readv, vmsplice, writev};
 
 pub(crate) static IMAGE: aim_hostcall::HostModule = aim_hostcall::HostModule {

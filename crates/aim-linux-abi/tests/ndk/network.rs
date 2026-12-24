@@ -12,6 +12,18 @@ fn sockets() {
     check("t_net", &["/data/local/tmp"]);
 }
 
+/// Multicast groups and options, on both families of socket.
+#[test]
+fn multicast() {
+    check("t_multicast", &[]);
+}
+
+/// Differences LTP's socket, poll, epoll and splice tests found.
+#[test]
+fn socket_call_semantics() {
+    check("t_ltp_net", &["/data/local/tmp"]);
+}
+
 /// Hold the Mac's UDP port 68 (the DHCP client port) for the test run, as
 /// the Mac or another guest may: a guest's DHCP socket on `eth0` must not
 /// need it. Someone else holding it already is as good.

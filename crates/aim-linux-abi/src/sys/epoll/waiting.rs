@@ -201,6 +201,8 @@ pub(super) fn wait(
             }
         })
     };
+    let mut mask = user_try!(crate::sys::poll::WaitMask::install(mask));
+    let masked = mask.installed();
     let mut recheck = crate::sys::poll::Recheck::new();
     let out = loop {
         let left = remaining();
@@ -215,6 +217,10 @@ pub(super) fn wait(
         } else {
             Some(zero)
         };
+        let pending = poll_ms(wait) != 0 && mask.pending();
+        if pending {
+            wait = Some(zero);
+        }
         // Until when to wait before looking at a FIFO's end again.
         let again = (polled.unwatched && poll_ms(wait) != 0).then(|| {
             let ms = recheck.next(poll_ms(wait));
@@ -261,11 +267,10 @@ pub(super) fn wait(
             }));
             ms = again.unwrap_or_else(|| poll_ms(remaining()));
         }
-        let old_mask = user_try!(crate::sys::poll::swap_sigmask(mask));
         // With signalfds the wait is on the kqueue and the wake token, then
         // the kqueue is read without waiting.
         let peer = crate::sys::thread::current().filter(|_| {
-            mask == 0
+            !masked
                 && polling.is_none()
                 && kept.is_empty()
                 && polled.ready.is_empty()
@@ -324,7 +329,6 @@ pub(super) fn wait(
         };
         let err = errno::last();
         drop(waiting);
-        crate::sys::poll::restore_sigmask(old_mask);
         drop(wakes);
         if let Some(th) = peer
             && th.fork_wait.end_poll()
@@ -349,7 +353,11 @@ pub(super) fn wait(
             if err == errno::EINTR && !(kept.is_empty() && polled_files(&ep).ready.is_empty()) {
                 continue;
             }
-            return -(err as i64);
+            // The wait's mask blocks what interrupted the host call.
+            if err == errno::EINTR && masked && !mask.pending() {
+                continue;
+            }
+            return mask.finish_error(-(err as i64));
         }
         // A subscription timeout needs no final RPC. A zero-time query
         // still has to inspect the peer even if no local knote fired.
@@ -427,6 +435,9 @@ pub(super) fn wait(
                 found = user_try!(take_from_peer(&txn, epfd, maxevents));
             }
         }
+        if pending && found.is_empty() {
+            return mask.finish_error(-(errno::EINTR as i64));
+        }
         // An inotify fd that woke the wait with nothing to read, or an
         // unconnected socket another waiter reported or a change removed
         // since it was found: wait on.
@@ -477,7 +488,14 @@ pub(super) fn ready(
     let mut retired = Vec::new();
     let mut interest = ep.interest.lock().unwrap();
     let mut reaps = ep.reaps.lock().unwrap();
-    for raw in kevs {
+    // `ep_send_events` moves a level-triggered event it reports to the end
+    // of the ready list, behind those there was no room for.
+    let next = ep.next.swap(-1, Ordering::Relaxed);
+    let first = kevs
+        .iter()
+        .position(|k| k.ident as i32 == next)
+        .unwrap_or(0);
+    for raw in kevs[first..].iter().chain(&kevs[..first]) {
         let k = &guest_event(*raw);
         if !k.udata.is_null() {
             continue;
@@ -565,6 +583,9 @@ pub(super) fn ready(
             continue;
         }
         if out.len() == limit {
+            if !left {
+                ep.next.store(ident, Ordering::Relaxed);
+            }
             left = true;
             if !rearmed.contains(&fd) {
                 rearmed.push(fd);
