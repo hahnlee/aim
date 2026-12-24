@@ -208,7 +208,12 @@ epoll looks at them again after 1 ms, then at up to 64 ms intervals; a blocked
 read or write ends at once. Known differences: Darwin does not tell a hangup
 while data is queued, so POLLHUP follows once it is read, where Linux adds it to
 POLLIN; and a reader opened with O_NONBLOCK after the last writer left, while
-another reader kept the FIFO open, is hung up already. A non-TCP socket's half-close (the peer's SHUT_WR, its own SHUT_RD)
+another reader kept the FIFO open, is hung up already. `/dev/null`, `/dev/zero`,
+`/dev/urandom` and directories, which Darwin's poll and kqueue refuse as
+invalid, are always readable and writable to poll and select, and EPERM to
+epoll_ctl, as Linux files without a poll operation are; `/dev/random` is
+readable to all three (`random_poll`), as is `/dev/hw_random`, the same host
+device, which Linux has no poll for (#3519). A non-TCP socket's half-close (the peer's SHUT_WR, its own SHUT_RD)
 is POLLIN|POLLRDHUP, with POLLHUP only once both directions are shut, as
 `unix_poll` and `datagram_poll` report it, in poll and epoll (#2802). Host checks, and for
 the FIFO a shell's timed read in a guest (2026-12-24).

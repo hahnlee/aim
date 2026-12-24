@@ -10,6 +10,7 @@
 use crate::errno::{self, EBADF, EINVAL};
 use std::os::fd::AsRawFd;
 
+pub(super) mod devices;
 mod hangups;
 mod pipes;
 
@@ -408,6 +409,14 @@ fn host_poll(
         if let Some(super::fdtab::Kind::Kmsg(open)) = pin.as_ref().and_then(|p| p.kind()) {
             let events = super::kmsg::poll(p.fd, open).0 as i16;
             controls.push((i, p.fd, events & (p.events | POLLERR)));
+            p.fd = -1;
+            continue;
+        }
+        if let Some(events) = pin
+            .as_ref()
+            .and_then(|pin| devices::always(p.fd, pin.kind()))
+        {
+            controls.push((i, p.fd, to_host(events) & p.events));
             p.fd = -1;
             continue;
         }
