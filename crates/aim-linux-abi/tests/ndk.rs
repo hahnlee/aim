@@ -707,6 +707,12 @@ fn zombie_pidfds() {
     check("t_pidfd_zombie", &[]);
 }
 
+/// eventfd, timerfd and signalfd passed over a socket (#3580).
+#[test]
+fn files_over_scm_rights() {
+    check("t_scm_files", &[]);
+}
+
 /// Another process's files opened through its pidfd (#3577).
 #[test]
 fn files_of_a_pidfd() {

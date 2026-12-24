@@ -6,7 +6,13 @@ use super::*;
 pub struct ExportedFd {
     pub fd: i32,
     _proof: Option<Arc<PathProof>>,
-    _pin: Pinned,
+    pin: Pinned,
+}
+
+impl ExportedFd {
+    pub(in crate::sys) fn kind(&self) -> Option<&Kind> {
+        self.pin.kind()
+    }
 }
 
 pub(in crate::sys) fn export_fd(fd: i32) -> Result<ExportedFd, crate::errno::Errno> {
@@ -20,7 +26,7 @@ pub(in crate::sys) fn export_pinned(pin: Pinned) -> Result<ExportedFd, crate::er
         return Ok(ExportedFd {
             fd: description.carrier()?.as_raw_fd(),
             _proof: None,
-            _pin: pin,
+            pin,
         });
     }
     if let Some(Kind::PidFd(pidfd)) = pin.kind() {
@@ -28,14 +34,14 @@ pub(in crate::sys) fn export_pinned(pin: Pinned) -> Result<ExportedFd, crate::er
         return Ok(ExportedFd {
             fd: carrier.0.as_raw_fd(),
             _proof: Some(carrier),
-            _pin: pin,
+            pin,
         });
     }
     let Some(Kind::Path(path)) = pin.kind() else {
         return Ok(ExportedFd {
             fd,
             _proof: None,
-            _pin: pin,
+            pin,
         });
     };
     let mut proof = path.proof.lock().unwrap();
@@ -49,7 +55,7 @@ pub(in crate::sys) fn export_pinned(pin: Pinned) -> Result<ExportedFd, crate::er
     Ok(ExportedFd {
         fd: held.0.as_raw_fd(),
         _proof: Some(held),
-        _pin: pin,
+        pin,
     })
 }
 

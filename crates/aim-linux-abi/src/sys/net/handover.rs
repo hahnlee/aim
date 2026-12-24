@@ -46,7 +46,7 @@ pub(crate) fn receive_handover(connection: i32) -> Result<i32, i64> {
         iov_base: (&raw mut byte).cast(),
         iov_len: 1,
     };
-    let mut control = IncomingControl::buffer(RIGHTS);
+    let mut control = IncomingControl::buffer(parts::room(RIGHTS));
     // SAFETY: plain data.
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &mut iov;

@@ -424,6 +424,42 @@ pub(super) fn import(tag: u32, files: Vec<std::os::fd::OwnedFd>) -> Result<Kind,
     Ok(Kind::Timer(t))
 }
 
+/// Gives a timerfd received as `fd` new sockets if Darwin shut them: it does
+/// that to a socket in flight whose other descriptors were closed
+/// (`unp_gc`), so no other process has the old ones.
+pub(super) fn reopen_shut(fd: i32, kind: &Kind) -> Result<(), i32> {
+    let Kind::Timer(timer) = kind else {
+        return Ok(());
+    };
+    let mut byte = 0u8;
+    let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+    // SAFETY: peeking into a local.
+    if unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, flags) } != 0 {
+        return Ok(());
+    }
+    let nonblock = if fdtab::nonblocking(fd) {
+        O_NONBLOCK
+    } else {
+        0
+    };
+    let (end, peer) = pair(nonblock).map_err(|error| -error as i32)?;
+    close_peer(&AtomicI32::new(timer.peer.swap(peer, Ordering::Relaxed)));
+    // SAFETY: the new end takes the received number, which is not published.
+    let moved = unsafe { libc::dup2(end, fd) };
+    let error = errno::last();
+    // SAFETY: our new end.
+    unsafe { libc::close(end) };
+    if moved < 0 {
+        return Err(error);
+    }
+    super::park::watch_timer(peer)?;
+    let mut s = timer.locked()?;
+    s.token = s.canceled && send_record(peer, 1);
+    s.commit();
+    rearm();
+    Ok(())
+}
+
 /// Both the notification peer and counter survive a spawned fork.
 pub(super) fn save_event(e: &EventFd, w: &mut super::fork_state::Writer) {
     let peer = e.peer.load(Ordering::Relaxed);
