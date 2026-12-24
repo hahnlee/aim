@@ -439,7 +439,7 @@ pub fn map() -> Result<u64, String> {
 /// `__kernel_rt_sigreturn` of this process's vDSO, where a handler
 /// installed without SA_RESTORER returns (Linux's `setup_return`).
 pub fn rt_sigreturn() -> u64 {
-    let at = aim_vdso_rt_sigreturn as usize - aim_vdso_start as usize;
+    let at = aim_vdso_rt_sigreturn as *const () as usize - aim_vdso_start as *const () as usize;
     BASE.load(Relaxed) + (TEXT_OFF + at) as u64
 }
 
@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn syscalls_are_translated() {
         let image = build();
-        let len = aim_vdso_end as usize - aim_vdso_start as usize;
+        let len = aim_vdso_end as *const () as usize - aim_vdso_start as *const () as usize;
         let text = &image[TEXT_OFF..TEXT_OFF + len];
         assert!(
             text.chunks(4)

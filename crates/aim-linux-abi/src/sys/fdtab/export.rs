@@ -15,6 +15,7 @@ impl ExportedFd {
     }
 }
 
+#[cfg(test)]
 pub(in crate::sys) fn export_fd(fd: i32) -> Result<ExportedFd, crate::errno::Errno> {
     export_pinned(pin_guest(fd)?)
 }
@@ -179,16 +180,6 @@ pub fn install_fileport(
 }
 
 pub type RegularExport = crate::sys::regular_file::Export;
-
-pub fn export_regular(fd: i32) -> Result<Option<RegularExport>, crate::errno::Errno> {
-    let backing = pin_guest(fd)?;
-    match backing.kind().cloned() {
-        Some(Kind::Regular(description)) => {
-            crate::sys::regular_file::export(backing, description).map(Some)
-        }
-        _ => Ok(None),
-    }
-}
 
 pub fn install_regular(
     fd: i32,

@@ -329,7 +329,7 @@ pub unsafe fn bind(ctx: *mut GuestContext, tp: u64) -> HostStacks {
     unsafe {
         slot_ptr(slot::CTX).write(ctx as u64);
         slot_ptr(slot::TP).write(tp);
-        slot_ptr(slot::ENTRY).write(linux_abi_syscall_entry as usize as u64);
+        slot_ptr(slot::ENTRY).write(linux_abi_syscall_entry as *const () as usize as u64);
         slot_ptr(slot::SCS).write(st.scs());
         st.install_altstack();
         // The slots must be what libpthread thinks they are.
@@ -444,7 +444,7 @@ pub fn resume_trap() -> ! {
 }
 
 pub fn resume_trap_pc() -> u64 {
-    linux_abi_resume_trap as usize as u64
+    linux_abi_resume_trap as *const () as usize as u64
 }
 
 /// Where a signal-interrupted pc lies, for deciding how to deliver.
@@ -480,15 +480,15 @@ pub fn region(pc: u64) -> Region {
 }
 
 pub fn lean_check() -> u64 {
-    linux_abi_lean_check as usize as u64
+    linux_abi_lean_check as *const () as usize as u64
 }
 
 pub fn full_recheck() -> u64 {
-    linux_abi_recheck as usize as u64
+    linux_abi_recheck as *const () as usize as u64
 }
 
 pub fn wait_interrupted() -> u64 {
-    linux_abi_wait_interrupted as usize as u64
+    linux_abi_wait_interrupted as *const () as usize as u64
 }
 
 #[cfg(test)]

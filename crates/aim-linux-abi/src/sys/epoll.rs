@@ -56,7 +56,7 @@ pub use waiting::{epoll_pwait, epoll_pwait2};
 fn trace_receipt(counter: &std::sync::atomic::AtomicUsize) -> bool {
     super::tracing()
         && counter
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
                 |n| (n < 64).then_some(n + 1),

@@ -20,7 +20,7 @@ pub struct Description {
     client: Arc<Client>,
     endpoint: RemoteEndpoint,
 }
-pub(super) struct Watch {
+pub struct Watch {
     pub observation: Observation,
     pub side: Side,
 }

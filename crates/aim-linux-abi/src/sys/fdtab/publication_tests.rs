@@ -2,10 +2,7 @@ use super::*;
 use std::{
     fs::File,
     io::Write,
-    os::{
-        fd::{AsFd, AsRawFd},
-        unix::process::CommandExt,
-    },
+    os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Command, Stdio},
 };
 struct Child(std::process::Child);

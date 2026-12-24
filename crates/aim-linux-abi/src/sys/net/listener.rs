@@ -56,7 +56,7 @@ pub(super) fn disconnect(s: &Sock, fd: i32) -> i64 {
     s.unconnected.store(true, Ordering::Relaxed);
     let _ = s
         .shutdown
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
             Some((word & !3).wrapping_add(4))
         });
     0

@@ -125,7 +125,7 @@ pub(super) fn pty_ctl(
         .unwrap_or_else(|| watch.clone());
     let tag = match index {
         Some(index) => interests[index].tag,
-        None => match NEXT_PTY_TAG.fetch_update(
+        None => match NEXT_PTY_TAG.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |tag| tag.checked_add(1),

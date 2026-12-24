@@ -402,7 +402,7 @@ impl Drop for Starting {
 fn change_idle(delta: i32) {
     use std::sync::atomic::Ordering::SeqCst;
     while IDLE
-        .fetch_update(SeqCst, SeqCst, |n| (n >= 0).then_some(n + delta))
+        .try_update(SeqCst, SeqCst, |n| (n >= 0).then_some(n + delta))
         .is_err()
     {
         std::thread::sleep(Duration::from_micros(50));

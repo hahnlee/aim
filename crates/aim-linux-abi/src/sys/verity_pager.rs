@@ -189,13 +189,21 @@ fn check_retirements(
     check().inspect_err(|_| pending.store(true, Ordering::Release))
 }
 
-pub struct VmMutation(parking_lot::RwLockReadGuard<'static, ()>);
-pub fn mutation() -> VmMutation {
-    VmMutation(VM_EPOCH.read())
+pub struct VmMutation {
+    _guard: parking_lot::RwLockReadGuard<'static, ()>,
 }
-pub struct VmExclusive(parking_lot::RwLockWriteGuard<'static, ()>);
+pub fn mutation() -> VmMutation {
+    VmMutation {
+        _guard: VM_EPOCH.read(),
+    }
+}
+pub struct VmExclusive {
+    _guard: parking_lot::RwLockWriteGuard<'static, ()>,
+}
 pub fn exclusive_mutation() -> VmExclusive {
-    VmExclusive(VM_EPOCH.write())
+    VmExclusive {
+        _guard: VM_EPOCH.write(),
+    }
 }
 
 pub fn retain(registration: Registration) {

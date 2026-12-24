@@ -94,10 +94,11 @@ fn write_setid() {
     assert_eq!(stat_fd(fd as i32).unwrap().st_mode & 0o7777, 0o6777);
     let header = [0x20080522u32, 0];
     let mut caps = [[0u32; 3]; 2];
-    let cap_args = [header.as_ptr() as u64, caps.as_mut_ptr() as u64, 0, 0, 0, 0];
-    assert_eq!(super::super::cred::capget(cap_args), 0);
+    let get = [header.as_ptr() as u64, caps.as_mut_ptr() as u64, 0, 0, 0, 0];
+    assert_eq!(super::super::cred::capget(get), 0);
     caps[0][0] &= !(1 << 4);
-    assert_eq!(super::super::cred::capset(cap_args), 0);
+    let set = [header.as_ptr() as u64, caps.as_ptr() as u64, 0, 0, 0, 0];
+    assert_eq!(super::super::cred::capset(set), 0);
     let vectors = [libc::iovec {
         iov_base: b"x".as_ptr() as *mut _,
         iov_len: 1,

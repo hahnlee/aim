@@ -3,6 +3,8 @@
 //! The runner must record fixture source/blob and binary hashes at compilation,
 //! check the source before/after execution, and cross-check every manifest pin
 //! against its approved runtime/image/userdata receipt before publishing inputs.
+#![allow(dead_code)] // Each test binary uses its own part of this module.
+
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -458,13 +460,6 @@ pub fn load() -> Result<Cohort, String> {
         String::from_utf8_lossy(&output.stdout).trim(),
     )
 }
-pub fn original_image() -> PathBuf {
-    load()
-        .expect("NOT RUN: explicit M4 cohort required")
-        .image(Variant::Original)
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

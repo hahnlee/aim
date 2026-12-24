@@ -65,7 +65,7 @@ pub(super) fn receive_shutdown(s: &Sock, fd: i32, how: u32) -> Option<Changed> {
 pub(super) fn record(state: &SocketState, how: u32) {
     let _ = state
         .shutdown
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
             Some((word | how).wrapping_add(4))
         });
 }

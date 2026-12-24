@@ -168,7 +168,7 @@ fn capture_on_signal() {
         }
     });
     // SAFETY: the handler only writes to the pipe.
-    unsafe { libc::signal(libc::SIGUSR1, on_sigusr1 as usize) };
+    unsafe { libc::signal(libc::SIGUSR1, on_sigusr1 as *const () as usize) };
 }
 
 impl Display {

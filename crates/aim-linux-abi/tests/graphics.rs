@@ -578,11 +578,10 @@ fn cpu_us(pid: u32) -> u64 {
             libc::proc_pid_rusage(pid as i32, libc::RUSAGE_INFO_V0, (&raw mut info).cast()),
             0
         );
-        let mut tb = libc::mach_timebase_info_data_t { numer: 0, denom: 0 };
-        assert_eq!(libc::mach_timebase_info(&mut tb), 0);
         let t = |v: libc::timeval| v.tv_sec as u64 * 1000000 + v.tv_usec as u64;
         t(all.ru_utime)
             + t(all.ru_stime)
-            + (info.ri_user_time + info.ri_system_time) * tb.numer as u64 / tb.denom as u64 / 1000
+            + aim_hostcall::clock::ticks_to_ns(info.ri_user_time + info.ri_system_time) as u64
+                / 1000
     }
 }

@@ -108,10 +108,6 @@ pub(super) fn take(fd: i32) -> Option<Vec<Change>> {
     .then_some(changes)
 }
 
-pub(in crate::sys) fn active() -> bool {
-    journal().is_some_and(Notifications::active)
-}
-
 pub(in crate::sys) fn create(p: &CStr, dir: bool, op: impl FnOnce() -> i32) -> i32 {
     mutate(p, None, IN_CREATE, dir, op)
 }

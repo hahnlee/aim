@@ -635,6 +635,7 @@ fn record_inode(
     result
 }
 
+#[cfg(test)]
 pub fn record(host: Host, guest: impl FnOnce() -> String, a: Attr) {
     if let Err(error) = record_checked(host, guest, a) {
         eprintln!("guest inode metadata recording failed: errno={error}");
