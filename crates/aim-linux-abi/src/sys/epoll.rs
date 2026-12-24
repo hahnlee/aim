@@ -34,7 +34,7 @@ mod interest;
 mod waiting;
 
 use ctl::control;
-pub(super) use ctl::{missing_target, observes_sockets};
+pub(super) use ctl::{missing_target, observes_sockets, wake_kept};
 pub(super) use edges::{
     consume_edges, load_edges, remote, restore_edges, save_edges, save_edges_for,
 };
