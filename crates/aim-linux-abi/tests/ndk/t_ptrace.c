@@ -2,6 +2,7 @@
 // to it, as debuggerd and crash_dump use them (ptrace(2),
 // process_vm_readv(2), proc(5), sigqueue(3); after LTP's ptrace,
 // process_vm and kill tests).
+#include <grp.h>
 #include <dirent.h>
 #include <elf.h>
 #include <fcntl.h>
@@ -247,11 +248,13 @@ static void other_process_proc(void) {
     close(fd);
     CHECK(a > 0 && a == b && memcmp(mine, theirs, a) == 0);
   }
-  // Without ptrace read access the nodes exist but are refused (EACCES),
-  // as proc_maps_open and proc_fd_permission refuse them.
+  // Without ptrace read access the nodes exist, for the group of /proc's
+  // hidepid, but are refused (EACCES), as proc_maps_open and
+  // proc_fd_permission refuse them.
   pid_t o = fork();
   if (o == 0) {
-    if (setresuid(10001, 10001, 10001) != 0) _exit(10);
+    const gid_t readproc = 3009;
+    if (setgroups(1, &readproc) != 0 || setresuid(10001, 10001, 10001) != 0) _exit(10);
     char p[64], l[16];
     struct stat s;
     snprintf(p, sizeof p, "/proc/%d/maps", c);
