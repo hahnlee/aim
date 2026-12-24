@@ -718,7 +718,7 @@ mod tests {
     }
     #[test]
     fn invalid_admission_descriptor_fails_before_touching_foreign_fd() {
-        let (mut own, mut peer) = UnixStream::pair().unwrap();
+        let (mut own, peer) = UnixStream::pair().unwrap();
         assert!(admit(-1).is_err());
         own.write_all(b"still open").unwrap();
         let mut line = String::new();

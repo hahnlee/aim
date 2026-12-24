@@ -179,7 +179,7 @@ impl Drop for PreparedMapsGuard {
 pub fn prepare_enable(identity: Identity, proof: Arc<Metadata>) -> io::Result<PreparedMapsGuard> {
     let epoch = VM_EPOCH.write();
     let _lifecycle = LIFECYCLE.lock().unwrap();
-    let mut mappings = MAPPINGS.lock().unwrap();
+    let mappings = MAPPINGS.lock().unwrap();
     let mut guard = PreparedMapsGuard {
         records: Vec::new(),
         proof,

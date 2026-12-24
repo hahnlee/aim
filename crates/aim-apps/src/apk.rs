@@ -422,24 +422,38 @@ mod tests {
             let offset = out.len() as u32;
             let sizes = [*crc, payload.len() as u32, *size];
             out.extend(b"PK\x03\x04");
-            [20u16, 0, *method, 0, 0].map(|v| out.extend(v.to_le_bytes()));
-            sizes.map(|v| out.extend(v.to_le_bytes()));
-            [name.len() as u16, 0].map(|v| out.extend(v.to_le_bytes()));
+            [20u16, 0, *method, 0, 0]
+                .iter()
+                .for_each(|v| out.extend(v.to_le_bytes()));
+            sizes.iter().for_each(|v| out.extend(v.to_le_bytes()));
+            [name.len() as u16, 0]
+                .iter()
+                .for_each(|v| out.extend(v.to_le_bytes()));
             out.extend(name.as_bytes());
             out.extend(*payload);
             central.extend(b"PK\x01\x02");
-            [20u16, 20, 0, *method, 0, 0].map(|v| central.extend(v.to_le_bytes()));
-            sizes.map(|v| central.extend(v.to_le_bytes()));
-            [name.len() as u16, 0, 0, 0, 0].map(|v| central.extend(v.to_le_bytes()));
-            [0u32, offset].map(|v| central.extend(v.to_le_bytes()));
+            [20u16, 20, 0, *method, 0, 0]
+                .iter()
+                .for_each(|v| central.extend(v.to_le_bytes()));
+            sizes.iter().for_each(|v| central.extend(v.to_le_bytes()));
+            [name.len() as u16, 0, 0, 0, 0]
+                .iter()
+                .for_each(|v| central.extend(v.to_le_bytes()));
+            [0u32, offset]
+                .iter()
+                .for_each(|v| central.extend(v.to_le_bytes()));
             central.extend(name.as_bytes());
         }
         let offset = out.len() as u32;
         out.extend(&central);
         out.extend(b"PK\x05\x06");
         let count = entries.len() as u16;
-        [0u16, 0, count, count].map(|v| out.extend(v.to_le_bytes()));
-        [central.len() as u32, offset].map(|v| out.extend(v.to_le_bytes()));
+        [0u16, 0, count, count]
+            .iter()
+            .for_each(|v| out.extend(v.to_le_bytes()));
+        [central.len() as u32, offset]
+            .iter()
+            .for_each(|v| out.extend(v.to_le_bytes()));
         out.extend(0u16.to_le_bytes());
         out
     }

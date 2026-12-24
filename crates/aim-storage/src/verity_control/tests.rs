@@ -300,7 +300,7 @@ fn authenticated_fork_handoff_requires_actual_live_child_membership() {
     let data = std::fs::File::open(root.join("data")).unwrap();
     let identity = crate::fsverity::Identity::from_fd(std::os::fd::AsFd::as_fd(&data)).unwrap();
     let lease = parent.fork_lease([identity.to_bytes()]).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "verity_control::tests::fork_child",
@@ -409,7 +409,7 @@ fn batched_fork_handoff_checks_all_257_actual_child_memberships() {
         Client::attach(&endpoint, owner.process, Duration::from_secs(5)).unwrap();
     std::fs::write(root.join("data"), b"actual fork inode").unwrap();
     let data = std::fs::File::open(root.join("data")).unwrap();
-    let identity = crate::fsverity::Identity::from_fd(std::os::fd::AsFd::as_fd(&data)).unwrap();
+    let _identity = crate::fsverity::Identity::from_fd(std::os::fd::AsFd::as_fd(&data)).unwrap();
     let mut identities = Vec::new();
     for index in 0..257 {
         let path = root.join(format!("inode-{index}"));
@@ -422,7 +422,7 @@ fn batched_fork_handoff_checks_all_257_actual_child_memberships() {
         );
     }
     let lease = parent.fork_lease(identities).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "verity_control::tests::fork_child",
@@ -479,7 +479,7 @@ fn batched_fork_handoff_joins_the_child_to_every_leased_inode() {
         Client::attach(&endpoint, owner.process, Duration::from_secs(5)).unwrap();
     std::fs::write(root.join("data"), b"actual fork inode").unwrap();
     let data = std::fs::File::open(root.join("data")).unwrap();
-    let identity = crate::fsverity::Identity::from_fd(std::os::fd::AsFd::as_fd(&data)).unwrap();
+    let _identity = crate::fsverity::Identity::from_fd(std::os::fd::AsFd::as_fd(&data)).unwrap();
     let mut identities = Vec::new();
     for index in 0..257 {
         let path = root.join(format!("inode-{index}"));
@@ -492,7 +492,7 @@ fn batched_fork_handoff_joins_the_child_to_every_leased_inode() {
         );
     }
     let lease = parent.fork_lease(identities).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "verity_control::tests::fork_child",

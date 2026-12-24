@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-pub(super) struct Open {
+pub struct Open {
     pub path: String,
     instance: Option<PrivateFd>,
 }

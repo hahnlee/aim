@@ -431,7 +431,7 @@ impl Drop for Peers {
             if th
                 .fork_wait
                 .state
-                .fetch_update(SeqCst, SeqCst, |state| match state {
+                .try_update(SeqCst, SeqCst, |state| match state {
                     HELD => Some(RUNNING),
                     s if s & REQUESTED != 0 => Some(s & !REQUESTED),
                     _ => None,

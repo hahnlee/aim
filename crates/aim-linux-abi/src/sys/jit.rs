@@ -274,7 +274,7 @@ pub fn fault(ctx: *mut GuestContext, m: &mut DarwinMcontext) -> bool {
     }
     Cpu::from_mc(m).to_ctx(ctx);
     ctx.in_host = 1;
-    m.pc = exec_and_resume as usize as u64;
+    m.pc = exec_and_resume as *const () as usize as u64;
     m.sp = ctx.host_sp;
     m.fp = 0;
     m.lr = 0;

@@ -359,7 +359,9 @@ mod tests {
         regs[8] = 0.5f32.to_bits() as u64;
         let stack = [9u64, 10];
         // SAFETY: the register image matches `many`'s signature.
-        let r = unsafe { darwin_vulkan_forward(many as usize, regs.as_ptr(), stack.as_ptr(), 2) };
+        let r = unsafe {
+            darwin_vulkan_forward(many as *const () as usize, regs.as_ptr(), stack.as_ptr(), 2)
+        };
         assert_eq!(r, 99);
     }
 

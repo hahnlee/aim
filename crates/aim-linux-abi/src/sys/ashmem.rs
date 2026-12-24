@@ -462,7 +462,6 @@ mod tests {
         let file = aim_ashmem::read_only_region(b"generations", 4096).unwrap();
 
         let fd = received(file);
-        let st = fstat(fd);
         assert_eq!(ioctl(fd, GET_SIZE, 0), Some(4096));
         assert_eq!(check_mmap(fd, 4096, 3), Some(-(EPERM as i64)));
         assert_eq!(check_mmap(fd, 4096, 1), None);

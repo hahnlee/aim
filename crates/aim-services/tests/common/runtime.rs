@@ -1,4 +1,6 @@
 //! Disposable original-runtime fixture support.
+#![allow(dead_code)] // Each test binary uses its own part of this module.
+
 #[path = "../../../aim-build/src/nodes/binder_ready.rs"]
 mod binder_ready;
 #[path = "cohort.rs"]

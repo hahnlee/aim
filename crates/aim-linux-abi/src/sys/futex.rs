@@ -906,7 +906,7 @@ mod tests {
         }
         const ARM_THREAD_STATE64: i32 = 6;
         const SVC_0X80: u32 = 0xd400_1001;
-        let stub = __ulock_wait2 as usize as *const u32;
+        let stub = __ulock_wait2 as *const () as usize as *const u32;
         // SAFETY: the stub's first instructions.
         let svc = (0..8)
             .find(|&i| unsafe { *stub.add(i) } == SVC_0X80)

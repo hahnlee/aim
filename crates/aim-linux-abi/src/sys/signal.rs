@@ -56,6 +56,7 @@ use host::{HostErrno, guest_fault};
 pub(crate) use host::{initialize_verity_fault_slot, watch_agent};
 pub(super) use host::{restart_router, stop_router};
 use kill::libc_getpid;
+#[cfg(test)]
 pub(super) use kill::signal_process;
 pub use kill::{from_peer, kill, rt_sigqueueinfo, rt_tgsigqueueinfo, tgkill};
 use mask::{current, valid};

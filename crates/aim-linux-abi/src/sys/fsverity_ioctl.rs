@@ -217,10 +217,7 @@ pub(super) fn ioctl(pin: &Pinned, request: u64, arg: u64) -> Option<i64> {
 mod tests {
     use super::*;
     use aim_storage::fsverity::EOVERFLOW;
-    use std::{
-        fs::File,
-        os::fd::{AsFd, AsRawFd},
-    };
+    use std::{fs::File, os::fd::AsFd};
     #[test]
     #[ignore = "actual native daemon run by issuer_child"]
     fn binder_child() {

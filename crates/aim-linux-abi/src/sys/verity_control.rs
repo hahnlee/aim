@@ -9,9 +9,11 @@ fn error(code: i32) -> io::Error {
 }
 /// Runs on one dedicated native thread. Imported proofs keep hidden descriptors
 /// throughout the actual pager prepare/commit/abort lifetime.
+#[cfg(test)]
 pub fn worker(mut channel: Channel) -> io::Result<()> {
     worker_inner(&mut channel, None, || Ok(false))
 }
+#[cfg(test)]
 pub fn worker_with_store(
     mut channel: Channel,
     store: Arc<aim_storage::fsverity::Store>,
@@ -143,6 +145,7 @@ pub struct Runtime {
     )>,
 }
 impl Runtime {
+    #[cfg(test)]
     pub fn start(
         path: &std::path::Path,
         init: aim_storage::process_namespace::ProcessIdentity,
@@ -235,6 +238,7 @@ impl Runtime {
         let (_, store) = self.pause.take().unwrap();
         self.resume(channel, store)
     }
+    #[cfg(test)]
     pub fn shutdown(mut self) -> io::Result<()> {
         self.stop()
     }
@@ -270,9 +274,4 @@ impl Drop for Runtime {
             eprintln!("verity worker shutdown failed: {failure}");
         }
     }
-}
-
-/// The process startup owner installs this client before any guest thread.
-pub fn client() -> Option<Arc<aim_storage::verity_control::Client>> {
-    crate::verity_client()
 }

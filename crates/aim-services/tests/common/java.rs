@@ -1,4 +1,6 @@
 //! Java fixture sources and the device services' production classes.
+#![allow(dead_code)] // Each test binary uses its own part of this module.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

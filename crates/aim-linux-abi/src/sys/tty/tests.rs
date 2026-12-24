@@ -169,7 +169,7 @@ fn pty_allocator_filesystem_identity_survives_unlock_and_reuse_without_foreign_g
     let mut foreign = shell.clone();
     foreign.uid = [2001; 4];
     foreign.gid = [2001; 4];
-    let allocate = |identity: &crate::sys::cred::Identity| unsafe {
+    let allocate = |identity: &crate::sys::cred::Identity| {
         let fd = fs::openat_as(
             [
                 crate::vfs::LINUX_AT_FDCWD as u64,

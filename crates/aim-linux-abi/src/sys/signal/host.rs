@@ -62,7 +62,7 @@ fn defer_verity_fault(ctx: *mut GuestContext, si_addr: u64, m: &mut DarwinMconte
     }
     Cpu::from_mc(m).to_ctx(ctx);
     ctx.in_host = 1;
-    m.pc = finish_verity_fault as usize as u64;
+    m.pc = finish_verity_fault as *const () as usize as u64;
     m.sp = ctx.host_sp;
     m.fp = 0;
     m.lr = 0;
@@ -396,7 +396,7 @@ pub(super) fn host_action(hsig: i32, handler: libc::sighandler_t, flags: i32) {
 pub(super) fn forward(hsig: i32, extra: i32) {
     host_action(
         hsig,
-        host_handler as usize,
+        host_handler as *const () as usize,
         libc::SA_SIGINFO | libc::SA_ONSTACK | extra,
     );
 }
