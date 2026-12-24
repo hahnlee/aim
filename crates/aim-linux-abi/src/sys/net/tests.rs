@@ -1,6 +1,6 @@
-/// A fork child's copy of a socket keeps the shutdowns recorded where
-/// Darwin's failed and the error a recvmmsg kept, which Linux keeps in
-/// the `struct sock` the child shares.
+/// A fork child's copy of a socket without an inode record, which has no
+/// state to share, keeps the shutdowns recorded where Darwin's failed and
+/// the error a recvmmsg kept.
 #[test]
 fn a_fork_keeps_a_sockets_recorded_shutdown_and_kept_error() {
     use super::*;
@@ -13,6 +13,87 @@ fn a_fork_keeps_a_sockets_recorded_shutdown_and_kept_error() {
     let child = load_sock(&mut super::super::fork_state::Reader::new(&saved));
     assert_eq!(child.shutdown.load(Ordering::Relaxed), RCV_SHUTDOWN + 4);
     assert_eq!(child.kept_error.load(Ordering::Relaxed), 104);
+}
+
+/// An error a recvmmsg kept wakes no edge-triggered interest, but comes with
+/// the next event of one (`ep_send_events` polls anew).
+#[test]
+fn a_kept_error_comes_with_the_next_edge() {
+    use super::*;
+    use crate::sys::epoll::{epoll_create1, epoll_ctl, epoll_pwait};
+    let _view = crate::vfs::test_view();
+    let mut pair = [0i32; 2];
+    let ty = L_SOCK_DGRAM | L_SOCK_CLOEXEC;
+    assert_eq!(socketpair([1, ty, 0, pair.as_mut_ptr() as u64, 0, 0]), 0);
+    let (fd, peer) = (pair[0] as u64, pair[1] as u64);
+    let epfd = epoll_create1([0o2000000, 0, 0, 0, 0, 0]) as u64;
+    // EPOLLIN | EPOLLET, then the data.
+    let interest = [0x8000_0001u32, 0, 7, 0];
+    assert_eq!(epoll_ctl([epfd, 1, fd, interest.as_ptr() as u64, 0, 0]), 0);
+    let wait = || {
+        let mut event = [0u32; 4];
+        let n = epoll_pwait([epfd, event.as_mut_ptr() as u64, 1, 0, 0, 8]);
+        (n, event[0])
+    };
+    let Some(Kind::Sock(s)) = fdtab::get(fd as i32) else {
+        panic!("no socket");
+    };
+    s.kept_error.store(104, Ordering::Relaxed);
+    assert_eq!(wait(), (0, 0));
+    assert_eq!(sendto([peer, b"q".as_ptr() as u64, 1, 0, 0, 0]), 1);
+    assert_eq!(wait(), (1, 0x1 | 0x8));
+    for fd in [fd, peer, epfd] {
+        assert_eq!(super::super::fs::close([fd, 0, 0, 0, 0, 0]), 0);
+    }
+}
+
+/// A socket received again is the same socket: what one description takes or
+/// sets, the other finds, and a new socket starts without any of it.
+#[test]
+fn a_received_socket_shares_its_state_and_a_new_one_none() {
+    use super::*;
+    if fdtab::isolated_kernel_test(
+        "sys::net::tests::a_received_socket_shares_its_state_and_a_new_one_none",
+    ) {
+        return;
+    }
+    let _view = crate::vfs::test_view();
+    let close = |fd: i32| assert_eq!(super::super::fs::close([fd as u64, 0, 0, 0, 0, 0]), 0);
+    let state = |fd: i32| match fdtab::get(fd) {
+        Some(Kind::Sock(s)) => s,
+        _ => panic!("no socket"),
+    };
+    let fd = socket([1, 1 | 0o2000000, 0, 0, 0, 0]) as i32;
+    let sent = state(fd);
+    sent.kept_error.store(104, Ordering::Relaxed);
+    sent.local.set(Some(b"name"));
+    let export = export_socket_pinned(fdtab::pin_guest(fd).unwrap()).unwrap();
+    // SAFETY: a descriptor of this test's own.
+    let copy = unsafe { libc::fcntl(export.backing_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    adopt(copy);
+    install_socket_receipt(copy, export.receipt).unwrap();
+    fdtab::publish_guest(copy).unwrap();
+    drop(export);
+    let received = state(copy);
+    assert!(received.same(&sent));
+    assert_eq!(received.local.get().as_deref(), Some(&b"name"[..]));
+    let error = |fd: i32| {
+        let (mut value, mut size) = (0i32, 4u32);
+        let (value_at, size_at) = (&raw mut value as u64, &raw mut size as u64);
+        assert_eq!(getsockopt([fd as u64, 1, 4, value_at, size_at, 0]), 0);
+        value
+    };
+    assert_eq!([error(copy), error(fd)], [104, 0]);
+    let index = received.state.shared.get().unwrap().index();
+    drop((sent, received));
+    close(fd);
+    close(copy);
+    let next = socket([1, 1 | 0o2000000, 0, 0, 0, 0]) as i32;
+    let fresh = state(next);
+    assert_eq!(fresh.state.shared.get().unwrap().index(), index);
+    assert_eq!(fresh.local.get(), None);
+    drop(fresh);
+    close(next);
 }
 
 /// An error a recvmmsg kept comes before what is queued on an AF_UNIX

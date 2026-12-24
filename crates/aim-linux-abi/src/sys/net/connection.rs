@@ -101,7 +101,7 @@ pub fn bind(a: [u64; 6]) -> i64 {
     if r == 0
         && let Some(s) = sock(&input)
     {
-        *s.local.lock().unwrap() = Some(name);
+        s.local.set(Some(&name));
     }
     r
 }
@@ -152,7 +152,7 @@ pub fn connect(a: [u64; 6]) -> i64 {
                 // SAFETY: a sockaddr of ours, of its length.
                 unsafe { libc::connect(fd, &unspec, 2) };
                 s.peer_gone.store(false, Ordering::Relaxed);
-                *s.peer.lock().unwrap() = None;
+                s.peer.set(None);
                 if connected {
                     purge(&input);
                 }
@@ -207,7 +207,7 @@ pub fn connect(a: [u64; 6]) -> i64 {
     if (r == 0 || r == -115)
         && let Some(s) = sock(&input)
     {
-        *s.peer.lock().unwrap() = Some(name);
+        s.peer.set(Some(&name));
     }
     if r == 0 {
         match (any_sock(&input), zero_port) {
@@ -326,7 +326,7 @@ fn connect_to_router(input: &SocketInput, name: &[u8]) -> Option<i64> {
             return Some(-(error as i64));
         }
         o.router.store(false, Ordering::Relaxed);
-        *s.peer.lock().unwrap() = None;
+        s.peer.set(None);
         return Some(0);
     }
     let server = name.len() >= 8
@@ -345,7 +345,7 @@ fn connect_to_router(input: &SocketInput, name: &[u8]) -> Option<i64> {
         }
     }
     o.router.store(true, Ordering::Relaxed);
-    *s.peer.lock().unwrap() = Some(name.to_vec());
+    s.peer.set(Some(name));
     Some(0)
 }
 
@@ -368,8 +368,7 @@ fn bind_on_link(input: &SocketInput, name: &[u8]) -> Option<i64> {
     if !client || !on_link(fd, o) {
         return None;
     }
-    let mut local = s.local.lock().unwrap();
-    if local.is_some() || host_inet_name(fd, false).is_some_and(|(port, _)| port != 0) {
+    if s.local.get().is_some() || host_inet_name(fd, false).is_some_and(|(port, _)| port != 0) {
         return Some(-(EINVAL as i64));
     }
     let addr: [u8; 4] = name[4..8].try_into().unwrap();
@@ -386,14 +385,14 @@ fn bind_on_link(input: &SocketInput, name: &[u8]) -> Option<i64> {
         return Some(-(error as i64));
     }
     o.link_udp.store(true, Ordering::Relaxed);
-    *local = Some(name[..name.len().min(16)].to_vec());
+    s.local.set(Some(&name[..name.len().min(16)]));
     Some(0)
 }
 
 /// Whether `fd` is a datagram socket bound to a device other than the
 /// loopback, whose DHCP messages go to the virtual router.
 pub(super) fn on_link(fd: i32, o: &InetOpts) -> bool {
-    let device = o.device.lock().unwrap().clone();
+    let device = o.device_name();
     !device.is_empty()
         && !o.icmp4.load(Ordering::Relaxed)
         && get_int(fd, libc::SOL_SOCKET, libc::SO_TYPE) == Some(libc::SOCK_DGRAM)
@@ -545,7 +544,7 @@ pub fn accept4(a: [u64; 6]) -> i64 {
     if let Some(l) = sock(&input) {
         setup_unix(nfd, l.ty);
         let s = Sock::new(nfd, l.ty);
-        *s.local.lock().unwrap() = l.local.lock().unwrap().clone();
+        s.local.set(l.local.get().as_deref());
         s.passcred
             .store(l.passcred.load(Ordering::Relaxed), Ordering::Relaxed);
         fdtab::insert(nfd, Kind::Sock(s));
@@ -611,13 +610,9 @@ fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
             Family::Netlink(n) => Some(n.local_name()),
             Family::Packet(_) if peer => return -107, // ENOTCONN
             Family::Packet(p) => Some(p.local_name()),
-            Family::Inet(o) if peer && o.router.load(Ordering::Relaxed) => {
-                s.peer.lock().unwrap().clone()
-            }
+            Family::Inet(o) if peer && o.router.load(Ordering::Relaxed) => s.peer.get(),
             // Bound on a virtual link (`bind_on_link`).
-            Family::Inet(_) if !peer && s.local.lock().unwrap().is_some() => {
-                s.local.lock().unwrap().clone()
-            }
+            Family::Inet(_) if !peer && s.local.get().is_some() => s.local.get(),
             Family::Inet(o) if peer && o.port_zero.load(Ordering::Relaxed) => {
                 let mut sa: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
                 let mut len = std::mem::size_of::<libc::sockaddr_storage>() as u32;
@@ -646,7 +641,7 @@ fn name_of(input: &SocketInput, peer: bool, out: u64, outlen: u64) -> i64 {
     }
     if let Some(s) = sock(&input) {
         let known = if peer { &s.peer } else { &s.local };
-        if let Some(n) = known.lock().unwrap().clone() {
+        if let Some(n) = known.get() {
             // A peer name is only valid while connected.
             if !peer || get_int(fd, 0, libc::LOCAL_PEERPID).is_some() {
                 user_try!(put_addr(&n, out, outlen));

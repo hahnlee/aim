@@ -29,6 +29,7 @@ pub mod shm;
 pub mod datagram_auth;
 mod shared_table;
 pub mod socket_inode;
+pub mod socket_state;
 
 pub mod inode_lease;
 

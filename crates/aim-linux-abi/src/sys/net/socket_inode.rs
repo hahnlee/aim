@@ -42,6 +42,18 @@ fn directory() -> PathBuf {
 fn lock(receipt: aim_storage::socket_inode::Receipt) -> Result<Locked, Errno> {
     Locked::lock(&directory(), receipt).map_err(io_error)
 }
+/// The slot of a socket's state, which a fork's parent passed on.
+pub(super) fn slot(index: usize) -> std::io::Result<Slot> {
+    Slot::at(&directory(), index)
+}
+/// From here on `socket`'s state is the one all its holders share.
+fn share(socket: &Sock, table: &mut Locked) -> Result<(), Errno> {
+    if socket.state.shared.get().is_none() {
+        let slot = table.state(&socket.state.own).map_err(io_error)?;
+        let _ = socket.state.shared.set(slot);
+    }
+    Ok(())
+}
 pub(crate) fn final_receipt(fd: i32, socket: &Sock) -> Option<aim_storage::socket_inode::Receipt> {
     let receipt = (*socket.inode_allocation.lock().unwrap())?;
     aim_storage::socket_inode::sole_reference(fd, receipt).then_some(receipt)
@@ -135,7 +147,11 @@ pub(crate) fn install(fd: i32, receipt: aim_storage::socket_inode::Receipt) -> R
     if previous.is_some_and(|previous| previous != receipt) {
         return Err(EIO);
     }
+    share(&socket, &mut table)?;
     *previous = Some(receipt);
+    if socket.device.get().is_some() {
+        watch_devices();
+    }
     Ok(())
 }
 pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
@@ -165,6 +181,7 @@ pub(super) fn allocated(fd: i32) -> Result<(), Errno> {
     if owner.is_some() {
         return Err(EIO);
     }
+    share(&socket, &mut table)?;
     *owner = Some(receipt);
     Ok(())
 }

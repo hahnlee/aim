@@ -562,14 +562,18 @@ fn inet_option(fd: i32, o: &InetOpts, opt: u64, val: u64, len: u32) -> i64 {
         return -(e as i64);
     }
     let bound = !name.is_empty();
-    *o.device.lock().unwrap() = name;
+    o.device.set(bound.then_some(name.as_bytes()));
     // The device stays bound when the Mac's interface behind it changes:
     // this process follows the Mac's network to bind the new one
     // (`rebind_devices`).
     if bound {
-        crate::sys::uplink::watch(crate::sys::netif::refresh);
+        watch_devices();
     }
     0
+}
+
+pub(super) fn watch_devices() {
+    crate::sys::uplink::watch(crate::sys::netif::refresh);
 }
 
 /// Binds host socket `fd` to host interface `index` (0 for none):
@@ -599,7 +603,7 @@ pub(super) fn bind_host_interface(fd: i32, index: u32) -> Result<(), errno::Errn
 /// cable).
 pub(in crate::sys) fn rebind_devices(uplink: u32) {
     let bound = fdtab::fds_where(
-        |k| matches!(k, Kind::Sock(s) if matches!(&s.family, Family::Inet(o) if !o.device.lock().unwrap().is_empty())),
+        |k| matches!(k, Kind::Sock(s) if matches!(&s.family, Family::Inet(o) if o.device.get().is_some())),
     );
     for (fd, kind) in bound {
         let Kind::Sock(s) = kind else { continue };
@@ -607,7 +611,7 @@ pub(in crate::sys) fn rebind_devices(uplink: u32) {
         if o.link_udp.load(Ordering::Relaxed) {
             continue;
         }
-        let name = o.device.lock().unwrap().clone();
+        let name = o.device_name();
         let rebound = crate::sys::netif::host_index_with(&name, uplink)
             .and_then(|i| bind_host_interface(fd, i));
         if let Err(e) = rebound {

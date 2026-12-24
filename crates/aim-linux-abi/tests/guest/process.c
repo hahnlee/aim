@@ -622,6 +622,7 @@ static void ns_init_wait(void) {
 }
 
 #include "process/bench.h"
+#include "process/socket_state.h"
 
 static void seccomp_filter(void) {
   // What minijail does for mediaextractor and media.swcodec.
@@ -742,6 +743,7 @@ int main(int argc, char** argv) {
     struct pollfd f = {atoi(argv[1]), POLLIN, 0};
     return poll(&f, 1, 3000) == 1 && (f.revents & POLLIN) ? 0 : 4;
   }
+  if (strcmp(argv[0], "socketstate") == 0) exec_socket_state(argv);
   if (strcmp(argv[0], "execstate") == 0 && argc == 3) return exec_state_child(argv);
   if (strcmp(argv[0], "ids") == 0) {
     struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
@@ -777,6 +779,7 @@ int main(int argc, char** argv) {
     void (*fn)(void);
   } checks[] = {
       {"socket_inode_owner_fork", socket_inode_owner_fork},
+      {"socket_state_shared", socket_state_shared},
       {"default_sigchld_sigtimedwait", default_sigchld_sigtimedwait},
       {"clone_new_mount_namespace", clone_new_mount_namespace},
       {"fork_proc_pool", fork_proc_pool},

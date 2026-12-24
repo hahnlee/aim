@@ -49,6 +49,7 @@ struct Table {
     entries: [Entry; SLOTS],
     large: [[[u8; MAX]; 2]; SLOTS],
     records: [Arena; 10],
+    sockets: [crate::socket_state::SocketState; crate::socket_inode::LIMIT],
     keyring: crate::fscrypt::Keyring,
     mount_ids: AtomicU64,
     migrations: AtomicU64,
@@ -797,6 +798,10 @@ impl InodeState {
     pub(crate) fn keyring(&self) -> &crate::fscrypt::Keyring {
         unsafe { &(*(self.0.0 as *const Table)).keyring }
     }
+    pub(crate) fn sockets(&self) -> &[crate::socket_state::SocketState] {
+        // SAFETY: as for epoch, with a lock for what is not atomic.
+        unsafe { &(*(self.0.0 as *const Table)).sockets }
+    }
     pub(crate) fn mount_ids(&self) -> &AtomicU64 {
         unsafe { &(*(self.0.0 as *const Table)).mount_ids }
     }
@@ -964,37 +969,4 @@ impl InodeState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_remembered_value_is_whole_and_its_inodes() {
-        let root = std::env::temp_dir().join(format!("aim-remembered-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let state = InodeState::open(&root).unwrap();
-        assert_eq!(state.remembered(1, 7), None);
-        std::thread::scope(|scope| {
-            for writer in 0..4u64 {
-                let state = &state;
-                scope.spawn(move || {
-                    for i in 0..50_000 {
-                        state.remember(1, 7, [writer << 32 | i; 5]);
-                        let value = state.remembered(1, 7).unwrap_or_default();
-                        assert_eq!(value, [value[0]; 5]);
-                    }
-                });
-            }
-        });
-        state.remember(1, 7, [5; 5]);
-        assert_eq!(state.remembered(1, 7), Some([5; 5]));
-        assert_eq!(state.remembered(2, 7), None);
-        // A writer that died in the slot.
-        let slot = state.remembered_slot(1, 7);
-        slot.sequence.fetch_add(1, Release);
-        assert_eq!(state.remembered(1, 7), None);
-        state.remember(1, 7, [6; 5]);
-        assert_eq!(state.remembered(1, 7), None);
-        crate::kernfs::retire(&root).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
+mod tests;
