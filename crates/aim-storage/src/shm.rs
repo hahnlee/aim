@@ -1,6 +1,9 @@
 //! Darwin anonymous memory. The kernel retains the generated name in
 //! PROC_PIDFDPSHMINFO across dup, fork and descriptor transfer after unlink.
-use std::{ffi::CString, fs::File, io, os::fd::FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::{ffi::CString, fs::File, io};
+
+use crate::private_fd::PrivateFd;
 
 pub fn create(prefix: &str, len: u64) -> io::Result<File> {
     let length = i64::try_from(len).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -69,6 +72,26 @@ pub fn identity(fd: i32, prefix: &str) -> Option<u64> {
 }
 pub struct View(*mut u8, usize);
 impl View {
+    /// The `len` bytes of this user's shared memory `name`, zero when new.
+    /// It lasts until the Mac restarts.
+    pub fn named(name: &std::ffi::CStr, len: usize) -> io::Result<Self> {
+        let fd = PrivateFd::allocate(|| {
+            // SAFETY: a C string; the result is a new descriptor.
+            let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        })?;
+        // Darwin sizes shared memory once, and refuses whoever comes later.
+        // SAFETY: our descriptor.
+        let sized = unsafe { libc::ftruncate(fd.as_raw_fd(), len as i64) } == 0;
+        let error = io::Error::last_os_error();
+        if !sized && error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(error);
+        }
+        Self::map(fd.as_raw_fd(), 0, len)
+    }
     pub fn map(fd: i32, off: u64, len: usize) -> io::Result<Self> {
         let p = unsafe {
             libc::mmap(

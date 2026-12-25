@@ -532,8 +532,13 @@ pub(super) fn ready(
         }
         if k.filter == libc::EVFILT_WRITE
             && b & WRITABLE != 0
-            && matches!(fdtab::get(fd), Some(Kind::Sock(s))
-                if crate::sys::net::full(&s, fd).is_some_and(|(full, _)| full))
+            && match fdtab::get(fd) {
+                Some(Kind::Sock(s)) => crate::sys::net::full(&s, fd).is_some_and(|(full, _)| full),
+                Some(_) => false,
+                None => {
+                    crate::sys::poll::pipe(fd, None).is_some_and(|p| super::edges::fifo_full(p, fd))
+                }
+            }
         {
             b &= !WRITABLE;
             // Any but an edge would fire on.

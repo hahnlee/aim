@@ -24,38 +24,40 @@ pub(super) enum Plain {
 }
 
 impl Plain {
-    const PIPE: u8 = 0x80;
-    const NAMED: u8 = 0x40;
+    const PIPE: u16 = 0x80;
+    const NAMED: u16 = 0x40;
 
     /// Never 0.
-    fn to_byte(self) -> u8 {
+    fn to_word(self) -> u16 {
         match self {
-            Self::Regular(access) => access as u8 + 1,
+            Self::Regular(access) => access as u16 + 1,
             Self::Pipe(pipe) => {
-                Self::PIPE | if pipe.named { Self::NAMED } else { 0 } | pipe.end as u8
+                let named = if pipe.named { Self::NAMED } else { 0 };
+                Self::PIPE | named | pipe.end as u16 | (pipe.lock as u16) << 8
             }
         }
     }
 
-    fn from_byte(byte: u8) -> Option<Self> {
-        match byte {
+    fn from_word(word: u16) -> Option<Self> {
+        match word {
             0 => None,
-            _ if byte & Self::PIPE == 0 => Some(Self::Regular(byte as i32 - 1)),
+            _ if word & Self::PIPE == 0 => Some(Self::Regular(word as i32 - 1)),
             _ => Some(Self::Pipe(Pipe {
-                named: byte & Self::NAMED != 0,
-                end: [PipeEnd::Read, PipeEnd::Write, PipeEnd::Both][(byte & 3) as usize],
+                named: word & Self::NAMED != 0,
+                end: [PipeEnd::Read, PipeEnd::Write, PipeEnd::Both][(word & 3) as usize],
+                lock: (word >> 8) as u8,
             })),
         }
     }
 
     /// What is known of `fd`; the caller has found no Linux state for it.
     pub(super) fn known(fd: i32) -> Option<Self> {
-        Self::from_byte(PLAIN.get(fd as usize)?.load(Ordering::Relaxed))
+        Self::from_word(PLAIN.get(fd as usize)?.load(Ordering::Relaxed))
     }
 
     fn note(self, fd: i32) {
         if let Some(slot) = PLAIN.get(fd as usize) {
-            slot.store(self.to_byte(), Ordering::Relaxed);
+            slot.store(self.to_word(), Ordering::Relaxed);
         }
     }
 }
@@ -281,11 +283,11 @@ static BORROWS: LazyLock<Box<[std::sync::atomic::AtomicU32]>> = LazyLock::new(||
         .collect()
 });
 
-// What plain host descriptions are ([`Plain::to_byte`]; zero is unknown).
+// What plain host descriptions are ([`Plain::to_word`]; zero is unknown).
 // Owners are checked on every pin, before this cache; installation and exec
 // adoption also invalidate it. The borrow, or for a pipe the lifecycle lock,
 // serializes descriptor replacement; type/access mode are immutable.
-pub(super) static PLAIN: [AtomicU8; SLOW_FDS] = [const { AtomicU8::new(0) }; SLOW_FDS];
+pub(super) static PLAIN: [AtomicU16; SLOW_FDS] = [const { AtomicU16::new(0) }; SLOW_FDS];
 
 pub(super) fn clear_plain(fd: i32) {
     if let Some(slot) = PLAIN.get(fd as usize) {

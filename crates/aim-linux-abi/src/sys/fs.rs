@@ -15,6 +15,7 @@ use crate::vfs;
 
 mod descriptor;
 mod open;
+pub(super) mod pipe_write;
 mod rw;
 mod stat;
 mod vectored;

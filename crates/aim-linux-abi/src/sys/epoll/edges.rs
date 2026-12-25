@@ -115,6 +115,12 @@ fn cleared_edges(include: impl Fn(i32) -> bool) -> Result<ClearedEdges, i32> {
     Ok(cleared)
 }
 
+/// Whether named FIFO `pipe`, host `fd`, has no room for a page, which its
+/// EVFILT_WRITE knote fires without.
+pub(super) fn fifo_full(pipe: crate::sys::poll::Pipe, fd: i32) -> bool {
+    pipe.named && pipe.lacks(fd, crate::sys::poll::PIPE_BUF)
+}
+
 /// Whether `fd` is a pipe whose EVFILT_WRITE knote has yet to fire, though
 /// Darwin's poll finds it writable.
 fn full(fd: i32) -> bool {

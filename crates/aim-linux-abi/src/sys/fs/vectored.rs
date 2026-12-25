@@ -119,7 +119,7 @@ pub(super) fn prepare_write_iov<'a>(
 }
 
 /// The first `left` bytes of `v`.
-fn cut(v: &[libc::iovec], mut left: u64) -> Vec<libc::iovec> {
+pub(super) fn cut(v: &[libc::iovec], mut left: u64) -> Vec<libc::iovec> {
     let mut out = Vec::new();
     for io in v {
         if left == 0 {
@@ -133,6 +133,22 @@ fn cut(v: &[libc::iovec], mut left: u64) -> Vec<libc::iovec> {
         left -= n;
     }
     out
+}
+
+/// `v` without its first `past` bytes.
+pub(super) fn skip(v: &[libc::iovec], mut past: usize) -> Cow<'_, [libc::iovec]> {
+    if past == 0 {
+        return Cow::Borrowed(v);
+    }
+    let rest = v.iter().filter_map(|io| {
+        let n = io.iov_len.min(past);
+        past -= n;
+        (n < io.iov_len).then(|| libc::iovec {
+            iov_base: io.iov_base.wrapping_byte_add(n),
+            iov_len: io.iov_len - n,
+        })
+    });
+    Cow::Owned(rest.collect())
 }
 
 pub(super) fn writable_iov<'a>(
@@ -491,6 +507,9 @@ fn preadv_at(pin: &fdtab::Pinned, vectors: &[libc::iovec], pos: i64, write: bool
     };
     let vectors = &*vectors;
     if pos == -1 {
+        if write && let Some(pipe) = pin.pipe() {
+            return super::pipe_write::write(pipe, actual, vectors);
+        }
         return if write {
             special_write_kernel(&pin, vectors).unwrap_or_else(|| {
                 errno::check(unsafe {

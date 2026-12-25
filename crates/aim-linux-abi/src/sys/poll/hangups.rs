@@ -133,7 +133,8 @@ impl Hangups {
             for event in &events[..n as usize] {
                 let revents = if event.flags & libc::EV_EOF != 0 {
                     POLLHUP
-                } else if event.filter == libc::EVFILT_WRITE {
+                } else if event.filter == libc::EVFILT_WRITE && event.data >= PIPE_BUF as isize {
+                    // A named FIFO's fires for less than its mark.
                     libc::POLLOUT
                 } else {
                     continue;

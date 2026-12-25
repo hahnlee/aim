@@ -660,6 +660,12 @@ fn pipe_buf() {
     check("t_pipe_buf", &[]);
 }
 
+/// Writers of one pipe or FIFO that race (#3619).
+#[test]
+fn pipe_atomic() {
+    check("t_pipe_atomic", &[]);
+}
+
 /// What madvise says a fork child gets, with both ways to fork (#3610).
 #[test]
 fn fork_advice() {
