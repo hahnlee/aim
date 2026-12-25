@@ -154,7 +154,12 @@ impl State {
 
 impl Ready {
     fn new() -> Self {
-        let devices = crate::host_devices();
+        let mut devices = crate::host_devices();
+        if devices.input.present == 0 {
+            // Streams are paced as from a microphone of 10 ms buffers.
+            devices.input.sample_rate = config::RATE as u32;
+            devices.input.buffer_frames = devices.input.sample_rate / 100;
+        }
         let c = config::primary(&devices);
         Self {
             state: Mutex::new(State {

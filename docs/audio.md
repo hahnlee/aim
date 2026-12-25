@@ -50,21 +50,22 @@ service lookup or timed wait.
 ## The primary module
 
 Built from the Mac's default devices (`FN_DEVICES`), in the
-shape of AOSP's reference primary configuration. A device the Mac lacks is
-left out, and audioserver takes its no-device path.
+shape of AOSP's reference primary configuration. Without an output device
+the output's ports are left out, and audioserver takes its no-device path.
+The microphone is always there: a Mac may have no input device until a
+headset connects.
 
 | Port | Kind | Profiles |
 | --- | --- | --- |
 | Speaker | device `OUT_SPEAKER`, default | dynamic |
 | primary output | mix, flag `PRIMARY` | PCM 16 and float, stereo, 48 kHz |
 | Built-In Mic | device `IN_MICROPHONE`, default | dynamic |
-| primary input | mix, at most one active stream | PCM 16 and float, mono and stereo, the microphone's rate |
+| primary input | mix, at most one active stream | PCM 16 and float, mono and stereo, 48 kHz |
 
-Routes: primary output to Speaker, Built-In Mic to primary input. Output
-is always 48 kHz: the DefaultOutput unit converts to the device (and
-follows the user's choice of output device). Input is offered at the rate
-the microphone had when the HAL started; a mono microphone feeds every
-channel.
+Routes: primary output to Speaker, Built-In Mic to primary input. Both are
+always 48 kHz and follow the user's choice of device: the DefaultOutput
+unit converts to the output device, and "Input follows the Mac's input
+device" below tells how input does. A mono microphone feeds every channel.
 
 Port configs, patches and stream bookkeeping follow the reference
 `Module.cpp` (what libaudiohal's `Hal2AidlMapper` and VTS expect). A
@@ -238,8 +239,8 @@ closes the socket and the lifeline (the process tears down whenever
 CoreAudio lets it), and
 
 - the devices are a stereo 48 kHz output named "Null output" with a
-  480-frame buffer, and no input, so audioserver's policy has its speaker
-  and takes its no-microphone path;
+  480-frame buffer, and no input, for which the module still offers its
+  microphone, silent;
 - every stream, open or opened until a new process starts, plays into the
   **null sink**: a
   thread that runs the render callback's own ring logic at the stream's
