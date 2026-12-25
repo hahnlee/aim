@@ -114,6 +114,9 @@ fn store_hash(addr: u64, original: &fips::Hash, new: &fips::Hash) -> bool {
 /// mmap, counted against RLIMIT_AS and RLIMIT_DATA (`mmap_region`).
 pub fn mmap(a: [u64; 6]) -> i64 {
     let len = page_up(a[1]);
+    if a[3] & MAP_FIXED != 0 && arena::touches_darwin(a[0], len) {
+        return -(ENOMEM as i64);
+    }
     let kind = vm_account::Kind {
         shared: matches!(a[3] & MAP_TYPE, MAP_SHARED | MAP_SHARED_VALIDATE),
         writable: a[2] & PROT_WRITE != 0,

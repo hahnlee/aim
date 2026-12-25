@@ -31,6 +31,19 @@ pub fn contains(addr: u64, len: u64) -> bool {
     addr >= LO && addr.checked_add(len).is_some_and(|end| end <= HI)
 }
 
+/// What Darwin keeps of every process's address space, inaccessible for good:
+/// the GiB whose page tables hold the commpage (xnu's
+/// `_COMM_PAGE64_NESTING_START`) and the GPU carveout above it. Darwin's
+/// `mlock` wires inaccessible pages too, and the first it puts beside the
+/// commpage panics the Mac's kernel (`VIOLATION_ILLEGAL_MAPPING_TYPE`), so no
+/// call of the guest's may reach these addresses: they are unmapped to it.
+pub const DARWIN: std::ops::Range<u64> = 0xf_c000_0000..0x70_0000_0000;
+
+/// Whether `[addr, addr+len)` touches [`DARWIN`].
+pub fn touches_darwin(addr: u64, len: u64) -> bool {
+    addr < DARWIN.end && addr.saturating_add(len) > DARWIN.start
+}
+
 /// The placement hint for a non-fixed guest mapping of `len` bytes: the
 /// guest's own hint when it lies in the range, else `LO`.
 pub fn hint(addr: u64, len: u64) -> u64 {
@@ -79,6 +92,19 @@ pub fn map(hint: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only asks: a wire or a mapping there could panic the Mac.
+    #[test]
+    fn darwins_reservations_are_not_mapped_to_the_guest() {
+        use super::super::{vmmap, window};
+        let commpage = super::super::clock::commpage::BASE;
+        assert!(DARWIN.contains(&commpage) && vmmap::info_at(commpage).is_some());
+        assert!(vmmap::regions(DARWIN.start, DARWIN.end).next().is_none());
+        assert!(vmmap::infos(DARWIN.start, DARWIN.end).next().is_none());
+        assert!(window::touches_reserved(commpage, commpage + 16384));
+        assert!(touches_darwin(DARWIN.start - 1, 2) && touches_darwin(0, u64::MAX));
+        assert!(!touches_darwin(DARWIN.start - 1, 1) && !touches_darwin(DARWIN.end, 1));
+    }
 
     #[test]
     fn mappings_land_in_the_range_and_reuse_holes() {

@@ -445,6 +445,12 @@ pub fn mremap(mut a: [u64; 6]) -> i64 {
     let _epoch = crate::sys::verity_pager::mutation();
     let _mapping = crate::sys::memfd::mapping_change();
     let (old, old_len, new_len, flags) = (a[0], page_up(a[1]), page_up(a[2]), a[3]);
+    if arena::touches_darwin(old, old_len) {
+        return -(errno::EFAULT as i64);
+    }
+    if flags & MREMAP_FIXED != 0 && arena::touches_darwin(a[4], new_len) {
+        return -(ENOMEM as i64);
+    }
     let kind = vm_account::with(|s| s.kind_at(old));
     // `vma_to_resize`: growth is counted against the limits.
     if let Some(kind) = kind

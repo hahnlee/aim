@@ -280,8 +280,10 @@ pub fn madvise(mut a: [u64; 6]) -> i64 {
                 })
         }
         MADV_FREE => {
-            // SAFETY: advisory only.
-            unsafe { libc::madvise(addr as *mut _, len as usize, libc::MADV_FREE) };
+            if !arena::touches_darwin(addr, len) {
+                // SAFETY: advisory only.
+                unsafe { libc::madvise(addr as *mut _, len as usize, libc::MADV_FREE) };
+            }
             whole(mapped(addr, len), len)
         }
         MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK | MADV_KEEPONFORK => {
@@ -402,6 +404,10 @@ pub fn mlock(nr: u64, a: [u64; 6]) -> i64 {
     let mut unwired = Vec::new();
     for r in vmmap::regions(addr, end) {
         if r.start != cursor {
+            return -(ENOMEM as i64);
+        }
+        // Linux cannot populate it; Darwin would wire it all the same.
+        if nr != 229 && r.prot == 0 {
             return -(ENOMEM as i64);
         }
         if r.usage.wired {

@@ -230,14 +230,19 @@ fn entry_info(addr: u64) -> Option<ProcRegionWithPathInfo> {
     (n >= size).then_some(r)
 }
 
-/// The region containing `addr`, or the next one above it. Reserved pages
-/// of the heap reference window are not mapped as far as the guest can
-/// tell, so they are skipped.
+/// Whether the entry at `start` is not mapped as far as the guest can tell:
+/// reserved pages of the heap reference window, or Darwin's own reservations.
+fn hidden(tag: u32, start: u64) -> bool {
+    tag == super::window::TAG || super::arena::DARWIN.contains(&start)
+}
+
+/// The region containing `addr`, or the next one above it that is not
+/// [`hidden`].
 pub fn region_at(addr: u64) -> Option<Region> {
     let mut at = addr;
     let r = loop {
         let r = entry_info(at)?;
-        if r.info.user_tag != super::window::TAG {
+        if !hidden(r.info.user_tag, r.info.address) {
             break r;
         }
         at = r.info.address + r.info.size;
@@ -306,7 +311,7 @@ fn clipped<T>(
             i.start = i.start.max(cur);
             i.end = i.end.min(hi);
             cur = i.end;
-            if i.tag != super::window::TAG {
+            if !hidden(i.tag, i.start) {
                 return Some((i, more));
             }
         }

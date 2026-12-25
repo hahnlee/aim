@@ -20,7 +20,7 @@
 //! where ordinary mappings are placed far above it.
 
 use super::mem::PAGE;
-use super::vmmap;
+use super::{arena, vmmap};
 use crate::patch::vm::{
     VM_FLAGS_FIXED, VM_FLAGS_OVERWRITE, mach_vm_deallocate, mach_vm_protect, task,
 };
@@ -83,8 +83,12 @@ pub fn is_free(addr: u64, len: u64) -> bool {
     true
 }
 
-/// Whether any page of `[lo, hi)` is reserved (unmapped to the guest).
+/// Whether any page of `[lo, hi)` is reserved (unmapped to the guest), here
+/// or by Darwin.
 pub fn touches_reserved(lo: u64, hi: u64) -> bool {
+    if arena::touches_darwin(lo, hi - lo) {
+        return true;
+    }
     let Some((lo, hi)) = clip(lo, hi) else {
         return false;
     };
@@ -110,6 +114,16 @@ pub fn touches_reserved(lo: u64, hi: u64) -> bool {
 /// replacing what is mapped there as the unmap would remove it, and that
 /// goes. Without it (an address Darwin will not allocate), munmap answers.
 fn deallocate(lo: u64, hi: u64) -> i64 {
+    if arena::touches_darwin(lo, hi - lo) {
+        // A hole to the guest.
+        return match (lo < arena::DARWIN.start)
+            .then(|| deallocate(lo, arena::DARWIN.start))
+            .unwrap_or(0)
+        {
+            0 if hi > arena::DARWIN.end => deallocate(arena::DARWIN.end, hi),
+            result => result,
+        };
+    }
     let mut at = lo;
     // SAFETY: guest-requested unmap of guest memory: whatever is mapped in
     // the range goes either way.
