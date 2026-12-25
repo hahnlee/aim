@@ -654,6 +654,12 @@ fn connect_failed() {
     check("t_connect_failed", &[]);
 }
 
+/// A non-blocking pipe's writes of up to PIPE_BUF bytes (#3603).
+#[test]
+fn pipe_buf() {
+    check("t_pipe_buf", &[]);
+}
+
 /// What madvise says a fork child gets, with both ways to fork (#3610).
 #[test]
 fn fork_advice() {

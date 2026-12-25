@@ -89,7 +89,10 @@ fn cleared_edges(include: impl Fn(i32) -> bool) -> Result<ClearedEdges, i32> {
                 (libc::POLLIN, libc::EVFILT_READ),
                 (libc::POLLOUT, libc::EVFILT_WRITE),
             ] {
-                if p.events & bit != 0 && p.revents & (bit | libc::POLLERR | libc::POLLHUP) != 0 {
+                if p.events & bit != 0
+                    && p.revents & (bit | libc::POLLERR | libc::POLLHUP) != 0
+                    && !(filter == libc::EVFILT_WRITE && full(p.fd))
+                {
                     edges.insert((p.fd, filter));
                 }
             }
@@ -110,6 +113,13 @@ fn cleared_edges(include: impl Fn(i32) -> bool) -> Result<ClearedEdges, i32> {
         }
     }
     Ok(cleared)
+}
+
+/// Whether `fd` is a pipe whose EVFILT_WRITE knote has yet to fire, though
+/// Darwin's poll finds it writable.
+fn full(fd: i32) -> bool {
+    use crate::sys::poll::{PIPE_BUF, pipe};
+    pipe(fd, fdtab::get(fd).as_ref()).is_some_and(|pipe| pipe.lacks(fd, PIPE_BUF))
 }
 
 pub(in crate::sys) fn restore_edges(cleared: &ClearedEdges) -> Result<(), i32> {

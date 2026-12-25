@@ -6,6 +6,10 @@ use super::*;
 const F_SETNOSIGPIPE: i32 = 73;
 const F_GETNOSIGPIPE: i32 = 74;
 
+/// The bytes Linux's pipe(7) writes whole or not at all, a page: a pipe is
+/// writable once it has a free one. Darwin's are 512.
+pub(in crate::sys) const PIPE_BUF: usize = 4096;
+
 unsafe extern "C" {
     /// select(2) without the FD_SETSIZE limit on descriptors.
     #[link_name = "select$DARWIN_EXTSN"]
@@ -48,6 +52,31 @@ impl Pipe {
             PipeEnd::Write if self.named => POLLOUT | POLLWRNORM,
             PipeEnd::Write | PipeEnd::Both => POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM,
         }
+    }
+
+    /// Whether an unnamed pipe's write end, host `fd`, has room for fewer
+    /// than `len` bytes. Darwin's buffer grows to PIPE_SIZE as it is
+    /// written. Never a named FIFO, whose sockets have no mark to wait for
+    /// more at.
+    pub(in crate::sys) fn lacks(self, fd: i32, len: usize) -> bool {
+        // SAFETY: fstat into a local struct.
+        self.end == PipeEnd::Write
+            && !self.named
+            && unsafe {
+                let mut status: libc::stat = std::mem::zeroed();
+                libc::fstat(fd, &mut status) == 0
+                    && status.st_size + len as i64 > crate::sys::fs::PIPE_SIZE
+            }
+    }
+
+    /// Take POLLOUT from `h`, a host poll of the end, if a write of
+    /// [`PIPE_BUF`] would not fit; whether it was taken.
+    pub(super) fn full(self, h: &mut libc::pollfd) -> bool {
+        let full = h.revents & libc::POLLOUT != 0 && self.lacks(h.fd, PIPE_BUF);
+        if full {
+            h.revents &= !libc::POLLOUT;
+        }
+        full
     }
 
     /// Whether Darwin's poll and knotes miss the other end's close: a named

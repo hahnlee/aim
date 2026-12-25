@@ -182,7 +182,18 @@ pub(super) fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
                 }
             } as i64)
         };
-        if pin.pipe().is_some() {
+        if let Some(pipe) = pin.pipe() {
+            let len = iov
+                .iter()
+                .fold(0, |n: usize, v| n.saturating_add(v.iov_len));
+            // Darwin would write a part of it.
+            if len > libc::PIPE_BUF
+                && len <= crate::sys::poll::PIPE_BUF
+                && fdtab::nonblocking(actual)
+                && pipe.lacks(actual, len)
+            {
+                return -(errno::EAGAIN as i64);
+            }
             let result = write(iov);
             if result == -(errno::EPIPE as i64) {
                 crate::sys::poll::raise_sigpipe(actual);

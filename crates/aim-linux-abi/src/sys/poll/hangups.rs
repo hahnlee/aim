@@ -1,4 +1,5 @@
-//! Waiting for a hangup the host does not report by itself.
+//! Waiting for what the host's poll does not report by itself: a hangup, and
+//! a pipe's room for a page.
 
 use super::*;
 
@@ -9,7 +10,9 @@ use super::*;
 /// write end's at its readers' close), and for a full socket buffer, which
 /// Darwin caps the mark at. They are edge-triggered, so that a firing that
 /// reports nothing (a full buffer, a half-close) is waited past, not
-/// spun on, while a later one (the reset that follows) still wakes.
+/// spun on, while a later one (the reset that follows) still wakes. The
+/// [`full`](Pipe::full) pipes of a poll for writing join them, as
+/// EVFILT_WRITE knotes whose mark is the room a pipe is writable from.
 pub(super) struct Hangups {
     kq: std::os::fd::OwnedFd,
     /// The poll set's entries watched, one knote for those of one socket.
@@ -22,6 +25,40 @@ impl Hangups {
         hangups: &mut Option<Self>,
         fd: i32,
         index: usize,
+    ) -> Result<(), crate::errno::Errno> {
+        Self::add(hangups, fd, index, libc::EVFILT_READ, isize::MAX)
+    }
+
+    /// Take the writability of each of `pipes`, polled as `host`, that is
+    /// [`full`](Pipe::full) and, if this is to `wait`, watch for its room
+    /// instead of `host`'s poll, which has the kqueue from here on.
+    pub(super) fn rooms(
+        hangups: &mut Option<Self>,
+        host: &mut Vec<libc::pollfd>,
+        pipes: &[Option<Pipe>],
+        wait: bool,
+    ) -> Result<(), crate::errno::Errno> {
+        let polled = hangups.is_some();
+        for (index, pipe) in pipes.iter().enumerate() {
+            let h = &mut host[index];
+            if pipe.is_some_and(|pipe| pipe.full(h)) && wait {
+                h.events &= !libc::POLLOUT;
+                let mark = PIPE_BUF as isize;
+                Self::add(hangups, h.fd, index, libc::EVFILT_WRITE, mark)?;
+            }
+        }
+        if !polled {
+            host.extend(hangups.as_ref().map(Self::pollfd));
+        }
+        Ok(())
+    }
+
+    fn add(
+        hangups: &mut Option<Self>,
+        fd: i32,
+        index: usize,
+        filter: i16,
+        mark: isize,
     ) -> Result<(), crate::errno::Errno> {
         let this = match hangups {
             Some(hangups) => hangups,
@@ -42,10 +79,10 @@ impl Hangups {
         this.entries.push(index);
         let change = libc::kevent {
             ident: fd as usize,
-            filter: libc::EVFILT_READ,
+            filter,
             flags: libc::EV_ADD | libc::EV_CLEAR | libc::EV_RECEIPT,
             fflags: libc::NOTE_LOWAT,
-            data: isize::MAX,
+            data: mark,
             udata: std::ptr::null_mut(),
         };
         // SAFETY: one change, its receipt into a local event.
@@ -70,8 +107,8 @@ impl Hangups {
     }
 
     /// Take the knotes fired since the last pass, adding HUP to the host
-    /// revents of each entry of a socket or pipe at EOF: what Darwin's poll
-    /// reports for it.
+    /// revents of each entry of a socket or pipe at EOF, as Darwin's poll
+    /// does, and OUT to those of a pipe with room.
     pub(super) fn fired(&self, host: &mut [libc::pollfd]) -> Result<(), crate::errno::Errno> {
         let zero = libc::timespec {
             tv_sec: 0,
@@ -94,12 +131,16 @@ impl Hangups {
                 return Err(errno::last());
             }
             for event in &events[..n as usize] {
-                if event.flags & libc::EV_EOF == 0 {
+                let revents = if event.flags & libc::EV_EOF != 0 {
+                    POLLHUP
+                } else if event.filter == libc::EVFILT_WRITE {
+                    libc::POLLOUT
+                } else {
                     continue;
-                }
+                };
                 for &index in &self.entries {
                     if host[index].fd as usize == event.ident {
-                        host[index].revents |= POLLHUP;
+                        host[index].revents |= revents;
                     }
                 }
             }
