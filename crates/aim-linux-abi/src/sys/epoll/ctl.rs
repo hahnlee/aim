@@ -407,7 +407,7 @@ pub(super) struct Polled {
     /// The interests to report, as (fd, events, what they are reported at).
     pub(super) ready: Vec<(i32, u32, u64)>,
     /// Whether a named FIFO's end, whose hangup wakes no wait, is watched,
-    /// or a socket whose full peer's next read wakes none.
+    /// or a full one or a socket whose full peer's next read wakes none.
     pub(super) unwatched: bool,
     /// Whether an epoll among the interests has some to ask another process
     /// about ([`super::Peers`]).
@@ -419,8 +419,9 @@ pub(super) struct Polled {
 
 /// The armed interests of `ep` in a bpf map or the kernel log with events
 /// its poll ([`crate::sys::bpf::poll`], [`crate::sys::kmsg::poll`]) reports
-/// now, in `/dev/random`, in a named FIFO whose other end is gone, in an
-/// AF_UNIX datagram socket whose peer was full, or in an epoll with such
+/// now, in `/dev/random`, in a named FIFO whose other end is gone or which was
+/// full, in a pipe Darwin has yet to grow, in an AF_UNIX datagram socket
+/// whose peer was full, or in an epoll with such
 /// interests or a signalfd readable for the calling thread, which no knote
 /// fires for, and what they are reported at: read on each wait, as
 /// `ep_send_events` polls a level-triggered item again. An edge-triggered
@@ -496,12 +497,7 @@ fn polled_among(ep: &Epoll, nested: bool, asked: Option<&[u64]>) -> Polled {
             Some(Kind::Sock(s)) if i.wants_write() => match crate::sys::net::full(&s, fd) {
                 Some((true, _)) => {
                     polled.unwatched = true;
-                    // Any but an edge is due once there is room.
-                    if i.events & (EPOLLET | EPOLLONESHOT) != EPOLLET
-                        && let Some(i) = ep.interest.lock().unwrap().get_mut(&fd)
-                    {
-                        i.stalled = true;
-                    }
+                    stall(ep, &i, fd);
                     continue;
                 }
                 Some((false, refusal)) => (WRITABLE, refusal.into()),
@@ -509,13 +505,21 @@ fn polled_among(ep: &Epoll, nested: bool, asked: Option<&[u64]>) -> Polled {
                 None => continue,
             },
             Some(_) => continue,
-            None => match crate::sys::poll::pipe(fd, None).filter(|pipe| pipe.unwatched()) {
-                Some(pipe) => {
-                    polled.unwatched = true;
-                    (pipe.widowed(fd) as u32, 0)
+            None => {
+                let Some(pipe) = crate::sys::poll::pipe(fd, None) else {
+                    continue;
+                };
+                let full = i.wants_write() && super::edges::fifo_full(pipe, fd);
+                if full {
+                    stall(ep, &i, fd);
                 }
-                None => continue,
-            },
+                let mut events = pipe.widowed(fd) as u32;
+                if i.wants_write() && !full && (i.stalled || pipe.grows(fd)) {
+                    events |= WRITABLE;
+                }
+                polled.unwatched |= full || pipe.unwatched();
+                (events, 0)
+            }
         };
         let events = events & (i.events | EPOLLERR | EPOLLHUP);
         if events == 0 {
@@ -531,6 +535,16 @@ fn polled_among(ep: &Epoll, nested: bool, asked: Option<&[u64]>) -> Polled {
         }
     }
     polled
+}
+
+/// Has [`polled_files`] report `fd`, found full, once there is room, unless
+/// `i` asks for an edge.
+fn stall(ep: &Epoll, i: &Interest, fd: i32) {
+    if i.events & (EPOLLET | EPOLLONESHOT) != EPOLLET
+        && let Some(i) = ep.interest.lock().unwrap().get_mut(&fd)
+    {
+        i.stalled = true;
+    }
 }
 
 /// Milliseconds for poll(2), rounded up, -1 for none.

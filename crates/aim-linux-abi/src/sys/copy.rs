@@ -114,6 +114,9 @@ fn finish(fd: i32, mut rest: &[u8]) -> bool {
     if room(fd, false).is_none() {
         return false;
     }
+    if let Some(pipe) = pipe(fd) {
+        return fs::pipe_write::finish(pipe, fd, rest);
+    }
     while !rest.is_empty() {
         // SAFETY: a write of our own buffer to a guest fd, and a poll of it.
         unsafe {
@@ -204,14 +207,13 @@ fn check_splice(fin: i32, off_in: u64, fout: i32, off_out: u64) -> Result<(), er
     }
 }
 
-/// The room a pipe `fd` has for a write that must not block: Darwin
-/// reports a pipe's buffer as `st_blksize` and what it holds as
-/// `st_size`. While it is full: EAGAIN when `nonblock`, else the wait for
-/// room. None when `fd` is no pipe.
+/// The room a pipe `fd` has for a write that must not block. While it is
+/// full: EAGAIN when `nonblock`, else the wait for room. None when `fd` is
+/// no pipe.
 pub(super) fn pipe_room(fd: i32, nonblock: bool) -> Option<Result<usize, i64>> {
+    let pipe = pipe(fd)?;
     loop {
-        let st = pipe_stat(fd)?;
-        let room = (st.st_blksize as i64 - st.st_size).max(0) as usize;
+        let room = pipe.room(fd);
         if room > 0 {
             return Some(Ok(room));
         }
@@ -248,13 +250,16 @@ fn pipe_stat(fd: i32) -> Option<libc::stat> {
     }
 }
 
+fn pipe(fd: i32) -> Option<super::poll::Pipe> {
+    super::poll::pipe(fd, fdtab::get(fd).as_ref())
+}
+
 /// [`pipe_room`] of a pipe or a socket.
 fn room(fd: i32, nonblock: bool) -> Option<Result<usize, i64>> {
     pipe_room(fd, nonblock).or_else(|| socket_room(fd, nonblock))
 }
 
-/// As [`pipe_room`], for a socket. Its room is what a kqueue says a write
-/// has; a socket that takes no more has any, for the write to fail.
+/// As [`pipe_room`], for a socket.
 fn socket_room(fd: i32, nonblock: bool) -> Option<Result<usize, i64>> {
     // SAFETY: calls on a guest fd and our own kqueue, with locals.
     unsafe {
@@ -265,30 +270,8 @@ fn socket_room(fd: i32, nonblock: bool) -> Option<Result<usize, i64>> {
         if let Err(e) = wait(fd, libc::POLLOUT, nonblock) {
             return Some(Err(e));
         }
-        let kq = libc::kqueue();
-        if kq < 0 {
-            return Some(Err(-(errno::last() as i64)));
-        }
-        let change = libc::kevent {
-            ident: fd as usize,
-            filter: libc::EVFILT_WRITE,
-            flags: libc::EV_ADD,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        let mut event = change;
-        let now = std::mem::zeroed();
-        let n = libc::kevent(kq, &change, 1, &mut event, 1, &now);
-        libc::close(kq);
-        Some(Ok(
-            if n == 1 && event.flags & (libc::EV_EOF | libc::EV_ERROR) == 0 {
-                event.data.max(1) as usize
-            } else {
-                usize::MAX
-            },
-        ))
     }
+    Some(Ok(super::poll::write_room(fd).max(1)))
 }
 
 /// Wait until `fd` has one of `events`, and return those it has; EAGAIN

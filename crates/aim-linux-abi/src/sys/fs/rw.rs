@@ -173,38 +173,21 @@ pub(super) fn special_write(fd: i32, iov: &[libc::iovec]) -> Option<i64> {
         ));
     }
     Some(special_write_kernel(&pin, iov).unwrap_or_else(|| {
-        let write = |iov: &[libc::iovec]| {
-            // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
-            errno::check(unsafe {
-                match iov {
-                    [buf] => blocking::write(actual, buf.iov_base, buf.iov_len),
-                    _ => blocking::writev(actual, iov.as_ptr(), iov.len() as i32),
-                }
-            } as i64)
-        };
         if let Some(pipe) = pin.pipe() {
-            let len = iov
-                .iter()
-                .fold(0, |n: usize, v| n.saturating_add(v.iov_len));
-            // Darwin would write a part of it.
-            if len > libc::PIPE_BUF
-                && len <= crate::sys::poll::PIPE_BUF
-                && fdtab::nonblocking(actual)
-                && pipe.lacks(actual, len)
-            {
-                return -(errno::EAGAIN as i64);
-            }
-            let result = write(iov);
-            if result == -(errno::EPIPE as i64) {
-                crate::sys::poll::raise_sigpipe(actual);
-            }
-            return result;
+            return super::pipe_write::write(pipe, actual, iov);
         }
         let iov = match charge_iov(actual, iov) {
             Ok(iov) => iov,
             Err(error) => return error,
         };
-        attrs::written(actual, crate::sys::dma_heap::refused(actual, write(&iov)))
+        // SAFETY: prepare_iov validated the guest buffers and pin owns the fd.
+        let result = errno::check(unsafe {
+            match &*iov {
+                [buf] => blocking::write(actual, buf.iov_base, buf.iov_len),
+                iov => blocking::writev(actual, iov.as_ptr(), iov.len() as i32),
+            }
+        } as i64);
+        attrs::written(actual, crate::sys::dma_heap::refused(actual, result))
     }))
 }
 

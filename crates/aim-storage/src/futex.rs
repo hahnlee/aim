@@ -12,12 +12,11 @@
 //! of them sees the other.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst, fence};
 
 use crate::kernfs::{ProcessLock, current, gone};
-use crate::{private_fd::PrivateFd, shm::View};
+use crate::shm::View;
 
 /// The layout's version is in the name.
 const NAME: &std::ffi::CStr = c"/aim-futex-1";
@@ -157,22 +156,7 @@ pub fn table() -> io::Result<&'static Table> {
 
 impl Table {
     fn open(name: &std::ffi::CStr) -> io::Result<Self> {
-        let fd = PrivateFd::allocate(|| {
-            // SAFETY: a C string; the result is a new descriptor.
-            let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-        })?;
-        // Darwin sizes shared memory once, and refuses whoever comes later.
-        // SAFETY: our descriptor.
-        let sized = unsafe { libc::ftruncate(fd.as_raw_fd(), SIZE as i64) } == 0;
-        let error = io::Error::last_os_error();
-        if !sized && error.raw_os_error() != Some(libc::EINVAL) {
-            return Err(error);
-        }
-        View::map(fd.as_raw_fd(), 0, SIZE).map(Self)
+        View::named(name, SIZE).map(Self)
     }
 
     fn header(&self) -> &Header {

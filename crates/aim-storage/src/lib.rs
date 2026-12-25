@@ -53,6 +53,7 @@ pub mod pty_owner;
 pub mod inherited;
 
 pub mod pipe_identity;
+pub mod pipe_lock;
 
 pub mod bpf_object;
 

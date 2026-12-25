@@ -20,7 +20,9 @@ mod room;
 
 use hangups::Hangups;
 pub(super) use mask::WaitMask;
-pub(super) use pipes::{PIPE_BUF, Pipe, PipeEnd, Recheck, fifo_end, pipe, pipe_of, raise_sigpipe};
+pub(super) use pipes::{
+    PIPE_BUF, Pipe, PipeEnd, Recheck, fifo_end, pipe, pipe_of, raise_sigpipe, write_room,
+};
 use pipes::{hung_up, missed_revents, peers, pipe_revents, unwatched};
 
 const POLLIN: i16 = 0x1;

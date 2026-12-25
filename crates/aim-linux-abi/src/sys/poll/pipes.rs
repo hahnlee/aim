@@ -37,6 +37,8 @@ pub(in crate::sys) struct Pipe {
     pub(in crate::sys) end: PipeEnd,
     /// A named FIFO, a pair of sockets to Darwin.
     pub(in crate::sys) named: bool,
+    /// Which lock its writers take ([`aim_storage::pipe_lock`]).
+    pub(in crate::sys) lock: u8,
 }
 
 impl Pipe {
@@ -54,19 +56,46 @@ impl Pipe {
         }
     }
 
-    /// Whether an unnamed pipe's write end, host `fd`, has room for fewer
-    /// than `len` bytes. Darwin's buffer grows to PIPE_SIZE as it is
-    /// written. Never a named FIFO, whose sockets have no mark to wait for
-    /// more at.
-    pub(in crate::sys) fn lacks(self, fd: i32, len: usize) -> bool {
+    /// The bytes a write end, host `fd`, has room for: any number once its
+    /// readers are gone, for the write to fail.
+    pub(in crate::sys) fn room(self, fd: i32) -> usize {
+        if self.named {
+            return if self.widowed(fd) != 0 {
+                usize::MAX
+            } else {
+                write_room(fd)
+            };
+        }
         // SAFETY: fstat into a local struct.
+        let held = unsafe {
+            let mut status: libc::stat = std::mem::zeroed();
+            libc::fstat(fd, &mut status);
+            status.st_size
+        };
+        // Darwin's buffer grows to PIPE_SIZE as it is written.
+        (crate::sys::fs::PIPE_SIZE - held).max(0) as usize
+    }
+
+    /// Whether a write end, host `fd`, has room for fewer than `len` bytes.
+    pub(in crate::sys) fn lacks(self, fd: i32, len: usize) -> bool {
+        self.end != PipeEnd::Read && self.room(fd) < len
+    }
+
+    /// Whether an unnamed pipe's write end, host `fd`, is writable though
+    /// its EVFILT_WRITE knote, which measures the buffer Darwin has yet to
+    /// grow, does not fire.
+    pub(in crate::sys) fn grows(self, fd: i32) -> bool {
+        // SAFETY: fstat into a local struct.
+        let status = unsafe {
+            let mut status: libc::stat = std::mem::zeroed();
+            libc::fstat(fd, &mut status);
+            status
+        };
+        let page = PIPE_BUF as i64;
         self.end == PipeEnd::Write
             && !self.named
-            && unsafe {
-                let mut status: libc::stat = std::mem::zeroed();
-                libc::fstat(fd, &mut status) == 0
-                    && status.st_size + len as i64 > crate::sys::fs::PIPE_SIZE
-            }
+            && status.st_size + page > status.st_blksize as i64
+            && status.st_size + page <= crate::sys::fs::PIPE_SIZE
     }
 
     /// Take POLLOUT from `h`, a host poll of the end, if a write of
@@ -114,6 +143,36 @@ impl Pipe {
             {
                 POLLERR
             }
+            _ => 0,
+        }
+    }
+}
+
+/// The room for a write to socket or named FIFO `fd`, as a kqueue counts
+/// it: 0 while Darwin finds it not writable, and any for one that takes no
+/// more, for the write to fail.
+pub(in crate::sys) fn write_room(fd: i32) -> usize {
+    // SAFETY: calls on a guest fd and our own kqueue, with locals.
+    unsafe {
+        let kq = libc::kqueue();
+        if kq < 0 {
+            return 0;
+        }
+        let change = libc::kevent {
+            ident: fd as usize,
+            filter: libc::EVFILT_WRITE,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut event = change;
+        let now = std::mem::zeroed();
+        let n = libc::kevent(kq, &change, 1, &mut event, 1, &now);
+        libc::close(kq);
+        match n {
+            1 if event.flags & (libc::EV_EOF | libc::EV_ERROR) == 0 => event.data as usize,
+            1 => usize::MAX,
             _ => 0,
         }
     }
@@ -322,6 +381,7 @@ pub(in crate::sys) fn pipe_of(host: i32, status: &libc::stat) -> Option<Pipe> {
         end,
         // An unnamed pipe has no device or link.
         named: status.st_nlink != 0 || status.st_dev != 0,
+        lock: aim_storage::pipe_lock::index(status.st_dev, status.st_ino),
     })
 }
 

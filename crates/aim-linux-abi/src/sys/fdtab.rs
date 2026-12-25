@@ -15,7 +15,7 @@
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use super::{epoll, evdev, event, inotify, memfd, net, random, sync_file};
