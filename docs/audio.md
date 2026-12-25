@@ -62,9 +62,9 @@ left out, and audioserver takes its no-device path.
 
 Routes: primary output to Speaker, Built-In Mic to primary input. Output
 is always 48 kHz: the DefaultOutput unit converts to the device (and
-follows the user's choice of output device). Input runs at the
-microphone's own rate, since AUHAL does not convert rates on capture; a
-mono microphone feeds every channel.
+follows the user's choice of output device). Input is offered at the rate
+the microphone had when the HAL started; a mono microphone feeds every
+channel.
 
 Port configs, patches and stream bookkeeping follow the reference
 `Module.cpp` (what libaudiohal's `Hal2AidlMapper` and VTS expect). A
@@ -171,6 +171,13 @@ libaudiohal ── data FMQ ──>  worker: burst → ring write (blocks if ful
   Until the first capture callback
   the stream delivers silence at the capture rate, as from a muted
   microphone, so AudioFlinger's record thread keeps its pace.
+- **Input follows the Mac's input device.** When the user's input device or
+  its rate changes, every input stream that has been started gets a new
+  unit for it, with an `AudioConverter` if the device's rate is not the
+  stream's (AUHAL converts no rate on capture). An open needs no device,
+  and without one the stream is silent until one comes. Bluetooth headsets
+  need this: macOS hides AirPods for two to three seconds, their
+  microphone with them, when an app plays silence to them.
 - **Stats.** On `standby` and `close` the worker logs what the callback
   saw: frames, callbacks and their host time, xruns, peak (dBFS) and the
   write-to-callback delay.
@@ -320,12 +327,12 @@ must run, since audioserver configures the HIDL thread pool and waits for
 | Function | Argument block | Result |
 | --- | --- | --- |
 | `FN_DEVICES` | `Devices` (out): default output and input: rate, channels, buffer, latency, name; the null devices when CoreAudio does not answer | 0 |
-| `FN_OPEN` | `Open`: direction, format (PCM 16 or float), rate, channels, the ring memfd and its length; out: handle | 0, `-ENODEV`, `-EINVAL` |
+| `FN_OPEN` | `Open`: direction, format (PCM 16 or float), rate, channels, the ring memfd and its length; out: handle | 0, `-ENODEV` (no output device), `-EINVAL` |
 | `FN_START`, `FN_STOP`, `FN_CLOSE` | `Stream`: handle | 0 or `-EINVAL` |
 
 The module maps the ring from the guest's fd (the syscall layer's
 descriptors are the process's own) and passes the fd on to the CoreAudio
 process, which maps it too; neither keeps a guest pointer. Output uses
 the DefaultOutput unit; input the HAL output unit with input enabled on the
-default input device. Stamps convert CoreAudio's host time (mach absolute
+default input device, whichever it is at the time. Stamps convert CoreAudio's host time (mach absolute
 time) to the guest's CLOCK_MONOTONIC, which counts the same ticks.
