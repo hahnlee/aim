@@ -308,7 +308,7 @@ pub fn connect(a: [u64; 6]) -> i64 {
         && let Family::Inet(o) = &s.family
         && matches!(s.ty, SockType::Stream)
     {
-        r = reconnect(fd, o, r, deadline);
+        r = reconnect(fd, &s, r, deadline);
         if r == 0 {
             clamp_mss(fd, o);
         }
@@ -352,7 +352,7 @@ pub fn connect(a: [u64; 6]) -> i64 {
 /// is `r`. Darwin answers a connect of a socket that is still connecting
 /// with EALREADY, and of one connected since with EISCONN. Linux reports
 /// the connection to the first connect after it (`SS_CONNECTING`): with 0
-/// once established, and a blocking socket waits for it. A blocking
+/// once established or with its error, and a blocking socket waits for it. A blocking
 /// connect interrupted by a signal is such a repeat when it restarts, as
 /// is libcore's retry of it after EINTR.
 /// `tcp_connect_init`: the MSS the user set clamps the connection's.
@@ -373,21 +373,36 @@ pub(super) fn clamp_mss(fd: i32, o: &InetOpts) {
     }
 }
 
-fn reconnect(fd: i32, o: &InetOpts, r: i64, deadline: Deadline) -> i64 {
+fn reconnect(fd: i32, s: &Sock, r: i64, deadline: Deadline) -> i64 {
     const EINTR: i64 = errno::EINTR as i64;
     const EINPROGRESS: i64 = errno::from_darwin(libc::EINPROGRESS) as i64;
     const EALREADY: i64 = errno::from_darwin(libc::EALREADY) as i64;
     const EISCONN: i64 = errno::from_darwin(libc::EISCONN) as i64;
-    let connecting = o.connecting.load(Ordering::Relaxed);
+    const ECONNABORTED: i64 = errno::ECONNABORTED as i64;
+    let connecting = s.connecting.load(Ordering::Relaxed);
     let r = match -r {
         EALREADY if connecting && !nonblocking(fd) => connected(fd, deadline).unwrap_or(r),
-        EISCONN if connecting => 0,
+        EISCONN if connecting && !super::query_options::ended(fd) => 0,
+        // `sock_error`: the connection failed since, or was reset.
+        EISCONN if connecting => match get_int(fd, libc::SOL_SOCKET, libc::SO_ERROR) {
+            Some(error @ 1..) => -(errno::from_darwin(error) as i64),
+            _ => -ECONNABORTED,
+        },
+        // Darwin's socket never connects again (#3609).
+        EISCONN if s.connect_failed.load(Ordering::Relaxed) => return -ECONNABORTED,
         _ => r,
     };
-    o.connecting.store(
+    s.connecting.store(
         matches!(-r, EINTR | EINPROGRESS | EALREADY),
         Ordering::Relaxed,
     );
+    if !matches!(-r, 0 | EINTR | EINPROGRESS | EALREADY | EISCONN)
+        && super::query_options::ended(fd)
+    {
+        s.connect_failed.store(true, Ordering::Relaxed);
+        super::listener::closed(s);
+        super::shutdown_wait::changed(s);
+    }
     r
 }
 

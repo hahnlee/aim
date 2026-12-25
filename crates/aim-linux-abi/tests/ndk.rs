@@ -648,6 +648,12 @@ fn tcp_shutdown_readiness() {
     check("t_tcphup", &[]);
 }
 
+/// A TCP socket after a failed connect (#3609).
+#[test]
+fn connect_failed() {
+    check("t_connect_failed", &[]);
+}
+
 /// What madvise says a fork child gets, with both ways to fork (#3610).
 #[test]
 fn fork_advice() {

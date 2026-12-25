@@ -181,6 +181,10 @@ pub(super) fn bits(k: &libc::kevent, i: &Interest) -> u32 {
     {
         return i.events & EPOLLIN;
     }
+    // `TCP_CLOSE`: reported from its state alone ([`kept_interests`]).
+    if eof && crate::sys::net::connect_failed(k.ident as i32) {
+        return 0;
+    }
     // A pipe end whose other end is gone, which Darwin marks with EOF for
     // either filter: `pipe_poll` reports a read end hung up, readable only
     // with data queued, and a write end EPOLLERR, never EPOLLHUP, and

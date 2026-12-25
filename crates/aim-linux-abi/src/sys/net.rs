@@ -100,7 +100,9 @@ pub(super) use options::rebind_devices;
 pub use options::setsockopt;
 use options::{IPPROTO_TCP, bind_host_interface, watch_devices};
 pub use query_options::getsockopt;
-pub(super) use query_options::{Kept, Pending, kept, pending_error, shut_directions, unconnected};
+pub(super) use query_options::{
+    Kept, Pending, connect_failed, kept, pending_error, shut_directions, unconnected,
+};
 pub(super) use receive::fionread;
 #[cfg(test)]
 use receive::recv_exact;
@@ -618,7 +620,7 @@ pub(super) fn read_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i6
     };
     let s = any_sock(&input)?;
     // Linux sock_read_iter returns before receiving when the iovec is empty.
-    if s.ty == SockType::Dgram && matches!(&s.family, Family::Inet(_)) && iov_len(iov) == 0 {
+    if iov_len(iov) == 0 {
         return Some(0);
     }
     if let Family::Inet(o) = &s.family
@@ -626,6 +628,7 @@ pub(super) fn read_pinned(pin: &fdtab::Pinned, iov: &[libc::iovec]) -> Option<i6
         && !o.icmp4.load(Ordering::Relaxed)
         && !o.link_udp.load(Ordering::Relaxed)
         && !received_shut(&s)
+        && !s.connect_failed.load(Ordering::Relaxed)
     {
         // A raw socket's read is `raw_recvmsg`'s.
         if s.datagram()
