@@ -1,6 +1,10 @@
 //! `madvise`, `mincore`, `msync` and memory locks.
 
-use super::protect::{MADV_DONTNEED, MADV_FREE, MADV_REMOVE, MADV_WILLNEED, region_file};
+use super::map::mmap_guest;
+use super::protect::{
+    MADV_DOFORK, MADV_DONTFORK, MADV_DONTNEED, MADV_FREE, MADV_KEEPONFORK, MADV_REMOVE,
+    MADV_WILLNEED, MADV_WIPEONFORK, region_file, unmap,
+};
 use super::*;
 
 /// Fresh anonymous memory anywhere in the guest range.
@@ -12,8 +16,11 @@ pub(in crate::sys) fn allocate(len: u64) -> Result<u64, i64> {
 /// or the file's contents (file-backed); Darwin's does not guarantee it.
 /// Replace populated private, non-executable pieces with fresh memory of
 /// the same protection. Shared mappings keep their contents, as on Linux.
-pub(super) fn discard_private(addr: u64, len: u64) -> i64 {
+/// Returns how much of the range is mapped.
+pub(super) fn discard_private(addr: u64, len: u64) -> Result<u64, i64> {
+    let mut mapped = 0;
     for (r, backed) in vmmap::outlines(addr, addr + len) {
+        mapped += r.end - r.start;
         let prot = r.prot as i32 & (libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
         if r.shared || prot & libc::PROT_EXEC != 0 || prot == 0 {
             continue;
@@ -67,16 +74,72 @@ pub(super) fn discard_private(addr: u64, len: u64) -> i64 {
                 0,
             ),
         };
-        if let Err(e) = fresh {
-            return e;
-        }
+        fresh?;
         if file.is_none() {
-            if let Err(error) = refill_copy(lo, n, prot) {
-                return error;
-            }
+            refill_copy(lo, n, prot)?;
         }
     }
-    0
+    Ok(mapped)
+}
+
+/// `MADV_DONTFORK`, `MADV_DOFORK`, `MADV_WIPEONFORK` and `MADV_KEEPONFORK`,
+/// for [`at_fork`].
+fn advise_fork(addr: u64, len: u64, advice: u64) -> i64 {
+    let mut mapped = 0;
+    for vma in crate::sys::procfs::vmas_in(addr, addr + len) {
+        let (lo, hi) = (vma.region.start, vma.region.end);
+        // Only private anonymous memory can be wiped.
+        if advice == MADV_WIPEONFORK && (vma.file || vma.shmem || vma.region.shared) {
+            return -(EINVAL as i64);
+        }
+        vma_attrs::with(|attrs| match advice {
+            MADV_DONTFORK => attrs.not_copied.set(lo, hi, Some(())),
+            MADV_DOFORK => attrs.not_copied.set(lo, hi, None),
+            MADV_WIPEONFORK => attrs.wiped.set(lo, hi, Some(())),
+            _ => attrs.wiped.set(lo, hi, None),
+        });
+        mapped += hi - lo;
+    }
+    whole(mapped, len)
+}
+
+/// `dup_mmap` in a new process, which has a copy of all of its parent's
+/// memory, before anything of the guest's runs in it: `VM_DONTCOPY` ranges
+/// are not there, `VM_WIPEONFORK` ones read zeros.
+pub(in crate::sys) fn at_fork() -> Result<(), errno::Errno> {
+    let all = (arena::LO, arena::HI);
+    let (not_copied, wiped) = vma_attrs::with(|attrs| {
+        (
+            attrs.not_copied.within(all.0, all.1),
+            attrs.wiped.within(all.0, all.1),
+        )
+    });
+    let checked = |result: i64| {
+        if result < 0 {
+            Err(-result as i32)
+        } else {
+            Ok(())
+        }
+    };
+    for (lo, hi, ()) in not_copied {
+        checked(unmap(lo, hi - lo))?;
+    }
+    for (lo, hi, ()) in wiped {
+        let regions: Vec<_> = vmmap::infos(lo, hi).collect();
+        for r in regions {
+            let flags = MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS;
+            let prot = r.prot as u64 & (PROT_READ | PROT_WRITE | PROT_EXEC);
+            let fresh = [r.start, r.end - r.start, prot, flags, u64::MAX, 0];
+            checked(mmap_guest(fresh, |_| {}))?;
+        }
+    }
+    Ok(())
+}
+
+/// The answer to advice for `len` bytes of which `mapped` are: a hole does
+/// not stop the advice for what follows it, but is ENOMEM.
+fn whole(mapped: u64, len: u64) -> i64 {
+    if mapped == len { 0 } else { -(ENOMEM as i64) }
 }
 
 /// Reload the file contents of copied pages in fresh `[lo, lo+n)`.
@@ -115,7 +178,6 @@ fn read_ahead(addr: u64, len: u64) -> i64 {
     let mut mapped = 0;
     for (r, backed) in vmmap::outlines(addr, end) {
         let n = r.end - r.start;
-        // As Linux, a hole does not stop the advice for what follows it.
         mapped += n;
         // A fork child's copy reports offset 0 (`copies`).
         let offset = copies::offset(r.start).unwrap_or(r.offset);
@@ -127,7 +189,7 @@ fn read_ahead(addr: u64, len: u64) -> i64 {
             unsafe { libc::madvise(r.start as *mut _, n as usize, libc::MADV_WILLNEED) };
         }
     }
-    if mapped == len { 0 } else { -(ENOMEM as i64) }
+    whole(mapped, len)
 }
 
 /// Whether every page of the range is in memory.
@@ -196,27 +258,23 @@ pub fn madvise(mut a: [u64; 6]) -> i64 {
         MADV_WILLNEED => read_ahead(addr, len),
         MADV_DONTNEED | MADV_REMOVE => {
             let ranges = crate::sys::verity_pager::covered(addr, len);
-            if ranges.is_empty() {
-                return discard_private(addr, len);
-            }
+            let mut mapped = 0;
             let mut cursor = addr;
-            for &(lo, hi) in &ranges {
+            for &(lo, hi) in ranges.iter().chain(&[(addr + len, addr + len)]) {
                 if cursor < lo {
-                    let result = discard_private(cursor, lo - cursor);
-                    if result < 0 {
-                        return result;
-                    }
+                    mapped += match discard_private(cursor, lo - cursor) {
+                        Ok(mapped) => mapped,
+                        Err(error) => return error,
+                    };
                 }
+                mapped += hi - lo;
                 cursor = hi;
             }
-            if cursor < addr + len {
-                let result = discard_private(cursor, addr + len - cursor);
-                if result < 0 {
-                    return result;
-                }
+            if ranges.is_empty() {
+                return whole(mapped, len);
             }
             crate::sys::verity_pager::discard_range(addr, len)
-                .map(|_| 0)
+                .map(|_| whole(mapped, len))
                 .unwrap_or_else(|error| {
                     -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64)
                 })
@@ -224,14 +282,14 @@ pub fn madvise(mut a: [u64; 6]) -> i64 {
         MADV_FREE => {
             // SAFETY: advisory only.
             unsafe { libc::madvise(addr as *mut _, len as usize, libc::MADV_FREE) };
-            0
+            whole(mapped(addr, len), len)
         }
-        // Hints: MADV_NORMAL..=MADV_SEQUENTIAL, MADV_DONTFORK..=MADV_DODUMP and
+        MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK | MADV_KEEPONFORK => {
+            advise_fork(addr, len, advice)
+        }
+        // Hints: MADV_NORMAL..=MADV_SEQUENTIAL, MADV_MERGEABLE..=MADV_DODUMP and
         // MADV_COLD..=MADV_COLLAPSE.
-        0..=2 | 10..=17 | 20..=25 => 0,
-        // MADV_WIPEONFORK and MADV_KEEPONFORK are refused, as before Linux
-        // 4.14: a program that trusts a wipe it does not get repeats its
-        // parent's random state (#3610).
+        0..=2 | 12..=17 | 20..=25 => whole(mapped(addr, len), len),
         _ => -(EINVAL as i64),
     }
 }
@@ -242,6 +300,13 @@ pub(super) const MREMAP_FIXED: u64 = 2;
 
 pub(super) const MREMAP_DONTUNMAP: u64 = 4;
 
+/// How much of the range is mapped.
+fn mapped(addr: u64, len: u64) -> u64 {
+    vmmap::infos(addr, addr + len)
+        .map(|r| r.end - r.start)
+        .sum()
+}
+
 pub fn mincore(a: [u64; 6]) -> i64 {
     let (addr, len, vec) = (
         untagged_addr(a[0]),
@@ -251,11 +316,7 @@ pub fn mincore(a: [u64; 6]) -> i64 {
     if addr & (PAGE - 1) != 0 {
         return -(EINVAL as i64);
     }
-    if vmmap::infos(addr, addr + len)
-        .map(|r| r.end - r.start)
-        .sum::<u64>()
-        != len
-    {
+    if mapped(addr, len) != len {
         return -(ENOMEM as i64);
     }
     // SAFETY: guest vector of len/PAGE bytes.

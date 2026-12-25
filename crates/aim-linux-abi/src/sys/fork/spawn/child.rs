@@ -275,6 +275,7 @@ pub fn child_main() -> String {
 fn become_child(h: Handover) -> String {
     let mut r = Reader::new(&h.blob);
     let stack = r.u64();
+    let shares_memory = r.bool();
     let tls = r.opt(|r| r.u64());
     let set_tid = r.u64();
     let clear_tid = r.u64();
@@ -374,7 +375,10 @@ fn become_child(h: Handover) -> String {
     unsafe { std::ptr::copy_nonoverlapping(scs.as_ptr(), base as *mut u8, scs.len()) };
     context::set_guest_scs(base + scs.len() as u64);
     context::set_guest_tp(tls.unwrap_or(tp));
-    crate::sys::fork::child_started(c, stack, set_tid, clear_tid);
+    if let Err(error) = crate::sys::fork::child_started(c, stack, shares_memory, set_tid, clear_tid)
+    {
+        return format!("fork advised memory: errno {error}");
+    }
     if let Some(p) = thread_of {
         crate::sys::procrec::set_tgid(p);
     }

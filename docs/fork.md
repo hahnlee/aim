@@ -108,6 +108,13 @@ as the guest results. `fork_posix_timer` checks the parent's blocked
 periodic signal and overrun count across four forks. Each child verifies
 that the old ID is invalid and receives a signal from its own timer.
 
+Darwin copies all of the memory, so before the guest runs in the child, of
+either way to fork, it unmaps what `MADV_DONTFORK` names and gives
+`MADV_WIPEONFORK` ranges fresh zeros (`mem::at_fork`). BoringSSL knows a fork
+by such a page: `RAND_bytes` of 16 bytes takes 0.07 µs with it, and 0.8 µs
+where it has to ask the kernel for randomness on each call. A `CLONE_VM`
+child keeps both kinds of range, as the memory is its parent's on Linux.
+
 ```sh
 cargo test --release --locked -p aim-linux-abi \
   --test process -- native_fork --test-threads=1 --nocapture

@@ -135,6 +135,6 @@ pub fn mmap(a: [u64; 6]) -> i64 {
     }
     mmap_guest(a, |lo| {
         vm_account::with(|s| s.map(lo, lo + len, kind));
-        crate::sys::vma_names::forget(lo, lo + len);
+        crate::sys::vma_attrs::forget(lo, lo + len);
     })
 }

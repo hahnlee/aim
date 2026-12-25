@@ -32,7 +32,7 @@ use crate::xrt::{self, ExecSource};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 
-use super::{arena, copies, vm_account, vmmap, window};
+use super::{arena, copies, vm_account, vma_attrs, vmmap, window};
 
 mod advise;
 mod heap;
@@ -46,7 +46,7 @@ use advise::{
     MEMBARRIER_CMD_QUERY, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
     MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
 };
-pub(super) use advise::{advise, allocate};
+pub(super) use advise::{advise, allocate, at_fork};
 pub use advise::{madvise, mincore, mlock, msync};
 #[cfg(test)]
 use advise::{resident, wire};
@@ -152,7 +152,7 @@ fn populate(b: u64, len: u64, fd: i32, off: u64) -> Result<(), i64> {
 pub fn exec_reset() -> Result<(), crate::errno::Errno> {
     let _epoch = super::verity_pager::mutation();
     let _mapping = super::memfd::mapping_change();
-    super::vma_names::exec_reset();
+    super::vma_attrs::exec_reset();
     if let Err(error) = super::verity_pager::clear() {
         crate::diag!("verity mapping retirement before exec failed: {error}");
     }

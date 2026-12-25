@@ -210,6 +210,7 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
             return -(crate::errno::EPERM as i64);
         }
     }
+    let shares_memory = r.flags & CLONE_VM != 0;
     let own_files_thread = is_own_files_thread(r.flags);
     if own_files_thread {
         r.flags &= !(CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_FS | CLONE_SYSVSEM);
@@ -250,6 +251,7 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
     let setup = spawn::ChildSetup {
         shared_files: files.as_ref().filter(|_| share_files).map(|f| f.fd()),
         stack: r.stack,
+        shares_memory,
         new_mount_namespace: r.flags & CLONE_NEWNS != 0,
         tls: (r.flags & CLONE_SETTLS != 0).then_some(r.tls),
         set_tid: if r.flags & CLONE_CHILD_SETTID != 0 {
@@ -350,7 +352,16 @@ fn fork(ctx: &mut GuestContext, mut r: Request) -> i64 {
 
 /// In the child, on its main thread before it resumes: what the clone
 /// flags ask of a new process. It returns 0.
-fn child_started(ctx: &mut GuestContext, stack: u64, set_tid: u64, clear_tid: u64) {
+fn child_started(
+    ctx: &mut GuestContext,
+    stack: u64,
+    shares_memory: bool,
+    set_tid: u64,
+    clear_tid: u64,
+) -> Result<(), errno::Errno> {
+    if !shares_memory {
+        super::mem::at_fork()?;
+    }
     // SAFETY: trivial.
     let pid = unsafe { libc::getpid() };
     // A new process has no clear_child_tid unless it asked for one.
@@ -364,4 +375,5 @@ fn child_started(ctx: &mut GuestContext, stack: u64, set_tid: u64, clear_tid: u6
         ctx.sp = stack;
     }
     ctx.x[0] = 0;
+    Ok(())
 }
