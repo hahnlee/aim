@@ -123,7 +123,9 @@ calls! {
     accept(fd: i32, addr: *mut libc::sockaddr, len: *mut libc::socklen_t) -> i32 = 30,
         waits(fd);
     connect(fd: i32, addr: *const libc::sockaddr, len: libc::socklen_t) -> i32 = 98,
-        waits(fd) && !connected(fd);
+        // An AF_UNIX one is taken or refused at once.
+        // SAFETY: caller contract.
+        i32::from((*addr).sa_family) != libc::AF_UNIX && waits(fd) && !connected(fd);
     poll_once(fds: *mut libc::pollfd, count: libc::nfds_t, ms: i32) -> i32 = 230, ms != 0;
     select_once(
         nfds: i32,

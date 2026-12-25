@@ -183,6 +183,36 @@ static void connect_to_full_listener(void) {
   close(client);
 }
 
+// Whenever a signal comes, it ends the wait for a full listener.
+static void a_signal_ends_any_connect(void) {
+  struct sockaddr_storage address = {0};
+  socklen_t length;
+  int s = listener(AF_UNIX, &address, &length);
+  CHECK(s >= 0);
+  CHECK(listen(s, 1) == 0);
+  int clients[3];
+  for (int i = 0; i < 3; i++) clients[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+  for (int i = 0; i < 2; i++) CHECK(!connect(clients[i], (struct sockaddr *)&address, length));
+  int missed = 0;
+  for (int round = 0; round < 200; round++) {
+    // A timed wait is not restarted, SA_RESTART or not.
+    int timed = round % 2;
+    struct sigaction action = {.sa_handler = on_alarm, .sa_flags = timed ? SA_RESTART : 0};
+    CHECK(sigaction(SIGALRM, &action, NULL) == 0);
+    CHECK(limit(clients[2], SO_SNDTIMEO, timed ? 100 : 0) == 0);
+    // One that is missed is followed by another.
+    struct itimerval timer = {{.tv_usec = 200000}, {.tv_usec = 1000 + round * 10}};
+    setitimer(ITIMER_REAL, &timer, NULL);
+    long start = now_ms();
+    int r = connect(clients[2], (struct sockaddr *)&address, length);
+    missed += r != -1 || errno != EINTR || now_ms() - start >= 90;
+    setitimer(ITIMER_REAL, &(struct itimerval){0}, NULL);
+  }
+  CHECK(missed == 0);
+  for (int i = 0; i < 3; i++) close(clients[i]);
+  close(s);
+}
+
 // MSG_WAITALL returns what came before the timeout, or a signal.
 static void waits_for_all(void) {
   for (int signalled = 0; signalled < 2; signalled++) {
@@ -213,6 +243,7 @@ int main(void) {
   RUN(accepts_share_a_connection);
   RUN(connect_in_time);
   RUN(connect_to_full_listener);
+  RUN(a_signal_ends_any_connect);
   RUN(waits_for_all);
   DONE();
 }
