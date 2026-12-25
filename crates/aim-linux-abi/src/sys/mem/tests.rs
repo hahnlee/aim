@@ -70,6 +70,12 @@ fn memory_locking_charges_pages_once_and_honors_linux_limits() {
     assert!(!vmmap::region_at(at).unwrap().usage.wired);
     assert_eq!(lock(at + PAGE, 1), 0);
     assert_eq!(unlock(at + PAGE, 1), 0);
+    let protect = |prot| unsafe { libc::mprotect(ptr, PAGE as usize, prot) };
+    assert_eq!(protect(libc::PROT_NONE), 0);
+    assert_eq!(lock(at, 1), -(ENOMEM as i64), "nothing to populate");
+    assert!(!vmmap::region_at(at).unwrap().usage.wired);
+    assert_eq!(unlock(at, 1), 0);
+    assert_eq!(protect(libc::PROT_READ | libc::PROT_WRITE), 0);
     super::super::cred::own_rlimit(8, Some([3 * PAGE, u64::MAX]), false).unwrap();
     assert_eq!(lock(at, 1), 0);
     assert_eq!(
