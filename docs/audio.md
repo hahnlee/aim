@@ -299,10 +299,13 @@ written (192 frames, or 4 ms, for its two-second tone) under host load (#263).
     buffer.
   - CPU, 12 s of playback: the HAL process 1.0 % of one core, the client
     0.4 %.
-- **Recording through the HAL**: 48,048 frames in 1,009 ms, silence. The
-  test runs without microphone permission (macOS reports "not determined"
-  for the terminal, and asking needs the user), so no capture callback ran;
-  the stream delivered paced silence as designed. The capture path's ring
+- **Recording through the HAL**, with microphone access and AirPods
+  (24 kHz) as the input device: 960,000 frames at 48 kHz in 19,996 ms from
+  998 capture callbacks, no xrun. Speech peaked at -8 dBFS, the same before
+  and after the rate conversion, and a quiet room at -43 dBFS. While an
+  iPhone plays to the same AirPods, macOS leaves them to it: the callbacks
+  run, and every sample is 0. Without access no callback runs, and
+  the stream delivers paced silence. The capture path's ring
   logic is covered by a loopback test device in
   `crates/aim-host-audio` (`loopback_moves_frames_through_both_callbacks`:
   what the output callback renders is captured back into an input ring,
