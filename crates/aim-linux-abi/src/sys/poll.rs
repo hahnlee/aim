@@ -20,7 +20,7 @@ mod room;
 
 use hangups::Hangups;
 pub(super) use mask::WaitMask;
-pub(super) use pipes::{Pipe, PipeEnd, Recheck, fifo_end, pipe, pipe_of, raise_sigpipe};
+pub(super) use pipes::{PIPE_BUF, Pipe, PipeEnd, Recheck, fifo_end, pipe, pipe_of, raise_sigpipe};
 use pipes::{hung_up, missed_revents, peers, pipe_revents, unwatched};
 
 const POLLIN: i16 = 0x1;
@@ -689,10 +689,9 @@ pub fn ppoll(a: [u64; 6]) -> i64 {
             return mask.finish_error(n);
         }
         if let Some(hangups) = &hangups {
-            if let Err(error) = hangups.fired(&mut host) {
-                return -(error as i64);
-            }
+            user_try!(hangups.fired(&mut host));
         }
+        user_try!(Hangups::rooms(&mut hangups, &mut host, &pipes, left != 0));
         let mut ready = 0;
         for ((((g, h), pin), pty), pipe) in guest
             .iter_mut()
@@ -799,7 +798,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
                 events: ev,
                 revents: 0,
             });
-            guest_fds.push(fd);
+            guest_fds.push((fd, ev));
             pipes.push(pipe);
             pins.push(if pty.is_none() { Some(pin) } else { None });
             ptys.push(pty);
@@ -842,6 +841,7 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         .any(|pin| matches!(pin.kind(), Some(super::fdtab::Kind::Sock(_))));
     let writers = room::Writers::of(&host, &pins);
     let mut recheck = unwatched(&writers, &pins, &pipes).then(Recheck::new);
+    let mut hangups: Option<Hangups> = None;
     let t0 = now_ns();
     loop {
         let left = if ns < 0 {
@@ -920,6 +920,10 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         {
             return mask.finish_error(n);
         }
+        if let Some(hangups) = &hangups {
+            user_try!(hangups.fired(&mut host));
+        }
+        user_try!(Hangups::rooms(&mut hangups, &mut host, &pipes, left != 0));
         for descriptor in &mut host {
             if let Some(events) = super::fuse_device::readiness(descriptor.fd) {
                 descriptor.revents = match events {
@@ -945,9 +949,9 @@ pub fn pselect6(a: [u64; 6]) -> i64 {
         }
         let mut output_sets = vec![vec![0u8; nfds.div_ceil(64) * 8]; 3];
         let mut count = 0;
-        for ((p, &fd), pin) in host.iter().zip(&guest_fds).zip(&pins) {
+        for ((p, &(fd, asked)), pin) in host.iter().zip(&guest_fds).zip(&pins) {
             // POLLIN_SET, POLLOUT_SET and POLLEX_SET of what poll reports.
-            let revents = guest_revents(fd as i32, pin.as_ref(), p, p.events);
+            let revents = guest_revents(fd as i32, pin.as_ref(), p, asked);
             let hits = [
                 revents & (POLLIN | POLLHUP | POLLERR) != 0,
                 revents & (POLLOUT | POLLERR) != 0,

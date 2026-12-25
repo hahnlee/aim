@@ -363,6 +363,8 @@ pub(super) fn changes(
             .collect();
     }
     let mut v = Vec::new();
+    let pipe = new.is_some_and(Interest::wants_write)
+        && crate::sys::poll::pipe(fd, kind.as_ref()).is_some_and(|pipe| !pipe.named);
     for (filter, want) in [
         (
             libc::EVFILT_READ,
@@ -391,6 +393,10 @@ pub(super) fn changes(
             if hangup {
                 k.fflags = libc::NOTE_LOWAT;
                 k.data = isize::MAX;
+            }
+            if filter == libc::EVFILT_WRITE && pipe {
+                k.fflags = libc::NOTE_LOWAT;
+                k.data = crate::sys::poll::PIPE_BUF as isize;
             }
             v.push(k);
         }
