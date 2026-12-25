@@ -53,11 +53,17 @@ pub(super) fn disconnect(s: &Sock, fd: i32) -> i64 {
         }
     }
     s.listening.store(false, Ordering::Relaxed);
+    closed(s);
+    0
+}
+
+/// `s` is in `TCP_CLOSE` with no shutdown again, as `tcp_disconnect` leaves
+/// it.
+pub(super) fn closed(s: &Sock) {
     s.unconnected.store(true, Ordering::Relaxed);
     let _ = s
         .shutdown
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
             Some((word & !3).wrapping_add(4))
         });
-    0
 }

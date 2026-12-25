@@ -114,6 +114,21 @@ pub(in crate::sys) fn shut_directions(fd: i32) -> Option<crate::sys::tcp_shutdow
     })
 }
 
+/// Whether the connection of host socket `fd` failed, was reset or closed:
+/// Darwin connects it no more.
+pub(super) fn ended(fd: i32) -> bool {
+    const SS_ISDISCONNECTED: i16 = 0x2000;
+    socket_info(fd).is_some_and(|info| {
+        i16::from_ne_bytes(info[SOI_STATE..SOI_STATE + 2].try_into().unwrap()) & SS_ISDISCONNECTED
+            != 0
+    })
+}
+
+/// Whether `fd` is a socket whose connect failed, which the host keeps shut.
+pub(in crate::sys) fn connect_failed(fd: i32) -> bool {
+    matches!(fdtab::get(fd), Some(Kind::Sock(s)) if s.connect_failed.load(Ordering::Relaxed))
+}
+
 /// `RCV_SHUTDOWN` in a word of [`unconnected`].
 pub(in crate::sys) const RCV_SHUTDOWN: u32 = 1;
 pub(super) const SEND_SHUTDOWN: u32 = 2;
@@ -125,22 +140,23 @@ pub(super) const SEND_SHUTDOWN: u32 = 2;
 /// for receiving, and no host knote or poll as anything: neither
 /// connected, connecting nor listening (its `soi_state` and
 /// `soi_options`), nor shut either way on the host, as a closed connection
-/// is; or a listener disconnected ([`super::listener`]). Linux's `sk_shutdown` (`RCV_SHUTDOWN`, `SEND_SHUTDOWN`) is in the
-/// low two bits, above them a count that changes with each `shutdown`.
+/// is; or a listener disconnected ([`super::listener`]), or a socket whose
+/// connect failed. Linux's `sk_shutdown` (`RCV_SHUTDOWN`, `SEND_SHUTDOWN`) is in the low two bits, above them a count that changes with each `shutdown`.
 pub(in crate::sys) fn unconnected(s: &Sock, fd: i32) -> Option<u32> {
     const SS_ISCONNECTED: i16 = 0x2;
     const SS_ISCONNECTING: i16 = 0x4;
     if !s.unconnected.load(Ordering::Relaxed) {
         return None;
     }
-    let unconnected = socket_info(fd).is_some_and(|info| {
-        let field = |at: usize| i16::from_ne_bytes(info[at..at + 2].try_into().unwrap());
-        super::listener::ended(&info)
-            || field(SOI_OPTIONS) & SO_ACCEPTCONN == 0
-                && field(SOI_STATE)
-                    & (SS_ISCONNECTED | SS_ISCONNECTING | SS_CANTSENDMORE | SS_CANTRCVMORE)
-                    == 0
-    });
+    let unconnected = s.connect_failed.load(Ordering::Relaxed)
+        || socket_info(fd).is_some_and(|info| {
+            let field = |at: usize| i16::from_ne_bytes(info[at..at + 2].try_into().unwrap());
+            super::listener::ended(&info)
+                || field(SOI_OPTIONS) & SO_ACCEPTCONN == 0
+                    && field(SOI_STATE)
+                        & (SS_ISCONNECTED | SS_ISCONNECTING | SS_CANTSENDMORE | SS_CANTRCVMORE)
+                        == 0
+        });
     if !unconnected {
         s.unconnected.store(false, Ordering::Relaxed);
         return None;

@@ -79,6 +79,10 @@ pub struct SocketState {
     /// Linux's `SS_CONNECTING`: a connect started (EINPROGRESS, or a
     /// blocking one interrupted) whose result no connect has reported yet.
     pub connecting: AtomicBool,
+    /// A TCP socket whose failed connection a connect reported, which leaves
+    /// it in `TCP_CLOSE` with no shutdown (`tcp_disconnect`): Darwin's stays
+    /// shut both ways, for good.
+    pub connect_failed: AtomicBool,
     /// Of an `accept` with a timeout, from its look for a connection until it
     /// took it: Darwin's waits without one if another was faster.
     pub accepting: ProcessLock,
@@ -224,7 +228,7 @@ field! {
     AtomicI32, value => value as i32;
 }
 
-const FIELDS: usize = 18;
+const FIELDS: usize = 19;
 pub const NAMES: usize = 4;
 
 /// A copy, for a fork child of a socket that has no slot.
@@ -271,6 +275,7 @@ impl SocketState {
             &self.reuseport,
             &self.icmp4,
             &self.connecting,
+            &self.connect_failed,
         ]
     }
 

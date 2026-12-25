@@ -418,6 +418,16 @@ pub(super) fn recv(
         cred: None,
         name: None,
     };
+    if let Some(s) = socket
+        .as_ref()
+        .filter(|s| s.connect_failed.load(Ordering::Relaxed))
+    {
+        return if received_shut(s) {
+            Ok(end())
+        } else {
+            Err(-107) // ENOTCONN
+        };
+    }
     let datagram = socket.as_ref().filter(|s| s.ty == SockType::Dgram);
     let wait = socket
         .as_ref()
@@ -442,7 +452,19 @@ pub(super) fn recv(
     } else {
         flags
     };
-    let mut r = receive(input, iov, want_name, ctrl_cap, flags);
+    // A stream's receive of no bytes waits for data too (`sock_rcvlowat` is
+    // at least 1).
+    let mut r = if iov_len(iov) == 0 && socket.as_ref().is_some_and(|s| s.stream()) {
+        let mut byte = 0u8;
+        let first = libc::iovec {
+            iov_base: (&raw mut byte).cast(),
+            iov_len: 1,
+        };
+        receive(input, &[first], false, 0, flags | L_MSG_PEEK)
+            .and_then(|_| receive(input, iov, want_name, ctrl_cap, flags))
+    } else {
+        receive(input, iov, want_name, ctrl_cap, flags)
+    };
     // An AF_UNIX datagram peer's close, which Darwin's receive returns as
     // its ECONNRESET socket error, is none: the receive goes on.
     if let (Err(-104), Some(s)) = (&r, socket.as_ref().filter(|s| s.unix_datagram())) {
