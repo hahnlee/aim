@@ -431,10 +431,7 @@ fn move_to(old: u64, old_len: u64, new: u64, new_len: u64, keep_old: bool) -> Re
     }
     if keep_old {
         // MREMAP_DONTUNMAP: the old range stays mapped, empty.
-        let result = discard_private(old, old_len);
-        if result < 0 {
-            return Err(result);
-        }
+        discard_private(old, old_len)?;
     } else {
         // The old pages now live at `new`.
         window::unmap(old, old_len);
@@ -467,7 +464,7 @@ pub fn mremap(mut a: [u64; 6]) -> i64 {
             new_len,
             flags & MREMAP_DONTUNMAP != 0,
         );
-        crate::sys::vma_names::remap(
+        crate::sys::vma_attrs::remap(
             old,
             old_len,
             result as u64,

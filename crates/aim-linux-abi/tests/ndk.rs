@@ -648,6 +648,22 @@ fn tcp_shutdown_readiness() {
     check("t_tcphup", &[]);
 }
 
+/// What madvise says a fork child gets, with both ways to fork (#3610).
+#[test]
+fn fork_advice() {
+    let (Some(clang), Some(image)) = (ndk_clang(), image()) else {
+        aim_paths::skip("the pinned NDK or the extracted image is missing");
+        return;
+    };
+    let guest = Guest::new(&image, "t_fork_advice");
+    let program = guest.build(&clang, "t_fork_advice");
+    for args in [&[program.as_str()][..], &["--spawn-forks", &program]] {
+        let (ok, out) = guest.run(args);
+        println!("{out}");
+        assert!(ok && out.contains("PASS"), "{args:?} failed:\n{out}");
+    }
+}
+
 /// Anonymous mapping names in maps and smaps (#1993).
 #[test]
 fn anonymous_mapping_names() {

@@ -195,6 +195,8 @@ pub struct ChildSetup {
     pub new_mount_namespace: bool,
     /// New stack pointer (0: the parent's).
     pub stack: u64,
+    /// CLONE_VM: on Linux the memory is the parent's own, no copy.
+    pub shares_memory: bool,
     /// CLONE_SETTLS's thread pointer.
     pub tls: Option<u64>,
     /// CLONE_CHILD_SETTID's word.
@@ -312,6 +314,7 @@ pub fn fork(ctx: &GuestContext, setup: &ChildSetup, runtime: &[CString]) -> Resu
         crate::vfs::fork_mounts_text(setup.new_mount_namespace).map_err(|error| -(error as i64))?;
     let mut w = Writer::default();
     w.u64(setup.stack);
+    w.bool(setup.shares_memory);
     w.opt(setup.tls, |w, v| w.u64(v));
     w.u64(setup.set_tid);
     w.u64(setup.clear_tid);

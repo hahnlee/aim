@@ -121,7 +121,7 @@ pub(in crate::sys) fn fork_save(w: &mut crate::sys::fork_state::Writer) {
         }
     }
     vm_account::fork_save(w);
-    crate::sys::vma_names::fork_save(w);
+    crate::sys::vma_attrs::fork_save(w);
 }
 
 pub(in crate::sys) fn fork_restore(r: &mut crate::sys::fork_state::Reader) {
@@ -135,5 +135,5 @@ pub(in crate::sys) fn fork_restore(r: &mut crate::sys::fork_state::Reader) {
     vm_account::fork_restore(r);
     let heap = brk_heap();
     vm_account::with(|s| s.set_heap(heap));
-    crate::sys::vma_names::fork_restore(r);
+    crate::sys::vma_attrs::fork_restore(r);
 }

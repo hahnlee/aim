@@ -453,7 +453,13 @@ fn restore(
     if let Some(tp) = setup.tls {
         context::set_guest_tp(tp);
     }
-    child_started(ctx, setup.stack, setup.set_tid, setup.clear_tid);
+    child_started(
+        ctx,
+        setup.stack,
+        setup.shares_memory,
+        setup.set_tid,
+        setup.clear_tid,
+    )?;
     if let Some(group) = setup.thread_of {
         crate::sys::procrec::set_tgid(group);
     }

@@ -29,10 +29,14 @@ pub fn munmap(ctx: &GuestContext, a: [u64; 6]) -> i64 {
     if len > 0 && frame_lo < addr.saturating_add(len) && ctx.sp > addr {
         DEFERRED_UNMAPS.with(|d| d.borrow_mut().push((addr, len)));
         vm_account::with(|s| s.unmap(addr, addr + len));
-        crate::sys::vma_names::forget(addr, addr + len);
+        crate::sys::vma_attrs::forget(addr, addr + len);
         crate::diag::forget_modules(addr, addr + len);
         return 0;
     }
+    unmap(addr, len)
+}
+
+pub(super) fn unmap(addr: u64, len: u64) -> i64 {
     if let Err(error) = crate::sys::verity_pager::forget(addr, len) {
         return -(errno::from_darwin(error.raw_os_error().unwrap_or(libc::EIO)) as i64);
     }
@@ -43,7 +47,7 @@ pub fn munmap(ctx: &GuestContext, a: [u64; 6]) -> i64 {
     let result = window::unmap(addr, len);
     if result == 0 {
         vm_account::with(|s| s.unmap(addr, addr + len));
-        crate::sys::vma_names::forget(addr, addr + len);
+        crate::sys::vma_attrs::forget(addr, addr + len);
         crate::diag::forget_modules(addr, addr + len);
         crate::sys::fuse_cache::forget(addr, len);
         if let Err(error) = crate::sys::verity_pager::reconcile_memberships() {
@@ -252,3 +256,11 @@ pub(super) const MADV_WILLNEED: u64 = 3;
 pub(super) const MADV_FREE: u64 = 8;
 
 pub(super) const MADV_REMOVE: u64 = 9;
+
+pub(super) const MADV_DONTFORK: u64 = 10;
+
+pub(super) const MADV_DOFORK: u64 = 11;
+
+pub(super) const MADV_WIPEONFORK: u64 = 18;
+
+pub(super) const MADV_KEEPONFORK: u64 = 19;
