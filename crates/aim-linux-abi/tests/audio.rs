@@ -147,14 +147,9 @@ fn field(text: &str, line: &str, key: &str) -> Option<f64> {
 }
 
 fn check_recording(text: &str, ms: u32) {
-    if text.lines().any(|l| l == "input ports none") {
-        return;
-    }
-    // Use the HAL's selected stream rate, which may be 16/24 kHz for a
-    // Bluetooth microphone. The Mac's default can change after the open.
     let rate = field(text, "input read", "rate").expect("input stream rate");
     let frames = field(text, "input read", "read").expect("input frames");
-    assert!((8000.0..=192000.0).contains(&rate), "{text}");
+    assert_eq!(rate, 48000.0, "{text}");
     assert!(frames >= rate * ms as f64 / 1000.0, "{text}");
 }
 
@@ -206,21 +201,10 @@ fn active_xruns_require_the_active_count() {
 }
 
 #[test]
-fn recording_follows_the_selected_input_rate() {
-    for rate in [16000, 24000, 44100, 48000] {
-        check_recording(
-            &format!("input read {rate} frames in 1000 ms, rate {rate} Hz, peak 0.00000"),
-            1000,
-        );
-    }
-    check_recording("input ports none\n", 1000);
-}
-
-#[test]
 #[should_panic]
 fn recording_rejects_a_short_capture() {
     check_recording(
-        "input read 23999 frames in 1000 ms, rate 24000 Hz, peak 0.00000",
+        "input read 47999 frames in 1000 ms, rate 48000 Hz, peak 0.00000",
         1000,
     );
 }

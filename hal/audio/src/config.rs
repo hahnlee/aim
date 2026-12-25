@@ -6,8 +6,10 @@
 //! of AOSP's reference primary configuration (`Configuration.cpp`): a
 //! speaker and a built-in microphone device port, each with dynamic
 //! profiles, a "primary output" and a "primary input" mix port, and a route
-//! between each pair. A device the Mac lacks is left out, and the original
-//! services take their no-device paths.
+//! between each pair. Without an output device the first pair is left out, and
+//! the original services take their no-device path. The microphone stands for
+//! the Mac's input device, whichever it is at the time, and is silent without
+//! one: a Mac may have none until a headset connects.
 
 use aim_hostcall::audio::Devices;
 use android_media_audio_common_types::aidl::android::media::audio::common;
@@ -24,8 +26,8 @@ use android_media_audio_common_types::aidl::android::media::audio::common::{
 
 pub const LAYOUT_MONO: i32 = common::AudioChannelLayout::LAYOUT_MONO;
 pub const LAYOUT_STEREO: i32 = common::AudioChannelLayout::LAYOUT_STEREO;
-/// The rate the output mix port offers; CoreAudio converts to the device.
-pub const OUTPUT_RATE: i32 = 48000;
+/// The rate the mix ports offer; the host converts to and from the devices.
+pub const RATE: i32 = 48000;
 
 /// `AudioFormatDescription`.
 #[derive(Clone, Debug, PartialEq)]
@@ -412,7 +414,7 @@ pub fn primary(devices: &Devices) -> Configuration {
                 id: mix,
                 name: "primary output".into(),
                 flags: IoFlags::Output(1 << AudioOutputFlags::PRIMARY.0),
-                profiles: standard_profiles(&[LAYOUT_STEREO], OUTPUT_RATE),
+                profiles: standard_profiles(&[LAYOUT_STEREO], RATE),
                 ext: PortExt::Mix {
                     max_open: 0,
                     max_active: 0,
@@ -425,92 +427,71 @@ pub fn primary(devices: &Devices) -> Configuration {
             exclusive: false,
         });
     }
-    if devices.input.present != 0 {
-        let (mic, mix) = (c.next_id, c.next_id + 1);
-        c.next_id += 2;
-        add(
-            &mut c,
-            Port {
-                id: mic,
-                name: "Built-In Mic".into(),
-                flags: IoFlags::Input(0),
-                profiles: Vec::new(),
-                ext: PortExt::Device {
-                    device: AudioDeviceType::IN_MICROPHONE.0,
-                    default: true,
-                },
+    let (mic, mix) = (c.next_id, c.next_id + 1);
+    c.next_id += 2;
+    add(
+        &mut c,
+        Port {
+            id: mic,
+            name: "Built-In Mic".into(),
+            flags: IoFlags::Input(0),
+            profiles: Vec::new(),
+            ext: PortExt::Device {
+                device: AudioDeviceType::IN_MICROPHONE.0,
+                default: true,
             },
-        );
-        // AUHAL captures at the device's own rate.
-        add(
-            &mut c,
-            Port {
-                id: mix,
-                name: "primary input".into(),
-                flags: IoFlags::Input(0),
-                profiles: standard_profiles(
-                    &[LAYOUT_MONO, LAYOUT_STEREO],
-                    devices.input.sample_rate as i32,
-                ),
-                ext: PortExt::Mix {
-                    max_open: 0,
-                    max_active: 1,
-                },
+        },
+    );
+    add(
+        &mut c,
+        Port {
+            id: mix,
+            name: "primary input".into(),
+            flags: IoFlags::Input(0),
+            profiles: standard_profiles(&[LAYOUT_MONO, LAYOUT_STEREO], RATE),
+            ext: PortExt::Mix {
+                max_open: 0,
+                max_active: 1,
             },
-        );
-        c.routes.push(Route {
-            sources: vec![mic],
-            sink: mix,
-            exclusive: false,
-        });
-    }
+        },
+    );
+    c.routes.push(Route {
+        sources: vec![mic],
+        sink: mix,
+        exclusive: false,
+    });
     c
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aim_hostcall::audio::Device;
 
     #[test]
-    fn input_profiles_follow_the_device_rate() {
-        for rate in [16000, 24000, 44100, 48000] {
-            let configuration = primary(&Devices {
-                input: Device {
-                    present: 1,
-                    sample_rate: rate,
-                    channels: 1,
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
-            let mix = configuration.ports.iter().find(|p| p.is_mix()).unwrap();
-            assert!(mix.flags.is_input());
-            assert_eq!(mix.profiles.len(), 2);
-            for profile in &mix.to_aidl().profiles {
-                assert_eq!(profile.sampleRates, [rate as i32]);
-                assert_eq!(
-                    profile
-                        .channelMasks
-                        .iter()
-                        .map(Channels::from_aidl)
-                        .collect::<Vec<_>>(),
-                    [
-                        Channels::Layout(LAYOUT_MONO),
-                        Channels::Layout(LAYOUT_STEREO),
-                    ]
-                );
-            }
-            assert_eq!(configuration.routes.len(), 1);
-            assert_eq!(configuration.routes[0].sink, mix.id);
-        }
-    }
-
-    #[test]
-    fn no_input_device_has_no_input_ports() {
+    fn a_microphone_is_offered_without_a_device() {
         let configuration = primary(&Devices::default());
-        assert!(configuration.ports.is_empty());
-        assert!(configuration.routes.is_empty());
-        assert!(configuration.initial_configs.is_empty());
+        let [mic, mix] = &configuration.ports[..] else {
+            panic!("a microphone and its mix port");
+        };
+        assert!(!mic.is_mix() && mic.flags.is_input());
+        assert!(mix.is_mix() && mix.flags.is_input());
+        assert_eq!(mix.profiles.len(), 2);
+        for profile in &mix.to_aidl().profiles {
+            assert_eq!(profile.sampleRates, [RATE]);
+            assert_eq!(
+                profile
+                    .channelMasks
+                    .iter()
+                    .map(Channels::from_aidl)
+                    .collect::<Vec<_>>(),
+                [
+                    Channels::Layout(LAYOUT_MONO),
+                    Channels::Layout(LAYOUT_STEREO),
+                ]
+            );
+        }
+        assert_eq!(configuration.routes.len(), 1);
+        assert_eq!(configuration.routes[0].sources, [mic.id]);
+        assert_eq!(configuration.routes[0].sink, mix.id);
     }
 }
