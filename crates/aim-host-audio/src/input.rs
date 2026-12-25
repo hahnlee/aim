@@ -197,21 +197,22 @@ unsafe extern "C" fn on_change(
 mod tests {
     use super::*;
 
-    fn pcm_16(rate: u32) -> ca::AudioStreamBasicDescription {
+    fn float(rate: u32, channels: u32) -> ca::AudioStreamBasicDescription {
         ca::AudioStreamBasicDescription {
             sample_rate: rate as f64,
             format_id: ca::FORMAT_LINEAR_PCM,
-            format_flags: ca::FORMAT_FLAG_IS_PACKED | ca::FORMAT_FLAG_IS_SIGNED_INTEGER,
-            bytes_per_packet: 2,
+            format_flags: ca::FORMAT_FLAG_IS_PACKED | ca::FORMAT_FLAG_IS_FLOAT,
+            bytes_per_packet: 4 * channels,
             frames_per_packet: 1,
-            bytes_per_frame: 2,
-            channels_per_frame: 1,
-            bits_per_channel: 16,
+            bytes_per_frame: 4 * channels,
+            channels_per_frame: channels,
+            bits_per_channel: 32,
             reserved: 0,
         }
     }
 
-    /// A second of a 440 Hz tone, 10 ms at a time, stays a second of it.
+    /// A second of a 440 Hz tone, 10 ms at a time, stays a second of it in
+    /// every channel.
     #[test]
     fn converts_between_the_rates_of_microphones() {
         for (device, stream) in [
@@ -220,37 +221,41 @@ mod tests {
             (16000, 48000),
             (44100, 24000),
         ] {
-            let burst = device as usize / 100;
-            let mut converter = Converter::new(&pcm_16(device), &pcm_16(stream), burst).unwrap();
-            let tone: Vec<u8> = (0..device)
-                .map(|i| {
-                    let phase = i as f64 * 440.0 * std::f64::consts::TAU / device as f64;
-                    (phase.sin() * 16000.0) as i16
-                })
-                .flat_map(i16::to_ne_bytes)
-                .collect();
-            let made: Vec<i16> = tone
-                .chunks(burst * 2)
-                .flat_map(|data| converter.convert(data, 1).to_vec())
-                .collect::<Vec<u8>>()
-                .chunks_exact(2)
-                .map(|s| i16::from_ne_bytes([s[0], s[1]]))
-                .collect();
-            let missing = stream as usize - made.len();
-            assert!(
-                missing < stream as usize / 100,
-                "{device} to {stream}: {missing} missing"
-            );
-            let crossings = made.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
-            assert!(
-                (434..=441).contains(&crossings),
-                "{device} to {stream}: {crossings} Hz"
-            );
-            let peak = made.iter().map(|s| s.unsigned_abs()).max().unwrap();
-            assert!(
-                (15000..17000).contains(&peak),
-                "{device} to {stream}: peak {peak}"
-            );
+            for channels in [1, 2] {
+                let burst = device as usize / 100;
+                let (from, to) = (float(device, channels), float(stream, channels));
+                let mut converter = Converter::new(&from, &to, burst).unwrap();
+                let tone: Vec<u8> = (0..device)
+                    .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / device as f32).sin() / 2.0)
+                    .flat_map(|s| vec![s; channels as usize])
+                    .flat_map(f32::to_ne_bytes)
+                    .collect();
+                let made: Vec<u8> = tone
+                    .chunks(burst * from.bytes_per_frame as usize)
+                    .flat_map(|data| converter.convert(data, channels).to_vec())
+                    .collect();
+                let made: Vec<f32> = made
+                    .chunks_exact(4)
+                    .map(|s| f32::from_ne_bytes(s.try_into().unwrap()))
+                    .collect();
+                for channel in 0..channels as usize {
+                    let made: Vec<f32> = made
+                        .iter()
+                        .skip(channel)
+                        .step_by(channels as usize)
+                        .copied()
+                        .collect();
+                    let missing = stream as usize - made.len();
+                    assert!(missing < stream as usize / 100, "{missing} missing");
+                    let crossings = made
+                        .windows(2)
+                        .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+                        .count();
+                    assert!((434..=441).contains(&crossings), "{crossings} Hz");
+                    let peak = made.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+                    assert!((0.45..0.55).contains(&peak), "peak {peak}");
+                }
+            }
         }
     }
 }
