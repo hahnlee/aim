@@ -173,11 +173,13 @@ fn plays_a_ring_through_the_default_output() {
         stream: stream as u64,
     };
     assert_eq!(host_call(FN_START, &mut s), 0);
-    // A 375 Hz square wave of one LSB, kept topped up for 300 ms.
+    // A 375 Hz square wave of one LSB, kept topped up until 300 ms have
+    // played: macOS stops the callbacks while it changes the output device.
     let mut phase = 0u64;
-    let end = Instant::now() + Duration::from_millis(300);
+    let played = RATE as u64 * 3 / 10;
+    let end = Instant::now() + Duration::from_secs(5);
     let mut marked = false;
-    while Instant::now() < end {
+    while h.read.load(Acquire) < played && Instant::now() < end {
         let write = h.write.load(Relaxed);
         let free = CAPACITY as u64 - (write - h.read.load(Acquire));
         for i in 0..free {
@@ -211,7 +213,7 @@ fn plays_a_ring_through_the_default_output() {
         h.latency_sum_ns.load(Relaxed) / h.latency_count.load(Relaxed).max(1) / 1000
     );
     assert!(h.callbacks.load(Relaxed) > 5);
-    assert!(read > RATE as u64 / 10, "read {read}");
+    assert!(read >= played, "read {read}");
     assert_eq!(peak, 1.0 / 32768.0, "peak");
     assert_eq!(h.latency_count.load(Relaxed), 1);
     // The stamp maps a consumed position to a time near now.
