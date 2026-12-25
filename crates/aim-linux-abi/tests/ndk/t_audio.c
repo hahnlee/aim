@@ -1,6 +1,7 @@
 // Audio host-call v1, as the audio HAL opens its rings. No input starts:
-// opening must not ask for microphone access. The selected device rate
-// can be 16/24 kHz on a Bluetooth headset (#439).
+// opening must not ask for microphone access. It opens at any rate, whatever
+// the input device's is (16/24 kHz on a Bluetooth headset, #439), or
+// without one.
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -38,20 +39,16 @@ static void input_open(void) {
       uint64_t length = 256 + header[0] * header[1];
       CHECK(ftruncate(fd, length) == 0);
       CHECK(pwrite(fd, header, sizeof header, 0) == sizeof header);
-      struct audio_open args = {
-          .direction = 1, .format = format,
-          .sample_rate = devices.input.present ? devices.input.sample_rate : 48000,
-          .channels = channels, .fd = fd, .length = length};
-      long result = syscall(0x48430000, 7, 2, &args, sizeof args);
-      if (!devices.input.present) {
-        CHECK(result == -1 && errno == ENODEV);
-        continue;
+      struct audio_open args = {.direction = 1, .format = format,
+                                .channels = channels, .fd = fd, .length = length};
+      for (unsigned rate = 16000; rate <= 48000; rate += 8000) {
+        args.sample_rate = rate;
+        CHECK(syscall(0x48430000, 7, 2, &args, sizeof args) == 0 && args.stream != 0);
+        CHECK(syscall(0x48430000, 7, 5, &args.stream, sizeof args.stream) == 0);
+        CHECK(syscall(0x48430000, 7, 5, &args.stream, sizeof args.stream) == -1 &&
+              errno == EINVAL);
       }
-      CHECK(result == 0 && args.stream != 0);
-      CHECK(syscall(0x48430000, 7, 5, &args.stream, sizeof args.stream) == 0);
-      CHECK(syscall(0x48430000, 7, 5, &args.stream, sizeof args.stream) == -1 &&
-            errno == EINVAL);
-      args.sample_rate++;
+      args.sample_rate = 0;
       CHECK(syscall(0x48430000, 7, 2, &args, sizeof args) == -1 && errno == EINVAL);
     }
   }

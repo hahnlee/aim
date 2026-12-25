@@ -13,6 +13,7 @@
 
 mod client;
 mod coreaudio;
+mod input;
 pub mod io;
 mod null;
 mod stream;

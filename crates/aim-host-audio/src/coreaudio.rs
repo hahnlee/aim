@@ -68,6 +68,17 @@ pub type RenderCallback = unsafe extern "C" fn(
     data: *mut AudioBufferList,
 ) -> OSStatus;
 
+pub type AudioConverterRef = *mut c_void;
+
+/// `AudioConverterComplexInputDataProc`.
+pub type ConverterInput = unsafe extern "C" fn(
+    converter: AudioConverterRef,
+    packets: *mut u32,
+    data: *mut AudioBufferList,
+    descriptions: *mut *mut c_void,
+    refcon: *mut c_void,
+) -> OSStatus;
+
 #[repr(C)]
 pub struct AURenderCallbackStruct {
     pub proc_: RenderCallback,
@@ -120,8 +131,8 @@ pub const OBJECT_SCOPE_GLOBAL: u32 = fourcc(b"glob");
 const OBJECT_SCOPE_INPUT: u32 = fourcc(b"inpt");
 pub const OBJECT_SCOPE_OUTPUT: u32 = fourcc(b"outp");
 pub const DEFAULT_OUTPUT_DEVICE: u32 = fourcc(b"dOut");
-const DEFAULT_INPUT_DEVICE: u32 = fourcc(b"dIn ");
-const NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
+pub const DEFAULT_INPUT_DEVICE: u32 = fourcc(b"dIn ");
+pub const NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
 const STREAM_CONFIGURATION: u32 = fourcc(b"slay");
 const DEVICE_LATENCY: u32 = fourcc(b"ltnc");
 const SAFETY_OFFSET: u32 = fourcc(b"saft");
@@ -209,6 +220,20 @@ aim_hostcall::dylib! {
             bus: u32,
             frames: u32,
             data: *mut AudioBufferList,
+        ) -> OSStatus;
+        pub fn AudioConverterNew(
+            from: *const AudioStreamBasicDescription,
+            to: *const AudioStreamBasicDescription,
+            converter: *mut AudioConverterRef,
+        ) -> OSStatus;
+        pub fn AudioConverterDispose(converter: AudioConverterRef) -> OSStatus;
+        pub fn AudioConverterFillComplexBuffer(
+            converter: AudioConverterRef,
+            input: ConverterInput,
+            refcon: *mut c_void,
+            packets: *mut u32,
+            data: *mut AudioBufferList,
+            descriptions: *mut c_void,
         ) -> OSStatus;
     }
 }

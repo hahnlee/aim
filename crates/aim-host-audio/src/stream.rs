@@ -9,17 +9,19 @@
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicI64, AtomicPtr};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use aim_hostcall::audio::{
-    DIRECTION_INPUT, DIRECTION_OUTPUT, FORMAT_FLOAT, FORMAT_PCM_16, Open, RING_DATA_OFFSET, Ring,
+    DIRECTION_INPUT, DIRECTION_OUTPUT, Device, FORMAT_FLOAT, FORMAT_PCM_16, Open, RING_DATA_OFFSET,
+    Ring,
 };
 use aim_hostcall::errno::{EINVAL, ENODEV};
 
 use crate::coreaudio::{self as ca, AudioBufferList, AudioTimeStamp, AudioUnit, OSStatus};
+use crate::input::{self, Converter};
 
 /// State the callback reads; boxed so its address is stable. The null
 /// sink (`crate::null`) drives the same callbacks from a timer.
@@ -29,15 +31,20 @@ pub(crate) struct Shared {
     capacity: u64,
     frame_bytes: usize,
     float: bool,
-    latency_ns: i64,
+    /// The device's latency, which changes with an input's device.
+    latency_ns: AtomicI64,
     /// The unit, for AudioUnitRender on the input side.
     unit: AtomicPtr<c_void>,
     /// Input capture buffer, touched only by the callback.
     scratch: UnsafeCell<Vec<u8>>,
+    /// To the stream's rate, from an input device of another; the callback's
+    /// too.
+    converter: UnsafeCell<Option<Converter>>,
 }
 
-// SAFETY: `scratch` is used by the single callback thread only (and by the
-// setup before the callback can run); the rest is immutable or atomic.
+// SAFETY: `scratch` and `converter` are used by the single callback thread
+// only (and by the setup before the callback can run); the rest is immutable
+// or atomic.
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
@@ -63,9 +70,10 @@ impl Shared {
             capacity: 0,
             frame_bytes,
             float: args.format == FORMAT_FLOAT,
-            latency_ns,
+            latency_ns: AtomicI64::new(latency_ns),
             unit: AtomicPtr::new(std::ptr::null_mut()),
             scratch: UnsafeCell::new(Vec::new()),
+            converter: UnsafeCell::new(None),
         });
         let ring = shared.ring();
         let capacity = ring.capacity_frames as u64;
@@ -142,6 +150,17 @@ impl Shared {
         }
     }
 
+    /// Take `device`'s latency for the stream's, at `rate`.
+    fn set_latency(&self, device: &Device, rate: u32) {
+        let frames = device.latency_frames as u64;
+        let device_rate = device.sample_rate as u64;
+        self.latency_ns
+            .store((frames * 1_000_000_000 / device_rate) as i64, Relaxed);
+        self.ring()
+            .device_latency_frames
+            .store((frames * rate as u64 / device_rate) as u32, Relaxed);
+    }
+
     fn stamp(&self, frames: u64, ns: i64) {
         let ring = self.ring();
         let seq = ring.stamp_seq.load(Relaxed);
@@ -214,7 +233,10 @@ pub(crate) unsafe extern "C" fn render(
     // An empty ring leaves the stamp at the last frame played, so the
     // position stops there.
     if n > 0 {
-        s.stamp(read, clock::host_to_ns(host_time) + s.latency_ns);
+        s.stamp(
+            read,
+            clock::host_to_ns(host_time) + s.latency_ns.load(Relaxed),
+        );
     }
     ring.read.store(read + n, Release);
     s.account(started);
@@ -243,10 +265,11 @@ unsafe extern "C" fn capture(
         s.ring().xruns.fetch_add(frames as u64, Relaxed);
         return 0;
     }
+    let channels = (s.frame_bytes / if s.float { 4 } else { 2 }) as u32;
     let mut list = AudioBufferList {
         count: 1,
         buffers: [ca::AudioBuffer {
-            channels: (s.frame_bytes / if s.float { 4 } else { 2 }) as u32,
+            channels,
             byte_size: bytes as u32,
             data: scratch.as_mut_ptr().cast(),
         }],
@@ -259,7 +282,12 @@ unsafe extern "C" fn capture(
     }
     // SAFETY: CoreAudio's timestamp for this capture.
     let host_time = unsafe { (*time).host_time };
-    s.push_captured(&scratch[..bytes], clock::host_to_ns(host_time));
+    // SAFETY: the converter is this callback thread's alone.
+    let captured = match unsafe { &mut *s.converter.get() } {
+        Some(converter) => converter.convert(&scratch[..bytes], channels),
+        None => &scratch[..bytes],
+    };
+    s.push_captured(captured, clock::host_to_ns(host_time));
     s.account(started);
     0
 }
@@ -282,7 +310,7 @@ impl Shared {
         if n < frames {
             ring.xruns.fetch_add(frames - n, Relaxed);
         }
-        self.stamp(write, captured_ns - self.latency_ns);
+        self.stamp(write, captured_ns - self.latency_ns.load(Relaxed));
         ring.write.store(write + n, Release);
     }
 }
@@ -301,6 +329,10 @@ struct State {
     running: bool,
     /// An input unit is being set up on its own thread.
     setting_up: bool,
+    /// The input device and rate the unit was set up for, once one was.
+    device: Option<(ca::AudioObjectID, u32)>,
+    /// The input device changed while its unit was being set up.
+    changed: bool,
     closed: bool,
 }
 
@@ -326,13 +358,28 @@ struct Inner {
     state: Mutex<State>,
     shared: Box<Shared>,
     args: Open,
-    device_channels: u32,
 }
 
 pub struct Stream(Arc<Inner>);
 
 /// Input units being set up, which [`wait_for_setups`] waits for.
 static SETUPS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// The input streams, which follow the user's choice of input device.
+static INPUTS: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
+
+/// The input device or its rate changed: set the unit of every input stream
+/// that has been started up for it.
+pub(crate) fn follow_input() {
+    let inputs: Vec<_> = {
+        let mut inputs = INPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        inputs.retain(|inner| inner.strong_count() > 0);
+        inputs.iter().filter_map(Weak::upgrade).collect()
+    };
+    for inner in inputs {
+        inner.follow();
+    }
+}
 
 /// Wait up to `timeout` for input units still being set up to finish, so
 /// that none is left half made when the process exits.
@@ -349,37 +396,28 @@ impl Stream {
     /// Map the ring and set up (but do not start) an output unit. An input
     /// unit is set up on the first start, on a thread of its own: its first
     /// use asks macOS for microphone access and waits for the user's
-    /// answer, and the guest must not wait with it. Until then the ring
-    /// stays empty.
+    /// answer, and the guest must not wait with it. Until then, and while
+    /// the Mac has no input device, the ring stays empty.
     pub fn open(args: &Open) -> Result<Self, i32> {
-        Self::open_on_device(args, ca::describe(args.direction == DIRECTION_INPUT))
-    }
-
-    fn open_on_device(args: &Open, device: aim_hostcall::audio::Device) -> Result<Self, i32> {
+        let shared = Shared::new(args, 0)?;
         let input = args.direction == DIRECTION_INPUT;
-        if device.present == 0 {
-            return Err(ENODEV);
+        let mut state = State::default();
+        if !input {
+            let device = ca::describe(false);
+            if device.present == 0 {
+                return Err(ENODEV);
+            }
+            shared.set_latency(&device, args.sample_rate);
+            state.unit = Some(output_unit(&shared, args).ok_or(ENODEV)?);
         }
-        // AUHAL cannot convert sample rates (Apple TN2091). Like ALSA's
-        // SNDRV_PCM_IOCTL_HW_PARAMS, reject an unsupported rate with EINVAL.
-        if input && device.sample_rate != args.sample_rate {
-            return Err(EINVAL);
-        }
-        let latency_ns = device.latency_frames as i64 * 1_000_000_000 / device.sample_rate as i64;
-        let shared = Shared::new(args, latency_ns)?;
-        shared
-            .ring()
-            .device_latency_frames
-            .store(device.latency_frames, Relaxed);
         let inner = Arc::new(Inner {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
             shared,
             args: *args,
-            device_channels: device.channels,
         });
-        if !input {
-            let unit = new_unit(&inner.shared, args, device.channels).ok_or(ENODEV)?;
-            inner.lock().unit = Some(unit);
+        if input {
+            let mut inputs = INPUTS.lock().unwrap_or_else(|e| e.into_inner());
+            inputs.push(Arc::downgrade(&inner));
         }
         Ok(Self(inner))
     }
@@ -391,19 +429,7 @@ impl Stream {
         if let Some(unit) = &state.unit {
             return start(unit);
         }
-        if !state.setting_up {
-            state.setting_up = true;
-            *SETUPS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-            let pending = self.0.clone();
-            let spawned = std::thread::Builder::new()
-                .name("audio-input-setup".into())
-                .spawn(move || pending.set_up());
-            if spawned.is_err() {
-                self.0.set_up_done(&mut state);
-                return false;
-            }
-        }
-        true
+        state.setting_up || self.0.begin_set_up(&mut state)
     }
 
     /// Stop the callback; returns once it no longer runs.
@@ -438,18 +464,61 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Set the input unit up on a thread of its own.
+    fn begin_set_up(self: &Arc<Self>, state: &mut State) -> bool {
+        state.setting_up = true;
+        *SETUPS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        let pending = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("audio-input-setup".into())
+            .spawn(move || pending.set_up());
+        if spawned.is_err() {
+            self.set_up_done(state);
+        }
+        spawned.is_ok()
+    }
+
+    /// Set the unit up again if it, or its lack, is of another device. A
+    /// stream never started has asked for none.
+    fn follow(self: &Arc<Self>) {
+        let mut state = self.lock();
+        if state.setting_up {
+            state.changed = true;
+        } else if !state.closed && state.device.is_some() && state.device != input_device() {
+            self.begin_set_up(&mut state);
+        }
+    }
+
     /// Configure and initialize the input unit, then start it if the
     /// guest still wants it running.
     fn set_up(&self) {
-        let unit = new_unit(&self.shared, &self.args, self.device_channels);
-        let mut state = self.lock();
-        if let Some(unit) = unit
-            && !state.closed
-            && (!state.running || start(&unit))
-        {
-            state.unit = Some(unit);
+        input::watch();
+        loop {
+            let old = {
+                let mut state = self.lock();
+                state.changed = false;
+                state.unit.take()
+            };
+            // Its callback has ended before the next unit takes its buffers.
+            drop(old);
+            let device = input_device();
+            let unit = device.and_then(|(id, _)| input_unit(&self.shared, &self.args, id));
+            let mut state = self.lock();
+            if state.changed && !state.closed {
+                drop(state);
+                drop(unit);
+                continue;
+            }
+            state.device = Some(device.unwrap_or_default());
+            if let Some(unit) = unit
+                && !state.closed
+                && (!state.running || start(&unit))
+            {
+                state.unit = Some(unit);
+            }
+            self.set_up_done(&mut state);
+            return;
         }
-        self.set_up_done(&mut state);
     }
 
     fn set_up_done(&self, state: &mut State) {
@@ -461,11 +530,17 @@ impl Inner {
     }
 }
 
-fn new_unit(shared: &Shared, args: &Open, device_channels: u32) -> Option<Unit> {
-    let input = args.direction == DIRECTION_INPUT;
+/// The user's input device and its rate, if there is one.
+fn input_device() -> Option<(ca::AudioObjectID, u32)> {
+    let device = ca::describe(true);
+    (device.present != 0).then_some((ca::default_device(true)?, device.sample_rate))
+}
+
+/// The format of `args`' stream at `rate`.
+fn stream_format(shared: &Shared, args: &Open, rate: u32) -> ca::AudioStreamBasicDescription {
     let float = args.format == FORMAT_FLOAT;
-    let format = ca::AudioStreamBasicDescription {
-        sample_rate: args.sample_rate as f64,
+    ca::AudioStreamBasicDescription {
+        sample_rate: rate as f64,
         format_id: ca::FORMAT_LINEAR_PCM,
         format_flags: ca::FORMAT_FLAG_IS_PACKED
             | if float {
@@ -479,72 +554,95 @@ fn new_unit(shared: &Shared, args: &Open, device_channels: u32) -> Option<Unit> 
         channels_per_frame: args.channels,
         bits_per_channel: if float { 32 } else { 16 },
         reserved: 0,
-    };
-    let refcon = (shared as *const Shared).cast_mut().cast::<c_void>();
-    let unit = Unit(ca::new_unit(if input {
-        ca::UNIT_SUBTYPE_HAL_OUTPUT
-    } else {
-        ca::UNIT_SUBTYPE_DEFAULT_OUTPUT
-    })?);
-    let u = unit.0;
-    let configured = if input {
-        let device = ca::default_device(true)?;
-        ca::set_property(u, ca::PROPERTY_ENABLE_IO, ca::SCOPE_INPUT, 1, &1u32)
-            && ca::set_property(u, ca::PROPERTY_ENABLE_IO, ca::SCOPE_OUTPUT, 0, &0u32)
-            && ca::set_property(u, ca::PROPERTY_CURRENT_DEVICE, ca::SCOPE_GLOBAL, 0, &device)
-            && ca::set_property(u, ca::PROPERTY_STREAM_FORMAT, ca::SCOPE_OUTPUT, 1, &format)
-            // A mono microphone feeds every channel of the stream.
-            && (device_channels != 1
-                || ca::set_property_slice(
-                    u,
-                    ca::PROPERTY_CHANNEL_MAP,
-                    ca::SCOPE_OUTPUT,
-                    1,
-                    &vec![0i32; args.channels as usize],
-                ))
-            && ca::set_property(
-                u,
-                ca::PROPERTY_SET_INPUT_CALLBACK,
-                ca::SCOPE_GLOBAL,
-                0,
-                &ca::AURenderCallbackStruct {
-                    proc_: capture,
-                    refcon,
-                },
-            )
-    } else {
-        ca::set_property(u, ca::PROPERTY_STREAM_FORMAT, ca::SCOPE_INPUT, 0, &format)
-            && ca::set_property(
-                u,
-                ca::PROPERTY_SET_RENDER_CALLBACK,
-                ca::SCOPE_INPUT,
-                0,
-                &ca::AURenderCallbackStruct {
-                    proc_: render,
-                    refcon,
-                },
-            )
-    };
-    if input {
-        let mut slice = 0u32;
-        let mut size = 4u32;
-        // SAFETY: a u32 property into a local; the callback cannot run
-        // yet, so the scratch buffer is ours.
-        unsafe {
-            ca::AudioUnitGetProperty(
-                u,
-                ca::PROPERTY_MAXIMUM_FRAMES_PER_SLICE,
-                ca::SCOPE_GLOBAL,
-                0,
-                (&mut slice as *mut u32).cast(),
-                &mut size,
-            );
-            *shared.scratch.get() = vec![0; slice.max(4096) as usize * shared.frame_bytes];
-        }
-        shared.unit.store(u, Release);
     }
+}
+
+/// The callback `proc_` on `shared`.
+fn callback(proc_: ca::RenderCallback, shared: &Shared) -> ca::AURenderCallbackStruct {
+    ca::AURenderCallbackStruct {
+        proc_,
+        refcon: (shared as *const Shared).cast_mut().cast::<c_void>(),
+    }
+}
+
+fn output_unit(shared: &Shared, args: &Open) -> Option<Unit> {
+    let unit = Unit(ca::new_unit(ca::UNIT_SUBTYPE_DEFAULT_OUTPUT)?);
+    let u = unit.0;
+    let format = stream_format(shared, args, args.sample_rate);
+    let configured = ca::set_property(u, ca::PROPERTY_STREAM_FORMAT, ca::SCOPE_INPUT, 0, &format)
+        && ca::set_property(
+            u,
+            ca::PROPERTY_SET_RENDER_CALLBACK,
+            ca::SCOPE_INPUT,
+            0,
+            &callback(render, shared),
+        );
     // SAFETY: a configured unit.
     (configured && unsafe { ca::AudioUnitInitialize(u) } == 0).then_some(unit)
+}
+
+/// A unit that captures from `id`, the user's input device. No callback of
+/// `shared` runs.
+fn input_unit(shared: &Shared, args: &Open, id: ca::AudioObjectID) -> Option<Unit> {
+    let device = ca::describe(true);
+    if device.present == 0 {
+        return None;
+    }
+    let unit = Unit(ca::new_unit(ca::UNIT_SUBTYPE_HAL_OUTPUT)?);
+    let u = unit.0;
+    let format = stream_format(shared, args, device.sample_rate);
+    let configured = ca::set_property(u, ca::PROPERTY_ENABLE_IO, ca::SCOPE_INPUT, 1, &1u32)
+        && ca::set_property(u, ca::PROPERTY_ENABLE_IO, ca::SCOPE_OUTPUT, 0, &0u32)
+        && ca::set_property(u, ca::PROPERTY_CURRENT_DEVICE, ca::SCOPE_GLOBAL, 0, &id)
+        && ca::set_property(u, ca::PROPERTY_STREAM_FORMAT, ca::SCOPE_OUTPUT, 1, &format)
+        // A mono microphone feeds every channel of the stream.
+        && (device.channels != 1
+            || ca::set_property_slice(
+                u,
+                ca::PROPERTY_CHANNEL_MAP,
+                ca::SCOPE_OUTPUT,
+                1,
+                &vec![0i32; args.channels as usize],
+            ))
+        && ca::set_property(
+            u,
+            ca::PROPERTY_SET_INPUT_CALLBACK,
+            ca::SCOPE_GLOBAL,
+            0,
+            &callback(capture, shared),
+        );
+    if !configured {
+        return None;
+    }
+    let mut slice = 0u32;
+    let mut size = 4u32;
+    // SAFETY: a u32 property into a local.
+    unsafe {
+        ca::AudioUnitGetProperty(
+            u,
+            ca::PROPERTY_MAXIMUM_FRAMES_PER_SLICE,
+            ca::SCOPE_GLOBAL,
+            0,
+            (&mut slice as *mut u32).cast(),
+            &mut size,
+        );
+    }
+    let frames = slice.max(4096) as usize;
+    let converter = if device.sample_rate == args.sample_rate {
+        None
+    } else {
+        let stream = stream_format(shared, args, args.sample_rate);
+        Some(Converter::new(&format, &stream, frames)?)
+    };
+    shared.set_latency(&device, args.sample_rate);
+    // SAFETY: the callback cannot run yet, so its buffers are ours.
+    unsafe {
+        *shared.scratch.get() = vec![0; frames * shared.frame_bytes];
+        *shared.converter.get() = converter;
+    }
+    shared.unit.store(u, Release);
+    // SAFETY: a configured unit.
+    (unsafe { ca::AudioUnitInitialize(u) } == 0).then_some(unit)
 }
 
 /// Map the guest's ring memfd.
@@ -581,10 +679,10 @@ mod tests {
     const CAPACITY: u64 = 256;
     const FRAME: usize = 4; // PCM 16, stereo
 
+    /// Whatever the input device is, or without one.
     #[test]
-    fn input_opens_at_bluetooth_rates_without_starting_capture() {
+    fn input_opens_at_any_rate_without_starting_capture() {
         use crate::tests::TestRing;
-        use aim_hostcall::audio::Device;
 
         for rate in [16000, 24000, 44100, 48000] {
             for (format, sample_bytes) in [(FORMAT_PCM_16, 2), (FORMAT_FLOAT, 4)] {
@@ -599,35 +697,27 @@ mod tests {
                         length: ring.length as u64,
                         ..Default::default()
                     };
+                    let stream = Stream::open(&args).unwrap();
+                    // A change of device asks for no microphone either.
+                    follow_input();
+                    let state = stream.0.lock();
+                    assert!(state.unit.is_none() && !state.setting_up);
+                    drop(state);
+                    let shared = &stream.0.shared;
                     let device = Device {
                         present: 1,
-                        sample_rate: rate,
+                        sample_rate: 24000,
                         channels: 1,
-                        buffer_frames: rate / 50,
-                        latency_frames: rate / 100,
+                        latency_frames: 240,
                         ..Default::default()
                     };
-                    let stream = Stream::open_on_device(&args, device).unwrap();
-                    assert!(stream.0.lock().unit.is_none());
-                    let shared = &stream.0.shared;
+                    shared.set_latency(&device, rate);
                     let samples = vec![0; 100 * shared.frame_bytes];
                     shared.push_captured(&samples, 1_000_000_000);
-                    assert_eq!(shared.ring().write.load(Acquire), 100);
-                    assert_eq!(shared.ring().stamp_ns.load(Relaxed), 990_000_000);
-                    drop(stream);
-
-                    let unsupported = Open {
-                        sample_rate: rate + 1,
-                        ..args
-                    };
-                    assert!(matches!(
-                        Stream::open_on_device(&unsupported, device),
-                        Err(EINVAL)
-                    ));
-                    assert!(matches!(
-                        Stream::open_on_device(&args, Device::default()),
-                        Err(ENODEV)
-                    ));
+                    let ring = shared.ring();
+                    assert_eq!(ring.write.load(Acquire), 100);
+                    assert_eq!(ring.stamp_ns.load(Relaxed), 990_000_000);
+                    assert_eq!(ring.device_latency_frames.load(Relaxed), rate / 100);
                 }
             }
         }
@@ -653,9 +743,10 @@ mod tests {
             capacity: CAPACITY,
             frame_bytes: FRAME,
             float: false,
-            latency_ns: 1_000_000,
+            latency_ns: AtomicI64::new(1_000_000),
             unit: AtomicPtr::new(std::ptr::null_mut()),
             scratch: UnsafeCell::new(Vec::new()),
+            converter: UnsafeCell::new(None),
         }
     }
 
