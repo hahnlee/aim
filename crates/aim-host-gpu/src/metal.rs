@@ -6,8 +6,10 @@
 //! `EGL_ANGLE_metal_texture_client_buffer`. ANGLE keeps the texture, and the
 //! texture keeps the buffer, until the image is destroyed.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::os::fd::BorrowedFd;
+use std::sync::Mutex;
 
 use aim_hostcall::gpu::ImportBuffer;
 
@@ -63,6 +65,8 @@ const EGL_METAL_DEVICE_ANGLE: i32 = 0x34a6;
 const EGL_METAL_TEXTURE_ANGLE: u32 = 0x34a7;
 const EGL_TEXTURE_INTERNAL_FORMAT_ANGLE: i32 = 0x345d;
 const GL_RGB: i32 = 0x1907;
+const GL_SRGB8: i32 = 0x8c41;
+const MTL_RGBA8_UNORM_SRGB: usize = 71;
 
 /// `PixelFormat` → (`MTLPixelFormat`, bytes per pixel, GL internal format
 /// override).
@@ -160,10 +164,6 @@ fn import(a: &mut ImportBuffer, fd: Option<BorrowedFd<'_>>) -> i64 {
     {
         return EINVAL;
     }
-    let create_image = resolved(c"eglCreateImageKHR");
-    if create_image == 0 {
-        return EINVAL;
-    }
     let pool = pool_push();
     let display = crate::display::host(a.display as usize);
     let image = (|| {
@@ -200,25 +200,20 @@ fn import(a: &mut ImportBuffer, fd: Option<BorrowedFd<'_>>) -> i64 {
         if texture.is_null() {
             return None;
         }
-        let attribs = match internal {
-            Some(f) => [EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, f, EGL_NONE],
-            None => [EGL_NONE; 3],
-        };
-        // SAFETY: ANGLE's eglCreateImageKHR; the image keeps the texture.
-        let image = unsafe {
-            let f: unsafe extern "C" fn(usize, usize, u32, Id, *const i32) -> usize =
-                std::mem::transmute(create_image);
-            let image = f(
-                display,
-                EGL_NO_CONTEXT,
-                EGL_METAL_TEXTURE_ANGLE,
-                texture,
-                attribs.as_ptr(),
-            );
-            objc_release(texture);
-            image
-        };
-        (image != 0).then_some(image)
+        let image = create(display, texture, internal);
+        if matches!(a.format, 1 | 2)
+            && let Some(id) = image
+        {
+            // Keep the newTexture reference until the image is destroyed.
+            IMPORTS
+                .lock()
+                .unwrap()
+                .insert((display, id), Texture(texture as usize, a.format));
+        } else {
+            // SAFETY: release our reference. A successful import retains its own.
+            unsafe { objc_release(texture) };
+        }
+        image
     })();
     pool_pop(pool);
     match image {
@@ -228,4 +223,61 @@ fn import(a: &mut ImportBuffer, fd: Option<BorrowedFd<'_>>) -> i64 {
         }
         None => EINVAL,
     }
+}
+
+// A window buffer's format describes its bytes, not its encoding. Only
+// presentation to an sRGB surface needs an sRGB view of those same bytes.
+struct Texture(usize, i32);
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        // SAFETY: the retained newTexture reference.
+        unsafe { objc_release(self.0 as Id) };
+    }
+}
+
+static IMPORTS: Mutex<BTreeMap<(usize, usize), Texture>> = Mutex::new(BTreeMap::new());
+
+pub fn image_destroyed(display: usize, image: usize) {
+    IMPORTS.lock().unwrap().remove(&(display, image));
+}
+
+pub fn display_terminated(display: usize) {
+    IMPORTS.lock().unwrap().retain(|&(d, _), _| d != display);
+}
+
+fn create(display: usize, texture: Id, internal: Option<i32>) -> Option<usize> {
+    let attribs = match internal {
+        Some(f) => [EGL_TEXTURE_INTERNAL_FORMAT_ANGLE, f, EGL_NONE],
+        None => [EGL_NONE; 3],
+    };
+    // SAFETY: ANGLE's eglCreateImageKHR with a live Metal texture.
+    unsafe {
+        let f: unsafe extern "C" fn(usize, usize, u32, Id, *const i32) -> usize =
+            crate::present::entry(c"eglCreateImageKHR")?;
+        let image = f(
+            display,
+            EGL_NO_CONTEXT,
+            EGL_METAL_TEXTURE_ANGLE,
+            texture,
+            attribs.as_ptr(),
+        );
+        (image != 0).then_some(image)
+    }
+}
+
+pub fn srgb_view(display: usize, image: usize) -> Option<usize> {
+    let _pool = crate::egl_pool();
+    let imports = IMPORTS.lock().unwrap();
+    let &Texture(texture, format) = imports.get(&(display, image))?;
+    let view =
+        send!(texture as Id, c"newTextureViewWithPixelFormat:" => Id, usize = MTL_RGBA8_UNORM_SRGB);
+    drop(imports);
+    if view.is_null() {
+        return None;
+    }
+    let id = create(display, view, (format == 2).then_some(GL_SRGB8));
+    // SAFETY: the new view has its own reference once imported.
+    unsafe { objc_release(view) };
+    id
 }

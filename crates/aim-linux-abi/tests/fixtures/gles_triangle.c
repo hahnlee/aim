@@ -9,6 +9,7 @@
 //                          only got, and one initialized, before the fork)
 //   gles_triangle pending  import fd 3 without a context, notify the host
 //                          on fd 4 after observing a zero-timeout wait
+//   gles_triangle rgbx     draw to an ES2 RGB8 window and sample its RGBX buffer
 //
 // Prints one "ok ..." line per check and "timing ..." lines; exits non-zero
 // on the first failure.
@@ -769,11 +770,14 @@ static void window_frames(EGLDisplay dpy, EGLContext ctx, EGLSurface pbuffer, GL
     AImageReader_delete(reader);
 }
 
+#include "gles_rgbx.h"
+
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && strcmp(argv[1], "fork") == 0) return zygote(0);
     if (argc > 1 && strcmp(argv[1], "bench") == 0) return zygote(1);
     if (argc > 1 && strcmp(argv[1], "pending") == 0) return pending_native_fence();
+    if (argc > 1 && strcmp(argv[1], "rgbx") == 0) return opaque_window();
     // 1. A buffer through AHardwareBuffer (libui's Gralloc5: IAllocator
     // over binder, then mapper.aim.so in this process).
     AHardwareBuffer_Desc desc = {

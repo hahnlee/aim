@@ -1,7 +1,7 @@
 # ANGLE, the host side of the GLES driver (docs/gles-driver.md). The `angle`
 # node of `cargo aim` checks out ANGLE at this revision into
 # _build/angle-source (git, then depot_tools' `gclient sync`), and builds
-# libEGL and libGLESv2 in its out/AimRelease with the gn args of
+# libEGL and libGLESv2 in target/aim/angle with the gn args of
 # upstream/angle-args.gn (Metal only).
 #
 # ANGLE's DEPS at this revision pin what the build links or loads with it

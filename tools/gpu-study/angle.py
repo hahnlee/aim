@@ -8,12 +8,13 @@ import subprocess
 
 here = Path(__file__).resolve().parent
 root = here.parents[1]
-build = (root / "_build/angle-source/out/AimRelease").resolve()
+src = (root / "_build/angle-source").resolve()
+build = root / "target/aim/angle"
 out = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else root / "target/aim/gpu-study/angle"
 out.mkdir(exist_ok=True, parents=True)
-metal = build.parents[1] / "src/libANGLE/renderer/metal"
+metal = src / "src/libANGLE/renderer/metal"
 sources = [metal / "mtl_command_buffer.mm", metal / "ShaderMtl.mm", metal.parents[1] / "Shader.cpp",
-           build.parents[1] / "src/libGLESv2/global_state.cpp"]
+           src / "src/libGLESv2/global_state.cpp"]
 library = "libGLESv2.dylib"
 commands = json.loads(subprocess.check_output(
     ["ninja", "-t", "compdb", "-x", "objcxx", "cxx", "solink"], cwd=build))

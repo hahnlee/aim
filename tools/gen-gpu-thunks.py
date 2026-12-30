@@ -13,8 +13,8 @@ signature comes from the registry, and the output is checked in, so builds
 need neither the registry nor ANGLE.
 
 Usage: tools/gen-gpu-thunks.py [--angle DIR]
-  DIR: ANGLE's source tree with its build in out/AimRelease
-       (default _build/angle-source).
+  Default: _build/angle-source and its build in target/aim/angle.
+  --angle DIR: external ANGLE source tree with its build in out/AimRelease.
 """
 
 import argparse
@@ -245,10 +245,10 @@ def pack(c, arg_prefix=""):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--angle", default=os.path.join(ROOT, "_build/angle-source"))
+    ap.add_argument("--angle")
     args = ap.parse_args()
-    angle = args.angle
-    out_dir = os.path.join(angle, "out/AimRelease")
+    angle = args.angle or os.path.join(ROOT, "_build/angle-source")
+    out_dir = os.path.join(angle, "out/AimRelease") if args.angle else os.path.join(ROOT, "target/aim/angle")
     registry = [
         (os.path.join(angle, "third_party/EGL-Registry/src/api/egl.xml"), "egl"),
         (os.path.join(angle, "scripts/egl_angle_ext.xml"), "egl"),

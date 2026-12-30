@@ -136,8 +136,7 @@ pub fn clean(node: &Node) -> Result<(), String> {
         Action::Bionic => vec![bionic::out()],
         Action::Art => vec![aim_paths::art()],
         Action::BootImage => vec![aim_paths::boot_image()],
-        // The build tree of a checkout other checkouts may share.
-        Action::Angle => Vec::new(),
+        Action::Angle => vec![aim_paths::angle()],
         Action::GpuDaemon => vec![aim_paths::gpu_daemon()],
         Action::MoltenVk => vec![aim_paths::moltenvk()],
         Action::SystemServer => vec![system_server::out()],

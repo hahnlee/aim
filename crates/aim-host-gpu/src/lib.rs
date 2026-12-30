@@ -78,7 +78,7 @@ fn egl_pool() -> Option<EglPool> {
 pub mod renderer {
     pub use crate::fence::{fence, wait};
     pub use crate::metal::import_fd;
-    pub use crate::present::{context_destroyed, image_destroyed};
+    pub use crate::present::{context_destroyed, image_destroyed, pending_error};
     pub fn initialize() -> Result<(), i64> {
         super::load()
     }
@@ -217,12 +217,21 @@ unsafe fn forward(i: usize, args: u64, len: u64) -> i64 {
             } else if r as u32 == 1
                 && (e.name == c"eglDestroyImageKHR" || e.name == c"eglDestroyImage")
             {
-                present::image_destroyed(regs[1] as usize);
+                present::image_destroyed(regs[0] as usize, regs[1] as usize);
+            } else if e.name == c"eglTerminate" && r as u32 == 1 {
+                present::display_terminated(regs[0] as usize);
             } else if e.name == c"eglDestroyContext" && r as u32 == 1 {
-                present::context_destroyed(regs[1] as usize);
+                present::context_destroyed(regs[0] as usize, regs[1] as usize);
             }
             r as i64
         } else {
+            if nx == 0
+                && e.name == c"glGetError"
+                && PLATFORM.get().is_none()
+                && let Some(error) = present::pending_error()
+            {
+                return error as i64;
+            }
             darwin_gpu_forward(f, regs.as_ptr(), stack, ns as u64) as i64
         }
     }

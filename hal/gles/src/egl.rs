@@ -591,11 +591,15 @@ fn swap(surface: EGLSurface, w: &mut Window) -> EGLBoolean {
         fence: -1,
         _reserved: 0,
     };
-    let presented = aim_hostcall::guest::gpu_present(&mut present).is_ok();
+    if aim_hostcall::guest::gpu_present(&mut present).is_err() {
+        // SAFETY: the failed copy has no frame to queue. Return its buffer.
+        unsafe { ANativeWindow_cancelBuffer(w.window, buffer, present.fence) };
+        return fail(EGL_BAD_SURFACE, EGL_FALSE);
+    }
     // SAFETY: the dequeued buffer and the fence of the copy into it, which
     // the queue takes over.
     let queued = unsafe { ANativeWindow_queueBuffer(w.window, buffer, present.fence) } == 0;
-    if !presented || !queued {
+    if !queued {
         return fail(EGL_BAD_SURFACE, EGL_FALSE);
     }
     // Follow the window's size: a new pbuffer takes the old one's place.

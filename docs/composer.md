@@ -232,7 +232,7 @@ With the derived image built (`cargo aim build`, which mounts it at
 ```sh
 aim-display --socket /tmp/display.sock &
 guest-init --image IMAGE --data DATA --run \
-  --gpu _build/angle-source/out/AimRelease --display /tmp/display.sock \
+  --gpu target/aim/angle --display /tmp/display.sock \
   --only logd,servicemanager,hwservicemanager,vold,vdc,keystore2,vendor.keymint-default,vendor.graphics.allocator,vendor.hwcomposer-3,surfaceflinger,bootanim
 ```
 

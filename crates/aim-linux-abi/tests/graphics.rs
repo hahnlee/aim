@@ -268,7 +268,9 @@ fn graphics(study: bool) {
     }
     std::fs::write(layout.path_map_file(), map.to_file_text()).unwrap();
     let changed = start_properties(&image, &layout);
-    let binder = format!("dev.aim.test.graphics.{}", std::process::id());
+    // The GPU daemon resolves gralloc memfds through the binder service
+    // named for the peer process, as it does on a full boot.
+    let binder = format!("dev.aim.guest-init.{}.binder", std::process::id());
     let _server = Server::start(&binder).expect("binder host");
     let guest = Guest {
         gpu: if study {
@@ -358,7 +360,7 @@ fn graphics(study: bool) {
         .unwrap();
     assert!(built.success());
     if study {
-        compare(&guest, &dir, &allocator_log);
+        compare(&guest, &allocator_log);
         let _ = aim_linux_abi::cache::remove_tree(&dir);
         return;
     }
@@ -378,6 +380,17 @@ fn graphics(study: bool) {
 }
 
 fn full_graphics(guest: &Guest<'_>, allocator_log: &Path) {
+    let out = guest.run(&["/data/local/tmp/gles_triangle", "rgbx"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    eprintln!("{stdout}");
+    assert!(
+        out.status.success()
+            && stdout.contains("ok ES2 RGBX window swap, sampled pixels and alpha"),
+        "{:?}\n{stdout}\n{}\nallocator:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr),
+        log_of(allocator_log)
+    );
     let out = guest.run(&["/data/local/tmp/gles_triangle"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     eprintln!("{stdout}");
@@ -403,11 +416,13 @@ fn full_graphics(guest: &Guest<'_>, allocator_log: &Path) {
     );
 }
 
-fn compare(guest: &Guest<'_>, dir: &Path, allocator_log: &Path) {
+fn compare(guest: &Guest<'_>, allocator_log: &Path) {
     use std::io::BufRead;
     use std::os::unix::fs::{DirBuilderExt, symlink};
     let bin = aim_paths::out().join("gpu-study");
-    let gpu = dir.join("gpu");
+    // Keep the Unix socket path independent of the checkout path length.
+    let scratch = aim_paths::Scratch::new("aim-gpu");
+    let gpu = scratch.join("gpu");
     std::fs::DirBuilder::new().mode(0o700).create(&gpu).unwrap();
     std::fs::copy(bin.join("libEGL.dylib"), gpu.join("libEGL.dylib")).unwrap();
     symlink("libEGL.dylib", gpu.join("libGLESv2.dylib")).unwrap();
