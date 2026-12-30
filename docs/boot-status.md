@@ -60,6 +60,10 @@ exec. MTE is not supported. Signal frames expose the virtual x18 shadow stack
 cursor; [raw x18 use](adr/0012-original-android-userspace.md#platform-probes)
 still depends on Darwin.
 
+**Graphics.** The [Metal GLES driver](gles-driver.md#opaque-surfaces)
+offers RGB888 configs for apps that require zero alpha bits, including
+Gallery. Window swaps preserve linear and sRGB encoding in both ES2 and ES3.
+
 **Processes.** Eligible headless and [GPU daemon](../tools/gpu-study/README.md)
 clients use [native fork](fork.md#android-zygote-study); direct Metal requires
 a spawned child. Binder threads share the

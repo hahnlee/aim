@@ -297,6 +297,7 @@ pub(super) fn serve(
                         .errors
                         .get_mut(&ctx)
                         .and_then(|q| q.pop_front())
+                        .or_else(renderer::pending_error)
                         .unwrap_or_else(|| glGetError());
                     reply!(error)
                 }
@@ -495,7 +496,7 @@ pub(super) fn serve(
                     let image = s.images.get(id);
                     let ok = eglDestroyImageKHR(display, image);
                     if ok != 0 {
-                        renderer::image_destroyed(image);
+                        renderer::image_destroyed(display, image);
                         s.images.0[id as usize - 1] = 0;
                     }
                     reply!(ok)

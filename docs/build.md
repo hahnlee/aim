@@ -133,7 +133,7 @@ non-cargo stages are declared in code:
 | `bionic` | `image` | `tools/bionic/*` | `target/aim/bionic/libc.so` and `control/libc.so` |
 | `art` | `xsdc`, `image` | `patches/art-android/*`, `tools/art-android/*`, `upstream/java-toolchain.lock`; found: n2's deps log | `target/aim/art/stripped` |
 | `boot-image` | `art`, `image`, `host/linux-run` (order only) | | `target/aim/boot-image/framework` |
-| `angle` | | `upstream/angle.lock`, `upstream/angle-args.gn`, `upstream/angle-cc.sh`, `patches/angle/readback.patch` | `_build/angle-source/out/AimRelease` |
+| `angle` | | `upstream/angle.lock`, `upstream/angle-args.gn`, `upstream/angle-cc.sh`, `patches/angle/*.patch` | `target/aim/angle` |
 | `moltenvk` | | `upstream/moltenvk.lock` | `target/aim/moltenvk` (`libMoltenVK.dylib`, `LICENSE`, `vk.xml`) |
 | `device-services` | `image` | `upstream/java-toolchain.lock`, `java/device-services/*`, `java/framework-overlay/*`, `java/settings-overlay/*`, `java/notification-permission/*` | `target/aim/device-services`: `aim-services.jar`, the platform's `systemserverclasspath.pb` with it appended, `framework-overlay.apk`, `settings-overlay.apk`, `notification-permission.apk` ("Java") |
 | `system-server` | `image`, `device-services` | `image/native-services`, `image/system-server-redirects` | `target/aim/system-server/services.jar`, SystemServer without the start of the natively implemented services and with the redirected call sites (docs/system-services.md) |
@@ -375,21 +375,25 @@ Standard boots and `userdata/template` use that bundle. The isolated
 `cargo aim template` command requires the existing bundle and checks its
 hash before and after first boot. To run with direct ANGLE and spawned
 children, use
-`cargo aim boot -- --gpu _build/angle-source/out/AimRelease`.
+`cargo aim boot -- --gpu target/aim/angle`.
 
 The `angle` node checks that `_build/angle-source` is the pin of
-`upstream/angle.lock`, writes `out/AimRelease/args.gn` from
+`upstream/angle.lock`, writes `target/aim/angle/args.gn` from
 `upstream/angle-args.gn` and the lock's macOS SDK, linked into
-`out/AimRelease/sdk` (running `gn gen` only when it differs) and runs
+`target/aim/angle/sdk` (running `gn gen` only when it differs) and runs
 `ninja libEGL libGLESv2` there, a no-op when nothing changed. A missing
 checkout is fetched (git at the pin, ANGLE's own `scripts/bootstrap.py`, depot_tools'
 `gclient sync`); an existing one is never changed, since other checkouts may
-share it. Its build stays in the checkout's own `out/` for the same reason:
-a second ANGLE build per worktree would cost gigabytes.
+share it. Each worktree keeps the compiler wrapper, patched
+files, objects and libraries in its own `target/aim/angle` so concurrent
+builds can use different patches.
 
-The node applies `patches/angle/readback.patch` to a copy of
-`FrameBufferMtl.mm` in the output directory. GN's compiler wrapper
-(`upstream/angle-cc.sh`) substitutes this copy for that translation unit.
+The node applies the Metal patches in `patches/angle/` to copies of
+`FrameBufferMtl.mm`, `DisplayMtl.mm` and `SurfaceMtl.mm` in the output
+directory. GN's compiler wrapper (`upstream/angle-cc.sh`) substitutes these
+copies for readback and opaque RGB8 surfaces. Their compiler dependency
+files track the wrapper too, so changing it rebuilds those objects. The
+checked-out ANGLE sources stay unchanged.
 See [Pixel readback](gles-driver.md#pixel-readback) for the scope.
 The Metal shader build requires `xcrun metal` (install with
 `xcodebuild -downloadComponent MetalToolchain` if missing).
@@ -435,13 +439,14 @@ A worktree can start from the main checkout's outputs instead of building
 them again (the ART node alone takes about 13 minutes): APFS clones share
 their blocks until one side writes, and the stamps are keyed by content
 and relative paths, so `cargo aim build` then runs only what the branch
-changed. Leave out `derived` (a mount point), `derived.shadow` (rebuilt in
-seconds), `boot` and `bench`:
+changed. Leave out `angle` (GN records paths to the source tree),
+`derived` (a mount point), `derived.shadow` (rebuilt in seconds), `boot`
+and `bench`.
 
 ```sh
 mkdir -p target/aim target/aim-cache
 for e in "$MAIN"/target/aim/*; do
-  case ${e##*/} in derived|derived.shadow|boot|bench) ;; *) cp -c -R "$e" target/aim/ ;; esac
+  case ${e##*/} in angle|derived|derived.shadow|boot|bench) ;; *) cp -c -R "$e" target/aim/ ;; esac
 done
 cp -c "$MAIN"/target/aim-cache/*.stamp target/aim-cache/
 cargo aim build

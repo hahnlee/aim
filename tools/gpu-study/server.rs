@@ -257,10 +257,10 @@ impl Session {
         let ok = unsafe { eglTerminate(display) };
         if ok != 0 {
             for image in self.images.live() {
-                renderer::image_destroyed(image);
+                renderer::image_destroyed(display, image);
             }
             for ctx in self.contexts.live() {
-                renderer::context_destroyed(ctx);
+                renderer::context_destroyed(display, ctx);
             }
             for objects in [
                 &mut self.images,
@@ -304,7 +304,7 @@ impl Session {
             };
             if !bound {
                 if kind == DESTROY_CONTEXT {
-                    renderer::context_destroyed(objects.get(id));
+                    renderer::context_destroyed(self.d, objects.get(id));
                     self.errors.remove(&id);
                     self.arrays.retain(|&(ctx, _), _| ctx != id);
                 }

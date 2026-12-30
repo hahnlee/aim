@@ -1,0 +1,67 @@
+--- DisplayMtl.mm
++++ DisplayMtl.mm
+@@ -472,5 +472,6 @@ void DisplayMtl::generateExtensions(egl::DisplayExtensions *outExtensions) const
+     outExtensions->displayTextureShareGroup   = true;
+     outExtensions->displaySemaphoreShareGroup = true;
+     outExtensions->mtlTextureClientBuffer     = true;
+     outExtensions->waitUntilWorkScheduled     = true;
++    outExtensions->glColorspace               = true;
+
+@@ -586,20 +587,13 @@ bool IsMetalDisplayAvailable()
+
+     config.colorComponentType = EGL_COLOR_COMPONENT_TYPE_FIXED_EXT;
+
+-    constexpr int samplesSupported[] = {0, 4};
+-
+-    for (int samples : samplesSupported)
+-    {
+-        config.samples       = samples;
+-        config.sampleBuffers = (samples == 0) ? 0 : 1;
+-
+-        // Buffer sizes
+-        config.redSize    = 8;
+-        config.greenSize  = 8;
+-        config.blueSize   = 8;
+-        config.alphaSize  = 8;
+-        config.bufferSize = config.redSize + config.greenSize + config.blueSize + config.alphaSize;
++    config.redSize    = 8;
++    config.greenSize  = 8;
++    config.blueSize   = 8;
++    config.alphaSize  = 8;
++    config.bufferSize = 32;
+
++    auto addDepthStencilConfigs = [&] {
+         // With DS
+         config.depthSize          = 24;
+         config.stencilSize        = 8;
+@@ -624,6 +618,14 @@ bool IsMetalDisplayAvailable()
+         config.stencilSize        = 0;
+         config.depthStencilFormat = GL_NONE;
+         configs.add(config);
++    };
++
++    constexpr int samplesSupported[] = {0, 4};
++    for (int samples : samplesSupported)
++    {
++        config.samples       = samples;
++        config.sampleBuffers = (samples == 0) ? 0 : 1;
++        addDepthStencilConfigs();
+
+         // Tests like dEQP-GLES2.functional.depth_range.* assume EGL_DEPTH_SIZE is properly set even
+         // if renderConfig attributes are set to glu::RenderConfig::DONT_CARE
+@@ -632,5 +634,15 @@ bool IsMetalDisplayAvailable()
+         configs.add(config);
+     }
+
++    // Append opaque configs to keep the existing RGBA config IDs. These have
++    // single-sample RGB8 framebuffers, including when backed by four-byte pixels.
++    config.renderTargetFormat = GL_RGB8;
++    config.alphaSize          = 0;
++    config.bufferSize         = 24;
++    config.samples            = 0;
++    config.sampleBuffers      = 0;
++    config.bindToTextureRGBA  = EGL_FALSE;
++    addDepthStencilConfigs();
++
+     return configs;
+ }

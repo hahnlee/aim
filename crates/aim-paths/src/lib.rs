@@ -4,8 +4,8 @@
 //!
 //! - `_build/`: large fetched inputs, each verified against a pin: the
 //!   system image (the original as a compressed disk image), the AOSP
-//!   trees (`_build/aosp`), the ANGLE checkout and its build. A worktree
-//!   may link them from another checkout.
+//!   trees (`_build/aosp`) and the ANGLE checkout. A worktree may link
+//!   them from another checkout.
 //! - `target/aim/`: every build output, per node; `target/aim-cache/`: the
 //!   node stamps.
 //!
@@ -139,9 +139,9 @@ pub fn boot_image() -> PathBuf {
 }
 
 /// ANGLE's Metal build (`angle` node): `libEGL.dylib`, `libGLESv2.dylib`.
-/// It stays in the checkout's own `out/` (see docs/build.md, "ANGLE").
+/// Each AIM worktree builds its own objects even when sharing the sources.
 pub fn angle() -> PathBuf {
-    angle_source().join("out/AimRelease")
+    out().join("angle")
 }
 
 /// The boot renderer, with its own Metal backend and client library.

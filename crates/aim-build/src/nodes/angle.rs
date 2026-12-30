@@ -2,7 +2,7 @@
 //! guest GLES driver, in the checkout `_build/angle-source` at the pin of
 //! `upstream/angle.lock`. The checkout is fetched (git, then depot_tools'
 //! `gclient sync`) when missing and never changed when present: other
-//! checkouts may share it. gn writes `out/AimRelease` with
+//! checkouts may share it. gn writes `target/aim/angle` with
 //! `upstream/angle-args.gn` and the pin's macOS SDK, and ninja builds
 //! libEGL and libGLESv2 there.
 //!
@@ -25,19 +25,25 @@ use std::process::Command;
 
 const LOCK: &str = "upstream/angle.lock";
 const ARGS: &str = "upstream/angle-args.gn";
-const READBACK: &str = "patches/angle/readback.patch";
+const METAL_PATCHES: &[(&str, &str)] = &[
+    ("FrameBufferMtl.mm", "patches/angle/readback.patch"),
+    ("DisplayMtl.mm", "patches/angle/opaque-rgb8-config.patch"),
+    ("SurfaceMtl.mm", "patches/angle/opaque-rgb8-surface.patch"),
+];
 const WRAPPER: &str = "upstream/angle-cc.sh";
 const DEPOT_TOOLS: &str = "https://chromium.googlesource.com/chromium/tools/depot_tools.git";
 
 pub fn node() -> Node {
     let out = aim_paths::angle();
+    let mut inputs = vec![repo(LOCK), repo(ARGS), repo(WRAPPER)];
+    inputs.extend(METAL_PATCHES.iter().map(|(_, patch)| repo(patch)));
     Node {
         name: "angle".into(),
         deps: Vec::new(),
-        inputs: vec![repo(LOCK), repo(ARGS), repo(READBACK), repo(WRAPPER)],
+        inputs,
         outputs: vec![out.join("libEGL.dylib"), out.join("libGLESv2.dylib")],
         tools: vec![Tool::Python, Tool::Ninja],
-        recipe: 3,
+        recipe: 4,
         action: Action::Angle,
         boot: true,
     }
@@ -193,20 +199,22 @@ pub fn run(log: &mut Log) -> Result<(), String> {
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(&sdk, &link).map_err(|e| e.to_string())?;
     }
-    // Keep the shared checkout pristine. The GN compiler wrapper substitutes
-    // this one source file, which clang tracks in its depfile.
-    let framebuffer = "FrameBufferMtl.mm";
-    let patched = log.output(
-        Command::new("patch")
-            .args(["-s", "-t", "-N", "-F0", "-r", "/dev/null", "-o", "-", "-i"])
-            .arg(repo(READBACK))
-            .arg(src.join("src/libANGLE/renderer/metal").join(framebuffer)),
-    )?;
-    write_if_changed(&out.join(framebuffer), patched.as_bytes(), 0o644)?;
+    // Keep ANGLE's tracked sources pristine. The wrapper compiles patched
+    // copies from the output directory and records itself in their depfiles.
     let wrapper = fs::read(repo(WRAPPER)).map_err(|e| e.to_string())?;
+    for &(source, patch) in METAL_PATCHES {
+        let patched = log.output(
+            Command::new("patch")
+                .args(["-s", "-t", "-N", "-F0", "-r", "/dev/null", "-o", "-", "-i"])
+                .arg(repo(patch))
+                .arg(src.join("src/libANGLE/renderer/metal").join(source)),
+        )?;
+        write_if_changed(&out.join(source), patched.as_bytes(), 0o644)?;
+    }
     write_if_changed(&out.join("aim-cc.sh"), &wrapper, 0o644)?;
     let mut args = fs::read(repo(ARGS)).map_err(|e| e.to_string())?;
-    args.extend(format!("mac_sdk_path = \"//out/AimRelease/sdk/{sdk_name}\"\n").as_bytes());
+    let sdk_path = serde_json::to_string(&link).map_err(|e| e.to_string())?;
+    args.extend(format!("mac_sdk_path = {}\n", sdk_path.replace('$', "\\$")).as_bytes());
     let path = path_with(&aim_paths::fetched().join("depot_tools"));
     // An existing tree with these args regenerates itself (build.ninja's
     // own gn rule) when a .gn file changes.
@@ -216,7 +224,7 @@ pub fn run(log: &mut Log) -> Result<(), String> {
         log.run(
             Command::new(src.join("buildtools/mac/gn"))
                 .arg("gen")
-                .arg("out/AimRelease")
+                .arg(&out)
                 .current_dir(&src)
                 .env("PATH", &path),
         )?;
@@ -228,4 +236,36 @@ pub fn run(log: &mut Log) -> Result<(), String> {
             .args(["libEGL", "libGLESv2"])
             .env("PATH", &path),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_angle_sources_keep_the_worktrees_patches_separate() {
+        let tree = aim_paths::Scratch::new("angle-worktree");
+        let shared = tree.join("shared/angle-source");
+        let legacy = shared.join("out/AimRelease");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir(tree.join("_build")).unwrap();
+        std::os::unix::fs::symlink(&shared, tree.join("_build/angle-source")).unwrap();
+
+        let out = tree.join(aim_paths::angle().strip_prefix(aim_paths::root()).unwrap());
+        fs::create_dir_all(&out).unwrap();
+        fs::copy(repo(WRAPPER), out.join("aim-cc.sh")).unwrap();
+        // Another worktree stages its old wrapper before Ninja compiles.
+        fs::write(legacy.join("aim-cc.sh"), "exit 1").unwrap();
+        for &(name, _) in METAL_PATCHES {
+            fs::write(out.join(name), "patched").unwrap();
+            let result = Command::new("bash")
+                .current_dir(&out)
+                .args(["aim-cc.sh", "sh", "-c", "cat \"$1\"", "cc"])
+                .arg(shared.join("src/libANGLE/renderer/metal").join(name))
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{name}: {result:?}");
+            assert_eq!(result.stdout, b"patched");
+        }
+    }
 }

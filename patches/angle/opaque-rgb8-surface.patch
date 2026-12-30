@@ -1,0 +1,74 @@
+--- SurfaceMtl.mm
++++ SurfaceMtl.mm
+@@ -84,7 +84,6 @@
+ {
+     mRobustResourceInit =
+         attribs.get(EGL_ROBUST_RESOURCE_INITIALIZATION_ANGLE, EGL_FALSE) == EGL_TRUE;
+-    mColorFormat = display->getPixelFormat(angle::FormatID::B8G8R8A8_UNORM);
+
+     mSamples = state.config->samples;
+
+@@ -139,6 +138,29 @@
+
+ egl::Error SurfaceMtl::initialize(const egl::Display *display)
+ {
++    // IOSurface-backed pbuffers already selected a format from the client buffer.
++    if (!mColorFormat.valid())
++    {
++        // The EGL frontend has applied ColorspaceFormatOverride to the config.
++        angle::FormatID format;
++        switch (mState.config->renderTargetFormat)
++        {
++            case GL_RGB8:
++                format = angle::FormatID::B8G8R8X8_UNORM;
++                break;
++            case GL_SRGB8:
++                format = angle::FormatID::B8G8R8X8_UNORM_SRGB;
++                break;
++            case GL_SRGB8_ALPHA8:
++                format = angle::FormatID::B8G8R8A8_UNORM_SRGB;
++                break;
++            default:
++                ASSERT(mState.config->renderTargetFormat == GL_RGBA8);
++                format = angle::FormatID::B8G8R8A8_UNORM;
++                break;
++        }
++        mColorFormat = mtl::GetImpl(display)->getPixelFormat(format);
++    }
+     return egl::NoError();
+ }
+
+@@ -668,6 +690,7 @@
+         {
+             mColorTexture->set(mCurrentDrawable.get().texture);
+         }
++        mColorTexture->setColorWritableMask(mtl::GetEmulatedColorWriteMask(mColorFormat));
+         mColorTextureInitialized = false;
+
+         ANGLE_MTL_LOG("Current metal drawable size=%d,%d", mColorTexture->width(),
+@@ -676,6 +699,11 @@
+         // Now we have to resize depth stencil buffers if required.
+         ANGLE_TRY(ensureCompanionTexturesSizeCorrect(context));
+
++        if (!mColorFormat.intendedAngleFormat().alphaBits)
++        {
++            ANGLE_TRY(SurfaceMtl::initializeContents(context, GL_BACK, gl::ImageIndex::Make2D(0)));
++        }
++
+         return angle::Result::Continue;
+     }
+ }
+@@ -787,6 +815,13 @@
+                                         /** renderTargetOnly */ false, &mColorTexture));
+
+         mColorRenderTarget.set(mColorTexture, mtl::kZeroNativeMipLevel, 0, mColorFormat);
++        // Metal stores RGB8 in BGRA8. Seed the masked channel before any draw,
++        // even when robust resource initialization was not requested.
++        if (!mColorFormat.intendedAngleFormat().alphaBits)
++        {
++            mColorTextureInitialized = false;
++            ANGLE_TRY(SurfaceMtl::initializeContents(context, GL_BACK, gl::ImageIndex::Make2D(0)));
++        }
+     }
+
+     return ensureCompanionTexturesSizeCorrect(context, mSize);

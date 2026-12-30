@@ -30,7 +30,7 @@ namespace. One library serves EGL, GLES 1 and GLES 2/3.
   `libnativewindow.so` (for `ANativeWindow_dequeueBuffer` and friends).
 - `linux-run --gpu DIR` names the directory of the host's ANGLE
   (`libEGL.dylib`, `libGLESv2.dylib`; the pinned build is
-  `_build/angle-source/out/AimRelease`, Metal backend only). Without
+  `target/aim/angle`, Metal backend only). Without
   it, `eglGetDisplay` fails and GL calls do nothing.
 - The ANGLE pin is `37c976ffba9d2940add977cad9945b23de14c150`
   (`upstream/angle.lock`), a checkout of
@@ -47,6 +47,22 @@ row. ANGLE still handles clipping, row order, format conversion and pack
 state. The limit caps temporary storage at 64 MiB. A partial read would
 also copy the entire level, so it keeps ANGLE's default path. Reads into
 an application's pixel pack buffer already take a separate path.
+
+## Opaque surfaces
+
+The [Metal RGB8 patches](../patches/angle/) apply to the pinned ANGLE
+revision under its BSD-3-Clause license. They add single-sample RGB888
+window and pbuffer configs alongside the existing RGBA8888 configs.
+Metal allocates BGRA8 storage, with the hidden alpha initialized to one
+and masked off for writes. Metal advertises `EGL_KHR_gl_colorspace` so
+Android's EGL loader accepts explicit sRGB windows. These use Metal's
+sRGB pixel format. Android queues RGBX8888 buffers for the RGB888 config.
+
+At swap, the renderer matches the destination texture view to the draw
+surface's color space. A buffer can alternate between linear and sRGB
+windows, so each encoding gets a separate cached framebuffer. The copy
+preserves the application's pending GL errors. If the blit fails, the
+driver cancels the buffer instead of queuing an invalid frame.
 
 ## Thunks
 
@@ -95,8 +111,8 @@ other call is a plain thunk.
   `eglSwapBuffers` the driver dequeues a buffer, imports it (once per
   buffer), and the host (`FN_PRESENT`) blits the pbuffer into it through a
   framebuffer with `GL_MESA_framebuffer_flip_y`, so the buffer's row 0 is the
-  top of the image as Android expects. Each context keeps that framebuffer
-  per buffer until the buffer's image or the context is destroyed. The
+  top of the image as Android expects. Each context caches a framebuffer
+  per buffer and encoding until the image or context is destroyed. The
   buffer is then queued with a fence for the blit (see "Synchronization");
   nothing waits for the GPU. A new
   window size takes effect at the next swap (a new pbuffer, rebound if
